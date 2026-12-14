@@ -178,7 +178,7 @@ nothing (census `uses` = none), it is 0: its own time moves with it into
 | 23 | `plugin_queue_v2_test` | `worker_reasons_permanent` | unit | ALREADY | 0.54 | `trovato_kernel::cron::worker_failure + trovato_sdk::QueueError::permanent` | reason crosses real test_queue_result WASM and a DB drain to reach last_error |
 | 24 | `config_import_test` | `import_fails_on_schema_mismatch_not_just_malformed_yaml` | unit | S1 | 0.54 | `trovato_kernel::config_storage::yaml::deserialize_entity (private)` | import_config needs a pool, storage and a dir |
 | 25 | `config_import_test` | `dry_run_fails_on_the_same_input_a_real_run_fails_on` | unit | S4 | 0.54 | `trovato_kernel::config_storage::yaml::import_config (parse pass, dry_run)` | import_config takes a PgPool and a ConfigStorage with only a Postgres impl |
-| 26 | `zz_operator_cli_test` | `mail_limits_merge_keeps_a_hand_written_limit` | unit | S2 | 0.53 | `trovato_kernel::services::mail_worker::blog_mail_limits (key-by-key read)` | tenant.data row written by hand only so the CLI and reader parse it |
+| 26 | `zz_operator_cli_test` | `mail_limits_merge_keeps_a_hand_written_limit` | unit | S2 | 0.53 | `trovato_kernel::services::mail_worker::site_mail_limits (key-by-key read)` | tenant.data row written by hand only so the CLI and reader parse it |
 | 27 | `zz_operator_cli_test` | `cache_clear_refuses_an_unknown_kind` | unit | ALREADY | 0.46 | `trovato main.rs parse_cache_kind / CacheKind::from_name` | spawns the binary on a migrated scratch DB to read stderr |
 | 28 | `config_import_test` | `menu_link_import_fails_when_a_link_is_its_own_parent` | unit | S1 | 0.46 | `trovato_kernel::config_storage::yaml::validate_menu_link_parents (self-parent)` | import_config needs a pool, storage and a dir |
 | 29 | `plugin_item_api_test` | `a_background_call_without_the_capability_is_refused` | unit | N:lazy-pool | 0.31 | `trovato_kernel::host::item::register_item_functions (acting_for -> Acting::BackgroundDenied)` | seeds an item and builds RequestServices plus an ItemService over a live pool |
@@ -279,8 +279,8 @@ these exists yet.
    and a blank temperature saved from its admin form, the active theme
    (`theme::registry::load_active`), the path alias pattern
    (`services::pathauto::auto_alias_item`, two tests), the queue runner's
-   legacy cycle (`cron::load_queue_runner_config`), a blog's mail limits
-   (`mail_worker::blog_mail_limits`): each saves a `site_config` (or tenant)
+   legacy cycle (`cron::load_queue_runner_config`), a site's mail limits
+   (`mail_worker::site_mail_limits`): each saves a `site_config` (or tenant)
    row only for the function to read it back through
    `models::site_config::SiteConfig::get(pool, key)`. A narrow trait for
    that read, with the Postgres implementation and an in memory one, lets

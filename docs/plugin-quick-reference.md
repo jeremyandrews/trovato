@@ -446,10 +446,10 @@ let row = db::upsert("my_votes", &json!({"k": k, "score": 3}), &json!({"target":
 let n = db::insert_many("my_votes", &rows)?;                      // ≤ 500, all or none; Err(-82)
 let out = db::batch(&ops)?;                                       // ≤ 50 ops, one transaction; "guard": true, Err(-87) / Err(-88)
 ```
-A table whose rows each belong to one blog goes in `blog_tables` (and
-`db_tables`): on a blog's host the structured calls read and store that blog
+A table whose rows each belong to one site goes in `site_tables` (and
+`db_tables`): on a site's host the structured calls read and store that site
 only, and raw SQL naming it is refused (-16), except over the four tables
-stamped with their item's blog ([plugin-capabilities.md](plugin-capabilities.md#blog_tables)).
+stamped with their item's site ([plugin-capabilities.md](plugin-capabilities.md#site_tables)).
 `raw_sql = true` opens `host::query_raw`/`execute_raw` with no viewer, stage or
 language; the admin listing and the boot log name every holder. Before asking
 for it, read [plugin-capabilities.md](plugin-capabilities.md#raw_sql).

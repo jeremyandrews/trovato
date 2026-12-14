@@ -1,8 +1,8 @@
 # Themes: Seven Base Themes, Settings Instead of Templates
 
 **Status:** Design. Part (a), the stock CSS split, part (b), the settings
-schema, per blog theme choice and `base` inheritance, and part (c), the per
-blog stylesheet, are built (see "Part (a): what this run built", "Part (b):
+schema, per site theme choice and `base` inheritance, and part (c), the per
+site stylesheet, are built (see "Part (a): what this run built", "Part (b):
 what this run built" and "Part (c): what this run built" at the end). Parts
 (d) to (l) build against this document in order, one pull request each; part
 (o) is four pull requests, (o1) to (o4), in order ("Part (o) plan").
@@ -10,18 +10,18 @@ what this run built" and "Part (c): what this run built" at the end). Parts
 **Read against:** `origin/main` at `b5356190` (2026-12-02), every fact below
 rechecked on that commit.
 
-**Related:** [hosted-tenancy.md](hosted-tenancy.md) (blogs by host name, per
-blog settings), [bottega-needs.md](bottega-needs.md) row 1.3 (BL-131, "own
+**Related:** [hosted-tenancy.md](hosted-tenancy.md) (sites by host name, per
+site settings), [bottega-needs.md](bottega-needs.md) row 1.3 (BL-131, "own
 theme"), [Design-Render-Theme.md](Design-Render-Theme.md) (the template engine).
 
 ## Goal
 
-Trovato ships seven original base themes. A blog owner picks one and customises
+Trovato ships seven original base themes. A site owner picks one and customises
 it entirely through validated settings: colours, fonts, sizes, layout, light
 and dark. Each theme is readable by blind, low vision and colour blind
 readers, comfortable from a 320 pixel phone to a wide desktop, and safe to
 offer to strangers on a hosted network. An owner's look is one theme the
-blog owns (part (o)): the controls edit it, a role with the permission also
+site owns (part (o)): the controls edit it, a role with the permission also
 writes CSS, and templates need a separate permission nobody holds by default.
 
 Three real blogs are the reference readers for every decision here:
@@ -37,19 +37,19 @@ Three real blogs are the reference readers for every decision here:
 | Part | Builds | Depends on |
 |---|---|---|
 | (a) | This document; the stock CSS split; inline styles out of the public user templates and `comments.html` | `main` |
-| (b) | Settings schema, `theme.toml` options, per blog theme choice (`themes_offered`, `theme_network_default`, `themes_extra`), validation on write and read, `base` inheritance | (a), BG4c |
-| (c) | Compilation: per blog hashed stylesheet, memory cache, typed value functions, theme static versioning, the injection property test | (b) |
+| (b) | Settings schema, `theme.toml` options, per site theme choice (`themes_offered`, `theme_network_default`, `themes_extra`), validation on write and read, `base` inheritance | (a), BG4c |
+| (c) | Compilation: per site hashed stylesheet, memory cache, typed value functions, theme static versioning, the injection property test | (b) |
 | (d) | Colour: palettes, accent adjustment, colour vision and APCA tests, light and dark plumbing, the reader control | (c) |
 | (e) | Fonts bundle, `scripts/check-font-licences.sh` and its fixtures, licence tables | (c) |
 | (f) | The `Theme accessibility` CI job, demo content seed, performance budget, Foglio as the reference theme | (d), (e) |
 | (g) | Cronaca | (f) |
 | (h) | Pietra and Bolina | (f) |
 | (i) | Rivista and Pellicola | (f) |
-| (j) | Uploaded images: logo, dark logo, header image, favicon, with ownership checks | (c); uploads on blogs other than the default tenant's wait for BG4e |
+| (j) | Uploaded images: logo, dark logo, header image, favicon, with ownership checks | (c); uploads on sites other than the default tenant's wait for BG4e |
 | (k) | Theme gallery and customise screen controls | (d), (e), (j) |
 | (l) | Owner only preview route, preview stylesheet, the one frame header override | (k) |
-| (m) | Manuale, in three runs: BG46a (this design and palette aware code highlighting), BG46b (the theme, its docs navigation and in page contents), BG46c (the demo blog and the palettes' final numbers); lands before (k) | (f), (g) |
-| (o) | The site theme: one theme every blog owns, stored as revisions, edited by the controls and, by permission, by the owner's CSS and templates, with history, undo, export and import; see "The site theme (part (o))", whose plan (o1) to (o4) is BG90b to BG90e | (b), (c), (j), (k), (l); BG27ka for the editors |
+| (m) | Manuale, in three runs: BG46a (this design and palette aware code highlighting), BG46b (the theme, its docs navigation and in page contents), BG46c (the demo site and the palettes' final numbers); lands before (k) | (f), (g) |
+| (o) | The site theme: one theme every site owns, stored as revisions, edited by the controls and, by permission, by the owner's CSS and templates, with history, undo, export and import; see "The site theme (part (o))", whose plan (o1) to (o4) is BG90b to BG90e | (b), (c), (j), (k), (l); BG27ka for the editors |
 | (n) | Site fonts: `font.toml` and file checks (n1a), licence record checks (n1b), `FONTS_DIR` and the loaded table (n1c), `fonts_extra` and its write checks (n2a), choosing and compiling a site face (n2b), serving and removal fallback (n3), operator CLI (n4a, n4b), the Type group listing (n5, waits on BG27kb); see "Site fonts (installed by the operator)" | (e), (k) |
 
 ## Facts on `main`, rechecked
@@ -67,20 +67,20 @@ statement was written (2026-11-23) are marked **changed**.
 2. **Active theme is still one value per process.** `engine.rs` keeps
    `active: RwLock<ActiveThemes>`; `registry.rs` `load_active` reads both keys
    through `SiteConfig::get`, which is the default tenant. BG4c did not touch
-   the theme engine. Part (b) makes the choice per blog (see "Theme choice").
+   the theme engine. Part (b) makes the choice per site (see "Theme choice").
 3. **BG4c is on `main`** as PRs 410 (`6b5d77e6`) and 413 (`25709d90`), titled
    "[BG4ce] Hosted tenancy part 1". It added `tenant_domain`, host
    resolution, the `(tenant_id, key)` primary key on `site_config`,
    `SiteConfig::set_for_tenant` and `get_resolved_for_tenant`, and
-   `trovato blog create`. **Changed from the statement:** the per blog
-   *write allowlist* for blog roles is designed in
-   [hosted-tenancy.md](hosted-tenancy.md) ("Blog roles may write only an
-   explicit allowlist of per-blog keys") but is not yet code, because blog
+   `trovato site create`. **Changed from the statement:** the per site
+   *write allowlist* for site roles is designed in
+   [hosted-tenancy.md](hosted-tenancy.md) ("Site roles may write only an
+   explicit allowlist of per-site keys") but is not yet code, because site
    roles themselves (BG4i) are not merged. Part (b) adds the theme keys to that
    allowlist as a constant the BG4i role checks read, and until BG4i lands
-   only a network administrator can write any blog's keys, which is stricter.
+   only a network administrator can write any site's keys, which is stricter.
 4. `SiteConfig::get_for_tenant` still **falls back to the default tenant's
-   value** when a blog has no row. Theme settings must not use it (see
+   value** when a site has no row. Theme settings must not use it (see
    "No default tenant fallback").
 5. **Stock CSS.** `templates/base.html` links `static/css/base.css` (4,747
    bytes, with `?v={{ asset_version() }}`) and `static/css/theme.css` (58,679
@@ -205,7 +205,7 @@ mode is the right default. *Refused:* custom CSS as the only route to a
 distinct look.
 
 **What follows from the survey.** The gap every system leaves is a set of
-typed, validated settings rich enough that blogs look different without CSS
+typed, validated settings rich enough that sites look different without CSS
 or templates, with contrast enforced rather than warned about, and dark mode
 that follows the reader. Accessibility is a design input, not an audit:
 visible focus, a skip link, landmarks, navigation that works by keyboard and
@@ -379,7 +379,7 @@ name = "Bolina"
 description = "A logbook for sailing, travel and outdoor blogs."
 for = "Sailing, travel and outdoor logs"        # the gallery's one line
 base = "stock"                                  # see Inheritance
-extra_only = false                              # true: offered only through a blog's themes_extra
+extra_only = false                              # true: offered only through a site's themes_extra
 font_budget_kb = 120                            # at most 250, with a reason when over 120
 font_budget_reason = ""
 
@@ -410,14 +410,14 @@ A manifest that names an option value outside the kernel enum, more than
 three structural values, or a default outside its own list is refused with a
 warning at discovery, the same way a manifest that does not parse is today.
 
-**Storage.** Per blog, in `site_config` under BG4c's `(tenant_id, key)`:
+**Storage.** Per site, in `site_config` under BG4c's `(tenant_id, key)`:
 
 | Key | Scope | Who writes | Value |
 |---|---|---|---|
-| `theme_default` | per blog | blog owner (allowlist) | a machine name |
-| `theme_settings.<machine name>` | per blog | blog owner (allowlist) | `{ "v": 1, "values": {…} }` |
-| `theme_css.<machine name>` | per blog | the kernel only, on save or recompile; outside the blog role allowlist | `{ "sha256": "…", "compiler": <n>, "settings_rev": <r> }` |
-| `themes_extra` | per blog | network administrator only, outside the blog role allowlist | list of machine names |
+| `theme_default` | per site | site owner (allowlist) | a machine name |
+| `theme_settings.<machine name>` | per site | site owner (allowlist) | `{ "v": 1, "values": {…} }` |
+| `theme_css.<machine name>` | per site | the kernel only, on save or recompile; outside the site role allowlist | `{ "sha256": "…", "compiler": <n>, "settings_rev": <r> }` |
+| `themes_extra` | per site | network administrator only, outside the site role allowlist | list of machine names |
 | `themes_offered` | network only | network administrator | list of machine names |
 | `theme_network_default` | network only | network administrator | a machine name |
 | `theme_admin` | network only | network administrator | unchanged |
@@ -432,66 +432,66 @@ bounds and the theme's declared options, checks the two web font family cap
 and the font budget, and returns the value to store: the owner's accent as
 chosen, never the adjusted one, which is derived where it is needed (see
 "Part (d), first half"; upload checks are part (j)'s). A `theme_settings.<machine name>` write is refused unless that theme
-is offered to the blog (`themes_offered` or its `themes_extra`) and installed,
+is offered to the site (`themes_offered` or its `themes_extra`) and installed,
 the same check as `theme_default`. Reads parse the stored JSON field by field
 (`deny_unknown_fields` applies to writes only; on read an unknown key is
 ignored and logged once); a value that no longer validates (a kernel release narrowed a
 bound, a theme dropped a palette or an option) is replaced
 **per field** by the theme's default and logged once at `warn`, so one bad
-field never unstyles a blog.
+field never unstyles a site.
 
 **No default tenant fallback.** Part (b) adds
 `SiteConfig::get_own_for_tenant(pool, key, tenant_id)`, which reads only that
 tenant's row and never falls back, and returns the stored value exactly as
 stored, never resolving `env:` or `literal:` references, for the default
 tenant too (so `env:DATABASE_URL` typed as alt text stays that text). A single
-per blog key is read through it (`choice::write`'s offered check reads a
-blog's `themes_extra` so); the theme map is built from one query over every
+per site key is read through it (`choice::write`'s offered check reads a
+site's `themes_extra` so); the theme map is built from one query over every
 theme row (`choice::read_rows`), which takes the network only keys from the
-default tenant's rows only and each blog's keys from that blog's rows only,
+default tenant's rows only and each site's keys from that site's rows only,
 with the same no fallback rule.
-A missing per blog key means the theme's default (settings) or
-`theme_network_default` (choice), never the network blog's own value.
+A missing per site key means the theme's default (settings) or
+`theme_network_default` (choice), never the main site's own value.
 
 **Theme choice.** The per process `ActiveThemes` becomes a per tenant map
 built from `site_config` at start, the same pattern `tenant_domain` uses: no
-query per request. There is no per blog generation:
-[hosted-tenancy.md](hosted-tenancy.md) ("Cache invalidation per blog") keeps
+query per request. There is no per site generation:
+[hosted-tenancy.md](hosted-tenancy.md) ("Cache invalidation per site") keeps
 `CacheKind::bump` a whole kind generation and rejects per tenant ones. Any
-theme key write, a blog's or the network's, bumps the one existing
+theme key write, a site's or the network's, bumps the one existing
 `CacheKind::Themes` generation, and every server rebuilds its whole map from
 `site_config` in one query that loads only the theme keys (the three network
 keys from the default tenant's rows; `theme_default`, `themes_extra` and
 `theme_settings.*` from every tenant's). Theme writes are rare owner and
-operator actions, so a full rebuild is acceptable. **Cost:** a blog that has
+operator actions, so a full rebuild is acceptable. **Cost:** a site that has
 chosen a theme and saved its settings has two rows, plus one per further
 theme whose settings it kept, and one more if it has `themes_extra`; at
-10,000 blogs that is about 20,000 to 30,000 rows of a few hundred bytes each
+10,000 sites that is about 20,000 to 30,000 rows of a few hundred bytes each
 (roughly 5 to 10 MB read) per rebuild on each server, once per theme write
 on the network, not per request. The query has no index on `key` alone, so
-it scans `site_config` (every key of every blog); at 10,000 blogs with ten
+it scans `site_config` (every key of every site); at 10,000 sites with ten
 keys each, 100,000 rows scanned. If theme writes ever became frequent, the
-answer is an index on `key` or a narrower rebuild, not per blog
-generations. The blog the request's content is scoped to
+answer is an index on `key` or a narrower rebuild, not per site
+generations. The site the request's content is scoped to
 (`tenant_scope`, `host` mode only; the default tenant otherwise) selects the
-entry inside the existing `scope_request` task local, so `ThemeEngine::tera()` picks the blog's theme. A render outside that
+entry inside the existing `scope_request` task local, so `ThemeEngine::tera()` picks the site's theme. A render outside that
 scope (a spawned task such as the password reset and welcome mails, which
-lose the task local) names its blog explicitly; with no blog in scope the
-engine renders `stock` with stock defaults, no per blog sheet and no upload,
+lose the task local) names its site explicitly; with no site in scope the
+engine renders `stock` with stock defaults, no per site sheet and no upload,
 never the default tenant's entry. A part (b) test renders with no scope while
 the default tenant has another theme and its own settings, and asserts
 neither appears.
-The resolved theme for a blog is:
+The resolved theme for a site is:
 
-1. the blog's own `theme_default`, if it is in `themes_offered` (a missing
+1. the site's own `theme_default`, if it is in `themes_offered` (a missing
    key means every theme `discover()` finds except those whose `theme.toml`
    sets `extra_only = true`, so a single site install and a self hosted
-   install see no change) or in that blog's `themes_extra`, and
+   install see no change) or in that site's `themes_extra`, and
    is installed and loaded (not refused);
 2. otherwise `theme_network_default`, checked again on every map rebuild:
    it must be installed, loaded, not `extra_only`, and in `themes_offered`
    when that key exists (missing means `stock`), so an operator who
-   withdraws or uninstalls it moves every blog that relied on it to `stock`
+   withdraws or uninstalls it moves every site that relied on it to `stock`
    at once;
 3. otherwise `stock`.
 
@@ -499,8 +499,8 @@ The same check runs on write: a value outside offered plus extra, or not
 installed, is refused with a message naming the offered themes. A
 `themes_offered` write that names an `extra_only` theme is refused too, and so is a
 `theme_network_default` write naming one: such
-a theme reaches a blog only through that blog's `themes_extra`. The default
-tenant is a blog like any other here; on a single site install its own
+a theme reaches a site only through that site's `themes_extra`. The default
+tenant is a site like any other here; on a single site install its own
 `theme_default` is the value it already stores, so nothing changes.
 
 **Not built:** per user theme choice, per page or per section themes,
@@ -516,7 +516,7 @@ scheduled theme changes, settings import and export (BL candidates later).
   image at most 4 MB and 4000 by 2000 pixels; favicon at most 256 KB. Pixel
   caps are checked from the decoded header before the whole image is decoded.
 - The setting stores the file id. On write and on read the file must belong
-  to the same blog (`file_managed.tenant_id == blog`, never the URI prefix),
+  to the same site (`file_managed.tenant_id == site`, never the URI prefix),
   have `filemime` in `image/jpeg`, `image/png`, `image/gif`, `image/webp`
   (favicon `image/png` only), meet its slot's size and pixel caps (so a reused
   file id cannot skip them), and not be deleted; otherwise the field falls
@@ -530,36 +530,36 @@ scheduled theme changes, settings import and export (BL candidates later).
   every other file (today a managed file with no item reference is served
   only to its signed in owner or an administrator). The one addition: a file is servable to
   anyone when it is, at that moment, the validated value of an upload setting
-  of the blog that owns it (`file_managed.tenant_id`), saved for that blog's current theme (`theme_settings.<resolved theme>`, not a theme saved for later), read from the per
-  tenant theme map, and the request's tenant is that blog. `Permanent` status
+  of the site that owns it (`file_managed.tenant_id`), saved for that site's current theme (`theme_settings.<resolved theme>`, not a theme saved for later), read from the per
+  tenant theme map, and the request's tenant is that site. `Permanent` status
   alone never makes a file public. When a setting changes or the theme map
   drops the file, the grant ends with it. A granted file is sent with
   `Cache-Control: private, max-age=300`, not the `public` week other files
-  get, so no shared cache keeps a replaced logo or serves one blog's logo
-  under another blog's host. Theme images are linked only by their original
+  get, so no shared cache keeps a replaced logo or serves one site's logo
+  under another site's host. Theme images are linked only by their original
   file URL, and the image style route applies the same private rule to a
   granted file. Test (j): an unreferenced
   `Permanent` file stays 404 to anonymous; the current logo is 200 on its own
-  blog's host and 404 on another blog's host.
+  site's host and 404 on another site's host.
 - **Known gap on `b5356190`:** `FileService::store`'s INSERT does not write
   `tenant_id`, so every `file_managed` row carries the column default, the
-  default tenant, whatever blog uploaded it. Cross blog file isolation in
+  default tenant, whatever site uploaded it. Cross site file isolation in
   storage is BG4e's work, and part (j) does not take it on: it does not
   touch that INSERT or the existing upload routes. Part (j) never trusts the
   column as it is today. Until BG4e merges, upload settings are accepted
-  only on the default tenant's blog (a single site or self hosted install,
-  where every file is that blog's anyway, and where the `owner_id` check
-  still means an owner can name only their own uploads); on any other blog the screen
+  only on the default tenant's site (a single site or self hosted install,
+  where every file is that site's anyway, and where the `owner_id` check
+  still means an owner can name only their own uploads); on any other site the screen
   hides the four upload controls and a write that names a file is refused,
-  so no blog can name a file it cannot be shown to own. Once BG4e merges,
-  the same ownership check (`file_managed.tenant_id == blog`) holds for
-  every blog, the gate comes off, and part (j) adds its cross blog upload
-  test then (blog A's owner cannot set blog B's file id, by id guess or by
+  so no site can name a file it cannot be shown to own. Once BG4e merges,
+  the same ownership check (`file_managed.tenant_id == site`) holds for
+  every site, the gate comes off, and part (j) adds its cross site upload
+  test then (site A's owner cannot set site B's file id, by id guess or by
   replay).
 - Uploaded images are served from the site's own origin. When file storage
   is S3 with a `base_url` on another host, the theme images are still linked
   through the origin's file route, and no CSP source is added for them.
-- When no dark logo is given, dark mode shows the blog name as text instead
+- When no dark logo is given, dark mode shows the site name as text instead
   of the logo image (a light logo on a dark page is the common failure). The
   customise screen's dark toggle shows this before saving.
 - Logo alt text is required. The header image takes alt text or the
@@ -588,9 +588,9 @@ scheduled theme changes, settings import and export (BL candidates later).
   `format!` on numeric types only. No stored string is ever concatenated into
   CSS. The only strings that reach the sheet are `&'static str` from the
   kernel.
-- The URL is `/_theme/{sha256}.css`, on the blog's own host, where the hash is
+- The URL is `/_theme/{sha256}.css`, on the site's own host, where the hash is
   the SHA-256 (hex, 64 characters) of the compiled bytes, computed at save and
-  stored beside the settings in its own per blog key, `theme_css.<machine
+  stored beside the settings in its own per site key, `theme_css.<machine
   name>` = `{ "sha256": "…", "compiler": <n>, "settings_rev": <r> }`, where `compiler` is a kernel
   constant bumped whenever compilation output changes. So no request hashes
   anything, and the settings value itself holds only what the owner chose.
@@ -600,7 +600,7 @@ scheduled theme changes, settings import and export (BL candidates later).
 - Serving: a memory cache keyed by `(tenant_id, sha256)`, bounded (LRU, 4,096
   entries: about 1.6 MB at the 400 bytes of a part (c) sheet, 16 to 24 MB
   once later parts bring a sheet to 4 to 6 KB).
-  - Request hash equals the blog's current stored hash: serve from cache, or
+  - Request hash equals the site's current stored hash: serve from cache, or
     on a miss recompile from the stored settings. If the recompiled bytes
     hash the same, insert and serve with
     `Cache-Control: public, max-age=31536000, immutable`. If they hash
@@ -614,7 +614,7 @@ scheduled theme changes, settings import and export (BL candidates later).
     after it read the settings, a binary can repair a row its own compiler
     version wrote, and during a zero downtime hand-over an old binary never
     rewrites a newer compiler's hash, so the two never go back and forth. The next page render links the new hash.
-  - Any other hash: serve the blog's current sheet with
+  - Any other hash: serve the site's current sheet with
     `Cache-Control: private, max-age=300` (never `public`, so no shared cache
     stores other bytes under a hashed URL, which matters under
     `TENANT_RESOLUTION_METHOD=header`), and do not insert it under the
@@ -624,15 +624,15 @@ scheduled theme changes, settings import and export (BL candidates later).
     `Set-Cookie` anyway (session tracking after a fresh sign in), the route
     sends `private` instead; the part (c) test uses a session that has just
     signed in. A cached page that links an old
-    hash therefore never renders unstyled, and one blog never receives
-    another's sheet because the blog comes from the host, not the URL.
-- Saving settings bumps a per blog entry only; it never invalidates another
-  blog's cache entries.
+    hash therefore never renders unstyled, and one site never receives
+    another's sheet because the site comes from the host, not the URL.
+- Saving settings bumps a per site entry only; it never invalidates another
+  site's cache entries.
 - `base.html` links, after `base.css`, the sheet of each theme along the
   `base` chain from the farthest base to the rendering theme (a theme's sheet
   is its own `static/css/<machine name>.css`, linked through `theme_asset()`
   only when that file exists; `stock` adds nothing here, since `theme.css` is
-  linked only when the stock theme itself renders), then the per blog sheet.
+  linked only when the stock theme itself renders), then the per site sheet.
   The page carries no new inline style and no inline script.
 - **Theme static files** get a version in their URL: `theme_asset(path=…)`, a
   Tera function that returns `/static/themes/<machine>/<path>?v=<hash>` using
@@ -888,7 +888,7 @@ scheduled theme changes, settings import and export (BL candidates later).
 - Accepted consequence of `optional`: a first time visitor on a slow link may
   see the metric matched fallback for the whole first page, and the theme's
   faces from the second page on. That is the price of no layout shift.
-- Preload the blog's chosen body face (the `font_body` the blog has saved,
+- Preload the site's chosen body face (the `font_body` the site has saved,
   roman only) when it is a web font, and nothing when it is a system stack
   (`<link rel="preload" as="font"
   type="font/woff2" crossorigin>`), one file only.
@@ -909,9 +909,9 @@ scheduled theme changes, settings import and export (BL candidates later).
 
 ### Site fonts (installed by the operator)
 
-A blog sometimes needs a face the bundled set lacks: a company's brand font,
+A site sometimes needs a face the bundled set lacks: a company's brand font,
 bought under a licence that names the company's domains. This section is how
-that font reaches a blog. It adds no owner upload (see the last paragraph) and
+that font reaches a site. It adds no owner upload (see the last paragraph) and
 loosens no font rule above. The step by step process for a person doing it is
 `docs/operators/site-fonts.md`.
 
@@ -922,7 +922,7 @@ held to `static/fonts/metrics.toml` by tests. `THEMES_DIR` is a search path
 (`config.rs`, `themes_dirs`), which is how the hosted install ships a theme
 offered through `themes_extra`; the hosted compose file ships site plugins the
 same way, a read only host directory mounted at `/plugins-extra` and named after
-the image's own directory in `PLUGINS_DIR`. `themes_extra` is a per blog key
+the image's own directory in `PLUGINS_DIR`. `themes_extra` is a per site key
 written by a network administrator only (`theme/choice.rs`,
 `THEMES_EXTRA_KEY`). A site font therefore needs a table read at start up, not
 a new enum arm, and it follows the `themes_extra` pattern for everything else.
@@ -934,15 +934,15 @@ a new enum arm, and it follows the `themes_extra` pattern for everything else.
   it. A hosted install mounts `./fonts-extra:/fonts-extra:ro` beside
   `./plugins-extra` and sets `FONTS_DIR=/fonts-extra`; the AWS install ships
   the same directory to every node with the rest of the install's files, so a
-  font is on every node before any blog is offered it. A node that lacks a
-  directory a blog's `fonts_extra` names treats the font as not installed.
+  font is on every node before any site is offered it. A node that lacks a
+  directory a site's `fonts_extra` names treats the font as not installed.
 - Each font is one directory, `<id>/`, holding its `.woff2` files and a
   `font.toml`. The id is lowercase letters, digits and hyphens, and may not
   equal a bundled id or a system stack name.
 - Licence documents are **not** in that directory. They live under
   `FONT_LICENCES_DIR` (default `./font-licences`), a path no handler reads for a
   request, readable by the kernel user only, and never copied into an image, a
-  backup shared with blog owners or a screenshot artifact. Only the operator CLI
+  backup shared with site owners or a screenshot artifact. Only the operator CLI
   and the install time check read them.
 
 **`font.toml`.**
@@ -995,7 +995,7 @@ text beside the files whose body matches the fixed fingerprint in
 and Reserved Font Names recorded. The kernel's install check reuses that
 fingerprint table (part (n1b) moves the table into one shared place), so the
 script and the check cannot drift. An open site font can be offered to any
-blog.
+site.
 
 **Commercial licences.** `kind = "commercial"` needs a complete record: the
 licensee, the document (stored privately, never served, its checksum recorded),
@@ -1009,14 +1009,14 @@ later operator can see who said what and when.
 What the code does enforce about a commercial font:
 
 - **Offer check.** A write to `fonts_extra` is refused when the font is
-  commercial and today is before the record's `starts_on`, or any host of the blog (its default host and each custom domain,
-  by the same host list the blog is served on; a blog whose default host is a
+  commercial and today is before the record's `starts_on`, or any host of the site (its default host and each custom domain,
+  by the same host list the site is served on; a site whose default host is a
   network domain the licence does not name therefore cannot be offered a
-  commercial font until the licence names that host or the blog is served only on
+  commercial font until the licence names that host or the site is served only on
   its own named domains) is not matched by
   `allowed_domains`. A `*.` entry matches subdomains only, never the bare
   domain, and a bare entry matches that exact host only. Adding a custom
-  domain to a blog that already holds a commercial font runs the same check, and
+  domain to a site that already holds a commercial font runs the same check, and
   is refused when the domain falls outside the licence, so a domain change
   cannot silently leave the licence.
 - **Serve check.** The font route (below) repeats the start date and host tests on every
@@ -1024,7 +1024,7 @@ What the code does enforce about a commercial font:
   if a row was edited by hand.
 - **Page view limits.** The kernel does not meter page views for a licence. A
   record with a limit above 0 is listed by `trovato font list` with the limit,
-  and the operator checks it against the blog's own analytics at each renewal
+  and the operator checks it against the site's own analytics at each renewal
   date they put in the record (`review_by`, a date the check warns on when it
   passes). The limit is an operator duty with a reminder, not an enforced
   count; the design says so rather than imply otherwise.
@@ -1032,26 +1032,26 @@ What the code does enforce about a commercial font:
   (optional) inclusive. The loaded table marks a font outside that window
   unavailable at start up, and the route and the offer check compare both dates
   on every request and write, so a kernel that runs past the date stops
-  serving the font that day without a restart; a blog then reads as in removal
+  serving the font that day without a restart; a site then reads as in removal
   below until the operator records a renewal.
 
-**Offered per blog: `fonts_extra`.** A new blog key beside `themes_extra`, with
+**Offered per site: `fonts_extra`.** A new site key beside `themes_extra`, with
 the same rules: a list of font ids, network administrator only and outside the
-blog role allowlist, so an owner cannot write it; every id must be an installed
+site role allowlist, so an owner cannot write it; every id must be an installed
 site font that passes its checks; a commercial font must satisfy the offer
 check; at most 4 ids (the Type group's list stays short, and each is a
-potential download). It applies to every theme the blog uses, `extra_only`
+potential download). It applies to every theme the site uses, `extra_only`
 or not, with no theme change.
 
 **Choosing it: the Type group.** The customise screen's heading and body
-controls list the theme's fonts, then the blog's site fonts, under a visible
+controls list the theme's fonts, then the site fonts offered to it, under a visible
 label "Fonts for your site", each with its name and its weight in plain
 words. The list does not set each name in its own face: four site faces loaded
 for specimens would break the two family cap and the budget on the one screen
 that teaches them. The screen's live preview is set only in the current
 selection, which write validation has already held to the cap and the budget, so
 the screen never loads more than the rules allow. `font_heading` and `font_body` validate against the theme's list plus
-the blog's `fonts_extra`, read on write and on read, so a font removed from the
+the site's `fonts_extra`, read on write and on read, so a font removed from the
 offer is refused on write and falls back on read (below). The schema keeps one
 enum per setting and stays data only: an owner still types no CSS, and a site
 font's family name is written into CSS by the compiler from `font.toml`, which
@@ -1064,7 +1064,7 @@ quoted string that cannot end itself. A site font never becomes a theme's
 
 | Rule | How a site font is held to it |
 |---|---|
-| Self hosted, no third party host, no new CSP source | Served by the kernel from `FONTS_DIR` on the blog's own host; the `font-src 'self'` policy is unchanged |
+| Self hosted, no third party host, no new CSP source | Served by the kernel from `FONTS_DIR` on the site's own host; the `font-src 'self'` policy is unchanged |
 | WOFF2 only | The install check refuses a file whose first four bytes are not `wOF2` |
 | `font-display: optional`, no layout shift | The compiler writes the same two rules per face as for a bundled font |
 | Metric matched fallback computed from the file | The install check computes `size-adjust`, `ascent-override`, `descent-override` and `line-gap-override` with the `ttf-parser` code `fonts_tests.rs` uses, against `local("Arial")`, `local("Georgia")` or the platform monospace chosen by `category`, and stores them in the loaded table; a file with no usable `hhea`/`OS/2` metrics is refused |
@@ -1098,7 +1098,7 @@ quoted string that cannot end itself. A site font never becomes a theme's
   bundled face, but for the browser only (`Cache-Control: private,
   max-age=31536000, immutable`). `private` keeps a CDN or other shared cache
   from holding the file: a shared cache would answer after a withdrawal, an
-  expiry or a host moving to another blog without running the host and licence
+  expiry or a host moving to another site without running the host and licence
   test, and the design has no purge for it. The
   `<id>` and hash are looked up in the table; any other value is a 404 with no
   filesystem access. A font is served by the kernel with
@@ -1109,11 +1109,11 @@ quoted string that cannot end itself. A site font never becomes a theme's
 - The kernel never converts, subsets or fixes a file, and never accepts a font
   over HTTP. Files arrive on the operator's disk only.
 
-**Served only where offered.** `/_fonts/` checks the request host's blog
+**Served only where offered.** `/_fonts/` checks the request host's site
 and answers 404 unless its `fonts_extra` names the id (and, for a commercial
 font, the host passes the licence's domain test). The response is
 `private` (above) and also sent with `Vary: Host`, so no shared cache keeps it
-and a browser cache keys it by host; the preload link and the stylesheet are per blog already. A blog
+and a browser cache keys it by host; the preload link and the stylesheet are per site already. A site
 that is not offered a font cannot probe for it: 404 is the same whether the id
 is missing, installed or offered elsewhere.
 
@@ -1129,7 +1129,7 @@ restores the choice. A partially deployed node can therefore never erase an
 offer other nodes use.
 
 1. On withdrawal the font leaves the loaded table and every `fonts_extra`.
-2. A blog whose saved `font_heading` or `font_body` named it reads as the
+2. A site whose saved `font_heading` or `font_body` named it reads as the
    theme's default for that setting (the same read time fallback as an
    uninstalled theme), so the page renders, with no error and no layout break
    (the fallback face is a bundled or system font under the same rules). The
@@ -1140,17 +1140,17 @@ offer other nodes use.
    settings read as the theme's defaults.
 3. The owner sees one sentence on the customise screen and the appearance
    screen ("The font X is no longer available for your site, so your pages use
-   the theme's font."), and the operator's CLI lists the blogs that were using it
+   the theme's font."), and the operator's CLI lists the sites that were using it
    and notifies each owner by the existing mail path (`trovato font withdraw`
-   prints and sends the list; a blog with no mail address is only listed).
-4. The compiled stylesheet cache is invalidated for each affected blog.
+   prints and sends the list; a site with no mail address is only listed).
+4. The compiled stylesheet cache is invalidated for each affected site.
 
 **Option B, owner upload: not in 1.0.** Letting an owner upload a font file is
 not built, for three reasons. A licence cannot be verified by a form: whether a
 file may be used on these domains is a human reading a contract, which an
 operator can do for a handful of fonts and cannot delegate to an upload box,
 and a wrong answer is legal liability for the network. Parsing untrusted font
-files at the scale of thousands of blogs is an attack surface the kernel would
+files at the scale of thousands of sites is an attack surface the kernel would
 carry for every tenant (and every owner's upload would need the same storage,
 size and abuse controls as images, plus a parser that has never been fuzzed
 here). And an upload invites abuse: someone's pirated or stolen font served
@@ -1170,7 +1170,7 @@ prompt.
 | (n1a) | `font.toml` parsing (bare file names only), `wuff` and `ttf-parser` as kernel dependencies, the file checks (WOFF2, size, declared unpacked size, parse, metrics, coverage, checksum). **Runnable without the customise screen**: `trovato font check <dir>` prints the result | about 1.5 hours | (e) | fixture tests refuse each bad file, including a header declaring an oversize unpack that is refused before unpacking; the metrics agree with `fonts_tests.rs`'s method |
 | (n1b) | The licence record checks (open fingerprint table shared with `check-font-licences.sh`, commercial record complete with `starts_on`, `FONT_LICENCES_DIR`) | about 1.5 hours | (n1a) | fixtures for each refusal; the script's fixtures still pass |
 | (n1c) | `FONTS_DIR` search path, the loaded table built at start up (checksum first, local unavailability for a failing copy or a date outside the window), and the budget and family report against each installed theme | about 1.5 hours | (n1a), (n1b), (b) | start up tests: a bad copy is unavailable on that node only and writes nothing; the report counts the theme's code face |
-| (n2a) | `fonts_extra` key and its write checks (installed, offer check against blog hosts and `starts_on`, at most 4, administrator only), the same check on adding a custom domain | about 1.5 hours | (n1c) | write checks, including an offer before `starts_on` and a refused custom domain |
+| (n2a) | `fonts_extra` key and its write checks (installed, offer check against site hosts and `starts_on`, at most 4, administrator only), the same check on adding a custom domain | about 1.5 hours | (n1c) | write checks, including an offer before `starts_on` and a refused custom domain |
 | (n2b) | Validation of `font_heading` and `font_body` against theme plus offered fonts, the budget (every distinct file, code face included) and family counts with site fonts, the compiler's rules for a site face | about 1.5 hours | (n2a) | validation and compile tests, a stylesheet test with a site face, the injection property test extended to family names |
 | (n3) | Serving: `/_fonts/` route, start, expiry and host checks, headers (`private`), preload; removal fallback on read, including the second check of the effective pair, and cache invalidation | about 1.5 hours | (n1c), (n2b) | route tests: offered host 200, other host 404, wrong hash 404, licence host mismatch 404, before `starts_on` 404; a test that warms the font route and the stylesheet cache, then withdraws or expires the font without a restart and sees 404, a stylesheet and preload without it, and the fallback pair, including a pair that fails the check once the default replaces the withdrawn font |
 | (n4a) | Operator CLI: `trovato font install` (also records the document checksum), `list`, `offer`, `withdraw`; `offer` refuses a font missing from the loaded table of the node it runs on | about 1.5 hours | (n1c) to (n3) | integration tests per subcommand |
@@ -1196,9 +1196,9 @@ while BG27kb is still in progress; (n5) is the only part that waits on it.
 - A child inherits its base's options, defaults and palettes, and may add
   palettes, narrow options, and change defaults. It may not add options the
   kernel schema does not have.
-- A child theme is deployed by the network operator and offered to one blog
-  through that blog's `themes_extra`. Part (o) adds the other child: a
-  blog's own site theme, stored in the database as revisions, never in
+- A child theme is deployed by the network operator and offered to one site
+  through that site's `themes_extra`. Part (o) adds the other child: a
+  site's own theme, stored in the database as revisions, never in
   `themes/`. Both are one folder format, so either can be promoted to or
   copied from the other ("The site theme (part (o))").
 
@@ -1218,9 +1218,9 @@ themes/kernelnews/
 ```toml
 name = "Kernel news"
 description = "The archive's own masthead over Cronaca."
-for = "One blog: the kernel news archive"
+for = "One site: the kernel news archive"
 base = "cronaca"
-extra_only = true                # offered only through a blog's themes_extra
+extra_only = true                # offered only through a site's themes_extra
 
 [options]
 sidebar = ["left"]              # narrowed to the archive's layout
@@ -1242,8 +1242,8 @@ on a light page; here it is a pale green band in light mode and a deep green
 one in dark mode, because every surface shares its mode's polarity, and the
 wordmark ships in a light and a dark version; everything else (lists, code,
 quoted mail, diffs, comments, dark mode, fonts) is Cronaca's. The operator
-installs the directory and sets the blog's `themes_extra` to
-`["kernelnews"]`; the blog's owner then sees it beside the offered themes.
+installs the directory and sets the site's `themes_extra` to
+`["kernelnews"]`; the site's owner then sees it beside the offered themes.
 The archive gets kernel fixes to Cronaca for free, because it copies no
 template but the masthead.
 
@@ -1251,7 +1251,7 @@ template but the masthead.
 
 - Every page has a skip link (already in `base.html`), landmarks (`header`,
   `nav` with a label, `main`, `footer`; `aside` for a sidebar) and a single
-  `h1`: the post title on a post, the blog name on the front page, the
+  `h1`: the post title on a post, the site name on the front page, the
   page's title elsewhere.
 - **Comment threads become nested lists** (built in part (f), in the kernel
   `comments.html`, because its CI job checks them on every theme; the
@@ -1275,7 +1275,7 @@ template but the masthead.
   the same text as the alt is a test failure). A grid link's accessible name
   is the post or photo title (the image inside it has `alt=""` only when the
   title is the link text beside it).
-- `<html lang>` and `dir` come from the blog's language setting (already
+- `<html lang>` and `dir` come from the site's language setting (already
   `active_language` and `text_direction`); layouts use logical properties
   (`margin-inline-start`, `padding-block`, `inset-inline-end`), so right to
   left works without a second sheet.
@@ -1300,7 +1300,7 @@ and "Customise" and "Use this theme" buttons.
   same origin frame of the preview route, stacked under the controls on a
   phone, with a "Phone", "Desktop" and "Dark" toggle (phone narrows the frame
   to 390 CSS pixels; dark sets `data-scheme` in the frame; "Dark" starts pressed when the
-  blog's `scheme` is `dark`, and unpressed means `light`).
+  site's `scheme` is `dark`, and unpressed means `light`).
 - Controls in four groups: **Colours** (palette, accent, scheme),
   **Type** (heading font, body font, text size), **Layout** (post list,
   sidebar, line length, density), **Header and images** (header style, logo,
@@ -1314,7 +1314,7 @@ and "Customise" and "Use this theme" buttons.
 - Changes preview without saving. "Save", "Discard" and "Reset to theme
   defaults" are always visible (a sticky action bar that sets
   `scroll-padding-bottom`); "Reset to theme defaults" asks for confirmation.
-  When the theme being customised is not the blog's current theme, "Save"
+  When the theme being customised is not the site's current theme, "Save"
   reads "Save and use this theme", beside "Save for later".
 - Text size steps are labelled in words ("Default", "A little larger",
   "Larger", "Larger still", "Very large", "Largest", one per step), never as multipliers.
@@ -1324,7 +1324,7 @@ and "Customise" and "Use this theme" buttons.
   ("Code now uses your device's monospace font, so the page still loads
   only two fonts.").
 - After "Use this theme", the screen opens on Colours, so an owner picks a
-  palette and accent on day one and blogs diverge from the defaults early.
+  palette and accent on day one and sites diverge from the defaults early.
 - The whole screen meets WCAG 2.2 AA and works by keyboard and screen reader.
   A control change announces nothing by itself, except through one
   `role="status"` region, present and empty (never hidden) from page load,
@@ -1332,28 +1332,28 @@ and "Customise" and "Use this theme" buttons.
   adjusted accent, code switched to the system monospace) and the outcome of
   Save, Discard and Reset. "Phone" and "Desktop" are a radio pair; "Dark" is a
   separate toggle button with `aria-pressed`. The preview frame has a title
-  ("Preview of your blog with unsaved changes").
+  ("Preview of your site with unsaved changes").
 
 **The preview (part (l)).**
 
 - `POST /admin/appearance/preview` (owner only, CSRF) validates the unsaved
   settings with the same `ThemeSettings::validate` and the same offered and
-  installed check as a save (so an owner cannot preview another blog's
+  installed check as a save (so an owner cannot preview another site's
   `extra_only` theme), and writes them to the
   owner's **session** under `theme_preview.<tenant>`; nothing else stores them.
-- `GET /_theme/preview` (owner only, the session's blog must be the host's
-  blog) renders the blog's front page, or `?path=` a same blog content path
+- `GET /_theme/preview` (owner only, the session's site must be the host's
+  site) renders the site's front page, or `?path=` a same site content path
   (exactly one leading `/`; refused if it starts with `//` or `/\`, holds a
   `?`, `#`, a `..` segment or a control character, is reserved by
   `services/reserved_path.rs` after stripping a language prefix, or starts
   with `/_theme`), resolved through the alias table to an item, category term
   or gather page and rendered by the front end page builder only, never
   dispatched to another handler, and only when the item, term or gather page belongs
-  to the host's blog and passes the owner's own `view` access check. So the
+  to the host's site and passes the owner's own `view` access check. So the
   frame override never wraps an account or admin page. While rendering a
   preview, the page builder writes every link to a path this route would
   accept as `/_theme/preview?path=<that path>`, so the owner clicks through
-  their own blog inside the frame; every other link (account, admin, another
+  their own site inside the frame; every other link (account, admin, another
   host, off site) keeps its text and styling but loses its `href`, so no click
   in the frame lands on a page that refuses framing. Pages it does render
   may hold forms (comments, search), so the customise screen's frame is
@@ -1394,14 +1394,14 @@ and "Customise" and "Use this theme" buttons.
 
 ### The site theme (part (o))
 
-Parts (a) to (n) keep a blog's look as settings in `site_config` and offer
-themes an operator deploys. Part (o) widens that to one rule: **every blog owns
+Parts (a) to (n) keep a site's look as settings in `site_config` and offer
+themes an operator deploys. Part (o) widens that to one rule: **every site owns
 exactly one theme, its site theme, and that theme is the one source of truth
-for the blog's look.** The customise screen's controls are an editor for it.
-Nothing about a blog's look lives anywhere else.
+for the site's look.** The customise screen's controls are an editor for it.
+Nothing about a site's look lives anywhere else.
 
 **What it is.** A site theme is created the first time anything about the
-blog's look is saved. It is a child of the base theme the owner picked
+site's look is saved. It is a child of the base theme the owner picked
 ("Inheritance"), and holds the same folder a deployed theme holds. **Depth.** The site theme is
 one layer above the chain it extends and is not a deployed theme, so it is not
 counted by `MAX_DEPTH`: the chosen base keeps the existing cap (an offered
@@ -1424,7 +1424,7 @@ templates/                  overrides of templates the base or kernel offers
 The settings the controls write (palette, accent, fonts, sizes, layout, scheme)
 are the `[defaults]` of the site theme, not a second store beside it. The
 logo, dark logo, header image and favicon are **media references** in
-`theme.toml` (the file id, checked as in part (j): same blog, allowed type,
+`theme.toml` (the file id, checked as in part (j): same site, allowed type,
 size caps, not deleted), never copied into the folder, so a replaced image is
 one change and the export (below) can carry the file by id. **Retained media.**
 Part (j)'s rule that a replaced image is deleted when nothing references it
@@ -1436,29 +1436,29 @@ live revision only; the owner and administrators see it in the editor). A test
 replaces a logo, restores and exports the earlier revision, and checks the
 old file is not publicly served while inactive.
 
-**Where it lives.** In the database, scoped to the blog (`tenant_id`), never
-under the install's `themes/` directory, so every node serves it, a blog move
-(BG57 in [hosted-tenancy.md](hosted-tenancy.md)) carries it as blog rows, and
+**Where it lives.** In the database, scoped to the site (`tenant_id`), never
+under the install's `themes/` directory, so every node serves it, a site move
+(BG57 in [hosted-tenancy.md](hosted-tenancy.md)) carries it as site rows, and
 the operator's file shipping is not involved. Two tables, created by one
 migration in part (o1), expand only:
 
-- `site_theme_revision`: `id`, `tenant_id`, `revision` (a per blog counter),
+- `site_theme_revision`: `id`, `tenant_id`, `revision` (a per site counter),
   `author_id`, `created` (a timestamp), `note` (one line, at most 200
   characters), `base_theme` and `base_version`, `files` (JSONB: path to
   content, text files inline; images are media references, never bytes), and
   `sha256` (the hash of the canonical `files` value). A row is **immutable**:
   nothing updates it (a trigger refuses), and only retention (below) or the
-  blog's own removal deletes it. Every save
+  site's own removal deletes it. Every save
   writes a full new row, never a delta, so any revision is complete on its own.
-- `site_theme_live`: one row per blog, `tenant_id`, `revision`, and
+- `site_theme_live`: one row per site, `tenant_id`, `revision`, and
   `settings_rev` as part (b) uses it. The live revision is a **pointer**;
   publishing, restoring and undoing move the pointer, with a compare and swap
   on the revision the editor started from.
 
-The two tables are listed in the BG57 inventory as blog tables
+The two tables are listed in the BG57 inventory as site tables
 (`tenant_id`, "Export by `tenant_id`"). **Retention** is one rule, applied inside
 the save's own transaction (not deferred to cron, so no growth between runs):
-keep the newest 200 revisions and at most 16 MB of `files` per blog, whichever
+keep the newest 200 revisions and at most 16 MB of `files` per site, whichever
 is fewer; delete the oldest first; never the live one. A restore writes a full
 new revision, so its target needs no protection and nothing is exempt. A
 test saves and restores more than 200 distinct revisions and asserts the row
@@ -1468,22 +1468,22 @@ count and byte total stay within both limits.
 kernel validates the revision, compiles the settings to the token sheet and
 appends the owner's `site.css` after it, hashes the result, and stores the hash
 beside the live pointer (`theme_css.<machine name>`, part (c)'s key, now keyed
-by revision). `/_theme/{sha256}.css` serves it from the blog's own host with
+by revision). `/_theme/{sha256}.css` serves it from the site's own host with
 the part (c) cache and headers, so a revision is cached by its hash and a
 restore to an old revision is served from cache again. Templates compile into
-the blog's template set at save and are cached by `(tenant_id, revision hash)`;
-a blog with no site theme reads the schema defaults exactly as today. The
+the site's template set at save and are cached by `(tenant_id, revision hash)`;
+a site with no site theme reads the schema defaults exactly as today. The
 theme map (part (b)) carries the live revision number, so rendering a page reads
 no extra row. A revision is cached on every node by hash, so nodes agree
-without a restart. **Invalidation is bounded to the blog.** The theme map
+without a restart. **Invalidation is bounded to the site.** The theme map
 holds only the small live pointer (revision number, hash, base theme), never
 revision contents, which load on demand by hash. A pointer move does not use
-the whole map rebuild of part (b): it publishes the blog's `tenant_id` on the
+the whole map rebuild of part (b): it publishes the site's `tenant_id` on the
 existing invalidation channel and each node reloads that one
 `site_theme_live` row and swaps one map entry, under the same lock but for one
-entry. This adds no per blog generation (the whole kind generation of
+entry. This adds no per site generation (the whole kind generation of
 hosted-tenancy.md is untouched, and still serves operator and network key
-writes). Part (o1)'s gate includes a measurement at 10,000 configured blogs
+writes). Part (o1)'s gate includes a measurement at 10,000 configured sites
 of the lock time of one pointer move; a design that needs the full rebuild
 for it is not accepted.
 
@@ -1497,7 +1497,7 @@ exactly. A test saves different settings under two bases, migrates, switches
 away and back, and compares.
 
 **Migration of what exists, and the rolling upgrade.** On the first read after
-part (o1) ships, a blog with `theme_settings.<machine name>` rows gets a site
+part (o1) ships, a site with `theme_settings.<machine name>` rows gets a site
 theme whose first revision is built from them: the `theme_default` theme is
 the base and its row the `[defaults]`, every other theme's row a
 `[kept.<machine name>]` table (note: "Imported from your earlier settings").
@@ -1525,20 +1525,20 @@ through the controls needs **no new permission**: whatever permission takes the
 customise screen (part (k)) takes these.
 
 > **Fact checked against `main`.** The permission `administer themes` is in
-> `NETWORK_ONLY_PERMISSIONS` (`models/role.rs`), so a blog role cannot hold it
-> (`blog_roles.rs` refuses it), and `admin_appearance.rs` takes it for the
+> `NETWORK_ONLY_PERMISSIONS` (`models/role.rs`), so a site role cannot hold it
+> (`site_roles.rs` refuses it), and `admin_appearance.rs` takes it for the
 > network's theme choice. The customise screen (BG27ka) therefore needs a
-> permission a blog role can hold; that part's design names it, and part (o)
+> permission a site role can hold; that part's design names it, and part (o)
 > reuses whatever it names. Part (o) adds only the two below, and neither is
 > network only.
 
-**Two permissions.** Per blog role, through the existing permission system
-(`role_permissions`, the blog roles screen, `blog_roles.rs`):
+**Two permissions.** Per site role, through the existing permission system
+(`role_permissions`, the site roles screen, `site_roles.rs`):
 
 | Permission | Allows | Held by default |
 |---|---|---|
-| `edit site theme css` | Write, save and restore the owner's `site.css` | the blog `owner` role (added to `OWNER_PERMISSIONS`, and to existing blogs' owners by migration, as earlier parts did) |
-| `edit site theme templates` | Write, save and restore template overrides | **nobody**: an operator or network administrator grants it to a role on a blog (or to the network's roles that reach blogs) |
+| `edit site theme css` | Write, save and restore the owner's `site.css` | the site `owner` role (added to `OWNER_PERMISSIONS`, and to existing sites' owners by migration, as earlier parts did) |
+| `edit site theme templates` | Write, save and restore template overrides | **nobody**: an operator or network administrator grants it to a role on a site (or to the network's roles that reach sites) |
 
 Every install sets these as it sees fit: a hosted network may grant the first
 to nobody and the second to a paid plan's owners; a single site may grant both.
@@ -1550,11 +1550,11 @@ the seeded defaults.
 
 **Owner CSS rules.**
 
-- Served from the blog's own host only, through the hashed sheet above. The
+- Served from the site's own host only, through the hashed sheet above. The
   content security policy stays as it is: no third party host is added, so `url()` to another host and
   `@import` from another host fail in the browser. They are also refused on
   save, with the line and the URL named, so the owner learns why. `@import` of
-  the blog's own stylesheets and `url()` of the blog's own media are allowed. The off host
+  the site's own stylesheets and `url()` of the site's own media are allowed. The off host
   check runs on parsed tokens, so CSS escapes, `image-set()`, `@font-face src`
   and protocol relative `//host` are caught; the policy is the backstop.
 - Size limit: 64 KB per file and 128 KB per theme (CSS plus templates),
@@ -1576,8 +1576,8 @@ the seeded defaults.
   checks it ran. Jeremy ruled that owners may break their own look; a
   warning is saved with the revision and shown again on the history list, and
   Save still succeeds.
-- **Safe mode.** `?theme_safe=1` on any page of the blog, honoured only for a
-  signed in user who holds a theme permission on that blog (checked
+- **Safe mode.** `?theme_safe=1` on any page of the site, honoured only for a
+  signed in user who holds a theme permission on that site (checked
   server side; anyone else gets the normal page), renders the base theme with
   the owner's `[defaults]` but without the owner's CSS and templates, with
   `Cache-Control: no-store, private` and a visible banner with a link back.
@@ -1598,17 +1598,17 @@ the seeded defaults.
   and any `safe` filter or `safe` test in an owner template, are refused on
   save (the kernel's own `| safe` rule, "SAFE" comments, stays for kernel
   templates). The kernel's own sanitised values arrive already marked.
-- **No `include`, `import` or `extends` outside the blog's own theme chain**
+- **No `include`, `import` or `extends` outside the site's own theme chain**
   (site theme, then its base chain, then stock), resolved by registry name,
-  never by path; `..`, absolute paths and any other blog's names are refused.
-- **No access to other blogs' data.** The render context is exactly the one
+  never by path; `..`, absolute paths and any other site's names are refused.
+- **No access to other sites' data.** The render context is exactly the one
   the kernel passes to the template today; part (o) adds no variable, no
   function, no filter, and a template cannot call a function that takes a
   tenant argument. Template functions that reach the database are the
-  kernel's existing ones, which already resolve against the request's blog,
-  and a two blog test gives each blog a distinct template marker and distinct
+  kernel's existing ones, which already resolve against the request's site,
+  and a two site test gives each site a distinct template marker and distinct
   data sentinels, requests both hosts in both directions, also after the
-  caches are warm, and asserts that neither the other blog's marker nor its
+  caches are warm, and asserts that neither the other site's marker nor its
   data ever appears.
 - **Limits Tera can enforce.** Tera renders synchronously and cannot be
   interrupted, so the time limit is a **static work bound** checked on save
@@ -1677,7 +1677,7 @@ markup the sheet never mentions. Defaults the
 new base cannot hold fall back to its own, named in one sentence each.
 
 **Export and import.** The site theme exports as **one archive** (a `.zip`,
-built by `trovato theme export <blog>` and the editor's "Download my theme"
+built by `trovato theme export <site>` and the editor's "Download my theme"
 button): the theme folder as it is, plus `manifest.json` naming the base theme
 and its version (`base_theme`, `base_version`, the kernel version, the revision
 number and hash), and the media it references **exported by id and file**
@@ -1688,8 +1688,8 @@ manifest). The CSS and images are plain files a person can reuse anywhere
 files they are. The export is built from the live revision (or a chosen one);
 the export of a revision with warnings carries them in the manifest.
 
-Import (`trovato theme import <blog> <archive>` and "Upload a theme") onto any
-Trovato install creates the blog's theme as a **new revision** (note "Imported
+Import (`trovato theme import <site> <archive>` and "Upload a theme") onto any
+Trovato install creates the site's theme as a **new revision** (note "Imported
 from <archive name>", the manifest's revision named), validated by the same code
 as a save, so an archive from another install cannot skip a check. It **refuses,
 with the reason**, what the target lacks: a base theme that is not installed
@@ -1707,13 +1707,13 @@ templates cannot remove existing overrides unless the importer may edit them.
 
 **Operator themes and promotion.** Operator deployed child themes
 (`themes_extra`, part (b), the "Inheritance" section) stay for themes an
-operator offers to several blogs. They **become the same folder format** as a
+operator offers to several sites. They **become the same folder format** as a
 site theme (`theme.toml`, `static/`, `templates/`), so an owner's theme can be
-**promoted** to an offered one (`trovato theme promote <blog> <machine name>`
+**promoted** to an offered one (`trovato theme promote <site> <machine name>`
 writes the revision as a folder under `THEMES_DIR` and the operator offers it)
-and an offered one can be **copied back** into a blog as its site theme (a new
+and an offered one can be **copied back** into a site as its site theme (a new
 revision). Promotion is an operator action on the operator's disk and review;
-a blog's own revisions never write there.
+a site's own revisions never write there.
 
 **Limits.** One place, one constant each, tested:
 
@@ -1722,22 +1722,22 @@ a blog's own revisions never write there.
 | CSS per file | 64 KB |
 | Theme total (CSS plus templates) | 128 KB |
 | Template overrides per theme | 40 |
-| Revisions kept per blog | 200 |
+| Revisions kept per site | 200 |
 | Archive | 10 MB compressed and 40 MB unpacked (counted while reading, so a bomb stops early), 500 entries, media within part (j)'s caps |
 | Output per template, `range()` bound, `for` nesting, `if` and `macro` nesting | 1 MB, 1,000, 2, 8 |
 | Revision note | 200 characters |
 
-**Safety, summed.** A blog's CSS and templates reach only its own host's pages
-and render context. Nothing in the site theme can name another blog's data, add
+**Safety, summed.** A site's CSS and templates reach only its own host's pages
+and render context. Nothing in the site theme can name another site's data, add
 a script (a `<script>` element, an `on…` attribute, a `javascript:` URL, a `<form>` whose `action`, or a
-control whose `formaction`, is not a literal path on the blog's own host (any
+control whose `formaction`, is not a literal path on the site's own host (any
 Tera expression in either attribute is refused), `<base>`, `<meta http-equiv>`, `<iframe>`,
 `<object>` or `<embed>` in an override is refused on save, because the
 content security policy does not cover `form-action` or `base-uri`; the
 sandbox suite pins each), or
 load a third party resource. The same checks run on the HTML rendered from
 the demo content (part (f)) at save, so markup assembled through expressions
-and includes is checked as output, not only as source. For a blog with a live
+and includes is checked as output, not only as source. For a site with a live
 override, (o3) adds `form-action 'self'` and `base-uri 'self'` to the content
 security policy of its public pages, so the browser enforces what the check
 claims; a header test pins it, and a browser level test (where the repository's
@@ -1750,11 +1750,11 @@ extended to the site theme's `site.css` (a hostile value never reaches
 the token sheet, and owner CSS is appended after it, never inside it); CSS
 parser refusal fixtures (syntax error, off host `url()`, `@import`, a very long
 line); a Tera sandbox suite (`get_env`, `autoescape`, `safe`, escape out of the chain, a
-tenant leak between two blogs, an oversize output, a huge `range()`, a compile failure); the
+tenant leak between two sites, an oversize output, a huge `range()`, a compile failure); the
 permission matrix (no permission, CSS only, template only, both, a network
 administrator); a revision immutability test (no code path updates a row; a
 trigger refuses it in the migration); the concurrent save test; the restore
-test; export, then import onto a second `TestApp` blog, then equal compiled
+test; export, then import onto a second `TestApp` site, then equal compiled
 sheets, also after switching bases so inactive overrides round trip; and an accessibility test that every new screen meets the rules of
 "Picking and customising" and that every warning names its pair and its
 location.
@@ -1763,9 +1763,9 @@ location.
 
 | Part | Builds | Size | Waits on | Gate |
 |---|---|---|---|---|
-| (o1) = BG90b | The store: the two tables, the revision model, the live pointer, reading and compiling through part (c), the controls (part (k), (l)) writing into it, the first read migration of existing settings with per theme kept settings and the legacy row sync, the bounded pointer invalidation, the BG57 inventory rows, the media references of part (j) | about 2 hours | (k), (l), (j); BG27ka (the customise screen, for the controls to write through) | store and compile tests, the revision immutability test, the first read migration test, the mixed version test, the retention test over 200 restores, the 10,000 blog pointer move measurement, the retained media test, a blog move test that carries the theme, the part (c) injection test unchanged |
+| (o1) = BG90b | The store: the two tables, the revision model, the live pointer, reading and compiling through part (c), the controls (part (k), (l)) writing into it, the first read migration of existing settings with per theme kept settings and the legacy row sync, the bounded pointer invalidation, the BG57 inventory rows, the media references of part (j) | about 2 hours | (k), (l), (j); BG27ka (the customise screen, for the controls to write through) | store and compile tests, the revision immutability test, the first read migration test, the mixed version test, the retention test over 200 restores, the 10,000 site pointer move measurement, the retained media test, a site move test that carries the theme, the part (c) injection test unchanged |
 | (o2) = BG90c | The CSS editor: `edit site theme css`, the general CSS parser (a crate, never panicking) and parse on save, the off host refusals, limits, contrast and colour vision warnings, safe mode, history list with diffs, restore, the concurrent save refusal | about 2 hours | (o1); BG27ka | the parser fixtures, the permission matrix for CSS, the warnings test naming the pair, the safe mode test, the concurrency test, keyboard and screen reader checks of the editor |
-| (o3) = BG90d | Template overrides: `edit site theme templates` (nobody by default), the Tera sandbox rules with the static work bound, watchdog and breaker, the form and CSP checks, the whole difference authorization, render limits with the base template fallback and notice, compile on save, the base switch listing | about 2 hours | (o1), (o2); BG27ka | the sandbox suite, the cross blog leak test, the limits tests (output cap, `range()` bound, nested silent loops, nesting), the permission matrix for templates, the notice's `role="status"` check |
+| (o3) = BG90d | Template overrides: `edit site theme templates` (nobody by default), the Tera sandbox rules with the static work bound, watchdog and breaker, the form and CSP checks, the whole difference authorization, render limits with the base template fallback and notice, compile on save, the base switch listing | about 2 hours | (o1), (o2); BG27ka | the sandbox suite, the cross site leak test, the limits tests (output cap, `range()` bound, nested silent loops, nesting), the permission matrix for templates, the notice's `role="status"` check |
 | (o4) = BG90e | Export and import: the archive, the manifest, `trovato theme export` and `import`, promotion to and from `themes_extra` folders, the refusals | about 2 hours | (o1); (o2), (o3) for their file kinds | the archive round trip test, a refusal fixture for each item of the import list, an archive with a zip slip, an import onto an install without the base theme, the promotion round trip |
 
 BG27ka is the customise screen: (o2) and (o3) need it for their editors to sit
@@ -1786,7 +1786,7 @@ CLI subcommands, which is addition.
 - A settings vocabulary per theme (every theme reads one kernel schema).
 - Gradients, shadows or animation as owner settings.
 - Owner font upload (see Site fonts for the position). A font outside the
-  bundled set reaches a blog only by operator install.
+  bundled set reaches a site only by operator install.
 - A WYSIWYG page designer.
 - Hashed renamed static files (the manifest scheme in `static_files.rs`
   stays unused; a query version is enough and never 404s).
@@ -1855,7 +1855,7 @@ sail: steady progress against the wind.
   link (a plain link to the place on an OpenStreetMap URL, built from a
   validated latitude/longitude field, never an embedded map, so no third
   party request) under the title.
-- **Header styles:** `plain` (blog name and navigation on the page colour),
+- **Header styles:** `plain` (site name and navigation on the page colour),
   `photo` (header image *above* the name, full width, name and navigation on
   the solid header surface below it).
 - **Palettes:**
@@ -2003,7 +2003,7 @@ sail: steady progress against the wind.
   or both to bundled families; the two family cap applies as in every theme.
 - **Post list `titles` (default):** date and title, one line each, nothing
   else. Also offered: `full`.
-- **Front page signature, titles grouped by year:** the blog name, its
+- **Front page signature, titles grouped by year:** the site name, its
   slogan in muted text, then every post title under a year heading (`h2`),
   paged by count (30 titles a page), the year headings kept across pages.
 - **Posts:** one column at the `line_length` measure (default `medium`), title, date, body. Headings in
@@ -2023,7 +2023,7 @@ sail: steady progress against the wind.
     `oklch(0.20 0.03 260)`, text `oklch(0.92 0.015 250)`, accent
     `oklch(0.80 0.08 280)`.
 - **Budget:** under 25 KB total transfer for a post with no images (HTML,
-  `base.css`, theme sheet and blog sheet gzipped), checked in part (f).
+  `base.css`, theme sheet and site sheet gzipped), checked in part (f).
 
 ### Rivista: a magazine front page
 
@@ -2090,7 +2090,7 @@ hierarchy.*
   would leave the link nameless.) Tiles have a fixed 3:2 aspect ratio with
   `object-fit: cover` so the grid never shifts as images load; the post page
   shows the whole photo. Also offered: `full`.
-- **Front page signature, the edge to edge grid:** the blog name small in
+- **Front page signature, the edge to edge grid:** the site name small in
   the header, then the grid and nothing else above the fold.
 - **Posts:** the photo first, as wide as the viewport allows within its
   aspect ratio (no crop) and at most 90vh tall, caption and text below at the `line_length` measure
@@ -2145,14 +2145,14 @@ read in order, code first, news.* A manuale is a handbook.
   offered: `dense`, `titles`. No other theme defaults to `cards`.
 - **Front page signature, the project landing:** in order, each block left
   out when its source is empty, never an empty box:
-  1. the blog's name large (`h1`) with its slogan under it;
-  2. the first two links of the blog's main menu as buttons, the first
+  1. the site's name large (`h1`) with its slogan under it;
+  2. the first two links of the site's main menu as buttons, the first
      filled with the accent (`--on-accent` text) and the second outlined in
      the accent, side by side and wrapping onto two rows when they do not
      fit; one link gives one button;
   3. a "Documentation" grid (`h2`, then a list of cards in
      `repeat(auto-fill, minmax(min(100%, 16rem), 1fr))`): one card per top
-     level entry of the blog's `docs` menu, its title as the link and the
+     level entry of the site's `docs` menu, its title as the link and the
      linked item's summary under it (no summary, no line);
   4. the latest posts (`h2` "News") in the chosen `post_list`, paged.
 - **Docs pages** (an item the `docs` menu links to, however the reader
@@ -2239,23 +2239,23 @@ assertion is shown failing in the pull request, then restored).
 | Part | Guard (broken on purpose once) |
 |---|---|
 | (b) | A value outside bounds is refused on write; a stored out of bounds value reads as the default (validation on read). An unknown key in the settings JSON is refused on write; on read it is ignored and logged once. |
-| (b) | A blog with no `theme_settings.*` row renders the theme's defaults even when the default tenant has a row (no default tenant fallback). |
+| (b) | A site with no `theme_settings.*` row renders the theme's defaults even when the default tenant has a row (no default tenant fallback). |
 | (b) | `theme_default` outside `themes_offered` plus `themes_extra` is refused on write and rendered as `theme_network_default` on read; an uninstalled theme likewise. |
-| (b) | `themes_extra` written by a blog role is refused (the key is outside the blog role allowlist constant); written by a network administrator, accepted. |
-| (b) | An `extra_only` theme is refused on write and never listed for a blog whose `themes_extra` does not name it, with `themes_offered` missing. |
+| (b) | `themes_extra` written by a site role is refused (the key is outside the site role allowlist constant); written by a network administrator, accepted. |
+| (b) | An `extra_only` theme is refused on write and never listed for a site whose `themes_extra` does not name it, with `themes_offered` missing. |
 | (b) | `base` cycle refused; depth over 3 refused; unknown base refuses the child; `base = "../x"` refused without a path join. |
-| (b) | Blog isolation: blog A's settings never render on blog B, by host, in one process, through the per tenant theme map, run with the page and edge caches on. Part (b) does not wait for hosted tenancy's cache work: any in-process page or render cache a themed page passes through is keyed by tenant id (part (b) adds the tenant to the key where it is missing), and when `TENANT_RESOLUTION_METHOD=header` the edge cache layer adds `Vary` on the tenant header, so a cache hit never serves one blog's theme on another's request. |
-| (b) | A blog's save bumps the whole kind `Themes` generation: another server renders it without a restart (it rebuilds its whole map from the theme keys); withdrawing `theme_network_default` from `themes_offered` renders `stock` on every blog that relied on it. |
+| (b) | Site isolation: site A's settings never render on site B, by host, in one process, through the per tenant theme map, run with the page and edge caches on. Part (b) does not wait for hosted tenancy's cache work: any in-process page or render cache a themed page passes through is keyed by tenant id (part (b) adds the tenant to the key where it is missing), and when `TENANT_RESOLUTION_METHOD=header` the edge cache layer adds `Vary` on the tenant header, so a cache hit never serves one site's theme on another's request. |
+| (b) | A site's save bumps the whole kind `Themes` generation: another server renders it without a restart (it rebuilds its whole map from the theme keys); withdrawing `theme_network_default` from `themes_offered` renders `stock` on every site that relied on it. |
 | (c) | CSS injection property test (above); HTML injection through alt text renders escaped. |
-| (c) | Stylesheet cache key: a request for blog B's hash on blog A's host gets A's sheet with `private, max-age=300` and inserts nothing; a malformed hash is 404; no response on the route sets a cookie; a stale hash after a kernel change is never `immutable`. |
+| (c) | Stylesheet cache key: a request for site B's hash on site A's host gets A's sheet with `private, max-age=300` and inserts nothing; a malformed hash is 404; no response on the route sets a cookie; a stale hash after a kernel change is never `immutable`. |
 | (d) | Accent adjustment: for 24 hue inputs and every palette, the adjusted accent meets 4.5:1 and 3:1 against every surface in both modes; a deliberately unreachable input falls back to the palette accent. |
 | (d) | Colour vision (Machado 2009, severity 1.0, linear RGB, plus Brettel 1997 tritanopia and achromatopsia) and the dark mode floors (L ≥ 0.18, text L ≤ 0.95, 7:1 to 15:1, APCA Lc ≥ 75). |
 | (d) | The reader control: no flash of the wrong scheme (with a stored choice the first paint already has that `data-scheme`; with none, no attribute and the owner's or device scheme), and with scripts off the control stays hidden. |
-| (d) | Owner scheme against reader choice (none stored, light, dark, device) and device mode (3 × 4 × 2): "Device" follows the device even on a blog fixed to the other mode, and with none stored the page follows the owner's setting; every colour property `base.css` reads (every `var(--x)` except `--radius*`, `--shadow*`, `--transition*`) is set by every palette in both modes, and every pair it draws meets its threshold. |
+| (d) | Owner scheme against reader choice (none stored, light, dark, device) and device mode (3 × 4 × 2): "Device" follows the device even on a site fixed to the other mode, and with none stored the page follows the owner's setting; every colour property `base.css` reads (every `var(--x)` except `--radius*`, `--shadow*`, `--transition*`) is set by every palette in both modes, and every pair it draws meets its threshold. |
 | (e) | The licence check script fails on each fixture; the two family cap is refused on write. |
 | (e) | `static/fonts/metrics.toml` matches the font files it describes (the test recomputes the overrides from each file). |
-| (j) | Upload ownership: before BG4e merges, an upload setting written on any blog but the default tenant's is refused; a deleted file, an SVG, an oversized image and another user's unattached upload are each refused; once BG4e merges, a file id from another blog (by id guess or by replay) is refused, added in part (j) then; a dark mode without a dark logo renders the name as text. |
-| (j) | Serving: an unreferenced `Permanent` file stays 404 to anonymous; the current logo is 200 on its own blog's host and 404 on another blog's host; a replaced logo stops being served. |
+| (j) | Upload ownership: before BG4e merges, an upload setting written on any site but the default tenant's is refused; a deleted file, an SVG, an oversized image and another user's unattached upload are each refused; once BG4e merges, a file id from another site (by id guess or by replay) is refused, added in part (j) then; a dark mode without a dark logo renders the name as text. |
+| (j) | Serving: an unreferenced `Permanent` file stays 404 to anonymous; the current logo is 200 on its own site's host and 404 on another site's host; a replaced logo stops being served. |
 | (k) | The customise screen: every control reachable and operable by keyboard, no control change announces anything except through the one status region, which speaks only for an adjusted accent, a code font switch, and Save, Discard or Reset, axe clean. |
 | (l) | The frame override stays on one route; the preview stylesheet is never public (anonymous gets 403), never cached (`no-store`), never in the memory cache. |
 | (l) | `?path=/user/tokens`, `/admin`, `//x` and `/_theme/preview.css` are each refused by the preview route. |
@@ -2283,24 +2283,24 @@ with the demo content, for every theme, every palette, light and dark:
   no overlap and no clipped text.
 
 **Performance budget (part (f)):** per theme, stylesheets at most 30 KB gzip
-(`base.css`, the theme sheet and the blog sheet together); web fonts at most
+(`base.css`, the theme sheet and the site sheet together); web fonts at most
 120 KB or the declared budget; cumulative layout shift at most 0.01 measured
 normally **and** with every font request delayed 3 seconds (route
-interception), on the front page and a post. The compiled per blog sheet is
+interception), on the front page and a post. The compiled per site sheet is
 at most 4 KB gzip (8 KB raw) and compiles in under 5 ms. The `Theme accessibility` job is
 sharded by theme (seven jobs), each under the existing 30 minute job limit,
 and fails a page that takes over 30 s of checks.
 
 **Demo content (part (f)):** a seed command (`trovato generate --demo
-themes`) with five blogs: three mirroring the reference readers, and two for
-  the themes they do not cover (a photography blog with 24 photo posts in
+themes`) with five sites: three mirroring the reference readers, and two for
+  the themes they do not cover (a photography site with 24 photo posts in
   landscape, portrait and square; a magazine with three authors, four
-  categories and one sticky lead). Each theme's gallery screenshots use the blog its
+  categories and one sticky lead). Each theme's gallery screenshots use the site its
   signature is for. Foglio uses the family journal, which therefore has more
   than 30 posts dated across at least three years. The accessibility pages
-  are that blog's pages plus the kernel news site's code heavy post and the
+  are that site's pages plus the kernel news site's code heavy post and the
   family journal's six deep thread, rendered in the theme under test. The three reference
-  blogs are a log with places,
+  sites are a log with places,
 conditions and wide photos; a family journal with two authors, avatars, long
 stories and a family comment thread six deep; a kernel news site with code,
 quoted mail three levels deep, a diff and a 40 comment thread. Photos are
@@ -2335,13 +2335,13 @@ original or CC0, stored with their source in `assets/demo/SOURCES.md`.
 
 **Facts rechecked on `origin/main` at `d22d9158` (2026-12-03).** Unchanged
 from the list above except: hosted tenancy part 2 (BG4d, PR 429) landed, so
-`crate::tenant_scope` now scopes every `host` mode request to its blog, and
+`crate::tenant_scope` now scopes every `host` mode request to its site, and
 the theme scope layer (`middleware::scope_theme`) runs inside
 `resolve_tenant`, so it reads the request's content scope (`tenant_scope`)
-there: the blog in `host` mode, the default tenant otherwise. It does not
+there: the site in `host` mode, the default tenant otherwise. It does not
 read `TenantContext`, which `header` mode fills from a request header the
-edge cache does not vary on. Blog roles (BG4i) are still not merged, so no route lets a
-blog role write a key; `SiteConfig::get_for_tenant` still falls back to the
+edge cache does not vary on. Site roles (BG4i) are still not merged, so no route lets a
+site role write a key; `SiteConfig::get_for_tenant` still falls back to the
 default tenant; `CacheKind::Themes` already existed and is the one bumped.
 
 - `crates/kernel/src/theme/settings.rs`: the kernel schema. Closed enums for
@@ -2371,11 +2371,11 @@ default tenant; `CacheKind::Themes` already existed and is the one bumped.
   fall back along the chain to stock.
 - `crates/kernel/src/theme/choice.rs`: the per tenant theme map, the three
   step resolution, the whole map rebuild, and `choice::write`, the one write
-  path with every check above (blog role allowlist, network only keys only on
+  path with every check above (site role allowlist, network only keys only on
   the default tenant, `theme_css.*` refused, offered and installed themes,
   `extra_only`, settings validation). `SiteConfig::get_own_for_tenant` and
-  the allowlist constants `BLOG_ROLE_KEYS` and `BLOG_ROLE_KEY_PREFIXES`.
-- The engine's render scope carries the blog the request's content is
+  the allowlist constants `SITE_ROLE_KEYS` and `SITE_ROLE_KEY_PREFIXES`.
+- The engine's render scope carries the site the request's content is
   scoped to (`tenant_scope`, set in `host` mode), or the default tenant; it
   is never taken from the `header` mode tenant header, which the edge cache
   does not vary on. Outside any scope the stock theme renders with stock
@@ -2383,12 +2383,12 @@ default tenant; `CacheKind::Themes` already existed and is the one bumped.
   site config model, a config import), bumps `Themes` as well as
   `SiteConfig`. The password reset and admin
   welcome mails, which are spawned after the response, carry the request's
-  blog into their task.
-- **Not built here:** a per blog theme in `header` mode (a `header` mode
+  site into their task.
+- **Not built here:** a per site theme in `header` mode (a `header` mode
   page renders the default tenant's theme, as its content is the default
   tenant's; no in-process page or render cache exists for a themed page to
   pass through, so none needed a tenant in its key); no route or screen writes a
-  blog's theme keys yet (the customise screen is part (k), blog roles BG4i).
+  site's theme keys yet (the customise screen is part (k), site roles BG4i).
 
 ## Part (c): what this run built
 
@@ -2442,7 +2442,7 @@ uses). Nothing had changed since part (b).
   revision 0, which any later save's revision 1 replaces and no recompile at
   0 can then overwrite. The theme map reads the `theme_css.*` rows in its
   one query, `theme_css.*` is a theme key (a write through any path rebuilds
-  the map), and each blog's entry carries its `SheetRef`: the hash, the
+  the map), and each site's entry carries its `SheetRef`: the hash, the
   revision, and whether the row needs storing. No per tenant generation was
   added.
 - **Changed from the design: which hash the map carries.** The design has
@@ -2456,25 +2456,25 @@ uses). Nothing had changed since part (b).
   sheet. The stored hash alone could not be trusted: an import that wrote
   `theme_css.*` back beside different settings left pages linking, and the
   memory cache serving as `immutable`, the old sheet. It costs one compile,
-  a few microseconds, per blog per map rebuild, and still reads no row per
+  a few microseconds, per site per map rebuild, and still reads no row per
   render. So no page links a hash this binary serves only as `private`, and
   during a hand-over each binary links the hash it serves as `immutable`.
   The repair is requested on the first request for the current sheet
-  whether or not its bytes are already in the memory cache, once per blog
+  whether or not its bytes are already in the memory cache, once per site
   per map (a failed store is tried again by a later request), and a store
   does not rebuild the map, since the map already links the stored hash. A
   linked hash that is not what this binary compiles, which the map no
   longer produces, is served `private` and stores nothing.
 - `crates/kernel/src/theme/sheet.rs`: the memory cache, `(tenant_id,
   sha256)` to bytes, least recently used out past 4,096 entries. Bytes are
-  inserted only under the hash computed from them and their own blog, so an
-  entry never answers for another blog or other bytes, and a save touches
+  inserted only under the hash computed from them and their own site, so an
+  entry never answers for another site or other bytes, and a save touches
   no entry. `answer()` decides the response: the current hash `public,
-  max-age=31536000, immutable`; anything else the blog's current sheet with
+  max-age=31536000, immutable`; anything else the site's current sheet with
   `private, max-age=300`, cached only under its own hash.
 - `crates/kernel/src/routes/theme_sheet.rs`: `GET /_theme/{name}`, mounted
   with the static router, so `main.rs` and the test app both have it. The
-  blog is the request's render scope (its `tenant_scope` in `host` mode, the
+  site is the request's render scope (its `tenant_scope` in `host` mode, the
   default tenant otherwise), the same one `base.html` links for. A name not
   matching `^[0-9a-f]{64}\.css$` is 404; `/_theme/` with no name is the
   trailing slash redirect, never a sheet. The handler never touches the
@@ -2492,19 +2492,19 @@ uses). Nothing had changed since part (b).
 - `templates/base.html`: after `base.css` (and `theme.css` for the stock
   theme, now with `?v={{ asset_version() }}`), `theme_stylesheets()` links
   each theme's own `static/css/<machine name>.css` along the `base` chain,
-  farthest base first, where the file exists; then `blog_stylesheet()` links
+  farthest base first, where the file exists; then `site_stylesheet()` links
   `/_theme/<sha256>.css`. Both are Tera functions the engine registers:
   `theme_stylesheets()` per theme's template set, computed at start (empty
-  for stock), and `blog_stylesheet()` reading the shared theme map for the
-  render's blog (empty with no blog in scope and on `/admin`). No inline
+  for stock), and `site_stylesheet()` reading the shared theme map for the
+  render's site (empty with no site in scope and on `/admin`). No inline
   style or script was added. A theme that replaces `base.html` links what it
   wants, as before. Since B538 the stock `base.html` links
   `site_stylesheets()` (`theme::engine::site_stylesheets`), by part:
-  `base`, `theme_css` (stock only), `chain` and `blog`, the same URLs in
+  `base`, `theme_css` (stock only), `chain` and `site`, the same URLs in
   the same order and the same bytes around them as before. The page builder
-  canvas links the same sheets as one list for the blog's front end,
+  canvas links the same sheets as one list for the site's front end,
   `canvas_stylesheets()`, with `page-builder.css` after it.
-  `theme_stylesheets()` and `blog_stylesheet()` remain for a theme's own
+  `theme_stylesheets()` and `site_stylesheet()` remain for a theme's own
   `base.html`; the canvas does not follow such a template, only the
   sheets of the theme's chain.
 - `theme_asset(path=…)`: `/static/themes/<machine name>/<path>?v=<hash>`,
@@ -2599,7 +2599,7 @@ manifests do.
   microseconds on average over the 24 hue inputs and the three fixture
   palettes, 369 at the slowest, and 230 when one mode tries every
   lightness and falls back; checking a palette takes about 8. So the
-  second half can call it once per blog per theme map rebuild without a
+  second half can call it once per site per theme map rebuild without a
   cache; nothing calls it yet.
 - **Fixtures.** `bg27b_themes/harbour` declares `bonaccia` (cool, a blue
   accent) and `burrasca` (warm, a brick accent), and `cove` adds `secca`
@@ -2607,7 +2607,7 @@ manifests do.
   those files. Body text APCA Lc on `--page`: 99.4, 99.0, 98.9 in light
   mode and -89.6, -87.6, -89.7 in dark.
 - **Not built here (the second half, BG27db):** compiling the tokens and
-  the adjusted accent into the per blog sheet (the `:root` aliases of the
+  the adjusted accent into the per site sheet (the `:root` aliases of the
   component properties and the scheme blocks), raising `RULE_COUNT` and
   `COMPILER`, the `base.css` replacements (`--control-border`,
   `--button-secondary`, the focus ring, `--gradient-hero`), `scheme.js`,
@@ -2630,10 +2630,10 @@ its `:root`; both are colours a palette must set, so the sheet sets them.
   (`accent::adjust`), `None` for a theme without palettes, whose sheet is
   byte for byte the part (c) sheet (one rule, no colour, whatever scheme or
   accent is stored). The adjustment is most of the cost, so the theme map
-  keeps it (`BlogTheme::palette`): a rebuild (`build_map_reusing`, which
+  keeps it (`SiteTheme::palette`): a rebuild (`build_map_reusing`, which
   every save runs while holding `ThemeEngine::lock_applying`) reuses a
-  blog's from the map before when its palette and accent are unchanged, and
-  blogs with the same theme, palette and accent share one; the sheet route
+  site's from the map before when its palette and accent are unchanged, and
+  sites with the same theme, palette and accent share one; the sheet route
   reuses the map's. Colours are written by `Oklch::css()` with every number
   exact (`format!` on `f64`), so an adjusted accent at 4.5:1 stays on its
   side of the threshold. A token keeps four decimal places when it is read
@@ -2706,7 +2706,7 @@ its `:root`; both are colours a palette must set, so the sheet sets them.
   `BUTTON_SECONDARY_HOVER`, and a compiler test checks they are the fills
   the sheet draws. Simulated colour vision stays a body text rule.
 - **The page.** `site_stylesheets()` carries `scheme`, the owner's scheme
-  when the blog's sheet has scheme blocks, from the theme map (no row, no
+  when the site's sheet has scheme blocks, from the theme map (no row, no
   cache lookup). Only then does `base.html` put `data-scheme-default` on
   `<html>`, load `/static/js/scheme.js?v=…` in `<head>` without `defer`,
   and add the reader control after `{% block footer %}`: a `<fieldset
@@ -2734,12 +2734,12 @@ its `:root`; both are colours a palette must set, so the sheet sets them.
   release, BG27da's figure); the largest fixture sheet is 5,615 bytes raw.
 - **A theme that replaces `base.html`** gets neither its palette nor the
   reader control unless its template does what the kernel's does: read
-  `site_stylesheets()`, link `site.blog` after its own sheet, and with
+  `site_stylesheets()`, link `site.site` after its own sheet, and with
   `site.scheme` set write `data-scheme-default` on `<html>`, load
   `scheme.js` in `<head>` and add the hidden fieldset to the footer. The
   kernel cannot add them to a template it does not render. The `harbour`
   fixture does all of it, and `theme_choice_test` checks that its pages
-  link the blog's sheet and carry the control.
+  link the site's sheet and carry the control.
   `tests/admin-a11y/bg27db-scheme.mjs` checks the same matrix, first paint
   and scripts off in Chromium against a server drawing with the
   `fixtures/bg27db/themes/marina` theme; it is run by hand.
@@ -2848,7 +2848,7 @@ and no stylesheet or template changed.
   only.
 - **Left for BG27eb:** the `@font-face` rules (`font-display: optional`),
   the metric matched fallback faces from `metrics.toml`, the preload of the
-  blog's body roman, `--font-code` for a theme's web code face, and
+  site's body roman, `--font-code` for a theme's web code face, and
   `FontId::stack()` naming the web family first. The overrides measure the
   regular fallback, so a bold heading face (Fraunces SemiBold, Newsreader
   Bold) falling back to Georgia Bold is matched less closely.
@@ -2863,7 +2863,7 @@ what the code does.
   and one `Face` per file, all `&'static str` made by one `face!` macro from
   literals: the `@font-face` rule, the fallback rule, the versioned URL and
   the values a test holds to the files. `compile()` takes the theme's
-  `font_code` as a third argument (`BlogTheme::code` carries it from the
+  `font_code` as a third argument (`SiteTheme::code` carries it from the
   theme's schema), writes the rules, then `:root`. `COMPILER` is 3.
 - **Emitted rules.** For each file the page can use, once each: the heading's
   roman, the body's roman and italic, and the code face's roman when it loads.
@@ -2890,8 +2890,8 @@ what the code does.
   `ui-monospace` stack, and its file is then not in the sheet. Write
   validation (`check_fonts`) already refuses a pair that is itself too many.
 - **Preload**: `site_stylesheets()` carries `font_preload`, from the same map entry as the
-  blog's sheet: the saved body face's roman URL, nothing for a system stack,
-  the stock theme, outside a blog render and in `/admin`. `base.html` writes one
+  site's sheet: the saved body face's roman URL, nothing for a system stack,
+  the stock theme, outside a site render and in `/admin`. `base.html` writes one
   `<link rel="preload" as="font" type="font/woff2" crossorigin>` before
   `base.css` and nothing otherwise, so a page without one has the bytes it
   always had. A theme that overrides `base.html` adds the same line.
@@ -2910,7 +2910,7 @@ what the code does.
   `tests/theme_sheet_test.rs` (the preload and the served file).
   `tests/admin-a11y/bg27eb-fonts.mjs` measures layout shift with every font
   request delayed 3 seconds.
-- **Not changed**: stock and every blog on system stacks, which compile to
+- **Not changed**: stock and every site on system stacks, which compile to
   the same bytes, the customise screen (part (k)), the `Theme accessibility`
   job and the per theme budget (part (f)).
 
@@ -2959,9 +2959,9 @@ kernel stores no image width or height for a file, and no user avatar.
   the 40 CC0 photos beside it (`assets/demo/SOURCES.md`). It shares
   `generate`'s rule (`already_generated`): the same marker in `site_config`
   makes a second run a no op, and any other non empty database is refused.
-  Accounts, blogs, files, posts and comments take ids from their names in
-  the file (SHA-256), dates are written there; the five blogs are made by
-  `create_blog_with_id`, the `create_blog` path with the id given, and
+  Accounts, sites, files, posts and comments take ids from their names in
+  the file (SHA-256), dates are written there; the five sites are made by
+  `create_site_with_id`, the `create_site` path with the id given, and
   `demo.test` as the base domain. Posts are `demo_post`, a network type only
   the seed creates, with
   `field_body`, `field_image`, `field_place`, `field_conditions` (60
@@ -2973,7 +2973,7 @@ kernel stores no image width or height for a file, and no user avatar.
   yet. The Italian and Greek posts add the `it` and `el` languages.
 - **Tests:** the thread structure, heading, Reply name and "In reply to" unit
   test and the phone cap in the depth class test (`theme/engine.rs`); the
-  single comment heading; the seed (`generate_demo_test.rs`: the five blogs
+  single comment heading; the seed (`generate_demo_test.rs`: the five sites
   and what each holds, a second run writing nothing, another database
   refused). `tests/admin-a11y/bg27fa/` (run by hand against a seeded server)
   opens each post checking its title and comment count, matches the six deep

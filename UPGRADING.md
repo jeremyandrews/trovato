@@ -7,61 +7,61 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
-## A blog's own name, slogan, front page and plugin settings (hosted installs)
+## A site's own name, slogan, front page and plugin settings (hosted installs)
 
 **Who this affects:** installs in `host` tenancy mode only. A single site and
 `header` mode are unchanged.
 
-**What changed:** a blog's `/` serves the blog's own `site_front_page`, and
-with none the blog's own promoted items. It no longer tries the network's
-`site_front_page` first, so a blog that showed the network's front page
-(an alias that also exists on the blog) shows its own listing after the
-upgrade. `trovato config import --blog` now stores a blog's `site_name`,
+**What changed:** a site's `/` serves the site's own `site_front_page`, and
+with none the site's own promoted items. It no longer tries the network's
+`site_front_page` first, so a site that showed the network's front page
+(an alias that also exists on the site) shows its own listing after the
+upgrade. `trovato config import --site` now stores a site's `site_name`,
 `site_slogan`, `site_front_page` and the variables of the plugins it runs,
-which it skipped before; mail sent from a blog carries the blog's name.
+which it skipped before; mail sent from a site carries the site's name.
 
-**Check before upgrading:** for each blog, ask a server on the current
-release for the blog's `/`, sending the blog's host name, and compare it
+**Check before upgrading:** for each site, ask a server on the current
+release for the site's `/`, sending the site's host name, and compare it
 with the network's:
 
 ```sh
-curl -s -H 'Host: myblog.example.com' http://127.0.0.1:3000/ | grep -o '<title>[^<]*'
+curl -s -H 'Host: mysite.example.com' http://127.0.0.1:3000/ | grep -o '<title>[^<]*'
 curl -s -H 'Host: trovato.site' http://127.0.0.1:3000/ | grep -o '<title>[^<]*'
 ```
 
 (the server's own address and port; through the proxy,
-`curl -s https://myblog.example.com/` does the same). If a blog shows the
-network's front page and should keep it, give the blog its own
-`site_front_page` with `trovato config import <dir> --blog <machine_name>`
+`curl -s https://mysite.example.com/` does the same). If a site shows the
+network's front page and should keep it, give the site its own
+`site_front_page` with `trovato config import <dir> --site <machine_name>`
 after upgrading.
 
-## Each blog's own anonymous and authenticated roles (hosted installs)
+## Each site's own anonymous and authenticated roles (hosted installs)
 
 **Who this affects:** installs in `host` tenancy mode only. A single site and
 `header` mode are unchanged.
 
-**What changed:** on a blog's own host, what a visitor holds for being
+**What changed:** on a site's own host, what a visitor holds for being
 anonymous and what an account holds for being signed in now come from the
-blog's own `anonymous user` and `authenticated user` roles, not the network's.
+site's own `anonymous user` and `authenticated user` roles, not the network's.
 The network's two roles still grant their network only permissions (`use ai`,
-for example) on every blog, and roles assigned to an account network wide
-still apply on every blog.
+for example) on every site, and roles assigned to an account network wide
+still apply on every site.
 
-**Existing blogs keep today's grants.** The upgrade's migration
-(`20261231002100_blog_implicit_roles`) gives every existing blog both roles,
-each holding what the network's role of that name grants today that a blog
-role may hold, and adds a trigger that does the same for every blog inserted
+**Existing sites keep today's grants.** The upgrade's migration
+(`20261231002100_blog_implicit_roles`) gives every existing site both roles,
+each holding what the network's role of that name grants today that a site
+role may hold, and adds a trigger that does the same for every site inserted
 from then on, including one the previous release creates while both run
-during a rolling upgrade. Unless a blog already has a role of its own named
+during a rolling upgrade. Unless a site already has a role of its own named
 `anonymous user` or `authenticated user`, nothing a visitor or an account may
-do on any blog changes at the upgrade.
+do on any site changes at the upgrade.
 
-**A blog role already named `anonymous user` or `authenticated user`** is
+**A site role already named `anonymous user` or `authenticated user`** is
 kept, with what it held, and gains the network's grants. From the upgrade on
-it is held by everyone on the blog's host (every visitor who is not signed
+it is held by everyone on the site's host (every visitor who is not signed
 in, or every signed in account), no longer by the members assigned it, so
 whatever it held beyond the network's grants reaches everyone there. **To find
-out before upgrading** whether any blog has such a role, and what it holds:
+out before upgrading** whether any site has such a role, and what it holds:
 
 ```sql
 SELECT t.machine_name, r.local_name, rp.permission,
@@ -74,14 +74,14 @@ ORDER BY t.machine_name, r.local_name, rp.permission;
 ```
 
 To keep its grants for its members alone, give them to a role of another
-name before upgrading (`trovato blog role add <blog> <role> --permission ...`),
-and assign that role to the members (`trovato blog member add`). The old
-role's grants still reach everyone on the blog's host after the upgrade, and
-no command in this release removes a blog role or takes a grant from one: if
+name before upgrading (`trovato site role add <site> <role> --permission ...`),
+and assign that role to the members (`trovato site member add`). The old
+role's grants still reach everyone on the site's host after the upgrade, and
+no command in this release removes a site role or takes a grant from one: if
 the old role holds something not everyone there may have, hold the upgrade
 until a release that can take it away. The upgrade also stops with
-an error if a network role is named `anonymous user@<blog id>` or
-`authenticated user@<blog id>` (the storage names the blog roles need):
+an error if a network role is named `anonymous user@<site id>` or
+`authenticated user@<site id>` (the storage names the site roles need):
 
 ```sql
 SELECT name FROM roles WHERE tenant_id IS NULL AND name ~ '^(anonymous|authenticated) user@';
@@ -89,31 +89,31 @@ SELECT name FROM roles WHERE tenant_id IS NULL AND name ~ '^(anonymous|authentic
 
 Rename such a role before upgrading.
 
-To close a blog to outsiders afterwards, take
-`access content` (and whatever else) from its two roles; the blog role
-command that removes a grant (`services::blog_roles::remove_permissions`
-underneath) follows in a later release, and no admin screen edits a blog
+To close a site to outsiders afterwards, take
+`access content` (and whatever else) from its two roles; the site role
+command that removes a grant (`services::site_roles::remove_permissions`
+underneath) follows in a later release, and no admin screen edits a site
 role's grants yet. A grant given later to the
 network's `anonymous user` or `authenticated user` no longer reaches existing
-blogs: give it to each blog's role as well.
+sites: give it to each site's role as well.
 
-**Plugins on the network host.** A plugin whose policy is `blog_choice` or
-`operator_assigned` no longer runs on the network host unless it is enabled
-for the network's own blog. **To find out before upgrading** which plugins
+**Plugins on the main site.** A plugin whose policy is `site_choice` or
+`operator_assigned` no longer runs on the main site unless it is enabled
+for it. **To find out before upgrading** which plugins
 that is:
 
 ```sql
-SELECT plugin, policy FROM plugin_blog_policy
-WHERE policy IN ('blog_choice', 'operator_assigned') ORDER BY plugin;
+SELECT plugin, policy FROM plugin_site_policy
+WHERE policy IN ('site_choice', 'operator_assigned') ORDER BY plugin;
 ```
 
-and, for each one the network host should keep running:
+and, for each one the main site should keep running:
 
 ```sh
-trovato blog plugin enable default <plugin>
+trovato site plugin enable default <plugin>
 ```
 
-`required` (the default) and `network_only` plugins run on the network host as
+`required` (the default) and `network_only` plugins run on the main site as
 before.
 
 ## MCP is served by the site; `trovato-mcp` is gone
@@ -182,7 +182,7 @@ holds `create content`, `edit own content`, `edit any content`, a
 `create <type> content` permission, or an `edit own <type>` or
 `edit any <type>` permission, so no such role loses a layout it could edit.
 Administrators hold every permission already. A role whose edit access comes
-only from a plugin rule (a blog author's right to edit their own post, for
+only from a plugin rule (a blog post author's right to edit their own post, for
 example) is not granted it: select **use page builder** for that role on the
 People permissions screen and save.
 
@@ -296,42 +296,42 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
-### Every account belongs to one blog (hosted installs)
+### Every account belongs to one site (hosted installs)
 
 **Who this affects:** installs in `host` tenancy mode. A single site and
 `header` mode keep every account on the default tenant and behave as before.
 
 **What changed:** `users.tenant_id` names the tenant an account belongs to.
-An account signs in on its own blog's host only (its session on any other
-host, the network host included, is signed out), a name or an address is
-unique within a tenant (two blogs may each have a `jeremy`), and a blog's
+An account signs in on its own site's host only (its session on any other
+host, the main site's included, is signed out), a name or an address is
+unique within a tenant (two sites may each have a `jeremy`), and a site's
 people hold its roles through `user_tenant_role`. Network administrators stay
-on the network: they are default tenant accounts and do not sign in on a blog's
-host. Triggers refuse a network role on a blog account, a blog role or
+on the network: they are default tenant accounts and do not sign in on a site's
+host. Triggers refuse a network role on a site account, a site role or
 membership on another tenant's account, and an item, revision or comment whose
 author belongs to another tenant (the anonymous account excepted).
-`trovato import --blog` now takes `user` records, `trovato blog create` makes
-`--owner` a new account on the blog (with `--owner-mail`; set a password with
-`trovato user reset-password --blog <blog> <user>`), and `trovato blog member
-add` finds the blog's own accounts only.
+`trovato import --site` now takes `user` records, `trovato site create` makes
+`--owner` a new account on the site (with `--owner-mail`; set a password with
+`trovato user reset-password --site <site> <user>`), and `trovato site member
+add` finds the site's own accounts only.
 
 **The migration** (`20261231002300_user_tenant`) moves every existing account:
 an administrator, an account holding a network role, the anonymous account
-and an account no blog references stay on the default tenant; an account
-referenced (membership, blog role, an item, revision or comment it authored, a
-file it owns) on exactly one blog and nowhere on the default tenant moves to
-that blog; an account referenced on several tenants stays where it is an
+and an account no site references stay on the default tenant; an account
+referenced (membership, site role, an item, revision or comment it authored, a
+file it owns) on exactly one site and nowhere on the default tenant moves to
+that site; an account referenced on several tenants stays where it is an
 operator or is referenced on the default tenant, else on the tenant with the
 most references, and every other tenant gets a copy with a new id (the same
 name, display name and address; no password, no session, no token, no
 passkey) to which that tenant's references are repointed. The migration
 prints the counts (`kept`, `moved`, `split`) as a notice. The two install wide
 unique indexes on name and address are replaced by per tenant ones in the same
-file; the previous release does not read the column, but its name and address lookups have no tenant condition and its blog side writes are subject to the new triggers, so once two tenants hold the same name, or an account has moved or split, it can pick another tenant's account or have a write refused. Run the migration only as part of the upgrade, and do not roll back to the previous release afterwards.
+file; the previous release does not read the column, but its name and address lookups have no tenant condition and its site side writes are subject to the new triggers, so once two tenants hold the same name, or an account has moved or split, it can pick another tenant's account or have a write refused. Run the migration only as part of the upgrade, and do not roll back to the previous release afterwards.
 
 **What you must do:** nothing for the upgrade. A person whose account was
-split to a blog sets a password there with the blog's password reset, or you
-run `trovato user reset-password --blog <blog> <user>`.
+split to a site sets a password there with the site's password reset, or you
+run `trovato user reset-password --site <site> <user>`.
 
 ### New optional `ENCRYPTION_KEY`
 
@@ -476,35 +476,35 @@ migration; nothing else writes such a hash. Until an account signs in, its
 stored hash is a weaker one than Argon2id, so treat the import file as
 sensitive and remove it afterwards.
 
-### Groups are per blog: planned downtime
+### Groups are per site: planned downtime
 
 **Who is affected:** anyone who upgrades by rolling image replacement rather
 than planned downtime, anyone running `TENANT_RESOLUTION_METHOD=host`, and
 anyone with their own SQL that writes `group_type` with `ON CONFLICT
-(machine_name)` or reads the group tables from a plugin on a blog's host.
+(machine_name)` or reads the group tables from a plugin on a site's host.
 Apart from such SQL, nobody running a single server with brief downtime at
 each release needs to act; that SQL must be changed (below) whatever the
 downtime.
 
 **What changed.** Hosted tenancy part 7
 ([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) makes
-groups per blog. `20261231000100_incompatible_groups_per_tenant.sql` adds
-`tenant_id` to `group_type` (NULL, a network type every blog sees, for every
+groups per site. `20261231000100_incompatible_groups_per_tenant.sql` adds
+`tenant_id` to `group_type` (NULL, a network type every site sees, for every
 existing row) and replaces its `machine_name` primary key with two partial
 unique indexes, `(machine_name) WHERE tenant_id IS NULL` and `(tenant_id,
 machine_name) WHERE tenant_id IS NOT NULL`. The previous release's group
 type save names the old key as its `ON CONFLICT` arbiter, so it would fail
 against the new schema; the migration is therefore named `_incompatible_`,
 and older binaries refuse to start against it. It also adds `tenant_id` to
-`group_relationship` (each existing row takes its group item's blog, so on a
+`group_relationship` (each existing row takes its group item's site, so on a
 single site every row stays on the default tenant), removes any stored link
-of a group to an item on another blog (the item stays, outside the group),
-adds a trigger refusing a relationship not on its group's blog or a grouped
+of a group to an item on another site (the item stays, outside the group),
+adds a trigger refusing a relationship not on its group's site or a grouped
 item not on it, and adds an index on `(tenant_id, target_id, group_id)` for
 memberships. On a single site groups
 behave exactly as before. In `host` mode a plugin's own SQL over
 `group_type`, `group_relationship`, `group_stats` or `group_membership_role`
-is refused on a blog's host, so the `trovato_groups` directory, a group's
+is refused on a site's host, so the `trovato_groups` directory, a group's
 content tab and its counts show nothing there for now.
 
 **What to do.** Take the site offline (or drain to maintenance mode) before
@@ -621,9 +621,9 @@ anyone who does nothing. A plugin may now export `tap_vote`. See
 
 A field definition may now say `"constraints": {"unique": true}` (on `Text`,
 `Email`, `Integer`, `Link`, `Telephone` and `Date`; a `Text` field may say
-`{"case_insensitive": true}`), and no two items of the type on one blog may
+`{"case_insensitive": true}`), and no two items of the type on one site may
 then hold one value. The migration adds the `item_unique` table and a trigger
-on `item_type` and `blog_item_type`; the previous release never reads the
+on `item_type` and `site_item_type`; the previous release never reads the
 table. No field is unique until one is set, and while none is, a rollback
 needs nothing. Once one is, the previous release writes items without
 claiming their values: before rolling back, turn `unique` off on every field
@@ -776,8 +776,8 @@ it.
 
 **If you do want anonymous editing,** grant the `anonymous user` role a
 permission for any author's items, such as `edit {type} content` (the
-per-type permission a plugin declares with `crud_for_type`, `edit blog
-content` for the blog) or `edit any content`; those still work, and they are
+per-type permission a plugin declares with `crud_for_type`, `edit blog content`
+for the `blog` type) or `edit any content`; those still work, and they are
 visible on the permissions page where a plugin's grant was not. The same
 goes for `delete {type} content` and `delete any content` through the item
 API (`POST /item/{id}/delete` with the `X-CSRF-Token` header); the delete
@@ -917,7 +917,7 @@ page) is the ids the write produced or touched, such as `{"id": "..."}`, not
 the tool's output: that output was read with the access of the person who
 applied it. Read the item yourself with `item_get`.
 
-### Search statistics are counted per blog: planned downtime
+### Search statistics are counted per site: planned downtime
 
 **Who is affected:** anyone who upgrades by rolling image replacement rather
 than planned downtime, anyone running `TENANT_RESOLUTION_METHOD=host`, and
@@ -927,7 +927,7 @@ release needs to act.
 
 **What changed.** Hosted tenancy part 6
 ([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) makes search
-per blog.
+per site.
 `20261228000100_incompatible_search_analytics_per_tenant.sql` adds `tenant_id`
 to `search_query_daily` and `search_daily` (existing rows on the default
 tenant) and widens their primary keys to `(tenant_id, day, query)` and
@@ -936,7 +936,7 @@ as its `ON CONFLICT` arbiters, so it would fail against the new schema; the
 migration is therefore named `_incompatible_`, and older binaries refuse to
 start against it. `20261228000101_ai_conversation_tenant.sql`,
 `20261228000102_item_embeddings_tenant.sql` (only where pgvector is installed;
-existing embeddings take their item's blog) and
+existing embeddings take their item's site) and
 `20261228000103_tool_proposal_tenant.sql` add `tenant_id` to
 `ai_conversation`, `item_embeddings` and `tool_proposal`, all compatible with
 the previous release. `20261228000104_tool_proposal_tenant_index.sql` builds
@@ -948,7 +948,7 @@ before.
 In `host` mode the static search index (the Pagefind bundle) is off: it is one
 bundle for the whole install, so cron no longer builds it, `/static/pagefind/`
 answers `404` on every host, and the search page shows the server's results,
-filtered to the blog, without the browser search (and so without its facet
+filtered to the site, without the browser search (and so without its facet
 filters). No file under `PAGEFIND_OUTPUT_DIR`, nor under `pagefind/` in any
 static directory, is served in `host` mode by any path. Cron empties the
 index's change queue instead of draining it, and requests a full rebuild for
@@ -963,7 +963,7 @@ backup, as with any `_incompatible_` migration. Change your own SQL that writes
 the two statistics tables with `ON CONFLICT (day, query)` or `ON CONFLICT
 (day)` to name `(tenant_id, day, query)` and `(tenant_id, day)`.
 
-### URL aliases, redirects and menu links are unique per blog: planned downtime
+### URL aliases, redirects and menu links are unique per site: planned downtime
 
 **Who is affected:** anyone who upgrades by rolling image replacement rather
 than planned downtime, and anyone with their own SQL that writes `url_alias`
@@ -972,7 +972,7 @@ downtime at each release needs to act.
 
 **What changed.** Hosted tenancy part 3
 ([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) lets two
-blogs each own the same alias, redirect source and menu link path.
+sites each own the same alias, redirect source and menu link path.
 `20261225000101_incompatible_url_alias_unique_per_tenant.sql` replaces the
 unique index on `url_alias (alias, language, stage_id)` with one on
 `(tenant_id, alias, language, stage_id)`. The previous release's config import
@@ -986,7 +986,7 @@ language)`: where several redirects shared one source and language, only the
 newest was ever served, and the older ones are deleted (of two created in the
 same second, the one with the highest id is kept, which may not be the one
 that was served). A redirect saved with
-a source and language the blog already has is now refused instead of being
+a source and language the site already has is now refused instead of being
 stored behind the newer one. `20261225000102_file_reference_tenant_id.sql`
 adds `file_reference.tenant_id`, filled from each reference's item.
 
@@ -1326,7 +1326,7 @@ needed to keep a site answering exactly as it did before.
 **What changed.**
 
 A new table, `not_found_log`, records the addresses a visitor requested with a
-`GET` or `HEAD` that the site could not find, aggregated per blog, path and
+`GET` or `HEAD` that the site could not find, aggregated per site, path and
 language (system paths and the ignore list below are skipped, and a hit is
 dropped rather than waited for when the write queue is full). It is on by
 default, keeps 90 days or 10,000 rows (whichever is smaller), and ignores a
@@ -1359,12 +1359,12 @@ new routes and permission.
 **Who is affected:** visitors holding `search content` without
 `access content`, now refused search; and a non-superuser who searched
 internal stages, or their own unpublished items opened by a type-specific
-permission or a plugin such as the blog plugin. See
+permission or a plugin such as `trovato_blog`. See
 [docs/admin-permissions.md](docs/admin-permissions.md#search).
 
 **How to find out.** Look for roles holding `search content` but not
 `access content`. The stock `anonymous user` and `authenticated user` roles
-hold both. Blog authors who should keep finding their own drafts in search
+hold both. Authors of blog posts who should keep finding their own drafts in search
 need `view own unpublished content` on their role.
 
 ### Edge caching headers (B303): private by default, public opt-in
@@ -1702,7 +1702,7 @@ the original. The copy's translations cannot become part of a revision, so
 they are kept in the `stage_retired_copy_translation` table rather than
 dropped. Two kinds of copy are set aside first. A copy its own stage deletes is
 removed, as that stage's publish would have removed it. A copy of another
-blog's item, which only imported data can hold, stays an item of its own.
+site's item, which only imported data can hold, stays an item of its own.
 
 **What to do.** Run this release's migrations with the conversion's report
 let through to the log. It is a PostgreSQL notice, which the default log

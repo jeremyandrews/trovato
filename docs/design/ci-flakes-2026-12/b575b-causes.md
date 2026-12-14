@@ -35,7 +35,7 @@ removal, which the fix removes.
 **Fix:** remove in one step, and take `NotFound` as the file already removed
 (logged as before).
 
-## tenant_isolation_test::a_blog_assigns_only_its_own_roles_and_keeps_the_networks
+## tenant_isolation_test::a_site_assigns_only_its_own_roles_and_keeps_the_networks
 
 **Seen:** `A's author grants changed: ["access content", "search content", ...]
 to ["access content", "access content overview", ...]` at

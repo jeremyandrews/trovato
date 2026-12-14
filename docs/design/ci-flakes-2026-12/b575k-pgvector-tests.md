@@ -38,7 +38,7 @@ no filter at all listed nothing (`(0, [])`) for `QueryContext::default()`,
 and the `In` filter gather counted 0. The `In` filter path played no part.
 
 Candidates ruled out: an access leak (the unpublished item was never listed);
-`ensure_conference_type` or per blog setup since BG52b or BG54a (the
+`ensure_conference_type` or per site setup since BG52b or BG54a (the
 administrator sees both items, and the plain gather fails the same way); the
 plugin's order or set (the ranked assertion passes).
 
@@ -172,4 +172,4 @@ pgvector" is a run on a fresh `pgvector/pgvector:pg16` database.
 | `semantic_embed_test::the_cron_sweep_fills_an_item_with_no_embedding` | skipped | alone yes; after other targets no before B575k, yes after |
 | `semantic_embed_test::the_backfill_queues_items_not_indexed_under_the_current_model` | skipped | alone yes; after other targets no before B575k, yes after |
 | `semantic_embed_test::a_turn_puts_back_the_plugin_rows_it_found` (new) | skipped | yes |
-| `tenant_isolation_test::search_on_one_blog_finds_and_counts_only_that_blogs_items` (similarity rows) | those rows skipped | yes |
+| `tenant_isolation_test::search_on_one_site_finds_and_counts_only_that_sites_items` (similarity rows) | those rows skipped | yes |

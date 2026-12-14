@@ -7,7 +7,7 @@ reach the reader. The same rule shapes forms: a form is a typed structure that
 the kernel builds, lets plugins alter, validates and renders. The page around
 all of this is a set of Tera templates that a theme can override.
 
-For the theme system itself (choosing a theme, settings, per blog stylesheets)
+For the theme system itself (choosing a theme, settings, per site stylesheets)
 see [themes.md](themes.md). This document covers the template engine, the render
 tree, the variables a template receives, and the Form API. How items, fields and
 gather results are to be shown (spreads, lenses, looks and the display plan

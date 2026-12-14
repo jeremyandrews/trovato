@@ -421,13 +421,13 @@ that gather and the path. A path that one value of another gather's argument
 would produce counts too: `/author/alice/feed` and `/author/{user}/feed.xml`
 both give `/author/alice/feed.atom` for Alice. Rename one of the two paths.
 
-On a hosted network (`host` mode) feed paths are unique within a blog, not
-across the install. A blog's own gather is compared with the shared gathers and
-that blog's own, so two blogs may each declare `/rss.xml` and each serves its
-own feed there. A shared gather is served on every blog, so its path is
-reserved on every blog: a shared gather is compared with every gather, and is
-refused naming the blog whose own gather holds the path. A refusal naming a
-gather of the same blog says `on this blog`. On a single site every gather is
+On a hosted network (`host` mode) feed paths are unique within a site, not
+across the install. A site's own gather is compared with the shared gathers and
+that site's own, so two sites may each declare `/rss.xml` and each serves its
+own feed there. A shared gather is served on every site, so its path is
+reserved on every site: a shared gather is compared with every gather, and is
+refused naming the site whose own gather holds the path. A refusal naming a
+gather of the same site says `on this site`. On a single site every gather is
 compared with every other.
 
 A page reached with an argument advertises only the argument feeds the router
@@ -515,7 +515,7 @@ resolves a tag slug, `user: true` resolves an account name, and anything else
 is passed through.
 
 `paths` lists more addresses for the same feed, so one declaration serves the
-whole listing and each of its arguments. The stock blog gather
+whole listing and each of its arguments. The stock `blog_listing` gather
 (`trovato_blog`, migration `002_author_and_tag_feeds.sql`) is the worked
 example:
 
@@ -1798,6 +1798,8 @@ still parses the input. A field a plugin leaves out of its result is
 
 ### Registering Routes
 
+<!-- guard: the blog content type example -->
+
 ```rust
 #[plugin_tap]
 fn tap_menu() -> Vec<MenuDefinition> {
@@ -1837,6 +1839,8 @@ fn tap_perm() -> Vec<PermissionDefinition> {
     ]
 }
 ```
+
+<!-- /guard -->
 
 For plugins with multiple content types, use the `crud_for_type` helper to generate
 standard create/edit/delete permissions matching the kernel's fallback format:
@@ -2010,21 +2014,21 @@ shapes that axum refuses to register side by side, so the one registered
 second is skipped, never served. The kernel registers one route per shape and
 picks the plugin per request:
 
-- on a blog's own host, the plugin that runs on that blog;
-- on the network host, the first by plugin weight, then name, among those
-  the network host runs (a `blog_choice` or `operator_assigned` plugin runs
-  there only once enabled for the network's own blog, `default`);
+- on a site's own host, the plugin that runs on that site;
+- on the main site, the first by plugin weight, then name, among those
+  the main site runs (a `site_choice` or `operator_assigned` plugin runs
+  there only once enabled for the main site, `default`);
 - elsewhere (`header` mode, a single site), the first by plugin weight, then
   name, among those enabled.
 
 Each plugin is handed the parameters under the names it declared, so the
 plugin that wrote `:slug` reads `request.params["slug"]` whichever name the
-route was registered with. If both run on one blog the first by weight, then
-name, serves, and the kernel logs a warning naming both, once per blog and
-shape. `trovato blog plugin enable` and the network admin screen's assign
-refuse to put a plugin on a blog where another enabled plugin already serves
+route was registered with. If both run on one site the first by weight, then
+name, serves, and the kernel logs a warning naming both, once per site and
+shape. `trovato site plugin enable` and the network admin screen's assign
+refuse to put a plugin on a site where another enabled plugin already serves
 one of its shapes, naming that plugin and the path; a policy change (making
-one of them `required`, say) can still put both on one blog. One plugin
+one of them `required`, say) can still put both on one site. One plugin
 declaring one method and shape twice keeps the first. A parameter name a path
 already used earlier is registered numbered (`/pair/:left/:id` beside
 `/pair/:id` is registered `/pair/{id}/{id_2}`), and each plugin still reads
@@ -2040,7 +2044,7 @@ too: a kernel `/item/{id}` keeps `/item/a`, and a plugin's `/item/{*rest}`
 serves `/item/a/b`. The server starts, the kernel's route wins, a warning is
 logged once, `/api/openapi.json` leaves the route out, and
 `trovato plugin list` lists the route under "Plugin routes not served" with
-the reason (with the blog, when a gather only that blog owns is in the way).
+the reason (with the site, when a gather only that site owns is in the way).
 No route a plugin declares can stop the server.
 
 CSRF is already enforced before your tap runs: a state-changing method needs
@@ -2338,11 +2342,11 @@ bind as their JSON type, and a string binds as text; a string compared with or
 stored into a column that is not text (a `uuid`, a number, `jsonb`) is cast to
 the column's type, so `{"id": "0193..."}` finds a row by its `uuid` key.
 
-On a hosted network, a table whose rows each belong to one blog is listed in
-`[capabilities] blog_tables`, and on a blog's own host every structured call
-over it reads that blog's rows only and stores that blog; so does every call
-over the kernel's per blog tables. Raw SQL naming such a table is refused
-there (`-16`). See [plugin-capabilities.md](plugin-capabilities.md#blog_tables).
+On a hosted network, a table whose rows each belong to one site is listed in
+`[capabilities] site_tables`, and on a site's own host every structured call
+over it reads that site's rows only and stores that site; so does every call
+over the kernel's per site tables. Raw SQL naming such a table is refused
+there (`-16`). See [plugin-capabilities.md](plugin-capabilities.md#site_tables).
 
 To count, sum or group your own rows, use `host::query` with `group_by` and
 `aggregates` ([Queries](#queries)) rather than raw SQL.
@@ -2409,27 +2413,27 @@ let affected = host::execute_raw(
 )?;
 ```
 
-**On a blog's own host, your statement is scoped to the blog.** A hosted install
-serves many blogs by host name. When a request arrives on a blog's own host, the
-kernel parses each raw statement and adds the blog's predicate to every table
-that holds blog rows (the kernel's per blog and blog tagged tables, the four
-plugin blog content tables, and the tables your manifest lists in
-`blog_tables`) before it runs, so a statement written with no thought of blogs
-reads and writes only that blog's rows: `SELECT ... FROM item i JOIN my_note n
-ON ...` sees the blog's `item` and `my_note` rows only, and an `INSERT` stores
-the blog's `tenant_id` whatever it names. Off a blog's host (a single site, cron,
-the network host) the statement runs exactly as written. What to know:
+**On a site's own host, your statement is scoped to the site.** A hosted install
+serves many sites by host name. When a request arrives on a site's own host, the
+kernel parses each raw statement and adds the site's predicate to every table
+that holds site rows (the kernel's per site and site tagged tables, the four
+plugin site content tables, and the tables your manifest lists in
+`site_tables`) before it runs, so a statement written with no thought of sites
+reads and writes only that site's rows: `SELECT ... FROM item i JOIN my_note n
+ON ...` sees the site's `item` and `my_note` rows only, and an `INSERT` stores
+the site's `tenant_id` whatever it names. Off a site's host (a single site, cron,
+the main site) the statement runs exactly as written. What to know:
 
 - A `LEFT JOIN` keeps its outer rows; a subquery, CTE, `UNION` branch and
   `EXISTS` are each scoped on their own.
 - `ON CONFLICT` must name its columns, and the kernel adds `tenant_id` to them,
   so a conflict on a primary key alone (which has no `tenant_id`) fails there;
   conflict on a unique key, which the kernel widens with `tenant_id` for a table
-  you declare in `blog_tables`. The four plugin blog content tables are keyed by
+  you declare in `site_tables`. The four plugin site content tables are keyed by
   their item, and their target is left as you wrote it.
 - An `UPDATE` that sets `tenant_id` is refused. An `INSERT` needs a column list.
 - A write to `book_page`, `item_translation`, `editing_lock` or
-  `doc_ingest_status` for an item that is another blog's is refused with
+  `doc_ingest_status` for an item that is another site's is refused with
   `item-access-denied` and rolled back.
 - A statement whose shape cannot be scoped is refused with `table-not-declared`
   (the host log has the statement and the reason), never run unscoped (a `TABLE x` is rejected earlier, with `ddl-rejected`): a
@@ -2491,24 +2495,24 @@ The WIT declares a `cache-api` interface (get, set and invalidate by tag), but
 the SDK has no binding for it yet, so a plugin cannot call the kernel cache
 through `trovato_sdk::host`.
 
-### Blogs: cache, variables and jobs follow the request
+### Sites: cache, variables and jobs follow the request
 
-On an install that serves many blogs by host name (`TENANT_RESOLUTION_METHOD=host`,
+On an install that serves many sites by host name (`TENANT_RESOLUTION_METHOD=host`,
 see [`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md)), a
 plugin's cache entries, its variables and the jobs it queues are scoped to
-the blog of the request it is serving, with nothing for the plugin to do. A
-`cache-api` key or tag set while serving one blog is never read or cleared
-while serving another. A variable set while serving a blog is that blog's;
-reading it while serving the blog gives the blog's own value, else the
-network's. A job queued while serving a blog records that blog
+the site of the request it is serving, with nothing for the plugin to do. A
+`cache-api` key or tag set while serving one site is never read or cleared
+while serving another. A variable set while serving a site is that site's;
+reading it while serving the site gives the site's own value, else the
+network's. A job queued while serving a site records that site
 (`plugin_queue.tenant_id`), and its `tap_queue_worker` runs on it: its
-item, query, cache, variable and database calls read and write that blog,
+item, query, cache, variable and database calls read and write that site,
 exactly as the request that queued it did. Timers are the exception: a
-timer is named by plugin and name across the whole install, so two blogs
+timer is named by plugin and name across the whole install, so two sites
 setting a timer of the same name set the same timer, and it fires network
-wide, until timers are per blog. The worker is not told its blog in the payload; it does not need to be,
-since every call it makes is already scoped. A job queued from `tap_cron`, on the network
-host or on a single site install names no blog and runs network wide, as
+wide, until timers are per site. The worker is not told its site in the payload; it does not need to be,
+since every call it makes is already scoped. A job queued from `tap_cron`, on the main
+site or on a single site install names no site and runs network wide, as
 before. On a single site nothing changes: the keys, rows and payloads are
 the ones every earlier release wrote.
 
@@ -3506,6 +3510,8 @@ Use `trovato_sdk::money` for amounts, checked arithmetic, percentage shares, all
 
 ## Appendix: Complete Example
 
+<!-- guard: the blog content type example -->
+
 Here's a complete blog plugin example. It is a teaching example: the shipped
 `plugins/trovato_blog` is smaller (no `tap_item_view`, its listing a gather at
 `/blog`), so read its source for what the kernel ships.
@@ -3650,6 +3656,8 @@ weight = 0
 [capabilities]
 host_interfaces = []
 ```
+
+<!-- /guard -->
 
 
 ### Handling disabled AI

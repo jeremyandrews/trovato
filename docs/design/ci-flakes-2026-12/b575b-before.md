@@ -44,7 +44,7 @@ broken build failed every test. Failures of listed tests:
 | Test | Failed CI runs |
 | --- | --- |
 | `import_job_test::the_command_removes_its_upload_only_once_the_job_is_over` (line 679) | 48509108103, 48514900735, 48579431949 |
-| `tenant_isolation_test::a_blog_assigns_only_its_own_roles_and_keeps_the_networks` (line 7220) | 48287661989, 48559417081, 48564666002 |
+| `tenant_isolation_test::a_site_assigns_only_its_own_roles_and_keeps_the_networks` (line 7220) | 48287661989, 48559417081, 48564666002 |
 | `token_scopes_test::a_role_removed_mid_session_takes_effect_on_the_next_mcp_call` (line 345, before the retry loop was added) | 48240138196, 48287661989 |
 
 No other listed test failed in those runs. The Studio reproduced none of the

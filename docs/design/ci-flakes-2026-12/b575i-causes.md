@@ -106,7 +106,7 @@ Every test that cuts a `RedisCut` goes through the same `set_down`:
   (cuts with a relay open: this flake);
 - `a_watcher_that_starts_while_redis_is_unreachable_clears_on_its_first_read`
   (cuts before any connection, so it could not race, and now awaits the cut);
-- `a_bump_for_one_blog_that_fails_is_owed_and_arrives` (BG62b's per blog
+- `a_bump_for_one_site_that_fails_is_owed_and_arrives` (BG62b's per site
   bump, the same shape as this flake: it cuts with a relay open and asserts
   the other server saw nothing);
 - `nothing_reaches_redis_through_a_cut_once_set_down_returns`, the forcing
@@ -205,7 +205,7 @@ and in the new partition `admin_i18n_test` (shard 3) failed on log text
 another target had left behind, a shard order dependency outside this change.
 The forcing tests now use 250 ms and two seconds, which still fail every time
 against the old code (5 of 5 each), and the target is back to about 3 s, so
-the weight and the partition are unchanged. BG62b later added per blog tests
+the weight and the partition are unchanged. BG62b later added per site tests
 to the same target (its longest four seconds); with them, the separate sync
 test pushed the target past twice its weight once more (17.0 s), and folding
 it into the failed baseline test, as above, brought it back.

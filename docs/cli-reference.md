@@ -13,35 +13,35 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato plugin install <name>` | Run a plugin's migrations and enable it. |
 | `trovato plugin migrate [<name>]` | Run pending migrations for one plugin, or all. |
 | `trovato plugin enable <name>` / `disable <name>` | Change a plugin's stored status (servers apply it on restart). |
-| `trovato config export [<dir>] [--clean] [--blog <name>]` | Export configuration to YAML; with `--blog`, one blog's own configuration only. |
-| `trovato config import [<dir>] [--dry-run] [--blog <name>]` | Import configuration from YAML; with `--blog`, into that blog and nowhere else. |
+| `trovato config export [<dir>] [--clean] [--site <name>]` | Export configuration to YAML; with `--site`, one site's own configuration only. |
+| `trovato config import [<dir>] [--dry-run] [--site <name>]` | Import configuration from YAML; with `--site`, into that site and nowhere else. |
 | `trovato install --admin-user <user> [--admin-mail <address>] --admin-password-stdin --site-name <name> [--site-mail <address>]` | Create the first administrator and complete the site step, with no browser involved. Idempotent: does nothing on an already installed site. |
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
-| `trovato user reset-password <user> [<password>] [--blog <name>]` | Set a password (read from stdin if omitted) and end the user's sessions. With `--blog`, the account of that blog; without it, the network's. |
+| `trovato user reset-password <user> [<password>] [--site <name>]` | Set a password (read from stdin if omitted) and end the user's sessions. With `--site`, the account of that site; without it, the network's. |
 | `trovato user replay-erasures` | Delete again every account the erasure ledger lists that exists in the database. Run it right after restoring a backup. See [data retention](deployment/data-retention.md). |
 | `trovato user role-add <user> <role>` / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. |
-| `trovato blog create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]` | Create a blog, seed its owner, author and moderator roles, and create the owner as an account of the blog (no password) holding `owner`. |
-| `trovato blog domain add <machine_name> <hostname>` | Route a further host name to an existing blog; only `default` may take the `BASE_DOMAIN` apex. |
-| `trovato blog domain primary <machine_name> <hostname>` / `remove <machine_name> <hostname>` | Make one of a blog's domains its primary (the address its links name), or remove a domain that is not the primary; each says whether anything changed. |
-| `trovato blog plugin enable <machine_name> <plugin>` / `disable <machine_name> <plugin>` | Switch a `blog_choice` or `operator_assigned` plugin on one blog, live; enabling is refused when another plugin on the blog serves one of its route shapes. |
-| `trovato blog member add <machine_name> <username_or_email> --role <role>...` / `member list <machine_name>` | Add an account to a blog holding one or more of its roles (the same answer whether or not the account exists); list the blog's members. |
-| `trovato blog role add <machine_name> <role> [--permission <p>]...` | Add a role of the blog's own, or permissions to one; a network only permission is refused. |
-| `trovato blog disable <machine_name>` / `enable <machine_name>` | Disable a blog (503 "not available" to all but its members) or enable it again, live. |
-| `trovato mail limits [<blog>] [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]` | List the blogs, or show or set one blog's own sending limits. |
-| `trovato mail suppress <address> [--detail <note>]` / `suppressed <address>` / `unsuppress <address>` | Stop all mail to an address from every blog, say whether it is stopped, or allow it again. |
+| `trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]` | Create a site, seed its owner, author and moderator roles, and create the owner as an account of the site (no password) holding `owner`. |
+| `trovato site domain add <machine_name> <hostname>` | Route a further host name to an existing site; only `default` may take the `BASE_DOMAIN` apex. |
+| `trovato site domain primary <machine_name> <hostname>` / `remove <machine_name> <hostname>` | Make one of a site's domains its primary (the address its links name), or remove a domain that is not the primary; each says whether anything changed. |
+| `trovato site plugin enable <machine_name> <plugin>` / `disable <machine_name> <plugin>` | Switch a `site_choice` or `operator_assigned` plugin on one site, live; enabling is refused when another plugin on the site serves one of its route shapes. |
+| `trovato site member add <machine_name> <username_or_email> --role <role>...` / `member list <machine_name>` | Add an account to a site holding one or more of its roles (the same answer whether or not the account exists); list the site's members. |
+| `trovato site role add <machine_name> <role> [--permission <p>]...` | Add a role of the site's own, or permissions to one; a network only permission is refused. |
+| `trovato site disable <machine_name>` / `enable <machine_name>` | Disable a site (503 "not available" to all but its members) or enable it again, live. |
+| `trovato mail limits [<site>] [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]` | List the sites, or show or set one site's own sending limits. |
+| `trovato mail suppress <address> [--detail <note>]` / `suppressed <address>` / `unsuppress <address>` | Stop all mail to an address from every site, say whether it is stopped, or allow it again. |
 | `trovato queue-runner enable [--poll-interval-secs <n>]` / `disable` / `show` | Turn the resident queue runner on or off, as **Reports > Cron** does. |
 | `trovato locale import --language <lang> <file.po>` | Import a `.po` file's interface translations into one language. |
 | `trovato cache clear [--kind <kind>]...` | Tell every running server to drop its in-memory caches (all kinds, or the ones named). |
 | `trovato item revision-delete <item> <revision>` | Delete a past revision of an item. |
 | `trovato item delete <id>...` | Delete items through the kernel's delete, as the admin delete button does. |
-| `trovato references rebuild [--blog <name>]` | Rewrite the item reference index (which items reference which) from the items' fields, for every blog or one; online, idempotent. |
+| `trovato references rebuild [--site <name>]` | Rewrite the item reference index (which items reference which) from the items' fields, for every site or one; online, idempotent. |
 | `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
 | `trovato stage discard <stage> <entity>` / `publishes <stage> [--id <record>]` | Remove one entry from a stage, never touching Live; read the stage's publish records. |
-| `trovato export users [--blog <name>] [-o <file>]` | Write a blog's own accounts (or the network's) as `user` import records: no password, no roles. `export groups` takes `--blog` too. |
-| `trovato import <file> [--dry-run] [--in-process] [--blog <name>] [--skip-upload-limits]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles, groups), keeping each record's id and dates; inside the running server when there is one. |
+| `trovato export users [--site <name>] [-o <file>]` | Write a site's own accounts (or the network's) as `user` import records: no password, no roles. `export groups` takes `--site` too. |
+| `trovato import <file> [--dry-run] [--in-process] [--site <name>] [--skip-upload-limits]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles, groups), keeping each record's id and dates; inside the running server when there is one. |
 | `trovato export groups [--output <file>]` | Write the site's groups (types, groups, memberships with roles, open invitations, content relationships) as import records. |
-| `trovato generate --items <N> --admin-password <PASSWORD>` | Write a deterministic test site of a given size (for performance tests and benchmarks); `--demo themes` writes the theme demo blogs instead. |
+| `trovato generate --items <N> --admin-password <PASSWORD>` | Write a deterministic test site of a given size (for performance tests and benchmarks); `--demo themes` writes the theme demo sites instead. |
 | `trovato files migrate-to-s3 [--from <dir>] [--parallel <n>]` | Copy every uploaded file into the S3 bucket `FILE_STORAGE=s3` names, checked by SHA-256 and resumable. |
 
 ## `trovato migrate`
@@ -212,20 +212,20 @@ the others, then exits 1, saying the account exists and printing the
 `trovato user role-add` command for each role it is missing. Running
 `user create` again would only be refused, since the name is now taken.
 
-## `trovato blog create`
+## `trovato site create`
 
 ```
-trovato blog create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]
+trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]
 ```
 
-Creates a blog (BG4 part a, hosted tenancy): a tenant row, its primary domain
+Creates a site (BG4 part a, hosted tenancy): a tenant row, its primary domain
 under `BASE_DOMAIN` (`{machine_name}.{BASE_DOMAIN}`, when `BASE_DOMAIN` is
-set), an optional custom domain, the blog's own `owner`, `author` and
+set), an optional custom domain, the site's own `owner`, `author` and
 `moderator` roles, and `--owner`: a new account of that name (with
-`--owner-mail` as its address) on the new blog, a member holding `owner`
-there. The account belongs to the blog, not the network, and has no password:
-set one with `trovato user reset-password --blog <machine_name> <user>`, after
-which it signs in on the blog's own host only. Serves at once, with no restart, see
+`--owner-mail` as its address) on the new site, a member holding `owner`
+there. The account belongs to the site, not the network, and has no password:
+set one with `trovato user reset-password --site <machine_name> <user>`, after
+which it signs in on the site's own host only. Serves at once, with no restart, see
 [`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md). Only
 meaningful once `TENANT_RESOLUTION_METHOD=host`; a single-site install never
 needs this command.
@@ -233,78 +233,78 @@ needs this command.
 `machine_name` must be a lowercase slug (letters, digits, `-`, `_`). A custom
 domain is refused if it is `BASE_DOMAIN`, a subdomain of it, `NETWORK_HOST`,
 or a reserved name. There is no admin screen for this yet; the CLI is the
-only way to create a blog today.
+only way to create a site today.
 
-## `trovato blog domain add`
+## `trovato site domain add`
 
 ```
-trovato blog domain add <machine_name> <hostname>
+trovato site domain add <machine_name> <hostname>
 ```
 
-Adds `hostname` to an existing blog as a further, non-primary domain,
+Adds `hostname` to an existing site as a further, non-primary domain,
 served with no restart (running servers pick it up within a poll), through `services::tenant_service::add_domain`.
-It is refused for the same names `blog create --domain` refuses, and for a
-name another blog already holds (the error names that blog). One exception:
-`default`, the network itself, may take the bare `BASE_DOMAIN`, so the
-network's front page answers there too
-([the network's own front page](deployment/hosted-tenancy.md#the-networks-own-front-page)).
-`NETWORK_HOST` is refused for every blog. The blog's address, and the
+It is refused for the same names `site create --domain` refuses, and for a
+name another site already holds (the error names that site). One exception:
+`default`, the main site, may take the bare `BASE_DOMAIN`, so the
+main site's front page answers there too
+([the main site's front page](deployment/hosted-tenancy.md#the-main-sites-front-page)).
+`NETWORK_HOST` is refused for every site. The site's address, and the
 network's (`SITE_URL`), stay as they were.
 
-## `trovato blog domain primary` and `remove`
+## `trovato site domain primary` and `remove`
 
 ```
-trovato blog domain primary <machine_name> <hostname>
-trovato blog domain remove <machine_name> <hostname>
+trovato site domain primary <machine_name> <hostname>
+trovato site domain remove <machine_name> <hostname>
 ```
 
-`primary` makes `hostname`, already one of the blog's domains, its primary
-domain: the address the blog's absolute links name (feeds, the sitemap,
-`robots.txt`, canonical links). The old primary stays a domain of the blog.
-It prints `<hostname> is now the primary domain of <blog>.`, or, when it
-already was, `... is already the primary domain of <blog>; nothing changed.`
+`primary` makes `hostname`, already one of the site's domains, its primary
+domain: the address the site's absolute links name (feeds, the sitemap,
+`robots.txt`, canonical links). The old primary stays a domain of the site.
+It prints `<hostname> is now the primary domain of <site>.`, or, when it
+already was, `... is already the primary domain of <site>; nothing changed.`
 
 `remove` removes a domain that is not the primary: the host answers the
 unknown host's 404 once every server has reloaded its domain map. It prints
-`<hostname> has been removed from <blog>.`
+`<hostname> has been removed from <site>.`
 
 Both call the services the network admin screen calls
 (`tenant_service::set_primary_domain` and `remove_domain`), take effect
 within a poll with no restart, and refuse with the screen's own messages: a
-name that is not one of the blog's domains ("That domain is not one of this
-blog's domains."), and, for `remove`, the primary ("The primary domain
-cannot be removed. Make another domain primary first."). To retire a blog's
+name that is not one of the site's domains ("That domain is not one of this
+site's domains."), and, for `remove`, the primary ("The primary domain
+cannot be removed. Make another domain primary first."). To retire a site's
 address, make another domain primary, then remove the old one.
 
-## `trovato blog member`, `role`, `disable` and `enable`
+## `trovato site member`, `role`, `disable` and `enable`
 
 ```
-trovato blog member add <machine_name> <username_or_email> --role <role> [--role <role>]...
-trovato blog member list <machine_name>
-trovato blog role add <machine_name> <role> [--permission <permission>]...
-trovato blog disable <machine_name>
-trovato blog enable <machine_name>
+trovato site member add <machine_name> <username_or_email> --role <role> [--role <role>]...
+trovato site member list <machine_name>
+trovato site role add <machine_name> <role> [--permission <permission>]...
+trovato site disable <machine_name>
+trovato site enable <machine_name>
 ```
 
-Hosted tenancy part 8, through `services::blog_roles`, the functions the
-admin screens will call. A blog's roles are ordinary roles that belong to
-that blog: they grant their permissions on that blog only, and a group
+Hosted tenancy part 8, through `services::site_roles`, the functions the
+admin screens will call. A site's roles are ordinary roles that belong to
+that site: they grant their permissions on that site only, and a group
 type maps to them by name there.
 
-- `member add` makes the account of the blog with that exact username or email
-  (the blog's own accounts only, never the network's or another blog's) a member
-  of the blog holding each `--role` (at least one, each one of the blog's
+- `member add` makes the account of the site with that exact username or email
+  (the site's own accounts only, never the network's or another site's) a member
+  of the site holding each `--role` (at least one, each one of the site's
   own roles). It prints the same line whether or not such
   an account exists, so it never tells anyone which accounts the network
-  has. An unknown role or blog is an error.
+  has. An unknown role or site is an error.
 - `member list` prints each active member's username, email and roles on
-  the blog, from the blog's own memberships only.
-- `role add` creates the blog's role, or adds permissions to it. A network
+  the site, from the site's own memberships only.
+- `role add` creates the site's role, or adds permissions to it. A network
   only permission (`administer site`, `administer users`, `administer text
   formats`, `administer themes`, `use full_html`, stages, and the rest of
   `models::role::NETWORK_ONLY_PERMISSIONS`) is refused, and nothing is
   written.
-- `disable` makes the blog answer `503` "not available" to every visitor but
+- `disable` makes the site answer `503` "not available" to every visitor but
   its own members, who still sign in on its host and read its content;
   `enable` restores it. Both are live on every server within a poll.
 
@@ -324,7 +324,7 @@ it clears every kind; `--kind` may be given more than once. The kinds are the
 fields of the Redis hash `cache:gen`: `permissions`, `users`, `items`,
 `field_access`, `content_types`, `categories`, `gather`, `redirects`,
 `locale`, `menus`, `text_formats`, `themes`, `site_config`, `languages`,
-`tenant_domains` (the host-to-blog map of hosted tenancy), `group_types` and
+`tenant_domains` (the host-to-site map of hosted tenancy), `group_types` and
 `lenses` (the stored lens configurations). Clearing
 `site_config` also drops the search settings' copy in Redis.
 
@@ -345,7 +345,7 @@ restart.
 ## `trovato mail`
 
 ```
-trovato mail limits [<blog>] [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]
+trovato mail limits [<site>] [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]
 trovato mail suppress <address> [--detail <note>]
 trovato mail suppressed <address>
 trovato mail unsuppress <address>
@@ -353,17 +353,17 @@ trovato mail unsuppress <address>
 
 Network mail settings, for the network's operator
 ([mail](deployment/mail.md)). There is no admin page for them: they are set
-for the whole network, not by any one blog's administrators.
+for the whole network, not by any one site's administrators.
 
-`limits` with no blog lists the blogs by machine name. With a blog, it shows
-the limits that apply and whether each is the blog's own or the network
-default (`MAIL_BLOG_HOURLY_LIMIT` and its neighbours, as the shell running the
-command has them). Given a limit, it sets the blog's own and keeps the ones
-not given. 0 means no limit. `--clear` drops the blog's own limits, so the
+`limits` with no site lists the sites by machine name. With a site, it shows
+the limits that apply and whether each is the site's own or the network
+default (`MAIL_SITE_HOURLY_LIMIT` and its neighbours, as the shell running the
+command has them). Given a limit, it sets the site's own and keeps the ones
+not given. 0 means no limit. `--clear` drops the site's own limits, so the
 defaults apply again.
 
 `suppress` puts an address on the suppression list (reason `manual`, with the
-note), so no blog mails it; an address there for a complaint is widened to
+note), so no site mails it; an address there for a complaint is widened to
 all mail. `suppressed` says whether an address is on the list and why.
 `unsuppress` takes it off. A malformed address is refused. Each change is
 written to the site log, with the address masked.
@@ -445,7 +445,7 @@ generated database is refused.
 Comment text is not added to search. `--items 20000000`, with the default
 20,000,000 comments, takes about half an hour on a Mac Studio.
 
-The blog plugin must be on the plugin path: the posts are its `blog` type.
+`trovato_blog` must be on the plugin path: the posts are its `blog` type.
 
 ### Demo content
 
@@ -453,11 +453,11 @@ The blog plugin must be on the plugin path: the posts are its `blog` type.
 trovato generate --demo themes --admin-password <PASSWORD>
 ```
 
-Writes the five demo blogs the theme screenshots and accessibility checks
+Writes the five demo sites the theme screenshots and accessibility checks
 read, under the same rules: an empty database only, nothing written when the
 same demo is already there. Run it from a checkout: the text and photos are
 read from `assets/demo/` (`themes.toml`, the photos, and `SOURCES.md` saying
-where each photo came from). Each blog answers at `<name>.demo.test`, so point
+where each photo came from). Each site answers at `<name>.demo.test`, so point
 those names at the server (a hosts file entry, or Chromium's
 `--host-resolver-rules`) and set `TENANT_RESOLUTION_METHOD=host`:
 
@@ -505,8 +505,8 @@ Item '0193b0c4-1f2e-7a00-8000-000000000002' deleted.
 Before it exits it tells running servers to drop their cached copies (the
 `Items` and `Menus` cache generations, waiting for Redis to answer) and hands
 the edge cache purge to any enabled purge plugin. On a hosted network each
-item is deleted in the scope of its own blog, so the menu links it takes with
-it are that blog's only.
+item is deleted in the scope of its own site, so the menu links it takes with
+it are that site's only.
 
 There is no delete by type or by query. To delete many items, list their ids
 here, or give an import file one `delete` record per id
@@ -536,7 +536,7 @@ its revisions, so a running server's cached copy of the item drops.
 ## `trovato references rebuild`
 
 ```
-trovato references rebuild [--blog <machine_name>]
+trovato references rebuild [--site <machine_name>]
 ```
 
 Rewrites the item reference index (`item_reference`: one row per item that
@@ -547,11 +547,11 @@ the upgrade that adds the index (it starts empty), after a rollback and
 upgrade again, after a type's field definitions change which fields name
 items, and for repair.
 
-It walks each blog's items by id, 1,000 per transaction, each item's row
+It walks each site's items by id, 1,000 per transaction, each item's row
 locked while its references are written, so it runs on a live site beside
-editors' saves, and a second run writes nothing new. Without `--blog` it
-rebuilds every blog, the network's own site first, each with its own types'
-field definitions. It prints one line per blog:
+editors' saves, and a second run writes nothing new. Without `--site` it
+rebuilds every site, the main site first, each with its own types'
+field definitions. It prints one line per site:
 
 ```
 Rebuilt the references of 1204 items on 'default': 377 references.
@@ -601,61 +601,61 @@ as the administrator, like every other command on this page
 Log lines from `trovato stage` go to stderr, so stdout is only the output
 above.
 
-## `trovato config export` and `import` with `--blog`
+## `trovato config export` and `import` with `--site`
 
 ```
-trovato config export [<dir>] [--clean] --blog <machine_name>
-trovato config import [<dir>] [--dry-run] --blog <machine_name>
+trovato config export [<dir>] [--clean] --site <machine_name>
+trovato config import [<dir>] [--dry-run] --site <machine_name>
 ```
 
-In `host` mode, `--blog` runs the whole command in the named blog, as a
-request on the blog's own host runs: an import writes every row to that
-blog (its own item types, gathers, text formats, categories, tags, aliases,
+In `host` mode, `--site` runs the whole command in the named site, as a
+request on the site's own host runs: an import writes every row to that
+site (its own item types, gathers, text formats, categories, tags, aliases,
 menu links, tiles, files, items, translations, its own settings, and the
 rows of a plugin config table that has `tenant_id`), and an export writes
-that blog's own rows only, never another blog's, nor a network item type,
-format or gather the blog merely inherits. A name no blog has, and the
-network's own site's (`default`, whose config the commands without the
+that site's own rows only, never another site's, nor a network item type,
+format or gather the site merely inherits. A name no site has, and the
+main site's (`default`, whose config the commands without the
 flag handle), are refused before anything is written. An import into a
-blog runs no plugin migrations and resolves no `env:` value.
+site runs no plugin migrations and resolves no `env:` value.
 
-- A file the blog cannot hold is skipped, with one warning naming it and
+- A file the site cannot hold is skipped, with one warning naming it and
   why, and counted as `skipped` in the summary: a `plugin_status` file (a
-  blog's plugins are enabled with `trovato blog plugin enable`), a `role`
-  (a blog's own roles are made with `trovato blog role add`), a `language`,
+  site's plugins are enabled with `trovato site plugin enable`), a `role`
+  (a site's own roles are made with `trovato site role add`), a `language`,
   `stage`, `lens`, `search_field_config` or `vote_kind` file (the
-  network's), a `variable` that is not one of a blog's own settings, and
+  network's), a `variable` that is not one of a site's own settings, and
   the rows of a plugin table with no `tenant_id`. An `env:` value is never
-  resolved for a blog.
-- A blog's own settings are `site_name`, `site_slogan`, `site_front_page`,
+  resolved for a site.
+- A site's own settings are `site_name`, `site_slogan`, `site_front_page`,
   its theme choice and theme settings, and every `plugin.<plugin>.<key>`
-  variable of a plugin the blog runs (enabled on the network and on the
-  blog). A variable of a plugin the blog does not run is skipped with a
-  warning naming the plugin; enable the plugin on the blog first. A
+  variable of a plugin the site runs (enabled on the network and on the
+  site). A variable of a plugin the site does not run is skipped with a
+  warning naming the plugin; enable the plugin on the site first. A
   plugin's secret (a token or key) stays the network's either way. Every
   other variable (`site_mail`, `user_registration`, `cron_interval_secs`
   and the rest) is the network's and skipped. An export writes the same
   settings, so it imports back unchanged.
 - A file the network holds exactly as the file says (a built in text
-  format, say) is what every blog inherits: skipped with a warning, so a
+  format, say) is what every site inherits: skipped with a warning, so a
   whole single site export loads.
-- Any other file whose id another blog or the network already holds (an
+- Any other file whose id another site or the network already holds (an
   item, an alias, a gather's `query_id`, a network item type's name), a
-  menu link under another blog's link, and a tile whose machine name is
+  menu link under another site's link, and a tile whose machine name is
   taken elsewhere fail the import, naming the file, and nothing at all is
   written.
 - An entity stored exactly as its file says is left alone and counted as
-  `unchanged`, so importing a blog's own export, or the same directory a
+  `unchanged`, so importing a site's own export, or the same directory a
   second time, reports no change.
-- Without `--blog` both commands are as they always were.
+- Without `--site` both commands are as they always were.
 
-The order to move a site onto a blog is in
-[`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md#loading-a-site-into-a-blog).
+The order to move a single site onto a hosted site is in
+[`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md#loading-a-single-site-into-a-hosted-site).
 
 ## `trovato import`
 
 ```
-trovato import <file> [--dry-run] [--in-process] [--blog <machine_name>] [--skip-upload-limits]
+trovato import <file> [--dry-run] [--in-process] [--site <machine_name>] [--skip-upload-limits]
 ```
 
 Imports content from another site, keeping each record's id and its created
@@ -723,12 +723,12 @@ are in [`docs/design/import.md`](design/import.md); a worked example is in
 - `--in-process` imports in the command's own process even when a server is
   running (an offline load, a fresh install). The database ends the same
   either way.
-- `--blog <machine_name>` imports into that blog of a hosted network rather
-  than the network's own site: every row is read and written in that blog
-  only, a record naming another blog's id fails, and `user` records create,
-  update and delete that blog's own accounts (an id held by another site fails
+- `--site <machine_name>` imports into that site of a hosted network rather
+  than the main site: every row is read and written in that site
+  only, a record naming another site's id fails, and `user` records create,
+  update and delete that site's own accounts (an id held by another site fails
   naming it); `item`, `revision` and `comment` records name authors among them.
-  One file loads a whole blog: its content, its authors and its people.
+  One file loads a whole site: its content, its authors and its people.
 - A job whose server stops while it runs is rolled back with that server's
   connection, marked failed when next seen by any server or waiting command,
   and never run again by itself; run the command again.

@@ -3,7 +3,7 @@
 Status: proposed. Reverses [gap-analysis.md](../alignment/gap-analysis.md) #11
 and [roadmap.md](../alignment/roadmap.md)'s "Actions/Trigger system" row, both of
 which said webhooks plus the tap system cover the same ground. They do, for a
-plugin author who writes Rust. They do nothing for a blog owner on
+plugin author who writes Rust. They do nothing for a site owner on
 the Trovato hosting network who writes no code at all, and that is the audience this note is
 for.
 
@@ -32,12 +32,12 @@ Verified against `main` at `0833f5e` (plugin API `(0, 107)`) on 2026-11-23.
 
 ## 1. Why this, why now
 
-The Trovato hosting network hosts blogs for strangers. A stranger who wants "when a comment
+The Trovato hosting network hosts sites for strangers. A stranger who wants "when a comment
 needs approval, email me" or "when someone pays, give them the supporter role"
 today has one path: write a WASM plugin in Rust, implementing a tap, uploading
 it to a kernel that treats every plugin as code the operator vetted. That is
 the right model for a developer extending the kernel. It is no model at all
-for the blog owner the hosted network exists to serve, and it is a gap other
+for the site owner the hosted network exists to serve, and it is a gap other
 CMS ecosystems have filled with rule engines of their own, and WordPress
 hosts fill with Automator-class plugins. The skip in the gap analysis was
 reasoning about a
@@ -48,7 +48,7 @@ person, so "write a plugin" stops being an answer at all for nearly everyone
 who will ask for this.
 
 This note designs the smallest events/conditions/actions layer that covers the
-cases a blog owner or small business actually brings — [section 14](#14-ten-worked-examples)
+cases a site owner or small business actually brings — [section 14](#14-ten-worked-examples)
 lists ten — without becoming a second programming language, a second
 permission system, or a second place the plugin API can break.
 
@@ -85,7 +85,7 @@ JavaScript or Python code node). Powerful, and the code node is exactly the
 "no code" promise's escape hatch undone — a Zapier "Code by Zapier" step or an
 n8n Function node is arbitrary code running with the workflow's credentials,
 which is also the thing this project's own "no plugin runs arbitrary user
-code" boundary rules out for a hosted network of untrusted blog owners. What
+code" boundary rules out for a hosted network of untrusted site owners. What
 to copy: a visual chain of discrete steps is a legible mental model. What to
 avoid: once a code step exists, the no-code promise is cosmetic, because
 anything a condition or action can't do gets done in the code step instead,
@@ -113,7 +113,7 @@ and/or/not) — no expression language. Actions are a fixed set that each call
 exactly the kernel service a human or a normal plugin would call for the same
 effect (`ItemService`, `RoleService`, the moderation transition table, the
 mail and `http` host interfaces, `CacheLayer`), through the same permission
-checks, as a per-blog, least-privilege service account that is never the
+checks, as a per-site, least-privilege service account that is never the
 kernel's own background authority.
 
 ```
@@ -327,14 +327,14 @@ syntax, just a nested structure the builder UI assembles):
   language that could express it and everything else besides.
 - **Item matches a named, saved Gather view**: a boolean condition, not a
   count — "is this item currently in view V", where V is picked from the
-  list of Gather views the blog already has, the same picker an editor
+  list of Gather views the site already has, the same picker an editor
   already uses to choose a view for a page. Distinct from the count
   condition below: this one hands the matching item to the rest of the rule,
   which a count cannot. Subject to the same async-only restriction given
   with the count condition below, for the same reason.
-- **Role and blog membership**: checked through the same
+- **Role and site membership**: checked through the same
   `PermissionService`/`user_has_permission` path as any access check — no
-  separate Rules permission model. "Blog membership" is written against the
+  separate Rules permission model. "Site membership" is written against the
   tenant model BL-129 has not yet decided; until it lands, every condition
   implicitly scopes to `DEFAULT_TENANT_ID`, and the field exists in the
   condition schema now so no rule needs rewriting once tenancy is real.
@@ -375,7 +375,7 @@ syntax, just a nested structure the builder UI assembles):
 
 **No general expression language.** An action or condition that runs
 arbitrary code is the one feature nobody can secure, review or upgrade, which
-is exactly the risk a hosted network with untrusted blog owners cannot carry.
+is exactly the risk a hosted network with untrusted site owners cannot carry.
 It is also explicitly out of scope: "Rules that run arbitrary user code". The
 fixed set above is chosen to cover the comparisons the ten worked examples
 need and the comparisons site builders most often reach for (field compare,
@@ -397,7 +397,7 @@ underneath it:
 | Create an item (incl. from a form submission) | `ItemService::create` | no |
 | Send an email | `mail.send-to-user` / `send-to-site-contacts` host functions | no |
 | Call a webhook | the `http` host interface (hardened client) | no |
-| Add / remove a role within a blog *(withheld until BL-132, see below)* | `RoleService::assign_to_user` / `remove_from_user` | no |
+| Add / remove a role within a site *(withheld until BL-132, see below)* | `RoleService::assign_to_user` / `remove_from_user` | no |
 | Hold for moderation | set `CommentStatus::Pending` (comments) or a moderation/stage move (items) | no — `comment.insert` and `item.insert` are both post-commit, queued events, same as every event but the four named above |
 | Refresh cached pages (a path or tag) | `CacheLayer::invalidate` / `invalidate_tag` | no |
 | Start another rule set | re-enters [section 7](#7-execution)'s dispatch with `rules_depth + 1` | no |
@@ -422,11 +422,11 @@ directly.
 `item_background` capability — the authority `stage-workflow.md` section 7
 describes cron and import writes carrying, which bypasses the normal
 permission check by design for trusted internal callers. Rules is not a
-trusted internal caller; it is configuration a blog owner wrote, and it must
-be checked exactly like a human. Each blog that enables Rules gets one
+trusted internal caller; it is configuration a site owner wrote, and it must
+be checked exactly like a human. Each site that enables Rules gets one
 non-interactive service-account user (cannot authenticate interactively,
 flagged the same way the anonymous user already is), and every action a
-rule on that blog takes is attributed to and permission-checked against that
+rule on that site takes is attributed to and permission-checked against that
 account through the unmodified `user_has_permission` / `check_access` /
 `tap_field_access` paths — the same gates a human edit goes through.
 
@@ -443,7 +443,7 @@ screens do not call and cannot inherit for free. So this design does not
 claim an existing kernel guarantee it would only be reusing; it states the
 requirement plainly, at **both** places that call `assign_to_user`:
 
-- The account-configuration screen (who the blog owner lets the service
+- The account-configuration screen (who the site owner lets the service
   account impersonate, permission-wise) only offers, and on every submit
   re-checks, a role whose permissions are all already covered by permissions
   the granting owner holds at that moment — modeled on
@@ -465,45 +465,45 @@ requirement plainly, at **both** places that call `assign_to_user`:
   can only narrow a target user's access, never grant more than the account
   itself holds, so there is nothing for it to escalate.
 
-Demoting the account later immediately constrains every rule on that blog,
+Demoting the account later immediately constrains every rule on that site,
 because the account's runtime permissions (not a one-time grant record) are
 what both checks above and every other action are checked against.
 
 **The add/remove-a-role action is withheld until roles are tenant-scoped.**
 Per `docs/BACKLOG.md` BL-132, `roles`/`user_roles`/`role_permissions` carry no
 tenant column today — a role grant is install-wide, full stop, regardless of
-which blog's screen made it. Gating only *network* rules on tenancy
+which site's screen made it. Gating only *network* rules on tenancy
 ([section 8](#8-tenancy-and-security)) is not enough on its own: an ordinary
-per-blog rule's "add a role" action would reach every blog the moment a
+per-site rule's "add a role" action would reach every site the moment a
 second one exists on the install, which contradicts this section's own "a
-per-blog rule literally cannot touch another blog's data" claim for exactly
+per-site rule literally cannot touch another site's data" claim for exactly
 this one action. The fix is not a documentation caveat; it is a capability
 check in the action itself: "add/remove a role" is refused at save time and
 at run time once more than one row exists in the `tenant` table
-(`crates/kernel/src/models/tenant.rs`, counting real blogs only — the
+(`crates/kernel/src/models/tenant.rs`, counting real sites only — the
 network sentinel tenant below is not a row there, so it never trips this
 guard on its own) — a count the Rules plugin can check cheaply without
 waiting on BL-129/130 to decide anything else — until BL-132 ships
 tenant-scoped roles. It ships, guarded this way, with Part 4
 ([section 16](#16-build-plan)) — the same part as every other queued action,
-since this one is never inline-safe either — and works today's single-blog
+since this one is never inline-safe either — and works today's single-site
 reality; the guard is lifted at the same time network rules ship, in Part 8,
 not before.
 
 **Network rules** (a rule whose scope is the whole network rather than one
-blog — e.g., "feature this post on the network front page") exist because
+site — e.g., "feature this post on the network front page") exist because
 the goal this design was set names "a network administrator" as a distinct
-actor from a blog owner, independent of whether one of the ten worked
+actor from a site owner, independent of whether one of the ten worked
 examples needs the category — it is a separate, more tightly gated category:
 visible only to users
 holding a new `administer network rules` permission, stored with a sentinel
-tenant ("network", not a blog id) so a per-blog rule's condition and action
-evaluation is *always* scoped to its own blog's `tenant_id` server-side, not
-merely hidden from the per-blog builder UI. A per-blog rule literally cannot
-construct a condition or action that reads or writes another blog's data
+tenant ("network", not a site id) so a per-site rule's condition and action
+evaluation is *always* scoped to its own site's `tenant_id` server-side, not
+merely hidden from the per-site builder UI. A per-site rule literally cannot
+construct a condition or action that reads or writes another site's data
 through any action whose underlying kernel call is already tenant-scoped,
 because the query and write calls it goes through are given the configuring
-blog's tenant id, not one a plugin could forge — the role-grant action above
+site's tenant id, not one a plugin could forge — the role-grant action above
 is called out as today's one exception, and withheld for exactly that
 reason until it is not.
 
@@ -564,25 +564,25 @@ uses for repeated errors — recursion is treated as a particular, diagnosable
 kind of repeated failure, not a separate mechanism.
 
 **Budgets**, each independently enforced: per-rule runs per minute (default
-60), per-blog outgoing emails per hour, per-blog outgoing webhook calls per
+60), per-site outgoing emails per hour, per-site outgoing webhook calls per
 minute (a new `rules_webhook` rate bucket, configured the same way every
 other bucket already is — `TROVATO_RATE_LIMIT_RULES_WEBHOOK` /
 `rate_limit.rules_webhook`), and one network-wide ceiling on total queued
 Rules jobs, past which new jobs are refused and logged rather than queued,
 while jobs already queued keep draining under the existing per-plugin
-fairness cap (`MAX_QUEUE_ITEMS_PER_CYCLE`) — so one blog's bug cannot starve
-every other blog's rules.
+fairness cap (`MAX_QUEUE_ITEMS_PER_CYCLE`) — so one site's bug cannot starve
+every other site's rules.
 
 The email budget needs its own honest accounting. `mail.send-to-user`'s
 `mail_users`/`mail_recipient` rate buckets (`crates/kernel/src/host/mail.rs`)
 are keyed by `plugin:{plugin_name}` — one shared ceiling for the whole Rules
-plugin across every blog on the install, not per blog. Rules' own per-blog
-cap is a fair-share allocation *inside* that shared ceiling (each blog is
+plugin across every site on the install, not per site. Rules' own per-site
+cap is a fair-share allocation *inside* that shared ceiling (each site is
 given a fraction of it and refused, with a notice, once its own fraction is
-spent), which stops one blog's rules from starving another's — but it
-cannot raise the shared ceiling itself, so a large number of active blogs
+spent), which stops one site's rules from starving another's — but it
+cannot raise the shared ceiling itself, so a large number of active sites
 sharing one install can still collectively hit the kernel's per-plugin bound
-even when every individual blog stays inside its fair share. That is a real,
+even when every individual site stays inside its fair share. That is a real,
 known limitation of a plugin-wide bucket serving many tenants, not something
 this design solves; the fix, a per-tenant mail bucket in the kernel, is the
 kernel's to build and is out of this plan's scope.
@@ -608,11 +608,11 @@ an explicit, builder-visible weight is the fix the survey already points to.
 
 ## 8. Tenancy and security
 
-Rules is per blog by construction: every rule's conditions and actions are
-evaluated against the configuring blog's `tenant_id`, server-side, not as a
+Rules is per site by construction: every rule's conditions and actions are
+evaluated against the configuring site's `tenant_id`, server-side, not as a
 UI-level restriction. Network rules are a distinct, separately-permissioned
-category ([section 6](#6-actions)). A blog owner's rule can touch only that
-blog's data because every service call it makes — `ItemService`, Gather
+category ([section 6](#6-actions)). A site owner's rule can touch only that
+site's data because every service call it makes — `ItemService`, Gather
 queries — is already tenant-scoped wherever the kernel's tenancy model is
 wired, and Rules adds no path around that scoping. Role grants are the one
 named exception: roles carry no tenant column at all today (BL-132), so the
@@ -626,7 +626,7 @@ tables and a `tenant_id` column exist on ten kernel tables, but
 roles are install-wide (BL-132). `docs/design/hosted-tenancy.md` (BG4) does
 not exist yet. Until BL-129 is decided and BL-130/132 build it, Rules runs
 against the one `DEFAULT_TENANT_ID` every other kernel subsystem already
-assumes, which is safe (there is exactly one "blog" that exists today) but
+assumes, which is safe (there is exactly one "site" that exists today) but
 not yet the multi-tenant isolation this section promises. Every place this
 design reads or writes `tenant_id` is written to need zero rework once BL-129
 lands — the field is in the schema, the condition set and the action
@@ -638,7 +638,7 @@ explicitly after BL-129/130/132, for exactly this reason.
 Outgoing webhooks, secrets, least privilege and the no-item_background rule
 are covered in [section 6](#6-actions); they hold regardless of the tenancy
 dependency above, because they are about what a rule's configured actor may
-do, not about which blog's data it may see.
+do, not about which site's data it may see.
 
 ## 9. Storage, upgrades and portability
 
@@ -668,12 +668,12 @@ weight, enabled flag, owner tenant_id) under `[config] tables` the way any
 other plugin's config-shaped table already can, and gets YAML export,
 re-import and diffability for free, with zero kernel changes beyond the ones
 already listed in [section 13](#13-where-it-lives). This both corrects the
-precedent and keeps the claim it was meant to support: a blog's automation
+precedent and keeps the claim it was meant to support: a site's automation
 ships in the same config bundle as its content types and Gather queries,
 without the kernel growing a second storage model or bespoke CRUD to carry
 it. The honest limitation is unchanged: config export today has no tenant
 scoping at all (confirmed: `export_config`/`import_config` take no tenant
-parameter), so a multi-blog export is exactly as unfinished for Rules as for
+parameter), so a multi-site export is exactly as unfinished for Rules as for
 every other config-shaped table, pending the BL-129 decision.
 
 **Catalogue versioning** is covered in [section 4](#4-events): additive-only
@@ -693,14 +693,14 @@ entry — the triggering event and its id, each condition evaluated and its
 result, each action attempted and its outcome (success, error, or
 skipped-as-already-executed), duration, and the queue job id where
 applicable — retained for a bounded window (default 30 days or the most
-recent N runs per rule, whichever is smaller, configurable per blog to bound
+recent N runs per rule, whichever is smaller, configurable per site to bound
 storage). The run-log **screen** shows this in plain language first, success
 or not — "Ran 2 minutes ago on 'Welcome post', sent one email" when it
 worked, "Ran 2 minutes ago on 'Welcome post', couldn't send the email (mail
 server unavailable) — will try again" for an error, "Ran 2 minutes ago,
 already sent — skipped" for an idempotent skip — with the queue job id,
 schema version and other internal fields folded under an optional "technical
-details" twisty, for the blog owner who wants them and invisible to the one
+details" twisty, for the site owner who wants them and invisible to the one
 who does not.
 
 **Dry run**: pick an existing item (or, for events without a natural item —
@@ -712,7 +712,7 @@ implementation for a `describe` alongside its `execute`, a small, fixed cost
 paid once per action type, not per rule.
 
 **Auto-disable**: a rule that errors on N consecutive runs (default 5) is
-disabled automatically, and its owner (the blog's configured contact, via the
+disabled automatically, and its owner (the site's configured contact, via the
 existing mail path) gets one notice naming the rule and the last error. The
 same path fires for a removed catalogue event or field (section 9) and for a
 detected recursion cycle (section 7) — three triggers, one consequence, one
@@ -734,7 +734,7 @@ for a job every one of the ten worked examples does with a flat when/if/then.
 
 Two rules the builder follows everywhere, stated once rather than repeated
 per condition and action: **every value that names an existing thing is a
-dropdown of that blog's own named things** — a form by its title, a
+dropdown of that site's own named things** — a form by its title, a
 vocabulary by its name, a Gather view by its name, a configured plan or
 webhook partner by its label, never a typed machine name, so a rule cannot
 silently do nothing because of a mistyped machine name. And **when more than one rule listens on the same event, the list
@@ -745,7 +745,7 @@ already defines, not a number a blogger is asked to assign by hand.
 **Onboarding for "matches a saved view".** A condition that names a Gather
 view is only as usable as getting one to exist in the first place, and this
 design does not ask a blogger to go find the Gather admin unguided to build
-it. When a blogger picks "item matches a saved view" and the blog has none
+it. When a blogger picks "item matches a saved view" and the site has none
 yet (or none that fit), the condition's own picker offers "create one now,"
 opening Gather's existing filter-based builder (already a no-code screen,
 per [section 2](#2-what-other-systems-teach)) pre-seeded from a short list
@@ -781,16 +781,16 @@ plausibly) is the case the table calls out rather than papers over: the
 builder UI warns past a configurable soft ceiling (default 20 inline-safe
 actions across all rules on one sync event), and the cumulative time those
 actions added to the request is surfaced only in a technical/ops view gated
-behind a separate permission, not the ordinary per-rule run log a blog owner
+behind a separate permission, not the ordinary per-rule run log a site owner
 sees — a millisecond figure is an operator's signal, not a blogger's,
 because a hosted network's sync-path latency budget belongs to every tenant
-sharing the server, not to one blog's rule count.
+sharing the server, not to one site's rule count.
 
 ## 13. Where it lives
 
 **The Rules plugin** (new, `plugins/trovato_rules`): the `rule` table and its
 `[config] tables` export, the builder UI, the run log, condition/action
-evaluation, the per-blog service account, queue worker, dry run, and
+evaluation, the per-site service account, queue worker, dry run, and
 auto-disable. Everything in [sections 5–11](#5-conditions) that is not
 explicitly called out below as a kernel change lives here.
 
@@ -839,7 +839,7 @@ later the same additive way if a future case needs it.
 
 Each as event / conditions / actions, in the words the builder would actually
 show a blogger — a picked value is always a name from an existing list on
-that blog (a form's title, a vocabulary's name, a configured plan, a
+that site (a form's title, a vocabulary's name, a configured plan, a
 configured partner), never a typed machine name, per [section 11](#11-ui).
 
 1. **Notify the author when a comment is held.**
@@ -849,7 +849,7 @@ configured partner), never a typed machine name, per [section 11](#11-ui).
 2. **Publish a scheduled post and post it to a webhook.**
    When: *every few minutes* (`cron.tick`). If: *the item matches the saved
    view* "Posts due to publish" — a Gather view listing drafts whose publish
-   date has passed, picked from the blog's list of views or, if none fits
+   date has passed, picked from the site's list of views or, if none fits
    yet, created on the spot from a one-click starter the "matches a saved
    view" condition itself offers for this exact case (see
    [section 11](#11-ui)'s onboarding note), rather than sending the blogger
@@ -901,7 +901,7 @@ configured partner), never a typed machine name, per [section 11](#11-ui).
     `plugins/trovato_webhooks` today — see [section 4](#4-events); written
     against that seam, not built by this plan.)*
     When: *a webhook arrives*. If: *it's from the configured partner*
-    "Review Syndicate" (a label the blog owner typed when they set up that
+    "Review Syndicate" (a label the site owner typed when they set up that
     partner, not a slug). Then: *post the payload's text as a comment* on the
     named item.
 
@@ -934,7 +934,7 @@ prove the forward fires and the zero-listener path stays a no-op, and is
 reviewable and mergeable entirely on its own.
 
 **Part 2 — Rules plugin skeleton.** The `rule` table declared under
-`[config] tables` with its YAML export/import, the per-blog service account
+`[config] tables` with its YAML export/import, the per-site service account
 and its least-privilege role-grant screen (built fresh, per
 [section 6](#6-actions) — nothing lower in the stack enforces this for
 Rules), and bare CRUD (list, enable, disable, delete) with no builder UI yet
@@ -960,7 +960,7 @@ which in practice is every action except the Part 3 inline-safe set, since
 none of the ten examples' triggering events is one of the four synchronous
 ones and [section 7](#7-execution) queues everything else always — plus the
 per-rule run log, the idempotency key check, and the
-per-rule/per-blog/network budgets, including the per-blog fair-share mail
+per-rule/per-site/network budgets, including the per-site fair-share mail
 accounting inside the shared plugin-wide bucket. This is the point at which
 worked examples 1, 3, 6, 7, 8 and 9 fully work — each needs only a core-set
 condition (or none) and a queued action, nothing from Parts 5 or 6.
@@ -984,7 +984,7 @@ split on every action, the dry-run picker, and the run-log viewer screen.
 **Part 8 — network-scoped rules, and general availability of the role
 action.** Gated on BL-129/130/132 landing first: the `administer network
 rules` permission, the network sentinel tenant, the builder UI's
-blog-vs-network mode switch, and lifting the single-blog restriction on
+site-vs-network mode switch, and lifting the single-site restriction on
 add/remove-a-role from [section 6](#6-actions) now that roles carry a
 tenant.
 

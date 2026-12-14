@@ -204,8 +204,8 @@ under an earlier choice wait for a provider rather than fail. Finished rows lose
 their bodies after seven days and are deleted after ninety.
 
 **Limits**, both refused at queue time with a clear error, counted and inserted
-under one lock per blog so concurrent callers cannot pass them together:
-`MESSAGE_DAILY_LIMIT` (default 200 per blog per 24 hours) and
+under one lock per site so concurrent callers cannot pass them together:
+`MESSAGE_DAILY_LIMIT` (default 200 per site per 24 hours) and
 `MESSAGE_RECIPIENT_HOURLY_LIMIT` (default 5 per recipient per hour); 0 means no
 limit. A looping plugin costs real money. The recipient is normalised with
 `content::field_value::telephone_e164`, the one E.164 function; a number without
@@ -349,7 +349,7 @@ Candidates, none built yet:
   described as data like the human check. Waiting: the research in
   [privacy-and-consent.md](privacy-and-consent.md) found no requirement for an
   outside consent manager, and a slot is chosen for the whole install while a
-  banner provider would be per blog, so the built in banner comes first and
+  banner provider would be per site, so the built in banner comes first and
   this slot is designed when a site needs a certified consent manager.
 - `media.embed` (`chain`): resolving remote media beyond the built in providers.
 
