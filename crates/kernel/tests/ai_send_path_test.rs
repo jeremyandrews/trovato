@@ -1561,6 +1561,7 @@ fn an_unanswered_or_overlapping_exchange_is_never_answered_again() {
     });
 }
 
+
 // =============================================================================
 // B407b: the chat page's profile section, the effective prompt, the usage row
 // =============================================================================
@@ -1728,6 +1729,7 @@ fn the_chat_page_saves_the_profile_section_and_refuses_what_it_should() {
     use trovato_kernel::services::ai_profile::{Formality, Format, LanguagePolicy, Length};
     run_test(async {
         let app = shared_app().await;
+        SERIAL.hold().await;
         clean_profile_state(app).await;
 
         let admin_name = common::username("b407b_chat_admin");
@@ -1854,6 +1856,7 @@ fn the_chat_page_shows_the_system_message_the_chatbot_would_send() {
     use trovato_kernel::services::ai_profile::{ReplyLanguage, Surface};
     run_test(async {
         let app = shared_app().await;
+        SERIAL.hold().await;
         clean_profile_state(app).await;
 
         let name = common::username("b407b_chat_view");
@@ -1943,7 +1946,7 @@ fn the_chat_page_shows_the_system_message_the_chatbot_would_send() {
 fn the_chat_page_counts_browser_line_breaks_and_follows_retrieval() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         clean_profile_state(app).await;
 
         let name = common::username("b407b_chat_crlf");
@@ -2015,6 +2018,7 @@ fn a_chatbot_answer_logs_the_hash_of_the_system_message_it_sent() {
     use trovato_kernel::services::ai_profile::AiProfile;
     run_test(async {
         let app = shared_app().await;
+        SERIAL.hold().await;
         for key in ["ai_providers", "ai_defaults", "ai_switch"] {
             preserve_config(app, key).await;
         }

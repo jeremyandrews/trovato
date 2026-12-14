@@ -3301,7 +3301,7 @@ fn the_assistant_page_saves_the_profile_section_and_refuses_what_it_should() {
     use trovato_kernel::services::ai_profile::{Formality, Format, Length};
     common::run_test(async {
         let app = app();
-        common::hold_until_cleanup(SITE_LOCK.lock().await);
+        SITE_LOCK.hold().await;
         own_profile(app).await;
         set_config(app, base_config()).await;
         let admin = app
@@ -3415,7 +3415,7 @@ fn the_assistant_page_saves_without_the_site_guidance_and_previews_what_a_save_k
     use trovato_kernel::services::ai_profile::{AiProfile, LanguagePolicy};
     common::run_test(async {
         let app = app();
-        common::hold_until_cleanup(SITE_LOCK.lock().await);
+        SITE_LOCK.hold().await;
         own_profile(app).await;
         set_config(app, base_config()).await;
         let profile = AiProfile {
@@ -3481,7 +3481,7 @@ fn the_assistant_page_shows_the_system_message_of_each_scope() {
     use trovato_kernel::services::ai_profile::{ReplyLanguage, Surface};
     common::run_test(async {
         let app = app();
-        common::hold_until_cleanup(SITE_LOCK.lock().await);
+        SITE_LOCK.hold().await;
         own_profile(app).await;
         set_config(app, base_config()).await;
         let admin = app
@@ -3564,7 +3564,7 @@ fn an_assistant_turn_logs_the_hash_of_the_system_message_it_sent() {
     use trovato_kernel::services::ai_profile::{AiProfile, SurfaceLayers};
     common::run_test(async {
         let app = app();
-        common::hold_until_cleanup(SITE_LOCK.lock().await);
+        SITE_LOCK.hold().await;
         own_profile(app).await;
         set_config(app, base_config()).await;
         let recorder = use_provider(app, "open_ai_compatible").await;
