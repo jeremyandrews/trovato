@@ -11,9 +11,9 @@
 #   SHARD=1 TOTAL_SHARDS=4 ./scripts/ci-test-shard.sh
 #
 # CARGO_TEST is the command that builds and runs them, `cargo test` unless
-# set: the Coverage job runs the same partition under `cargo llvm-cov
-# --no-report`, so each of its shards links only its own share of the
-# instrumented test binaries.
+# set. The Coverage job runs the same partition with `cargo test` under the
+# environment `cargo llvm-cov show-env` sets, so each of its shards builds
+# only its own share of the instrumented tests (scripts/ci-coverage-shard.sh).
 #
 # Two more modes (B219), for CI's Test job, which compiles once and runs on
 # shards that compile nothing:
@@ -326,9 +326,11 @@ CARGO_TEST="${CARGO_TEST:-cargo test}"
 # module prefix), so the timings, the slow test budget and its allowlist see
 # the same names as before.
 #
-# Only for `cargo test`: the Coverage job's `cargo llvm-cov` must start every
-# test process itself to collect its profile, so it keeps one binary per
-# target. BUNDLE=0 turns the bundle off here too.
+# Only for `cargo test`, the default. The Coverage job runs this script with
+# `cargo test` too, under the environment `cargo llvm-cov show-env` sets, so
+# the bundle and the processes started from it are instrumented and write
+# their profiles where the report reads them (scripts/ci-coverage-shard.sh).
+# BUNDLE=0 turns the bundle off.
 if [ -z "${BUNDLE:-}" ]; then
   if [ "$CARGO_TEST" = "cargo test" ]; then BUNDLE=1; else BUNDLE=0; fi
 fi

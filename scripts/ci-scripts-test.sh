@@ -1362,29 +1362,45 @@ cat > "$WORK/cov/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 echo "cargo $*" >> "$COV_LOG"
 case "$*" in
-  *nextest*) exit "${UNIT_EXIT:-0}" ;;
+  "llvm-cov show-env --sh")
+    [ -n "${NO_ENV:-}" ] && exit 0
+    echo "export LLVM_PROFILE_FILE='$CARGO_TARGET_DIR/p-%p-%32m.profraw'"
+    echo "export CARGO_LLVM_COV_TARGET_DIR='$CARGO_TARGET_DIR'"
+    exit 0 ;;
+  *nextest*) echo "unit env $LLVM_PROFILE_FILE" >> "$COV_LOG"; exit "${UNIT_EXIT:-0}" ;;
+  "llvm-cov report"*) : > lcov.info ;;
 esac
 exit 0
 STUB
 cat > "$WORK/cov/shard" <<'STUB'
 #!/usr/bin/env bash
-echo "integration with $CARGO_TEST" >> "$COV_LOG"
+echo "integration with $CARGO_TEST bundle $BUNDLE" >> "$COV_LOG"
+echo "integration env $LLVM_PROFILE_FILE" >> "$COV_LOG"
+[ -n "${NO_PROFILE:-}" ] || : > "$CARGO_LLVM_COV_TARGET_DIR/x-$$-$RANDOM.profraw"
 exit "${INTEGRATION_EXIT:-0}"
 STUB
 chmod +x "$WORK/cov/bin/cargo" "$WORK/cov/shard"
 cov() { # cov <shard> <unit exit> <integration exit>
-  rm -f "$WORK/cov/log"
-  (cd "$WORK/cov" && COV_LOG="$WORK/cov/log" PATH="$WORK/cov/bin:$PATH" SHARD=$1 \
+  rm -rf "$WORK/cov/log" "$WORK/cov/lcov.info" "$WORK/cov/t"
+  mkdir -p "$WORK/cov/t/llvm-cov-target"
+  (cd "$WORK/cov" && COV_LOG="$WORK/cov/log" PATH="$WORK/cov/bin:$PATH" SHARD=$1 CARGO_TARGET_DIR="$WORK/cov/t" \
     UNIT_EXIT=$2 INTEGRATION_EXIT=$3 CI_TEST_SHARD="$WORK/cov/shard" \
     "$ROOT/scripts/ci-coverage-shard.sh")
 }
 expect "coverage: a failing unit part fails the shard" 1 cov 1 1 0
-has "coverage: and the integration targets still run" "$WORK/cov/log" "integration with cargo llvm-cov --no-report"
+has "coverage: and the integration targets still run, from the bundle" "$WORK/cov/log" "integration with cargo test bundle 1"
+has "coverage: they run instrumented" "$WORK/cov/log" "integration env $WORK/cov/t/llvm-cov-target/p-%p-%32m.profraw"
+has "coverage: and so do the unit tests" "$WORK/cov/log" "unit env $WORK/cov/t/llvm-cov-target/p-%p-%32m.profraw"
 if grep -q "llvm-cov report" "$WORK/cov/log"; then fail "coverage: no report after a failure"; else pass "coverage: no report after a failure"; fi
 expect "coverage: a failing integration part fails the shard" 1 cov 2 0 1
 expect "coverage: both passing writes the report" 0 cov 3 0 0
 has "coverage: the report is written" "$WORK/cov/log" "cargo llvm-cov report --lcov --output-path lcov.info"
 if grep -q nextest "$WORK/cov/log"; then fail "coverage: shard 3 runs no unit part"; else pass "coverage: shard 3 runs no unit part"; fi
+cov_src_only() { NO_PROFILE=1 cov 3 0 0; }
+cov_no_env() { NO_ENV=1 cov 3 0 0; }
+expect "coverage: integration targets that write no profile fail" 1 cov_src_only
+expect "coverage: no instrumentation environment fails" 1 cov_no_env
+if grep -q "integration with" "$WORK/cov/log"; then fail "coverage: and runs nothing"; else pass "coverage: and runs nothing"; fi
 
 # ── ci-watchdog.sh (B575f) ──────────────────────────────────────────────────
 # The Coverage step's wrapper: passes the command's output and exit status

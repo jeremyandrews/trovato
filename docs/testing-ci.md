@@ -61,12 +61,25 @@ instrumentation and can fail like any other. It ran only after a merge until
 B371, and so failed on every push to `main` for two days while every pull
 request showed green. Shard 1 runs the library unit tests and shard 2 the
 binary targets' (no doc tests), and every shard its share of the integration
-targets over four shards, through `scripts/ci-test-shard.sh` with
-`CARGO_TEST="cargo llvm-cov --no-report"`, once, building its own binaries:
-`SHARD=1 TOTAL_SHARDS=4 ./scripts/ci-coverage-shard.sh` is the whole step.
-Both parts always run, so a failing unit test does not hide the integration
-targets. Sharded for disk as much as for time: one runner holding every
-instrumented test binary ran out of space.
+targets over four shards, through `scripts/ci-test-shard.sh`, once,
+building its own binaries: `SHARD=1 TOTAL_SHARDS=4
+./scripts/ci-coverage-shard.sh` is the whole step. It builds under the
+environment `cargo llvm-cov show-env` sets, so plain `cargo test` and
+`cargo nextest run` build instrumented binaries, and the shard's kernel
+targets build as one bundle, as in the Test job (below); `cargo llvm-cov
+report` then reads every test process's profile. Both parts always run, so
+a failing unit test does not hide the integration targets. Sharded for disk
+as much as for time: one runner holding every instrumented test binary ran
+out of space.
+
+The step runs under `scripts/ci-watchdog.sh` (B575f), which logs each
+target's start and end with the time, a heartbeat each minute with the
+runner's memory, swap, load, disk and pressure stalls, and the least memory
+the step saw. Seven minutes before the job's limit it dumps what still runs
+(the processes, the tests libtest reports as running over 60 s, the last
+lines of output); three and a half minutes before, it dumps again and stops
+the step, which fails naming the target that ran. A shard cut by the limit
+itself had lost its whole log: the runner never uploaded it.
 
 In the Unit tests job, a failing migration rule does not skip the unit
 tests, nor a failing library unit test the binaries': each runs on the
@@ -232,9 +245,14 @@ small targets took 146 CPU-seconds and 17 s to build at `-j4`; the same files
 as one bundle 13 CPU-seconds and 8 s. On CI the first passes' building went
 from 349 to 568 s a shard (`main` 47877529952) to 48 to 205 s (47890022149).
 
-The Coverage job keeps one binary per target: `cargo llvm-cov` has to start
-each test process itself to collect its profile, so the bundle is only used
-under the default `cargo test` (`BUNDLE=0` turns it off).
+The Coverage job uses the bundle too, since B575f: under the environment
+`cargo llvm-cov show-env` sets, a test process started from the bundle writes
+its profile where `cargo llvm-cov report` reads it. Before, it built one
+instrumented binary per target, about 95 a shard: 8 to 13 minutes of a green
+shard's 21 to 24, some 60 GB of the runner's disk, and the cause of the
+shards cut at the job limit in December 2026
+(`docs/design/ci-flakes-2026-12/b575f-before.md`). `BUNDLE=0` still turns
+the bundle off.
 
 ### The shared fixture is a library
 
