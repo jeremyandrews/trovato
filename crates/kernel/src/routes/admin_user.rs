@@ -10,7 +10,6 @@ use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::models::role::KERNEL_PERMISSIONS;
 use crate::models::role::well_known::{ANONYMOUS_ROLE_ID, AUTHENTICATED_ROLE_ID};
-use crate::models::user::ANONYMOUS_USER_ID;
 use crate::models::{CreateUser, UpdateUser, User};
 use crate::state::AppState;
 
@@ -1271,11 +1270,6 @@ async fn deletable_user(
     actor: &User,
     user_id: uuid::Uuid,
 ) -> Result<User, Response> {
-    // Prevent deleting anonymous user
-    if user_id == ANONYMOUS_USER_ID {
-        return Err(render_error("Cannot delete the anonymous user."));
-    }
-
     // Prevent deleting yourself
     if user_id == actor.id {
         return Err(render_error("Cannot delete your own account."));
@@ -1284,6 +1278,12 @@ async fn deletable_user(
     let Some(target_user) = state.users().find_by_id(user_id).await.ok().flatten() else {
         return Err(render_not_found());
     };
+
+    // A service account (`system`, `deleted user`) is not deleted by hand: the
+    // kernel needs it to own background work and kept content.
+    if target_user.is_service() {
+        return Err(render_error("Cannot delete a service account."));
+    }
 
     if !may_act_on(state, actor, &target_user).await {
         tracing::warn!(
@@ -1503,9 +1503,6 @@ async fn cancel_refusal(
     target_id: uuid::Uuid,
 ) -> Result<(User, User), Response> {
     let actor = require_permission(state, session, "administer users").await?;
-    if target_id == ANONYMOUS_USER_ID {
-        return Err(render_not_found());
-    }
     let Some(target) = state.users().find_by_id(target_id).await.ok().flatten() else {
         return Err(render_not_found());
     };

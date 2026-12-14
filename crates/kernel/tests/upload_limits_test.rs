@@ -426,12 +426,7 @@ fn the_anonymous_role_applies_to_the_anonymous_user() {
         .await;
         let files = app.state.files();
         assert_eq!(
-            files
-                .upload_limit(
-                    trovato_kernel::models::user::ANONYMOUS_USER_ID,
-                    "text/plain"
-                )
-                .await,
+            files.upload_limit(uuid::Uuid::now_v7(), "text/plain").await,
             1500
         );
         let (id, _, _) = user_with_roles(app, &[]).await;

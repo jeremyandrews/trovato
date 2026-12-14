@@ -32,6 +32,11 @@ use trovato_kernel::state::AppState;
 // workspace Cargo.toml, so `trovato --version` cannot drift from the release.
 #[command(name = "trovato", about = "Trovato", version)]
 struct Cli {
+    /// Run the command as this account, with exactly the access its roles grant.
+    /// Without it a command runs as the `system` service account.
+    #[arg(long = "as", global = true, value_name = "USER")]
+    acting_as: Option<String>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -1031,6 +1036,9 @@ async fn main() -> Result<()> {
     // Initialize tracing. The site log's rows wait in a channel until the
     // server has a database pool to write them to.
     let cli = Cli::parse();
+    if let Some(name) = cli.acting_as.clone() {
+        services::operator::set_acting_as(name);
+    }
     // `trovato doc` reads one file and needs no database, Redis, config or
     // logging, so it runs before any of them is set up.
     if let Some(Commands::Doc { action }) = &cli.command {
@@ -3280,7 +3288,7 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
             // role-add`'s own doc, `docs/admin-permissions.md`): whoever can
             // reach the database already has it, so `delete revisions` and
             // delete access on the item are not asked again here.
-            let operator = tap::UserContext::administrator(Uuid::nil(), Vec::new());
+            let operator = services::operator::context(&state).await?;
             match state
                 .items()
                 .delete_revision(item, revision, &operator)
@@ -3312,7 +3320,7 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
         }
         ItemAction::Delete { ids } => {
             // The same operator bypass as `revision-delete` above.
-            let operator = tap::UserContext::administrator(Uuid::nil(), Vec::new());
+            let operator = services::operator::context(&state).await?;
             let mut failed = 0usize;
             let mut deleted = 0usize;
             for id in &ids {
@@ -3394,7 +3402,7 @@ async fn run_stage_command(action: StageAction) -> Result<()> {
     let state = AppState::new(&config)
         .await
         .context("failed to initialize application state")?;
-    let operator = tap::UserContext::administrator(Uuid::nil(), Vec::new());
+    let operator = services::operator::context(&state).await?;
     let stages = state.stage();
 
     match action {

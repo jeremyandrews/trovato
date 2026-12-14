@@ -54,7 +54,7 @@ struct PermissionServiceInner {
     /// query each. The site is [`crate::tenant_scope::tenant`], `None`
     /// outside a `host` mode request, so what a user was found to hold on one
     /// site is never answered on another (hosted tenancy part 4).
-    user_cache: Cache<(Option<Uuid>, Uuid), UserAccess>,
+    user_cache: Cache<(Option<Uuid>, Option<Uuid>), UserAccess>,
 
     /// Database pool for cache misses.
     pool: PgPool,
@@ -131,10 +131,7 @@ impl PermissionService {
     /// on a site's own host what the anonymous visitor holds there (the
     /// site's own `anonymous user` role, BG52b).
     pub async fn anonymous_permissions(&self) -> Result<HashSet<String>> {
-        Ok(self
-            .access_for(crate::models::user::ANONYMOUS_USER_ID, true)
-            .await?
-            .permissions)
+        Ok(self.access_for(None).await?.permissions)
     }
 
     /// A user's permissions and role names, served from the TTL cache when it
@@ -143,12 +140,12 @@ impl PermissionService {
     /// Same lifetime and invalidation as [`user_permissions`](Self::user_permissions),
     /// which reads the same entry: a warm cache costs no query for either.
     pub async fn user_access(&self, user: &User) -> Result<UserAccess> {
-        self.access_for(user.id, user.is_anonymous()).await
+        self.access_for(Some(user.id)).await
     }
 
     /// The cached entry for `user_id`, loading it on a miss.
-    async fn access_for(&self, user_id: Uuid, anonymous: bool) -> Result<UserAccess> {
-        let key = (crate::tenant_scope::tenant(), user_id);
+    async fn access_for(&self, account: Option<Uuid>) -> Result<UserAccess> {
+        let key = (crate::tenant_scope::tenant(), account);
         if let Some(cached) = self
             .inner
             .metrics
@@ -157,7 +154,7 @@ impl PermissionService {
             return Ok(cached);
         }
 
-        self.load_access(user_id, anonymous).await
+        self.load_access(account).await
     }
 
     /// A user's access read from the database now, bypassing the cache and
@@ -165,16 +162,20 @@ impl PermissionService {
     /// process takes effect on the very next call, not when the cache entry
     /// or the cross process invalidation catches up.
     pub async fn user_access_fresh(&self, user: &User) -> Result<UserAccess> {
-        self.load_access(user.id, user.is_anonymous()).await
+        self.load_access(Some(user.id)).await
     }
 
-    async fn load_access(&self, user_id: Uuid, anonymous: bool) -> Result<UserAccess> {
-        let key = (crate::tenant_scope::tenant(), user_id);
-        let on_site = self.site_assignments(user_id, anonymous).await?;
-        let mut permissions = self.load_permissions(user_id, anonymous).await?;
-        let network_roles = if anonymous {
-            vec![well_known::ANONYMOUS_ROLE_NAME.to_string()]
-        } else {
+    /// The anonymous visitor's access read from the database now, bypassing
+    /// the cache and refreshing it.
+    pub async fn anonymous_access_fresh(&self) -> Result<UserAccess> {
+        self.load_access(None).await
+    }
+
+    async fn load_access(&self, account: Option<Uuid>) -> Result<UserAccess> {
+        let key = (crate::tenant_scope::tenant(), account);
+        let on_site = self.site_assignments(account).await?;
+        let mut permissions = self.load_permissions(account).await?;
+        let network_roles = if let Some(user_id) = account {
             let mut names: Vec<String> = Role::get_user_roles(&self.inner.pool, user_id)
                 .await?
                 .into_iter()
@@ -182,6 +183,8 @@ impl PermissionService {
                 .collect();
             names.push(well_known::AUTHENTICATED_ROLE_NAME.to_string());
             names
+        } else {
+            vec![well_known::ANONYMOUS_ROLE_NAME.to_string()]
         };
         let network_roles = Arc::new(network_roles);
         let roles = match on_site {
@@ -217,9 +220,8 @@ impl PermissionService {
     /// On a site the set includes what the user is assigned there, exactly as
     /// the cached [`user_permissions`](Self::user_permissions) does.
     pub async fn load_user_permissions(&self, user: &User) -> Result<HashSet<String>> {
-        let anonymous = user.is_anonymous();
-        let on_site = self.site_assignments(user.id, anonymous).await?;
-        let mut permissions = self.load_permissions(user.id, anonymous).await?;
+        let on_site = self.site_assignments(Some(user.id)).await?;
+        let mut permissions = self.load_permissions(Some(user.id)).await?;
         if let Some(on_site) = on_site {
             permissions.extend(on_site.permissions);
         }
@@ -238,11 +240,10 @@ impl PermissionService {
     /// read, so a single site's load is exactly the statements it always ran.
     async fn site_assignments(
         &self,
-        user_id: Uuid,
-        anonymous: bool,
+        account: Option<Uuid>,
     ) -> Result<Option<crate::models::role::SiteAssignments>> {
-        match Self::site() {
-            Some(site) if !anonymous => Ok(Some(
+        match (Self::site(), account) {
+            (Some(site), Some(user_id)) => Ok(Some(
                 Role::site_assignments(&self.inner.pool, user_id, site).await?,
             )),
             _ => Ok(None),
@@ -251,7 +252,7 @@ impl PermissionService {
 
     /// The permission set behind [`load_user_permissions`](Self::load_user_permissions),
     /// keyed by id so the cache can load it for a caller holding only an id.
-    async fn load_permissions(&self, user_id: Uuid, anonymous: bool) -> Result<HashSet<String>> {
+    async fn load_permissions(&self, account: Option<Uuid>) -> Result<HashSet<String>> {
         let mut permissions = HashSet::new();
 
         // Note: Uses Role model directly (not RoleService) because
@@ -265,15 +266,7 @@ impl PermissionService {
         // `site_assignments` (a signed in account), so a load costs the
         // statements it always did.
         let site = Self::site();
-        if anonymous {
-            let anon_perms = match site {
-                Some(site) => Role::site_anonymous_permissions(&self.inner.pool, site).await?,
-                None => {
-                    Role::get_permissions(&self.inner.pool, well_known::ANONYMOUS_ROLE_ID).await?
-                }
-            };
-            permissions.extend(anon_perms);
-        } else {
+        if let Some(user_id) = account {
             // The user's own network roles, on every site alike.
             let user_perms = Role::get_user_permissions(&self.inner.pool, user_id).await?;
             permissions.extend(user_perms);
@@ -288,6 +281,14 @@ impl PermissionService {
                     crate::models::role::implicit_grant_holds_on_site(true, site, permission)
                 })
             }));
+        } else {
+            let anon_perms = match site {
+                Some(site) => Role::site_anonymous_permissions(&self.inner.pool, site).await?,
+                None => {
+                    Role::get_permissions(&self.inner.pool, well_known::ANONYMOUS_ROLE_ID).await?
+                }
+            };
+            permissions.extend(anon_perms);
         }
 
         Ok(permissions)
@@ -343,8 +344,7 @@ impl PermissionService {
     /// Read from the same cache entry as the permissions, because its caller is
     /// the per-user rate limit, which runs on every authenticated request.
     pub async fn user_role_names(&self, user_id: Uuid) -> Result<Arc<Vec<String>>> {
-        let anonymous = user_id == crate::models::user::ANONYMOUS_USER_ID;
-        Ok(self.access_for(user_id, anonymous).await?.network_roles)
+        Ok(self.access_for(Some(user_id)).await?.network_roles)
     }
 
     /// Invalidate the cache for a specific user, here and on every other server.
@@ -357,7 +357,7 @@ impl PermissionService {
         let _ = self
             .inner
             .user_cache
-            .invalidate_entries_if(move |(_, user), _| *user == user_id);
+            .invalidate_entries_if(move |(_, user), _| *user == Some(user_id));
         bump(CacheKind::Permissions);
     }
 
@@ -401,9 +401,7 @@ impl PermissionService {
 /// (and the site's), and hands that set to the decision.
 pub fn principal_of_user(user: &User) -> crate::permission_model::Principal {
     use crate::permission_model::{Kind, Principal};
-    let kind = if user.is_anonymous() {
-        Kind::Anonymous
-    } else if user.is_admin || user.underlying_admin {
+    let kind = if user.is_admin || user.underlying_admin {
         Kind::Admin {
             roles: Default::default(),
         }
@@ -432,16 +430,6 @@ pub fn context_from_permissions(
     permissions: HashSet<String>,
 ) -> crate::tap::UserContext {
     use crate::tap::UserContext;
-
-    if user.is_anonymous() {
-        // Anonymous web caller carrying the anonymous role's permissions.
-        // Built from `anonymous()` so it can never be the kernel background
-        // principal (P11c / D-40): that marker is private and set only by
-        // `UserContext::background()`.
-        let mut ctx = UserContext::anonymous();
-        ctx.permissions = permissions.into_iter().collect();
-        return ctx;
-    }
 
     // The permission set is the user's honest role set: nothing is added, and
     // in particular no `"administer site"` marker. The administrator column
@@ -487,6 +475,7 @@ mod tests {
             data_retention_days: None,
             credential_grant: None,
             underlying_admin: false,
+            service_kind: None,
             pass_changed: None,
             tenant_id: crate::models::tenant::DEFAULT_TENANT_ID,
         }
@@ -547,9 +536,13 @@ mod tests {
 
     #[test]
     fn anonymous_context_is_never_authenticated_or_background() {
-        let ctx = context_from_permissions(&user(Uuid::nil(), false), perms(&["access content"]));
+        // A loaded account row is never anonymous: the visitor has no row, and is
+        // built by `UserContext::anonymous()`.
+        let mut ctx = crate::tap::UserContext::anonymous();
+        ctx.permissions = vec!["access content".to_string()];
 
         assert!(!ctx.authenticated);
+        assert!(ctx.is_anonymous());
         assert!(!ctx.is_background());
         assert!(ctx.has_permission("access content"));
     }

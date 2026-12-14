@@ -7,7 +7,6 @@
 
 use anyhow::{Context, Result};
 use sqlx::PgPool;
-use uuid::Uuid;
 
 /// What a move would do to passkeys and accounts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,7 +92,7 @@ pub async fn check(
 
     let locked_out: Vec<(String,)> = sqlx::query_as(
         "SELECT u.name FROM users u \
-         WHERE u.pass = '' AND u.status = 1 AND u.id <> $3 \
+         WHERE u.pass = '' AND u.status = 1 AND u.service_kind IS NULL \
            AND NOT EXISTS (SELECT 1 FROM webauthn_credentials c \
                            WHERE c.user_id = u.id \
                              AND COALESCE(NULLIF(c.rp_id, ''), $1) = $2) \
@@ -101,7 +100,6 @@ pub async fn check(
     )
     .bind(current_rp_id)
     .bind(new_rp_id)
-    .bind(Uuid::nil())
     .fetch_all(&mut *tx)
     .await
     .context("failed to read the accounts left without a sign in")?;

@@ -3545,9 +3545,15 @@ impl GatherService {
         for filter in definition.filters_and_conditions_mut() {
             if let FilterValue::Contextual(ref ctx_val) = filter.value {
                 filter.value = match ctx_val {
-                    ContextualValue::CurrentUser => {
-                        FilterValue::Uuid(context.current_user_id.unwrap_or(Uuid::nil()))
-                    }
+                    // An anonymous viewer has no account to match, so the gather is
+                    // unsatisfiable, as with no current item: it lists nothing.
+                    ContextualValue::CurrentUser => match context.current_user_id {
+                        Some(id) => FilterValue::Uuid(id),
+                        None => {
+                            missing_current_item = true;
+                            FilterValue::Null(())
+                        }
+                    },
                     ContextualValue::CurrentTime => {
                         FilterValue::Integer(chrono::Utc::now().timestamp())
                     }
@@ -3564,8 +3570,8 @@ impl GatherService {
                     // "no value → no constraint".
                     //
                     // Deliberately *not* extended to `CurrentUser`: an anonymous
-                    // viewer resolves to the nil uuid and must keep constraining,
-                    // or a reader-scoped gather would return every row.
+                    // viewer must keep constraining, or a reader-scoped gather would
+                    // return every row.
                     ContextualValue::UrlArg(name) => context
                         .url_args
                         .get(name)

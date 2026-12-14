@@ -362,7 +362,7 @@ async fn finish(
         use crate::services::access_rule::{RuleType, is_blocked};
         ensure!(
             user.is_active()
-                && !user.is_anonymous()
+                && !user.is_service()
                 && !state.lockout().is_locked(&user.name, ip).await?
                 && !is_blocked(state.db(), RuleType::Username, &user.name).await
                 && !is_blocked(state.db(), RuleType::Host, ip).await,

@@ -44,7 +44,7 @@ use trovato_sdk::types::{
 };
 
 use crate::slots::{self, Provider, Step};
-use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher, UserContext};
+use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher};
 
 /// How long a `not_found` answer is cached.
 pub const NOT_FOUND_TTL_SECS: i64 = 86_400;
@@ -214,7 +214,10 @@ impl GeoService {
             return Err(fall("the geo.geocode slot is not registered".into()));
         };
         *last_start = Some(Instant::now());
-        let state = RequestState::new(UserContext::background(), self.services.clone());
+        let state = RequestState::new(
+            crate::services::system_account::context_or_unloaded(&self.services.db).await,
+            self.services.clone(),
+        );
         let outcome = self
             .dispatcher
             .dispatch_to_plugin_outcome(tap, input, plugin, state)

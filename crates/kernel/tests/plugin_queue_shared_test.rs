@@ -67,7 +67,7 @@ async fn clean(pool: &PgPool) {
 /// Run `tap_cron` of `plugin` with `input` and return the `code` it reports.
 async fn call(disp: &Arc<TapDispatcher>, pool: &PgPool, plugin: &str, input: &str) -> i64 {
     let state = RequestState::new(
-        UserContext::background(),
+        UserContext::system_unloaded(),
         RequestServices::for_background(pool.clone(), None, None, reqwest::Client::new())
             .with_plugin_runtime(disp.runtime().clone()),
     );

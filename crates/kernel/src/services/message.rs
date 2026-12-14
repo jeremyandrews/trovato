@@ -41,7 +41,7 @@ use crate::services::mail_slot::{CHAIN_BUDGET, worst_breaker};
 use crate::services::mail_transport::TransportError;
 use crate::services::mail_worker::{DrainScope, DrainStats, backoff_secs};
 use crate::slots::{self, Step};
-use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher, UserContext};
+use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher};
 
 /// How long a claim holds a message before another worker may take it.
 const CLAIM_LEASE_SECS: i64 = 300;
@@ -181,7 +181,10 @@ impl PluginMessageTransport {
 
     /// One call to the plugin. Errors here are what the breaker counts.
     async fn call(&self, input: &str) -> Result<MessageSendResponse, TransportError> {
-        let state = RequestState::new(UserContext::background(), self.services.clone());
+        let state = RequestState::new(
+            crate::services::system_account::context_or_unloaded(&self.services.db).await,
+            self.services.clone(),
+        );
         let tap = slots::slot(slots::MESSAGE_SEND)
             .map(|s| s.tap)
             .unwrap_or("tap_slot_message_send");

@@ -512,11 +512,18 @@ impl FileService {
         .fetch_all(&mut *conn)
         .await
         .context("failed to read the uploader's roles")?;
+        // An owner with no account row is a visitor who is not signed in.
+        let signed_in: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
+                .bind(owner_id)
+                .fetch_one(&mut *conn)
+                .await
+                .context("failed to read the uploader")?;
         roles.push(
-            if owner_id == crate::models::user::ANONYMOUS_USER_ID {
-                ANONYMOUS_ROLE_NAME
-            } else {
+            if signed_in {
                 AUTHENTICATED_ROLE_NAME
+            } else {
+                ANONYMOUS_ROLE_NAME
             }
             .to_string(),
         );

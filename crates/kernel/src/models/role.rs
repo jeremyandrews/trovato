@@ -21,6 +21,10 @@ pub mod well_known {
 
     /// The authenticated role's name, as the migration seeds it.
     pub const AUTHENTICATED_ROLE_NAME: &str = "authenticated user";
+
+    /// The `system` role the background service account holds, as the
+    /// migration seeds it.
+    pub const SYSTEM_ROLE_NAME: &str = "system";
 }
 
 /// Permissions the kernel itself defines.

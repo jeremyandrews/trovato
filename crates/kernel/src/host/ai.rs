@@ -970,7 +970,7 @@ mod tests {
         // Invariant: a background principal whose plugin lacks `ai_background` is
         // denied with the distinct background-denied code — NOT the human
         // permission-denied code, so the two are separable in logs/tests.
-        let bg = UserContext::background();
+        let bg = UserContext::system_unloaded();
         assert!(bg.is_background());
         assert_eq!(
             authorize_ai_request(&bg, false, &AiOperationType::Chat),
@@ -989,7 +989,7 @@ mod tests {
         // Invariant: a background principal whose plugin holds `ai_background`
         // is authorized, without consulting the `use ai` permission plane and
         // regardless of operation type.
-        let bg = UserContext::background();
+        let bg = UserContext::system_unloaded();
         assert_eq!(
             authorize_ai_request(&bg, true, &AiOperationType::Chat),
             Ok(())

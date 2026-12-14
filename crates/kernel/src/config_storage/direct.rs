@@ -156,7 +156,11 @@ impl DirectConfigStorage {
         self.files()?
             .store_within_ceiling(StoreFile {
                 id: file.id,
-                owner_id: Uuid::nil(),
+                owner_id: crate::services::system_account::account_id(
+                    &self.pool,
+                    crate::tenant_scope::write_tenant(),
+                )
+                .await?,
                 filename: &file.filename,
                 mime_type: &file.filemime,
                 data,
@@ -1199,6 +1203,11 @@ impl DirectConfigStorage {
         // `Temporary` in the same transaction. Config import is operator
         // trusted and has no acting user, so the write-time check that an
         // editor may view every file they attach does not apply here.
+        let author = crate::services::system_account::account_id(
+            &self.pool,
+            crate::tenant_scope::write_tenant(),
+        )
+        .await?;
         let mut tx = self
             .pool
             .begin()
@@ -1264,7 +1273,7 @@ impl DirectConfigStorage {
         .bind(item.id)
         .bind(&item.item_type)
         .bind(&item.title)
-        .bind(Uuid::nil()) // author_id — anonymous for config-imported items
+        .bind(author) // the `system` account: config import has no acting user
         .bind(item.status)
         .bind(&item.fields)
         .bind(now)

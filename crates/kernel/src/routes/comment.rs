@@ -1332,7 +1332,7 @@ pub(crate) async fn render_thread(
         if !names.contains_key(&author)
             && let Ok(Some(user)) = state.users().find_by_id(author).await
         {
-            if may_read_profiles && user.is_active() && !user.is_anonymous() {
+            if may_read_profiles && user.is_active() && !user.is_service() {
                 linked.insert(user.id);
             }
             names.insert(author, user.shown_name().to_string());

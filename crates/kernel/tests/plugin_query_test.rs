@@ -500,10 +500,17 @@ fn a_background_call_needs_item_background_for_content_only() {
         let app = shared_app().await;
         ensure_types(app).await;
         let wat = query_probe(&of_type(SITE).to_string(), "{}");
-        let answer = probe(app, &wat, UserContext::background(), policy(&[]), false).await;
+        let answer = probe(
+            app,
+            &wat,
+            UserContext::system_unloaded(),
+            policy(&[]),
+            false,
+        )
+        .await;
         assert_eq!(answer.code, host_errors::ERR_ITEM_BACKGROUND_DENIED);
 
-        let answer = probe(app, &wat, UserContext::background(), policy(&[]), true).await;
+        let answer = probe(app, &wat, UserContext::system_unloaded(), policy(&[]), true).await;
         assert!(answer.code > 0, "with item_background: {}", answer.code);
 
         let item = seed(app, SITE, 1, 1_007, LIVE_STAGE_ID, json!({})).await;
@@ -512,7 +519,7 @@ fn a_background_call_needs_item_background_for_content_only() {
         let answer = probe(
             app,
             &query_probe(&own.to_string(), "{}"),
-            UserContext::background(),
+            UserContext::system_unloaded(),
             policy(&[OWN_TABLE]),
             false,
         )
