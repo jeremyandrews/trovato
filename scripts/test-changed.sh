@@ -75,9 +75,11 @@ META=$(cargo metadata --no-deps --format-version 1)
 # "<package> <dir-relative-to-ROOT-or-.>", one per workspace member.
 PKG_TABLE=$(printf '%s' "$META" | jq -r '.packages[] | "\(.name) \(.manifest_path)"' | while read -r name manifest; do
   dir=$(dirname "$manifest")
+  # The leading "(" on each pattern is not style: bash 3.2 (macOS /bin/bash)
+  # ends a $( ) at the first ")" of a bare case pattern, a syntax error.
   case "$dir" in
-    "$ROOT") echo "$name ." ;;
-    "$ROOT"/*) echo "$name ${dir#"$ROOT"/}" ;;
+    ("$ROOT") echo "$name ." ;;
+    ("$ROOT"/*) echo "$name ${dir#"$ROOT"/}" ;;
   esac
 done)
 
@@ -89,7 +91,7 @@ TARGET_TABLE=$(printf '%s' "$META" | jq -r '
   | "\($p)\t\(.name)\t\(.src_path)"
 ' | while IFS=$'\t' read -r pkg tgt src; do
   case "$src" in
-    "$ROOT"/*) printf '%s\t%s\t%s\n' "$pkg" "$tgt" "${src#"$ROOT"/}" ;;
+    ("$ROOT"/*) printf '%s\t%s\t%s\n' "$pkg" "$tgt" "${src#"$ROOT"/}" ;;
   esac
 done)
 
