@@ -909,14 +909,13 @@ struct Server {
 impl Server {
     async fn start(database_url: &str) -> Self {
         let work = TempDir::new("serve");
-        let port = StdListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // The server binds port 0 itself and says which port it got: a port
+        // chosen here and released first can be taken by another process
+        // before the server binds it.
         let child = command(database_url, &work)
             .arg("serve")
-            .env("PORT", port.to_string())
+            .env("PORT", "0")
+            .env("RUST_LOG", "warn,trovato=info")
             .env("CRON_KEY", CRON_TEST_KEY)
             // Long enough that only an invalidation, never the TTL, can
             // explain a fresh read inside this test.
@@ -927,19 +926,43 @@ impl Server {
             // installer's site step) would refuse one test for another's
             // posts. The account lockout is unaffected.
             .env("TROVATO_RATE_LIMIT_LOGIN", "1000")
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .expect("spawn trovato serve");
+        let mut child = child;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let seen = port.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.contains("Server listening")
+                    && let Some(port) = bound_port(&line)
+                {
+                    seen.store(port, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
         let mut server = Self {
             child,
-            base: format!("http://127.0.0.1:{port}"),
+            base: String::new(),
             _work: work,
         };
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
             if let Ok(Some(exit)) = server.child.try_wait() {
                 panic!("trovato serve exited ({exit}) before it was ready");
+            }
+            let bound = port.load(std::sync::atomic::Ordering::SeqCst);
+            if bound != 0 && server.base.is_empty() {
+                server.base = format!("http://127.0.0.1:{bound}");
+            }
+            if server.base.is_empty() {
+                assert!(Instant::now() < deadline, "server never reported its port");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
             }
             if server.get("/health/ready").await.map(|(s, _)| s) == Some(200) {
                 return server;
@@ -1054,6 +1077,30 @@ impl Server {
         let _ = self.child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(30), self.child.wait()).await;
     }
+}
+
+/// The port in the `bound=<address>:<port>` field of the server's startup
+/// line, which may be wrapped in colour codes.
+fn bound_port(line: &str) -> Option<u16> {
+    let mut plain = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    let rest = plain.split("bound=").nth(1)?;
+    let address: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ':')
+        .collect();
+    address.rsplit(':').next()?.parse().ok()
 }
 
 fn http() -> reqwest::Client {
@@ -3633,4 +3680,58 @@ async fn domain_check_refuses_settings_that_cannot_work() {
     .await;
     assert_ne!(ran.code, Some(0), "{}", ran.all());
     assert!(ran.all().contains("WEBAUTHN_RP_ID"), "{}", ran.all());
+}
+
+/// What a port chosen beforehand costs, and what the fix buys: a port probed
+/// free and released is taken by another process before the server binds it,
+/// and the server cannot start there ("Address already in use"). That is the
+/// race `Server::start` used to run on every start. It now asks for port 0 and
+/// reads the port the server bound from its startup line, so there is no
+/// window, and a server that starts reports a port nobody else holds.
+#[tokio::test]
+async fn a_server_binds_its_own_port_and_reports_it() {
+    let db = migrated("cli_port_race").await;
+
+    // The old window, closed by hand: probe, release, another process binds.
+    let probe = StdListener::bind("0.0.0.0:0").unwrap();
+    let taken = probe.local_addr().unwrap().port();
+    drop(probe);
+    let squatter = StdListener::bind(("0.0.0.0", taken)).expect("the squatter takes the port");
+    let work = TempDir::new("serve-taken");
+    let refused = tokio::time::timeout(
+        Duration::from_secs(120),
+        command(&db.url(), &work)
+            .arg("serve")
+            .env("PORT", taken.to_string())
+            .output(),
+    )
+    .await
+    .expect("serve exits when it cannot bind")
+    .unwrap();
+    assert!(!refused.status.success(), "serve cannot bind a taken port");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .to_lowercase()
+            .contains("address already in use")
+            || String::from_utf8_lossy(&refused.stdout)
+                .to_lowercase()
+                .contains("address already in use"),
+        "the refusal names the taken address"
+    );
+    drop(squatter);
+
+    // The fix: the server picks the port and says which. It answers there, and
+    // the port is held, so no other process can bind it.
+    let server = Server::start(&db.url()).await;
+    let port = bound_port(&format!(
+        "bound=0.0.0.0:{}",
+        server.base.rsplit(':').next().unwrap()
+    ))
+    .expect("the base address carries a port");
+    assert_ne!(port, 0);
+    assert!(
+        StdListener::bind(("0.0.0.0", port)).is_err(),
+        "the reported port is the one the server holds"
+    );
+    server.stop().await;
 }

@@ -7691,6 +7691,48 @@ fn group_roles_and_bypass_read_the_viewers_roles_on_the_current_blog() {
     });
 }
 
+/// Add `name` to the blog and return the answer with the normalised text of
+/// every statement the add ran, in order.
+async fn statements_of_add(
+    app: &TestApp,
+    machine: &str,
+    name: &str,
+    roles: &[&str],
+) -> (Result<(), String>, Vec<String>) {
+    use std::sync::Arc;
+    use trovato_kernel::telemetry::{RequestProfile, profile};
+    let profile = Arc::new(RequestProfile::new(None, true));
+    let answer = profile::scope(
+        profile.clone(),
+        blog_roles::add_member(&app.db, machine, name, roles),
+    )
+    .await
+    .map_err(|e| e.to_string());
+    (answer, profile.snapshot().statements)
+}
+
+/// The statement comparison the membership test relies on tells paths that
+/// run different work apart: an add refused before it looks at any account
+/// runs fewer statements than one that resolves a name.
+#[test]
+fn the_membership_statement_comparison_sees_a_difference() {
+    count_statements();
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host, tenant) = seed_blog(app, "bg4i-mc", admin).await;
+        let machine = machine_name_of(app, tenant).await;
+        let (done, resolved) =
+            statements_of_add(app, &machine, "bg4i_nobody", &[blog_roles::AUTHOR]).await;
+        let (refused, early) =
+            statements_of_add(app, &machine, "bg4i_nobody", &["no_such_role"]).await;
+        assert!(done.is_ok() && refused.is_err());
+        assert_ne!(resolved, early, "different work must compare different");
+        assert!(resolved.len() > early.len());
+    });
+}
+
 /// Membership reveals nothing about the network's accounts: adding an
 /// unknown name and a known non member's name give the same answer from
 /// the same statements, a blog's member list holds its own members only, and
@@ -7711,38 +7753,35 @@ fn membership_never_reveals_the_networks_accounts() {
         let stranger = account(app, "stranger").await;
 
         let mut failures = Vec::new();
-        // The same answer, and the same timing class: each statement the
-        // add runs for a known name, it runs for an unknown one.
-        let mut known = Vec::new();
-        let mut unknown = Vec::new();
+        // The same answer, from the same work: each statement the add runs
+        // for a known name, it runs for an unknown one, in the same order.
+        // The statements are counted, not timed: a known name's writes
+        // change rows, so its commit waits on a disk flush an unknown name's
+        // commit does not, a difference of milliseconds that scheduler and
+        // disk load stretch to tens, and that no code path chooses.
+        count_statements();
         for round in 0..5 {
             let someone = account(app, &format!("known{round}")).await;
-            let start = std::time::Instant::now();
-            let a =
-                blog_roles::add_member(&app.db, &machine_a, &someone.name, &[blog_roles::AUTHOR])
-                    .await;
-            known.push(start.elapsed());
-            let start = std::time::Instant::now();
-            let b = blog_roles::add_member(
-                &app.db,
+            let (a, known) =
+                statements_of_add(app, &machine_a, &someone.name, &[blog_roles::AUTHOR]).await;
+            let (b, unknown) = statements_of_add(
+                app,
                 &machine_a,
                 &format!("bg4i_nobody_{}", Uuid::now_v7().simple()),
                 &[blog_roles::AUTHOR],
             )
             .await;
-            unknown.push(start.elapsed());
             if format!("{a:?}") != format!("{b:?}") {
                 failures.push(format!("known {a:?} and unknown {b:?} answer differently"));
             }
-        }
-        known.sort();
-        unknown.sort();
-        let (k, u) = (known[2], unknown[2]);
-        let slack = std::time::Duration::from_millis(50);
-        if k > u * 3 + slack || u > k * 3 + slack {
-            failures.push(format!(
-                "median add took {k:?} for a known name, {u:?} for an unknown one"
-            ));
+            if known.is_empty() {
+                failures.push("the add ran no statements: nothing was observed".into());
+            }
+            if known != unknown {
+                failures.push(format!(
+                    "a known name ran {known:#?}, an unknown one {unknown:#?}"
+                ));
+            }
         }
 
         // A's members are A's: never B's member, never a stranger.

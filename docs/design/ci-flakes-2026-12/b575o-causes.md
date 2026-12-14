@@ -1,0 +1,53 @@
+# B575o causes
+
+## `membership_never_reveals_the_networks_accounts`
+
+The test asserted that the median time to add a known account stayed within
+three times, plus 50 ms, of the time for an unknown name. The product runs
+the same three statements for both (`add_member` in
+`crates/kernel/src/services/blog_roles.rs`), so no code path differs. What
+differs is that a known name's inserts change rows: its commit writes and
+flushes the write ahead log, an unknown name's commit writes nothing. Idle,
+that is a few milliseconds; with busy processes beside the test the flush
+waits for the CPU and the disk, and one side takes 70 to 80 ms. The failures
+went both ways (known slower in run 7 and 18 of the first series, unknown
+slower in the target series), which is the signature of noise on a
+measurement that was never able to be a stable one, not of a leak.
+
+Proof: the failing runs are in `b575o-before.md`. The statements are the
+same for both paths, which is the claim the product documents.
+
+Fix: the test now counts what the add does, through the statement listener
+the performance tests use. `statements_of_add` returns the normalised text of
+every statement, in order, and the test asserts the known and the unknown
+list are equal (and not empty). `the_membership_statement_comparison_sees_a_difference`
+shows the comparison fails for a path that runs different work. Nothing was
+loosened: the property (the same work for a known and an unknown account) is
+asserted exactly, which the old tolerance only approximated.
+
+## `the_installer_site_step_signs_in_another_session_under_the_lockout`
+
+`Server::start` in `crates/kernel/tests/zz_operator_cli_test.rs` bound
+`127.0.0.1:0`, read the port, released it, and gave it to `trovato serve`
+through `PORT`. Between the release and the server's bind, another process
+(the other lane's server, or any process asking the kernel for an ephemeral
+port) can get the same port, and the server then exits with "Address already
+in use". The helper is shared, so every test that starts a server there had
+the window: all 11 callers of `Server::start` in that file.
+
+Proof: `a_server_binds_its_own_port_and_reports_it` closes the window by hand:
+it probes a port, releases it, binds it from a second socket and starts the
+server on it, and asserts the server refuses with "address already in use".
+That is the failure the CI run showed, made deterministic. The same test
+then starts a server through the helper, asserts it reports a port and that
+the port is held. With the fix to `main.rs` reverted the test fails with
+`server never reported its port`.
+
+The 20 run series did not reproduce the race (it is rarer than 1 in 20), so
+the proof is the forcing test, not a failing series.
+
+Fix: `trovato serve` logs the address its socket holds (`bound=`) on its
+startup line, and `Server::start` starts it with `PORT=0` and reads the port
+from that line. No port is chosen before the bind. `zero_downtime_test` has
+its own `free_port` with the same window; it is a separate helper outside
+this change and named as a follow up.
