@@ -12,7 +12,6 @@
 
 mod common;
 
-use std::path::PathBuf;
 use std::process::Stdio;
 
 use axum::body::{Body, to_bytes};
@@ -629,15 +628,8 @@ fn an_exported_outline_imports_again_as_the_same_outline() {
         let before = stored(w.app, &outline.ids).await;
         assert_eq!(before.len(), 9);
 
-        let dir = std::env::temp_dir().join(format!("trovato-bg61-{}", suffix()));
-        std::fs::create_dir_all(&dir).unwrap();
-        struct Remove(PathBuf);
-        impl Drop for Remove {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _remove = Remove(dir.clone());
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         let file = dir.join("books.ndjson");
         let ran = trovato(
             &dir,
