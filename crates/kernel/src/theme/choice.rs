@@ -707,7 +707,7 @@ pub async fn write(
 
 /// `trovato theme set`: the blog answering at `host` uses `theme`, with
 /// `settings` when given, written by a network administrator through
-/// [`write`], so it is refused exactly as a save is. The settings go first,
+/// [`write()`], so it is refused exactly as a save is. The settings go first,
 /// so a refused setting leaves the blog's theme as it was. Returns the blog.
 pub async fn set_for_host(
     pool: &sqlx::PgPool,
