@@ -282,6 +282,31 @@ pub struct RecordTypeDecl {
 
 /// Declared plugin capabilities — the plugin-boundary contract surface.
 ///
+/// `[capabilities]` keys that were renamed, with their new names. An unknown
+/// key is otherwise ignored, so a manifest still naming an old key would load
+/// without the capability it meant to declare (for the per-site table key,
+/// with its tables shared across every site); it is refused instead.
+const RENAMED_CAPABILITIES: &[(&str, &str)] = &[("blog_tables", "site_tables")];
+
+/// Refuses a manifest whose `[capabilities]` table names a key in
+/// [`RENAMED_CAPABILITIES`], saying the key's new name.
+fn refuse_renamed_capabilities(content: &str, path: &Path) -> Result<()> {
+    let table: toml::Table = toml::from_str(content)
+        .with_context(|| format!("failed to parse plugin info TOML at {}", path.display()))?;
+    let Some(capabilities) = table.get("capabilities").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    for (old, new) in RENAMED_CAPABILITIES {
+        if capabilities.contains_key(*old) {
+            anyhow::bail!(
+                "plugin info at {} declares `[capabilities] {old}`, which is now `{new}`",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// **Enforced contract surface (PF-2 / D-2 / D-19).** The kernel builds a
 /// per-plugin linker from `host_interfaces` (WASM-1 / D-18), confines structured
 /// `db` calls to the effective allowlist derived from `db_tables` + migration-owned
@@ -746,6 +771,7 @@ impl PluginInfo {
     pub fn parse_str(content: &str, path: &Path) -> Result<Self> {
         let info: PluginInfo = toml::from_str(content)
             .with_context(|| format!("failed to parse plugin info TOML at {}", path.display()))?;
+        refuse_renamed_capabilities(content, path)?;
 
         info.validate(path)?;
         Ok(info)
@@ -1456,6 +1482,37 @@ title_column = "label"
 
         let err = PluginInfo::parse_str(toml, Path::new("test.toml")).unwrap_err();
         assert!(err.to_string().contains("declared more than once"));
+    }
+
+    #[test]
+    fn a_renamed_capability_key_is_refused_with_its_new_name() {
+        let toml = r#"
+name = "old_key"
+description = "Old key"
+version = "1.0.0"
+api_version = "0.1"
+
+[capabilities]
+host_interfaces = ["db"]
+db_tables = ["note"]
+"#
+        .to_string()
+            + RENAMED_CAPABILITIES[0].0
+            + " = [\"note\"]\n";
+        let error = PluginInfo::parse_str(&toml, Path::new("old_key.info.toml"))
+            .expect_err("a renamed key is refused");
+        assert!(
+            error.to_string().contains("which is now `site_tables`"),
+            "{error}"
+        );
+
+        let renamed = toml.replace(RENAMED_CAPABILITIES[0].0, "site_tables");
+        let info = PluginInfo::parse_str(&renamed, Path::new("old_key.info.toml"))
+            .expect("the new key parses");
+        assert_eq!(
+            info.capabilities.expect("capabilities").site_tables,
+            vec!["note".to_string()]
+        );
     }
 
     #[test]

@@ -101,11 +101,22 @@ const KEPT: &[(&str, &str)] = &[
     (r"(?-i:Bear Blog)", "a third party product"),
 ];
 
-/// A Markdown region about the blog content type, skipped whole: an example
-/// plugin that ships the type, whose names and permissions say blog. It opens
-/// with [`REGION_START`] and closes with [`REGION_END`], each on its own line.
-const REGION_START: &str = "<!-- guard: the blog content type example -->";
-/// The line that closes a [`REGION_START`] region.
+/// The Markdown regions skipped whole, each with its reason. A region opens
+/// with one of these lines and closes with [`REGION_END`], each on its own
+/// line.
+const REGION_STARTS: &[(&str, &str)] = &[
+    (
+        "<!-- guard: the blog content type example -->",
+        "an example plugin that ships the blog content type, whose names and \
+         permissions say blog",
+    ),
+    (
+        "<!-- guard: the old names, for upgrading -->",
+        "the upgrade notes name each old command, path, permission, table and \
+         key so an operator can find them",
+    ),
+];
+/// The line that closes a region of [`REGION_STARTS`].
 const REGION_END: &str = "<!-- /guard -->";
 
 /// Files about the blog content type itself, read whole. Path relative to the
@@ -154,6 +165,11 @@ const KEPT_FILES: &[(&str, &str)] = &[
 /// the line, and why. An entry that matches no line fails, so the list never
 /// outlives the text it allows.
 const KEPT_LINES: &[(&str, &str, &str)] = &[
+    (
+        "crates/kernel/src/plugin/info_parser.rs",
+        "&[(\"blog_tables\", \"site_tables\")]",
+        "refuses the old manifest key, naming its new one",
+    ),
     (
         "docs/design/themes.md",
         "Three real blogs are the reference readers",
@@ -243,13 +259,13 @@ fn says_blog(kept: &[Regex], line: &str) -> bool {
 }
 
 /// Every offending line of `text`, as `<label>:<line>: <text>`, outside a
-/// [`REGION_START`] region.
+/// region of [`REGION_STARTS`].
 fn offences(kept: &[Regex], label: &str, text: &str) -> Vec<String> {
     let mut inside = false;
     let mut out = Vec::new();
     for (i, l) in text.lines().enumerate() {
         match l.trim() {
-            REGION_START => inside = true,
+            t if REGION_STARTS.iter().any(|(start, _)| *start == t) => inside = true,
             REGION_END => inside = false,
             _ if !inside && says_blog(kept, l) && !is_kept_line(label, l) => {
                 out.push(format!("{label}:{}: {}", i + 1, l.trim()));

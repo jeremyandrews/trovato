@@ -7,6 +7,56 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+<!-- guard: the old names, for upgrading -->
+## Site replaces blog: commands, paths, permissions, tables and a manifest key
+
+**Who this affects:** every install that runs `trovato blog`, passes
+`--blog`, links to `/admin/network/blogs`, grants a permission naming a
+blog, sets `MAIL_BLOG_*` or `QUEUE_BLOG_CONCURRENCY_CAP`, or runs a plugin
+whose manifest declares `blog_tables`. The blog content type, its listing
+and `/blog` are unchanged.
+
+**What changed:** a hosted site is a site everywhere, and nothing accepts
+the old names:
+
+- `trovato blog ...` is `trovato site ...` (`create`, `member`, `role`,
+  `domain`, `disable`, `enable`, `plugin`); `trovato blog` is an unknown
+  command. Every `--blog <machine_name>` option is `--site`, and
+  `trovato plugin blog-tables` is `trovato plugin site-tables`.
+- `/admin/network/blogs` and everything under it is `/admin/network/sites`;
+  the old paths answer `404`.
+- The permissions `administer blog gathers`, `administer blog item types`,
+  `administer blog members`, `administer blog plugins`, `administer blog
+  text formats` and `view own blog mail` are `administer site ...` and
+  `view own site mail`; the upgrade renames every grant.
+- The tables `blog_item_type`, `blog_text_format` and `plugin_blog_policy`
+  are `site_item_type`, `site_text_format` and `plugin_site_policy`, with
+  their indexes, constraints, triggers and functions; the plugin policy
+  `blog_choice` is `site_choice`, and a plugin turned on by a site is
+  recorded as set by `site`.
+- `MAIL_BLOG_DAILY_LIMIT`, `MAIL_BLOG_HOURLY_LIMIT`,
+  `MAIL_BLOG_TRANSACTIONAL_HOURLY_LIMIT` and `QUEUE_BLOG_CONCURRENCY_CAP`
+  are `MAIL_SITE_...` and `QUEUE_SITE_CONCURRENCY_CAP`. An old variable is
+  ignored, so the default applies until it is renamed.
+- A plugin manifest's `[capabilities] blog_tables` is `site_tables`; a
+  manifest still naming `blog_tables` is refused at load with the new name.
+
+**The upgrade needs downtime.** The migration
+(`20261231003100_incompatible_site_replaces_blog`) renames tables the
+previous release reads, so the previous release refuses to start against
+the upgraded database. Stop every server, run `trovato migrate` with the new
+binary, then start the new release.
+
+**Check before upgrading:**
+
+```sh
+grep -rnE 'trovato blog|--blog|blog-tables|/admin/network/blogs|MAIL_BLOG_|QUEUE_BLOG_' <your scripts, units, env files>
+grep -rn 'blog_tables' <your plugins>/*.info.toml
+```
+
+and change each hit to its new name, together with the upgrade.
+<!-- /guard -->
+
 ## A site's own name, slogan, front page and plugin settings (hosted installs)
 
 **Who this affects:** installs in `host` tenancy mode only. A single site and

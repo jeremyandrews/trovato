@@ -339,7 +339,10 @@ fn site_creation_refuses_reserved_names() {
         )
         .await
         .expect_err("network.{base} is the network host here");
-        assert!(error.to_string().contains("main site's host name"), "{error}");
+        assert!(
+            error.to_string().contains("main site's host name"),
+            "{error}"
+        );
 
         for (base, domain) in [
             (None, "localhost"),
