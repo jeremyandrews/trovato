@@ -585,8 +585,17 @@ fn the_requester_downloads_once_and_nobody_else_at_all() {
         let admin_ip = test_ip_for(&admin_name);
 
         let export_id = request_direct(app, user, &query_id).await;
-        // A second active export is refused.
+        // A second active export is refused. Another test process's drain
+        // may claim this export's job, so hold the job row locked while
+        // asking: the export stays active until the lock is released.
+        let mut hold = app.db.begin().await.unwrap();
+        sqlx::query("SELECT id FROM gather_export_job WHERE id = $1::uuid FOR UPDATE")
+            .bind(&export_id)
+            .fetch_one(&mut *hold)
+            .await
+            .unwrap();
         let (status, _) = request_export(app, None, &cookies, &ip, &query_id).await;
+        hold.commit().await.unwrap();
         assert_eq!(status, StatusCode::CONFLICT);
         run_to_ready(app, &export_id).await;
 
