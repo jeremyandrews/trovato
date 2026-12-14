@@ -5328,7 +5328,7 @@ impl ItemService {
         let group = self.listing_group_predicate(viewer, None).await;
         let items =
             Item::list_published_in_groups(&self.inner.pool, group.as_ref(), limit, 0).await?;
-        if viewer.is_admin() || viewer.is_background() || viewer.has_permission("access content") {
+        if viewer.is_background() || viewer.can("access content") {
             return Ok(items);
         }
         let page_len = items.len();

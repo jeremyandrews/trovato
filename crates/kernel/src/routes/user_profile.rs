@@ -115,7 +115,7 @@ async fn show(
         return render_not_found();
     };
     let own = viewer.authenticated && viewer.id == target.id;
-    let administers = viewer.is_admin() || viewer.has_permission("administer users");
+    let administers = viewer.can("administer users");
     if !target.is_active() && !own && !administers {
         return refuse(viewer);
     }
@@ -130,7 +130,7 @@ async fn render_account(
     target: &User,
 ) -> Response {
     let own = viewer.authenticated && viewer.id == target.id;
-    let administers = viewer.is_admin() || viewer.has_permission("administer users");
+    let administers = viewer.can("administer users");
     let edit_url = if own {
         Some("/user/profile".to_string())
     } else if administers {
