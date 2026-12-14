@@ -30,12 +30,26 @@ partition itself cannot be rebuilt with that run's weights, because the target
 list has changed since (`WEIGHTS` set to 76d1f534's weights file gives a
 different shard 3).
 
-| Series | Runs | Passes | Failed | Minutes |
-| --- | --- | --- | --- | --- |
-| CI shard 3 of 49012543490, 105 targets | 20 | 40 | **0** ("No test failed") | 247 |
+| Series | Revision | Runs | Passes | Failed | Minutes |
+| --- | --- | --- | --- | --- | --- |
+| CI shard 3 of 49012543490, 105 targets, final code | 35f95b93 | 20 | 40 | **0** ("No test failed") | 81 (four lanes of 5) |
+| the same, while the branch moved | b224efae at the end | 20 | 40 | 0 | 247 |
 
-`admin_i18n_test` and the leaker `text_translate_slot_test` ran in all 40
-passes, and `every_admin_page_passes_all_its_interface_text_through_the_translation_function`,
+The final series ran at one revision, this branch merged with `origin/main`
+35c3178e: four checkouts of 35f95b93, each with its own target directory,
+Redis and hunt database, 5 runs each at once:
+
+```sh
+TOTAL_SHARDS=1 ./scripts/ci-flake-hunt.sh --runs 5 --shard 1 \
+  --filter access_administration_pages_test ... --filter zero_downtime_test
+```
+
+with one `--filter` per target in `b602-before.md`'s list that still exists.
+`admin_i18n_test` (all 8 tests, `the_comment_reply_bar_is_translated`
+included) and the leaker ran and passed in all 40 passes.
+
+In the earlier series, `admin_i18n_test` and the leaker
+`text_translate_slot_test` ran in all 40 passes, and `every_admin_page_passes_all_its_interface_text_through_the_translation_function`,
 `the_ai_switch_hides_the_built_in_action_and_stops_the_call` and
 `the_site_log_prints_every_context_value_as_escaped_data` passed in all 40.
 The hunt rebuilt the tests before each pass from the working tree, which moved
