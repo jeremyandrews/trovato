@@ -1131,7 +1131,7 @@ fn rewrite_json(
             }
         }
         serde_json::Value::Object(map) => {
-            if let Some(key) = map.keys().find(|k| UUID_TEXT.is_match(k)) {
+            for (key, v) in map.iter_mut() {
                 let named = UUID_TEXT.find_iter(key).any(|m| {
                     m.as_str()
                         .parse::<Uuid>()
@@ -1140,8 +1140,6 @@ fn rewrite_json(
                 if named {
                     return Err(format!("the key '{key}' names an id that is remapped"));
                 }
-            }
-            for v in map.values_mut() {
                 rewrite_json(v, table)?;
             }
         }
@@ -3533,6 +3531,37 @@ mod tests {
 
     use std::ops::Deref;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A remapped id is replaced wherever a string holds it, and one used as
+    /// an object key is refused.
+    #[test]
+    fn rewrite_json_replaces_ids_inside_strings_and_refuses_keys() {
+        let (old, new, other) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let table = HashMap::from([(old, new)]);
+        for (input, expected) in [
+            (json!(old.to_string()), Some(json!(new.to_string()))),
+            (
+                json!({"path": format!("/item/{old}"), "ids": [old.to_string()]}),
+                Some(json!({"path": format!("/item/{new}"), "ids": [new.to_string()]})),
+            ),
+            (
+                json!(format!(
+                    "<a href=\"/item/{old}\">a</a> {}",
+                    old.to_string().to_uppercase()
+                )),
+                Some(json!(format!("<a href=\"/item/{new}\">a</a> {new}"))),
+            ),
+            (json!(other.to_string()), Some(json!(other.to_string()))),
+            (json!({ old.to_string(): 1 }), None),
+        ] {
+            let mut value = input.clone();
+            let outcome = rewrite_json(&mut value, &table);
+            match expected {
+                Some(expected) => assert!(outcome.is_ok() && value == expected, "{input}"),
+                None => assert!(outcome.is_err(), "{input}"),
+            }
+        }
+    }
 
     static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
