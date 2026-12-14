@@ -1420,7 +1420,11 @@ every kind is an item.
    kind columns, the triggers, `item_search_vector`, the gather `kinds` key and
    the listings in `models::Item`: gathers, feeds, `/api/v1/items`, MCP
    `item_list` and recent items, the front page, the admin content list, the
-   dashboard drafts panel and plugin `query-items`), 5b (BG11p5b, the raw SQL
+   dashboard drafts panel and plugin `query-items`, and one partial index,
+   `idx_item_author_content_published_created ON item (author_id, created DESC,
+   id DESC) WHERE status = 1 AND kind = 0`, because the follow feed's index
+   `idx_item_author_published_created` does not cover `kind = 0` and the
+   planner abandoned it; the old index stays until 5c), 5b (BG11p5b, the raw SQL
    listings: server search, Pagefind, the sitemap, autocomplete and the
    dashboard counts; `/item/{id}` for a non-content kind; non-content kinds
    refused in a stage) and 5c (BG11p5c, the partial indexes `WHERE kind = 0` and
