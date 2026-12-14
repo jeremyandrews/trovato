@@ -39,6 +39,7 @@ pub mod admin_search_report;
 pub mod admin_security;
 pub mod admin_shell;
 pub mod admin_stage;
+pub mod admin_stage_publish;
 pub mod admin_taxonomy;
 pub mod admin_text_format;
 pub mod admin_timers;

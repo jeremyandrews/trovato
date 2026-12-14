@@ -189,6 +189,11 @@ pub const ROUTES_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "POST",
+        "/admin/content/stages/{stage}/confirm",
+        "the confirm step of a stage publish: reads the review again and saves nothing; the publish it leads to goes through stage_publish",
+    ),
+    (
+        "POST",
         "/admin/stage/switch",
         "session plumbing: which stage this session views, not site data",
     ),

@@ -73,6 +73,16 @@ export const SEEDED_PLUGINS = new Set(
 const LISTED_ON = {
   '/admin/structure/tags/{id}/edit': '/admin/structure/categories/{id}/tags',
   '/admin/structure/tags/{id}/delete': '/admin/structure/categories/{id}/tags',
+  // A stage's compare, discard and publish result pages are linked from its
+  // review page, not from a page at their own path's head. The stage is
+  // Spring campaign, which scripts/seed-stages.sh fills with one of every
+  // kind of change and publishes once; another stage may hold nothing.
+  '/admin/content/stages/{stage}/compare/{key}': '/admin/content/stages/01a2b430-0000-7000-8000-00000000000a',
+  '/admin/content/stages/{stage}/discard/{key}': '/admin/content/stages/01a2b430-0000-7000-8000-00000000000a',
+  '/admin/content/stages/{stage}/publishes/{id}': '/admin/content/stages/01a2b430-0000-7000-8000-00000000000a',
+  // Its first publish changed a Live item; the result page links the
+  // comparison of Live before and after.
+  '/admin/content/stages/{stage}/publishes/{id}/compare/{item}': '/admin/content/stages/{stage}/publishes/{id}',
 };
 
 /** Pages that link to no instance of a route, and where one is found. */

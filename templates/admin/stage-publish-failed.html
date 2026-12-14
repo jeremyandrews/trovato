@@ -1,0 +1,11 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{{ t(s="{label} was not published", label=stage.label) }}{% endblock page_title %}
+
+{% block content %}
+<div class="admin-card" role="alert">
+    <p><strong>{{ t(s="Nothing was written to Live.") }}</strong></p>
+    {% if error %}<p>{{ error }}</p>{% endif %}
+    <p><a href="/admin/content/stages/{{ stage.id }}">{{ t(s="Back to review") }}</a></p>
+</div>
+{% endblock content %}
