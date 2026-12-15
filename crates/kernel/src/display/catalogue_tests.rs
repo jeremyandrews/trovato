@@ -338,6 +338,29 @@ fn cases() -> Vec<Case> {
         case("file_table", FieldType::File, json!([PDF, IMAGE]))
             .plan(&["2.0 KB"])
             .html(&["<table", "chart.pdf", "harbour.jpg", "application/pdf"]),
+        // A media item's figure: the item's alt text, a formatted caption,
+        // and the credit in its own span; no label, no alt text as words.
+        case("media_figure", FieldType::File, json!(IMAGE))
+            .settings(json!({ "alt_field": "a", "caption_field": "c", "credit_field": "cr" }))
+            .sibling("a", text(), json!("Item alt"))
+            .sibling("c", text(), json!("Gulls"))
+            .sibling("cr", text(), json!("Ann <b>"))
+            .html(&[
+                "<figure class=\"media\">",
+                "alt=\"Item alt\"",
+                "<figcaption>",
+                "Gulls",
+                "<span class=\"media__credit\">Ann &lt;b&gt;</span>",
+            ])
+            .absent(&["Boats at dawn", "field__label"]),
+        case("media_figure", FieldType::File, json!(IMAGE))
+            .settings(json!({ "alt_field": "a" }))
+            .sibling("a", text(), json!("  "))
+            .html(&["alt=\"Boats at dawn\""])
+            .absent(&["<figcaption"]),
+        case("media_figure", FieldType::File, json!(PDF))
+            .html(&["href=\"/files/chart.pdf\"", "chart.pdf", "(2.0 KB)"])
+            .absent(&["<img", "<figure"]),
         case("media_player", FieldType::File, json!([VIDEO, CAPTIONS]))
             .settings(json!({ "autoplay": true, "muted": true }))
             .html(&[

@@ -53,7 +53,7 @@ pub fn item_url(item: &ItemData) -> String {
 
 /// The text of one stored text value (`"…"` or `{value: "…"}`), `None` for
 /// any other shape.
-fn stored_text(value: &Value) -> Option<String> {
+pub(crate) fn stored_text(value: &Value) -> Option<String> {
     let inner = value.get("value").unwrap_or(value);
     match inner {
         Value::String(s) => Some(s.clone()),
@@ -64,7 +64,7 @@ fn stored_text(value: &Value) -> Option<String> {
 }
 
 /// One stored long text value through its own text format.
-fn formatted(value: &Value) -> Option<String> {
+pub(crate) fn formatted(value: &Value) -> Option<String> {
     let inner = value.get("value").unwrap_or(value);
     let text = inner.as_str()?;
     let format = value
@@ -121,7 +121,7 @@ fn trim_settings(settings: &Map<String, Value>) -> (usize, Unit, String) {
 
 /// The stored value of another field of the item a look reads (a summary,
 /// a range's end, a caption): only when the viewer may see that field.
-fn sibling<'a>(
+pub(crate) fn sibling<'a>(
     input: &'a DisplayInput<'_>,
     settings: &Map<String, Value>,
     key: &str,

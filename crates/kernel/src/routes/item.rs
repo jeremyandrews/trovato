@@ -1014,11 +1014,13 @@ pub(crate) type PageFiles = std::collections::HashMap<Uuid, serde_json::Value>;
 /// The items a page's `RecordReference` fields point at, as the template
 /// reads them (`referenced_items`): keyed by field name, one entry per stored
 /// value the viewer may view, in the field's order, each
-/// `{id, title, type, url, files, image}`. `files` are the referenced item's
+/// `{id, title, type, url, files, image, caption, credit}`. `files` are the referenced item's
 /// own File field values the viewer may be served, each a [`PageFiles`] entry
 /// whose `alt` is the referenced item's `field_alt_text`, else the file's alt
 /// text, else the referenced item's title; `image` is the first of them that
-/// is an `image/*` file, or null. A field with no viewable target is left out.
+/// is an `image/*` file, or null; `caption` is the item's `field_caption` through
+/// its text format (filtered HTML) and `credit` its `field_credit` (plain
+/// text), each null when empty. A field with no viewable target is left out.
 pub(crate) type ReferencedItems = std::collections::HashMap<String, Vec<serde_json::Value>>;
 
 /// What a page shows of the files and items its fields point at, resolved
@@ -1160,7 +1162,7 @@ pub(crate) async fn resolve_page(
 }
 
 /// One referenced item as the template reads it (see [`ReferencedItems`]):
-/// `{id, title, type, url, files, image}`, its files those of `files` its own
+/// `{id, title, type, url, files, image, caption, credit}`, its files those of `files` its own
 /// File fields name, in field order.
 fn referenced_item_entry(
     item: &crate::models::Item,
@@ -1209,6 +1211,21 @@ fn referenced_item_entry(
         })
         .cloned()
         .unwrap_or(serde_json::Value::Null);
+    // The media item's caption through its own text format, and its credit.
+    let caption = item
+        .fields
+        .get("field_caption")
+        .and_then(crate::display::prepare::formatted)
+        .filter(|html| !html.trim().is_empty());
+    let credit = item
+        .fields
+        .get("field_credit")
+        .and_then(|v| {
+            v.as_str()
+                .or_else(|| v.get("value").and_then(|v| v.as_str()))
+        })
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
     serde_json::json!({
         "id": item.id,
         "title": item.title,
@@ -1216,6 +1233,8 @@ fn referenced_item_entry(
         "url": format!("/item/{}", item.id),
         "files": entries,
         "image": image,
+        "caption": caption,
+        "credit": credit,
     })
 }
 

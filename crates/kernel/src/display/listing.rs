@@ -246,6 +246,7 @@ impl Listing {
 const FILE_LOOKS: &[&str] = &[
     "file_link",
     "file_table",
+    "media_figure",
     "media_player",
     "image",
     "image_background",

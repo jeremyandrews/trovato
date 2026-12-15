@@ -209,6 +209,16 @@ pub enum Prepared {
         /// The alt text of an image whose file has none: the item's title.
         fallback_alt: String,
     },
+    /// The files of a File field as one media figure (`media_figure`): each
+    /// file's `alt` already the item's own alt text when it has one.
+    MediaFigure {
+        /// The files the viewer may be served.
+        files: Vec<Value>,
+        /// The caption, through its own text format.
+        caption: Option<String>,
+        /// The credit, plain text.
+        credit: Option<String>,
+    },
     /// The viewable targets of a `RecordReference` field, as the
     /// `record_reference_template` look's template reads them.
     References {
