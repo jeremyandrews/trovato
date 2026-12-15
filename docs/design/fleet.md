@@ -614,9 +614,10 @@ upgraded unless the operator rolls back):
 (`rollback.sh` per install), which works because every migration is expand
 only (`upgrades-and-probes.md`, "The compatibility rule"). A release with an
 **incompatible** migration cannot roll back by image: it runs as scheduled
-downtime per install, announced a week ahead, at most 25 installs a night at
-250 per install (16 nights for 400) or all 50 in one night at 2,000; the
-fleet tool refuses to run it without `--incompatible`.
+downtime per install, announced a week ahead, in the quiet hours, 10
+installs at a time at about 15 minutes each, so about 200 a night: 2 nights
+for 400 installs at 250 per install, one night for 50 at 2,000, inside the
+72 hours. The fleet tool refuses to run it without `--incompatible`.
 
 **Alternatives rejected.** *All at once*: one bad release takes every site.
 *Blue and green per install*: doubles the pods for the length of a wave,
@@ -634,7 +635,7 @@ image is the remedy, and why expand then contract is kept strictly.
 at 100,000 sites. That budget, divided by the units that can page, sets how
 rarely each may page on its own:
 
-| Unit that pages | Count at 250 per install | Count at 2,000 per install | Allowed own night pages a year each (24 a year in all) |
+| Unit that pages | Count at 250 per install | Count at 2,000 per install | Night pages a year each could have, if that kind took the whole budget of 24 |
 |---|---|---|---|
 | Install | 400 | 50 | 0.06 (one in 17 years) at 250; 0.5 at 2,000 |
 | Cell | 10 | 10 | about 1 |
