@@ -181,12 +181,25 @@ Two images are published only to Docker Hub and stay there:
 `pgvector/pgvector` and the BuildKit builder the Cluster job's
 `docker/setup-buildx-action` starts (`moby/buildkit:buildx-stable-1`, named
 in the step so the check sees it).
-`scripts/ci-check-image-registries.py`, the Format job's first step, fails
+The image guard, `ci-check-image-registries` in `crates/ci-tools` (run as
+`cargo run --locked --quiet -p trovato-ci-tools --bin ci-check-image-registries`,
+in the Format job and by `scripts/pre-commit-check.sh`), fails
 on any other Docker Hub reference in a workflow, a compose file or a CI
 script (test scripts, which only feed it made up files, aside); an image
-with no mirror goes on its allowlist with the reason. The two exceptions
+with no mirror goes on its allowlist (`ALLOWED` in
+`crates/ci-tools/src/image_registries.rs`) with the reason. The two exceptions
 mean a Docker Hub outage can still fail the jobs that pull them. The production image (`docker-publish.yml`) still builds from
 Docker Hub by default.
+
+### No new Python
+
+CI's checks and tools are Rust, so a clean build is evidence they work
+(B575u). `ci-check-no-new-python`, in the same crate and run next to the
+image guard, fails when a tracked `*.py` file is not on its allowlist
+(`ALLOWED_PYTHON` in `crates/ci-tools/src/no_new_python.rs`, the files from
+before the rule, each with its reason), and when an entry names a file that
+is no longer tracked, so the list only shrinks. Write a new check or tool as
+a binary in `crates/ci-tools` instead.
 
 ### Unit tests under nextest, integration targets under libtest
 

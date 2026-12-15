@@ -67,16 +67,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # No workflow or CI script pulls an image from Docker Hub when a mirror
-      # of it exists: an anonymous Docker Hub pull fails the job whenever
-      # Docker Hub's token service has a bad minute (B575g). Here because this
-      # job is the cheapest; scripts/ci-scripts-test.sh tests the check.
-      - name: No Docker Hub images
-        run: ./scripts/ci-check-image-registries.py
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt
+      # No workflow or CI script pulls an image from Docker Hub when a mirror
+      # of it exists: an anonymous Docker Hub pull fails the job whenever
+      # Docker Hub's token service has a bad minute (B575g). Here because this
+      # job is the cheapest; crates/ci-tools holds the check and its tests,
+      # and scripts/ci-scripts-test.sh runs its cases through the binary.
+      - name: No Docker Hub images
+        run: cargo run --locked --quiet -p trovato-ci-tools --bin ci-check-image-registries
+      # No new Python: load bearing code is Rust, so a clean build is
+      # evidence it works (B575u). The files from before the rule are on the
+      # check's allowlist, each with its reason.
+      - name: No new Python files
+        run: cargo run --locked --quiet -p trovato-ci-tools --bin ci-check-no-new-python
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -1892,7 +1898,7 @@ jobs:
             echo $? > "$RUNNER_TEMP/cluster-test-build.rc"' > "$RUNNER_TEMP/cluster-test-build.log" 2>&1 &
       # The builder's own image, named so the registry guard sees it: the
       # action's default, and on Docker Hub alone (allowlisted in
-      # scripts/ci-check-image-registries.py).
+      # crates/ci-tools/src/image_registries.rs).
       - uses: docker/setup-buildx-action@v3
         with:
           driver-opts: image=moby/buildkit:buildx-stable-1
