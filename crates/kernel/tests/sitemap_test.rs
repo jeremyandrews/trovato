@@ -300,6 +300,7 @@ fn robots_txt_reflects_the_stored_crawler_toggles_and_custom_text() {
     run_test(async {
         hold_until_cleanup(ROBOTS.lock().await);
         let app = shared_app().await;
+        common::hold_across_processes(&app.db, "site_config:robots_and_crawlers").await;
         for (_, key) in AI_CRAWLERS {
             set_site(app, key, serde_json::json!(false)).await;
         }
@@ -354,6 +355,7 @@ fn robots_txt_reads_its_settings_in_one_query() {
     run_test(async {
         hold_until_cleanup(ROBOTS.lock().await);
         let app = shared_app().await;
+        common::hold_across_processes(&app.db, "site_config:robots_and_crawlers").await;
         for (_, key) in AI_CRAWLERS {
             set_site(app, key, serde_json::json!(true)).await;
         }

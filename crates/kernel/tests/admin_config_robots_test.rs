@@ -158,6 +158,7 @@ fn the_form_saves_custom_text_and_crawler_toggles_and_robots_txt_serves_them() {
     run_test(async {
         hold_until_cleanup(SERIAL.lock().await);
         let app = shared_app().await;
+        common::hold_across_processes(&app.db, "site_config:robots_and_crawlers").await;
         restore_robots_settings_on_exit(app).await;
         let cookies = admin_cookies(app).await;
 
@@ -211,6 +212,7 @@ fn custom_text_over_8kib_is_refused() {
     run_test(async {
         hold_until_cleanup(SERIAL.lock().await);
         let app = shared_app().await;
+        common::hold_across_processes(&app.db, "site_config:robots_and_crawlers").await;
         restore_robots_settings_on_exit(app).await;
         let cookies = admin_cookies(app).await;
 
@@ -251,6 +253,7 @@ fn a_control_character_is_refused() {
     run_test(async {
         hold_until_cleanup(SERIAL.lock().await);
         let app = shared_app().await;
+        common::hold_across_processes(&app.db, "site_config:robots_and_crawlers").await;
         restore_robots_settings_on_exit(app).await;
         let cookies = admin_cookies(app).await;
 

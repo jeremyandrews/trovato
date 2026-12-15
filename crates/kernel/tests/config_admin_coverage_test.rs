@@ -267,6 +267,7 @@ fn input_value(html: &str, name: &str) -> String {
 fn ai_crawler_and_robots_txt_custom_keys_round_trip_through_the_site_form() {
     run_test(async {
         let app = shared_app().await;
+        common::hold_across_processes(&app.db, "site_config:robots_and_crawlers").await;
         let cookies = admin_cookies(app).await;
 
         // The form saves every setting it carries, so put back every key it
