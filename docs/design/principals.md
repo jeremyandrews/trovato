@@ -60,9 +60,10 @@ Both are real `users` rows with `status = 0` (blocked), no password, and
 be deleted from the admin screen, and the people list marks them as service
 accounts.
 
-- **`system`** holds the `system` role (a network role) and, for each blog, a
-  blog role `system@<blog>` seeded from the network role's grants that a blog
-  role may hold.
+- **`system`** holds the `system` role (a network role). On a blog, the blog's own
+  `system` account acts under the blog role `system@<blog>`, seeded from the
+  network role's grants a blog role may hold, and a `create <type> content` grant
+  for every content type (kept up to date by a trigger on new types).
 - **`deleted user`** owns the content kept from a deleted account: items,
   revisions, comments and files. It replaces "assign to anonymous".
 
@@ -86,7 +87,8 @@ both accounts per tenant, and moves every row authored by the nil id: an item
 with no revision at all was written by configuration import (it writes none)
 and goes to `system`; everything else goes to `deleted user`. The nil
 `anonymous` account row stays one release, for the previous release, which
-still writes it (expand, then contract). A later release drops the row and
+still writes it (expand, then contract); it is marked `service_kind = 'anonymous'`
+so every query that leaves service accounts out leaves it out too. A later release drops the row and
 `ANONYMOUS_USER_ID`'s last SQL mentions in `tenant_scope`.
 
 ## Follow ups

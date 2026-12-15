@@ -649,7 +649,8 @@ pub struct SiteDomain {
 pub async fn list_sites(pool: &PgPool) -> Result<Vec<SiteSummary>> {
     let sites = sqlx::query_as::<_, (Uuid, String, String, bool, i64)>(
         "SELECT t.id, t.name, t.machine_name, t.status, \
-                (SELECT COUNT(*) FROM user_tenant ut WHERE ut.tenant_id = t.id AND ut.is_active) \
+                (SELECT COUNT(*) FROM user_tenant ut JOIN users u ON u.id = ut.user_id \
+                  WHERE ut.tenant_id = t.id AND ut.is_active AND u.service_kind IS NULL) \
          FROM tenant t WHERE t.id <> $1 ORDER BY t.machine_name",
     )
     .bind(DEFAULT_TENANT_ID)

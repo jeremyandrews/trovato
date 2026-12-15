@@ -463,8 +463,19 @@ impl GroupService {
             .get(group_type)
             .cloned()
             .ok_or_else(|| GroupError::UnknownType(group_type.to_string()))?;
-        let member = (t.creator_membership && creator.authenticated && !creator.id.is_nil())
-            .then_some(creator.id);
+        // Only a person is made a member: a context that is not a signed in person, or
+        // that acts as a service account (a hand built context that names the
+        // legacy anonymous row, say), has no membership to give. An id that names no
+        // account at all still fails the membership's foreign key, so the group is
+        // not created.
+        let person = matches!(creator.actor(), crate::tap::Actor::User(_))
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND service_kind IS NOT NULL)",
+            )
+            .bind(creator.id)
+            .fetch_one(&self.pool)
+            .await?;
+        let member = (t.creator_membership && person).then_some(creator.id);
         let mut roles = t.creator_roles.clone();
         roles.sort();
         roles.dedup();

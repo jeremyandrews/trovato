@@ -469,7 +469,7 @@ fn an_administrator_cancels_an_account_by_each_method() {
             .unwrap();
         assert_eq!(item_status, 1, "content kept as it was");
 
-        // Delete and reassign to Anonymous.
+        // Delete and reassign to the `deleted user` account.
         let (giver, _) = member(app, "b156-giver", &[]).await;
         let given = item_by(app, giver, 1).await;
         cancel(app, &admin_cookies, giver, "reassign").await;
@@ -478,7 +478,11 @@ fn an_administrator_cancels_an_account_by_each_method() {
             .fetch_one(&app.db)
             .await
             .unwrap();
-        assert_eq!(author, Uuid::nil(), "the content belongs to Anonymous");
+        assert_eq!(
+            author,
+            common::deleted_user_id(&app.db).await,
+            "the content belongs to the deleted user account"
+        );
         assert!(app.state.users().find_by_id(giver).await.unwrap().is_none());
 
         // Delete with the content.

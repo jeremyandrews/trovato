@@ -260,7 +260,12 @@ pub(crate) fn account_change_events(
 
 /// The actor a `UserContext` names, for an audit row: `None` for anonymous.
 fn actor_of(acting_user: &UserContext) -> Option<Uuid> {
-    acting_user.authenticated.then_some(acting_user.id)
+    // A person only: background work and the command line (the `system`
+    // account) are the operator, not a signed in user.
+    match acting_user.actor() {
+        crate::tap::Actor::User(id) => Some(id),
+        _ => None,
+    }
 }
 
 impl UserService {

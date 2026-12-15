@@ -292,7 +292,7 @@ impl Env {
     /// principal, the real services), without draining anything else.
     async fn run_job(&self, job: &Value) -> trovato_kernel::tap::DispatchOutcome {
         let state = RequestState::new(
-            UserContext::system_unloaded(),
+            common::system_context(&self.app.db).await,
             self.app.state.tap_services().clone(),
         );
         self.app

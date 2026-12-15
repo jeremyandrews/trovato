@@ -444,7 +444,7 @@ pub async fn list_members(pool: &PgPool, tenant: Uuid) -> Result<Vec<Member>> {
          JOIN users u ON u.id = ut.user_id \
          LEFT JOIN user_tenant_role utr ON utr.user_id = ut.user_id AND utr.tenant_id = ut.tenant_id \
          LEFT JOIN roles r ON r.id = utr.role_id \
-         WHERE ut.tenant_id = $1 AND ut.is_active \
+         WHERE ut.tenant_id = $1 AND ut.is_active AND u.service_kind IS NULL \
          GROUP BY u.id, u.name, u.mail ORDER BY u.name",
     )
     .bind(tenant)
