@@ -68,6 +68,10 @@ pub const GATED_ROUTE_PLUGINS: &[GatedPlugin] = &[
         name: "trovato_redirects",
         description: "Redirect admin UI + API routes",
     },
+    GatedPlugin {
+        name: "trovato_webhooks",
+        description: "Webhook endpoint admin UI routes",
+    },
 ];
 
 /// A plugin whose kernel routes are runtime-gated.
