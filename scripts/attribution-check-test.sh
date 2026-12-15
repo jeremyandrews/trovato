@@ -200,11 +200,14 @@ done
 # ── .claude/settings.json ───────────────────────────────────────────────────
 
 S="$ROOT/.claude/settings.json"
+# .gitignore ignores the rest of .claude/; a file only on this disk would
+# pass here and be missing from every clone.
+expect "settings: .claude/settings.json is tracked" 0 git -C "$ROOT" ls-files --error-unmatch .claude/settings.json
 expect "settings: the deprecated co-author switch is off" 0 test "$(jq -c '.includeCoAuthoredBy' "$S")" = false
 expect "settings: commit attribution is empty" 0 test "$(jq -c '.attribution.commit' "$S")" = '""'
 expect "settings: pull request attribution is empty" 0 test "$(jq -c '.attribution.pr' "$S")" = '""'
 expect "settings: the session link is off" 0 test "$(jq -c '.attribution.sessionUrl' "$S")" = false
-START=$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$S")
+START=$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$S" 2>/dev/null || echo false)
 expect "settings: one SessionStart command, for every start" 0 test "$(jq -c '[.hooks.SessionStart[] | .hooks[]] | length' "$S"):$(jq -c '.hooks.SessionStart[0].matcher // ""' "$S")" = '1:""'
 
 P="$WORK/project"
