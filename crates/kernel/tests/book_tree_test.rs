@@ -550,6 +550,9 @@ fn an_invisible_page_is_not_linked_to_a_reader_who_cannot_see_it() {
             .execute(&app.db)
             .await
             .unwrap();
+        // A direct write does not drop the item cache, and the book screens the
+        // setup posted to have now read the item through `visible-items`.
+        app.state.items().invalidate(hidden);
 
         // The plugin renders the tree from its own rows and cannot apply the kernel's
         // access filter, so this asserts what is actually true today rather than what

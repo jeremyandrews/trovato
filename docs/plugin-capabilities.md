@@ -135,6 +135,16 @@ the server's files, and a statement that does not parse is refused. What it does
 not check is which rows the statement reads: unpublished items, other stages,
 fields a visitor may not see. That is the risk an administrator takes on.
 
+**A listing that shows items must pass their ids through `visible-items`.** A
+plugin that finds items with `query-raw` (it needs a join on its own table or a
+filter on a JSON field) has applied no access rule to them. Before it renders a
+title, a link or a count, it hands the ids to `host::visible_items(&ids, "view")`
+(`item-api` `visible-items`), which returns, in the order given, the ids the
+current viewer may open by the same rule the item page applies; ids that name no
+item are dropped, and at most 1,000 go in one call (more is `ERR_ITEM_VISIBLE_IDS_TOO_MANY`,
+-68). Declare `item-api` in `host_interfaces`. Used on a page, it is one batched
+read, not one per id. Over an administrator it returns every id that exists.
+
 What still needs it, because Gather will not compile it: recursive CTEs, window
 functions, extension operators, and locking reads such as
 `FOR UPDATE SKIP LOCKED` in a writing CTE. A listing, a sitemap, an index sorted

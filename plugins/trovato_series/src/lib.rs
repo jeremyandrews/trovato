@@ -72,10 +72,30 @@ pub fn tap_item_view(item: Item) -> String {
         }
     };
 
-    let siblings: Vec<SeriesSibling> = match serde_json::from_str(&siblings_json) {
+    let found: Vec<SeriesSibling> = match serde_json::from_str(&siblings_json) {
         Ok(s) => s,
         Err(_) => return String::new(),
     };
+
+    // The query over-approximates (it cannot see stage, group or access), so
+    // the viewer's own access decides which parts they may be shown, before
+    // anything is counted or linked.
+    let ids: Vec<String> = found.iter().map(|s| s.id.clone()).collect();
+    let visible = match host::visible_items(&ids, "view") {
+        Ok(v) => v,
+        Err(code) => {
+            host::log(
+                "warn",
+                "trovato_series",
+                &format!("Series access filter failed with code {code}"),
+            );
+            return String::new();
+        }
+    };
+    let siblings: Vec<SeriesSibling> = found
+        .into_iter()
+        .filter(|s| visible.contains(&s.id))
+        .collect();
 
     // Need at least 2 items to show series navigation
     if siblings.len() < 2 {

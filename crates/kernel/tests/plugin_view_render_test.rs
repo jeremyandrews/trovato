@@ -128,13 +128,17 @@ fn item_service(pool: &PgPool) -> Arc<ItemService> {
     let services =
         RequestServices::for_background(pool.clone(), None, None, reqwest::Client::new())
             .with_plugin_runtime(disp.runtime().clone());
-    Arc::new(ItemService::new(
+    let items = Arc::new(ItemService::new(
         pool.clone(),
         disp,
-        services,
+        services.clone(),
         Duration::from_secs(60),
         Default::default(),
-    ))
+    ));
+    // As `AppState` does: the tap services reach the item service, which the
+    // series plugin's `visible-items` call decides with (B435).
+    services.set_item_service(&items);
+    items
 }
 
 async fn any_user(pool: &PgPool) -> Uuid {

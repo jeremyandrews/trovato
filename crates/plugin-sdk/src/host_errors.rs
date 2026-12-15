@@ -527,6 +527,13 @@ pub const ERR_ITEM_INVALID_FIELDS: i32 = -65;
 /// Added by B257.
 pub const ERR_ITEM_SEARCH_IDS_TOO_MANY: i32 = -67;
 
+/// `visible-items` was given more than 1,000 item ids. Nothing was decided:
+/// the list is refused, never truncated, because a silently shortened list
+/// would hide items the plugin never learns it dropped.
+///
+/// Added by B435.
+pub const ERR_ITEM_VISIBLE_IDS_TOO_MANY: i32 = -68;
+
 // =============================================================================
 // Text format errors (`trovato:kernel/text-format`)
 // =============================================================================

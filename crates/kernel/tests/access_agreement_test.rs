@@ -36,6 +36,7 @@
 //! | autocomplete | `ItemService::title_prefix_candidates` | a superset of `V ∩ P`; `check_access` follows |
 //! | front page | `Item::list_promoted` | a superset of `V ∩ L ∩ P` among promoted items; `check_access` follows |
 //! | plugin `query-items` | `Item::list_filtered_on_stages` | a superset of `V ∩ S`; `check_access` follows |
+//! | series and book listings | plugin `query-raw` over-approximation (`type`, `status`, a JSON field, a plugin table), then the `visible-items` host call | exactly `V` for `view`, decided by `ItemService::access_batch`; `plugin_item_listing_access_test` pins it (B435) |
 //!
 //! The site's plugins answer Neutral for the generated content types, so a
 //! plugin's Grant (which search leaves out by design) never comes up here.

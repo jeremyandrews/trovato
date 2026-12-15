@@ -61,7 +61,7 @@
 //! the host filters by the request's site: `book_page` by its rows, `item` for each
 //! title. A single site, and the network host, run the joins as before.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use trovato_sdk::host;
 use trovato_sdk::prelude::*;
@@ -73,6 +73,9 @@ const PLUGIN_NAME: &str = "trovato_book";
 
 /// The permission the admin screens are gated on.
 const PERM_ADMINISTER: &str = "administer books";
+
+/// Most ids one `visible_items` call takes.
+const MAX_VISIBLE_IDS: usize = 1_000;
 
 /// How deep the tree renders before it stops.
 ///
@@ -158,6 +161,10 @@ pub fn tap_item_view(item: Item) -> String {
     };
     let pages = load_book(&page.book_id);
     if pages.is_empty() {
+        return String::new();
+    }
+    // A page the viewer may not open is not decorated.
+    if !pages.iter().any(|p| p.item_id == item_id) {
         return String::new();
     }
 
@@ -851,8 +858,9 @@ fn load_page(item_id: &str) -> Option<Page> {
     }
 }
 
-/// Every page of one book.
-fn load_book(book_id: &str) -> Vec<Page> {
+/// Every page row of one book, whatever the viewer may open. Only
+/// [`load_book`] reads it, and it filters before anything is shown.
+fn load_book_all(book_id: &str) -> Vec<Page> {
     match raw_rows(
         "SELECT bp.item_id, bp.book_id, bp.parent_item_id, bp.weight, i.title \
          FROM book_page bp JOIN item i ON i.id = bp.item_id \
@@ -875,47 +883,142 @@ fn load_book(book_id: &str) -> Vec<Page> {
     }
 }
 
-/// Every book, with its page count.
+/// The ids of `ids` the viewer may view, asked of the kernel in slices of its
+/// limit. A failed ask fails closed: nothing is visible.
+fn visible_set(ids: &[String]) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    for slice in ids.chunks(MAX_VISIBLE_IDS) {
+        match host::visible_items(slice, "view") {
+            Ok(found) => seen.extend(found),
+            Err(code) => {
+                host::log(
+                    PLUGIN_NAME,
+                    "error",
+                    &format!("access filter failed: {code}"),
+                );
+                return HashSet::new();
+            }
+        }
+    }
+    seen
+}
+
+/// The pages the viewer may see, each under its nearest visible ancestor.
+///
+/// A page whose parent is hidden is lifted to the nearest visible ancestor
+/// on its chain (or left at the top when none is), so the outline stays a
+/// tree and a hidden page leaves no trace in it. A chain longer than
+/// [`MAX_DEPTH`], or a cycle, stops the climb.
+fn lift_pages(all: Vec<Page>, visible: &HashSet<String>) -> Vec<Page> {
+    let parents: HashMap<String, Option<String>> = all
+        .iter()
+        .map(|p| (p.item_id.clone(), p.parent_item_id.clone()))
+        .collect();
+    all.into_iter()
+        .filter(|p| visible.contains(&p.item_id))
+        .map(|mut page| {
+            let mut parent = page.parent_item_id.take();
+            let mut steps = 0;
+            while let Some(candidate) = parent.clone() {
+                if visible.contains(&candidate) {
+                    break;
+                }
+                steps += 1;
+                if steps > MAX_DEPTH {
+                    parent = None;
+                    break;
+                }
+                parent = parents.get(&candidate).cloned().flatten();
+            }
+            page.parent_item_id = parent;
+            page
+        })
+        .collect()
+}
+
+/// Every page of one book the viewer may open. A book whose root the viewer
+/// may not open is empty.
+fn load_book(book_id: &str) -> Vec<Page> {
+    let all = load_book_all(book_id);
+    let mut ids: Vec<String> = all.iter().map(|p| p.item_id.clone()).collect();
+    ids.push(book_id.to_string());
+    let visible = visible_set(&ids);
+    if !visible.contains(book_id) {
+        return Vec::new();
+    }
+    lift_pages(all, &visible)
+}
+
+/// Every book the viewer may open, with the count of its pages they may open.
 fn load_books() -> Vec<BookSummary> {
+    // One row per page, with the book root's title. Counting happens here,
+    // after the access filter, not in SQL.
     let rows = match raw_rows(
-        "SELECT bp.book_id, i.title, COUNT(*) AS pages \
+        "SELECT bp.book_id, bp.item_id, i.title \
          FROM book_page bp JOIN item i ON i.id = bp.book_id \
-         GROUP BY bp.book_id, i.title ORDER BY i.title",
+         ORDER BY i.title",
         &[],
     ) {
         Some(rows) => rows,
         None => {
-            let mut pages: HashMap<String, i64> = HashMap::new();
-            for row in select(serde_json::json!({"table": "book_page", "columns": ["book_id"]})) {
-                if let Some(book) = row.get("book_id").and_then(|v| v.as_str()) {
-                    *pages.entry(book.to_string()).or_default() += 1;
-                }
-            }
-            let mut rows: Vec<serde_json::Value> = pages
-                .into_iter()
-                .filter_map(|(book, pages)| {
-                    let title = item_title(&book)?;
-                    Some(serde_json::json!({"book_id": book, "title": title, "pages": pages}))
-                })
-                .collect();
+            let mut rows: Vec<serde_json::Value> = select(
+                serde_json::json!({"table": "book_page", "columns": ["book_id", "item_id"]}),
+            )
+            .into_iter()
+            .filter_map(|row| {
+                let title = item_title(row.get("book_id")?.as_str()?)?;
+                let mut row = row;
+                row.as_object_mut()?
+                    .insert("title".to_string(), serde_json::json!(title));
+                Some(row)
+            })
+            .collect();
             rows.sort_by(|a, b| a["title"].as_str().cmp(&b["title"].as_str()));
             rows
         }
     };
-    rows.iter()
-        .filter_map(|row| {
-            Some(BookSummary {
-                book_id: row.get("book_id")?.as_str()?.to_string(),
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for row in &rows {
+        for key in ["book_id", "item_id"] {
+            if let Some(id) = row.get(key).and_then(|v| v.as_str())
+                && seen.insert(id.to_string())
+            {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    let visible = visible_set(&ids);
+
+    let mut books: Vec<BookSummary> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for row in &rows {
+        let (Some(book), Some(page)) = (
+            row.get("book_id").and_then(|v| v.as_str()),
+            row.get("item_id").and_then(|v| v.as_str()),
+        ) else {
+            continue;
+        };
+        if !visible.contains(book) {
+            continue;
+        }
+        let at = *index.entry(book.to_string()).or_insert_with(|| {
+            books.push(BookSummary {
+                book_id: book.to_string(),
                 title: row
-                    .get("title")?
-                    .as_str()
+                    .get("title")
+                    .and_then(|v| v.as_str())
                     .unwrap_or("(untitled)")
                     .to_string(),
-                pages: usize::try_from(row.get("pages").and_then(serde_json::Value::as_i64)?)
-                    .ok()?,
-            })
-        })
-        .collect()
+                pages: 0,
+            });
+            books.len() - 1
+        });
+        if visible.contains(page) {
+            books[at].pages += 1;
+        }
+    }
+    books
 }
 
 /// Whether an item exists. A page has to be an item; a typo should say so rather
@@ -1003,6 +1106,21 @@ fn redirect(location: &str) -> ApiResponse {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_parent_lifts_page_to_nearest_visible_ancestor() {
+        let all = vec![
+            page("root", None, 0, "Root"),
+            page("a", Some("root"), 0, "A"),
+            page("b", Some("a"), 0, "B"),
+            page("c", Some("b"), 0, "C"),
+        ];
+        let visible: HashSet<String> = ["root", "c"].iter().map(|s| s.to_string()).collect();
+        let lifted = lift_pages(all, &visible);
+        assert_eq!(lifted.len(), 2);
+        assert_eq!(lifted[1].item_id, "c");
+        assert_eq!(lifted[1].parent_item_id.as_deref(), Some("root"));
+    }
 
     fn page(id: &str, parent: Option<&str>, weight: i64, title: &str) -> Page {
         Page {
