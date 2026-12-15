@@ -53,6 +53,23 @@ thread_local! {
     static HELD: RefCell<HashMap<&'static str, Held>> = RefCell::new(HashMap::new());
 }
 
+/// The thread's record that a [`SiteLock::hold_while`] holds the lock alone,
+/// removed when dropped.
+struct Recorded(&'static str);
+
+impl Recorded {
+    fn new(name: &'static str) -> Self {
+        HELD.with(|held| held.borrow_mut().insert(name, Held::Exclusive));
+        Self(name)
+    }
+}
+
+impl Drop for Recorded {
+    fn drop(&mut self) {
+        HELD.with(|held| held.borrow_mut().remove(self.0));
+    }
+}
+
 /// The in-process guard a turn keeps, dropped after the advisory lock goes.
 /// Never read: holding it is the point.
 enum LocalGuard {
@@ -130,7 +147,8 @@ impl SiteLock {
     /// returns: for code that is not a [`crate::run_test`] body, whose
     /// cleanups never run (a test on a runtime of its own, a thread that
     /// builds an app). Inside a test that already holds the lock alone, just
-    /// runs `body`.
+    /// runs `body`. A `hold` or `hold_while` of the same lock inside `body`
+    /// runs on this turn, which ends when `body` returns.
     ///
     /// # Panics
     ///
@@ -146,7 +164,12 @@ impl SiteLock {
         }
         let guard = self.local.write().await;
         let conn = self.acquire(Held::Exclusive).await;
+        // Recorded as held while `body` runs, so a helper in `body` that takes
+        // the same lock runs on this turn instead of waiting for it; the
+        // record goes when `body` ends, even by a panic.
+        let recorded = Recorded::new(self.name);
         let out = body.await;
+        drop(recorded);
         release(self.name, Held::Exclusive, conn).await;
         drop(guard);
         out
@@ -158,7 +181,11 @@ impl SiteLock {
 
     /// Connect and take the advisory lock, waiting on an idle connection.
     async fn acquire(&self, how: Held) -> PgConnection {
-        let url = trovato_test_utils::env::database_url();
+        // The database the test was pointed at, never a default: taking a
+        // lock migrates it.
+        trovato_test_utils::env::load_dotenv();
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| panic!("SiteLock {:?}: DATABASE_URL must be set", self.name));
         // Migrate before taking or waiting: the first process on a fresh
         // database migrates while the second may already wait here.
         crate::ensure_database_migrated(&url).await;

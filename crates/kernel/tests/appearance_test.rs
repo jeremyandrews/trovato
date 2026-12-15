@@ -34,8 +34,9 @@ fn broken_themes_dir() -> std::path::PathBuf {
 }
 
 /// Theme settings are site-wide, so the tests that change them take turns, in
-/// every process on the database.
-static THEMES: common::SiteLock = common::SiteLock::new("theme");
+/// every process on the database. The name is the one `theme_sheet_test` and
+/// `theme_choice_test` lock the same keys under.
+static THEMES: common::SiteLock = common::SiteLock::new("theme_test:site_config_theme_keys");
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 

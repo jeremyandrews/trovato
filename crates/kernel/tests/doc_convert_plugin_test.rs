@@ -18,8 +18,6 @@
 mod common;
 mod doc_fixtures;
 
-use std::sync::Mutex;
-
 use common::{TestApp, defer_cleanup, run_test, user_holding};
 use doc_fixtures::DOCX_MIME;
 use serde_json::{Value, json};
@@ -29,13 +27,9 @@ use uuid::Uuid;
 
 const PLUGIN: &str = "test_doc_convert";
 
-/// Serializes building an app, so one app's disabling of the fixture cannot
-/// land between another's enabling and its load. The in-process half;
-/// [`BUILD_TURN`] is the half other processes on the database wait on.
-static BUILD: Mutex<()> = Mutex::new(());
-
-/// The advisory lock name for the fixture's `plugin_status` row, held with
-/// [`BUILD`].
+/// Held while an app is built, in every process on the database, so one
+/// app's disabling of the fixture cannot land between another's enabling and
+/// its load.
 static BUILD_TURN: common::SiteLock = common::SiteLock::new("plugin:test_doc_convert:status");
 
 /// One turn at the fixture's queue and its `queue_result` key, in every
@@ -49,7 +43,6 @@ static WITHOUT_CAPABILITY: std::sync::OnceLock<TestApp> = std::sync::OnceLock::n
 fn build(extra_dir: Option<std::path::PathBuf>) -> TestApp {
     let handle = common::shared_runtime_handle();
     std::thread::spawn(move || {
-        let _guard = BUILD.lock().unwrap_or_else(|e| e.into_inner());
         handle.block_on(BUILD_TURN.hold_while(async move {
             trovato_test_utils::env::load_dotenv();
             let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");

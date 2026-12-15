@@ -41,6 +41,12 @@ static WITHOUT_CAPABILITY: OnceLock<Fixture> = OnceLock::new();
 /// plugin's buckets and takes it too.
 static BUCKET_LOCK: common::SiteLock = common::SiteLock::new("plugin:test_members");
 
+/// Held while a fixture app is built, which reads the plugin's status from the
+/// database, in every process on the database: `plugin_mail_to_user_test`
+/// leaves the same plugin disabled under it, which must not land between this
+/// file's install and its load.
+static BUILD_TURN: common::SiteLock = common::SiteLock::new("plugin:test_members:status");
+
 /// Everything logged at info or above in this binary, for the leak check.
 static LOGGED: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
 
@@ -106,7 +112,7 @@ fn build(extra_dir: Option<std::path::PathBuf>, allow: &'static str) -> Fixture 
     capture_logs();
     let handle = common::shared_runtime_handle();
     std::thread::spawn(move || {
-        handle.block_on(async move {
+        handle.block_on(BUILD_TURN.hold_while(async move {
             install_fixture().await;
             let sink = SmtpSink::start().await;
             let port = sink.port;
@@ -126,7 +132,7 @@ fn build(extra_dir: Option<std::path::PathBuf>, allow: &'static str) -> Fixture 
             })
             .await;
             Fixture { sink, app }
-        })
+        }))
     })
     .join()
     .expect("app init thread panicked")

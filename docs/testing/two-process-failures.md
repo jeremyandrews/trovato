@@ -40,15 +40,18 @@ head `9deca135f`) failed 37 targets on its first run, down from 103. 32 are
 in the classes below that this pull request does not fix, and
 `tokenizer_parity` is not a collision. The other four:
 
-- `integration_test`: its registration tests, which now take the
+- `integration_test`: its registration tests, which took the
   `user_registration` lock, found registration already closed in both
-  copies. The setting was left by targets that write `user_registration`
-  with no cross-process lock: with none at all (`access_rules_test`,
-  `rate_limit_roles_test`), or with a process-local one in targets that did
-  not fail themselves and so are not in the table (`registration_mode_test`,
-  `external_login_test`). That is
-  [state left by another target](#state-left-by-another-target); those
-  writers taking the same `user_registration` `SiteLock` would fix it.
+  copies. They set only the legacy `allow_user_registration` boolean, and a
+  stored `user_registration` mode wins over it: a mode left by targets that
+  write it with no cross-process lock (`access_rules_test`,
+  `rate_limit_roles_test`, and `registration_mode_test` and
+  `external_login_test`, whose locks are process-local) decided. The tests
+  now take the lock alone, store the mode they need, and put both settings
+  back. The writers are still
+  [state left by another target](#state-left-by-another-target) for any
+  other reader of the setting; taking the same `user_registration`
+  `SiteLock` would fix them.
 - `webauthn_management_test`, new here: fixed names, the fixed users
   `fresh_user` clears of credentials, as in `webauthn_authentication_test`.
 - `cache_metrics_test`, new here: counts disturbed, a warm item load
@@ -196,7 +199,10 @@ call holds a snapshot, and a concurrent index build in the other
 process (a migration on a fresh database, or a field index) waits for every
 snapshot, so the holder could never finish. For the same reason it migrates
 the database before it waits. `hold_while` takes the same turn around a
-block of code outside `run_test`, such as a shared app build.
+block of code outside `run_test`, such as a shared app build; a helper in
+that block that takes the same lock runs on the same turn. A `SiteLock`
+needs `DATABASE_URL`, as `TestApp` does: it never falls back to a default
+database, since taking it migrates the database it names.
 `hold_across_processes` still blocks inside `pg_advisory_lock`; it has not
 deadlocked here, but it carries the same risk.
 
@@ -207,7 +213,11 @@ its lock before it creates the person type; `doc_convert_plugin_test` also
 guards its queue, not only its build; `signup_link_test` and the email
 verification tests in `integration_test` send a client address of their
 own, so the two copies do not fill one rate-limit bucket; and
-`integration_test`'s comment test names its user, role and type uniquely.
+`integration_test`'s comment test names its user, role and type uniquely,
+and its registration tests name their accounts with the whole UUID, not its
+first 12 hex digits, which are a millisecond timestamp two copies can share.
+`appearance_test` takes its turn under the name `theme_sheet_test` and
+`theme_choice_test` already lock the same theme keys under.
 
 **Result.** Every target in this class was run two processes at once on one
 database, 20 times: each passed 40 of 40 processes, except

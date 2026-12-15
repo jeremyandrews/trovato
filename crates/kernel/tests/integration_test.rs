@@ -39,6 +39,41 @@ use common::{TestApp, extract_cookies, run_test, shared_app};
 /// enable registration take a read lock so they can run concurrently.
 static REGISTRATION_LOCK: common::SiteLock = common::SiteLock::new("user_registration");
 
+/// Set the registration mode for the running test, which holds
+/// [`REGISTRATION_LOCK`] alone, and put both registration settings back when it
+/// ends. The mode is stored as such: an explicit `user_registration` wins over
+/// the legacy boolean, so a test that set only the boolean would find whatever
+/// mode an earlier test or target left behind.
+async fn set_registration(app: &TestApp, mode: trovato_kernel::models::RegistrationMode) {
+    let mut saved = Vec::new();
+    for key in ["user_registration", "allow_user_registration"] {
+        saved.push((
+            key,
+            trovato_kernel::models::SiteConfig::get(&app.db, key)
+                .await
+                .expect("read the registration setting before changing it"),
+        ));
+    }
+    let db = app.db.clone();
+    common::defer_cleanup(move || async move {
+        for (key, value) in saved {
+            match value {
+                Some(value) => {
+                    trovato_kernel::models::SiteConfig::set(&db, key, value)
+                        .await
+                        .expect("restore the registration setting");
+                }
+                None => {
+                    trovato_kernel::models::SiteConfig::delete(&db, key)
+                        .await
+                        .expect("remove the registration setting");
+                }
+            }
+        }
+    });
+    mode.save(&app.db).await.expect("set the registration mode");
+}
+
 /// Tests that overwrite `pathauto_patterns` in `site_config`.
 static PATHAUTO_LOCK: common::SiteLock = common::SiteLock::new("pathauto_patterns");
 
@@ -4397,6 +4432,19 @@ fn e2e_api_comment_crud() {
         .fetch_one(&app.db)
         .await
         .expect("create comment role");
+        {
+            // Removed with its grants however the test ends.
+            let db = app.db.clone();
+            common::defer_cleanup(move || async move {
+                for sql in [
+                    "DELETE FROM user_roles WHERE role_id = $1",
+                    "DELETE FROM role_permissions WHERE role_id = $1",
+                    "DELETE FROM roles WHERE id = $1",
+                ] {
+                    let _ = sqlx::query(sql).bind(comment_role_id).execute(&db).await;
+                }
+            });
+        }
         // `skip comment approval` because this test asserts the created comment
         // is published. Whether a new comment is published or held now depends on
         // `comment_default_status`, one row in a database every test binary
@@ -4594,22 +4642,6 @@ fn e2e_api_comment_crud() {
             .ok();
         sqlx::query("DELETE FROM item WHERE id = $1")
             .bind(item_id)
-            .execute(&app.db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM user_roles WHERE user_id = $1 AND role_id = $2")
-            .bind(user_id)
-            .bind(comment_role_id)
-            .execute(&app.db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM role_permissions WHERE role_id = $1")
-            .bind(comment_role_id)
-            .execute(&app.db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM roles WHERE id = $1")
-            .bind(comment_role_id)
             .execute(&app.db)
             .await
             .ok();
@@ -5418,10 +5450,7 @@ fn registration_form_returns_403_when_disabled() {
         REGISTRATION_LOCK.hold().await;
         let app = shared_app().await;
 
-        // Ensure registration is disabled (default)
-        trovato_kernel::models::SiteConfig::set(&app.db, "allow_user_registration", json!(false))
-            .await
-            .unwrap();
+        set_registration(app, trovato_kernel::models::RegistrationMode::AdminOnly).await;
 
         let response = app
             .request(Request::get("/user/register").body(Body::empty()).unwrap())
@@ -5438,13 +5467,10 @@ fn registration_form_returns_403_when_disabled() {
 #[test]
 fn registration_form_renders_when_enabled() {
     run_test(async {
-        REGISTRATION_LOCK.hold_shared().await;
+        REGISTRATION_LOCK.hold().await;
         let app = shared_app().await;
 
-        // Enable registration
-        trovato_kernel::models::SiteConfig::set(&app.db, "allow_user_registration", json!(true))
-            .await
-            .unwrap();
+        set_registration(app, trovato_kernel::models::RegistrationMode::Open).await;
 
         let response = app
             .request(Request::get("/user/register").body(Body::empty()).unwrap())
@@ -5467,7 +5493,7 @@ fn registration_form_renders_when_enabled() {
 #[test]
 fn json_registration_creates_inactive_user() {
     run_test(async {
-        REGISTRATION_LOCK.hold_shared().await;
+        REGISTRATION_LOCK.hold().await;
         // Mail goes to a loopback sink: the verification token is minted by
         // the mail worker when it sends the message queued with the account
         // (BG18), so the token is checked after delivery.
@@ -5480,13 +5506,21 @@ fn json_registration_creates_inactive_user() {
         .await;
         let app = &app;
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
-        let username = format!("regtest_{}", &unique_id[..12]);
+        let username = format!("regtest_{unique_id}");
+        {
+            // The account is this test's alone; removed however the test ends.
+            let db = app.db.clone();
+            let name = username.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+                    .bind(&name)
+                    .execute(&db)
+                    .await;
+            });
+        }
         let email = format!("{username}@test.example.com");
 
-        // Enable registration
-        trovato_kernel::models::SiteConfig::set(&app.db, "allow_user_registration", json!(true))
-            .await
-            .unwrap();
+        set_registration(app, trovato_kernel::models::RegistrationMode::Open).await;
 
         let response = app
             .request(
@@ -5580,15 +5614,12 @@ fn json_registration_creates_inactive_user() {
 #[test]
 fn json_registration_validates_password_mismatch() {
     run_test(async {
-        REGISTRATION_LOCK.hold_shared().await;
+        REGISTRATION_LOCK.hold().await;
         let app = shared_app().await;
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
         let username = format!("regval_{}", &unique_id[..12]);
 
-        // Enable registration
-        trovato_kernel::models::SiteConfig::set(&app.db, "allow_user_registration", json!(true))
-            .await
-            .unwrap();
+        set_registration(app, trovato_kernel::models::RegistrationMode::Open).await;
 
         let response = app
             .request(
@@ -5630,13 +5661,10 @@ fn json_registration_validates_password_mismatch() {
 #[test]
 fn json_registration_validates_missing_fields() {
     run_test(async {
-        REGISTRATION_LOCK.hold_shared().await;
+        REGISTRATION_LOCK.hold().await;
         let app = shared_app().await;
 
-        // Enable registration
-        trovato_kernel::models::SiteConfig::set(&app.db, "allow_user_registration", json!(true))
-            .await
-            .unwrap();
+        set_registration(app, trovato_kernel::models::RegistrationMode::Open).await;
 
         let response = app
             .request(
@@ -5685,10 +5713,7 @@ fn json_registration_returns_404_when_disabled() {
         REGISTRATION_LOCK.hold().await;
         let app = shared_app().await;
 
-        // Ensure registration is disabled
-        trovato_kernel::models::SiteConfig::set(&app.db, "allow_user_registration", json!(false))
-            .await
-            .unwrap();
+        set_registration(app, trovato_kernel::models::RegistrationMode::AdminOnly).await;
 
         // Use a unique IP and reset its rate limit to avoid 429 from other tests
         app.state
@@ -5726,7 +5751,18 @@ fn email_verification_activates_user() {
     run_test(async {
         let app = shared_app().await;
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
-        let username = format!("verify_{}", &unique_id[..12]);
+        let username = format!("verify_{unique_id}");
+        {
+            // The account is this test's alone; removed however the test ends.
+            let db = app.db.clone();
+            let name = username.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+                    .bind(&name)
+                    .execute(&db)
+                    .await;
+            });
+        }
         let email = format!("{username}@test.example.com");
 
         // Create an inactive user directly

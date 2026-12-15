@@ -37,13 +37,10 @@ static CAPABLE: OnceLock<Fixture> = OnceLock::new();
 static WITHOUT_CAPABILITY: OnceLock<Fixture> = OnceLock::new();
 
 /// Held while a fixture app is built, which reads the plugin's status from the
-/// database: the last test, which leaves the plugin disabled, takes it too, so it
-/// cannot disable the plugin between a build's install and its load. The
-/// in-process half; [`BUILD_TURN`] is the half other processes wait on.
-static BUILD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// The advisory lock name for the fixture's `plugin_status` row, held with
-/// [`BUILD_LOCK`].
+/// database, in every process on the database: the last test, which leaves
+/// the plugin disabled, takes it too, so it cannot disable the plugin between
+/// a build's install and its load. `plugin_mail_to_address_test` installs the
+/// same plugin and builds under it as well.
 static BUILD_TURN: common::SiteLock = common::SiteLock::new("plugin:test_members:status");
 
 /// Serializes the tests that spend or reset the shared mail buckets, in every
@@ -70,7 +67,6 @@ fn build(extra_dir: Option<std::path::PathBuf>) -> Fixture {
     let handle = common::shared_runtime_handle();
     std::thread::spawn(move || {
         handle.block_on(async move {
-            let _building = BUILD_LOCK.lock().await;
             BUILD_TURN
                 .hold_while(async move {
                     install_fixture().await;
@@ -699,7 +695,6 @@ fn deleting_the_user_deletes_their_rows() {
 fn zz_leaves_the_fixture_plugin_disabled() {
     common::run_test(async {
         let app = &capable().app;
-        let _building = BUILD_LOCK.lock().await;
         BUILD_TURN
             .hold_while(async {
                 sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
