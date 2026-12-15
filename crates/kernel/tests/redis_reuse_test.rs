@@ -23,8 +23,9 @@ use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
 /// The tests of this file share one Redis server counter and one connection;
-/// they take turns so none sees another's reconnect as its own.
-static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// they take turns, in every process on the database, so none sees another's
+/// reconnect as its own.
+static TURN: common::SiteLock = common::SiteLock::new("redis_connections");
 
 /// Redis's count of connections accepted since it started.
 async fn connections_received() -> u64 {
@@ -112,7 +113,7 @@ async fn an_item(app: &TestApp) -> (String, String) {
 #[test]
 fn page_views_open_no_redis_connection_of_their_own() {
     run_test(async {
-        let _turn = TURN.lock().await;
+        TURN.hold().await;
         let app = shared_app().await;
         let (_, item) = an_item(app).await;
         let name = username("tp11-reuse");
@@ -149,7 +150,7 @@ fn page_views_open_no_redis_connection_of_their_own() {
 #[test]
 fn every_save_bump_reaches_redis_under_load() {
     run_test(async {
-        let _turn = TURN.lock().await;
+        TURN.hold().await;
         let app = shared_app().await;
         let (item_type, item) = an_item(app).await;
         let pool = app.db.clone();
@@ -211,7 +212,7 @@ fn every_save_bump_reaches_redis_under_load() {
 #[test]
 fn the_connection_is_replaced_after_redis_drops_it() {
     run_test(async {
-        let _turn = TURN.lock().await;
+        TURN.hold().await;
         let app = shared_app().await;
         let (_, item) = an_item(app).await;
         assert_eq!(get(app, &item, "", "tp11-kill").await, StatusCode::OK);

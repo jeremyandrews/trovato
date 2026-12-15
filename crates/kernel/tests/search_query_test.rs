@@ -33,8 +33,8 @@ use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
 /// The permission test removes a grant from the anonymous role; every other
-/// test here searches as that role.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// test here searches as that role. Held across processes.
+static SERIAL: common::SiteLock = common::SiteLock::new("anonymous_role_grants");
 
 fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
@@ -104,7 +104,7 @@ fn result_count(html: &str) -> usize {
 #[test]
 fn special_characters_in_a_query_search_instead_of_failing() {
     run_test(async {
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         let term = unique_term("zqnoank");
         publish(
             &format!("Noank & Mystic {term}"),
@@ -158,7 +158,7 @@ fn special_characters_in_a_query_search_instead_of_failing() {
 #[test]
 fn a_miss_and_a_query_with_no_searchable_word_say_which() {
     run_test(async {
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         let (status, html) = get(&search_uri(&unique_term("zqzzqxjv"))).await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("No results found"), "{html}");
@@ -183,7 +183,7 @@ fn a_miss_and_a_query_with_no_searchable_word_say_which() {
 #[test]
 fn a_bare_word_matches_a_longer_word_sharing_its_prefix() {
     run_test(async {
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         let term = unique_term("zqkernel");
         publish(
             "Prefix holder",
@@ -206,7 +206,7 @@ fn a_bare_word_matches_a_longer_word_sharing_its_prefix() {
 #[test]
 fn a_prefix_match_never_matches_on_a_shared_suffix_alone() {
     run_test(async {
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         let base = unique_term("zqfree");
         let suffix = unique_term("zqbsd");
         publish(
@@ -239,7 +239,7 @@ fn a_prefix_match_never_matches_on_a_shared_suffix_alone() {
 #[test]
 fn a_quoted_phrase_does_not_prefix_match() {
     run_test(async {
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         let term = unique_term("zqphrase");
         publish(
             "Phrase holder",
@@ -277,7 +277,7 @@ fn a_quoted_phrase_does_not_prefix_match() {
 #[test]
 fn a_leading_dash_still_excludes_a_word() {
     run_test(async {
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         let term = unique_term("zqinc");
         let excluded = unique_term("zqexc");
         publish(
@@ -307,7 +307,7 @@ fn a_leading_dash_still_excludes_a_word() {
 #[test]
 fn two_leading_dashes_on_a_word_cancel_back_to_a_plain_match() {
     run_test(async {
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         let term = unique_term("zqdashcancel");
         let both = unique_term("zqdashboth");
         publish(
@@ -335,7 +335,7 @@ fn two_leading_dashes_on_a_word_cancel_back_to_a_plain_match() {
 #[test]
 fn or_between_words_still_matches_either() {
     run_test(async {
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         let first = unique_term("zqeither1");
         let second = unique_term("zqeither2");
         publish("First only", &format!("<p>Just {first} here.</p>")).await;
@@ -357,7 +357,7 @@ fn or_between_words_still_matches_either() {
 #[test]
 fn b160_punctuation_and_tsquery_operators_still_answer_200() {
     run_test(async {
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         let term = unique_term("zqpunct");
         publish("Punctuation holder", &format!("<p>About {term} today.</p>")).await;
 
@@ -398,7 +398,7 @@ fn b160_punctuation_and_tsquery_operators_still_answer_200() {
 #[test]
 fn search_asks_for_search_content() {
     run_test(async {
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         let app = shared_app().await;
 
         let granted = trovato_kernel::models::Role::get_permissions(&app.db, ANONYMOUS_ROLE_ID)
@@ -454,7 +454,7 @@ fn search_asks_for_search_content() {
 #[test]
 fn search_without_access_content_is_refused_the_same_way_as_without_search_content() {
     run_test(async {
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         let app = shared_app().await;
 
         let granted = trovato_kernel::models::Role::get_permissions(&app.db, ANONYMOUS_ROLE_ID)

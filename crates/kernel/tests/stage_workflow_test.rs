@@ -40,8 +40,9 @@ use uuid::Uuid;
 const WORKFLOW_KEY: &str = "workflow.editorial";
 const WITNESS: &str = "test_item_writer";
 
-/// Serializes this file's tests: the workflow and the default stage are global.
-static SITE_WIDE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Serializes this file's tests, in every process on the database: the
+/// workflow and the default stage are global.
+static SITE_WIDE: common::SiteLock = common::SiteLock::new("workflow.editorial");
 
 /// Hold [`SITE_WIDE`] until this test's deferred cleanups have run.
 ///
@@ -50,7 +51,7 @@ static SITE_WIDE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// land on top of the workflow the next test had just set. Registered first,
 /// this cleanup runs last.
 async fn site_wide() {
-    common::hold_until_cleanup(SITE_WIDE.lock().await);
+    SITE_WIDE.hold().await;
 }
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();

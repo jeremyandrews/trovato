@@ -33,8 +33,10 @@ use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
 /// Site wide providers, budgets and search settings: this file serializes its
-/// own tests, the way every other file touching them does.
-static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// own tests, the way every other file touching them does. The turn is held
+/// across processes, and shared by every test file that changes the AI settings
+/// (`SiteLock` "ai_settings").
+static LOCK: common::SiteLock = common::SiteLock::new("ai_settings");
 
 /// The site-wide keys a test here might write, saved and restored around it.
 const SITE_KEYS: [&str; 4] = ["ai_providers", "ai_defaults", "search", "ai_token_budgets"];
@@ -99,7 +101,7 @@ async fn serve_stub() -> (String, Arc<Stub>) {
 /// database and switch search stages on and off, so a test that only checks
 /// request validation must not rely on whatever they left behind.
 async fn ready(app: &'static TestApp) -> Arc<Stub> {
-    common::hold_until_cleanup(LOCK.lock().await);
+    LOCK.hold().await;
     let (base_url, stub) = serve_stub().await;
     configure(app, &base_url, SearchSettings::default()).await;
     SiteConfig::set(
@@ -391,7 +393,7 @@ fn followup_refuses_the_old_query_and_history_shape() {
 fn summarize_drops_an_unpublished_item_and_never_calls_the_provider() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(LOCK.lock().await);
+        LOCK.hold().await;
         let (base_url, stub) = serve_stub().await;
         configure(app, &base_url, SearchSettings::default()).await;
 
@@ -436,6 +438,9 @@ fn summarize_drops_an_unpublished_item_and_never_calls_the_provider() {
 fn context_drops_a_field_the_viewer_may_not_see() {
     run_test(async {
         let app = shared_app().await;
+        // The `person` type is network-wide: the copy that created it removes
+        // it on exit, so the turn covers its life here as in the other tests.
+        LOCK.hold().await;
         ensure_person_type(app).await;
         let items = common::item_service_with_ref_plugin(app.db.clone());
 
@@ -473,7 +478,7 @@ fn context_drops_a_field_the_viewer_may_not_see() {
 fn summarize_resolves_a_result_url_through_its_alias() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(LOCK.lock().await);
+        LOCK.hold().await;
         let (base_url, stub) = serve_stub().await;
         configure(app, &base_url, SearchSettings::default()).await;
         // An explicit, unlimited anonymous budget for this provider: this test
@@ -550,7 +555,7 @@ fn summarize_resolves_a_result_url_through_its_alias() {
 fn followup_refuses_a_role_outside_user_or_assistant() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(LOCK.lock().await);
+        LOCK.hold().await;
         let (base_url, stub) = serve_stub().await;
         configure(app, &base_url, SearchSettings::default()).await;
 
@@ -579,7 +584,7 @@ fn followup_refuses_a_role_outside_user_or_assistant() {
 fn followup_accepts_roles_regardless_of_case() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(LOCK.lock().await);
+        LOCK.hold().await;
         let (base_url, stub) = serve_stub().await;
         configure(app, &base_url, SearchSettings::default()).await;
         // Unlimited for this provider: this test is about role casing, not
@@ -697,7 +702,7 @@ fn an_oversized_body_is_refused_with_413() {
 fn an_anonymous_caller_is_capped_once_the_default_budget_is_spent() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(LOCK.lock().await);
+        LOCK.hold().await;
         let (base_url, stub) = serve_stub().await;
         configure(app, &base_url, SearchSettings::default()).await;
 
@@ -855,7 +860,7 @@ async fn unlimited_anonymous(app: &TestApp) {
 fn followup_must_end_with_a_user_question() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(LOCK.lock().await);
+        LOCK.hold().await;
         let (base_url, stub) = serve_stub().await;
         configure(app, &base_url, SearchSettings::default()).await;
         unlimited_anonymous(app).await;
@@ -894,7 +899,7 @@ fn followup_must_end_with_a_user_question() {
 fn followup_conversation_is_bounded_in_aggregate() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(LOCK.lock().await);
+        LOCK.hold().await;
         let (base_url, stub) = serve_stub().await;
         configure(app, &base_url, SearchSettings::default()).await;
         unlimited_anonymous(app).await;
@@ -934,7 +939,7 @@ fn followup_conversation_is_bounded_in_aggregate() {
 fn summary_size_counts_characters_not_bytes() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(LOCK.lock().await);
+        LOCK.hold().await;
         let (base_url, stub) = serve_stub().await;
         let settings = SearchSettings {
             ai_summary_max_chars: 100,
