@@ -231,9 +231,20 @@ its plugins read their own settings (a field access plugin's field rules,
 say). Enable the site's plugins before the import, or their variables are
 skipped too, each with a warning naming the plugin. Every other setting
 (`site_mail`, registration, cron, AI and the rest) stays the network's and
-is skipped with a warning. Any other file whose id another site or the network
-holds stops the import with nothing written; loading one directory into
-two sites as two copies is not built yet.
+is skipped with a warning. A file whose id the network holds, or whose key
+is a machine name another site holds (a category, a gather, a tile), stops
+the import with nothing written.
+
+One directory loads into several sites as independent copies. An item,
+file, alias, menu link, tag or tile whose UUID another site holds is stored
+under a new UUID (a v5 UUID of the target site's id and the old one, the same
+on every run), and every reference in the directory to it is rewritten to
+match: alias sources, menu link paths and parents, the front page, item
+fields, tag parents, translations, tile and gather settings. `--dry-run` and
+the summary print how many ids were remapped for each type. Importing the
+same directory into the same site again changes nothing, and so does
+importing the site's own export. `trovato import` does not remap: it keeps
+refusing ids another site holds.
 
 `trovato config export ./out --site mysite` writes that site's own
 configuration only, and importing it into the same site again reports every
