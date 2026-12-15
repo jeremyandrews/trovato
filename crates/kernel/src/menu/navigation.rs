@@ -211,18 +211,33 @@ pub async fn config_menus(state: &AppState, stage: Uuid, language: &str) -> Arc<
     {
         return cached;
     }
-    let epoch = config_menus_epoch(&CONFIG_MENUS_EPOCH);
-    match load_config_menus(state, stage, language).await {
-        Ok(menus) => {
-            let menus = Arc::new(menus);
-            store_config_menus(&CONFIG_MENUS, &CONFIG_MENUS_EPOCH, epoch, key, &menus);
-            menus
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, %stage, %language, "failed to load config menus");
-            Arc::new(ConfigMenus::default())
-        }
-    }
+    fill_config_menus(&CONFIG_MENUS, &CONFIG_MENUS_EPOCH, key, || {
+        load_config_menus(state, stage, language)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, %stage, %language, "failed to load config menus");
+        Arc::new(ConfigMenus::default())
+    })
+}
+
+/// Load menus with `load` and store them under `key`, unless a clear came
+/// between the epoch taken here, before the read, and the store. The one path
+/// by which [`config_menus`] fills the cache.
+async fn fill_config_menus<F, Fut>(
+    cache: &ConfigMenusCache,
+    epoch_lock: &Mutex<u64>,
+    key: (Option<Uuid>, Uuid, String),
+    load: F,
+) -> anyhow::Result<Arc<ConfigMenus>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<ConfigMenus>>,
+{
+    let epoch = config_menus_epoch(epoch_lock);
+    let menus = Arc::new(load().await?);
+    store_config_menus(cache, epoch_lock, epoch, key, &menus);
+    Ok(menus)
 }
 
 async fn load_config_menus(
@@ -868,23 +883,29 @@ mod tests {
     /// B575ac: a render reads the menus, a save commits and clears the cache,
     /// and only then does the render store what it read. The stale menus must
     /// not be stored, or the next render misses the saved link until the TTL.
-    #[test]
-    fn a_fill_that_began_before_a_clear_is_not_stored() {
+    #[tokio::test]
+    async fn a_fill_that_began_before_a_clear_is_not_stored() {
         let cache = config_menus_cache();
         let lock = Mutex::new(0_u64);
         let key = (None, Uuid::nil(), "en".to_string());
-        let stale = Arc::new(ConfigMenus::default());
 
-        let epoch = config_menus_epoch(&lock); // the render starts its read
-        clear_config_menus(&cache, &lock); // the save commits and invalidates
-        store_config_menus(&cache, &lock, epoch, key.clone(), &stale);
+        // The fill the render uses, with the clear landing mid load.
+        let filled = fill_config_menus(&cache, &lock, key.clone(), || async {
+            clear_config_menus(&cache, &lock); // the save commits and invalidates
+            Ok(ConfigMenus::default())
+        })
+        .await;
+        assert!(filled.is_ok(), "the render still gets what it read");
         assert!(
             cache.get(&key).is_none(),
             "a read from before the clear was stored"
         );
 
-        let epoch = config_menus_epoch(&lock); // a read begun after the clear
-        store_config_menus(&cache, &lock, epoch, key.clone(), &stale);
+        fill_config_menus(&cache, &lock, key.clone(), || async {
+            Ok(ConfigMenus::default())
+        })
+        .await
+        .expect("a load with no clear in flight");
         assert!(cache.get(&key).is_some());
     }
 

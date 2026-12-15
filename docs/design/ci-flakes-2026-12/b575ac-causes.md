@@ -8,20 +8,20 @@ the front page still rendered a main menu without it.
 
 **Shared:** the process wide config menu cache (`CONFIG_MENUS` in
 `crates/kernel/src/menu/navigation.rs`). Every test in the target renders pages
-and saves menu links against one process.
+and most save menu links against one process.
 
-**Cause, in the product:** `config_menus` read the cache, on a miss loaded
+**Cause, in the product (the interleaving the code allows; the failing run was not traced, so it is the most likely explanation, not an observed one):** `config_menus` read the cache, on a miss loaded
 `menu_link` from the database, then inserted the result. A save that commits
 and calls `invalidate_config_menus()` between the load's read and its insert
 cleared an empty cache, after which the insert put the pre-save menus back.
 The next render hit them for up to the 300 second TTL. Any concurrent render
 (another test, or a visitor in production) can do this to any menu link save.
-Not the menu cap, the page cache or the stage: the link is written on Live and
+The menu cap, page cache and stage are less likely: the link is written on Live and
 the render that missed it served pre-save menus from the cache.
 
 **Forcing test:** `menu::navigation::tests::a_fill_that_began_before_a_clear_is_not_stored`
-(unit test, no database). It takes the fill's epoch, clears as the save does,
-then stores the stale read, and asserts the cache stays empty. Without the
+(unit test, no database). It runs the fill that `config_menus` itself uses, clears the cache from inside the load as a save does,
+and asserts the cache stays empty. Without the
 guard the entry is stored and the test fails.
 
 **Fix:** a clear epoch. A fill takes the epoch before its read and stores only
@@ -38,6 +38,6 @@ request are the evidence for the integration target.
 
 ## Revert check
 
-With the guard disabled (`if *current == epoch || true`) the forcing test
+With the guard disabled (`if *current == epoch || true`, run before the fill was factored out) the forcing test
 fails: `a read from before the clear was stored` at
 `crates/kernel/src/menu/navigation.rs:881`. With the guard it passes.
