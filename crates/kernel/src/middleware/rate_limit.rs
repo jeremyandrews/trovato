@@ -2208,7 +2208,7 @@ mod tests {
     fn a_bucket_with_an_underscore_reads_from_the_environment() {
         let mut config = RateLimitConfig::default();
         config.apply_role_overrides(
-            &pairs(&[("TROVATO_RATE_LIMIT_VERIFY_EMAIL__ANONYMOUS_USER", "2")]),
+            &pairs(&[("TROVATO_RATE_LIMIT_VERIFY_EMAIL__ANONYMOUS", "2")]),
             &[],
         );
         assert_eq!(
