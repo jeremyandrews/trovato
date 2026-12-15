@@ -8,9 +8,9 @@
 -- Expand only. The previous release keeps working on this schema: it still
 -- writes the nil id as an author, which stays a valid row until a later
 -- release drops the anonymous account (the contract step).
+-- trovato:contract 0.106.0: a unique index on a column the previous release never writes (NULL on every row it creates), so its writes cannot violate it
 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS service_kind VARCHAR(16) NULL;
--- trovato:contract 0.106.0: a unique index on a column the previous release never writes (NULL on every row it creates), so its writes cannot violate it
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_service_kind
     ON users (tenant_id, service_kind) WHERE service_kind IS NOT NULL;
 
