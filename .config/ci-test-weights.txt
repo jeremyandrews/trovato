@@ -356,6 +356,7 @@ trovato-kernel::session_management_test 6.2
 trovato-kernel::site_operations_test 6.6 0.7
 trovato-kernel::site_queries_test 7.1
 trovato-kernel::site_url_ip_test 4.8
+trovato-kernel::site_word_guard_test 30.9
 trovato-kernel::sitemap_test 4.1
 trovato-kernel::slots_test 17.1
 trovato-kernel::text_translate_slot_test 35.0
