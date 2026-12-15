@@ -43,6 +43,12 @@ fn bucket_identifier() -> String {
 /// Serializes these tests: they share one Redis bucket and one queue.
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// The turn every other process on the database waits on: the fixture's
+/// queue, outbox and mail bucket, shared with every file that drives
+/// `test_queue_worker`. [`SERIAL`] is the in-process half.
+static TURN: trovato_kernel_test_common::SiteLock =
+    trovato_kernel_test_common::SiteLock::new("plugin:test_queue_worker");
+
 static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -52,7 +58,10 @@ static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 
 fn serial<F: std::future::Future<Output = ()>>(body: F) {
     let _guard = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    RT.block_on(body);
+    // No `TestApp` here installs it, and a reqwest client needs it: alone,
+    // the target panicked "No provider set".
+    trovato_kernel::tls::install_crypto_provider();
+    RT.block_on(TURN.hold_while(body));
 }
 
 /// One dispatcher for the binary: a fresh `PluginRuntime` reserves a large

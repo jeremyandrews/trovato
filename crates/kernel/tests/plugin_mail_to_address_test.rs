@@ -36,9 +36,16 @@ static GRANTED: OnceLock<Fixture> = OnceLock::new();
 static NOT_NAMED: OnceLock<Fixture> = OnceLock::new();
 static WITHOUT_CAPABILITY: OnceLock<Fixture> = OnceLock::new();
 
-/// Serializes the tests that spend or reset the shared mail buckets.
-static BUCKET_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+/// Serializes the tests that spend or reset the shared mail buckets, in every
+/// process on the database; `plugin_mail_to_user_test` spends the same
+/// plugin's buckets and takes it too.
+static BUCKET_LOCK: common::SiteLock = common::SiteLock::new("plugin:test_members");
+
+/// Held while a fixture app is built, which reads the plugin's status from the
+/// database, in every process on the database: `plugin_mail_to_user_test`
+/// leaves the same plugin disabled under it, which must not land between this
+/// file's install and its load.
+static BUILD_TURN: common::SiteLock = common::SiteLock::new("plugin:test_members:status");
 
 /// Everything logged at info or above in this binary, for the leak check.
 static LOGGED: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
@@ -105,7 +112,7 @@ fn build(extra_dir: Option<std::path::PathBuf>, allow: &'static str) -> Fixture 
     capture_logs();
     let handle = common::shared_runtime_handle();
     std::thread::spawn(move || {
-        handle.block_on(async move {
+        handle.block_on(BUILD_TURN.hold_while(async move {
             install_fixture().await;
             let sink = SmtpSink::start().await;
             let port = sink.port;
@@ -125,7 +132,7 @@ fn build(extra_dir: Option<std::path::PathBuf>, allow: &'static str) -> Fixture 
             })
             .await;
             Fixture { sink, app }
-        })
+        }))
     })
     .join()
     .expect("app init thread panicked")
@@ -244,7 +251,7 @@ fn a_granted_plugin_mails_a_guest_with_a_footer() {
     common::run_test(async {
         let fixture = granted();
         let app = &fixture.app;
-        common::hold_until_cleanup(BUCKET_LOCK.lock().await);
+        BUCKET_LOCK.hold().await;
         cleanup_outbox(app);
         reset_plugin_bucket(app).await;
         let address = guest();
@@ -277,7 +284,7 @@ fn a_granted_plugin_mails_a_guest_with_a_footer() {
 fn without_the_capability_the_send_is_denied() {
     common::run_test(async {
         let fixture = without_capability();
-        common::hold_until_cleanup(BUCKET_LOCK.lock().await);
+        BUCKET_LOCK.hold().await;
         let subject = subject("NoCapability");
         let (json, text) = mail_address(&fixture.app, &guest(), &subject, "body").await;
         assert_eq!(json["code"], host_errors::ERR_MAIL_ADDRESS_DENIED, "{text}");
@@ -291,7 +298,7 @@ fn without_the_capability_the_send_is_denied() {
 fn not_named_by_the_operator_the_send_is_denied_with_the_same_code() {
     common::run_test(async {
         let fixture = not_named();
-        common::hold_until_cleanup(BUCKET_LOCK.lock().await);
+        BUCKET_LOCK.hold().await;
         let subject = subject("NotNamed");
         let (json, text) = mail_address(&fixture.app, &guest(), &subject, "body").await;
         assert_eq!(json["code"], host_errors::ERR_MAIL_ADDRESS_DENIED, "{text}");
@@ -306,7 +313,7 @@ fn an_address_that_is_not_one_plain_mailbox_is_refused() {
     common::run_test(async {
         let fixture = granted();
         let app = &fixture.app;
-        common::hold_until_cleanup(BUCKET_LOCK.lock().await);
+        BUCKET_LOCK.hold().await;
         cleanup_outbox(app);
         reset_plugin_bucket(app).await;
         let good = guest();
@@ -359,7 +366,7 @@ fn the_per_recipient_bucket_refuses_the_sixth_message() {
     common::run_test(async {
         let fixture = granted();
         let app = &fixture.app;
-        common::hold_until_cleanup(BUCKET_LOCK.lock().await);
+        BUCKET_LOCK.hold().await;
         cleanup_outbox(app);
         reset_plugin_bucket(app).await;
         let address = guest();
@@ -386,7 +393,7 @@ fn the_per_plugin_bucket_refuses_past_its_limit() {
     common::run_test(async {
         let fixture = granted();
         let app = &fixture.app;
-        common::hold_until_cleanup(BUCKET_LOCK.lock().await);
+        BUCKET_LOCK.hold().await;
         cleanup_outbox(app);
         reset_plugin_bucket(app).await;
         let limiter = app.state.rate_limiter();
@@ -412,7 +419,7 @@ fn no_log_line_contains_the_address() {
     common::run_test(async {
         let fixture = granted();
         let app = &fixture.app;
-        common::hold_until_cleanup(BUCKET_LOCK.lock().await);
+        BUCKET_LOCK.hold().await;
         cleanup_outbox(app);
         reset_plugin_bucket(app).await;
         let logged = capture_logs();

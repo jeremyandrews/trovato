@@ -35,8 +35,9 @@ use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
 /// Serializes the tests: they share the AI provider configuration and the
-/// plugin's queue.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// plugin's queue. The turn is held across processes, and shared by every test
+/// file that changes the AI settings (`SiteLock` "ai_settings").
+static SERIAL: common::SiteLock = common::SiteLock::new("ai_settings");
 
 /// Take this file's turn with the plugin's queue and tables, and put back,
 /// when the test ends, the plugin's rows as the turn found them.
@@ -48,7 +49,7 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// counts provider calls it did not cause and may run out of budget before
 /// its own item (B575k). The lock is held until the rows are put back.
 async fn serial_turn(app: &TestApp) {
-    common::hold_until_cleanup(SERIAL.lock().await);
+    SERIAL.hold().await;
     for key in [SWEEP_CURSOR, BACKFILL_CURSOR] {
         preserve_config(app, key).await;
     }
@@ -774,7 +775,7 @@ fn a_turn_puts_back_the_plugin_rows_it_found() {
             println!("pgvector unavailable: skipped");
             return;
         }
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         preserve_config(app, SWEEP_CURSOR).await;
         let (base, hits) = stub_provider(false).await;
         use_provider(app, &base).await;

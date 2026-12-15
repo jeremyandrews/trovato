@@ -29,8 +29,10 @@ use trovato_kernel::plugin::{PluginConfig, PluginRuntime};
 use trovato_kernel::services::ai_provider::allow_loopback_provider_for_tests;
 use trovato_kernel::tap::{RequestServices, RequestState, TapDispatcher, TapRegistry, UserContext};
 
-/// Site wide providers: this file serializes its own tests.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Site wide providers: this file serializes its own tests, the turn held
+/// across processes, and shared by every test file that changes the AI settings
+/// (`SiteLock` "ai_settings").
+static SERIAL: common::SiteLock = common::SiteLock::new("ai_settings");
 
 /// Text only the stub's error body carries, so a response that repeats it has
 /// leaked the provider's own words.
@@ -169,7 +171,7 @@ async fn chat_as_admin(app: &TestApp, name: &str) -> (StatusCode, String) {
 fn the_chat_path_refuses_a_private_ip_literal_base_url() {
     run_test(async {
         let app = shared_app().await;
-        let _serial = SERIAL.lock().await;
+        SERIAL.hold().await;
         let (base_url, hits) = counting_stub().await;
         point_chat_at(app, &base_url).await;
 
@@ -194,7 +196,7 @@ fn the_chat_path_refuses_a_private_ip_literal_base_url() {
 fn a_failed_stream_start_shows_a_generic_message() {
     run_test(async {
         let app = shared_app().await;
-        let _serial = SERIAL.lock().await;
+        SERIAL.hold().await;
         let (base_url, hits) = counting_stub().await;
         // This one is let through, so the provider really answers 500.
         allow_loopback_provider_for_tests(&base_url);
@@ -231,7 +233,7 @@ fn plugins_dir() -> PathBuf {
 fn the_plugin_path_refuses_a_private_ip_literal_base_url() {
     run_test(async {
         let app = shared_app().await;
-        let _serial = SERIAL.lock().await;
+        SERIAL.hold().await;
         let (base_url, hits) = counting_stub().await;
         point_chat_at(app, &base_url).await;
 
@@ -292,7 +294,7 @@ fn switches_refuse_plugin_ai_and_preserve_unrelated_http() {
 
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         for key in ["ai_providers", "ai_defaults", "ai_switch"] {
             preserve_config(app, key).await;
         }
@@ -390,7 +392,7 @@ fn provider_entry_points_return_the_effective_refusal_before_sending() {
 
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         for key in ["ai_providers", "ai_defaults", "ai_switch"] {
             preserve_config(app, key).await;
         }
@@ -484,7 +486,7 @@ fn running_stream_closes_with_one_disabled_event() {
 
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         for key in ["ai_providers", "ai_defaults", "ai_switch"] {
             preserve_config(app, key).await;
         }
@@ -545,7 +547,7 @@ fn the_probe_obeys_global_switches_and_feature_switches_are_independent() {
     use trovato_kernel::services::ai_switch::{AiFeature, AiLevel};
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         for key in ["ai_providers", "ai_defaults", "ai_switch"] {
             preserve_config(app, key).await;
         }
@@ -619,7 +621,7 @@ fn the_probe_obeys_global_switches_and_feature_switches_are_independent() {
 fn cli_switch_retains_stored_ai_rows() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         preserve_config(app, "ai_switch").await;
         let id = uuid::Uuid::now_v7();
         let db = app.db.clone();
@@ -732,7 +734,7 @@ fn search_off_saves_pending_items_and_semantic_queries_find_keyword_matches() {
     run_test(async {
         // The keyword fallback is the semantic provider's, so its plugin is on.
         let app = common::semantic::app();
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         for key in ["ai_providers", "ai_defaults", "ai_switch"] {
             preserve_config(app, key).await;
         }
@@ -839,7 +841,7 @@ fn stream_chunk_checks_do_not_read_the_setting_per_chunk() {
     const CHUNKS: usize = 200;
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         for key in ["ai_providers", "ai_defaults", "ai_switch"] {
             preserve_config(app, key).await;
         }
@@ -906,7 +908,7 @@ fn plugin_http_to_other_hosts_survives_an_unreadable_switch() {
 
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         for key in ["ai_providers", "ai_defaults", "ai_switch"] {
             preserve_config(app, key).await;
         }
@@ -987,7 +989,7 @@ fn chat_route_refuses_and_health_reports_ai_state() {
 
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         for key in ["ai_providers", "ai_defaults", "ai_switch"] {
             preserve_config(app, key).await;
         }
@@ -1059,7 +1061,7 @@ fn the_chat_route_sends_the_site_guidance_in_the_visitors_language() {
 
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         for key in [
             "ai_providers",
             "ai_defaults",

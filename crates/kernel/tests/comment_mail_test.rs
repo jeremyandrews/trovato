@@ -22,8 +22,9 @@ use uuid::Uuid;
 const ITEM_TYPE: &str = "comment_mail_test";
 
 /// `comment_notify_authors` is one row of site-wide configuration: every test
-/// here that depends on it, or changes it, holds this.
-static NOTICES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// here that depends on it, or changes it, holds this, in every process on the
+/// database.
+static NOTICES: common::SiteLock = common::SiteLock::new("comment_notify_authors");
 
 async fn text(response: axum::response::Response) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
@@ -124,7 +125,7 @@ async fn queued_for(app: &TestApp, comment: Uuid) -> i64 {
 fn a_held_comment_notifies_once_when_approved_and_never_before() {
     run_test(async {
         // It needs the author notice on (B183).
-        let _notices = NOTICES.lock().await;
+        NOTICES.hold().await;
         let sink = SmtpSink::start().await;
         let app = TestApp::with_config(|config| {
             config.smtp_host = Some("127.0.0.1".to_string());
@@ -317,8 +318,7 @@ fn clean_up_on_exit(app: &TestApp, users: Vec<Uuid>, items: Vec<Uuid>, mail: Vec
 #[test]
 fn the_author_notice_follows_the_site_setting_on_both_paths() {
     run_test(async {
-        let notices = NOTICES.lock().await;
-        common::hold_until_cleanup(notices);
+        NOTICES.hold().await;
         let sink = SmtpSink::start().await;
         let app = TestApp::with_config(|config| {
             config.smtp_host = Some("127.0.0.1".to_string());

@@ -32,7 +32,10 @@ const ANSWER: &str = "Summary written by the stub provider.";
 const RULES_KEY: &str = "plugin.trovato_ai.field_rules";
 const SITE_KEYS: [&str; 3] = ["ai_providers", "ai_defaults", RULES_KEY];
 
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The site's AI keys and the field rules are shared: the tests take turns,
+/// held across processes, and shared by every test file that changes the AI
+/// settings (`SiteLock` "ai_settings").
+static SERIAL: common::SiteLock = common::SiteLock::new("ai_settings");
 async fn stub() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hits = count.clone();
@@ -79,7 +82,7 @@ fn disabled_field_rules_skip_the_provider_and_save_the_item() {
 fn save_with_rule(operator: &str, site: serde_json::Value, should_generate: bool) {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SERIAL.lock().await);
+        SERIAL.hold().await;
         let (base_url, hits) = stub().await;
         let old = SiteConfig::get(&app.db, "ai_switch").await.unwrap();
         let db = app.db.clone();

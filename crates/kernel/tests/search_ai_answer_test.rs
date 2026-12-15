@@ -27,8 +27,10 @@ use trovato_kernel::search::SearchSettings;
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
-/// Site wide providers and search settings: this file serializes its own tests.
-static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Site wide providers and search settings: this file serializes its own tests,
+/// the turn held across processes, and shared by every test file that changes
+/// the AI settings (`SiteLock` "ai_settings").
+static LOCK: common::SiteLock = common::SiteLock::new("ai_settings");
 
 const PROVIDER: &str = "b375-answer-stub";
 const SECRET_THOUGHT: &str = "private-reasoning-9c1e";
@@ -235,7 +237,7 @@ async fn make_conference(app: &'static TestApp) -> Uuid {
 /// Drive all three endpoints against a mock answering in `shape`.
 async fn check(shape: Shape) {
     let app = shared_app().await;
-    common::hold_until_cleanup(LOCK.lock().await);
+    LOCK.hold().await;
     let pieces: Pieces = Arc::new(StdMutex::new((String::new(), String::new())));
     let base_url = serve_stub(shape, Arc::clone(&pieces)).await;
     configure(app, &base_url, shape.protocol()).await;

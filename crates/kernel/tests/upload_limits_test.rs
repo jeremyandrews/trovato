@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use common::{TestApp, defer_cleanup, hold_until_cleanup, run_test, shared_app, track_test_role};
+use common::{TestApp, defer_cleanup, run_test, shared_app, track_test_role};
 use serde_json::json;
 use trovato_kernel::file::{FileService, UploadRejected};
 use trovato_kernel::import::{ImportOptions, import_with};
@@ -33,12 +33,13 @@ use uuid::Uuid;
 const KEY: &str = "upload_limits";
 const MIB: u64 = 1024 * 1024;
 
-/// Tests take turns with the one site wide setting.
-static LIMITS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Tests take turns with the one site wide setting, in every process on the
+/// database.
+static LIMITS: common::SiteLock = common::SiteLock::new("upload_limits");
 
 /// Take the turn, and put the setting back as it was when the test ends.
 async fn own_the_limits(app: &TestApp) {
-    hold_until_cleanup(LIMITS.lock().await);
+    LIMITS.hold().await;
     let previous = SiteConfig::get(&app.db, KEY).await.unwrap();
     let db = app.db.clone();
     defer_cleanup(move || async move {

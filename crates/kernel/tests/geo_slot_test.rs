@@ -49,16 +49,17 @@ fn plugins_dir() -> PathBuf {
 }
 
 /// The Nominatim plugin reads its settings from `site_config`, which every
-/// test shares, so tests that use it take turns.
-static NOMINATIM_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// test shares, so tests that use it take turns, in every process on the
+/// database.
+static NOMINATIM_TURN: common::SiteLock = common::SiteLock::new("plugin:trovato_geo_nominatim");
 
 /// [`run_test`] with the Nominatim settings to itself: the lock is held until the
 /// test's deferred cleanups have restored the settings, panic or not.
 fn nominatim_test<F: std::future::Future<Output = ()> + Send>(f: F) {
-    let _turn = NOMINATIM_TURN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    run_test(f);
+    run_test(async {
+        NOMINATIM_TURN.hold().await;
+        f.await;
+    });
 }
 
 fn dispatcher() -> Arc<TapDispatcher> {
