@@ -36,8 +36,10 @@ use trovato_kernel::services::ai_token_budget::{BudgetConfig, UsageLogEntry};
 use trovato_kernel::tap::{RequestServices, RequestState, TapDispatcher, TapRegistry, UserContext};
 use uuid::Uuid;
 
-/// Site wide providers, budgets and settings: this file serializes its tests.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Site wide providers, budgets and settings: this file serializes its tests,
+/// the turn held across processes, and shared by every test file that changes
+/// the AI settings (`SiteLock` "ai_settings").
+static SERIAL: common::SiteLock = common::SiteLock::new("ai_settings");
 
 /// The provider id every row these tests write carries.
 const PROVIDER: &str = "b89-usage";
@@ -371,7 +373,7 @@ async fn make_context_item(app: &'static TestApp, title: &str) -> String {
 fn one_call_on_each_path_records_its_real_usage() {
     run_test(async {
         let app = shared_app().await;
-        let _serial = SERIAL.lock().await;
+        SERIAL.hold().await;
         let (base_url, _hits) = stub().await;
         let since = a_fresh_second(app).await;
         let restore = configure(
@@ -579,7 +581,7 @@ async fn spend(app: &TestApp, user: Option<Uuid>, source: &str, tokens: i32) {
 fn the_writing_assistant_is_held_to_the_persons_budget() {
     run_test(async {
         let app = shared_app().await;
-        let _serial = SERIAL.lock().await;
+        SERIAL.hold().await;
         let (base_url, hits) = stub().await;
         let restore = configure(
             app,
@@ -625,7 +627,7 @@ fn the_writing_assistant_is_held_to_the_persons_budget() {
 fn anonymous_search_is_held_to_a_site_level_cap() {
     run_test(async {
         let app = shared_app().await;
-        let _serial = SERIAL.lock().await;
+        SERIAL.hold().await;
         let (base_url, hits) = stub().await;
         let mut budget = BudgetConfig::default();
         budget.defaults.insert(
@@ -675,7 +677,7 @@ fn anonymous_search_is_held_to_a_site_level_cap() {
 fn ai_search_asks_for_use_ai() {
     run_test(async {
         let app = shared_app().await;
-        let _serial = SERIAL.lock().await;
+        SERIAL.hold().await;
         let anonymous_role = trovato_kernel::models::role::well_known::ANONYMOUS_ROLE_ID;
         let granted: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM role_permissions \
@@ -768,7 +770,7 @@ fn every_ai_breaker_is_on_the_gauge() {
 fn two_chat_messages_in_a_row_both_succeed() {
     run_test(async {
         let app = shared_app().await;
-        let _serial = SERIAL.lock().await;
+        SERIAL.hold().await;
         let (base_url, _hits) = stub().await;
         let restore = configure(app, &base_url, SearchSettings::default(), None).await;
 

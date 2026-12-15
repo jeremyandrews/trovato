@@ -28,7 +28,9 @@ use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
 /// One test at a time: they all rewrite the site's provider and search keys.
-static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The turn is held across processes, and shared by every test file that
+/// changes the AI settings (`SiteLock` "ai_settings").
+static LOCK: common::SiteLock = common::SiteLock::new("ai_settings");
 
 const SITE_KEYS: [&str; 4] = ["ai_providers", "ai_defaults", "search", "ai_token_budgets"];
 const PROVIDER: &str = "scolta-contract-stub";
@@ -85,7 +87,7 @@ async fn serve_stub() -> (String, Arc<Stub>) {
 
 /// Point Chat at a stub with `settings`, and restore every key the test touches.
 async fn ready(app: &'static TestApp, settings: SearchSettings) -> Arc<Stub> {
-    common::hold_until_cleanup(LOCK.lock().await);
+    LOCK.hold().await;
     let (base_url, stub) = serve_stub().await;
     let mut saved = Vec::new();
     for key in SITE_KEYS {
