@@ -1,3 +1,4 @@
+| test_bulk_action: a plugin bulk action. Not taught: test plugin | internal | `plugins/test_bulk_action` | no | not taught: test plugin |
 # Feature map
 
 Every user facing and developer facing feature of the Trovato kernel, and where

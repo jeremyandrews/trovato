@@ -57,6 +57,7 @@ PLUGINS=(
   trovato_scheduled_publishing
   test_members
   test_menu_entries
+  test_bulk_action
   test_page_builder_components
   test_view_output
   trovato_record_ref

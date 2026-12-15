@@ -513,3 +513,308 @@ fn a_bulk_run_costs_a_fixed_number_of_statements_per_chunk_and_per_item() {
         );
     });
 }
+
+// B81c: actions an enabled plugin declares in its manifest.
+//
+// `plugins/test_bulk_action` declares `archive`, which needs the permission
+// `archive test content` and whose tap retitles each item it is given through
+// the item-api, as the submitting user. It is installed before this file's own
+// app starts, so the app loads it enabled.
+
+const FIXTURE: &str = "test_bulk_action";
+const ARCHIVE: &str = "test_bulk_action.archive";
+const ARCHIVE_PERM: &str = "archive test content";
+
+/// What the content list needs to be seen and used, and the plugin's permission.
+const ARCHIVER: &[&str] = &[
+    "access administration pages",
+    "access content overview",
+    "edit any content",
+    ARCHIVE_PERM,
+];
+
+static PLUGIN_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
+/// Readers hold this while they use the plugin's action; the test that
+/// disables the plugin takes it for writing, so no other test sees it off.
+static PLUGIN_ON: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+fn plugin_app() -> &'static TestApp {
+    PLUGIN_APP.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || handle.block_on(build_plugin_app()))
+            .join()
+            .expect("plugin bulk action app init thread panicked")
+    })
+}
+
+async fn build_plugin_app() -> TestApp {
+    trovato_test_utils::env::load_dotenv();
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    common::ensure_database_migrated(&database_url).await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("connect for fixture setup");
+    trovato_kernel::plugin::status::install_plugin(&pool, FIXTURE, "0.99.0")
+        .await
+        .unwrap_or_else(|e| panic!("failed to install '{FIXTURE}': {e:#}"));
+    pool.close().await;
+
+    TestApp::with_config(|config| {
+        if std::env::var_os("PLUGINS_DIR").is_none() {
+            config.plugins_dirs = vec![common::project_root().join("plugins")];
+        }
+    })
+    .await
+}
+
+async fn titles_of(app: &TestApp, ids: &[Uuid]) -> Vec<String> {
+    sqlx::query_scalar("SELECT title FROM item WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(&app.db)
+        .await
+        .unwrap()
+}
+
+async fn archived_among(app: &TestApp, ids: &[Uuid]) -> usize {
+    titles_of(app, ids)
+        .await
+        .iter()
+        .filter(|t| t.starts_with("Archived: "))
+        .count()
+}
+
+/// The action is in the select for a user who holds its permission, and for
+/// nobody else.
+#[test]
+fn the_plugin_action_is_offered_only_to_users_holding_its_permission() {
+    run_test(async {
+        let _on = PLUGIN_ON.read().await;
+        let app = plugin_app();
+        ensure_type(app).await;
+        create_items(app, 2, Uuid::nil()).await;
+        let option = format!(r#"value="{ARCHIVE}""#);
+
+        let (_, holder) = common::user_holding(app, "b81cyes", ARCHIVER).await;
+        let (_, page) = get(app, &holder, "/admin/content", &test_ip_for("b81cyes")).await;
+        assert!(page.contains(&option), "the holder is offered the action");
+        assert!(page.contains("Archive selected"));
+
+        let (_, other) = common::user_holding(app, "b81cno", PUBLISHER).await;
+        let (_, page) = get(app, &other, "/admin/content", &test_ip_for("b81cno")).await;
+        assert!(
+            page.contains("Publish selected"),
+            "the kernel actions are there"
+        );
+        assert!(!page.contains(&option), "a user without the permission");
+    });
+}
+
+/// 250 items run in three chunks of the tap, and the counts come back.
+#[test]
+fn a_plugin_action_on_250_items_runs_the_tap_in_three_chunks() {
+    run_test(async {
+        let _on = PLUGIN_ON.read().await;
+        let app = plugin_app();
+        ensure_type(app).await;
+        let ids = create_items(app, 250, Uuid::nil()).await;
+        let (_, cookies) = common::user_holding(app, "b81c250", ARCHIVER).await;
+        let ip = test_ip_for("b81c250");
+
+        let (status, location) = bulk(app, &cookies, &ip, ARCHIVE, &ids).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{location}");
+        let id = batch_id_in(&location);
+        let state = wait_until(app, &cookies, &ip, &id, "the archive", finished).await;
+        assert_eq!(state["status"], "complete", "{state}");
+        assert_eq!(state["operation_type"], ARCHIVE);
+        assert_eq!(state["result"]["succeeded"], 250, "{state}");
+        assert_eq!(state["result"]["failed"], 0, "{state}");
+        assert_eq!(state["result"]["chunks"], 3, "{state}");
+        assert_eq!(archived_among(app, &ids).await, 250);
+    });
+}
+
+/// Items the user may not edit are filtered out before the tap, so the tap is
+/// never given them and cannot change them.
+#[test]
+fn items_the_user_may_not_edit_never_reach_the_tap() {
+    run_test(async {
+        let _on = PLUGIN_ON.read().await;
+        let app = plugin_app();
+        ensure_type(app).await;
+        let (author, cookies) = common::user_holding(
+            app,
+            "b81cown",
+            &[
+                "access administration pages",
+                "access content overview",
+                "edit own content",
+                ARCHIVE_PERM,
+            ],
+        )
+        .await;
+        let ip = test_ip_for("b81cown");
+        let own = create_items(app, 5, author).await;
+        let others = create_items(app, 3, Uuid::nil()).await;
+        let all: Vec<Uuid> = own.iter().chain(others.iter()).copied().collect();
+
+        let (status, location) = bulk(app, &cookies, &ip, ARCHIVE, &all).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{location}");
+        let id = batch_id_in(&location);
+        let state = wait_until(app, &cookies, &ip, &id, "the archive", finished).await;
+        assert_eq!(state["result"]["succeeded"], 5, "{state}");
+        assert_eq!(state["result"]["failed"], 3, "{state}");
+        assert_eq!(archived_among(app, &own).await, 5);
+        assert_eq!(archived_among(app, &others).await, 0);
+    });
+}
+
+/// `/api/v1/batch` takes `<plugin>.<name>` with the same checks as the form.
+#[test]
+fn the_batch_api_takes_a_plugin_action_with_the_same_checks() {
+    run_test(async {
+        let _on = PLUGIN_ON.read().await;
+        let app = plugin_app();
+        ensure_type(app).await;
+        let ids = create_items(app, 3, Uuid::nil()).await;
+        let params = serde_json::json!({ "item_ids": ids });
+
+        let (_, without) = common::user_holding(app, "b81capin", PUBLISHER).await;
+        let denied = api_create(
+            app,
+            &without,
+            &test_ip_for("b81capin"),
+            ARCHIVE,
+            params.clone(),
+        )
+        .await;
+        assert_eq!(denied, StatusCode::FORBIDDEN);
+
+        let (_, holder) = common::user_holding(app, "b81capyes", ARCHIVER).await;
+        let unnamed = api_create(
+            app,
+            &holder,
+            &test_ip_for("b81capyes"),
+            "test_bulk_action.nothing",
+            params.clone(),
+        )
+        .await;
+        assert_eq!(unnamed, StatusCode::BAD_REQUEST);
+
+        let made = api_create(app, &holder, &test_ip_for("b81capyes"), ARCHIVE, params).await;
+        assert_eq!(made, StatusCode::CREATED);
+        assert_eq!(archived_among(app, &ids).await, 3);
+    });
+}
+
+/// A disabled plugin's action leaves the select and the API, and a batch of it
+/// that was made before it went off fails cleanly when it is run.
+#[test]
+fn a_disabled_plugins_action_disappears_and_its_queued_batch_fails() {
+    run_test(async {
+        let _off = PLUGIN_ON.write().await;
+        let app = plugin_app();
+        ensure_type(app).await;
+        let ids = create_items(app, 4, Uuid::nil()).await;
+        let (user_id, cookies) = common::user_holding(app, "b81coff", ARCHIVER).await;
+        let ip = test_ip_for("b81coff");
+
+        // Made while the plugin is on and not yet run, as a queued batch is.
+        let queued = app
+            .state
+            .batch()
+            .create(
+                trovato_kernel::batch::CreateBatch {
+                    operation_type: ARCHIVE.to_string(),
+                    params: serde_json::json!({ "item_ids": ids }),
+                },
+                user_id,
+            )
+            .await
+            .unwrap();
+
+        app.state.set_plugin_enabled(FIXTURE, false);
+        let state = app.state.clone();
+        common::defer_cleanup(move || async move { state.set_plugin_enabled(FIXTURE, true) });
+
+        let (_, page) = get(app, &cookies, "/admin/content", &ip).await;
+        assert!(!page.contains(&format!(r#"value="{ARCHIVE}""#)));
+        let refused = api_create(
+            app,
+            &cookies,
+            &ip,
+            ARCHIVE,
+            serde_json::json!({ "item_ids": ids }),
+        )
+        .await;
+        assert_eq!(refused, StatusCode::BAD_REQUEST);
+
+        app.state
+            .batch_executor()
+            .run(queued.id)
+            .await
+            .expect("a batch of an action that is gone fails, it does not error");
+        let after = app.state.batch().get(queued.id).await.unwrap().unwrap();
+        assert_eq!(after.status, trovato_kernel::batch::BatchStatus::Failed);
+        assert_eq!(archived_among(app, &ids).await, 0);
+    });
+}
+
+/// The statements of a plugin run: a constant for each chunk, plus what the
+/// plugin's own item-api calls cost for each item. The executor reads the
+/// chunk's items with one set query and adds nothing per item.
+#[test]
+fn a_plugin_run_costs_a_fixed_number_of_statements_per_chunk() {
+    run_test(async {
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let _on = PLUGIN_ON.read().await;
+        common::scoped_subscribers_see_every_callsite();
+        let app = plugin_app();
+        ensure_type(app).await;
+        let (user_id, _) = common::user_holding(app, "b81ccount", ARCHIVER).await;
+        let user = UserContext::authenticated(
+            user_id,
+            ARCHIVER.iter().map(|p| (*p).to_string()).collect(),
+        );
+
+        let run = |count: usize| {
+            let user = user.clone();
+            async move {
+                let ids = create_items(app, count, Uuid::nil()).await;
+                let counter = StatementCount::default();
+                let subscriber = tracing_subscriber::registry().with(counter.clone());
+                let submitted = app
+                    .state
+                    .batch_executor()
+                    .submit(&user, ARCHIVE, serde_json::json!({ "item_ids": ids }))
+                    .with_subscriber(subscriber)
+                    .await
+                    .expect("submit");
+                assert_eq!(
+                    submitted.operation.status,
+                    trovato_kernel::batch::BatchStatus::Complete
+                );
+                assert_eq!(archived_among(app, &ids).await, count);
+                counter.0.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        };
+        run(2).await;
+        let (fifty, seventy_five, hundred) = (run(50).await, run(75).await, run(100).await);
+        let (first, second) = (seventy_five - fifty, hundred - seventy_five);
+        assert!(
+            first.abs_diff(second) <= 3,
+            "statements per item are constant: {fifty}, {seventy_five}, {hundred}"
+        );
+        let per_item = (hundred - fifty) as f64 / 50.0;
+        let per_chunk = fifty as f64 - 50.0 * per_item;
+        eprintln!("B81c statements: {per_item:.2} per item, {per_chunk:.1} per chunk");
+        assert!(
+            (0.0..=14.0).contains(&per_chunk),
+            "the per chunk overhead is a handful: {per_chunk}"
+        );
+    });
+}

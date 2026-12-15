@@ -6369,6 +6369,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_bulk_action"
+version = "0.107.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_doc_convert"
 version = "0.107.0"
 dependencies = [

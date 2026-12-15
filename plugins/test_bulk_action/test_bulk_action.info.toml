@@ -1,0 +1,18 @@
+name = "test_bulk_action"
+description = "B81c fixture: one bulk action, archive, run in chunks by tap_bulk_action"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_perm", "tap_bulk_action"]
+weight = 0
+
+[capabilities]
+host_interfaces = ["logging", "item-api"]
+
+[[bulk_actions]]
+name = "archive"
+label = "Archive selected"
+permissions = ["archive test content"]

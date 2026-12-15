@@ -108,6 +108,9 @@ members = [
     # B74 navigation fixture: account menu entries with a parent, one gated,
     # one per viewer, one unfollowable; built with --target wasm32-wasip1.
     "plugins/test_menu_entries",
+    # B81c bulk action fixture: declares one bulk action, archive, and runs it
+    # in chunks through tap_bulk_action; built with --target wasm32-wasip1.
+    "plugins/test_bulk_action",
     # A13 page builder fixture: ships two page builder components (files, no
     # code) and a landing page type to compose them on; built with
     # --target wasm32-wasip1.

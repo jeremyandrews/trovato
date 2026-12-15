@@ -1,0 +1,17 @@
+[package]
+name = "test_bulk_action"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "B81c test fixture: one bulk action, archive, run in chunks by tap_bulk_action"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+trovato-sdk = { path = "../../crates/plugin-sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }

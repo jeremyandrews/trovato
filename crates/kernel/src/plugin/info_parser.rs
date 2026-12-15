@@ -1210,6 +1210,22 @@ impl PluginInfo {
 mod tests {
     use super::*;
 
+    fn with_bulk(entry: &str) -> Result<PluginInfo> {
+        let toml = format!(
+            "name = \"bulky\"\ndescription = \"d\"\nversion = \"0.1.0\"\n\n[taps]\nimplements = [\"tap_perm\"]\n\n[[bulk_actions]]\n{entry}"
+        );
+        PluginInfo::parse_str(&toml, Path::new("bulky.info.toml"))
+    }
+
+    #[test]
+    fn a_bulk_action_without_a_permission_fails_the_parse() {
+        assert!(with_bulk("name = \"archive\"\nlabel = \"Archive\"\n").is_err());
+        assert!(with_bulk("name = \"archive\"\nlabel = \"Archive\"\npermissions = []\n").is_err());
+        assert!(
+            with_bulk("name = \"archive\"\nlabel = \"Archive\"\npermissions = [\"\"]\n").is_err()
+        );
+    }
+
     #[test]
     fn parse_valid_info() {
         let toml = r#"
