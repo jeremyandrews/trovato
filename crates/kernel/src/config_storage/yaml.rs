@@ -1324,9 +1324,11 @@ async fn narrow_to_site(
         let mut kept = Vec::new();
         for mut pe in std::mem::take(entities) {
             let reason = type_reason.map(str::to_string).or(match &pe.entity {
-                ConfigEntity::Variable { key, .. } => {
-                    super::site::variable_not_per_site(key, &runs)
-                }
+                ConfigEntity::Variable { key, .. } => super::site::variable_not_per_site(
+                    key,
+                    &runs,
+                    super::is_secret_variable_key(storage, key),
+                ),
                 _ => None,
             });
             if let Some(reason) = reason {
@@ -1577,7 +1579,11 @@ async fn site_rows(
                 let ConfigEntity::Variable { key, .. } = entity else {
                     return true;
                 };
-                let reason = super::site::variable_not_per_site(key, &runs);
+                let reason = super::site::variable_not_per_site(
+                    key,
+                    &runs,
+                    super::is_secret_variable_key(storage, key),
+                );
                 if let Some(reason) = &reason
                     && !RUNTIME_STATE_KEYS.contains(&key.as_str())
                 {
