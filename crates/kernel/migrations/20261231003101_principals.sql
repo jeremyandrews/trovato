@@ -17,6 +17,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_users_service_kind
 -- The `system` role: exactly what background work needs, derived from what the
 -- cron, queue and plugin background paths do. An operator edits it like any
 -- role at /admin/people/permissions.
+-- A network role already named `system` that someone else holds would gain what
+-- background work needs: refuse, so no one gains access in this migration.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM roles r JOIN user_roles ur ON ur.role_id = r.id
+        WHERE r.name = 'system' AND r.tenant_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = ur.user_id AND u.service_kind = 'system')
+    ) THEN
+        RAISE EXCEPTION 'a role named "system" is already assigned to accounts: rename it before upgrading, the kernel keeps its own "system" role for background work';
+    END IF;
+END
+$$;
 INSERT INTO roles (id, name) VALUES (gen_random_uuid(), 'system')
     ON CONFLICT (name) DO NOTHING;
 INSERT INTO role_permissions (role_id, permission)
@@ -124,14 +137,13 @@ BEGIN
        AND (to_jsonb(NEW) - 'author_id') = (to_jsonb(OLD) - 'author_id')
        AND (
             NEW.author_id = '00000000-0000-0000-0000-000000000000'::uuid
-            OR OLD.author_id = '00000000-0000-0000-0000-000000000000'::uuid
-            OR EXISTS (SELECT 1 FROM users WHERE id = NEW.author_id AND service_kind IS NOT NULL)
+            OR EXISTS (SELECT 1 FROM users WHERE id = NEW.author_id AND service_kind = 'deleted')
        )
     THEN
         RETURN NEW;
     END IF;
 
-    RAISE EXCEPTION 'item_revision rows are immutable — the only permitted update is reattributing author_id when the author''s account is deleted';
+    RAISE EXCEPTION 'item_revision rows are immutable: the only permitted update is reattributing author_id when the author''s account is deleted';
 END;
 $$ LANGUAGE plpgsql;
 

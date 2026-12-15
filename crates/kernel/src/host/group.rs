@@ -120,7 +120,7 @@ pub async fn is_member(
 ) -> Result<bool, i32> {
     let groups = service(services)?;
     let id = parse_group(group)?;
-    if user.id.is_nil() {
+    if !matches!(user.actor(), crate::tap::Actor::User(_)) {
         return Ok(false);
     }
     let state = groups
@@ -138,7 +138,7 @@ pub async fn member_roles(
 ) -> Result<String, i32> {
     let groups = service(services)?;
     let id = parse_group(group)?;
-    let roles = if user.id.is_nil() {
+    let roles = if !matches!(user.actor(), crate::tap::Actor::User(_)) {
         Vec::new()
     } else {
         groups
@@ -172,7 +172,7 @@ pub async fn my_groups(
     limit: i64,
 ) -> Result<String, i32> {
     let groups = service(services)?;
-    if user.id.is_nil() {
+    if !matches!(user.actor(), crate::tap::Actor::User(_)) {
         return Ok(r#"{"total":0,"groups":[]}"#.to_string());
     }
     let (rows, total) = groups

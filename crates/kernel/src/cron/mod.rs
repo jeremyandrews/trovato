@@ -696,11 +696,7 @@ async fn run_queue_job_inner(
     // `services` comes from `CronService::background_services`, the builder
     // `tap_cron` uses too, so the rate limiter and the email service reach a
     // queue worker exactly as they reach cron.
-    let state = RequestState::new(
-        crate::services::system_account::context_or_unloaded(&services.db).await,
-        services,
-    )
-    .with_invocation_sink(invocation_sink);
+    let db = services.db.clone();
 
     let budget = dispatcher
         .runtime()
@@ -709,10 +705,18 @@ async fn run_queue_job_inner(
     let started = std::time::Instant::now();
     // On the site the job was enqueued from, so every host call the worker
     // makes reads and writes that site's rows (hosted tenancy part 4).
-    let outcome = crate::tenant_scope::for_job(
-        job.tenant_id,
-        dispatcher.dispatch_to_plugin_outcome("tap_queue_worker", &input_json, &plugin_name, state),
-    )
+    let outcome = crate::tenant_scope::for_job(job.tenant_id, async {
+        // Inside the job's scope: the site's own `system` account, never the
+        // network's, so a site job holds only what the site's role grants.
+        let state = RequestState::new(
+            crate::services::system_account::context_or_unloaded(&db).await,
+            services,
+        )
+        .with_invocation_sink(invocation_sink);
+        dispatcher
+            .dispatch_to_plugin_outcome("tap_queue_worker", &input_json, &plugin_name, state)
+            .await
+    })
     .await;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 

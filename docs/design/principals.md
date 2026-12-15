@@ -3,7 +3,7 @@
 **Status:** built (BG95).
 
 Every access decision starts from who is acting. There are three answers, and
-none of them is read off an id.
+the acting principal is never read off an id.
 
 | Principal | What it is | Holds |
 |---|---|---|
@@ -97,3 +97,22 @@ so every query that leaves service accounts out leaves it out too. A later relea
   id that should become a service account on this model.
 - Field level access: the four `is_background` skips in `content/item_service.rs`.
 - Anonymous submissions that need an author marker (none exist today).
+
+## Where the nil id still appears in `crates/kernel/src`
+
+None of these decides who is acting. Each is listed so it is not mistaken for one.
+
+- `tap/request_state.rs` `ANONYMOUS_PLACEHOLDER`: the `UserContext::id` of the
+  anonymous visitor, a value to bind that names no account and is never compared.
+- `tenant_scope.rs` and `import/mod.rs` SQL, `generate.rs`, `routes/install.rs`,
+  `services/install.rs`: the retained legacy `anonymous` account row, kept one
+  release for the previous release. It is marked `service_kind = 'anonymous'`.
+- `services/ai_provider.rs`, `services/ai_token_budget.rs`, `services/audit.rs`,
+  `host/item.rs`, `routes/admin_search_index.rs`, `group/service.rs`,
+  `import/group.rs`, `import/mod.rs`: a nil id inside a stored or imported
+  record read as "none". Follow up: make these `Option`.
+- `gather/gather_service.rs`, `gather/query_builder.rs`: no match placeholders
+  for an empty list, a missing item and a missing stage.
+- `generate.rs`, `generate/demo.rs`: the event template's account id, replaced
+  per account.
+- `services/oauth.rs`: the client credentials identifier, a follow up.
