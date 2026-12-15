@@ -709,7 +709,12 @@ fn a_background_status_save_publishes_from_approved_and_is_refused_from_draft() 
         let published = app
             .state
             .items()
-            .update_moderated(item.id, publish, None, &background(app, &_wf, ALL_TRANSITIONS).await)
+            .update_moderated(
+                item.id,
+                publish,
+                None,
+                &background(app, &_wf, ALL_TRANSITIONS).await,
+            )
             .await
             .expect("background publish")
             .expect("the item");
@@ -729,7 +734,12 @@ fn a_background_status_save_publishes_from_approved_and_is_refused_from_draft() 
         let result = app
             .state
             .items()
-            .update_moderated(item2.id, publish2, None, &background(app, &_wf, ALL_TRANSITIONS).await)
+            .update_moderated(
+                item2.id,
+                publish2,
+                None,
+                &background(app, &_wf, ALL_TRANSITIONS).await,
+            )
             .await;
         refused(result.map(|i| i.unwrap()), "draft", "published");
     });
@@ -1469,7 +1479,12 @@ fn a_status_zero_save_falls_back_to_the_default_state_when_no_archive_is_reachab
         app.state.items().invalidate(item.id);
         app.state
             .items()
-            .update_moderated(item.id, unpublish, None, &background(app, &wf, &["create_draft", "go_live", "unpublish"]).await)
+            .update_moderated(
+                item.id,
+                unpublish,
+                None,
+                &background(app, &wf, &["create_draft", "go_live", "unpublish"]).await,
+            )
             .await
             .expect("the reachable default state is used, not the unreachable archive");
         assert_eq!(latest(app, item.id).await.1.as_deref(), Some("draft"));

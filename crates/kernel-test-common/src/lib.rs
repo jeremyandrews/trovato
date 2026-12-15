@@ -1171,7 +1171,7 @@ impl TestApp {
             .await
             .expect("take conference seed lock");
         let author = trovato_kernel::models::user::User::service_account_id(
-            &mut *tx,
+            &mut tx,
             trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
             trovato_kernel::models::user::ServiceKind::System,
         )
