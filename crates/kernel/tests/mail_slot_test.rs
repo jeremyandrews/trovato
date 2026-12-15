@@ -51,9 +51,9 @@ fn plugins_dir() -> PathBuf {
 }
 
 /// The Postmark plugin reads its settings from `site_config`, which every test
-/// shares, so tests that use it take turns.
-static POSTMARK_TURN: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+/// shares, so tests that use it take turns, in every process on the database;
+/// `slots_test`, which flips the plugin's status, takes the same turn.
+static POSTMARK_TURN: common::SiteLock = common::SiteLock::new("plugin:trovato_mail_postmark");
 
 /// Both plugins loaded once, as the kernel loads them.
 fn dispatcher() -> Arc<TapDispatcher> {
@@ -359,7 +359,7 @@ impl PostmarkBackend {
     async fn new(db: &PgPool) -> Self {
         // Held until this test's cleanups have run, so the next test's
         // variables are not deleted by this one's cleanup.
-        common::hold_until_cleanup(POSTMARK_TURN.clone().lock_owned().await);
+        POSTMARK_TURN.hold().await;
         let mock = MockPostmark::start().await;
         set_variable(db, "server_token", "test-token-not-real").await;
         set_variable(db, "api_url", &mock.url()).await;

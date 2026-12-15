@@ -1545,6 +1545,29 @@ without a DNS change, and the parts to build it. Nothing is built yet.
 
 On AWS the `dkim_records` output names SES's regional DKIM zone (`<token>.dkim.<region>.amazonses.com`), where the keys of an identity in eu-south-1 are published; the global name it gave left a domain's DKIM pending.
 
+The Docker Hub image guard is a Rust tool now, and CI refuses new Python
+files. The guard B575g added, `scripts/ci-check-image-registries.py`, is
+replaced by `ci-check-image-registries` in a new, unshipped crate,
+`crates/ci-tools`, which finds exactly what the script found: the same rules,
+the same allowlist with its reasons and the same messages, checked against
+the script line for line over the whole repository before it was deleted. The
+Format job and `scripts/pre-commit-check.sh` run it with `cargo run`, and its
+cases run both as the crate's unit tests and through the binary in
+`scripts/ci-scripts-test.sh`. A second binary in the crate,
+`ci-check-no-new-python`, runs next to it and fails when a tracked `*.py` file
+is not on its allowlist of the Python files that predate the rule, so new
+code is written in a compiled, typed language whose compiler checks it
+before it runs.
+Both escape the text of their error annotations the way the runner reads
+workflow commands, so a file name holding a newline cannot start a command
+of its own.
+
+The 103 test targets that failed the flake gate's two-process run, by cause, and the largest cause (a lock held in one process only, 52 targets) fixed.
+
+The AWS alerts page root once per console visit and send plain text. The single root rule, which paged on every call root made, read-only calls included (the console's background reads made about thirty pages in a minute), is now three: the console sign-in (a failed one too), every change root makes, and a read-only call that did not come from a console session. A read-only call from a console session pages nothing.
+
+Every page and morning alert now has an input transformer, one template per kind of event: a sentence first, then labelled lines (rule, account, region, who, event, source IP, MFA, time, event id) and a link to the event in CloudTrail event history or, for GuardDuty, to the finding, instead of the event's JSON. `deploy/aws/scripts/test-alert-patterns.sh` learns `exists` and renders every template over sample events. Each env needs a `tofu apply` to take it.
+
 ## v0.106.0 — 2026-12-06
 
 Trovato is at 0.106.0 and the plugin API is `(0, 106)`. A plugin that declares

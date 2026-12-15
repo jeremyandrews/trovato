@@ -24,8 +24,9 @@ use trovato_kernel::cron::{CronResult, CronService};
 /// Mirrors the private `CRON_LOCK_KEY` in `crates/kernel/src/cron/mod.rs`.
 const CRON_LOCK_KEY: &str = "cron:lock";
 
-/// Every test here takes and releases the one global cron lock.
-static CRON_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Every test here takes and releases the one global cron lock, so they take
+/// turns, in every process on the database, with `cron_scheduler_test` too.
+static CRON_LOCK: common::SiteLock = common::SiteLock::new("cron");
 
 async fn redis_conn() -> trovato_kernel::redis_conn::SharedConnection {
     use trovato_kernel::redis_conn::BoundedRedis;
@@ -68,7 +69,7 @@ fn a_stuck_task_is_timed_out_and_the_next_run_proceeds() {
     run_test(async {
         // Held until the cleanups below have run: released at the end of the body,
         // this test's `DEL cron:lock` would land in the middle of the next test.
-        common::hold_until_cleanup(CRON_LOCK.lock().await);
+        CRON_LOCK.hold().await;
         let app = shared_app().await;
         clear_lock().await;
         defer_clear_lock();
@@ -196,7 +197,7 @@ fn a_skip_behind_a_lock_held_too_long_warns_with_its_age() {
     run_test(async {
         // Held until the cleanups below have run: released at the end of the body,
         // this test's `DEL cron:lock` would land in the middle of the next test.
-        common::hold_until_cleanup(CRON_LOCK.lock().await);
+        CRON_LOCK.hold().await;
         defer_clear_lock();
 
         let (result, logged, since) = skip_behind(2_000).await;
@@ -229,7 +230,7 @@ fn a_skip_behind_a_fresh_lock_stays_at_debug() {
     run_test(async {
         // Held until the cleanups below have run: released at the end of the body,
         // this test's `DEL cron:lock` would land in the middle of the next test.
-        common::hold_until_cleanup(CRON_LOCK.lock().await);
+        CRON_LOCK.hold().await;
         defer_clear_lock();
 
         let (result, logged, _) = skip_behind(5).await;
@@ -254,7 +255,7 @@ fn a_skip_behind_a_fresh_lock_stays_at_debug() {
 #[test]
 fn a_stalled_queue_runner_config_read_is_timed_out() {
     run_test(async {
-        common::hold_until_cleanup(CRON_LOCK.lock().await);
+        CRON_LOCK.hold().await;
         let app = shared_app().await;
         clear_lock().await;
         defer_clear_lock();

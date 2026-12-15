@@ -35,8 +35,9 @@ const PASSWORD: &str = "test-password-123";
 /// rows the plugin screens store need nothing more.
 const PROBE_PLUGIN: &str = "bg4j_admin_probe";
 
-/// Taken by the test that owns [`PROBE_PLUGIN`]'s rows.
-static PROBE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Taken by the test that owns [`PROBE_PLUGIN`]'s rows, in every process on
+/// the database.
+static PROBE_TURN: common::SiteLock = common::SiteLock::new("plugin:bg4j_admin_probe");
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
@@ -631,7 +632,12 @@ fn the_member_form_never_tells_whether_an_account_exists() {
 fn a_plugin_assigned_on_the_screen_runs_on_that_site_only() {
     run_test(async {
         let app = host_app();
-        common::hold_until_cleanup(PROBE_TURN.lock().await);
+        PROBE_TURN.hold().await;
+        // Another process's last change reaches this one's snapshot on a
+        // cache generation bump, a moment later; read what is stored now.
+        site_plugins::reload(&app.db)
+            .await
+            .expect("reload the site plugins");
         let db = app.db.clone();
         defer_cleanup(move || async move {
             for sql in [
@@ -903,7 +909,12 @@ async fn stored_policy(app: &TestApp, plugin: &str) -> Option<String> {
 fn a_policy_form_opened_before_another_save_never_undoes_it() {
     run_test(async {
         let app = host_app();
-        common::hold_until_cleanup(PROBE_TURN.lock().await);
+        PROBE_TURN.hold().await;
+        // Another process's last change reaches this one's snapshot on a
+        // cache generation bump, a moment later; read what is stored now.
+        site_plugins::reload(&app.db)
+            .await
+            .expect("reload the site plugins");
         let db = app.db.clone();
         defer_cleanup(move || async move {
             for plugin in [PROBE_PLUGIN, PROBE_PLUGIN_2] {

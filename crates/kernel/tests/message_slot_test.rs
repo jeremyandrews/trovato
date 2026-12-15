@@ -52,9 +52,8 @@ fn plugins_dir() -> PathBuf {
 }
 
 /// The Twilio plugin reads its settings from `site_config`, which every test
-/// shares, so tests that use it take turns.
-static TWILIO_TURN: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+/// shares, so tests that use it take turns, in every process on the database.
+static TWILIO_TURN: common::SiteLock = common::SiteLock::new("plugin:trovato_message_twilio");
 
 fn dispatcher() -> Arc<TapDispatcher> {
     let mut runtime = PluginRuntime::new(&PluginConfig::default()).expect("create runtime");
@@ -231,7 +230,7 @@ impl Drop for MockTwilio {
 
 /// Twilio set up against a mock: holds the turn until cleanup has run.
 async fn twilio_backend(db: &PgPool) -> MockTwilio {
-    common::hold_until_cleanup(TWILIO_TURN.clone().lock_owned().await);
+    TWILIO_TURN.hold().await;
     let mock = MockTwilio::start().await;
     set_variable(db, "account_sid", SID).await;
     set_variable(db, "auth_token", TOKEN).await;

@@ -11,15 +11,15 @@
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
 # (scripts/ci-check-no-gha-cache-to.sh), the image contents check
 # (scripts/ci-check-image-contents.sh), the Docker Hub image guard
-# (scripts/ci-check-image-registries.py), the Coverage shard script
+# (crates/ci-tools, run as its binary), the Coverage shard script
 # (scripts/ci-coverage-shard.sh) and its watchdog (scripts/ci-watchdog.sh), the Test job's step conditions, the
 # test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
 # docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
 # and the import memory script's database handling (scripts/import-memory.sh)
 # and the bash 3.2 check (scripts/ci-check-bash32.sh). Fed
 # made-up cargo output, reports,
-# workflows and Dockerfiles, so it needs no database and builds nothing; it
-# runs in a second.
+# workflows and Dockerfiles, so it needs no database and builds only the
+# image guard's small binary (crates/ci-tools); it runs in seconds.
 #
 #   ./scripts/ci-scripts-test.sh
 set -euo pipefail
@@ -2148,11 +2148,16 @@ temp_case "temp guard: a Uuid in a block comment fails" 1 'let d = std::env::tem
 temp_case "temp guard: a fixed path in a block comment passes" 0 '/* std::env::temp_dir().join("fixed"); */'
 temp_case "temp guard: a variable named temp_dir passes" 0 'let p = temp_dir.join("x");'
 
-# ── ci-check-image-registries.py (B575g) ─────────────────────────────────────
+# ── ci-check-image-registries (B575g, in Rust since B575u) ──────────────────
+# The cases are also the crate's unit tests (crates/ci-tools); here they run
+# through the binary, end to end. Through `cargo run`, so each case runs what
+# this tree builds wherever Cargo is configured to put it; the first call
+# builds it.
 
-reg() { printf '%s\n' "$1" > "$WORK/reg.yml"; "$ROOT/scripts/ci-check-image-registries.py" "$WORK/reg.yml"; }
-expect "registries: the repository passes" 0 "$ROOT/scripts/ci-check-image-registries.py"
-expect "registries: a missing file fails" 1 "$ROOT/scripts/ci-check-image-registries.py" "$WORK/no-such-file.yml"
+reg_bin() { cargo run --locked --quiet --manifest-path "$ROOT/Cargo.toml" -p trovato-ci-tools --bin ci-check-image-registries -- "$@"; }
+reg() { printf '%s\n' "$1" > "$WORK/reg.yml"; reg_bin "$WORK/reg.yml"; }
+expect "registries: the repository passes" 0 reg_bin
+expect "registries: a missing file fails" 1 reg_bin "$WORK/no-such-file.yml"
 expect "registries: a bare official image fails" 1 reg '        image: postgres:16'
 expect "registries: a quoted one fails" 1 reg '        image: "redis:7"'
 expect "registries: a tagless one fails" 1 reg '        image: redis'

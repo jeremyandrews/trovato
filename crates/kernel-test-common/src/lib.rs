@@ -23,7 +23,10 @@ pub mod perf;
 pub mod plugin_copy;
 pub mod search_index;
 pub mod semantic;
+pub mod site_lock;
 pub mod smtp_sink;
+
+pub use site_lock::SiteLock;
 
 use axum::Router;
 use axum::body::Body;

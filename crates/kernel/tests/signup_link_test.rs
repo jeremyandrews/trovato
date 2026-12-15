@@ -11,11 +11,11 @@ mod common;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, run_test, shared_app, test_ip_for};
-use tokio::sync::Mutex;
 use trovato_kernel::models::{RegistrationMode, SiteConfig};
 
-/// The registration setting is one row shared by every test here.
-static REGISTRATION: Mutex<()> = Mutex::const_new(());
+/// The registration setting is one row shared by every test here, and by every
+/// other test that changes it, in any process on the database.
+static REGISTRATION: common::SiteLock = common::SiteLock::new("user_registration");
 
 /// Put both registration settings back when the test ends. Called once, before
 /// the test changes the mode: a second call would save the first change as the
@@ -49,12 +49,18 @@ async fn restore_registration_on_exit(app: &TestApp) {
     });
 }
 
+/// A page as a visitor of its own: an address no other request, test or
+/// process uses, so twenty runs of two copies at once never fill one
+/// rate-limit bucket (the verify route is limited per address).
 async fn page(app: &TestApp, path: &str) -> (StatusCode, String) {
     let response = app
         .request(
             Request::get(path)
                 .header(header::ACCEPT, "text/html")
-                .header("x-forwarded-for", test_ip_for("b376-signup"))
+                .header(
+                    "x-forwarded-for",
+                    test_ip_for(&common::owned_name("b376-signup")),
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -74,7 +80,7 @@ async fn page(app: &TestApp, path: &str) -> (StatusCode, String) {
 fn the_login_page_has_no_sign_up_link_while_registration_is_closed() {
     run_test(async {
         // Held until the cleanup has restored the setting, not just the body.
-        common::hold_until_cleanup(REGISTRATION.lock().await);
+        REGISTRATION.hold().await;
         let app = shared_app().await;
         restore_registration_on_exit(app).await;
         RegistrationMode::AdminOnly.save(&app.db).await.unwrap();
@@ -97,7 +103,7 @@ fn the_login_page_has_no_sign_up_link_while_registration_is_closed() {
 fn the_login_page_links_to_sign_up_in_each_open_mode_with_the_language_prefix() {
     run_test(async {
         // Held until the cleanup has restored the setting, not just the body.
-        common::hold_until_cleanup(REGISTRATION.lock().await);
+        REGISTRATION.hold().await;
         let app = shared_app().await;
         restore_registration_on_exit(app).await;
         for mode in [RegistrationMode::Open, RegistrationMode::Approval] {
@@ -122,7 +128,7 @@ fn the_login_page_links_to_sign_up_in_each_open_mode_with_the_language_prefix() 
 fn a_failed_verification_offers_registering_again_only_while_sign_up_is_open() {
     run_test(async {
         // Held until the cleanup has restored the setting, not just the body.
-        common::hold_until_cleanup(REGISTRATION.lock().await);
+        REGISTRATION.hold().await;
         let app = shared_app().await;
         restore_registration_on_exit(app).await;
 

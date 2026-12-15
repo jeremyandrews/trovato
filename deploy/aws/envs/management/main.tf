@@ -151,7 +151,8 @@ data "aws_iam_policy_document" "guardrails" {
   # No statement denies the root user: member accounts have no root
   # credentials at all (centralized root access, below), and a root session
   # taken from here is the way to undo a bucket policy that locks everyone
-  # out. Any root use pages (modules/alerts).
+  # out. Root's sign-in, changes and reads outside a console session
+  # page (modules/alerts).
   statement {
     sid    = "KeepTheAuditTrail"
     effect = "Deny"

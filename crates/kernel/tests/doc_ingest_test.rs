@@ -37,12 +37,12 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
 /// The queue drain is global to the database, so one test at a time works the
 /// plugin's queue and its tables: another test's drain would take a job this
-/// one means to count.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// one means to count. Held in every process on the database.
+static SERIAL: common::SiteLock = common::SiteLock::new("plugin:trovato_doc_ingest");
 
 /// Take this file's turn; held until the test's cleanups have run.
 async fn serial() {
-    common::hold_until_cleanup(SERIAL.lock().await);
+    SERIAL.hold().await;
 }
 
 fn app() -> &'static TestApp {

@@ -50,8 +50,9 @@ const CATALOGUE: [(&str, SitePolicy); 5] = [
     (ASSIGNED, SitePolicy::OperatorAssigned),
 ];
 
-/// Taken by every test that owns the catalogue rows above.
-static CATALOGUE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Taken by every test that owns the catalogue rows above, in every process
+/// on the database.
+static CATALOGUE_TURN: common::SiteLock = common::SiteLock::new("plugin:bg68_catalogue");
 
 static HOST_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 static SINGLE_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
@@ -312,7 +313,7 @@ async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, St
 /// Put [`CATALOGUE`] in the catalogue with its policies, enabled network
 /// wide, until the test ends. Held under [`CATALOGUE_TURN`].
 async fn catalogue(app: &'static TestApp) {
-    common::hold_until_cleanup(CATALOGUE_TURN.lock().await);
+    CATALOGUE_TURN.hold().await;
     let db = app.db.clone();
     defer_cleanup(move || async move {
         for (plugin, _) in CATALOGUE {

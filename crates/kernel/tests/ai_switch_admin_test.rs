@@ -22,8 +22,10 @@ use trovato_kernel::models::SiteConfig;
 use trovato_kernel::models::tile::CreateTile;
 use trovato_kernel::services::ai_switch::{AiFeature, AiLevel};
 
-/// The switch is site wide: this file serializes its own tests.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The switch is site wide: this file serializes its own tests, the turn held
+/// across processes, and shared by every test file that changes the AI settings
+/// (`SiteLock` "ai_settings").
+static SERIAL: common::SiteLock = common::SiteLock::new("ai_settings");
 
 const PAGE: &str = "/admin/system/ai";
 
@@ -39,7 +41,7 @@ const FEATURES: [(AiFeature, &str); 5] = [
 /// Take the file's lock, and restore the `ai_switch` row and remove every
 /// audit entry naming `actor` when the test ends.
 async fn own_the_switch(app: &TestApp, actor: &str) {
-    common::hold_until_cleanup(SERIAL.lock().await);
+    SERIAL.hold().await;
     let old = SiteConfig::get(&app.db, "ai_switch").await.unwrap();
     let db = app.db.clone();
     let pattern = format!("%{actor}%");

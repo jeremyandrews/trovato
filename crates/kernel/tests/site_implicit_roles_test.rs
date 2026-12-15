@@ -54,11 +54,13 @@ static SINGLE_SITE: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
 /// Taken alone by a test that changes what the network's two implicit roles
 /// grant, and shared by every test that reads them, so a seeding compared
-/// with the network's grants never sees one of these tests' changes.
-static NETWORK_ROLES: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+/// with the network's grants never sees one of these tests' changes. Held in
+/// every process on the database, through the test's cleanups.
+static NETWORK_ROLES: common::SiteLock = common::SiteLock::new("network_implicit_roles");
 
-/// Taken by every test of the routes plugin: they share its catalogue rows.
-static PLUGIN_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Taken by every test of the routes plugin, in every process on the
+/// database: they share its catalogue rows.
+static PLUGIN_TURN: common::SiteLock = common::SiteLock::new("plugin:bg52b_routes");
 
 /// Copy the `test_plugin_api` fixture into `parent` as [`ROUTES_PLUGIN`]:
 /// its module, and its manifest renamed, without migrations and without
@@ -108,34 +110,47 @@ fn host_app() -> &'static TestApp {
                 trovato_test_utils::env::load_dotenv();
                 let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
                 common::ensure_database_migrated(&url).await;
-                let pool = sqlx::PgPool::connect(&url).await.expect("connect");
-                trovato_kernel::plugin::status::install_plugin(&pool, ROUTES_PLUGIN, "1.0.0")
-                    .await
-                    .expect("enable the fixture");
-                let plugins = parent.clone();
-                let app = TestApp::with_config(move |config| {
-                    config.plugins_dirs = vec![plugins];
-                    config.database_max_connections = 8;
-                    config.runtime.tenant_resolution = TenantResolution::Host;
-                    config.runtime.network_host = Some(NETWORK_HOST.to_string());
-                    config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
-                })
-                .await;
-                let plugins = parent.clone();
-                let single_site = TestApp::with_config(move |config| {
-                    config.plugins_dirs = vec![plugins];
-                    config.database_max_connections = 4;
-                })
-                .await;
-                let _ = SINGLE_SITE.set(single_site);
-                // The name is this file's alone; each test adds the rows it
-                // needs and removes them.
-                sqlx::query("DELETE FROM plugin_status WHERE name = $1")
-                    .bind(ROUTES_PLUGIN)
-                    .execute(&pool)
-                    .await
-                    .expect("remove the fixture status");
-                pool.close().await;
+                // The fixture's rows are the ones every plugin test's turn
+                // owns: the build takes the same turn, across processes, so
+                // another process's build never removes them in the middle of
+                // a test. Every test builds the app before it takes its turn.
+                let app = PLUGIN_TURN
+                    .hold_while(async {
+                        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+                        trovato_kernel::plugin::status::install_plugin(
+                            &pool,
+                            ROUTES_PLUGIN,
+                            "1.0.0",
+                        )
+                        .await
+                        .expect("enable the fixture");
+                        let plugins = parent.clone();
+                        let app = TestApp::with_config(move |config| {
+                            config.plugins_dirs = vec![plugins];
+                            config.database_max_connections = 8;
+                            config.runtime.tenant_resolution = TenantResolution::Host;
+                            config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                            config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                        })
+                        .await;
+                        let plugins = parent.clone();
+                        let single_site = TestApp::with_config(move |config| {
+                            config.plugins_dirs = vec![plugins];
+                            config.database_max_connections = 4;
+                        })
+                        .await;
+                        let _ = SINGLE_SITE.set(single_site);
+                        // The name is this file's alone; each test adds the rows it
+                        // needs and removes them.
+                        sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                            .bind(ROUTES_PLUGIN)
+                            .execute(&pool)
+                            .await
+                            .expect("remove the fixture status");
+                        pool.close().await;
+                        app
+                    })
+                    .await;
                 std::fs::remove_dir_all(&parent).ok();
                 app
             })
@@ -162,27 +177,43 @@ fn admin_context() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
 }
 
-/// How many running tests use the fixture item type: the last to finish
-/// removes it.
-static TYPE_USERS: tokio::sync::Mutex<usize> = tokio::sync::Mutex::const_new(0);
+/// Held shared by every test that uses the fixture item type, in every
+/// process on the database: the last to finish, the one that can then take it
+/// alone, removes the type. A count kept in one process's memory let one
+/// process remove the type while another's test was still making items of it.
+static TYPE_IN_USE: common::SiteLock = common::SiteLock::new("type:bg52b_implicit_roles");
 
 /// The fixture item type, for the length of the calling test. Called before
 /// any item of it is made: cleanups run last first, so the type goes after
 /// the items.
 async fn ensure_item_type(app: &TestApp) {
-    let mut users = TYPE_USERS.lock().await;
-    *users += 1;
     let db = app.db.clone();
+    // Registered before the hold below, so it runs after the hold is
+    // released: it removes the type only if no test anywhere holds it.
     defer_cleanup(move || async move {
-        let mut users = TYPE_USERS.lock().await;
-        *users -= 1;
-        if *users == 0 {
+        let url = trovato_test_utils::env::database_url();
+        let Ok(mut conn) = <sqlx::PgConnection as sqlx::Connection>::connect(&url).await else {
+            return;
+        };
+        let alone: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
+                .bind(TYPE_IN_USE.name())
+                .fetch_one(&mut conn)
+                .await
+                .unwrap_or(false);
+        if alone {
             let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
                 .bind(ITEM_TYPE)
                 .execute(&db)
                 .await;
+            let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+                .bind(TYPE_IN_USE.name())
+                .execute(&mut conn)
+                .await;
         }
+        let _ = sqlx::Connection::close(conn).await;
     });
+    TYPE_IN_USE.hold_shared().await;
     sqlx::query(
         "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
          VALUES ($1, 'BG52b implicit roles', 'Fixture type', true, 'Title', 'core', '{}'::jsonb) \
@@ -202,7 +233,6 @@ async fn ensure_item_type(app: &TestApp) {
         )
         .await
         .ok();
-    drop(users);
 }
 
 /// An account with [`PASSWORD`] that is no administrator, removed when the
@@ -464,7 +494,7 @@ async fn permissions_on(app: &TestApp, tenant: Uuid, user: &User) -> BTreeSet<St
 fn a_new_site_holds_its_own_two_implicit_roles_with_the_networks_grants() {
     run_test(async {
         let app = host_app();
-        let _network = NETWORK_ROLES.read().await;
+        NETWORK_ROLES.hold_shared().await;
         let owner = account(app, "owner").await;
         let anonymous = site_holdable_grants_of(app, ANONYMOUS_ROLE_ID).await;
         let authenticated = site_holdable_grants_of(app, AUTHENTICATED_ROLE_ID).await;
@@ -502,7 +532,7 @@ fn a_new_site_holds_its_own_two_implicit_roles_with_the_networks_grants() {
 fn the_migration_seeds_existing_sites_and_keeps_what_their_roles_held() {
     run_test(async {
         let app = host_app();
-        let _network = NETWORK_ROLES.read().await;
+        NETWORK_ROLES.hold_shared().await;
         let suffix = &Uuid::now_v7().simple().to_string()[20..];
         // Two sites as an earlier release left them: neither has the two
         // roles, and one has an `anonymous user` role of its own already.
@@ -614,7 +644,7 @@ fn the_migration_seeds_existing_sites_and_keeps_what_their_roles_held() {
 fn a_site_inserted_by_any_writer_holds_both_implicit_roles() {
     run_test(async {
         let app = host_app();
-        let _network = NETWORK_ROLES.read().await;
+        NETWORK_ROLES.hold_shared().await;
         let anonymous = site_holdable_grants_of(app, ANONYMOUS_ROLE_ID).await;
         let authenticated = site_holdable_grants_of(app, AUTHENTICATED_ROLE_ID).await;
         let tenant = Uuid::now_v7();
@@ -759,7 +789,7 @@ fn the_database_and_the_kernel_agree_on_what_a_site_role_may_hold() {
 fn taking_a_grant_away_reaches_a_warm_server_and_purges_the_edge_cache() {
     run_test(async {
         let app = host_app();
-        let _network = NETWORK_ROLES.read().await;
+        NETWORK_ROLES.hold_shared().await;
         ensure_item_type(app).await;
         let owner = account(app, "owner").await;
         let (host, tenant, machine) = seed_site(app, "bg52b-warm", owner.id).await;
@@ -801,7 +831,7 @@ fn taking_a_grant_away_reaches_a_warm_server_and_purges_the_edge_cache() {
 fn a_site_closes_its_items_to_signed_in_outsiders_and_no_other_site_does() {
     run_test(async {
         let app = host_app();
-        let _network = NETWORK_ROLES.read().await;
+        NETWORK_ROLES.hold_shared().await;
         ensure_item_type(app).await;
         let owner = account(app, "owner").await;
         let outsider = account(app, "outsider").await;
@@ -859,7 +889,7 @@ fn a_site_closes_its_items_to_signed_in_outsiders_and_no_other_site_does() {
 fn a_site_closes_its_items_to_anonymous_visitors_and_no_other_site_does() {
     run_test(async {
         let app = host_app();
-        let _network = NETWORK_ROLES.read().await;
+        NETWORK_ROLES.hold_shared().await;
         ensure_item_type(app).await;
         let owner = account(app, "owner").await;
         let (host_one, one, machine_one) = seed_site(app, "bg52b-anon-one", owner.id).await;
@@ -928,7 +958,7 @@ fn a_site_closes_its_items_to_anonymous_visitors_and_no_other_site_does() {
 fn a_network_only_grant_of_the_networks_authenticated_role_holds_on_a_site() {
     run_test(async {
         let app = host_app();
-        let _network = NETWORK_ROLES.write().await;
+        NETWORK_ROLES.hold().await;
         let owner = account(app, "owner").await;
         let user = account(app, "aiuser").await;
         let (_host, one, machine) = seed_site(app, "bg52b-ai", owner.id).await;
@@ -978,7 +1008,7 @@ fn a_network_only_grant_of_the_networks_authenticated_role_holds_on_a_site() {
 fn an_accounts_network_role_still_grants_on_a_site() {
     run_test(async {
         let app = host_app();
-        let _network = NETWORK_ROLES.read().await;
+        NETWORK_ROLES.hold_shared().await;
         ensure_item_type(app).await;
         let owner = account(app, "owner").await;
         let reader = account(app, "reader").await;
@@ -1056,7 +1086,7 @@ async fn route_on(app: &TestApp, host: &str) -> StatusCode {
 fn an_assigned_plugin_runs_on_its_site_and_on_the_network_host_only_when_enabled_there() {
     run_test(async {
         let app = host_app();
-        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        PLUGIN_TURN.hold().await;
         let owner = account(app, "owner").await;
         let (host_one, _one, machine_one) = seed_site(app, "bg52b-pa", owner.id).await;
         let (host_two, _two, _machine_two) = seed_site(app, "bg52b-pb", owner.id).await;
@@ -1155,7 +1185,7 @@ fn an_assigned_plugin_runs_on_its_site_and_on_the_network_host_only_when_enabled
 fn a_site_choice_plugin_runs_on_the_network_host_only_when_enabled_there() {
     run_test(async {
         let app = host_app();
-        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        PLUGIN_TURN.hold().await;
         let default_machine: String =
             sqlx::query_scalar("SELECT machine_name FROM tenant WHERE id = $1")
                 .bind(DEFAULT_TENANT_ID)
@@ -1201,7 +1231,7 @@ fn a_single_site_runs_every_enabled_plugin() {
     run_test(async {
         let app = host_app();
         let single_site = single_site_app();
-        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        PLUGIN_TURN.hold().await;
         for policy in SitePolicy::ALL {
             catalogue(app, policy).await;
             assert_eq!(
@@ -1224,7 +1254,7 @@ fn loading_permissions_on_a_site_costs_no_extra_statement() {
     count_statements();
     run_test(async {
         let app = host_app();
-        let _network = NETWORK_ROLES.read().await;
+        NETWORK_ROLES.hold_shared().await;
         let owner = account(app, "owner").await;
         let (_host, one, _machine) = seed_site(app, "bg52b-count", owner.id).await;
         let anonymous = User::find_by_id(&app.db, trovato_kernel::models::user::ANONYMOUS_USER_ID)
@@ -1276,7 +1306,7 @@ fn count_statements() {
 fn a_site_role_holds_the_derived_permissions_of_a_content_type() {
     run_test(async {
         let app = host_app();
-        let _network = NETWORK_ROLES.read().await;
+        NETWORK_ROLES.hold_shared().await;
         let owner = account(app, "owner").await;
         let (_host, _tenant, machine) = seed_site(app, "b597-derived", owner.id).await;
         let derived = trovato_kernel::content::type_permissions::names_for_type("b597_news");

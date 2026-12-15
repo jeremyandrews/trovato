@@ -19,12 +19,6 @@
 # B413 picks up that pull request's nine new zz_operator_cli_test tests
 # (about 90 s to 160 s). Every target in the tree at B488 is listed; a later
 # one runs at @default.
-#
-# Added later, one line at a time, each where the drift gate in
-# scripts/ci-time-budgets.sh measured it over twice @default:
-# `trovato-kernel::mcp_http_test 21.7` (B603b, 2026-12-15), the larger of its
-# two readings in CI run 49553146270 (21.0 s, then 21.7 s on the rerun). It
-# changes the shard partition only; no budget moves.
 
 # What a target not listed here is scheduled at.
 @default 10
@@ -265,9 +259,9 @@ trovato-kernel::mail_queue_test 15.0
 trovato-kernel::mail_slot_test 30.4 0.3
 trovato-kernel::message_slot_test 8.6 0.3
 trovato-kernel::maintenance_mode_test 4.7
-trovato-kernel::mcp_http_test 21.7
 trovato-kernel::media_alt_text_test 4.4
 trovato-kernel::media_listing_access_test 5.7
+trovato-kernel::mcp_http_test 20.7
 trovato-kernel::menu_admin_test 5.0
 trovato-kernel::menu_tree_test 8.9
 trovato-kernel::metrics_access_test 4.5

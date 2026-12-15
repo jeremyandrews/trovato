@@ -26,7 +26,7 @@ mod common;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use common::{TestApp, defer_cleanup, hold_until_cleanup, run_test, shared_app, user_holding};
+use common::{TestApp, defer_cleanup, run_test, shared_app, user_holding};
 use serde_json::json;
 use tower::ServiceExt;
 use trovato_kernel::import::{ImportFailed, import};
@@ -36,9 +36,11 @@ use uuid::Uuid;
 /// the redirect cache exists only on a state built with it on.
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
-/// The tests that store a `/user/1` redirect take turns: two rows for the
-/// same source would make which one answers a matter of timing.
-static USER_1: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The tests that store a redirect on a fixed source (`/user/1`, the account
+/// paths) take turns: two rows for the same source would make which one
+/// answers a matter of timing, or refuse the second. In every process on the
+/// database.
+static USER_1: common::SiteLock = common::SiteLock::new("redirect:/user/1");
 
 fn app() -> &'static TestApp {
     let app = APP.get_or_init(|| {
@@ -96,8 +98,10 @@ async fn kernel_only(uri: &str) -> StatusCode {
 }
 
 /// Insert a redirect row directly, as an import or an older release would
-/// have left it, and remove it when the test ends.
+/// have left it, and remove it when the test ends. The sources are fixed
+/// paths, so the test takes the file's turn first, in every process.
 async fn store(source: &str, destination: &str, status: i16) -> Uuid {
+    USER_1.hold().await;
     let app = app();
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO redirect (id, source, destination, status_code, language, created) \
@@ -167,7 +171,7 @@ async fn body_text(response: axum::response::Response) -> String {
 #[test]
 fn a_stored_user_profile_redirect_is_served() {
     run_test(async {
-        hold_until_cleanup(USER_1.lock().await);
+        USER_1.hold().await;
         // An existing page: the login form answers 200 to anyone.
         let destination = "/user/login";
         assert_eq!(kernel_only(destination).await, StatusCode::OK);
@@ -186,7 +190,7 @@ fn a_stored_user_profile_redirect_is_served() {
 #[test]
 fn a_stored_user_profile_redirect_is_served_through_drupal_q() {
     run_test(async {
-        hold_until_cleanup(USER_1.lock().await);
+        USER_1.hold().await;
         store("/user/1", "/user/login", 302).await;
         let (status, location) = get("/?q=user/1").await;
         assert_eq!(status, StatusCode::FOUND);
@@ -285,7 +289,7 @@ async fn submit_form(cookies: &str, source: &str, destination: &str) -> (StatusC
 #[test]
 fn the_admin_form_refuses_a_kernel_account_route_and_accepts_user_1() {
     run_test(async {
-        hold_until_cleanup(USER_1.lock().await);
+        USER_1.hold().await;
         let cookies = administrator("b426-form").await;
         let destination = "/b426-form-dest";
         for source in KERNEL_SOURCES {
@@ -340,7 +344,7 @@ async fn api_create(cookies: &str, source: &str, destination: &str) -> (StatusCo
 #[test]
 fn the_api_refuses_a_kernel_account_route_and_accepts_user_1() {
     run_test(async {
-        hold_until_cleanup(USER_1.lock().await);
+        USER_1.hold().await;
         let cookies = administrator("b426-api").await;
         let destination = "/b426-api-dest";
         for source in KERNEL_SOURCES {
@@ -377,7 +381,7 @@ async fn import_redirect(id: Uuid, source: &str, destination: &str) -> anyhow::R
 #[test]
 fn the_importer_refuses_a_kernel_account_route_and_accepts_user_1() {
     run_test(async {
-        hold_until_cleanup(USER_1.lock().await);
+        USER_1.hold().await;
         let destination = "/b426-import-dest";
         for source in KERNEL_SOURCES {
             let id = Uuid::now_v7();
