@@ -490,7 +490,7 @@ those names are the site wide grants.
 
 ## The `system` and `deleted user` accounts
 
-Two accounts exist on every install, and on every blog, that nobody signs in as.
+Two accounts exist on every install, and on every site, that nobody signs in as.
 The people list marks them as service accounts and they cannot be deleted.
 
 - **`system`** is who cron, the queue worker, plugin background calls and the
@@ -506,7 +506,7 @@ The people list marks them as service accounts and they cannot be deleted.
 
 ### Upgrading
 
-The upgrade creates both accounts per site and per blog and moves every row that
+The upgrade creates both accounts per site and moves every row that
 was authored by the old nil id: items with no revision (written by configuration
 import) to `system`, everything else to `deleted user`. The `system` role starts
 with exactly what background work needed before, so cron, the queue and plugin

@@ -2,7 +2,7 @@
 //!
 //! Cron, the queue worker and plugin background calls act as a real account, a
 //! blocked `users` row marked `service_kind = 'system'`, one per tenant. It
-//! holds the `system` role (or, on a blog, the blog's own `system` role) and
+//! holds the `system` role (or, on a site, the site's own `system` role) and
 //! only what that role grants: being background bypasses nothing. An operator
 //! changes what background work may do by editing the role like any other.
 //!
@@ -19,9 +19,9 @@ use crate::tap::UserContext;
 
 /// The permissions the `system` account of `tenant` holds, read from its roles.
 ///
-/// On the network (the default tenant) they are its network roles'; on a blog,
-/// the blog's own `system` role, which only that blog's `system` account holds.
-/// A network account's roles grant nothing on a blog, whose own `system` account
+/// On the network (the default tenant) they are its network roles'; on a site,
+/// the site's own `system` role, which only that site's `system` account holds.
+/// A network account's roles grant nothing on a site, whose own `system` account
 /// is the one that acts there.
 async fn grants(conn: &mut sqlx::PgConnection, account: Uuid, tenant: Uuid) -> Result<Vec<String>> {
     sqlx::query_scalar(
@@ -44,7 +44,7 @@ async fn grants(conn: &mut sqlx::PgConnection, account: Uuid, tenant: Uuid) -> R
 }
 
 /// The principal of background work for the request's tenant (the network
-/// outside a blog scope): the `system` account holding its role's grants.
+/// outside a site scope): the `system` account holding its role's grants.
 ///
 /// # Errors
 ///
@@ -92,7 +92,7 @@ pub async fn context_or_unloaded(pool: &PgPool) -> UserContext {
 /// The principal for the service account `account` acting on `tenant`: it
 /// holds what its roles grant there, and nothing at all when the account belongs
 /// to another tenant. A network `system` account therefore grants nothing on a
-/// blog's host (BG56 isolation); the blog's own `system` account is the one that
+/// site's host (BG56 isolation); the site's own `system` account is the one that
 /// acts there.
 ///
 /// # Errors

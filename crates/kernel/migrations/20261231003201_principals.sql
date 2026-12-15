@@ -63,7 +63,7 @@ CROSS JOIN (VALUES
 WHERE r.name = 'system' AND r.tenant_id IS NULL
 ON CONFLICT DO NOTHING;
 
--- Give `tenant` its `system` and `deleted user` accounts, and a blog its
+-- Give `tenant` its `system` and `deleted user` accounts, and a site its
 -- `system` role. Accounts are blocked and carry no password: nobody signs in
 -- as them. Idempotent.
 CREATE OR REPLACE FUNCTION seed_principals(tenant UUID) RETURNS VOID
@@ -71,7 +71,7 @@ LANGUAGE plpgsql AS $$
 DECLARE
     net CONSTANT UUID := '0193a5a0-0001-7000-8000-000000000001';
     sys_id UUID;
-    blog_role UUID;
+    site_role UUID;
     kind TEXT;
     wanted TEXT;
     taken TEXT;
@@ -97,12 +97,12 @@ BEGIN
         INSERT INTO roles (id, name, tenant_id, local_name)
         VALUES (gen_random_uuid(), 'system@' || tenant::text, tenant, 'system')
         ON CONFLICT (name) DO NOTHING;
-        SELECT id INTO blog_role FROM roles WHERE tenant_id = tenant AND local_name = 'system';
+        SELECT id INTO site_role FROM roles WHERE tenant_id = tenant AND local_name = 'system';
         INSERT INTO role_permissions (role_id, permission)
-        SELECT blog_role, rp.permission
+        SELECT site_role, rp.permission
         FROM role_permissions rp JOIN roles n ON n.id = rp.role_id
         WHERE n.name = 'system' AND n.tenant_id IS NULL
-          AND blog_implicit_role_may_hold(rp.permission)
+          AND site_implicit_role_may_hold(rp.permission)
         ON CONFLICT DO NOTHING;
     END IF;
 END;
@@ -212,7 +212,7 @@ $$;
 
 -- The `system` role holds `create <type> content` for every content type, which
 -- no fixed list can name: the item API checks it per type. A type that is made
--- later is granted by the trigger. A blog's `system` role holds what a blog role
+-- later is granted by the trigger. A site's `system` role holds what a site role
 -- may.
 CREATE OR REPLACE FUNCTION grant_system_create(item_type TEXT) RETURNS VOID
 LANGUAGE plpgsql AS $$
@@ -222,7 +222,7 @@ BEGIN
     FROM roles r
     WHERE (r.tenant_id IS NULL AND r.name = 'system')
        OR (r.tenant_id IS NOT NULL AND r.local_name = 'system'
-           AND blog_implicit_role_may_hold('create ' || item_type || ' content'))
+           AND site_implicit_role_may_hold('create ' || item_type || ' content'))
     FOR KEY SHARE OF r
     ON CONFLICT DO NOTHING;
 END;
