@@ -229,9 +229,9 @@ Two principals bypass the role table, and only two:
   (the `administrator` role is one; there is no flag on the account). The
   property is cached with the user's other role data, so it costs no query. A
   token without `full` drops it; the administrator then holds what the
-  token's scope grants of everything, never more. On a blog's host a network
-  role with the property grants nothing; a blog's own role with it grants the
-  blog's own permissions and never a network only one.
+  token's scope grants of everything, never more. On a site's host a network
+  role with the property grants nothing; a site's own role with it grants the
+  site's own permissions and never a network only one.
 - The kernel's background principal (cron and queue workers). It holds no
   permission as such; the checks that name it let it through. It is built only
   by `UserContext::background()` and never from a request.

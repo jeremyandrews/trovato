@@ -7,34 +7,43 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
-## Tag pages page by cursor; run `trovato aggregates rebuild` once
+## Administrator is an ordinary role, not a flag on the account
 
-**Who this affects:** every site with tag pages (a gather that lists the
-items holding one tag, newest first, such as `/blog/tag/{tag}`), and anyone
-who links to a numbered page of one.
+**Who this affects:** every install. This migration is named `incompatible`:
+the release before it reads the dropped `users.is_admin` column on every
+account load, so it cannot serve on the new schema, and the upgrade needs the
+brief downtime that comes with stopping the old release, migrating and starting
+the new one. A rollback across it refuses to start rather than run with every
+administrator demoted.
 
-**What changed:** the migration `20261231003402_item_aggregate` adds two
-tables, both written by every item save: `item_aggregate`, maintained counts
-of items (its first count, `tagged`, is the published items holding each
-tag), and `item_tag_index`, the ordered list of each tag's published items. A
-tag page now reads that list by cursor: it shows "Previous" and "Next" links
-and no page numbers and no total ("Showing 1 to 10 of 42" is no longer drawn
-on it, and a `{total}` in its title is empty), and runs no count. A link to
-`?page=3` of a tag page shows its first page. The tags admin screen shows
-holders of `administer categories` each tag's published items and can order
-the tags by them.
+**What changed:** `users.is_admin` is gone. A role
+carries an `is_admin` property ("Administrator role: has every permission" on
+the role form), and a user holding any such role has every permission. Nothing
+else grants every permission: no flag, no user id, no first account. The
+migration adds `roles.is_admin`, creates a role named `administrator` with it
+set (a role already named that is reused and given it), gives that role to
+every account that had `users.is_admin`, and drops the column. Existing
+administrators become `administrator` role holders automatically, and nobody
+gains or loses a permission. A role listed on every role keyed screen (the
+role list, the permission grid, AI budgets) now includes `administrator`; its
+AI budget row, for one, is read for administrators like for anyone else.
 
-**What to do:** the tables are created empty. After upgrading, run once
+A change that would leave no active user holding an `is_admin` role is
+refused with its reason: taking the role from the last such user, blocking or
+deleting them, deleting the last such role or unticking the property. If an
+operator is ever locked out, with shell access run
+`trovato user grant-role <username> administrator`. If a role named
+`administrator` already had members who were not administrators, the migration
+leaves it alone and gives the administrators a new role named
+`site administrator` (or that name with a number); grant that role instead,
+found on the role list as the one with the every permission setting.
 
-```
-trovato aggregates rebuild
-```
-
-to index and count the items already stored. Until it has run, tag pages list
-only the items saved since the upgrade. It runs online and can be run again at
-any time. The previous release never reads the tables, so a rollback needs
-nothing; it does not write them either, so after upgrading again, run the
-rebuild again. See [docs/cli-reference.md](docs/cli-reference.md#trovato-aggregates-rebuild).
+**Check before upgrading:** nothing is required. To see who will hold the role (on the release before this one, since the column is gone after):
+`SELECT name FROM users WHERE is_admin AND id <> '00000000-0000-0000-0000-000000000000';`.
+On a hosted network a network role with `is_admin` grants nothing on a site's
+host, exactly as the flag did not; a site's own roles are unchanged and none
+carries the property. A `config export` now writes `is_admin` for each role,
+and a `config import` of a file without it leaves a role an ordinary one.
 
 ## A site's owner administers the site's own group types
 
@@ -68,61 +77,6 @@ outside the page must name the prefixed id (`/about#pb-pricing`); before this ch
 stored differently: the page JSON is unchanged, and the prefix is added when
 the page is drawn.
 
-## Roles have a machine name and a label; this upgrade needs downtime
-
-**Who this affects:** every install. The migration is named
-`20261231003401_incompatible_role_machine_names`, so a binary from before it
-refuses to start on the new schema and the upgrade cannot be rolled over with
-the old and new servers running side by side. Stop the servers, deploy, and
-start them.
-
-**What changed:** a role's name used to be both what people read and what
-everything else found it by. Now each role has a **machine name** (lowercase
-letters, digits and underscores, fixed for good) and a **label** (what people
-read, free to change). Renaming a role, a built in one included, changes only
-the label. The two built in roles are `anonymous` and `authenticated`.
-
-**What the migration does:** it gives every role a machine name made from its
-current name (lowercase, other characters become underscores, a number is added
-when two names would collide, the older role keeping the plain one) and keeps
-the current name as the label. It then rewrites every stored reference that
-used the old name: the site roles a group role is mapped from, the upload
-limits, the AI token budgets, the `rate_limit.<bucket>.<role>` settings and the
-roles a tile is shown to. A network role named like a built in one is merged
-into it when it grants nothing the built in role does not; otherwise it stays
-and gets a suffixed machine name. Nobody gains or loses a permission.
-
-**The AI budget table** had listed a role "authenticated user" and a second,
-invented "authenticated" column. The migration merges the two stored limits
-into one `authenticated` limit, keeping the more generous (`0`, unlimited,
-wins).
-
-**Before you upgrade, find out what changes for you:** list your roles at
-`/admin/people/roles`, or run `trovato config export` and read the `role.*.yml`
-files. The machine name of each role will be its name in lowercase with
-underscores; the migration prints a notice for each one it derives.
-
-**What you must change yourself:**
-
-- Environment variables for per role rate limits are read as written. Rename
-  `TROVATO_RATE_LIMIT_<BUCKET>__ANONYMOUS_USER` to `...__ANONYMOUS` and
-  `...__AUTHENTICATED_USER` to `...__AUTHENTICATED`, and any other role's to its
-  machine name in upper case. The `rate_limit.*` site settings are rewritten for
-  you.
-- `trovato user role-add`, `role-remove` and `trovato import` user files name a
-  role by machine name. A role that was `editor` is still `editor`.
-- Config files: a `role.<id>.yml` now carries `machine_name` and `label`. A
-  file with only `name` still imports, as a label, and the machine name is
-  made from it. A file that names a stored role with a different machine name
-  is refused.
-- A site's role is named by its machine name too: `trovato site role` takes
-  lowercase letters, digits and underscores, so a new role named `Editor` is
-  refused. A site role that already exists keeps working under the machine name
-  the migration gave it (`Editor` became `editor`), and `trovato site role
-  editor ...` adds to it.
-- A plugin that compared the roles of a user to "anonymous user" or
-  "authenticated user" must compare to `anonymous` and `authenticated`.
-
 ## Themes declare their regions
 
 **Who this affects:** sites with a theme of their own that reads
@@ -144,29 +98,6 @@ before then. A theme that overrides `page--front.html` with its own `content`
 block keeps working as before. To find out whether you have tiles that will
 now appear: `SELECT machine_name, region FROM tile WHERE region IN
 ('content_top', 'content_bottom') AND status = 1`.
-
-## Scanning every stored file through a plugin: the `file.scan` slot
-
-**What changed.** Every file the file service stores (an upload on any route, a
-config import, `trovato import`) now passes through the new `file.scan` provider
-slot after metadata stripping and before it is written. One migration adds the
-nullable `file_managed.scan_verdict` and `scan_provider` columns (expand only; a
-rollback leaves them in place). Four settings are new and all optional:
-`SLOT_FILE_SCAN` (`builtin`), `FILE_SCAN_ON_ERROR` (`refuse`),
-`FILE_SCAN_OVERSIZE` (`refuse`) and `FILE_SCAN_MAX_BYTES` (5 MiB).
-
-**Who it affects.** Nobody, unless you choose a provider: with the default the
-built in provider answers clean, nothing is sent anywhere, and a file stored now
-records `clean` by `builtin`. Files stored earlier have neither column set and
-are not rescanned. A site that names a plugin sends it every file it stores when
-the plugin asks for bytes, which is a privacy decision to take first, and the
-defaults are strict: a scanner outage refuses uploads until you set
-`FILE_SCAN_ON_ERROR=accept`.
-
-**What to check first.** Nothing is required. `FILE_SCAN_MAX_BYTES` above the
-most a plugin can be handed (6,242,304 bytes) stops the server at startup,
-naming the most. A chosen plugin that is missing, disabled, does not offer the
-slot or declares the `db` or `mail` host interface stops it too.
 
 ## Upgrading with no downtime, and rolling back
 

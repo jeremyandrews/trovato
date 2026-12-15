@@ -3,8 +3,8 @@
 //!
 //! A scratch database is migrated to the release before it and filled with an
 //! `is_admin` account, a second one, an ordinary account holding a role and one
-//! holding nothing, plus a hosted network with one blog and an account of that
-//! blog. It is then migrated on. Every account's effective permissions must be
+//! holding nothing, plus a hosted network with one site and an account of that
+//! site. It is then migrated on. Every account's effective permissions must be
 //! the same before and after: the two administrators hold the `administrator`
 //! role and the column is gone, everyone else holds exactly what they held. The
 //! table of before and after is printed (`--nocapture`).
@@ -22,9 +22,9 @@ use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
 /// The version of the migration under test.
-const MINE: i64 = 20261231003100;
+const MINE: i64 = 20261231003200;
 const NETWORK: &str = "0193a5a0-0001-7000-8000-000000000001";
-const BLOG: &str = "11111111-0000-7000-8000-0000000000a1";
+const SITE: &str = "11111111-0000-7000-8000-0000000000a1";
 
 fn migrations_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations")
@@ -142,7 +142,7 @@ async fn run(database: &str, existing: Existing) {
     for sql in [
         format!(
             "INSERT INTO tenant (id, name, machine_name, status, created, data) VALUES \
-             ('{BLOG}', 'blog', 'blog', TRUE, 0, '{{}}')"
+             ('{SITE}', 'site', 'site', TRUE, 0, '{{}}')"
         ),
         "INSERT INTO users (id, name, pass, mail, is_admin) VALUES \
          ('aaaaaaaa-0000-7000-8000-000000000001', 'boss', 'x', 'boss@x.test', TRUE), \
@@ -152,8 +152,8 @@ async fn run(database: &str, existing: Existing) {
             .to_string(),
         format!(
             "INSERT INTO users (id, name, pass, mail, is_admin, tenant_id) VALUES \
-             ('aaaaaaaa-0000-7000-8000-000000000005', 'blogger', 'x', 'blogger@x.test', FALSE, '{BLOG}'), \
-             ('aaaaaaaa-0000-7000-8000-000000000006', 'blogadmin', 'x', 'blogadmin@x.test', TRUE, '{BLOG}')"
+             ('aaaaaaaa-0000-7000-8000-000000000005', 'siteger', 'x', 'siteger@x.test', FALSE, '{SITE}'), \
+             ('aaaaaaaa-0000-7000-8000-000000000006', 'siteadmin', 'x', 'siteadmin@x.test', TRUE, '{SITE}')"
         ),
         "INSERT INTO roles (id, name) VALUES ('cccccccc-0000-7000-8000-000000000001', 'editor role')"
             .to_string(),
@@ -292,8 +292,8 @@ async fn run(database: &str, existing: Existing) {
         assert!(equal, "{name}: {was:?} became {now:?}");
     }
 
-    // The network's administrators hold the role; the blog's account holds
-    // nothing it did not, and no network administrator role reaches the blog.
+    // The network's administrators hold the role; the site's account holds
+    // nothing it did not, and no network administrator role reaches the site.
     let holders: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM user_roles ur JOIN roles r ON r.id = ur.role_id \
          WHERE r.is_admin",
@@ -302,27 +302,27 @@ async fn run(database: &str, existing: Existing) {
     .await
     .unwrap();
     assert_eq!(holders, 2, "boss and deputy, and nobody else");
-    let blogger_roles: i64 = sqlx::query_scalar(
+    let siteger_roles: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM user_roles WHERE user_id = 'aaaaaaaa-0000-7000-8000-000000000005'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(blogger_roles, 0, "a blog's account gets no network role");
-    let blogadmin_roles: i64 = sqlx::query_scalar(
+    assert_eq!(siteger_roles, 0, "a site's account gets no network role");
+    let siteadmin_roles: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM user_roles WHERE user_id = 'aaaaaaaa-0000-7000-8000-000000000006'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(
-        blogadmin_roles, 0,
-        "a blog account that carried the flag is given no network role (it is noted)"
+        siteadmin_roles, 0,
+        "a site account that carried the flag is given no network role (it is noted)"
     );
 
     // Running the file again changes nothing: it is idempotent.
     let again = std::fs::read_to_string(
-        migrations_dir().join("20261231003100_incompatible_administrator_role.sql"),
+        migrations_dir().join("20261231003200_incompatible_administrator_role.sql"),
     )
     .unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(again))

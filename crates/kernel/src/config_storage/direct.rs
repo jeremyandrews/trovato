@@ -1576,7 +1576,7 @@ impl DirectConfigStorage {
     async fn load_role(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
         let row = sqlx::query_as::<_, crate::models::Role>(
-            "SELECT id, name, created FROM roles WHERE id = $1 AND tenant_id IS NULL",
+            "SELECT id, name, created, is_admin FROM roles WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(uuid)
         .fetch_optional(&self.pool)
@@ -1591,6 +1591,9 @@ impl DirectConfigStorage {
     /// arrives under the id its file names.
     async fn save_role(&self, role: &crate::models::Role) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        // A role import must not leave the site with no active administrator:
+        // the role that gave them every permission may come back without it.
+        let guard = crate::models::role::AdminGuard::begin(&mut tx).await?;
         // A site's own role is the site's, never a config entity: an import
         // naming its id is refused before anything is written, or the rekey
         // below would move a network role's grants onto the site's role.
@@ -1638,13 +1641,15 @@ impl DirectConfigStorage {
                 .await?;
         }
         sqlx::query(
-            "INSERT INTO roles (id, name, created) VALUES ($1, $2, $3) \
-             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created \
+            "INSERT INTO roles (id, name, created, is_admin) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created, \
+             is_admin = EXCLUDED.is_admin \
              WHERE roles.tenant_id IS NULL",
         )
         .bind(role.id)
         .bind(&role.name)
         .bind(role.created)
+        .bind(role.is_admin)
         .execute(&mut *tx)
         .await
         .context("failed to save role")?;
@@ -1671,6 +1676,7 @@ impl DirectConfigStorage {
                 .execute(&mut *tx)
                 .await?;
         }
+        guard.finish(&mut tx, "importing this role").await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1678,17 +1684,21 @@ impl DirectConfigStorage {
     async fn delete_role(&self, id: &str) -> Result<bool> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
         // A site's own role is the site's, never a config entity.
+        let mut tx = self.pool.begin().await?;
+        let guard = crate::models::role::AdminGuard::begin(&mut tx).await?;
         let r = sqlx::query("DELETE FROM roles WHERE id = $1 AND tenant_id IS NULL")
             .bind(uuid)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .context("failed to delete role")?;
+        guard.finish(&mut tx, "deleting this role").await?;
+        tx.commit().await?;
         Ok(r.rows_affected() > 0)
     }
 
     async fn list_roles(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
         let rows: Vec<crate::models::Role> = sqlx::query_as(
-            "SELECT id, name, created FROM roles WHERE tenant_id IS NULL ORDER BY name",
+            "SELECT id, name, created, is_admin FROM roles WHERE tenant_id IS NULL ORDER BY name",
         )
         .fetch_all(&self.pool)
         .await
