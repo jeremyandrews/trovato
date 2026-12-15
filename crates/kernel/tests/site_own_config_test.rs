@@ -427,6 +427,8 @@ async fn enabled_plugin(app: &TestApp, name: &str) {
 #[test]
 fn a_site_import_stores_its_name_slogan_front_page_and_plugin_settings() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("plugin_status:bg52a_own_config");
+        TURN.hold().await;
         let app = app();
         ensure_item_type(app).await;
         let (admin, _) = network_admin(app).await;
@@ -550,6 +552,8 @@ fn a_site_import_stores_its_name_slogan_front_page_and_plugin_settings() {
 fn a_plugin_variable_follows_the_sites_own_plugin_choice() {
     use trovato_kernel::plugin::site_plugins::{self, SitePolicy};
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("plugin_status:bg52a_own_config");
+        TURN.hold().await;
         let app = app();
         let (admin, _) = network_admin(app).await;
         let (_, one, one_name) = seed_site(app, "bg52a-choice1", admin).await;
@@ -791,6 +795,8 @@ fn each_site_serves_its_own_front_page() {
 #[test]
 fn a_plugin_reads_its_sites_own_settings() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("plugin_status:bg52a_own_config");
+        TURN.hold().await;
         let app = app();
         ensure_item_type(app).await;
         let (admin, _) = network_admin(app).await;
