@@ -577,21 +577,26 @@ The production sequence for `trovato.site`, with sites at
    `www.trovato.rs` go in the `trovato.rs` zone. Add the `trovato.site`
    identity's DKIM records the same way (DNS only).
 
-4. Put the network's image in its ECR repository, by digest. The release
-   workflow publishes the kernel image to `ghcr.io`; copy that image (both
-   architectures, so the arm64 one is in it) and read the digest ECR gave it:
+4. Build the network's image and push it to its ECR repository, by digest.
+   The kernel image ships only the kernel's own plugins; a network's site
+   plugins (`trovato_site`, which gives trovato.rs its front page, docs and
+   news types) come from `deploy/hosted/catalogue.toml`.
+   `build-network-image.sh` builds them with `deploy/hosted/build-catalogue.sh`
+   and layers them on the kernel image at `/app/plugins-extra`, on
+   `PLUGINS_DIR`, for both architectures. Give it the release's kernel image
+   by digest:
 
    ```sh
-   ECR=111122223333.dkr.ecr.eu-south-1.amazonaws.com
-   aws ecr get-login-password --region eu-south-1 | docker login --username AWS --password-stdin "$ECR"
-   docker buildx imagetools create -t "$ECR/trovato/network:release" ghcr.io/jeremyandrews/trovato:TAG
-   aws ecr describe-images --region eu-south-1 --repository-name trovato/network --image-ids imageTag=release --query 'imageDetails[0].imageDigest' --output text
+   docker buildx imagetools inspect ghcr.io/jeremyandrews/trovato:TAG --format '{{json .Manifest.Digest}}'
+   deploy/aws/scripts/build-network-image.sh network ghcr.io/jeremyandrews/trovato@sha256:...
    ```
 
-   (`TAG` is the release to run.) Then make the site with that image:
+   (`TAG` is the release to run.) It prints the image it pushed, by digest; a
+   second run with the same kernel and catalogue prints the same one without
+   building. Then make the site with that image:
 
    ```sh
-   deploy/aws/scripts/add-site.sh network "$ECR/trovato/network@sha256:..."
+   deploy/aws/scripts/add-site.sh network 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/network@sha256:...
    ```
 
    If the certificate is not issued yet it prints the records again and stops;
@@ -623,8 +628,9 @@ The production sequence for `trovato.site`, with sites at
    `deploy/network-site/config`, runs `deploy/hosted/sites/trovato-rs/setup.sh`
    in one server pod, and prints at the end the two commands that set the
    owner's password (typed, not shown) and restart the servers. Run them. It
-   is safe to run again. A plugin the image does not carry (the `trovato_site`
-   plugin, on current kernels) is listed and left out: nothing is built here.
+   is safe to run again. A plugin the image does not carry (an image copied
+   from `ghcr.io` rather than built in step 4 has no `trovato_site`) is listed
+   and left out: nothing is built here.
 
 7. In Cloudflare, point the names at the load balancer from step 4, each a
    proxied CNAME (orange cloud): `trovato.site` and `*.trovato.site` in the
@@ -647,6 +653,10 @@ which needs no AWS at all, is part 3.
 deploy/aws/scripts/deploy.sh trovato-rs 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:...
 git add deploy/aws/sites/trovato-rs/50-deployment.yaml && git commit -m "trovato-rs: deploy ..."
 ```
+
+A hosted network deploys the image `build-network-image.sh` prints for the
+new kernel release (step 4 of A hosted network), not the kernel image itself,
+so its site plugins come along.
 
 `deploy.sh` runs the release's migrations as a Job first; if they fail, the
 running release is untouched. Then it rolls the servers one at a time.
