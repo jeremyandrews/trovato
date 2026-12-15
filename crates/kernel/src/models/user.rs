@@ -190,9 +190,11 @@ impl User {
         self.service_kind.is_some()
     }
 
-    /// Check if this user is active.
+    /// Check if this user is active: unblocked, and a person. A service account
+    /// (`system`, `deleted user`) is never active, so no sign in path accepts it
+    /// even if an administrator unblocks it and sets a password.
     pub fn is_active(&self) -> bool {
-        self.status == 1
+        self.status == 1 && self.service_kind.is_none()
     }
 
     /// The id of `tenant`'s service account of `kind`, creating the pair of

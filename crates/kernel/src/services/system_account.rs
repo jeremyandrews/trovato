@@ -20,8 +20,9 @@ use crate::tap::UserContext;
 /// The permissions the `system` account of `tenant` holds, read from its roles.
 ///
 /// On the network (the default tenant) they are its network roles'; on a blog,
-/// the roles assigned to it on that blog. A network account's roles grant
-/// nothing on a blog, whose own `system` account is the one that acts there.
+/// the blog's own `system` role, which only that blog's `system` account holds.
+/// A network account's roles grant nothing on a blog, whose own `system` account
+/// is the one that acts there.
 async fn grants(conn: &mut sqlx::PgConnection, account: Uuid, tenant: Uuid) -> Result<Vec<String>> {
     sqlx::query_scalar(
         "SELECT rp.permission FROM role_permissions rp \
@@ -30,9 +31,9 @@ async fn grants(conn: &mut sqlx::PgConnection, account: Uuid, tenant: Uuid) -> R
             AND EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND u.tenant_id = $2) \
          UNION \
          SELECT rp.permission FROM role_permissions rp \
-           JOIN user_tenant_role utr ON utr.role_id = rp.role_id \
-          WHERE utr.user_id = $1 AND utr.tenant_id = $2 AND $2 <> $3 \
-            AND EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND u.tenant_id = $2)",
+           JOIN roles r ON r.id = rp.role_id \
+          WHERE r.tenant_id = $2 AND r.local_name = 'system' AND $2 <> $3 \
+            AND EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND u.tenant_id = $2 AND u.service_kind = 'system')",
     )
     .bind(account)
     .bind(tenant)

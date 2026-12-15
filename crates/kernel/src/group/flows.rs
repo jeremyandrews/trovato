@@ -502,7 +502,7 @@ impl GroupService {
     }
 
     fn authenticated(user: &UserContext) -> Result<()> {
-        if user.authenticated && !user.id.is_nil() {
+        if matches!(user.actor(), crate::tap::Actor::User(_)) {
             Ok(())
         } else {
             Err(GroupError::AnonymousMember.into())

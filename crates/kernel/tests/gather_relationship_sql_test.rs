@@ -305,7 +305,7 @@ fn a_private_table_scope_is_in_every_subquery_and_join() {
     println!("private rows, join, anonymous:\n{sql}\n");
     assert_eq!(
         sql,
-        "SELECT \"item\".* FROM \"item\" LEFT JOIN \"test_bookmark\" AS \"bm\" ON \"item\".\"id\" = \"bm\".\"item_id\" AND \"bm\".\"user_id\" = '00000000-0000-0000-0000-000000000000' ORDER BY \"item\".\"id\" ASC LIMIT 21 OFFSET 0"
+        "SELECT \"item\".* FROM \"item\" LEFT JOIN \"test_bookmark\" AS \"bm\" ON \"item\".\"id\" = \"bm\".\"item_id\" AND (FALSE) ORDER BY \"item\".\"id\" ASC LIMIT 21 OFFSET 0"
     );
 }
 

@@ -38,7 +38,10 @@ pub async fn context(state: &AppState) -> Result<UserContext> {
 /// As [`context`].
 pub async fn context_for(state: &AppState, acting_as: Option<&str>) -> Result<UserContext> {
     let Some(name) = acting_as else {
-        return crate::services::system_account::context(state.db()).await;
+        // Fails closed: when the account cannot be loaded (a scope naming no
+        // tenant, say) the command holds no permission, and anything it writes
+        // is refused loudly.
+        return Ok(crate::services::system_account::context_or_unloaded(state.db()).await);
     };
     let user = state
         .users()

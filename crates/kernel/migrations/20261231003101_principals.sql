@@ -43,7 +43,8 @@ CROSS JOIN (VALUES
     ('use editorial transition publish'),
     ('use editorial transition archive'),
     ('use editorial transition archived_draft'),
-    ('use editorial transition archived_published')
+    ('use editorial transition archived_published'),
+    ('use filtered_html')
 ) AS p (permission)
 WHERE r.name = 'system' AND r.tenant_id IS NULL
 ON CONFLICT DO NOTHING;
@@ -73,10 +74,6 @@ BEGIN
         END IF;
     END LOOP;
 
-    INSERT INTO user_tenant (user_id, tenant_id, is_active)
-    SELECT id, tenant, TRUE FROM users WHERE tenant_id = tenant AND service_kind IS NOT NULL
-    ON CONFLICT DO NOTHING;
-
     SELECT id INTO sys_id FROM users WHERE tenant_id = tenant AND service_kind = 'system';
     IF tenant = net THEN
         INSERT INTO user_roles (user_id, role_id)
@@ -92,9 +89,6 @@ BEGIN
         FROM role_permissions rp JOIN roles n ON n.id = rp.role_id
         WHERE n.name = 'system' AND n.tenant_id IS NULL
           AND blog_implicit_role_may_hold(rp.permission)
-        ON CONFLICT DO NOTHING;
-        INSERT INTO user_tenant_role (user_id, tenant_id, role_id)
-        VALUES (sys_id, tenant, blog_role)
         ON CONFLICT DO NOTHING;
     END IF;
 END;
@@ -113,6 +107,12 @@ CREATE OR REPLACE TRIGGER tenant_seed_principals
     FOR EACH ROW EXECUTE FUNCTION tenant_seed_principals();
 
 SELECT seed_principals(id) FROM tenant;
+
+-- The old anonymous account row stays one release, for the previous release's
+-- sake, but it is marked for what it is: a service account that no one signs in
+-- as and that nothing is authored by, found by name and never by its id.
+UPDATE users SET service_kind = 'anonymous'
+WHERE id = '00000000-0000-0000-0000-000000000000' AND service_kind IS NULL;
 
 -- A revision's author may be reattributed to a service account (the deleted
 -- user), or away from the nil id; nothing else about a revision changes.
@@ -196,3 +196,34 @@ BEGIN
     RAISE NOTICE 'BG95 moved: %', (SELECT string_agg(m.what || ' -> ' || m.target || ': ' || m.n::text, ', ') FROM bg95_moved m);
 END;
 $$;
+
+-- The `system` role holds `create <type> content` for every content type, which
+-- no fixed list can name: the item API checks it per type. A type that is made
+-- later is granted by the trigger. A blog's `system` role holds what a blog role
+-- may.
+CREATE OR REPLACE FUNCTION grant_system_create(item_type TEXT) RETURNS VOID
+LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO role_permissions (role_id, permission)
+    SELECT r.id, 'create ' || item_type || ' content'
+    FROM roles r
+    WHERE (r.tenant_id IS NULL AND r.name = 'system')
+       OR (r.tenant_id IS NOT NULL AND r.local_name = 'system'
+           AND blog_implicit_role_may_hold('create ' || item_type || ' content'))
+    ON CONFLICT DO NOTHING;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION item_type_grant_system_create() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM grant_system_create(NEW.type);
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER item_type_grant_system_create
+    AFTER INSERT ON item_type
+    FOR EACH ROW EXECUTE FUNCTION item_type_grant_system_create();
+
+SELECT grant_system_create(type) FROM item_type;

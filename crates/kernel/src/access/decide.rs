@@ -12,8 +12,9 @@
 //! or passes to the next; the first that decides is the answer, and the
 //! [`AccessStep`] in the [`AccessDecision`] names it:
 //!
-//! 1. [`step_bypass`]: the site administrator and the kernel's background
-//!    principal are allowed everything.
+//! 1. [`step_bypass`]: the site administrator is allowed everything. The
+//!    kernel's background principal, the `system` service account, is not: it
+//!    is decided by the steps below like anyone else, from its role's grants.
 //! 2. [`step_stage`]: an item whose stage cannot be found is denied, and an
 //!    item on an Internal stage is denied to the anonymous visitor.
 //! 3. [`step_groups`]: an item a group type governs for the operation is
@@ -431,8 +432,8 @@ pub fn step_published(facts: &AccessFacts) -> Option<AccessDecision> {
 /// drafts by accident.
 ///
 /// A Grant of any operation but `view` to a viewer who is not signed in
-/// counts as Neutral (B378): the anonymous visitor's id is the nil UUID, the
-/// author of every config imported item, so a plugin rule such as "an author
+/// counts as Neutral (B378): a visitor who is not signed in once matched as the
+/// author of every config imported item (both carried the nil id), so a plugin rule such as "an author
 /// may edit their own item" would otherwise hand every visitor write access
 /// to all of them. A site that wants anonymous editing grants a role
 /// permission instead (`edit {type} content` or `edit any content`).
@@ -475,10 +476,9 @@ pub fn step_roles(facts: &AccessFacts) -> AccessDecision {
     if ROLE_GRANTS.iter().filter(|g| !g.own).any(&held) {
         return AccessDecision::allow(AccessStep::RoleAny);
     }
-    // "own" grants apply when the viewer's id is the author's, as stored,
-    // and only to a signed in viewer: the anonymous visitor is nobody's
-    // author, though their nil id matches the author of every config
-    // imported item (B378).
+    // "own" grants apply to a signed in person acting as the stored author, and
+    // to no one else: the anonymous visitor and the system account are nobody's
+    // author, whatever `author_id` a migrated or imported item carries (B378).
     if facts.viewer.is_author(facts.item.author_id) {
         if ROLE_GRANTS.iter().filter(|g| g.own).any(held) {
             return AccessDecision::allow(AccessStep::RoleOwn);

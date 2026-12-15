@@ -948,7 +948,7 @@ async fn get_comment(
     // its author (who has to see what they posted while it waits), an
     // administrator, and a holder of the moderation permission.
     if comment.status != CommentStatus::Published.as_i16() {
-        let is_author = user.authenticated && user.id == comment.author_id;
+        let is_author = user.is_author(comment.author_id);
         if !is_author && !user.can("administer comments") {
             return Err(not_found());
         }

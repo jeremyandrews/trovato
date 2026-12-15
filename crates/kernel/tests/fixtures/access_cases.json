@@ -36,13 +36,13 @@
     }
   },
   {
-    "name": "background_principal_updates",
-    "why": "The background principal bypasses every rule.",
+    "name": "background_principal_bypasses_nothing",
+    "why": "The background principal is decided like anyone else: a missing stage denies it.",
     "facts": {
       "operation": "update",
       "viewer": {
-        "id": "00000000-0000-0000-0000-000000000000",
-        "authenticated": false,
+        "id": "00000000-0000-7000-8000-00000000000a",
+        "authenticated": true,
         "admin": false,
         "background": true,
         "permissions": [],
@@ -70,8 +70,8 @@
       "plugins": []
     },
     "expected": {
-      "allowed": true,
-      "step": "bypass"
+      "allowed": false,
+      "step": "stage_missing"
     }
   },
   {
