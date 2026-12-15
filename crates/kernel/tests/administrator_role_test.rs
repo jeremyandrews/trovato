@@ -411,19 +411,19 @@ async fn an_import_that_would_take_the_last_administrator_role_is_refused() {
 }
 
 /// On a hosted network a network role with `is_admin` grants nothing on a
-/// blog's host (BG56 V5, as `users.is_admin` never did), while a blog's own
-/// role with it grants the blog's permissions on that blog and no network
+/// site's host (BG56 V5, as `users.is_admin` never did), while a site's own
+/// role with it grants the site's permissions on that site and no network
 /// only one.
 #[tokio::test]
-async fn a_network_administrator_role_grants_nothing_on_a_blog_host() {
+async fn a_network_administrator_role_grants_nothing_on_a_site_host() {
     use trovato_kernel::tenant_scope::{Scope, scope};
 
-    let w = world("bg94_blog").await;
+    let w = world("bg94_site").await;
     let network_admin = administrator_role(&w.pool).await;
     let operator = account(&w.pool, Uuid::now_v7(), "operator", 1).await;
     hold(&w.pool, operator.id, network_admin.id).await;
 
-    // Off a blog the operator holds everything.
+    // Off a site the operator holds everything.
     assert!(
         w.permissions
             .user_has_permission(&operator, "administer site")
@@ -431,25 +431,25 @@ async fn a_network_administrator_role_grants_nothing_on_a_blog_host() {
             .unwrap()
     );
 
-    let blog = Uuid::now_v7();
-    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, 'blog', 'blogone')")
-        .bind(blog)
+    let site = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, 'site', 'siteone')")
+        .bind(site)
         .execute(&w.pool)
         .await
-        .expect("the blog");
-    let on_blog = Scope {
-        tenant: blog,
+        .expect("the site");
+    let on_site = Scope {
+        tenant: site,
         network_host: false,
     };
     w.permissions.invalidate_all();
-    scope(on_blog, async {
+    scope(on_site, async {
         for permission in ["administer site", "edit any content", UNDECLARED] {
             assert!(
                 !w.permissions
                     .user_has_permission(&operator, permission)
                     .await
                     .unwrap(),
-                "a network administrator role grants `{permission}` on no blog's host"
+                "a network administrator role grants `{permission}` on no site's host"
             );
         }
         let context = w.permissions.user_context(&operator).await.unwrap();
@@ -458,15 +458,15 @@ async fn a_network_administrator_role_grants_nothing_on_a_blog_host() {
     })
     .await;
 
-    // A blog's own role with the property: everything the blog may hold,
-    // never what no blog role may.
+    // A site's own role with the property: everything the site may hold,
+    // never what no site role may.
     let member = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
-         VALUES ($1, 'blogger', 'x', 'blogger@example.invalid', 1, $2)",
+         VALUES ($1, 'siteger', 'x', 'siteger@example.invalid', 1, $2)",
     )
     .bind(member)
-    .bind(blog)
+    .bind(site)
     .execute(&w.pool)
     .await
     .unwrap();
@@ -474,52 +474,52 @@ async fn a_network_administrator_role_grants_nothing_on_a_blog_host() {
         "INSERT INTO user_tenant (user_id, tenant_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
     )
     .bind(member)
-    .bind(blog)
+    .bind(site)
     .execute(&w.pool)
     .await
     .unwrap();
-    let blog_role = Uuid::now_v7();
+    let site_role = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO roles (id, name, local_name, tenant_id, is_admin) \
          VALUES ($1, $2, 'boss', $3, true)",
     )
-    .bind(blog_role)
-    .bind(format!("boss@{blog}"))
-    .bind(blog)
+    .bind(site_role)
+    .bind(format!("boss@{site}"))
+    .bind(site)
     .execute(&w.pool)
     .await
     .unwrap();
     sqlx::query("INSERT INTO user_tenant_role (user_id, tenant_id, role_id) VALUES ($1, $2, $3)")
         .bind(member)
-        .bind(blog)
-        .bind(blog_role)
+        .bind(site)
+        .bind(site_role)
         .execute(&w.pool)
         .await
         .unwrap();
-    let blogger = User::find_by_id(&w.pool, member).await.unwrap().unwrap();
+    let siteger = User::find_by_id(&w.pool, member).await.unwrap().unwrap();
     w.permissions.invalidate_all();
-    scope(on_blog, async {
+    scope(on_site, async {
         assert!(
             w.permissions
-                .user_has_permission(&blogger, "edit any content")
+                .user_has_permission(&siteger, "edit any content")
                 .await
                 .unwrap(),
-            "the blog's own administrator role grants the blog's permissions"
+            "the site's own administrator role grants the site's permissions"
         );
         assert!(
             !w.permissions
-                .user_has_permission(&blogger, "administer site")
+                .user_has_permission(&siteger, "administer site")
                 .await
                 .unwrap(),
             "and never a network only one"
         );
     })
     .await;
-    // The same role is nothing off its blog.
+    // The same role is nothing off its site.
     w.permissions.invalidate_all();
     assert!(
         !w.permissions
-            .user_has_permission(&blogger, "edit any content")
+            .user_has_permission(&siteger, "edit any content")
             .await
             .unwrap()
     );
@@ -545,26 +545,26 @@ async fn a_config_delete_of_the_last_administrator_role_is_refused() {
     assert!(Role::find_by_id(&w.pool, admin.id).await.unwrap().is_some());
 }
 
-/// A blog's own administrator role is not the network's: the gate the
+/// A site's own administrator role is not the network's: the gate the
 /// network's admin screens use (`require_admin`) does not open for it.
 #[tokio::test]
-async fn a_blog_administrator_is_not_a_network_administrator() {
+async fn a_site_administrator_is_not_a_network_administrator() {
     use trovato_kernel::tenant_scope::{Scope, scope};
 
-    let w = world("bg94_blogadm").await;
-    let blog = Uuid::now_v7();
-    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, 'blog', 'blogtwo')")
-        .bind(blog)
+    let w = world("bg94_siteadm").await;
+    let site = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, 'site', 'sitetwo')")
+        .bind(site)
         .execute(&w.pool)
         .await
         .unwrap();
     let member = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
-         VALUES ($1, 'bloggerb', 'x', 'bloggerb@example.invalid', 1, $2)",
+         VALUES ($1, 'sitegerb', 'x', 'sitegerb@example.invalid', 1, $2)",
     )
     .bind(member)
-    .bind(blog)
+    .bind(site)
     .execute(&w.pool)
     .await
     .unwrap();
@@ -572,7 +572,7 @@ async fn a_blog_administrator_is_not_a_network_administrator() {
         "INSERT INTO user_tenant (user_id, tenant_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
     )
     .bind(member)
-    .bind(blog)
+    .bind(site)
     .execute(&w.pool)
     .await
     .unwrap();
@@ -582,39 +582,39 @@ async fn a_blog_administrator_is_not_a_network_administrator() {
          VALUES ($1, $2, 'boss', $3, true)",
     )
     .bind(role)
-    .bind(format!("boss@{blog}"))
-    .bind(blog)
+    .bind(format!("boss@{site}"))
+    .bind(site)
     .execute(&w.pool)
     .await
     .unwrap();
     sqlx::query("INSERT INTO user_tenant_role (user_id, tenant_id, role_id) VALUES ($1, $2, $3)")
         .bind(member)
-        .bind(blog)
+        .bind(site)
         .bind(role)
         .execute(&w.pool)
         .await
         .unwrap();
-    let blogger = User::find_by_id(&w.pool, member).await.unwrap().unwrap();
-    let on_blog = Scope {
-        tenant: blog,
+    let siteger = User::find_by_id(&w.pool, member).await.unwrap().unwrap();
+    let on_site = Scope {
+        tenant: site,
         network_host: false,
     };
-    scope(on_blog, async {
+    scope(on_site, async {
         assert!(
-            !w.permissions.is_administrator(&blogger).await,
-            "a blog's administrator role does not pass the network's administrator gate"
+            !w.permissions.is_administrator(&siteger).await,
+            "a site's administrator role does not pass the network's administrator gate"
         );
         assert!(
             !w.permissions
-                .user_context(&blogger)
+                .user_context(&siteger)
                 .await
                 .unwrap()
                 .is_network_admin(),
-            "the bypasses that reach across tenants never open for a blog's administrator"
+            "the bypasses that reach across tenants never open for a site's administrator"
         );
         assert!(
             w.permissions
-                .user_has_permission(&blogger, "edit any content")
+                .user_has_permission(&siteger, "edit any content")
                 .await
                 .unwrap()
         );

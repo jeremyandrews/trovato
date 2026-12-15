@@ -11,8 +11,8 @@
 --      new role, `site administrator`, and the old one is left as it was.
 --   3. Every account that carried `users.is_admin` is assigned that role, so
 --      its effective permissions are the same before and after. Only network
---      accounts (the default tenant) are assigned: a blog's account cannot
---      hold a network role (`user_roles_network_account`), and on a blog host
+--      accounts (the default tenant) are assigned: a site's account cannot
+--      hold a network role (`user_roles_network_account`), and on a site host
 --      the flag never granted what a role now would.
 --   4. `users.is_admin` is dropped.
 --
@@ -84,7 +84,7 @@ BEGIN
             SELECT count(*) FROM users WHERE is_admin AND tenant_id <> $1
         $q$ INTO skipped USING network;
         IF skipped > 0 THEN
-            RAISE NOTICE '% blog account(s) carried users.is_admin and are not given a network role', skipped;
+            RAISE NOTICE '% site account(s) carried users.is_admin and are not given a network role', skipped;
         END IF;
         ALTER TABLE users DROP COLUMN is_admin;
     END IF;
