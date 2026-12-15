@@ -642,7 +642,9 @@ async fn render_site(
 
     let viewer = super::helpers::user_context_for(state, user).await;
     let mut context = tera::Context::new();
-    context.insert("site_name", &site.name);
+    // Not `site_name`: that is the main site's name, which every admin
+    // page's title ends with.
+    context.insert("managed_name", &site.name);
     context.insert("machine_name", &site.machine_name);
     context.insert("enabled", &site.status);
     context.insert(

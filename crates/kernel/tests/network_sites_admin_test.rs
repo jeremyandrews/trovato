@@ -1078,6 +1078,62 @@ fn a_failed_site_lookup_is_a_server_error_not_a_missing_site() {
     });
 }
 
+/// The `<title>` of an admin page, between its tags.
+fn title_of(html: &str) -> &str {
+    let start = html.find("<title>").expect("a title") + "<title>".len();
+    let end = start + html[start..].find("</title>").expect("a closed title");
+    &html[start..end]
+}
+
+/// A hosted site's screen is headed with that site's name, and its title
+/// still ends with the main site's name, as on every other admin page.
+#[test]
+fn a_site_screen_title_ends_with_the_main_site_name() {
+    run_test(async {
+        let app = host_app();
+        let admin = account(app, "admin", true).await;
+        let owner = account(app, "owner", false).await;
+        let (machine, _) = seed_site(app, "bg69-title", owner.id).await;
+        let cookies = login_as(app, NETWORK_HOST, &admin.name).await;
+
+        let (status, list) = get(app, NETWORK_HOST, &cookies, "/admin/network/sites").await;
+        assert_eq!(status, StatusCode::OK);
+        let main_site = title_of(&list)
+            .rsplit(", ")
+            .next()
+            .expect("the list's title names the main site")
+            .to_string();
+        assert_ne!(main_site, "bg69-title", "premise: two different names");
+
+        let (status, page) = get(
+            app,
+            NETWORK_HOST,
+            &cookies,
+            &format!("/admin/network/sites/{machine}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            page.contains("<h1") && page.contains(">bg69-title</h1>"),
+            "the heading names the managed site"
+        );
+        let title = title_of(&page);
+        assert!(
+            title.starts_with("bg69-title, "),
+            "the title leads with the heading: {title}"
+        );
+        assert!(
+            title.ends_with(&format!(", {main_site}")),
+            "the title ends with the main site's name {main_site:?}: {title}"
+        );
+        assert_eq!(
+            title.matches("bg69-title").count(),
+            1,
+            "the managed site's name is in the title once: {title}"
+        );
+    });
+}
+
 /// Removing a domain and making it primary take one lock on the site: a
 /// removal waiting on a promotion of the same domain is refused once the
 /// promotion commits, and a promotion waiting on the removal of its domain

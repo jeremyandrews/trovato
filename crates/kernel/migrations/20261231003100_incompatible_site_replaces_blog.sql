@@ -432,10 +432,26 @@ BEGIN
 END;
 $function$;
 
--- Permission names that named a site a blog.
-UPDATE role_permissions SET permission = 'administer site gathers' WHERE permission = 'administer blog gathers';
-UPDATE role_permissions SET permission = 'administer site item types' WHERE permission = 'administer blog item types';
-UPDATE role_permissions SET permission = 'administer site members' WHERE permission = 'administer blog members';
-UPDATE role_permissions SET permission = 'administer site plugins' WHERE permission = 'administer blog plugins';
-UPDATE role_permissions SET permission = 'administer site text formats' WHERE permission = 'administer blog text formats';
-UPDATE role_permissions SET permission = 'view own site mail' WHERE permission = 'view own blog mail';
+-- Permission names that named a site a blog. A role may hold both names (a
+-- grant of the new name was accepted as an unknown permission before), so
+-- each grant is copied to the new name, keeping one where both exist, and
+-- then the old name is removed.
+CREATE TEMPORARY TABLE site_permission_rename (
+    old_name VARCHAR(255) PRIMARY KEY,
+    new_name VARCHAR(255) NOT NULL
+) ON COMMIT DROP;
+INSERT INTO site_permission_rename (old_name, new_name) VALUES
+    ('administer blog gathers', 'administer site gathers'),
+    ('administer blog item types', 'administer site item types'),
+    ('administer blog members', 'administer site members'),
+    ('administer blog plugins', 'administer site plugins'),
+    ('administer blog text formats', 'administer site text formats'),
+    ('view own blog mail', 'view own site mail');
+INSERT INTO role_permissions (role_id, permission)
+SELECT rp.role_id, r.new_name
+FROM role_permissions rp
+JOIN site_permission_rename r ON r.old_name = rp.permission
+ON CONFLICT DO NOTHING;
+DELETE FROM role_permissions rp
+USING site_permission_rename r
+WHERE rp.permission = r.old_name;

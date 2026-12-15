@@ -1298,3 +1298,114 @@ fn a_site_role_holds_the_derived_permissions_of_a_content_type() {
         );
     });
 }
+
+/// A site role is never given a site permission under the name it had
+/// before a hosted site was called a site: the role command refuses it,
+/// names the current name, and stores neither the role nor any grant.
+#[test]
+fn a_site_role_refuses_a_site_permission_by_its_old_name() {
+    run_test(async {
+        let app = host_app();
+        let owner = account(app, "owner").await;
+        let (_host, one, machine) = seed_site(app, "bg69-old-perm", owner.id).await;
+        for current in trovato_kernel::models::role::RENAMED_SITE_PERMISSIONS {
+            let old = current.replacen("site", "blog", 1);
+            let err = site_roles::add_role(&app.db, &machine, "editor", &[old.as_str()])
+                .await
+                .expect_err("the old name was accepted");
+            assert!(err.to_string().contains(current), "{err}");
+            let err = site_roles::add_role(&app.db, &machine, ANONYMOUS, &[old.as_str()])
+                .await
+                .expect_err("the old name was accepted on an existing role");
+            assert!(err.to_string().contains(current), "{err}");
+            let stored: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM role_permissions rp JOIN roles r ON r.id = rp.role_id \
+                 WHERE r.tenant_id = $1 AND rp.permission = $2",
+            )
+            .bind(one)
+            .bind(&old)
+            .fetch_one(&app.db)
+            .await
+            .expect("count the old name's grants");
+            assert_eq!(stored, 0, "{old:?} was stored");
+        }
+        assert_eq!(
+            site_role_grants(app, one, "editor").await,
+            None,
+            "the role was made"
+        );
+        assert!(
+            site_roles::add_role(&app.db, &machine, "editor", &["administer site plugins"])
+                .await
+                .is_ok(),
+            "the current name is accepted"
+        );
+    });
+}
+
+/// The permission rename of the BG69 migration, run on a role holding both
+/// the old and the new name of a permission and on one holding only the old
+/// name, leaves each role the new name once and no old name, where updating
+/// each grant in place would break the role's primary key and stop the
+/// upgrade. Run in a transaction that is rolled back.
+#[test]
+fn the_permission_rename_keeps_one_grant_where_a_role_held_both_names() {
+    run_test(async {
+        let app = host_app();
+        let migration =
+            std::fs::read_to_string(common::project_root().join(
+                "crates/kernel/migrations/20261231003100_incompatible_site_replaces_blog.sql",
+            ))
+            .expect("read the BG69 migration");
+        let start = migration
+            .find("-- Permission names that named a site a blog.")
+            .expect("the migration's permission rename");
+        let rename = &migration[start..];
+
+        let mut tx = app.db.begin().await.expect("begin");
+        let (both, old_only) = (Uuid::now_v7(), Uuid::now_v7());
+        for (id, label) in [(both, "both"), (old_only, "old")] {
+            sqlx::query("INSERT INTO roles (id, name) VALUES ($1, $2)")
+                .bind(id)
+                .bind(format!("bg69-rename-{label}-{id}"))
+                .execute(&mut *tx)
+                .await
+                .expect("insert a role");
+        }
+        for current in trovato_kernel::models::role::RENAMED_SITE_PERMISSIONS {
+            let old = current.replacen("site", "blog", 1);
+            for (role, permission) in [(both, old.as_str()), (both, current), (old_only, &old)] {
+                sqlx::query("INSERT INTO role_permissions (role_id, permission) VALUES ($1, $2)")
+                    .bind(role)
+                    .bind(permission)
+                    .execute(&mut *tx)
+                    .await
+                    .expect("grant");
+            }
+        }
+        sqlx::raw_sql(sqlx::AssertSqlSafe(rename.to_string()))
+            .execute(&mut *tx)
+            .await
+            .expect("the rename runs where a role holds both names");
+        let expected: BTreeSet<String> = trovato_kernel::models::role::RENAMED_SITE_PERMISSIONS
+            .iter()
+            .map(|p| (*p).to_string())
+            .collect();
+        for role in [both, old_only] {
+            let held: Vec<String> = sqlx::query_scalar(
+                "SELECT permission FROM role_permissions WHERE role_id = $1 ORDER BY permission",
+            )
+            .bind(role)
+            .fetch_all(&mut *tx)
+            .await
+            .expect("read the grants");
+            assert_eq!(
+                held.len(),
+                expected.len(),
+                "one grant per permission: {held:?}"
+            );
+            assert_eq!(held.into_iter().collect::<BTreeSet<_>>(), expected);
+        }
+        tx.rollback().await.expect("roll back");
+    });
+}

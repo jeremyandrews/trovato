@@ -277,6 +277,28 @@ pub const SITE_USABLE_FORMAT_PERMISSIONS: &[&str] = &[
     "use page builder",
 ];
 
+/// The site permissions that had another name before a hosted site was called
+/// a site (migration `20261231003100`), by their current names. The old name
+/// is the current one with the word `site` replaced.
+pub const RENAMED_SITE_PERMISSIONS: &[&str] = &[
+    "administer site gathers",
+    "administer site item types",
+    "administer site members",
+    "administer site plugins",
+    "administer site text formats",
+    "view own site mail",
+];
+
+/// The current name of `permission` when it is the old name of one of
+/// [`RENAMED_SITE_PERMISSIONS`]: no grant may be stored under an old name,
+/// which nothing checks.
+pub fn renamed_site_permission(permission: &str) -> Option<&'static str> {
+    RENAMED_SITE_PERMISSIONS
+        .iter()
+        .copied()
+        .find(|current| current.replacen("site", "blog", 1) == permission)
+}
+
 /// Whether `permission` is one no site role holds
 /// ([`NETWORK_ONLY_PERMISSIONS`], or a `use ...` permission outside
 /// [`SITE_USABLE_FORMAT_PERMISSIONS`] that is not one of the editorial

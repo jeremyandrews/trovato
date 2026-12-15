@@ -190,6 +190,18 @@ pub async fn find_site(pool: &PgPool, machine_name: &str) -> Result<Tenant> {
     Ok(tenant)
 }
 
+/// Refuse every permission in `permissions` named as a site permission was
+/// before it was renamed, naming its current name: a grant stored under the
+/// old name would be accepted and never checked.
+fn refuse_renamed(permissions: &[&str]) -> Result<()> {
+    for p in permissions {
+        if let Some(current) = crate::models::role::renamed_site_permission(p) {
+            bail!("{p:?} is now {current:?}");
+        }
+    }
+    Ok(())
+}
+
 /// Create `name` on `tenant` holding `permissions`, on `conn`. Returns the
 /// role's id. Used by site creation (in its transaction) and [`add_role`].
 pub async fn create_role_in(
@@ -200,6 +212,7 @@ pub async fn create_role_in(
 ) -> Result<Uuid> {
     validate_role_name(name)?;
     refuse_network_only(tenant, permissions)?;
+    refuse_renamed(permissions)?;
     // An existing row of the storage name is this site's role only when it
     // belongs to this site: a network role that happens to hold the name is
     // never updated, so it can never be given the site role's permissions.
@@ -489,37 +502,72 @@ pub(crate) const SITE_RENAME_MIGRATION: &str =
     include_str!("../../migrations/20261231003100_incompatible_site_replaces_blog.sql");
 
 /// `sql` (an applied migration's text) with every permission name the BG69
-/// migration renames written as that migration leaves it, so a test can
-/// compare what an older migration granted with what the code grants today.
-///
-/// # Panics
-///
-/// If the BG69 migration renames no permission.
+/// migration renames ([`crate::models::role::RENAMED_SITE_PERMISSIONS`])
+/// written as that migration leaves it, so a test can compare what an older
+/// migration granted with what the code grants today. Whether the migration
+/// renames exactly these is checked by
+/// `the_rename_migration_renames_every_renamed_site_permission`, and what it
+/// leaves in the database by `site_implicit_roles_test`.
 #[cfg(test)]
 pub(crate) fn with_site_permission_names(sql: &str) -> String {
     let mut out = sql.to_string();
-    let mut renamed = 0;
-    for line in SITE_RENAME_MIGRATION.lines() {
-        let Some(rest) = line.strip_prefix("UPDATE role_permissions SET permission = '") else {
-            continue;
-        };
-        let Some((new, rest)) = rest.split_once("' WHERE permission = '") else {
-            continue;
-        };
-        let Some(old) = rest.strip_suffix("';") else {
-            continue;
-        };
-        out = out.replace(&format!("'{old}'"), &format!("'{new}'"));
-        renamed += 1;
+    for current in crate::models::role::RENAMED_SITE_PERMISSIONS {
+        if let Some(old) = old_permission_name(current) {
+            out = out.replace(&format!("'{old}'"), &format!("'{current}'"));
+        }
     }
-    assert!(renamed > 0, "the BG69 migration renames no permission");
     out
+}
+
+/// The name `current` had before the BG69 migration: the inverse of
+/// [`crate::models::role::renamed_site_permission`].
+#[cfg(test)]
+fn old_permission_name(current: &str) -> Option<String> {
+    let old = current.replacen("site", "blog", 1);
+    (crate::models::role::renamed_site_permission(&old) == Some(current)).then_some(old)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The BG69 migration renames exactly the permissions the code knows as
+    /// renamed, each to its current name, which is a kernel permission.
+    #[test]
+    fn the_rename_migration_renames_every_renamed_site_permission() {
+        use crate::models::role::{KERNEL_PERMISSIONS, RENAMED_SITE_PERMISSIONS};
+        let pairs: Vec<&str> = SITE_RENAME_MIGRATION
+            .lines()
+            .map(str::trim)
+            // A pair of the rename's table, not the implicit roles' list.
+            .filter(|l| l.starts_with("('") && l.contains("', '") && !l.contains("::uuid"))
+            .collect();
+        assert_eq!(pairs.len(), RENAMED_SITE_PERMISSIONS.len(), "{pairs:?}");
+        for current in RENAMED_SITE_PERMISSIONS {
+            assert!(KERNEL_PERMISSIONS.contains(current), "{current}");
+            let old = old_permission_name(current).expect("an old name");
+            assert!(
+                pairs
+                    .iter()
+                    .any(|l| l.starts_with(&format!("('{old}', '{current}')"))),
+                "the migration renames {old:?} to {current:?}"
+            );
+        }
+    }
+
+    /// An old permission name is refused with its new name, and nothing
+    /// else is.
+    #[test]
+    fn an_old_site_permission_name_is_refused_with_its_new_name() {
+        for current in crate::models::role::RENAMED_SITE_PERMISSIONS {
+            let old = old_permission_name(current).expect("an old name");
+            let err = refuse_renamed(&[old.as_str()]).expect_err("the old name was accepted");
+            assert!(err.to_string().contains(current), "{err}");
+            assert!(refuse_renamed(&[current]).is_ok(), "{current}");
+        }
+        assert!(refuse_renamed(&["create blog content", "access content"]).is_ok());
+    }
 
     #[test]
     fn no_seeded_role_holds_a_network_only_permission() {

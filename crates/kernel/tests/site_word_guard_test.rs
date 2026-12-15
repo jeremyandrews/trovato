@@ -68,8 +68,9 @@ const KEPT: &[(&str, &str)] = &[
         "the blog content type's teaser and its CSS class",
     ),
     (
-        r#"["'`]blog["'`]"#,
-        "the blog content type's machine name, quoted",
+        r#"(?-i:["'`]blog["'`])"#,
+        "the blog content type's machine name, quoted (lower case: a quoted \
+         \"Blog\" is a label)",
     ),
     (
         r#"/blog([/"'`\s)?#.,;:\]>|\\*]|$)"#,
@@ -84,7 +85,11 @@ const KEPT: &[(&str, &str)] = &[
         "the blog content type itself",
     ),
     (r"blog(ger|gers|ging)", "third party words about blogging"),
-    (r"https?://[^\s)>\]]*", "third party URLs"),
+    (
+        r"https?://[^\s)>\]]*",
+        "third party URLs (one with an `/admin` path is checked: it is this \
+         install's own screen)",
+    ),
     (
         r"item_type\.blog",
         "the blog content type's config file name",
@@ -165,6 +170,21 @@ const KEPT_FILES: &[(&str, &str)] = &[
 /// the line, and why. An entry that matches no line fails, so the list never
 /// outlives the text it allows.
 const KEPT_LINES: &[(&str, &str, &str)] = &[
+    (
+        "docs/api-reference.md",
+        "\"label\": \"Blog\",",
+        "the label of the blog content type's listing gather, blog_listing",
+    ),
+    (
+        "docs/plugin-development.md",
+        "\"title\": \"Blog\",",
+        "the title of the blog content type's /blog/feed.xml feed",
+    ),
+    (
+        "crates/kernel/src/models/role.rs",
+        "current.replacen(\"site\", \"blog\", 1)",
+        "refuses a site permission by its old name, naming its new one",
+    ),
     (
         "crates/kernel/src/plugin/info_parser.rs",
         "&[(\"blog_tables\", \"site_tables\")]",
@@ -249,11 +269,24 @@ fn kept() -> Vec<Regex> {
         .collect()
 }
 
-/// Whether a line still says "blog" once the kept uses are blanked.
+/// Whether a line still says "blog" once the kept uses are blanked. A
+/// match reaching into an `/admin` path is never blanked: an admin screen's
+/// address is this install's own, whatever host a URL gives it.
 fn says_blog(kept: &[Regex], line: &str) -> bool {
+    if !line.to_ascii_lowercase().contains("blog") {
+        return false;
+    }
     let mut rest = line.to_string();
     for re in kept {
-        rest = re.replace_all(&rest, " ").into_owned();
+        if let std::borrow::Cow::Owned(blanked) = re.replace_all(&rest, |c: &regex::Captures| {
+            if c[0].contains("/admin") {
+                c[0].to_string()
+            } else {
+                " ".to_string()
+            }
+        }) {
+            rest = blanked;
+        }
     }
     rest.to_ascii_lowercase().contains("blog")
 }
@@ -486,6 +519,71 @@ fn manifest_keys_never_say_blog() {
     fail_on("the plugin manifest keys", &found);
 }
 
+/// A SQL function definition: its name, then its body between `$$`.
+fn function_definition() -> Regex {
+    Regex::new(r"(?is)CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([a-z0-9_.]+)\s*\(.*?\$\$(.*?)\$\$")
+        .expect("function pattern")
+}
+
+/// Part 4, continued: the database functions the in-tree plugins install.
+/// An applied plugin migration keeps its text, so a function it defined is
+/// checked as the plugin's migrations leave it: its last definition, in the
+/// manifest's order.
+#[test]
+fn the_functions_plugins_install_never_say_blog() {
+    let kept = kept();
+    let function = function_definition();
+    let mut found = Vec::new();
+    for rel in files_under("plugins", &[".info.toml"]) {
+        if rel.starts_with("plugins/trovato_blog/") {
+            continue;
+        }
+        let manifest: toml::Table = fs::read_to_string(root().join(&rel))
+            .expect("read manifest")
+            .parse()
+            .expect("parse manifest");
+        let Some(files) = manifest
+            .get("migrations")
+            .and_then(|m| m.get("files"))
+            .and_then(|f| f.as_array())
+        else {
+            continue;
+        };
+        let dir = Path::new(&rel).parent().expect("the plugin's directory");
+        let mut installed: std::collections::BTreeMap<String, (String, String)> =
+            std::collections::BTreeMap::new();
+        for file in files.iter().filter_map(|f| f.as_str()) {
+            let path = dir.join(file);
+            let sql = fs::read_to_string(root().join(&path)).expect("read plugin migration");
+            for c in function.captures_iter(&sql) {
+                installed.insert(
+                    c[1].to_ascii_lowercase(),
+                    (path.display().to_string(), c[2].to_string()),
+                );
+            }
+        }
+        for (name, (file, body)) in installed {
+            for line in body.lines().filter(|l| says_blog(&kept, l)) {
+                found.push(format!("{file}: {name}: {}", line.trim()));
+            }
+        }
+    }
+    fail_on("the functions the plugins install", &found);
+}
+
+/// The installed-function check reads a function's last definition.
+#[test]
+fn a_later_definition_replaces_a_function_that_said_blog() {
+    let function = function_definition();
+    let sql = "CREATE OR REPLACE FUNCTION f() RETURNS trigger AS $$\nDECLARE blog UUID;\n$$;\n\
+               CREATE OR REPLACE FUNCTION f() RETURNS trigger AS $$\nDECLARE site UUID;\n$$;";
+    let last = function.captures_iter(sql).last().expect("a definition");
+    assert_eq!(&last[1], "f");
+    assert!(!says_blog(&kept(), &last[2]));
+    let first = function.captures_iter(sql).next().expect("a definition");
+    assert!(says_blog(&kept(), &first[2]));
+}
+
 /// Part 5: The documentation.
 #[test]
 fn the_docs_never_call_a_site_a_blog() {
@@ -599,6 +697,8 @@ fn the_kept_patterns_keep_only_what_they_name() {
         "type = 'blog'",
         "/blog/feed",
         "create blog content",
+        "https://bearblog.dev/blog/",
+        "https://example.com/admin/structure/types/blog",
     ] {
         assert!(!says_blog(&kept, kept_line), "{kept_line} should be kept");
     }
@@ -611,6 +711,10 @@ fn the_kept_patterns_keep_only_what_they_name() {
         "BlogPolicy",
         "--blog",
         "the blog's owner",
+        r#"{{ t(s="Blog") }}"#,
+        r#"msgid "Blog""#,
+        "https://example.com/admin/network/blogs",
+        "see <https://mysite.example/admin/network/blogs/alpha>",
     ] {
         assert!(says_blog(&kept, site_line), "{site_line} should be refused");
     }

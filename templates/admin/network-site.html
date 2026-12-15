@@ -3,10 +3,10 @@
 {#- One site of the network (routes::admin_network): its state, domains,
     members and the plugins it may be given. Every row button belongs to the
     one actions form (actions_form_id) and posts to its own address. Context:
-    site_name, machine_name, enabled, domains, members, plugins, site_path,
+    managed_name, machine_name, enabled, domains, members, plugins, site_path,
     domain_form, member_form, actions_form, actions_form_id. -#}
 
-{% block page_title %}{{ site_name }}{% endblock page_title %}
+{% block page_title %}{{ managed_name }}{% endblock page_title %}
 {% block page_intro %}<p class="page-intro">{{ t(s="Machine name: {machine_name}. Every change here applies at once, with no restart.", machine_name=machine_name) }}</p>{% endblock page_intro %}
 
 {% block content %}

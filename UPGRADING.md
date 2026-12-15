@@ -28,12 +28,17 @@ the old names:
 - The permissions `administer blog gathers`, `administer blog item types`,
   `administer blog members`, `administer blog plugins`, `administer blog
   text formats` and `view own blog mail` are `administer site ...` and
-  `view own site mail`; the upgrade renames every grant.
+  `view own site mail`; the upgrade renames every grant (a role that held
+  both names keeps one), and `trovato site role add` refuses an old name,
+  naming the new one.
 - The tables `blog_item_type`, `blog_text_format` and `plugin_blog_policy`
   are `site_item_type`, `site_text_format` and `plugin_site_policy`, with
   their indexes, constraints, triggers and functions; the plugin policy
   `blog_choice` is `site_choice`, and a plugin turned on by a site is
-  recorded as set by `site`.
+  recorded as set by `site`. The plugins `trovato_book`,
+  `trovato_content_translation`, `trovato_doc_ingest` and
+  `trovato_content_locking` each add a migration that re-creates their
+  tenant trigger function with its variable renamed; it behaves as before.
 - `MAIL_BLOG_DAILY_LIMIT`, `MAIL_BLOG_HOURLY_LIMIT`,
   `MAIL_BLOG_TRANSACTIONAL_HOURLY_LIMIT` and `QUEUE_BLOG_CONCURRENCY_CAP`
   are `MAIL_SITE_...` and `QUEUE_SITE_CONCURRENCY_CAP`. An old variable is
@@ -149,8 +154,10 @@ sites: give it to each site's role as well.
 
 **Plugins on the main site.** A plugin whose policy is `site_choice` or
 `operator_assigned` no longer runs on the main site unless it is enabled
-for it. **To find out before upgrading** which plugins
-that is:
+for it. **To find out which plugins that is**, run this after `trovato
+migrate` and before you start the new release (the upgrade stops the
+previous one anyway; see the first section). The table and the command
+have these names only once the migration has run:
 
 ```sql
 SELECT plugin, policy FROM plugin_site_policy
