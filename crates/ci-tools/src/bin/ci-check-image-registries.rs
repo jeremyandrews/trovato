@@ -10,7 +10,7 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let root = trovato_ci_tools::image_registries::repo_root();
+    let root = trovato_ci_tools::paths::repo_root();
     let code = trovato_ci_tools::image_registries::run(
         &args,
         &root,

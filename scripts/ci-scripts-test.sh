@@ -2150,13 +2150,14 @@ temp_case "temp guard: a variable named temp_dir passes" 0 'let p = temp_dir.joi
 
 # ── ci-check-image-registries (B575g, in Rust since B575u) ──────────────────
 # The cases are also the crate's unit tests (crates/ci-tools); here they run
-# through the binary, end to end. Built once, then run directly.
+# through the binary, end to end. Through `cargo run`, so each case runs what
+# this tree builds wherever Cargo is configured to put it; the first call
+# builds it.
 
-cargo build --locked --quiet --manifest-path "$ROOT/Cargo.toml" -p trovato-ci-tools --bin ci-check-image-registries
-REG_BIN="${CARGO_TARGET_DIR:-$ROOT/target}/debug/ci-check-image-registries"
-reg() { printf '%s\n' "$1" > "$WORK/reg.yml"; "$REG_BIN" "$WORK/reg.yml"; }
-expect "registries: the repository passes" 0 "$REG_BIN"
-expect "registries: a missing file fails" 1 "$REG_BIN" "$WORK/no-such-file.yml"
+reg_bin() { cargo run --locked --quiet --manifest-path "$ROOT/Cargo.toml" -p trovato-ci-tools --bin ci-check-image-registries -- "$@"; }
+reg() { printf '%s\n' "$1" > "$WORK/reg.yml"; reg_bin "$WORK/reg.yml"; }
+expect "registries: the repository passes" 0 reg_bin
+expect "registries: a missing file fails" 1 reg_bin "$WORK/no-such-file.yml"
 expect "registries: a bare official image fails" 1 reg '        image: postgres:16'
 expect "registries: a quoted one fails" 1 reg '        image: "redis:7"'
 expect "registries: a tagless one fails" 1 reg '        image: redis'

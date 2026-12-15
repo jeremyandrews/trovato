@@ -78,8 +78,8 @@ jobs:
       # and scripts/ci-scripts-test.sh runs its cases through the binary.
       - name: No Docker Hub images
         run: cargo run --locked --quiet -p trovato-ci-tools --bin ci-check-image-registries
-      # No new Python: load bearing code is Rust, so a clean build is
-      # evidence it works (B575u). The files from before the rule are on the
+      # No new Python: new code is Rust, whose compiler checks it before it
+      # runs (B575u). The files from before the rule are on the
       # check's allowlist, each with its reason.
       - name: No new Python files
         run: cargo run --locked --quiet -p trovato-ci-tools --bin ci-check-no-new-python

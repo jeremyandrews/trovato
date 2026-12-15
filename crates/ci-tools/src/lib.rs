@@ -1,5 +1,6 @@
-//! Repository checks that CI and the local gate run, written in Rust so a
-//! clean build is evidence they work.
+//! Repository checks that CI and the local gate run, written in Rust: new
+//! checks and tools go here rather than into a script, so the compiler checks
+//! their types before they run.
 //!
 //! Each check is a binary of this crate, run from the repository root as
 //! `cargo run --locked --quiet -p trovato-ci-tools --bin <name> -- [ARGS]`:
@@ -16,3 +17,28 @@ pub mod image_registries;
 pub mod no_new_python;
 pub mod paths;
 pub mod pystr;
+
+/// A GitHub Actions error annotation for `message`, escaped as the runner
+/// reads workflow command data (`%`, carriage return and newline), so a file
+/// name holding a newline cannot start a workflow command of its own.
+pub fn error_line(message: &str) -> String {
+    let escaped = message
+        .replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A");
+    format!("::error::{escaped}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_annotation_cannot_start_another_command() {
+        assert_eq!(
+            error_line("a\n::warning::b.py: 100% new\r"),
+            "::error::a%0A::warning::b.py: 100%25 new%0D"
+        );
+        assert_eq!(error_line("reg.yml:1: x"), "::error::reg.yml:1: x");
+    }
+}

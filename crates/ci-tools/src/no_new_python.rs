@@ -1,7 +1,7 @@
 //! No new Python (B575u).
 //!
-//! Load bearing code is written in a compiled, typed language, so a clean
-//! build is evidence it works. The repository's Python files from before this
+//! New code is written in a compiled, typed language, whose compiler checks
+//! it before it runs. The repository's Python files from before this
 //! rule are on [`ALLOWED_PYTHON`], each with its reason; any other tracked
 //! `*.py` file fails the check. An entry whose file is no longer tracked fails
 //! it too, so the list only ever shrinks to what is still there.
@@ -108,7 +108,7 @@ pub fn run(
     let text = String::from_utf8_lossy(&stdout);
     let found = findings(text.split('\0').filter(|p| !p.is_empty()));
     for f in &found {
-        writeln!(out, "::error::{f}")?;
+        writeln!(out, "{}", crate::error_line(f))?;
     }
     if !found.is_empty() {
         writeln!(out, "{ADVICE}")?;

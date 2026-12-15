@@ -34,6 +34,7 @@
 //! the Python script this replaces, line for line.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -203,13 +204,17 @@ static IMAGE_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
 });
 static REF_CHARS: LazyLock<Regex> = LazyLock::new(|| re(r"[:/@]"));
 /// Docker Hub text. Python wrote it with a lookbehind, `(?<![\w./-])`, which
-/// `regex` lacks; [`hub_text`] applies it by hand.
+/// `regex` lacks. Here the pattern consumes that character instead,
+/// `(?:^|[^\w./-])`, and group 1 is the text. The matches are the same: a
+/// match ends only before a character that cannot start one, so no character
+/// is ever needed both as the end of one match and as the one before the
+/// next. Checking the character before each candidate after matching it would
+/// rescan the rest of the line once per rejected candidate.
 static HUB_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?:(?:index\.|registry-1\.|registry\.hub\.)?docker\.(?:io|com)/[\w./:@-]+|library/[a-z0-9][\w./:@-]*)",
+        r"(?:^|[^\w./-])((?:(?:index\.|registry-1\.|registry\.hub\.)?docker\.(?:io|com)/[\w./:@-]+|library/[a-z0-9][\w./:@-]*))",
     )
 });
-static HUB_TEXT_BEFORE: LazyLock<Regex> = LazyLock::new(|| re(r"^[\w./-]$"));
 static BUILD_PUSH: LazyLock<Regex> =
     LazyLock::new(|| re(r#"\buses:\s*['"]?docker/build-push-action@"#));
 static BASE_REGISTRY: LazyLock<Regex> = LazyLock::new(|| re(r#"BASE_REGISTRY=([^\s'"]+)"#));
@@ -345,25 +350,11 @@ fn command_image(line: &Twin) -> Option<String> {
 /// Every Docker Hub text match on the line: [`HUB_TEXT`] where the character
 /// before it is not a word character, `.`, `/` or `-`.
 fn hub_text(line: &Twin) -> Vec<Twin> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while let Some(m) = HUB_TEXT.find_at(&line.s, pos) {
-        let before = line.s[..m.start()].chars().next_back();
-        let ok = before.is_none_or(|c| {
-            let mut buf = [0u8; 4];
-            !HUB_TEXT_BEFORE.is_match(c.encode_utf8(&mut buf))
-        });
-        if ok {
-            out.push(line.slice(m.range()));
-            pos = m.end();
-        } else {
-            pos = m.start() + line.s[m.start()..].chars().next().map_or(1, char::len_utf8);
-        }
-        if pos > line.s.len() {
-            break;
-        }
-    }
-    out
+    HUB_TEXT
+        .captures_iter(&line.s)
+        .filter_map(|c| c.get(1))
+        .map(|m| line.slice(m.range()))
+        .collect()
 }
 
 /// What one file holds.
@@ -552,11 +543,29 @@ fn check_buildx_builder(text: &str, rel: &str) -> Vec<String> {
     problems
 }
 
-/// The repository root: two levels above this crate.
-pub fn repo_root() -> PathBuf {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest.parent().and_then(Path::parent).unwrap_or(manifest);
-    crate::paths::resolve(root)
+/// The name `prefix*.y*ml` matches (`fnmatch`, case sensitive).
+fn is_yml(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|rest| {
+        rest.ends_with("ml") && rest.find(".y").is_some_and(|i| i + 2 <= rest.len() - 2)
+    })
+}
+
+/// A file name under `scripts/` that is checked: a `.sh`, `.py` or `.bash`
+/// script that is not a test. Test scripts feed the checks made up workflows
+/// and Dockerfiles; they pull nothing. A name that is not UTF-8 is matched on
+/// its UTF-8 parts, as Python matched it through its surrogate escapes.
+fn is_checked_script(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    let (stem, suffix) = crate::paths::stem_suffix(&name);
+    matches!(suffix, ".sh" | ".py" | ".bash")
+        && !stem.ends_with("-test")
+        && !stem.ends_with("_test")
+}
+
+fn name_of(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// The files checked when none are named: the workflows, the composite
@@ -564,41 +573,25 @@ pub fn repo_root() -> PathBuf {
 /// tests.
 pub fn default_files(root: &Path) -> Vec<PathBuf> {
     use crate::paths::{glob_name, walk};
-    let yml = |name: &str, prefix: &str| {
-        name.strip_prefix(prefix).is_some_and(|rest| {
-            rest.ends_with("ml") && rest.find(".y").is_some_and(|i| i + 2 <= rest.len() - 2)
-        })
-    };
-    let mut files = glob_name(&root.join(".github/workflows"), |n| yml(n, ""));
+    let mut files = glob_name(&root.join(".github/workflows"), |n| is_yml(n, ""));
     let mut actions: Vec<PathBuf> = walk(&root.join(".github/actions"))
         .into_iter()
         .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.strip_prefix("action.y")
-                    .is_some_and(|r| r.ends_with("ml"))
-            })
+            name_of(p)
+                .strip_prefix("action.y")
+                .is_some_and(|r| r.ends_with("ml"))
         })
         .collect();
     actions.sort();
     files.extend(actions);
-    files.extend(glob_name(root, |n| yml(n, "docker-compose")));
+    files.extend(glob_name(root, |n| is_yml(n, "docker-compose")));
     let mut scripts = walk(&root.join("scripts"));
     scripts.sort();
-    for f in scripts {
-        let Some(name) = f.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let (stem, suffix) = crate::paths::stem_suffix(name);
-        if !matches!(suffix, ".sh" | ".py" | ".bash") {
-            continue;
-        }
-        // Test scripts feed the checks made up workflows and Dockerfiles; they
-        // pull nothing.
-        if stem.ends_with("-test") || stem.ends_with("_test") {
-            continue;
-        }
-        files.push(f);
-    }
+    files.extend(
+        scripts
+            .into_iter()
+            .filter(|f| f.file_name().is_some_and(is_checked_script)),
+    );
     files
 }
 
@@ -639,8 +632,8 @@ pub fn run(
                 return Ok(1);
             }
         };
-        let name = f.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let report = check_text(&text, name, &crate::paths::display(rel));
+        let name = name_of(f);
+        let report = check_text(&text, &name, &crate::paths::display(rel));
         problems.extend(report.problems);
         seen.extend(report.seen);
     }
@@ -659,7 +652,7 @@ pub fn run(
         }
     }
     for p in &problems {
-        writeln!(out, "::error::{p}")?;
+        writeln!(out, "{}", crate::error_line(p))?;
     }
     if !problems.is_empty() {
         writeln!(out, "{ADVICE}")?;

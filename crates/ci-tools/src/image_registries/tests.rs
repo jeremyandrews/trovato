@@ -22,7 +22,7 @@ macro_rules! case {
 #[test]
 fn the_repository_passes() {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = run(&[], &repo_root(), &mut out, &mut err);
+    let code = run(&[], &crate::paths::repo_root(), &mut out, &mut err);
     assert!(
         matches!(code, Ok(0)),
         "registries: the repository passes\n{}{}",
@@ -37,7 +37,7 @@ fn a_missing_file_fails() {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run(
         &[missing.into_os_string()],
-        &repo_root(),
+        &crate::paths::repo_root(),
         &mut out,
         &mut err,
     );
@@ -364,28 +364,47 @@ fn every_allowlist_entry_has_a_reason() {
     );
 }
 
+/// A unit separator after a step's `-` is whitespace to Python's `\s` but
+/// not the literal space of `\n- `, so it does not end the buildx step.
 #[test]
-fn every_pattern_compiles() {
-    for r in [
-        &*COMMENT,
-        &*DOCKER_CMD,
-        &*COMMAND_SEP,
-        &*COMMAND_END,
-        &*IMAGE_KEY,
-        &*DRIVER_IMAGE,
-        &*FLOW_IMAGE,
-        &*USES_DOCKER,
-        &*IMAGE_ASSIGN,
-        &*REF_CHARS,
-        &*HUB_TEXT,
-        &*HUB_TEXT_BEFORE,
-        &*BUILD_PUSH,
-        &*BASE_REGISTRY,
-        &*SETUP_BUILDX,
-        &*NEXT_STEP,
-        &*DRIVER_DOCKER,
-        &*DRIVER_OPTS_IMAGE,
-    ] {
-        assert!(!r.as_str().is_empty());
-    }
+fn a_unit_separator_is_not_a_space() {
+    let text = "      - uses: docker/setup-buildx-action@v3\n-\x1fother\n  driver: docker\n";
+    assert_eq!(
+        check_text(text, "reg.yml", "reg.yml").problems,
+        Vec::<String>::new()
+    );
+}
+
+/// Docker Hub text after a word character is not reported, however many
+/// candidates the line holds, and the line is scanned once: a long run of
+/// rejected candidates used to be rescanned once per candidate.
+#[test]
+fn rejected_docker_hub_candidates_are_scanned_once() {
+    let line = format!("x{}a", "docker.io/".repeat(50_000));
+    assert_eq!(
+        check_text(&line, "reg.yml", "reg.yml").problems,
+        Vec::<String>::new()
+    );
+    let r = check_text(
+        " docker.io/a:library/b /library/c -docker.io/d",
+        "reg.yml",
+        "reg.yml",
+    );
+    assert_eq!(
+        r.problems,
+        ["reg.yml:1: 'docker.io/a:library/b' names Docker Hub"]
+    );
+}
+
+/// A script whose name is not UTF-8 is still checked, as Python checked it.
+#[test]
+fn a_script_name_that_is_not_utf8_is_checked() {
+    use std::os::unix::ffi::OsStrExt;
+    assert!(is_checked_script(OsStr::from_bytes(b"bad\xff.sh")));
+    assert!(!is_checked_script(OsStr::from_bytes(b"bad\xff-test.sh")));
+    assert!(!is_checked_script(OsStr::from_bytes(b"bad\xff.txt")));
+    assert!(is_yml(
+        &OsStr::from_bytes(b"w\xff.yml").to_string_lossy(),
+        ""
+    ));
 }

@@ -8,6 +8,9 @@ Format job and `scripts/pre-commit-check.sh` run it with `cargo run`, and its
 cases run both as the crate's unit tests and through the binary in
 `scripts/ci-scripts-test.sh`. A second binary in the crate,
 `ci-check-no-new-python`, runs next to it and fails when a tracked `*.py` file
-is not on its allowlist of the Python files that predate the rule, so load
-bearing code stays in a compiled, typed language where a clean build is
-evidence it works.
+is not on its allowlist of the Python files that predate the rule, so new
+code is written in a compiled, typed language whose compiler checks it
+before it runs.
+Both escape the text of their error annotations the way the runner reads
+workflow commands, so a file name holding a newline cannot start a command
+of its own.

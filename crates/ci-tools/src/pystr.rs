@@ -27,9 +27,9 @@ use regex::Regex;
 /// # Panics
 ///
 /// Panics if the pattern does not compile. Every pattern is a literal in this
-/// crate and the unit tests compile each one, so this fires only on an edit
-/// the tests catch.
-#[allow(clippy::expect_used)] // A literal pattern; the unit tests compile every one.
+/// crate and the unit tests run every one, so this fires only on an edit the
+/// tests catch.
+#[allow(clippy::expect_used)] // A literal pattern; the unit tests run every one.
 pub(crate) fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a pattern literal in trovato-ci-tools compiles")
 }
@@ -60,8 +60,10 @@ fn is_rust_word(c: char) -> bool {
 /// length that Rust classifies as Python classifies `c`.
 fn scan_char(c: char) -> char {
     if c.is_ascii() {
+        // A vertical tab, not a space: Rust counts it as whitespace too, and no
+        // pattern or split here names it literally, where some name a space.
         return if is_py_space(c) && !c.is_whitespace() {
-            ' '
+            '\x0b'
         } else {
             c
         };
@@ -376,7 +378,7 @@ mod tests {
         // superscript two is the other way round; \x1f is space to Python.
         let t = Twin::new("a\u{301}\u{b2}\x1f");
         assert_eq!(t.o.len(), t.s.len());
-        assert_eq!(t.s, "a\u{a1}\u{e9} ");
+        assert_eq!(t.s, "a\u{a1}\u{e9}\x0b");
         assert_eq!(Twin::new(" x\x1f").strip().o, "x");
     }
 }

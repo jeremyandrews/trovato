@@ -7,7 +7,7 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let root = trovato_ci_tools::image_registries::repo_root();
+    let root = trovato_ci_tools::paths::repo_root();
     let code = trovato_ci_tools::no_new_python::run(
         &root,
         &mut std::io::stdout().lock(),

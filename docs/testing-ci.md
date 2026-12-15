@@ -193,8 +193,9 @@ Docker Hub by default.
 
 ### No new Python
 
-CI's checks and tools are Rust, so a clean build is evidence they work
-(B575u). `ci-check-no-new-python`, in the same crate and run next to the
+New checks and tools are written in Rust, so the compiler checks their
+types before they run (B575u); the Python and shell checks from before
+stay where they are. `ci-check-no-new-python`, in the same crate and run next to the
 image guard, fails when a tracked `*.py` file is not on its allowlist
 (`ALLOWED_PYTHON` in `crates/ci-tools/src/no_new_python.rs`, the files from
 before the rule, each with its reason), and when an entry names a file that
