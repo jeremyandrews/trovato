@@ -35,8 +35,8 @@
 (* lost by the failover: the model keeps the primary's last MaxLag hash    *)
 (* states and promotes any of them.                                        *)
 (*                                                                         *)
-(* A cell of Kinds is a kind's cache for one blog. A write that belongs to *)
-(* one blog (the cells in Scoped) is bumped by appending the cell to the   *)
+(* A cell of Kinds is a kind's cache for one site. A write that belongs to *)
+(* one site (the cells in Scoped) is bumped by appending the cell to the   *)
 (* stream `cache:gen:scoped`, not by a counter; a poll clears a scoped     *)
 (* cell when the stream, read from the length this server last saw, names  *)
 (* it. The stream is part of the hash's state here: every loss, lag and    *)
@@ -70,7 +70,7 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS
     Servers,        \* the application servers
-    Kinds,          \* the cache cells: a kind's cache, one blog's
+    Kinds,          \* the cache cells: a kind's cache, one site's
     Scoped,         \* the cells whose bumps go through the stream
     MaxLag,         \* how many hash states a replica can lag behind
     TTL,            \* ticks a cache entry lives at most

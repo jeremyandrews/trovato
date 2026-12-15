@@ -1,5 +1,5 @@
 name = "Cove"
-description = "BG27b fixture: a child of Harbour, offered only through a blog's extra themes. No templates of its own."
+description = "BG27b fixture: a child of Harbour, offered only through a site's extra themes. No templates of its own."
 base = "harbour"
 extra_only = true
 

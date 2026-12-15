@@ -819,22 +819,22 @@ fn the_sitemap_asks_the_item_check_without_access_content() {
     });
 }
 
-/// Two blogs, each a row of `tenant`, removed (with every group type and
+/// Two sites, each a row of `tenant`, removed (with every group type and
 /// relationship they own) after everything the calling test made on them:
 /// register this before anything else, as cleanups run last first.
-async fn two_blogs(app: &common::TestApp) -> (Uuid, Uuid) {
-    let blogs = (Uuid::now_v7(), Uuid::now_v7());
-    for id in [blogs.0, blogs.1] {
+async fn two_sites(app: &common::TestApp) -> (Uuid, Uuid) {
+    let sites = (Uuid::now_v7(), Uuid::now_v7());
+    for id in [sites.0, sites.1] {
         sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
             .bind(id)
             .bind(format!("bg4k-{}", id.simple()))
             .execute(&app.db)
             .await
-            .expect("create a blog");
+            .expect("create a site");
     }
     let db = app.db.clone();
     defer_cleanup(move || async move {
-        let ids = vec![blogs.0, blogs.1];
+        let ids = vec![sites.0, sites.1];
         for sql in [
             "DELETE FROM item_revision WHERE tenant_id = ANY($1)",
             "DELETE FROM item WHERE tenant_id = ANY($1)",
@@ -844,16 +844,16 @@ async fn two_blogs(app: &common::TestApp) -> (Uuid, Uuid) {
             let _ = sqlx::query(sql).bind(&ids).execute(&db).await;
         }
     });
-    blogs
+    sites
 }
 
-/// `fut` run inside blog `tenant`'s request scope, boxed: the scoped futures
+/// `fut` run inside site `tenant`'s request scope, boxed: the scoped futures
 /// of a whole test would not fit on the test thread's stack.
 async fn on<F: std::future::Future>(tenant: Uuid, fut: F) -> F::Output {
-    trovato_kernel::tenant_scope::scope(on_blog(tenant), Box::pin(fut)).await
+    trovato_kernel::tenant_scope::scope(on_site(tenant), Box::pin(fut)).await
 }
 
-fn on_blog(tenant: Uuid) -> trovato_kernel::tenant_scope::Scope {
+fn on_site(tenant: Uuid) -> trovato_kernel::tenant_scope::Scope {
     trovato_kernel::tenant_scope::Scope {
         tenant,
         network_host: false,
@@ -861,25 +861,25 @@ fn on_blog(tenant: Uuid) -> trovato_kernel::tenant_scope::Scope {
 }
 
 /// Hosted tenancy part 7 (BG4k): the same listings in `host` mode over two
-/// blogs, every call made inside the blog's own request scope (what a
-/// request on that blog's host runs in). A owns a private type, B a public
+/// sites, every call made inside the site's own request scope (what a
+/// request on that site's host runs in). A owns a private type, B a public
 /// one of the same machine name. A private item of A's group is hidden from
 /// A's outsiders and listed for A's member; on B it is absent for everyone,
 /// that member included, while B's own grouped item shows there and never
 /// on A.
 #[test]
-fn a_private_group_item_stays_hidden_on_its_blog_and_absent_on_another() {
+fn a_private_group_item_stays_hidden_on_its_site_and_absent_on_another() {
     run_test(Box::pin(async {
         let app = shared_app().await;
-        let (blog_a, blog_b) = two_blogs(app).await;
+        let (site_a, site_b) = two_sites(app).await;
         let f = Fixture::new(app, "h").await;
 
-        on(blog_a, f.groups.save_type(&f.private_type()))
+        on(site_a, f.groups.save_type(&f.private_type()))
             .await
             .expect("A's private type");
         let mut public = f.private_type();
         public.visibility = GroupVisibility::Public;
-        on(blog_b, f.groups.save_type(&public))
+        on(site_b, f.groups.save_type(&public))
             .await
             .expect("B's public type of the same name");
 
@@ -887,7 +887,7 @@ fn a_private_group_item_stays_hidden_on_its_blog_and_absent_on_another() {
         let (_, outsider) = f.person(app).await;
         let admin = UserContext::administrator(Uuid::nil(), vec![]);
         let group_a = on(
-            blog_a,
+            site_a,
             f.groups
                 .create_group(f.group_type(), &format!("{} group A", f.marker), 1, &admin),
         )
@@ -895,24 +895,24 @@ fn a_private_group_item_stays_hidden_on_its_blog_and_absent_on_another() {
         .expect("A's group")
         .id;
         let group_b = on(
-            blog_b,
+            site_b,
             f.groups
                 .create_group(f.group_type(), &format!("{} group B", f.marker), 1, &admin),
         )
         .await
         .expect("B's group")
         .id;
-        let private_a = on(blog_a, f.item(app, f.doc(), "private hush", Uuid::nil())).await;
-        let shown_b = on(blog_b, f.item(app, f.doc(), "shown hush", Uuid::nil())).await;
-        on(blog_a, f.groups.add_content(group_a, private_a))
+        let private_a = on(site_a, f.item(app, f.doc(), "private hush", Uuid::nil())).await;
+        let shown_b = on(site_b, f.item(app, f.doc(), "shown hush", Uuid::nil())).await;
+        on(site_a, f.groups.add_content(group_a, private_a))
             .await
             .expect("A's item in A's group");
-        on(blog_b, f.groups.add_content(group_b, shown_b))
+        on(site_b, f.groups.add_content(group_b, shown_b))
             .await
             .expect("B's item in B's group");
-        app.put_account_on_tenant(member.id, blog_a).await;
+        app.put_account_on_tenant(member.id, site_a).await;
         on(
-            blog_a,
+            site_a,
             f.groups.add_member(group_a, member.id, MemberState::Active),
         )
         .await
@@ -920,23 +920,23 @@ fn a_private_group_item_stays_hidden_on_its_blog_and_absent_on_another() {
 
         // On A: hidden from the outsider, listed and found for the member.
         let q = format!("{} hush", f.marker);
-        let outsider_a = on(blog_a, gather_ids(app, &outsider, &f.marker)).await;
+        let outsider_a = on(site_a, gather_ids(app, &outsider, &f.marker)).await;
         assert!(
             !outsider_a.contains(&private_a),
             "A's outsider lists the private item"
         );
         assert!(!outsider_a.contains(&shown_b), "A lists B's item");
-        let (found, _) = on(blog_a, search(app, &outsider, &q)).await;
+        let (found, _) = on(site_a, search(app, &outsider, &q)).await;
         assert!(
             !found.contains(&private_a),
             "A's outsider finds the private item"
         );
-        let member_a = on(blog_a, gather_ids(app, &member, &f.marker)).await;
+        let member_a = on(site_a, gather_ids(app, &member, &f.marker)).await;
         assert!(
             member_a.contains(&private_a),
             "A's member does not list it: the fixture is empty"
         );
-        let (found, _) = on(blog_a, search(app, &member, &q)).await;
+        let (found, _) = on(site_a, search(app, &member, &q)).await;
         assert!(
             found.contains(&private_a) && !found.contains(&shown_b),
             "A's member finds A's item alone: {found:?}"
@@ -944,18 +944,18 @@ fn a_private_group_item_stays_hidden_on_its_blog_and_absent_on_another() {
 
         // On B: A's item is absent for everyone, B's own is shown.
         for viewer in [&member, &outsider] {
-            let listed = on(blog_b, gather_ids(app, viewer, &f.marker)).await;
+            let listed = on(site_b, gather_ids(app, viewer, &f.marker)).await;
             assert!(!listed.contains(&private_a), "B lists A's private item");
             assert!(!listed.contains(&group_a), "B lists A's group");
-            let (found, _) = on(blog_b, search(app, viewer, &q)).await;
+            let (found, _) = on(site_b, search(app, viewer, &q)).await;
             assert!(!found.contains(&private_a), "B finds A's private item");
         }
-        let outsider_b = on(blog_b, gather_ids(app, &outsider, &f.marker)).await;
+        let outsider_b = on(site_b, gather_ids(app, &outsider, &f.marker)).await;
         assert!(
             outsider_b.contains(&shown_b),
             "B's public type hides B's item from its outsider"
         );
-        let (found, _) = on(blog_b, search(app, &outsider, &q)).await;
+        let (found, _) = on(site_b, search(app, &outsider, &q)).await;
         assert!(
             found.contains(&shown_b),
             "B's outsider does not find B's item: {found:?}"

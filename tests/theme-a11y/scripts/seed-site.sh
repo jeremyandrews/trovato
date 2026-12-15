@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Prepare a site for the Theme accessibility job: migrate DATABASE_URL, write
-# the theme demo (`trovato generate --demo themes`, five blogs at
+# the theme demo (`trovato generate --demo themes`, five sites at
 # <name>.demo.test), open registration so the register page is a form, and
-# put every demo blog on THEME with its defaults.
+# put every demo site on THEME with its defaults.
 #
 #   TROVATO=target/debug/trovato THEME=foglio THEME_A11Y_PASSWORD=… \
 #       tests/theme-a11y/scripts/seed-site.sh
@@ -19,6 +19,6 @@ TROVATO="${TROVATO:-target/debug/trovato}"
 "$TROVATO" migrate
 "$TROVATO" generate --demo themes --admin-password "$THEME_A11Y_PASSWORD"
 "$TROVATO" config import "$(dirname "$0")/../config"
-for blog in sailing family kernel photos magazine; do
-    "$TROVATO" theme set "$blog.demo.test" "$THEME"
+for site in sailing family kernel photos magazine; do
+    "$TROVATO" theme set "$site.demo.test" "$THEME"
 done

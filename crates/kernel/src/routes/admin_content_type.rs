@@ -24,36 +24,36 @@ use super::helpers::{
     render_not_found, render_server_error, require_permission,
 };
 
-/// Require `administer site`, and refuse every blog's host as a missing page:
+/// Require `administer site`, and refuse every site's host as a missing page:
 /// what is keyed by a type's machine name alone (the search field
 /// configuration and the reindex of a type's items) is the network's, and a
-/// blog's own type of the same name would share it.
+/// site's own type of the same name would share it.
 async fn require_network_type_admin(
     state: &AppState,
     session: &Session,
 ) -> Result<crate::models::User, axum::response::Response> {
-    if crate::tenant_scope::blog_host_tenant().is_some() {
+    if crate::tenant_scope::site_host_tenant().is_some() {
         return Err(render_not_found());
     }
     require_permission(state, session, "administer site").await
 }
 
 /// Require the permission that administers item types here: `administer site`
-/// on the network host and a single site, and on a blog's own host
-/// `administer blog item types`, which opens that blog's own types only. A
-/// type named in the path that is not the blog's own (a network type, or
-/// another blog's) answers as a missing one.
+/// on the network host and a single site, and on a site's own host
+/// `administer site item types`, which opens that site's own types only. A
+/// type named in the path that is not the site's own (a network type, or
+/// another site's) answers as a missing one.
 async fn require_type_admin(
     state: &AppState,
     session: &Session,
     type_name: Option<&str>,
 ) -> Result<crate::models::User, axum::response::Response> {
-    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+    let Some(site) = crate::tenant_scope::site_host_tenant() else {
         return require_permission(state, session, "administer site").await;
     };
-    let user = require_permission(state, session, "administer blog item types").await?;
+    let user = require_permission(state, session, "administer site item types").await?;
     if let Some(name) = type_name {
-        let own = crate::models::ItemType::find_own(state.db(), blog, name)
+        let own = crate::models::ItemType::find_own(state.db(), site, name)
             .await
             .ok()
             .flatten()

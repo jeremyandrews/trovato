@@ -637,10 +637,10 @@ async fn tenant_row(app: &TestApp, tenant: Uuid, path: &str) -> Option<(i64, Opt
     .unwrap()
 }
 
-/// Two blogs requesting the same missing path keep their own counters and
-/// referrers, and clearing one blog's entry leaves the other's.
+/// Two sites requesting the same missing path keep their own counters and
+/// referrers, and clearing one site's entry leaves the other's.
 #[test]
-fn two_blogs_keep_separate_entries_for_the_same_path() {
+fn two_sites_keep_separate_entries_for_the_same_path() {
     run_test(async {
         let app = shared_app().await;
         let path = unique_path("b306tenant");
@@ -667,7 +667,7 @@ fn two_blogs_keep_separate_entries_for_the_same_path() {
             Some((2, Some("https://b.example/two".to_string())))
         );
 
-        // A redirect written outside a blog scope clears the default
+        // A redirect written outside a site scope clears the default
         // tenant's entry only.
         not_found_log::delete_one(&app.db, &path, "en")
             .await

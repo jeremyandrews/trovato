@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Book outlines in an import file: the `book_page` record (BG61).
 //!
-//! A `host` mode app with the real `trovato_book` plugin, two blogs, and the
-//! plugin enabled on blog one only. Imports run as `trovato import --blog`
-//! does, inside the blog's scope; a book page is then fetched from the blog's
+//! A `host` mode app with the real `trovato_book` plugin, two sites, and the
+//! plugin enabled on site one only. Imports run as `trovato import --site`
+//! does, inside the site's scope; a book page is then fetched from the site's
 //! own host and must carry its outline navigation. Export is the `trovato
 //! export books` command, run as a process.
 //!
@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use trovato_kernel::import::{self, ImportReport};
 use trovato_kernel::middleware::TenantResolution;
-use trovato_kernel::plugin::blog_plugins::{self, BlogPolicy};
+use trovato_kernel::plugin::site_plugins::{self, SitePolicy};
 use trovato_kernel::tenant_scope::{self, Scope};
 use uuid::Uuid;
 
@@ -110,17 +110,17 @@ async fn catalogue(app: &TestApp) {
     defer_cleanup(move || async move {
         for sql in [
             "DELETE FROM plugin_tenant WHERE plugin = $1",
-            "DELETE FROM plugin_blog_policy WHERE plugin = $1",
+            "DELETE FROM plugin_site_policy WHERE plugin = $1",
             "DELETE FROM plugin_status WHERE name = $1",
         ] {
             let _ = sqlx::query(sql).bind(PLUGIN).execute(&db).await;
         }
-        let _ = blog_plugins::reload(&db).await;
+        let _ = site_plugins::reload(&db).await;
     });
     trovato_kernel::plugin::status::install_plugin(&app.db, PLUGIN, "0.99.0")
         .await
         .expect("put the plugin in the catalogue");
-    blog_plugins::set_policy(&app.db, PLUGIN, BlogPolicy::OperatorAssigned)
+    site_plugins::set_policy(&app.db, PLUGIN, SitePolicy::OperatorAssigned)
         .await
         .expect("set the plugin's policy");
 }
@@ -129,9 +129,9 @@ fn suffix() -> String {
     Uuid::now_v7().simple().to_string()[20..].to_string()
 }
 
-/// A blog made through the production service, removed with every row it
+/// A site made through the production service, removed with every row it
 /// holds when the test ends: its machine name, id and primary address.
-async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, String) {
+async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, String) {
     let machine = format!("{label}-{}", suffix());
     {
         let (db, machine) = (app.db.clone(), machine.clone());
@@ -159,10 +159,10 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, St
             trovato_kernel::cache::generation::bump(
                 trovato_kernel::cache::generation::CacheKind::TenantDomains,
             );
-            let _ = blog_plugins::reload(&db).await;
+            let _ = site_plugins::reload(&db).await;
         });
     }
-    let created = trovato_kernel::services::tenant_service::create_blog(
+    let created = trovato_kernel::services::tenant_service::create_site(
         &app.db,
         label,
         &machine,
@@ -172,20 +172,20 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, St
         None,
     )
     .await
-    .expect("create blog");
+    .expect("create site");
     let host = created.primary_domain.expect("a primary domain");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while app.state.tenant_domains().lookup(&host).map(|t| t.id) != Some(created.tenant.id) {
         assert!(
             std::time::Instant::now() < deadline,
-            "{host} never routed to its blog"
+            "{host} never routed to its site"
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     (machine, created.tenant.id, host)
 }
 
-/// An account that owns the test's blogs, removed when the test ends.
+/// An account that owns the test's sites, removed when the test ends.
 async fn owner(app: &TestApp) -> Uuid {
     let name = format!("bg61_owner_{}", suffix());
     app.create_test_user(
@@ -205,7 +205,7 @@ async fn owner(app: &TestApp) -> Uuid {
     id
 }
 
-/// Two blogs, the plugin enabled on the first only.
+/// Two sites, the plugin enabled on the first only.
 struct World {
     app: &'static TestApp,
     one: Scope,
@@ -218,15 +218,15 @@ async fn world() -> World {
     let app = app();
     common::hold_until_cleanup(PLUGIN_TURN.lock().await);
     // The gate runs two processes of this binary on one database: the plugin's
-    // catalogue rows and the blogs' plugin snapshot are shared between them.
+    // catalogue rows and the sites' plugin snapshot are shared between them.
     common::hold_across_processes(&app.db, CATALOGUE_LOCK).await;
     catalogue(app).await;
     let owner = owner(app).await;
-    let (one_machine, one, host_one) = seed_blog(app, "bg61-one", owner).await;
-    let (_, two, _) = seed_blog(app, "bg61-two", owner).await;
-    blog_plugins::set_for_blog(&app.db, &one_machine, PLUGIN, true)
+    let (one_machine, one, host_one) = seed_site(app, "bg61-one", owner).await;
+    let (_, two, _) = seed_site(app, "bg61-two", owner).await;
+    site_plugins::set_for_site(&app.db, &one_machine, PLUGIN, true)
         .await
-        .expect("the plugin on blog one");
+        .expect("the plugin on site one");
     let scope = |tenant| Scope {
         tenant,
         network_host: false,
@@ -274,7 +274,7 @@ fn book_line(item: Uuid, book: Uuid, parent: Option<Uuid>, weight: i32) -> Value
     json!({"type": "book_page", "item": item, "book": book, "parent": parent, "weight": weight})
 }
 
-/// `trovato import --blog`, in process: the file read inside the blog's scope.
+/// `trovato import --site`, in process: the file read inside the site's scope.
 async fn run_import(app: &TestApp, scope: Scope, lines: &[Value]) -> anyhow::Result<ImportReport> {
     tenant_scope::scope(
         scope,
@@ -403,8 +403,8 @@ fn order_of(outline: &Outline, indexes: &[usize]) -> Vec<Uuid> {
     indexes.iter().map(|i| outline.ids[*i]).collect()
 }
 
-/// Nine items and nine `book_page` records, imported with `--blog one`: nine
-/// outline rows created; a page on the blog's host shows its parent, its
+/// Nine items and nine `book_page` records, imported with `--site one`: nine
+/// outline rows created; a page on the site's host shows its parent, its
 /// children, the previous and the next page. The same file again changes
 /// nothing, and one changed weight is one update, with the order following.
 #[test]
@@ -550,10 +550,10 @@ fn a_bad_outline_is_refused_by_line_and_nothing_is_written() {
         forget(w.app, &[root, x, y, z]);
         let stranger = Uuid::now_v7();
         forget(w.app, &[stranger]);
-        // An item of blog two.
+        // An item of site two.
         run_import(w.app, w.two, &[item_line(stranger, "Elsewhere")])
             .await
-            .expect("an item on blog two");
+            .expect("an item on site two");
         let items = || {
             vec![
                 item_line(root, "Refused root"),
@@ -580,12 +580,12 @@ fn a_bad_outline_is_refused_by_line_and_nothing_is_written() {
                 assert!(message.contains(words), "{what}: says '{words}': {message}");
             };
 
-        // The parent is an item of another blog.
+        // The parent is an item of another site.
         let mut file = items();
         file.push(book_line(root, root, None, 0));
         file.push(book_line(x, root, Some(stranger), 0));
         refused(
-            "a parent on another blog",
+            "a parent on another site",
             run_import(w.app, w.one, &file).await,
             5,
             "another site",
@@ -600,7 +600,7 @@ fn a_bad_outline_is_refused_by_line_and_nothing_is_written() {
         refused("a cycle", run_import(w.app, w.one, &file).await, 5, "cycle");
         nothing_written().await;
 
-        // An item the file never gives and the blog does not hold.
+        // An item the file never gives and the site does not hold.
         let mut file = items();
         file.push(book_line(root, root, None, 0));
         file.push(book_line(z, root, Some(root), 0));
@@ -623,7 +623,7 @@ fn a_bad_outline_is_refused_by_line_and_nothing_is_written() {
         );
         nothing_written().await;
 
-        // The plugin is off on blog two.
+        // The plugin is off on site two.
         let mut file = items();
         file.push(book_line(root, root, None, 0));
         refused(
@@ -636,9 +636,9 @@ fn a_bad_outline_is_refused_by_line_and_nothing_is_written() {
     });
 }
 
-/// `trovato export books --blog` writes each page's item and then its
-/// `book_page` record; the file imports again into the same blog as no
-/// change, and, once the pages have moved off the blog, into another blog
+/// `trovato export books --site` writes each page's item and then its
+/// `book_page` record; the file imports again into the same site as no
+/// change, and, once the pages have moved off the site, into another site
 /// as the same outline.
 #[test]
 fn an_exported_outline_imports_again_as_the_same_outline() {
@@ -656,7 +656,7 @@ fn an_exported_outline_imports_again_as_the_same_outline() {
         let file = dir.join("books.ndjson");
         let ran = trovato(
             &dir,
-            &["export", "books", "--blog", &w.one_machine, "-o"],
+            &["export", "books", "--site", &w.one_machine, "-o"],
             &file,
         )
         .await;
@@ -683,14 +683,14 @@ fn an_exported_outline_imports_again_as_the_same_outline() {
             9
         );
 
-        // The same blog: nothing to change.
+        // The same site: nothing to change.
         let lines = exported.clone();
         let same = run_import(w.app, w.one, &lines).await.expect("reimport");
         assert_eq!(same.changes(), 0, "{same:?}");
         assert_eq!(same.of("book_page").unchanged, 9);
 
-        // Moved: off blog one (outline root last, so every delete is of an
-        // item whose children are gone), and into blog two, where the
+        // Moved: off site one (outline root last, so every delete is of an
+        // item whose children are gone), and into site two, where the
         // plugin is enabled too.
         let two_machine: String =
             sqlx::query_scalar("SELECT machine_name FROM tenant WHERE id = $1")
@@ -698,9 +698,9 @@ fn an_exported_outline_imports_again_as_the_same_outline() {
                 .fetch_one(&w.app.db)
                 .await
                 .unwrap();
-        blog_plugins::set_for_blog(&w.app.db, &two_machine, PLUGIN, true)
+        site_plugins::set_for_site(&w.app.db, &two_machine, PLUGIN, true)
             .await
-            .expect("the plugin on blog two");
+            .expect("the plugin on site two");
         let deletes: Vec<Value> = outline
             .ids
             .iter()
@@ -837,7 +837,7 @@ fn an_export_leaves_out_a_page_whose_parent_is_gone() {
         let file = dir.join("books.ndjson");
         let ran = trovato(
             &dir,
-            &["export", "books", "--blog", &w.one_machine, "-o"],
+            &["export", "books", "--site", &w.one_machine, "-o"],
             &file,
         )
         .await;

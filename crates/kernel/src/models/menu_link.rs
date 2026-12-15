@@ -283,10 +283,10 @@ impl MenuLink {
         Self::delete_filtered_in(tx, id, &crate::tenant_scope::sql_filter("tenant_id")).await
     }
 
-    /// [`Self::delete_in`] whatever blog the link is on: for stage publish and
-    /// discard, which run on the network host (or the CLI) over every blog's
+    /// [`Self::delete_in`] whatever site the link is on: for stage publish and
+    /// discard, which run on the network host (or the CLI) over every site's
     /// staged rows, as their own `url_alias` statements do.
-    pub(crate) async fn delete_any_blog_in(
+    pub(crate) async fn delete_any_site_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
     ) -> Result<bool> {

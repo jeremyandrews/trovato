@@ -143,8 +143,8 @@ enum Commands {
         #[command(subcommand)]
         action: LocaleAction,
     },
-    /// Network mail settings: one blog's own sending limits, and the list
-    /// of addresses no blog may mail.
+    /// Network mail settings: one site's own sending limits, and the list
+    /// of addresses no site may mail.
     Mail {
         #[command(subcommand)]
         action: MailAction,
@@ -217,10 +217,10 @@ enum Commands {
         /// load, a fresh install).
         #[arg(long)]
         in_process: bool,
-        /// Import into this blog (its machine name) rather than the
-        /// network's own site.
+        /// Import into this site (its machine name) rather than the
+        /// main site.
         #[arg(long)]
-        blog: Option<String>,
+        site: Option<String>,
         /// Register a `file` record even when its file is over the upload
         /// limit that applies to its owner and type, with a warning in the
         /// summary. Without it such a record is refused on its own and the
@@ -251,13 +251,13 @@ enum Commands {
     },
     /// Write a deterministic generated site of the given size into
     /// DATABASE_URL, for performance tests and benchmarks (BG14), or with
-    /// `--demo themes` the theme demo blogs. The same options always write
+    /// `--demo themes` the theme demo sites. The same options always write
     /// the same rows.
     Generate {
         /// Blog posts to write.
         #[arg(long, required_unless_present = "demo")]
         items: Option<u64>,
-        /// Write a demo instead of a site of a size: `themes`, the five blogs
+        /// Write a demo instead of a site of a size: `themes`, the five sites
         /// at `<name>.demo.test` the theme checks read, from `assets/demo/`.
         /// The size options do not apply to it and are refused beside it.
         #[arg(
@@ -296,12 +296,12 @@ enum Commands {
         #[command(subcommand)]
         action: FilesAction,
     },
-    /// Hosted-blog commands (BG4 part a).
-    Blog {
+    /// Hosted-site commands (BG4 part a).
+    Site {
         #[command(subcommand)]
-        action: BlogAction,
+        action: SiteAction,
     },
-    /// Blog themes.
+    /// Site themes.
     Theme {
         #[command(subcommand)]
         action: ThemeAction,
@@ -315,16 +315,16 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ThemeAction {
-    /// Set the theme of the blog answering at a host, and its settings,
+    /// Set the theme of the site answering at a host, and its settings,
     /// checked as a save from the appearance screen is, as a network
     /// administrator. Live without a restart.
     Set {
-        /// A host name the blog answers at.
+        /// A host name the site answers at.
         host: String,
         /// The theme's machine name.
         machine_name: String,
         /// A JSON file of settings for that theme (`docs/design/themes.md`,
-        /// "Settings schema"); left out, the blog keeps any it saved.
+        /// "Settings schema"); left out, the site keeps any it saved.
         #[arg(long)]
         settings: Option<std::path::PathBuf>,
     },
@@ -346,8 +346,8 @@ enum DocAction {
 }
 
 #[derive(Subcommand)]
-enum BlogAction {
-    /// Create a blog: a tenant, its primary domain under `BASE_DOMAIN` (when
+enum SiteAction {
+    /// Create a site: a tenant, its primary domain under `BASE_DOMAIN` (when
     /// configured), and an owner membership, live without a restart.
     Create {
         /// URL-safe machine name (lowercase letters, digits, `-`, `_`); also
@@ -356,66 +356,66 @@ enum BlogAction {
         /// Human-readable name shown in network administration.
         #[arg(long)]
         name: Option<String>,
-        /// Username of the blog's owner: an account made on the new blog,
-        /// holding the blog's owner role, with no password until one is set
-        /// with `trovato user reset-password --blog`.
+        /// Username of the site's owner: an account made on the new site,
+        /// holding the site's owner role, with no password until one is set
+        /// with `trovato user reset-password --site`.
         #[arg(long)]
         owner: String,
         /// The owner account's email address (optional).
         #[arg(long)]
         owner_mail: Option<String>,
-        /// An additional custom domain for this blog (added by a network
+        /// An additional custom domain for this site (added by a network
         /// administrator only, see `docs/design/hosted-tenancy.md`).
         #[arg(long)]
         domain: Option<String>,
     },
-    /// A blog's members: add one, or list them.
+    /// A site's members: add one, or list them.
     Member {
         #[command(subcommand)]
-        action: BlogMemberAction,
+        action: SiteMemberAction,
     },
-    /// A blog's own roles.
+    /// A site's own roles.
     Role {
         #[command(subcommand)]
-        action: BlogRoleAction,
+        action: SiteRoleAction,
     },
-    /// A blog's domains.
+    /// A site's domains.
     Domain {
         #[command(subcommand)]
-        action: BlogDomainAction,
+        action: SiteDomainAction,
     },
-    /// Disable a blog: it answers 503 "not available" to everyone but its
+    /// Disable a site: it answers 503 "not available" to everyone but its
     /// own members, live without a restart.
     Disable {
-        /// The blog's machine name.
+        /// The site's machine name.
         machine_name: String,
     },
-    /// Enable a disabled blog again, live without a restart.
+    /// Enable a disabled site again, live without a restart.
     Enable {
-        /// The blog's machine name.
+        /// The site's machine name.
         machine_name: String,
     },
-    /// The catalogue plugins a blog runs.
+    /// The catalogue plugins a site runs.
     Plugin {
         #[command(subcommand)]
-        action: BlogPluginAction,
+        action: SitePluginAction,
     },
 }
 
 #[derive(Subcommand)]
-enum BlogPluginAction {
-    /// Enable a catalogue plugin on a blog, live without a restart. Only a
-    /// `blog_choice` or `operator_assigned` plugin is switched per blog.
+enum SitePluginAction {
+    /// Enable a catalogue plugin on a site, live without a restart. Only a
+    /// `site_choice` or `operator_assigned` plugin is switched per site.
     Enable {
-        /// The blog's machine name.
+        /// The site's machine name.
         machine_name: String,
         /// The plugin's machine name.
         plugin: String,
     },
-    /// Disable a catalogue plugin on a blog, live without a restart. Its
-    /// data on the blog is kept.
+    /// Disable a catalogue plugin on a site, live without a restart. Its
+    /// data on the site is kept.
     Disable {
-        /// The blog's machine name.
+        /// The site's machine name.
         machine_name: String,
         /// The plugin's machine name.
         plugin: String,
@@ -423,66 +423,66 @@ enum BlogPluginAction {
 }
 
 #[derive(Subcommand)]
-enum BlogDomainAction {
-    /// Add a further domain to a blog, live without a restart. The
+enum SiteDomainAction {
+    /// Add a further domain to a site, live without a restart. The
     /// `BASE_DOMAIN` apex is taken only by `default`, the network itself.
     Add {
-        /// The blog's machine name.
+        /// The site's machine name.
         machine_name: String,
-        /// The host name to route to the blog.
+        /// The host name to route to the site.
         hostname: String,
     },
-    /// Make one of a blog's domains its primary domain, the address its
+    /// Make one of a site's domains its primary domain, the address its
     /// absolute links name, live without a restart. The old primary stays a
-    /// domain of the blog.
+    /// domain of the site.
     Primary {
-        /// The blog's machine name.
+        /// The site's machine name.
         machine_name: String,
-        /// One of the blog's domains.
+        /// One of the site's domains.
         hostname: String,
     },
-    /// Remove a domain from a blog, live without a restart. The primary
+    /// Remove a domain from a site, live without a restart. The primary
     /// domain is refused: make another domain primary first.
     Remove {
-        /// The blog's machine name.
+        /// The site's machine name.
         machine_name: String,
-        /// One of the blog's domains, not its primary.
+        /// One of the site's domains, not its primary.
         hostname: String,
     },
 }
 
 #[derive(Subcommand)]
-enum BlogMemberAction {
-    /// Add an account to a blog as a member holding one or more of the
-    /// blog's roles. The answer is the same whether or not such an account
+enum SiteMemberAction {
+    /// Add an account to a site as a member holding one or more of the
+    /// site's roles. The answer is the same whether or not such an account
     /// exists.
     Add {
-        /// The blog's machine name.
+        /// The site's machine name.
         machine_name: String,
         /// The account's exact username or email address.
         username_or_email: String,
-        /// A role of the blog's (`owner`, `author`, `moderator` or one it
+        /// A role of the site's (`owner`, `author`, `moderator` or one it
         /// added); repeat for more than one.
         #[arg(long = "role", required = true)]
         roles: Vec<String>,
     },
-    /// List a blog's members and their roles there.
+    /// List a site's members and their roles there.
     List {
-        /// The blog's machine name.
+        /// The site's machine name.
         machine_name: String,
     },
 }
 
 #[derive(Subcommand)]
-enum BlogRoleAction {
-    /// Add a role of the blog's own, or add permissions to one it has. A
+enum SiteRoleAction {
+    /// Add a role of the site's own, or add permissions to one it has. A
     /// network only permission is refused.
     Add {
-        /// The blog's machine name.
+        /// The site's machine name.
         machine_name: String,
-        /// The role's name on the blog.
+        /// The role's name on the site.
         role: String,
-        /// A permission the role holds on the blog; repeat for more.
+        /// A permission the role holds on the site; repeat for more.
         #[arg(long = "permission")]
         permissions: Vec<String>,
     },
@@ -564,10 +564,10 @@ enum ConfigAction {
         /// Remove stale .yml config files after exporting.
         #[arg(long)]
         clean: bool,
-        /// Export only this blog's own config (`host` mode), by its machine
-        /// name; nothing the blog inherits from the network is written.
+        /// Export only this site's own config (`host` mode), by its machine
+        /// name; nothing the site inherits from the network is written.
         #[arg(long)]
-        blog: Option<String>,
+        site: Option<String>,
     },
     /// Import config from YAML files.
     Import {
@@ -577,22 +577,22 @@ enum ConfigAction {
         /// Validate files without writing to the database.
         #[arg(long)]
         dry_run: bool,
-        /// Import into this blog (`host` mode), by its machine name: every
+        /// Import into this site (`host` mode), by its machine name: every
         /// row lands on it, and a file only the network holds is skipped.
         #[arg(long)]
-        blog: Option<String>,
+        site: Option<String>,
     },
 }
 
 #[derive(Subcommand)]
 enum MailAction {
-    /// Show one blog's sending limits, or set its own in place of the
-    /// network's `MAIL_BLOG_*_LIMIT` defaults. A limit not given keeps what
-    /// the blog has; 0 means no limit. With no blog named, list the blogs'
+    /// Show one site's sending limits, or set its own in place of the
+    /// network's `MAIL_SITE_*_LIMIT` defaults. A limit not given keeps what
+    /// the site has; 0 means no limit. With no site named, list the sites'
     /// machine names.
     Limits {
-        /// The blog's machine name.
-        blog: Option<String>,
+        /// The site's machine name.
+        site: Option<String>,
         /// Bulk mail per hour.
         #[arg(long)]
         hourly: Option<u32>,
@@ -602,11 +602,11 @@ enum MailAction {
         /// Transactional mail per hour.
         #[arg(long)]
         transactional_hourly: Option<u32>,
-        /// Drop the blog's own limits, so the network defaults apply again.
+        /// Drop the site's own limits, so the network defaults apply again.
         #[arg(long, conflicts_with_all = ["hourly", "daily", "transactional_hourly"])]
         clear: bool,
     },
-    /// Stop all mail to an address from every blog, as a hard bounce does.
+    /// Stop all mail to an address from every site, as a hard bounce does.
     Suppress {
         /// The address.
         address: String,
@@ -692,9 +692,9 @@ enum ReferencesAction {
     /// would have. Run once after upgrading to the release that adds the
     /// index, and to repair it.
     Rebuild {
-        /// Rebuild only this blog (its machine name); every blog otherwise.
+        /// Rebuild only this site (its machine name); every site otherwise.
         #[arg(long)]
-        blog: Option<String>,
+        site: Option<String>,
     },
 }
 
@@ -725,10 +725,10 @@ enum ExportAction {
         /// Write the records here instead of standard output.
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
-        /// Export this blog's groups (its machine name) rather than the
-        /// network's own site's.
+        /// Export this site's groups (its machine name) rather than the
+        /// main site's.
         #[arg(long)]
-        blog: Option<String>,
+        site: Option<String>,
     },
     /// Write the site's book outlines (`trovato_book`) as import records: the
     /// item of every page, then the `book_page` records that place them
@@ -740,25 +740,25 @@ enum ExportAction {
         /// Write the records here instead of standard output.
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
-        /// Export this blog's outlines (its machine name) rather than the
-        /// network's own site's.
+        /// Export this site's outlines (its machine name) rather than the
+        /// main site's.
         #[arg(long)]
-        blog: Option<String>,
+        site: Option<String>,
     },
-    /// Write a blog's own accounts as `user` import records: id, name,
+    /// Write a site's own accounts as `user` import records: id, name,
     /// address, display name, status and creation date, with no password and
-    /// no roles. With `--blog`, that blog's accounts; without it, the
-    /// network's own (the default tenant's).
+    /// no roles. With `--site`, that site's accounts; without it, the
+    /// main site's (the default tenant's).
     ///
-    /// Importing the file into the same blog (`trovato import --blog`)
+    /// Importing the file into the same site (`trovato import --site`)
     /// reproduces the accounts, and importing it again changes nothing.
     Users {
         /// Write the records here instead of standard output.
         #[arg(short, long)]
         output: Option<std::path::PathBuf>,
-        /// Export this blog's accounts (its machine name).
+        /// Export this site's accounts (its machine name).
         #[arg(long)]
-        blog: Option<String>,
+        site: Option<String>,
     },
 }
 
@@ -817,11 +817,11 @@ enum UserAction {
         /// New password (checked against the site's password policy). If
         /// omitted, reads from stdin.
         password: Option<String>,
-        /// The account of this blog (its machine name), not the network's.
-        /// An account belongs to one blog, or to the network; the same
+        /// The account of this site (its machine name), not the network's.
+        /// An account belongs to one site, or to the network; the same
         /// username may be on both.
         #[arg(long)]
-        blog: Option<String>,
+        site: Option<String>,
     },
     /// Give a user a role.
     RoleAdd {
@@ -993,27 +993,27 @@ enum PluginAction {
         /// Plugin machine name.
         name: String,
     },
-    /// Set how a catalogue plugin is offered to blogs in `host` mode, live
-    /// without a restart: `blog_choice` (each blog enables it for itself),
-    /// `required` (on for every blog, the default), `network_only` (never
-    /// on a blog) or `operator_assigned` (only on the blogs the operator
-    /// enables it for, with `trovato blog plugin enable`; no blog sees it).
+    /// Set how a catalogue plugin is offered to sites in `host` mode, live
+    /// without a restart: `site_choice` (each site enables it for itself),
+    /// `required` (on for every site, the default), `network_only` (never
+    /// on a site) or `operator_assigned` (only on the sites the operator
+    /// enables it for, with `trovato site plugin enable`; no site sees it).
     Policy {
         /// Plugin machine name.
         name: String,
-        /// `blog_choice`, `required`, `network_only` or `operator_assigned`.
+        /// `site_choice`, `required`, `network_only` or `operator_assigned`.
         policy: String,
     },
-    /// Put the network's rows of a plugin's tables declared per blog
-    /// (`blog_tables`) on one blog, in one transaction, printing the count
-    /// per table: for a plugin that ran on that one blog before it declared
+    /// Put the network's rows of a plugin's tables declared per site
+    /// (`site_tables`) on one site, in one transaction, printing the count
+    /// per table: for a plugin that ran on that one site before it declared
     /// them. Refused unless the plugin is `operator_assigned` and enabled on
-    /// exactly that blog.
-    BlogTables {
+    /// exactly that site.
+    SiteTables {
         /// Plugin machine name.
         name: String,
-        /// The blog's machine name.
-        #[arg(long, value_name = "BLOG")]
+        /// The site's machine name.
+        #[arg(long, value_name = "SITE")]
         assign: String,
         /// Print the counts and write nothing.
         #[arg(long)]
@@ -1082,14 +1082,14 @@ async fn main() -> Result<()> {
             file,
             dry_run,
             in_process,
-            blog,
+            site,
             skip_upload_limits,
         }) => {
             run_import_command(
                 &file,
                 dry_run,
                 in_process,
-                blog.as_deref(),
+                site.as_deref(),
                 import::ImportOptions { skip_upload_limits },
             )
             .await
@@ -1133,7 +1133,7 @@ async fn main() -> Result<()> {
         // match stays exhaustive.
         Some(Commands::Doc { action }) => std::process::exit(run_doc_command(&action)),
         Some(Commands::Files { action }) => run_files_command(action).await,
-        Some(Commands::Blog { action }) => run_blog_command(action).await,
+        Some(Commands::Site { action }) => run_site_command(action).await,
         Some(Commands::Theme { action }) => run_theme_command(action).await,
     };
     // The spans still waiting in the export batch are sent before the
@@ -1215,7 +1215,7 @@ async fn run_demo_command(demo: generate::demo::Demo, admin_password: &str) -> R
         return Ok(());
     }
     println!(
-        "Wrote {} demo posts in {:.1} s: each blog answers at <name>.{}; demo_admin and every \
+        "Wrote {} demo posts in {:.1} s: each site answers at <name>.{}; demo_admin and every \
          author sign in with the given password.",
         report.phases.iter().map(|p| p.rows).sum::<u64>(),
         report.total_seconds(),
@@ -1226,7 +1226,7 @@ async fn run_demo_command(demo: generate::demo::Demo, admin_password: &str) -> R
     Ok(())
 }
 
-/// `trovato theme`: blog themes (`theme::choice::set_for_host`).
+/// `trovato theme`: site themes (`theme::choice::set_for_host`).
 async fn run_theme_command(action: ThemeAction) -> Result<()> {
     let ThemeAction::Set {
         host,
@@ -1248,7 +1248,7 @@ async fn run_theme_command(action: ThemeAction) -> Result<()> {
         .await
         .context("failed to initialize application state")?;
     theme::choice::set_for_host(state.db(), state.theme(), &host, &machine_name, settings).await?;
-    println!("The blog at {host} now uses {machine_name}.");
+    println!("The site at {host} now uses {machine_name}.");
     // `write` bumped the generation already; this clear also waits the four
     // reads every server makes, so the command returns once they serve it.
     println!("{}", bump_from_cli(&config, &[CacheKind::Themes]).await);
@@ -1625,7 +1625,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // callback without asking for `api` is logged and registers nothing), and
     // the owner routes of the vocabulary owners plugins declare (B108).
     // Rebuilt when the gathers change, so a new gather route or feed serves
-    // without a restart, and looked up per blog in `host` mode.
+    // without a restart, and looked up per site in `host` mode.
     let live_routes = routes::live::LiveRoutes::install(
         &state,
         inner_router.clone().with_state(state.clone()),
@@ -1735,7 +1735,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // page is drawn in the request's theme too.
         .layer(axum::middleware::from_fn(trovato_kernel::middleware::scope_theme))
         .layer(session_layer)
-        // Which blog this request is for: a no-op in `Default` mode (the only
+        // Which site this request is for: a no-op in `Default` mode (the only
         // mode an install that never sets `TENANT_RESOLUTION_METHOD` ever
         // sees). In `Host` mode an unrecognised hostname gets its bare 404
         // here, outside the session, authentication, rate-limit and
@@ -2235,7 +2235,7 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
         PluginAction::Disable { name } => {
             plugin::cli::cmd_plugin_disable(&pool, &config.slots, &name).await?;
         }
-        PluginAction::BlogTables {
+        PluginAction::SiteTables {
             name,
             assign,
             dry_run,
@@ -2244,7 +2244,7 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
             let (info, _dir) = discovered
                 .get(&name)
                 .with_context(|| format!("plugin '{name}' not found"))?;
-            let moved = plugin::blog_tables::assign_to_blog(&pool, info, &assign, dry_run).await?;
+            let moved = plugin::site_tables::assign_to_site(&pool, info, &assign, dry_run).await?;
             for row in &moved {
                 if dry_run {
                     println!(
@@ -2258,21 +2258,21 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
             return Ok(());
         }
         PluginAction::Policy { name, policy } => {
-            let parsed = plugin::blog_plugins::BlogPolicy::parse(&policy).with_context(|| {
+            let parsed = plugin::site_plugins::SitePolicy::parse(&policy).with_context(|| {
                 format!(
-                    "unknown policy {policy:?}: use blog_choice, required, network_only or \
+                    "unknown policy {policy:?}: use site_choice, required, network_only or \
                      operator_assigned"
                 )
             })?;
-            let changed = plugin::blog_plugins::set_policy(&pool, &name, parsed).await?;
+            let changed = plugin::site_plugins::set_policy(&pool, &name, parsed).await?;
             println!(
-                "{name} is {parsed} on blogs{}.",
+                "{name} is {parsed} on sites{}.",
                 if changed { "" } else { " (it already was)" }
             );
             if changed {
                 println!(
                     "{}",
-                    bump_from_cli(&config, &[CacheKind::BlogPlugins]).await
+                    bump_from_cli(&config, &[CacheKind::SitePlugins]).await
                 );
                 purge_edge_from_cli(&config).await?;
             }
@@ -2296,12 +2296,12 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
         .context("failed to create database pool")?;
 
     // Resolved before anything is written (schema preparation included), so
-    // a name that is no blog stops the command first.
-    let blog = match &action {
-        ConfigAction::Export { blog, .. } | ConfigAction::Import { blog, .. } => blog.as_deref(),
+    // a name that is no site stops the command first.
+    let site = match &action {
+        ConfigAction::Export { site, .. } | ConfigAction::Import { site, .. } => site.as_deref(),
     };
-    let scope = match blog {
-        Some(blog) => Some(config_storage::blog::scope(&pool, blog).await?),
+    let scope = match site {
+        Some(site) => Some(config_storage::site::scope(&pool, site).await?),
         None => None,
     };
 
@@ -2324,7 +2324,7 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
     let storage = config_storage::DirectConfigStorage::new(pool.clone())
         .with_files(files)
         .with_plugins(plugins)
-        // Feed paths are compared per blog only where blogs are served apart.
+        // Feed paths are compared per site only where sites are served apart.
         .with_host_mode(matches!(
             config.runtime.tenant_resolution,
             trovato_kernel::middleware::TenantResolution::Host
@@ -2362,8 +2362,8 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
             }
         }
     };
-    // In the blog's scope, as a request on its own host: every read and
-    // write the command makes is the blog's.
+    // In the site's scope, as a request on its own host: every read and
+    // write the command makes is the site's.
     let imported: Result<Option<config_storage::yaml::ConfigOpResult>> = match scope {
         Some(scope) => tenant_scope::scope(scope, run).await,
         None => run.await,
@@ -2450,7 +2450,7 @@ async fn run_user_command(action: UserAction) -> Result<()> {
         UserAction::ResetPassword {
             username,
             password,
-            blog,
+            site,
         } => {
             let password = match password {
                 Some(p) => p,
@@ -2464,7 +2464,7 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 anyhow::bail!("{msg}");
             }
 
-            let scope = export_scope(&pool, blog.as_deref()).await?;
+            let scope = export_scope(&pool, site.as_deref()).await?;
             let user = tenant_scope::scope(scope, models::User::find_by_name(&pool, &username))
                 .await?
                 .context(format!("User '{username}' not found."))?;
@@ -2573,15 +2573,15 @@ async fn run_user_command(action: UserAction) -> Result<()> {
     Ok(())
 }
 
-/// `trovato blog disable` and `enable`: one call into
-/// `services::blog_roles::set_enabled`, then the bump that tells every server.
-async fn set_blog_enabled(
+/// `trovato site disable` and `enable`: one call into
+/// `services::site_roles::set_enabled`, then the bump that tells every server.
+async fn set_site_enabled(
     pool: &sqlx::PgPool,
     config: &Config,
     machine_name: &str,
     enable: bool,
 ) -> Result<()> {
-    let changed = services::blog_roles::set_enabled(pool, machine_name, enable).await?;
+    let changed = services::site_roles::set_enabled(pool, machine_name, enable).await?;
     println!(
         "{machine_name} is {}{}.",
         if enable { "enabled" } else { "disabled" },
@@ -2594,30 +2594,30 @@ async fn set_blog_enabled(
     Ok(())
 }
 
-/// `trovato blog`: `create` calls into `services::tenant_service`, the rest
-/// into `services::blog_roles`, the same paths the admin screens a later
+/// `trovato site`: `create` calls into `services::tenant_service`, the rest
+/// into `services::site_roles`, the same paths the admin screens a later
 /// part adds call through.
-async fn run_blog_command(action: BlogAction) -> Result<()> {
+async fn run_site_command(action: SiteAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let pool = db::create_pool(&config)
         .await
         .context("failed to create database pool")?;
     prepare_schema_for_cli(&pool, &config).await?;
-    // A role grant validates `use <format>` against the blogs' own formats,
+    // A role grant validates `use <format>` against the sites' own formats,
     // which this process has not loaded.
     content::text_format::reload(&pool)
         .await
         .context("failed to load the text formats")?;
 
     match action {
-        BlogAction::Create {
+        SiteAction::Create {
             machine_name,
             name,
             owner,
             owner_mail,
             domain,
         } => {
-            let blog = services::tenant_service::create_blog_with_new_owner(
+            let site = services::tenant_service::create_site_with_new_owner(
                 &pool,
                 name.as_deref().unwrap_or(&machine_name),
                 &machine_name,
@@ -2629,12 +2629,12 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
             )
             .await?;
             println!(
-                "Created blog '{}' ({}), owned by '{}' (an account of the blog, with no password).",
-                blog.tenant.name,
-                blog.tenant.id,
+                "Created site '{}' ({}), owned by '{}' (an account of the site, with no password).",
+                site.tenant.name,
+                site.tenant.id,
                 owner.trim()
             );
-            if let Some(primary) = &blog.primary_domain {
+            if let Some(primary) = &site.primary_domain {
                 println!("Primary domain: {primary}");
             }
             if let Some(domain) = &domain {
@@ -2645,16 +2645,16 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
                 bump_from_cli(&config, &[CacheKind::TenantDomains]).await
             );
         }
-        BlogAction::Member {
+        SiteAction::Member {
             action:
-                BlogMemberAction::Add {
+                SiteMemberAction::Add {
                     machine_name,
                     username_or_email,
                     roles,
                 },
         } => {
             let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
-            services::blog_roles::add_member(&pool, &machine_name, &username_or_email, &roles)
+            services::site_roles::add_member(&pool, &machine_name, &username_or_email, &roles)
                 .await?;
             println!(
                 "If an account {username_or_email:?} exists, it is now a member of {machine_name} \
@@ -2666,11 +2666,11 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
                 bump_from_cli(&config, &[CacheKind::Permissions, CacheKind::TenantDomains]).await
             );
         }
-        BlogAction::Member {
-            action: BlogMemberAction::List { machine_name },
+        SiteAction::Member {
+            action: SiteMemberAction::List { machine_name },
         } => {
-            let blog = services::blog_roles::find_blog(&pool, &machine_name).await?;
-            for member in services::blog_roles::list_members(&pool, blog.id).await? {
+            let site = services::site_roles::find_site(&pool, &machine_name).await?;
+            for member in services::site_roles::list_members(&pool, site.id).await? {
                 println!(
                     "{}\t{}\t{}",
                     member.name,
@@ -2679,25 +2679,25 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
                 );
             }
         }
-        BlogAction::Role {
+        SiteAction::Role {
             action:
-                BlogRoleAction::Add {
+                SiteRoleAction::Add {
                     machine_name,
                     role,
                     permissions,
                 },
         } => {
             let permissions: Vec<&str> = permissions.iter().map(String::as_str).collect();
-            services::blog_roles::add_role(&pool, &machine_name, &role, &permissions).await?;
+            services::site_roles::add_role(&pool, &machine_name, &role, &permissions).await?;
             println!("Role {role:?} on {machine_name} holds what it held and {permissions:?}.");
             println!(
                 "{}",
                 bump_from_cli(&config, &[CacheKind::Permissions]).await
             );
         }
-        BlogAction::Domain {
+        SiteAction::Domain {
             action:
-                BlogDomainAction::Add {
+                SiteDomainAction::Add {
                     machine_name,
                     hostname,
                 },
@@ -2716,9 +2716,9 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
                 bump_from_cli(&config, &[CacheKind::TenantDomains]).await
             );
         }
-        BlogAction::Domain {
+        SiteAction::Domain {
             action:
-                BlogDomainAction::Primary {
+                SiteDomainAction::Primary {
                     machine_name,
                     hostname,
                 },
@@ -2739,9 +2739,9 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
                 );
             }
         }
-        BlogAction::Domain {
+        SiteAction::Domain {
             action:
-                BlogDomainAction::Remove {
+                SiteDomainAction::Remove {
                     machine_name,
                     hostname,
                 },
@@ -2755,19 +2755,19 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
                 bump_from_cli(&config, &[CacheKind::TenantDomains]).await
             );
         }
-        BlogAction::Disable { machine_name } => {
-            set_blog_enabled(&pool, &config, &machine_name, false).await?;
+        SiteAction::Disable { machine_name } => {
+            set_site_enabled(&pool, &config, &machine_name, false).await?;
         }
-        BlogAction::Enable { machine_name } => {
-            set_blog_enabled(&pool, &config, &machine_name, true).await?;
+        SiteAction::Enable { machine_name } => {
+            set_site_enabled(&pool, &config, &machine_name, true).await?;
         }
-        BlogAction::Plugin { action } => {
+        SiteAction::Plugin { action } => {
             let (machine_name, plugin_name, enable) = match action {
-                BlogPluginAction::Enable {
+                SitePluginAction::Enable {
                     machine_name,
                     plugin,
                 } => (machine_name, plugin, true),
-                BlogPluginAction::Disable {
+                SitePluginAction::Disable {
                     machine_name,
                     plugin,
                 } => (machine_name, plugin, false),
@@ -2776,10 +2776,10 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
                 // The plugins' routes come from `tap_menu`, so the plugins are
                 // loaded, and the routes built, as `trovato serve` does, to
                 // refuse a plugin whose route shape another plugin on the
-                // blog serves.
+                // site serves.
                 let (state, skips) = plugin_routes_from_cli(&config).await?;
                 let menus: Vec<_> = state.menu_registry().all().cloned().collect();
-                plugin::blog_plugins::enable_for_blog(
+                plugin::site_plugins::enable_for_site(
                     &pool,
                     &machine_name,
                     &plugin_name,
@@ -2788,7 +2788,7 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
                 )
                 .await?
             } else {
-                plugin::blog_plugins::set_for_blog(&pool, &machine_name, &plugin_name, false)
+                plugin::site_plugins::set_for_site(&pool, &machine_name, &plugin_name, false)
                     .await?
             };
             println!(
@@ -2799,7 +2799,7 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
             if changed {
                 println!(
                     "{}",
-                    bump_from_cli(&config, &[CacheKind::BlogPlugins]).await
+                    bump_from_cli(&config, &[CacheKind::SitePlugins]).await
                 );
                 purge_edge_from_cli(&config).await?;
             }
@@ -2809,7 +2809,7 @@ async fn run_blog_command(action: BlogAction) -> Result<()> {
 }
 
 /// A domain change's refusal as the network admin screen words it, so
-/// `trovato blog domain` and the screen refuse alike; any other error as it
+/// `trovato site domain` and the screen refuse alike; any other error as it
 /// is.
 fn domain_refusal(e: anyhow::Error) -> anyhow::Error {
     match e.downcast_ref::<services::tenant_service::Refusal>() {
@@ -2837,7 +2837,7 @@ async fn plugin_routes_from_cli(
 
 /// The part of `trovato plugin list` that needs the plugins loaded: each
 /// plugin route the server would not serve, with the reason, network wide
-/// and on each blog that owns a gather it collides with, found the way
+/// and on each site that owns a gather it collides with, found the way
 /// `trovato serve` finds them. Prints nothing when every route is served;
 /// says so on stderr when the plugins could not be loaded or the routes
 /// built, without failing the listing above it.
@@ -2849,7 +2849,7 @@ async fn print_skipped_plugin_routes(config: &Config, pool: &sqlx::PgPool) {
             return;
         }
     };
-    if skips.shared.is_empty() && skips.blogs.is_empty() {
+    if skips.shared.is_empty() && skips.sites.is_empty() {
         return;
     }
     println!();
@@ -2860,10 +2860,10 @@ async fn print_skipped_plugin_routes(config: &Config, pool: &sqlx::PgPool) {
             route.plugin, route.method, route.path, route.reason
         );
     }
-    for (blog, routes) in &skips.blogs {
-        let name = match models::tenant::Tenant::find_by_id(pool, *blog).await {
+    for (site, routes) in &skips.sites {
+        let name = match models::tenant::Tenant::find_by_id(pool, *site).await {
             Ok(Some(tenant)) => tenant.machine_name,
-            _ => blog.to_string(),
+            _ => site.to_string(),
         };
         for route in routes {
             println!(
@@ -3011,7 +3011,7 @@ async fn run_import_command(
     file: &std::path::Path,
     dry_run: bool,
     in_process: bool,
-    blog: Option<&str>,
+    site: Option<&str>,
     options: import::ImportOptions,
 ) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
@@ -3024,7 +3024,7 @@ async fn run_import_command(
     let mut stdin_data = None;
     if !in_process {
         let pool = db::create_pool(&config).await?;
-        let tenant = blog_tenant(&pool, blog).await?;
+        let tenant = site_tenant(&pool, site).await?;
         match import_through_server(
             &config,
             &pool,
@@ -3059,10 +3059,10 @@ async fn run_import_command(
         }
     };
     // In the same scope a server's job for the same site runs in, so the
-    // database ends the same whichever path ran: a blog's, or the network's
+    // database ends the same whichever path ran: a site's, or the network's
     // own site (every model write and delete scoped to it).
-    let scope = match blog {
-        Some(blog) => tenant_scope::of_blog(state.db(), blog).await?,
+    let scope = match site {
+        Some(site) => tenant_scope::of_site(state.db(), site).await?,
         None => tenant_scope::Scope {
             tenant: models::tenant::DEFAULT_TENANT_ID,
             network_host: true,
@@ -3073,12 +3073,12 @@ async fn run_import_command(
     refusals_are_a_failure(&report)
 }
 
-/// The tenant `--blog` names, `None` for the network's own site.
-async fn blog_tenant(pool: &sqlx::PgPool, blog: Option<&str>) -> Result<Option<Uuid>> {
-    let Some(blog) = blog else {
+/// The tenant `--site` names, `None` for the network's own site.
+async fn site_tenant(pool: &sqlx::PgPool, site: Option<&str>) -> Result<Option<Uuid>> {
+    let Some(site) = site else {
         return Ok(None);
     };
-    Ok(Some(tenant_scope::of_blog(pool, blog).await?.tenant))
+    Ok(Some(tenant_scope::of_site(pool, site).await?.tenant))
 }
 
 /// Hand the import to the running server and wait for its result: `None`
@@ -3316,7 +3316,7 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
             let mut failed = 0usize;
             let mut deleted = 0usize;
             for id in &ids {
-                match delete_item_in_its_blog(&state, *id, &operator).await {
+                match delete_item_in_its_site(&state, *id, &operator).await {
                     Ok(true) => {
                         deleted += 1;
                         let id_text = id.to_string();
@@ -3367,11 +3367,11 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
 }
 
 /// Delete item `id` through `ItemService::delete` inside the scope of the
-/// blog the item belongs to, as a request on that blog's own host would: the
-/// menu links and aliases the delete takes with it are then that blog's
-/// only, never another blog's link at the same path. `Ok(false)` when there
+/// site the item belongs to, as a request on that site's own host would: the
+/// menu links and aliases the delete takes with it are then that site's
+/// only, never another site's link at the same path. `Ok(false)` when there
 /// is no such item.
-async fn delete_item_in_its_blog(
+async fn delete_item_in_its_site(
     state: &AppState,
     id: Uuid,
     operator: &tap::UserContext,
@@ -3618,14 +3618,14 @@ async fn run_queue_runner_command(action: QueueRunnerAction) -> Result<()> {
 /// Run a `trovato mail` command, through the kernel's own write functions
 /// (`services::mail_worker`), each change written to the site log.
 async fn run_mail_command(action: MailAction) -> Result<()> {
-    use trovato_kernel::services::mail_worker::{self, BlogMailLimits};
+    use trovato_kernel::services::mail_worker::{self, SiteMailLimits};
     let config = Config::from_env().context("failed to load configuration")?;
     let pool = db::create_pool(&config)
         .await
         .context("failed to create database pool")?;
     match action {
         MailAction::Limits {
-            blog,
+            site,
             hourly,
             daily,
             transactional_hourly,
@@ -3633,64 +3633,64 @@ async fn run_mail_command(action: MailAction) -> Result<()> {
         } => {
             let changing =
                 clear || hourly.is_some() || daily.is_some() || transactional_hourly.is_some();
-            let Some(blog) = blog else {
+            let Some(site) = site else {
                 if changing {
-                    anyhow::bail!("name the blog whose limits to change");
+                    anyhow::bail!("name the site whose limits to change");
                 }
-                let blogs: Vec<(String, String)> =
+                let sites: Vec<(String, String)> =
                     sqlx::query_as("SELECT machine_name, name FROM tenant ORDER BY machine_name")
                         .fetch_all(&pool)
                         .await
-                        .context("failed to list the blogs")?;
-                println!("Blogs, by machine name:");
-                for (machine_name, name) in blogs {
+                        .context("failed to list the sites")?;
+                println!("Sites, by machine name:");
+                for (machine_name, name) in sites {
                     println!("  {machine_name}  ({name})");
                 }
                 return Ok(());
             };
-            let tenant = models::tenant::Tenant::find_by_machine_name(&pool, &blog)
+            let tenant = models::tenant::Tenant::find_by_machine_name(&pool, &site)
                 .await?
-                .ok_or_else(|| anyhow::anyhow!("no blog with machine name '{blog}'"))?;
-            let mut limits = mail_worker::blog_mail_limits(&pool, tenant.id).await?;
+                .ok_or_else(|| anyhow::anyhow!("no site with machine name '{site}'"))?;
+            let mut limits = mail_worker::site_mail_limits(&pool, tenant.id).await?;
             if clear {
-                limits = BlogMailLimits::default();
+                limits = SiteMailLimits::default();
             }
             limits.hourly = hourly.or(limits.hourly);
             limits.daily = daily.or(limits.daily);
             limits.transactional_hourly = transactional_hourly.or(limits.transactional_hourly);
             if changing {
-                mail_worker::set_blog_mail_limits(&pool, tenant.id, &limits).await?;
+                mail_worker::set_site_mail_limits(&pool, tenant.id, &limits).await?;
                 let stored = serde_json::to_string(&limits)?;
                 system_log::record_info(
                     &pool,
                     "config",
-                    "blog mail limits saved",
-                    &[("blog", &blog), ("mail_limits", &stored), ("source", "cli")],
+                    "site mail limits saved",
+                    &[("site", &site), ("mail_limits", &stored), ("source", "cli")],
                 )
                 .await;
             }
             let shown = |own: Option<u32>, default: i64| match own {
-                Some(0) => "no limit (this blog's own)".to_string(),
-                Some(n) => format!("{n} (this blog's own)"),
+                Some(0) => "no limit (this site's own)".to_string(),
+                Some(n) => format!("{n} (this site's own)"),
                 None if default == 0 => "no limit (network default)".to_string(),
                 None => format!("{default} (network default)"),
             };
             println!(
-                "Mail limits for '{blog}' (network defaults as this shell's MAIL_BLOG_* settings give them):"
+                "Mail limits for '{site}' (network defaults as this shell's MAIL_SITE_* settings give them):"
             );
             println!(
                 "  bulk per hour:          {}",
-                shown(limits.hourly, config.mail.blog_hourly_limit)
+                shown(limits.hourly, config.mail.site_hourly_limit)
             );
             println!(
                 "  bulk per day:           {}",
-                shown(limits.daily, config.mail.blog_daily_limit)
+                shown(limits.daily, config.mail.site_daily_limit)
             );
             println!(
                 "  transactional per hour: {}",
                 shown(
                     limits.transactional_hourly,
-                    config.mail.blog_transactional_hourly_limit
+                    config.mail.site_transactional_hourly_limit
                 )
             );
         }
@@ -3715,11 +3715,11 @@ async fn run_mail_command(action: MailAction) -> Result<()> {
                 .await;
                 if done == mail_worker::Suppressed::Widened {
                     println!(
-                        "{address} was suppressed for a complaint (bulk mail only); no blog \
+                        "{address} was suppressed for a complaint (bulk mail only); no site \
                          will send it any mail now."
                     );
                 } else {
-                    println!("No blog will mail {address} any more.");
+                    println!("No site will mail {address} any more.");
                 }
             }
         }
@@ -3862,9 +3862,9 @@ async fn run_references_command(action: ReferencesAction) -> Result<()> {
         .await
         .context("failed to create database pool")?;
     match action {
-        ReferencesAction::Rebuild { blog } => {
+        ReferencesAction::Rebuild { site } => {
             let reports =
-                trovato_kernel::content::references::rebuild_blogs(&pool, blog.as_deref()).await?;
+                trovato_kernel::content::references::rebuild_sites(&pool, site.as_deref()).await?;
             for (name, report) in reports {
                 println!(
                     "Rebuilt the references of {} items on '{name}': {} references.",
@@ -3942,7 +3942,7 @@ async fn clear_caches(config: &Config, kinds: &[CacheKind]) -> Result<()> {
 /// cannot be reached is reported rather than turned into a failure.
 /// Send the edge cache purge a change queued in this process now: the
 /// command ends before a server's drain would run, and the queue is this
-/// process's own. A change to which plugins a blog runs queues a purge of
+/// process's own. A change to which plugins a site runs queues a purge of
 /// everything, since a cached page may carry what a plugin rendered.
 async fn purge_edge_from_cli(config: &Config) -> Result<()> {
     let state = AppState::new(config)
@@ -3983,7 +3983,7 @@ fn print_config_summary(
     for (entity_type, count) in counts {
         println!("  {entity_type}: {count}");
     }
-    // Only an import into one blog counts these, so a plain run prints as
+    // Only an import into one site counts these, so a plain run prints as
     // it always has.
     for (label, count) in [("unchanged", result.unchanged), ("skipped", result.skipped)] {
         if count > 0 {
@@ -4215,21 +4215,21 @@ fn write_images(
 async fn run_export_command(action: ExportAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     match action {
-        ExportAction::Groups { output, blog } => {
+        ExportAction::Groups { output, site } => {
             let pool = db::create_pool(&config).await?;
-            let scope = export_scope(&pool, blog.as_deref()).await?;
+            let scope = export_scope(&pool, site.as_deref()).await?;
             let records = tenant_scope::scope(scope, import::export_groups(&pool)).await?;
             write_export(&records, output)?;
         }
-        ExportAction::Books { output, blog } => {
+        ExportAction::Books { output, site } => {
             let pool = db::create_pool(&config).await?;
-            let scope = export_scope(&pool, blog.as_deref()).await?;
+            let scope = export_scope(&pool, site.as_deref()).await?;
             let records = tenant_scope::scope(scope, import::export_books(&pool)).await?;
             write_export(&records, output)?;
         }
-        ExportAction::Users { output, blog } => {
+        ExportAction::Users { output, site } => {
             let pool = db::create_pool(&config).await?;
-            let scope = export_scope(&pool, blog.as_deref()).await?;
+            let scope = export_scope(&pool, site.as_deref()).await?;
             let records = tenant_scope::scope(scope, import::export_users(&pool)).await?;
             write_export(&records, output)?;
         }
@@ -4237,10 +4237,10 @@ async fn run_export_command(action: ExportAction) -> Result<()> {
     Ok(())
 }
 
-/// The scope an export runs in: the blog's, or the network's own site.
-async fn export_scope(pool: &sqlx::PgPool, blog: Option<&str>) -> Result<tenant_scope::Scope> {
-    match blog {
-        Some(blog) => tenant_scope::of_blog(pool, blog).await,
+/// The scope an export runs in: the site's, or the network's own site.
+async fn export_scope(pool: &sqlx::PgPool, site: Option<&str>) -> Result<tenant_scope::Scope> {
+    match site {
+        Some(site) => tenant_scope::of_site(pool, site).await,
         None => Ok(tenant_scope::Scope {
             tenant: models::tenant::DEFAULT_TENANT_ID,
             network_host: true,

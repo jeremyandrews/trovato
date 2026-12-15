@@ -481,8 +481,8 @@ deleting anything.
 ### A hosted network
 
 A site with `hosted` set is a hosted network (host based tenancy): one install
-answers for the network's own host name, for every blog under `base_domain`,
-and for any blog's own domain listed in the site's `hostnames`. Without
+answers for the main site's host name, for every site under `base_domain`,
+and for any site's own domain listed in the site's `hostnames`. Without
 `hosted` nothing changes: the manifests are the same, byte for byte. With it,
 `render-site.sh` adds `TENANT_RESOLUTION_METHOD=host`, `NETWORK_HOST` and
 `BASE_DOMAIN` to the site's ConfigMap, makes `SITE_URL` `https://<network_host>`
@@ -511,8 +511,8 @@ names go to the load balancer in step 6. Leaving the site out of `sites`
 entirely would plan to destroy it. If trovato.rs is not served from AWS yet,
 the file below is all there is to do.
 
-The production sequence for `trovato.site`, with blogs at
-`<blog>.trovato.site` and trovato.rs as the blog `trovato-rs`. Work in
+The production sequence for `trovato.site`, with sites at
+`<site>.trovato.site` and trovato.rs as the site `trovato-rs`. Work in
 `~/trovato-ops`, a checkout of this repository, with `AWS_PROFILE=trovato-prod`:
 
 1. In `deploy/aws/envs/eu-south-1-prod/terraform.tfvars`, add `network` to
@@ -610,7 +610,7 @@ The production sequence for `trovato.site`, with blogs at
    unset PW
    ```
 
-6. Load the network's content and trovato.rs as its first blog:
+6. Load the network's content and trovato.rs as its first site:
 
    ```sh
    deploy/aws/scripts/load-network.sh network --trovato-rs ../trovato-site OWNER
@@ -618,7 +618,7 @@ The production sequence for `trovato.site`, with blogs at
 
    `../trovato-site` is a checkout of `jeremyandrews/trovato-site` at the
    commit `deploy/hosted/catalogue.toml` pins, with `config/` unchanged.
-   `OWNER` is the blog's owner: a new account of the blog `trovato-rs` (not
+   `OWNER` is the site's owner: a new account of the site `trovato-rs` (not
    the network's administrator), made with no password. The script imports
    `deploy/network-site/config`, runs `deploy/hosted/sites/trovato-rs/setup.sh`
    in one server pod, and prints at the end the two commands that set the
@@ -634,7 +634,7 @@ The production sequence for `trovato.site`, with blogs at
 Check it with `curl -sI https://trovato.site/` and `curl -sI https://trovato.rs/`,
 and `kubectl --context trovato -n network get cronjob trovato-cron` (a Job
 a minute). Cloudflare's universal certificate covers `trovato.site` and
-`*.trovato.site`, one level down, which is what the blogs use.
+`*.trovato.site`, one level down, which is what the sites use.
 
 ## 4. Deploying and rolling back
 

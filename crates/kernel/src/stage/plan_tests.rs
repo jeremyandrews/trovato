@@ -254,13 +254,13 @@ fn deleting_an_item_deletes_what_points_at_it() {
     );
 }
 
-/// Hosted tenancy: an alias path is one blog's. Deleting blog A's item takes
-/// A's link to A's `/about` with it, never blog B's link to B's own `/about`.
+/// Hosted tenancy: an alias path is one site's. Deleting site A's item takes
+/// A's link to A's `/about` with it, never site B's link to B's own `/about`.
 #[test]
-fn deleting_an_item_leaves_another_blogs_link_to_the_same_path() {
+fn deleting_an_item_leaves_another_sites_link_to_the_same_path() {
     let doomed = item(0);
-    let blog_a = Some(Uuid::from_u128(900));
-    let blog_b = Some(Uuid::from_u128(901));
+    let site_a = Some(Uuid::from_u128(900));
+    let site_b = Some(Uuid::from_u128(901));
     let alias_a = Uuid::from_u128(1000);
     let link_a = Uuid::from_u128(2000);
     let link_b = Uuid::from_u128(2001);
@@ -273,19 +273,19 @@ fn deleting_an_item_leaves_another_blogs_link_to_the_same_path() {
         live: LiveState {
             items: vec![live_item_row(doomed, 10)],
             aliases: vec![LiveAlias {
-                tenant: blog_a,
+                tenant: site_a,
                 id: alias_a,
                 alias: "/about".into(),
                 source: format!("/item/{doomed}"),
             }],
             menu_links: vec![
                 LiveMenuLink {
-                    tenant: blog_a,
+                    tenant: site_a,
                     id: link_a,
                     path: "/about".into(),
                 },
                 LiveMenuLink {
-                    tenant: blog_b,
+                    tenant: site_b,
                     id: link_b,
                     path: "/about".into(),
                 },

@@ -2,7 +2,7 @@
 //! The sitemap is an index of bounded chunks (B501).
 //!
 //! `/sitemap.xml` lists `/sitemap-items-<n>.xml` chunks and
-//! `/sitemap-pages.xml`. Every item test runs inside a blog of its own (a
+//! `/sitemap-pages.xml`. Every item test runs inside a site of its own (a
 //! fresh `tenant`), so the counts are exact however many items other tests
 //! left in the shared database; the chunk size is passed in, 3 here, as
 //! production passes 50,000.
@@ -30,15 +30,15 @@ fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
 }
 
-/// A blog nothing else uses, removed with everything on it when the test ends.
-async fn blog(app: &TestApp) -> Uuid {
+/// A site nothing else uses, removed with everything on it when the test ends.
+async fn site(app: &TestApp) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
         .bind(id)
         .bind(format!("b501-{}", id.simple()))
         .execute(&app.db)
         .await
-        .expect("create a blog");
+        .expect("create a site");
     let db = app.db.clone();
     defer_cleanup(move || async move {
         for sql in [
@@ -50,7 +50,7 @@ async fn blog(app: &TestApp) -> Uuid {
         ] {
             let _ = sqlx::query(sql).bind(id).execute(&db).await;
         }
-        // The boundary lists the blog's sitemap requests cached.
+        // The boundary lists the site's sitemap requests cached.
         let redis = redis::Client::open(trovato_test_utils::env::redis_url()).expect("redis");
         if let Ok(mut conn) = redis.get_multiplexed_async_connection().await {
             let keys: Vec<String> = redis::cmd("KEYS")
@@ -66,7 +66,7 @@ async fn blog(app: &TestApp) -> Uuid {
     id
 }
 
-/// `fut` inside blog `tenant`'s request scope, boxed to keep the test's stack
+/// `fut` inside site `tenant`'s request scope, boxed to keep the test's stack
 /// small.
 async fn on<F: std::future::Future>(tenant: Uuid, fut: F) -> F::Output {
     scope(
@@ -89,7 +89,7 @@ static EXCLUSIONS: std::sync::LazyLock<std::sync::Arc<tokio::sync::RwLock<()>>> 
 async fn item_type(app: &TestApp, name: &str, settings: serde_json::Value) {
     app.cleanup_content_type_on_exit(name);
     // Run first, before the type row goes: the items of the type, which the
-    // blog's own cleanup would remove too late.
+    // site's own cleanup would remove too late.
     let db = app.db.clone();
     let owned = name.to_string();
     defer_cleanup(move || async move {
@@ -108,7 +108,7 @@ async fn item_type(app: &TestApp, name: &str, settings: serde_json::Value) {
         .expect("create the type");
 }
 
-/// A published Live item on blog `tenant`, changed `changed`.
+/// A published Live item on site `tenant`, changed `changed`.
 async fn item(
     app: &TestApp,
     tenant: Uuid,
@@ -208,7 +208,7 @@ async fn eight_items(app: &TestApp, tenant: Uuid, item_type: &str) -> Vec<Uuid> 
 fn the_index_lists_one_chunk_per_chunk_size_items_with_the_newest_change() {
     run_test(async {
         let app = shared_app().await;
-        let tenant = blog(app).await;
+        let tenant = site(app).await;
         item_type(app, "b501_index", serde_json::json!({ "fields": [] })).await;
         eight_items(app, tenant, "b501_index").await;
 
@@ -247,7 +247,7 @@ fn the_index_lists_one_chunk_per_chunk_size_items_with_the_newest_change() {
 fn the_chunks_together_list_each_item_once_newest_change_first() {
     run_test(async {
         let app = shared_app().await;
-        let tenant = blog(app).await;
+        let tenant = site(app).await;
         item_type(app, "b501_once", serde_json::json!({ "fields": [] })).await;
         let ids = eight_items(app, tenant, "b501_once").await;
 
@@ -277,7 +277,7 @@ fn an_item_edited_between_two_chunk_reads_is_not_listed_twice() {
     run_test(async {
         common::hold_until_cleanup(EXCLUSIONS.clone().read_owned().await);
         let app = shared_app().await;
-        let tenant = blog(app).await;
+        let tenant = site(app).await;
         item_type(app, "b501_edit", serde_json::json!({ "fields": [] })).await;
         let ids = eight_items(app, tenant, "b501_edit").await;
 
@@ -298,7 +298,7 @@ fn a_chunk_never_lists_more_than_the_chunk_size() {
     run_test(async {
         common::hold_until_cleanup(EXCLUSIONS.clone().read_owned().await);
         let app = shared_app().await;
-        let tenant = blog(app).await;
+        let tenant = site(app).await;
         item_type(app, "b501_limit", serde_json::json!({ "fields": [] })).await;
         let ids = eight_items(app, tenant, "b501_limit").await;
 
@@ -316,7 +316,7 @@ fn a_type_left_out_of_the_sitemap_lists_none_of_its_items() {
     run_test(async {
         common::hold_until_cleanup(EXCLUSIONS.clone().write_owned().await);
         let app = shared_app().await;
-        let tenant = blog(app).await;
+        let tenant = site(app).await;
         item_type(app, "b501_listed", serde_json::json!({ "fields": [] })).await;
         item_type(
             app,
@@ -354,7 +354,7 @@ fn a_type_left_out_of_the_sitemap_lists_none_of_its_items() {
 fn an_item_whose_exclusion_field_is_checked_is_left_out_and_its_siblings_are_not() {
     run_test(async {
         let app = shared_app().await;
-        let tenant = blog(app).await;
+        let tenant = site(app).await;
         item_type(
             app,
             "b501_flag",
@@ -418,7 +418,7 @@ fn an_item_whose_exclusion_field_is_checked_is_left_out_and_its_siblings_are_not
     });
 }
 
-/// A URL alias, `path` for `source`, on the default blog; removed when the
+/// A URL alias, `path` for `source`, on the default site; removed when the
 /// test ends.
 async fn alias(app: &TestApp, source: &str, path: &str) {
     sqlx::query(
@@ -660,7 +660,7 @@ fn an_item_written_while_the_boundary_list_is_cached_is_listed_at_once() {
     run_test(async {
         common::hold_until_cleanup(EXCLUSIONS.clone().read_owned().await);
         let app = shared_app().await;
-        let tenant = blog(app).await;
+        let tenant = site(app).await;
         item_type(app, "b501_rebuild", serde_json::json!({ "fields": [] })).await;
         let mut ids = eight_items(app, tenant, "b501_rebuild").await;
         chunk(app, tenant, 1, 3)
@@ -690,11 +690,11 @@ fn an_item_written_while_the_boundary_list_is_cached_is_listed_at_once() {
 }
 
 #[test]
-fn a_blog_with_nothing_to_list_keeps_its_empty_list_instead_of_walking_again() {
+fn a_site_with_nothing_to_list_keeps_its_empty_list_instead_of_walking_again() {
     run_test(async {
         common::hold_until_cleanup(EXCLUSIONS.clone().write_owned().await);
         let app = shared_app().await;
-        let tenant = blog(app).await;
+        let tenant = site(app).await;
         item_type(
             app,
             "b501_nothing",

@@ -1,6 +1,6 @@
 name = "Harbour"
 description = "BG27b fixture: a theme with settings, palettes and a font budget. Its base.html is Lakeside's with its own stylesheet."
-for = "Tests of per blog theme choice"
+for = "Tests of per site theme choice"
 font_budget_kb = 250
 font_budget_reason = "Literata roman and italic"
 

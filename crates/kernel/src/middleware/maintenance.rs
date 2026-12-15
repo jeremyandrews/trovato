@@ -1,5 +1,5 @@
-//! Maintenance mode (B107), and the disable gate of a blog (hosted tenancy
-//! part 8, [`crate::middleware::tenant::refuse_on_disabled_blog`]), which
+//! Maintenance mode (B107), and the disable gate of a site (hosted tenancy
+//! part 8, [`crate::middleware::tenant::refuse_on_disabled_site`]), which
 //! runs first in the same layer.
 //!
 //! While the `maintenance_mode` site setting is on, every request is answered
@@ -84,10 +84,10 @@ pub async fn check_maintenance(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    // A disabled blog first (hosted tenancy part 8): its own 503, for all
+    // A disabled site first (hosted tenancy part 8): its own 503, for all
     // but its members, whatever the site wide mode.
     if let Some(refused) =
-        crate::middleware::tenant::refuse_on_disabled_blog(&state, &session, request.uri().path())
+        crate::middleware::tenant::refuse_on_disabled_site(&state, &session, request.uri().path())
             .await
     {
         return refused;

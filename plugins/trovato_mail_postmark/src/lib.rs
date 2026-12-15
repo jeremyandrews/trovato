@@ -208,10 +208,10 @@ mod tests {
     fn request() -> MailTransportRequest {
         MailTransportRequest {
             v: 1,
-            message_id: "outbox-9@blog.test".into(),
-            from_name: Some("My \"Blog\"".into()),
-            from_address: "noreply@blog.test".into(),
-            reply_to: Some("owner@blog.test".into()),
+            message_id: "outbox-9@site.test".into(),
+            from_name: Some("My \"Site\"".into()),
+            from_address: "noreply@site.test".into(),
+            reply_to: Some("owner@site.test".into()),
             to: "reader@example.test".into(),
             subject: "Hello".into(),
             text: "Plain".into(),
@@ -228,12 +228,12 @@ mod tests {
     #[test]
     fn every_field_is_mapped() {
         let b = build_body(&request(), "broadcast");
-        assert_eq!(b["From"], "\"My \\\"Blog\\\"\" <noreply@blog.test>");
+        assert_eq!(b["From"], "\"My \\\"Site\\\"\" <noreply@site.test>");
         assert_eq!(b["To"], "reader@example.test");
         assert_eq!(b["Subject"], "Hello");
         assert_eq!(b["TextBody"], "Plain");
         assert_eq!(b["HtmlBody"], "<p>Plain</p>");
-        assert_eq!(b["ReplyTo"], "owner@blog.test");
+        assert_eq!(b["ReplyTo"], "owner@site.test");
         assert_eq!(b["MessageStream"], "broadcast");
         assert_eq!(b["Attachments"][0]["Name"], "a.txt");
         assert_eq!(b["Attachments"][0]["Content"], "aGk=");
@@ -245,7 +245,7 @@ mod tests {
                 .find(|h| h["Name"] == n)
                 .map(|h| h["Value"].clone())
         };
-        assert_eq!(find("Message-ID").unwrap(), "<outbox-9@blog.test>");
+        assert_eq!(find("Message-ID").unwrap(), "<outbox-9@site.test>");
         assert_eq!(find("List-Unsubscribe").unwrap(), "<https://blog.test/u/x>");
         assert!(find("List-Unsubscribe-Post").is_some());
     }
@@ -262,7 +262,7 @@ mod tests {
         assert!(b.get("HtmlBody").is_none());
         assert!(b.get("ReplyTo").is_none());
         assert!(b.get("Attachments").is_none());
-        assert_eq!(b["From"], "noreply@blog.test");
+        assert_eq!(b["From"], "noreply@site.test");
         assert_eq!(b["Headers"].as_array().unwrap().len(), 1);
     }
 

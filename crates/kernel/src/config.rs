@@ -489,10 +489,10 @@ pub struct RuntimeConfig {
     /// precedence `UPDATE_CHECK` gives the environment over a site setting.
     pub cron_interval_override: Option<u64>,
 
-    /// The most rows of one blog a background claim takes while another blog
-    /// has ready rows (`QUEUE_BLOG_CONCURRENCY_CAP`, `host` mode only). Unset:
-    /// [`crate::background_fair::DEFAULT_BLOG_CAP`].
-    pub queue_blog_cap: Option<usize>,
+    /// The most rows of one site a background claim takes while another site
+    /// has ready rows (`QUEUE_SITE_CONCURRENCY_CAP`, `host` mode only). Unset:
+    /// [`crate::background_fair::DEFAULT_SITE_CAP`].
+    pub queue_site_cap: Option<usize>,
 
     /// Edge caching headers (B303): `EDGE_CACHE_MAX_AGE`,
     /// `EDGE_CACHE_S_MAXAGE` and `EDGE_CACHE_TAG_HEADER`. See
@@ -764,13 +764,13 @@ pub struct MailConfig {
     pub body_retention_days: i64,
     /// Days a finished message is kept at all (`MAIL_LOG_RETENTION_DAYS`, 90).
     pub log_retention_days: i64,
-    /// Bulk messages per blog per hour (`MAIL_BLOG_HOURLY_LIMIT`, 1000).
-    pub blog_hourly_limit: i64,
-    /// Bulk messages per blog per 24 hours (`MAIL_BLOG_DAILY_LIMIT`, 5000).
-    pub blog_daily_limit: i64,
-    /// Transactional messages per blog per hour
-    /// (`MAIL_BLOG_TRANSACTIONAL_HOURLY_LIMIT`, 500).
-    pub blog_transactional_hourly_limit: i64,
+    /// Bulk messages per site per hour (`MAIL_SITE_HOURLY_LIMIT`, 1000).
+    pub site_hourly_limit: i64,
+    /// Bulk messages per site per 24 hours (`MAIL_SITE_DAILY_LIMIT`, 5000).
+    pub site_daily_limit: i64,
+    /// Transactional messages per site per hour
+    /// (`MAIL_SITE_TRANSACTIONAL_HOURLY_LIMIT`, 500).
+    pub site_transactional_hourly_limit: i64,
     /// Bulk messages for the whole network per hour
     /// (`MAIL_NETWORK_HOURLY_LIMIT`, 20000).
     pub network_hourly_limit: i64,
@@ -785,7 +785,7 @@ pub struct MailConfig {
 /// queued: a looping plugin costs real money for every message it sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageConfig {
-    /// Messages one blog may queue per 24 hours (`MESSAGE_DAILY_LIMIT`, 200).
+    /// Messages one site may queue per 24 hours (`MESSAGE_DAILY_LIMIT`, 200).
     pub daily_limit: i64,
     /// Messages to one recipient per hour (`MESSAGE_RECIPIENT_HOURLY_LIMIT`, 5).
     pub recipient_hourly_limit: i64,
@@ -854,9 +854,9 @@ impl MailConfig {
             batch: i64::from(parse_positive_or(lookup, "MAIL_BATCH", 10)),
             body_retention_days: count("MAIL_BODY_RETENTION_DAYS", 7),
             log_retention_days: count("MAIL_LOG_RETENTION_DAYS", 90).max(1),
-            blog_hourly_limit: count("MAIL_BLOG_HOURLY_LIMIT", 1000),
-            blog_daily_limit: count("MAIL_BLOG_DAILY_LIMIT", 5000),
-            blog_transactional_hourly_limit: count("MAIL_BLOG_TRANSACTIONAL_HOURLY_LIMIT", 500),
+            site_hourly_limit: count("MAIL_SITE_HOURLY_LIMIT", 1000),
+            site_daily_limit: count("MAIL_SITE_DAILY_LIMIT", 5000),
+            site_transactional_hourly_limit: count("MAIL_SITE_TRANSACTIONAL_HOURLY_LIMIT", 500),
             network_hourly_limit: count("MAIL_NETWORK_HOURLY_LIMIT", 20000),
             webhook_signing_key: lookup("MAIL_WEBHOOK_SIGNING_KEY")
                 .map(|k| k.trim().to_string())
@@ -1337,11 +1337,11 @@ impl Config {
                 .map(|raw| raw.trim().parse::<u64>())
                 .transpose()
                 .context("CRON_INTERVAL_SECS must be a valid non-negative integer")?,
-            queue_blog_cap: get("QUEUE_BLOG_CONCURRENCY_CAP")
+            queue_site_cap: get("QUEUE_SITE_CONCURRENCY_CAP")
                 .filter(|raw| !raw.trim().is_empty())
                 .map(|raw| raw.trim().parse::<usize>())
                 .transpose()
-                .context("QUEUE_BLOG_CONCURRENCY_CAP must be a positive integer")?,
+                .context("QUEUE_SITE_CONCURRENCY_CAP must be a positive integer")?,
             edge_cache: crate::middleware::EdgeCacheConfig::from_lookup(get)?,
             upload_max_file_size: upload_ceiling_from(get)?,
             page_cache: crate::cache::page::PageCacheConfig::from_lookup(get)?,

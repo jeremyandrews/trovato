@@ -1,9 +1,9 @@
-//! Scoping a plugin's raw SQL to its blog (hosted tenancy, BG54b).
+//! Scoping a plugin's raw SQL to its site (hosted tenancy, BG54b).
 //!
-//! On a blog's own host, `query-raw` and `execute-raw` statements are parsed
+//! On a site's own host, `query-raw` and `execute-raw` statements are parsed
 //! (with the parser [`super::sql_guard`] already uses), and every instance of
-//! a table that holds blog rows gains its blog predicate; the rewritten
-//! statement is printed and run. Off a blog host nothing here is called and
+//! a table that holds site rows gains its site predicate; the rewritten
+//! statement is printed and run. Off a site host nothing here is called and
 //! the statement runs byte for byte as the plugin wrote it.
 //!
 //! Where the predicate goes, for each relation instance named by its alias
@@ -15,13 +15,13 @@
 //!   `LEFT JOIN` keeps its outer rows;
 //! * every subquery, CTE, `UNION` branch and `EXISTS` on its own.
 //!
-//! A table in [`BLOG_TAGGED_TABLES`] is read as `(t.tenant_id = <blog> OR
-//! t.tenant_id IS NULL)`, because a `NULL` blog is the network's, which every
-//! blog sees; written, and every other scoped table, as `t.tenant_id =
-//! <blog>`. The blog is a printed [`Uuid`], never plugin input.
+//! A table in [`SITE_TAGGED_TABLES`] is read as `(t.tenant_id = <site> OR
+//! t.tenant_id IS NULL)`, because a `NULL` site is the network's, which every
+//! site sees; written, and every other scoped table, as `t.tenant_id =
+//! <site>`. The site is a printed [`Uuid`], never plugin input.
 //!
 //! Writes: `INSERT` into a scoped table gains the `tenant_id` column set to
-//! the blog (a value the plugin supplied is overridden, with a warning);
+//! the site (a value the plugin supplied is overridden, with a warning);
 //! `ON CONFLICT` must name a target, which gains `tenant_id`; an `UPDATE`
 //! that sets `tenant_id` is refused.
 //!
@@ -45,11 +45,11 @@ use sqlparser::parser::Parser;
 use uuid::Uuid;
 
 use crate::tenant_scope::{
-    BLOG_TAGGED_TABLES, KERNEL_WRITTEN_TABLES, PLUGIN_BLOG_TABLES, is_declared_blog_table,
-    is_per_blog_table,
+    KERNEL_WRITTEN_TABLES, PLUGIN_SITE_TABLES, SITE_TAGGED_TABLES, is_declared_site_table,
+    is_per_site_table,
 };
 
-/// The column every scoped table names its blog in.
+/// The column every scoped table names its site in.
 const TENANT: &str = "tenant_id";
 
 /// Why a raw statement could not be scoped; the caller refuses it.
@@ -74,7 +74,7 @@ impl std::fmt::Display for ScopeRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unparseable(e) => write!(f, "raw SQL does not parse: {e}"),
-            Self::Unsupported(why) => write!(f, "a shape that cannot be scoped to a blog: {why}"),
+            Self::Unsupported(why) => write!(f, "a shape that cannot be scoped to a site: {why}"),
             Self::SetsTenant => write!(f, "an UPDATE may not set tenant_id"),
             Self::Uncovered { named, scoped } => write!(
                 f,
@@ -87,46 +87,46 @@ impl std::fmt::Display for ScopeRefusal {
 /// The outcome of scoping a statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scoped {
-    /// The statement names no table that holds blog rows: run it as written.
+    /// The statement names no table that holds site rows: run it as written.
     Unchanged,
-    /// The statement, scoped to the blog.
+    /// The statement, scoped to the site.
     Rewritten {
         /// The printed, rewritten statement.
         sql: String,
-        /// The trigger stamped plugin tables ([`PLUGIN_BLOG_TABLES`]) the
-        /// statement writes: their trigger stores the item's blog whatever
+        /// The trigger stamped plugin tables ([`PLUGIN_SITE_TABLES`]) the
+        /// statement writes: their trigger stores the item's site whatever
         /// the statement says, so the caller checks what landed.
         stamped: Vec<&'static str>,
     },
 }
 
-/// How a table's rows name their blog.
+/// How a table's rows name their site.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
-    /// `tenant_id = <blog>` only.
-    Blog,
-    /// A `NULL` blog is the network's: read as `= <blog> OR IS NULL`.
+    /// `tenant_id = <site>` only.
+    Site,
+    /// A `NULL` site is the network's: read as `= <site> OR IS NULL`.
     Shared,
 }
 
-/// Kernel tables listed as blog tagged whose rows carry no `tenant_id` of
-/// their own (their blog is their group's): a raw statement cannot be scoped
+/// Kernel tables listed as site tagged whose rows carry no `tenant_id` of
+/// their own (their site is their group's): a raw statement cannot be scoped
 /// over them, and the structured calls refuse them too.
-const NO_BLOG_COLUMN: &[&str] = &["group_stats", "group_membership_role"];
+const NO_SITE_COLUMN: &[&str] = &["group_stats", "group_membership_role"];
 
-/// Functions that read blog tables inside the database, past the relation
-/// walk and without a blog predicate.
+/// Functions that read site tables inside the database, past the relation
+/// walk and without a site predicate.
 const READS_INTERNALLY: &[&str] = &["ts_stat", "item_search_vector"];
 
-/// Whether, and how, `table` (folded to lower case) holds blog rows.
+/// Whether, and how, `table` (folded to lower case) holds site rows.
 fn class_of(table: &str) -> Option<Class> {
-    if BLOG_TAGGED_TABLES.contains(&table) {
+    if SITE_TAGGED_TABLES.contains(&table) {
         Some(Class::Shared)
-    } else if is_per_blog_table(table)
-        || PLUGIN_BLOG_TABLES.contains(&table)
-        || is_declared_blog_table(table)
+    } else if is_per_site_table(table)
+        || PLUGIN_SITE_TABLES.contains(&table)
+        || is_declared_site_table(table)
     {
-        Some(Class::Blog)
+        Some(Class::Site)
     } else {
         None
     }
@@ -140,12 +140,12 @@ fn bare(name: &ObjectName) -> Option<String> {
         .map(|ident| ident.value.to_ascii_lowercase())
 }
 
-/// Scope `sql`, one statement the guard has accepted, to `blog`.
+/// Scope `sql`, one statement the guard has accepted, to `site`.
 ///
 /// # Errors
 ///
 /// A [`ScopeRefusal`] when the statement has a shape that cannot be scoped.
-pub fn scope(sql: &str, blog: Uuid) -> Result<Scoped, ScopeRefusal> {
+pub fn scope(sql: &str, site: Uuid) -> Result<Scoped, ScopeRefusal> {
     let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
         .map_err(|e| ScopeRefusal::Unparseable(e.to_string()))?;
     if statements.len() != 1 {
@@ -166,7 +166,7 @@ pub fn scope(sql: &str, blog: Uuid) -> Result<Scoped, ScopeRefusal> {
     let mut unscopable = false;
     let _ = sqlparser::ast::visit_relations(&statement, |relation| {
         if let Some(name) = bare(relation) {
-            if NO_BLOG_COLUMN.contains(&name.as_str())
+            if NO_SITE_COLUMN.contains(&name.as_str())
                 || crate::tenant_scope::is_network_only_table(&name)
             {
                 unscopable = true;
@@ -178,16 +178,16 @@ pub fn scope(sql: &str, blog: Uuid) -> Result<Scoped, ScopeRefusal> {
     });
     if unscopable {
         return Err(ScopeRefusal::Unsupported(
-            "a table with no blog column, or one only the network reads",
+            "a table with no site column, or one only the network reads",
         ));
     }
     if named == 0 {
-        // Nothing here holds blog rows.
+        // Nothing here holds site rows.
         return Ok(Scoped::Unchanged);
     }
 
     let mut rewriter = Rewriter {
-        blog_literal: blog_literal(blog)?,
+        site_literal: site_literal(site)?,
         scoped: 0,
         stamped: Vec::new(),
     };
@@ -253,10 +253,10 @@ fn table_command(query: &Query) -> Option<()> {
     walk(&query.body).then_some(())
 }
 
-/// `'<blog>'::uuid` as an expression. The blog is a [`Uuid`], whose printed
+/// `'<site>'::uuid` as an expression. The site is a [`Uuid`], whose printed
 /// form is hex and hyphens.
-fn blog_literal(blog: Uuid) -> Result<Expr, ScopeRefusal> {
-    let text = format!("'{blog}'::uuid");
+fn site_literal(site: Uuid) -> Result<Expr, ScopeRefusal> {
+    let text = format!("'{site}'::uuid");
     Parser::new(&PostgreSqlDialect {})
         .try_with_sql(&text)
         .and_then(|mut parser| parser.parse_expr())
@@ -266,7 +266,7 @@ fn blog_literal(blog: Uuid) -> Result<Expr, ScopeRefusal> {
 /// The rewriting visitor: scopes each `SELECT`, and the `INSERT`, `UPDATE` and
 /// `DELETE` statements themselves.
 struct Rewriter {
-    blog_literal: Expr,
+    site_literal: Expr,
     /// Scoped relation instances that received a predicate.
     scoped: usize,
     /// Trigger stamped tables written.
@@ -354,7 +354,7 @@ impl Rewriter {
         let own = Expr::BinaryOp {
             left: Box::new(column.clone()),
             op: BinaryOperator::Eq,
-            right: Box::new(self.blog_literal.clone()),
+            right: Box::new(self.site_literal.clone()),
         };
         Ok(match (class, usage) {
             (Class::Shared, Use::Read) => Expr::Nested(Box::new(Expr::BinaryOp {
@@ -391,7 +391,7 @@ impl Rewriter {
                 Nullable::Both => {
                     if !(left.is_empty() && right.is_empty()) {
                         return Err(ScopeRefusal::Unsupported(
-                            "a FULL JOIN over a table that holds blog rows",
+                            "a FULL JOIN over a table that holds site rows",
                         ));
                     }
                 }
@@ -439,7 +439,7 @@ impl Rewriter {
                 }
                 if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
                     return Err(ScopeRefusal::Unsupported(
-                        "a column alias list on a table that holds blog rows",
+                        "a column alias list on a table that holds site rows",
                     ));
                 }
                 let alias = alias.as_ref().map(|alias| &alias.name);
@@ -456,7 +456,7 @@ impl Rewriter {
                 if alias.is_some() && self.scoped != before {
                     // The alias hides the inner names the predicates use.
                     return Err(ScopeRefusal::Unsupported(
-                        "an aliased join over a table that holds blog rows",
+                        "an aliased join over a table that holds site rows",
                     ));
                 }
                 Ok(())
@@ -471,7 +471,7 @@ impl Rewriter {
         if KERNEL_WRITTEN_TABLES.contains(&table) {
             return Err(ScopeRefusal::Unsupported("a table only the kernel writes"));
         }
-        if let Some(stamped) = PLUGIN_BLOG_TABLES.iter().find(|name| **name == table) {
+        if let Some(stamped) = PLUGIN_SITE_TABLES.iter().find(|name| **name == table) {
             self.stamped.push(stamped);
         }
         Ok(())
@@ -542,13 +542,13 @@ impl Rewriter {
         if at.is_some() {
             tracing::warn!(
                 table = table.as_str(),
-                "plugin raw INSERT named tenant_id on a blog host: overridden with the blog"
+                "plugin raw INSERT named tenant_id on a site host: overridden with the site"
             );
         }
         match source.body.as_mut() {
             SetExpr::Values(Values { rows, .. }) => {
                 for row in rows {
-                    set_or_push(&mut row.content, at, self.blog_literal.clone())?;
+                    set_or_push(&mut row.content, at, self.site_literal.clone())?;
                 }
             }
             SetExpr::Select(select) => {
@@ -562,13 +562,13 @@ impl Rewriter {
                         "INSERT ... SELECT with a wildcard",
                     ));
                 }
-                let blog = SelectItem::UnnamedExpr(self.blog_literal.clone());
+                let site = SelectItem::UnnamedExpr(self.site_literal.clone());
                 match at {
-                    Some(at) if at < select.projection.len() => select.projection[at] = blog,
+                    Some(at) if at < select.projection.len() => select.projection[at] = site,
                     Some(_) => {
                         return Err(ScopeRefusal::Unsupported("INSERT ... SELECT column count"));
                     }
-                    None => select.projection.push(blog),
+                    None => select.projection.push(site),
                 }
             }
             _ => {
@@ -589,10 +589,10 @@ impl Rewriter {
                 match conflict.conflict_target.as_mut() {
                     Some(ConflictTarget::Columns(columns)) => {
                         // A trigger stamped table is keyed by its item (a primary
-                        // key, which stays as it is, and which no two blogs share),
-                        // so its target names one blog's row already; the stamp
-                        // check after the write catches a row of another blog.
-                        let keyed_by_item = PLUGIN_BLOG_TABLES.contains(&table.as_str());
+                        // key, which stays as it is, and which no two sites share),
+                        // so its target names one site's row already; the stamp
+                        // check after the write catches a row of another site.
+                        let keyed_by_item = PLUGIN_SITE_TABLES.contains(&table.as_str());
                         if !keyed_by_item
                             && !columns.iter().any(|c| c.value.eq_ignore_ascii_case(TENANT))
                         {
@@ -628,25 +628,25 @@ impl Rewriter {
     }
 }
 
-/// Set the value at `at` to `blog`, or add it as a last value.
-fn set_or_push(row: &mut Vec<Expr>, at: Option<usize>, blog: Expr) -> Result<(), ScopeRefusal> {
+/// Set the value at `at` to `site`, or add it as a last value.
+fn set_or_push(row: &mut Vec<Expr>, at: Option<usize>, site: Expr) -> Result<(), ScopeRefusal> {
     match at {
-        Some(at) if at < row.len() => row[at] = blog,
+        Some(at) if at < row.len() => row[at] = site,
         Some(_) => return Err(ScopeRefusal::Unsupported("INSERT row width")),
-        None => row.push(blog),
+        None => row.push(site),
     }
     Ok(())
 }
 
 /// Whether `table` is trigger stamped and `targets` assign its `item_id`: the
-/// trigger would stamp the existing row with the new item's blog.
+/// trigger would stamp the existing row with the new item's site.
 fn moves_item<'a>(
     table: &str,
     targets: impl Iterator<Item = &'a sqlparser::ast::AssignmentTarget>,
 ) -> bool {
     use sqlparser::ast::AssignmentTarget;
     let mut targets = targets;
-    PLUGIN_BLOG_TABLES.contains(&table)
+    PLUGIN_SITE_TABLES.contains(&table)
         && targets.any(|target| match target {
             AssignmentTarget::ColumnName(name) => bare(name).is_some_and(|n| n == "item_id"),
             AssignmentTarget::Tuple(names) => names
@@ -728,7 +728,7 @@ fn place_in_on(join: &mut Join, predicates: Vec<Expr>) -> Result<(), ScopeRefusa
             Ok(())
         }
         _ => Err(ScopeRefusal::Unsupported(
-            "an outer join with USING or NATURAL over a table that holds blog rows",
+            "an outer join with USING or NATURAL over a table that holds site rows",
         )),
     }
 }

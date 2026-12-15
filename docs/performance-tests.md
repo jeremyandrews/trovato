@@ -32,7 +32,7 @@ database of its own. It is built once per test binary:
 
 1. A scratch database is created and migrated.
 2. The kernel starts with a plugin directory holding only the modules in
-   `SITE_PLUGINS` (blog and search, which CI builds), so the counts do not
+   `SITE_PLUGINS` (trovato_blog and search, which CI builds), so the counts do not
    depend on which other plugins a machine has built. `trovato_comments` is
    enabled without its module, which turns on the kernel's comment threads.
    Its module only declares permissions and a menu entry.

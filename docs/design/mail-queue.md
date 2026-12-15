@@ -9,7 +9,7 @@ comment notifications, plugin mail, and later newsletters, previews and Rules
 actions) is written to a durable queue in the same transaction as the event
 that caused it, sent by workers with retries and backoff, and never lost when
 the mail server is down. Bounces and complaints are recorded and suppress later
-mail, each blog has sending limits, and an administrator can see what was sent
+mail, each site has sending limits, and an administrator can see what was sent
 and what failed.
 
 **Every message ends in exactly one of four visible states: sent, failed (with
@@ -32,7 +32,7 @@ saying so.
   has since been removed (B90a): mail lives in the outbox and background jobs
   in `plugin_queue`.
 - BG4 (`hosted-tenancy.md`) is merged as a design only: `tenant` and
-  `user_tenant` exist, no request resolves a blog other than the default yet.
+  `user_tenant` exist, no request resolves a site other than the default yet.
   BG10 (`upgrades-and-probes.md`) is merged and built: migrations must be
   expand only, background workers stop taking work on SIGTERM and leases cover
   the rest. BG14 (`tracing-and-performance-tests.md`) is merged and built:
@@ -68,7 +68,7 @@ saying so.
 LOCKED`, with unique keys and backoff with jitter: Oban and Solid Queue.** It is
 the only shape that makes "a rolled back signup sends nothing, a committed one
 always sends" true by construction, because the message and the event commit or
-roll back together. Ghost adds the two things a blog network needs on top:
+roll back together. Ghost adds the two things a site network needs on top:
 recipient level rows that the owner can see, and a provider chosen for bulk
 mail. Trovato takes the outbox from Oban and Solid Queue and the visibility
 from Ghost.
@@ -99,7 +99,7 @@ The table, `mail_outbox`, one row per message and recipient:
 | Column | Meaning |
 |---|---|
 | `id` | `BIGSERIAL`; also the `Message-ID` local part, so a receiver can drop a duplicate |
-| `tenant_id` | the blog; `DEFAULT_TENANT_ID` until BG4 part (a) resolves blogs |
+| `tenant_id` | the site; `DEFAULT_TENANT_ID` until BG4 part (a) resolves sites |
 | `kind` | `transactional` or `bulk` |
 | `priority` | 0 account mail (verification, reset, recovery), 1 notifications, 2 bulk |
 | `category` | what made it: `password_reset`, `registration_verify`, `comment_notification`, `plugin:<name>`, ... |
@@ -193,7 +193,7 @@ Mailgun) is an implementation of the trait; the worker never knows which it
 has.
 
 **Recommendation for the Trovato hosting network (a recommendation only): start with
-Mailgun.** Ghost, the nearest product to a hosted blog network, sends its
+Mailgun.** Ghost, the nearest product to a hosted site network, sends its
 newsletters through Mailgun; Mailgun accepts SMTP, so the default transport
 works on day one with no code; and it signs its webhooks with HMAC-SHA256 over the timestamp and a token
 (<https://documentation.mailgun.com/docs/mailgun/user-manual/webhooks/securing-webhooks/>), which
@@ -220,35 +220,35 @@ the route answers 404. It records:
 
 Each becomes a row in `mail_suppression (address, reason, outbox_id, detail,
 created_at)`, keyed by the lower-cased address, **network wide**: an address
-that bounced for one blog is not mailed by any. A hard bounce suppresses all
+that bounced for one site is not mailed by any. A hard bounce suppresses all
 mail; a complaint suppresses bulk mail only, so a member who marked a
 newsletter as spam can still reset their password. The outbox row the event
 names (by `Message-ID`) gets `bounced_at` (and becomes `failed`, reason "hard
 bounce: ...") or `complained_at`.
 
-A blog owner sees, on their own blog's mail log, that a message to one of
+A site owner sees, on their own site's mail log, that a message to one of
 their own recipients bounced or was suppressed. The suppression list itself,
-with its addresses, is only shown to network administrators, so a blog never
-learns which addresses bounced for another blog. No IMAP polling: every
+with its addresses, is only shown to network administrators, so a site never
+learns which addresses bounced for another site. No IMAP polling: every
 provider worth recommending has webhooks.
 
 ### 5. Limits
 
-Counted from `mail_outbox` (`sent_at`), per blog and kind, refreshed every few
+Counted from `mail_outbox` (`sent_at`), per site and kind, refreshed every few
 seconds by each worker, which also counts what it sends between refreshes:
 
 | Limit | Default | Setting |
 |---|---|---|
-| Bulk mail per blog per hour | 1000 | `MAIL_BLOG_HOURLY_LIMIT` |
-| Bulk mail per blog per 24 hours | 5000 | `MAIL_BLOG_DAILY_LIMIT` |
-| Transactional mail per blog per hour | 500 | `MAIL_BLOG_TRANSACTIONAL_HOURLY_LIMIT` |
+| Bulk mail per site per hour | 1000 | `MAIL_SITE_HOURLY_LIMIT` |
+| Bulk mail per site per 24 hours | 5000 | `MAIL_SITE_DAILY_LIMIT` |
+| Transactional mail per site per hour | 500 | `MAIL_SITE_TRANSACTIONAL_HOURLY_LIMIT` |
 | Bulk mail for the whole network per hour | 20000 | `MAIL_NETWORK_HOURLY_LIMIT` |
 
-0 means no limit. A blog's own `tenant.data.mail_limits` (`hourly`, `daily`,
-`transactional_hourly`) overrides the per blog defaults, so the network can
-give one blog more or less. A blog over a limit is **held, not dropped**: its
-claimed rows of that kind go back to `queued` with `held_reason` ("blog hourly
-limit reached") and the attempt not counted, and the blog's other waiting rows
+0 means no limit. A site's own `tenant.data.mail_limits` (`hourly`, `daily`,
+`transactional_hourly`) overrides the per site defaults, so the network can
+give one site more or less. A site over a limit is **held, not dropped**: its
+claimed rows of that kind go back to `queued` with `held_reason` ("site hourly
+limit reached") and the attempt not counted, and the site's other waiting rows
 of that kind get the same reason; all of them become due again a minute
 later, when a worker counts again. The hold lives in the table, so every
 worker in every process sees it.
@@ -258,12 +258,12 @@ of the existing request buckets (`mail`, `mail_users`, `mail_recipient`,
 
 ### 6. Deliverability
 
-- `From: "<blog name>" <SMTP_FROM_EMAIL>`: one network sending domain, the
-  blog's name. Built with lettre's `Mailbox`, which quotes the name; names and
+- `From: "<site name>" <SMTP_FROM_EMAIL>`: one network sending domain, the
+  site's name. Built with lettre's `Mailbox`, which quotes the name; names and
   subjects with a control character are refused at enqueue (header injection).
-- `Reply-To:` the blog's `site_mail` when it is set.
-- Both are resolved by the worker from the blog's settings at send time (cached
-  for a minute), so queueing reads no settings and a renamed blog's queued
+- `Reply-To:` the site's `site_mail` when it is set.
+- Both are resolved by the worker from the site's settings at send time (cached
+  for a minute), so queueing reads no settings and a renamed site's queued
   mail goes out under its new name.
 - `Message-ID: <outbox-<id>@<domain of SMTP_FROM_EMAIL>>`.
 - Bulk mail carries `List-Unsubscribe: <url>` and
@@ -284,8 +284,8 @@ older than `MAIL_LOG_RETENTION_DAYS` (default 90). Suppression rows hold the
 address and are kept until an administrator removes one: they exist to stop
 mail to that address. One time secrets are never stored (decision 1).
 
-Deleting a blog deletes its outbox rows with it (`ON DELETE CASCADE`),
-queued ones included. That is deliberate: a deleted blog has no name to send
+Deleting a site deletes its outbox rows with it (`ON DELETE CASCADE`),
+queued ones included. That is deliberate: a deleted site has no name to send
 under and no members to answer, and its mail is personal data of the kind
 the deletion removes. It is the one way a queued message ends without a
 status row, and it happens only on that explicit administrative act.
@@ -300,15 +300,15 @@ asked; no plugin changes.
 
 ### 9. Admin
 
-- `/admin/reports/mail`: every message, filters for status, kind, blog,
+- `/admin/reports/mail`: every message, filters for status, kind, site,
   category and recipient, newest first, paged; a summary count per status.
 - `/admin/reports/mail/{id}`: headers, body (or "cleared by retention"),
   attempts and last error, with **Retry** (a failed or cancelled message back
   to `queued`, attempts reset) and **Cancel** (a queued message to `cancelled`).
 - `/admin/reports/mail/suppressions`: the network suppression list, with
   **Remove**.
-- `/admin/mail`: a blog owner's view, the same list limited to their own blog
-  (permission `view own blog mail`), no suppression list.
+- `/admin/mail`: a site owner's view, the same list limited to their own site
+  (permission `view own site mail`), no suppression list.
 
 Server rendered forms, POST with CSRF, labels on every control, no JavaScript.
 
@@ -332,7 +332,7 @@ dependencies.
    workers, the transport trait, every sender moved onto the outbox, limits,
    suppression at send, retention, the WIT note, the operator guide, BL-149
    closed, and the tests.
-2. `bg18-mail-queue-2`: the bounce webhook, the admin and blog owner pages,
+2. `bg18-mail-queue-2`: the bounce webhook, the admin and site owner pages,
    screenshots and the accessibility check.
 
 ## Transaction boundaries, per sender (part 1 as built)
@@ -418,12 +418,12 @@ stopped by the worker's existing suppression check at send.
 
 **Pages** (`routes/admin_mail.rs`, `templates/admin/reports/mail*.html`). The
 list builds one filtered `SELECT ... ORDER BY id DESC LIMIT 50 OFFSET n`
-(`mail_outbox_tenant_newest` serves one blog and the primary key the network)
+(`mail_outbox_tenant_newest` serves one site and the primary key the network)
 and one `count(*) ... GROUP BY status` with the same filters except status;
 the total for the pager is read from those counts, so there is no third
 query. Three later migrations build indexes concurrently: `(status, id DESC)`
 serves the network status filter and counts, `(tenant_id, status, id DESC)`
-one blog's, and `(lower(recipient), id DESC)` the recipient filter. The
+one site's, and `(lower(recipient), id DESC)` the recipient filter. The
 counts are index only scans, but still read every matching index entry. Status and kind are accepted only from their fixed lists. Retry and
 Cancel are single guarded `UPDATE`s (`status IN ('failed','cancelled') AND
 text_body IS NOT NULL`, and `status = 'queued'`), so neither can touch a row a
@@ -431,10 +431,10 @@ worker holds as `sending`; Retry wakes the local workers. Every action is a
 form POST that checks `administer site` before the single use CSRF token, and
 answers with a 303 back to the page and a flash message.
 
-The blog owner page reads the blog from the request's `TenantContext`
-(the blog its host resolves to, or the default blog, BG4), never from the query
-string, and takes `view own blog mail` plus an active `user_tenant` row for
-that blog; an administrator passes both. It shows no message page, so no
+The site owner page reads the site from the request's `TenantContext`
+(the site its host resolves to, or the default site, BG4), never from the query
+string, and takes `view own site mail` plus an active `user_tenant` row for
+that site; an administrator passes both. It shows no message page, so no
 owner sees a body; the suppression list stays network only, as §4 says.
 
 **Accessibility.** Server rendered, no JavaScript: filters are a GET form,
@@ -456,10 +456,10 @@ reason and suppresses only on a complaint; a recording that fails answers 503 an
 retry of the same request is then recorded; temporary failures and other events are
 ignored and a bounce naming another recipient's message leaves it alone; no
 key means 404; every network page and action refuses the anonymous, a member
-and a blog owner; list filters, status counts, the detail page and the
+and a site owner; list filters, status counts, the detail page and the
 redacted secret; Retry and Cancel with and without the token and in each
 state, including a cleared body; suppressions added and removed only with the
-token; the owner page shows its own blog only, whatever `blog=` says, and
+token; the owner page shows its own site only, whatever `site=` says, and
 refuses a non member, an inactive member and a member without the
 permission. Unit tests cover the signature, the time window, the event
 mapping, the bounce detail, Message-ID parsing, the redaction, the filter

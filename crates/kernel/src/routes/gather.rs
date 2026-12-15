@@ -525,7 +525,7 @@ async fn execute_query(
 ) -> Result<Response, AppError> {
     let viewer = crate::routes::item::get_user_context(&session, &state).await;
     // An unknown gather, or one not served on this host (a network wide one
-    // on a blog host), is a 404, as `GET /query/{id}` answers.
+    // on a site host), is a 404, as `GET /query/{id}` answers.
     let query = state
         .gather()
         .get_query(&query_id)

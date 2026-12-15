@@ -33,9 +33,9 @@
 //! let categories = storage.list("category", None).await?;
 //! ```
 
-pub mod blog;
 mod direct;
 pub mod plugin_config;
+pub mod site;
 pub mod yaml;
 
 use std::fmt;
@@ -651,8 +651,8 @@ pub trait ConfigStorage: Send + Sync {
         None
     }
 
-    /// Whether the install this storage writes resolves blogs by host
-    /// (`host` mode), where each blog's own gathers are served apart: what
+    /// Whether the install this storage writes resolves sites by host
+    /// (`host` mode), where each site's own gathers are served apart: what
     /// config import compares feed paths by. `false` (a single site, every
     /// gather compared with every other) unless the storage was told.
     fn host_mode(&self) -> bool {

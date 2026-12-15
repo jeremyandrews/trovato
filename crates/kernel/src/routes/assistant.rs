@@ -862,7 +862,7 @@ async fn run_message(
     let guidance = site_guidance(&state, &user, &conversation.scope).await;
 
     // Polled by the server after the request's tenant scope has ended: the
-    // turn's tool calls keep the request's blog (hosted tenancy part 2).
+    // turn's tool calls keep the request's site (hosted tenancy part 2).
     let stream = crate::tenant_scope::scoped_stream(run_turn(
         state.clone(),
         TurnRequest {

@@ -203,7 +203,7 @@ pub async fn pgvector_available(db: &PgPool) -> bool {
 }
 
 /// Write one embedding row directly, as the plugin's host call does: the
-/// row takes the item's blog. For a test that seeds vectors to rank.
+/// row takes the item's site. For a test that seeds vectors to rank.
 ///
 /// # Panics
 ///

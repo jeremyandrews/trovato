@@ -1,5 +1,5 @@
 // What every spec shares: the theme under test, its palettes and budget,
-// the demo pages, and switching the demo blogs' settings.
+// the demo pages, and switching the demo sites' settings.
 import { test as base, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -63,18 +63,18 @@ export const defaultsLoadFonts = ['font_heading', 'font_body']
   .map((key) => inherited((text) => value(table(text, 'defaults'), key)) ?? 'system-sans')
   .some((font) => !font.startsWith('system-'));
 
-// The blog each theme's signature is drawn for (docs/design/themes.md,
+// The site each theme's signature is drawn for (docs/design/themes.md,
 // "Demo content (part (f))").
-const signature = process.env.THEME_BLOG || { foglio: 'family' }[theme];
-if (!signature) throw new Error(`no signature blog for ${theme}: set THEME_BLOG`);
+const signature = process.env.THEME_SITE || { foglio: 'family' }[theme];
+if (!signature) throw new Error(`no signature site for ${theme}: set THEME_SITE`);
 
 const port = process.env.THEME_A11Y_PORT || '3000';
-export const url = (blog, path = '/') => `http://${blog}.demo.test:${port}${path}`;
+export const url = (site, path = '/') => `http://${site}.demo.test:${port}${path}`;
 
 // The demo's ids: the first 16 bytes of SHA-256 over the row's key
 // (crates/kernel/src/generate/demo.rs).
-export function item(blog, title) {
-  const h = createHash('sha256').update(`demo:themes:item:${blog}:${title}`).digest('hex');
+export function item(site, title) {
+  const h = createHash('sha256').update(`demo:themes:item:${site}:${title}`).digest('hex');
   return `/item/${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
 }
 
@@ -91,7 +91,7 @@ export const pages = [
   ['login', url(signature, '/user/login'), 'input[type=password]'],
   ['register', url(signature, '/user/register'), 'input[type=password]'],
 ];
-const blogs = [...new Set(pages.map(([, address]) => new URL(address).hostname))];
+const sites = [...new Set(pages.map(([, address]) => new URL(address).hostname))];
 
 // Every spec's page fails its test on any request to a host but the one
 // the page was opened on, whatever the width, scheme or fonts it ran with.
@@ -155,7 +155,7 @@ export async function open(page, address, shows) {
   await expect(page.locator(shows).first()).toBeVisible();
 }
 
-// Every demo blog the pages are on uses `settings` for the theme, as a save
+// Every demo site the pages are on uses `settings` for the theme, as a save
 // would store them, and serves them before this returns.
 export async function useSettings(settings) {
   const scratch = mkdtempSync(join(tmpdir(), 'theme-a11y-'));
@@ -167,9 +167,9 @@ export async function useSettings(settings) {
   const last = existsSync(state) ? readFileSync(state, 'utf8') : JSON.stringify({ palette: palettes[0] });
   const changed = JSON.stringify(settings) !== last;
   const before = new Map();
-  for (const host of blogs) before.set(host, await sheet(host));
+  for (const host of sites) before.set(host, await sheet(host));
   try {
-    for (const host of blogs) {
+    for (const host of sites) {
       execFileSync(
         process.env.TROVATO || 'target/debug/trovato',
         ['theme', 'set', host, theme, '--settings', file],
@@ -182,9 +182,9 @@ export async function useSettings(settings) {
   mkdirSync(results, { recursive: true });
   writeFileSync(state, JSON.stringify(settings));
   // The server rebuilds its theme map on the generation bump; until every
-  // blog serves a new sheet, a check would test the previous settings.
+  // site serves a new sheet, a check would test the previous settings.
   if (!changed) return;
-  for (const host of blogs) {
+  for (const host of sites) {
     const deadline = Date.now() + 10_000;
     while ((await sheet(host)) === before.get(host)) {
       if (Date.now() > deadline) {
@@ -204,7 +204,7 @@ async function sheet(host) {
     }).on('error', reject);
   });
   const found = html.match(/\/_theme\/[0-9a-f]{64}\.css/)?.[0];
-  if (!found) throw new Error(`${host} links no blog stylesheet`);
+  if (!found) throw new Error(`${host} links no site stylesheet`);
   return found;
 }
 

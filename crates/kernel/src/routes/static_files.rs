@@ -1,4 +1,4 @@
-//! Static file serving, and the per blog stylesheet route
+//! Static file serving, and the per site stylesheet route
 //! (`routes::theme_sheet`), mounted with it.
 
 use axum::{
@@ -35,7 +35,7 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
     let mut cache_control = "public, max-age=86400"; // 1 day cache
     let found = if let Some(rest) = pagefind_path(path) {
         // In `host` tenancy mode there is no static index (hosted tenancy
-        // part 6): one built before the switch would hold every blog's
+        // part 6): one built before the switch would hold every site's
         // items, so nothing of it is served on any host.
         if crate::cron::static_index_off(runtime.tenant_resolution) {
             return not_found();
@@ -65,10 +65,10 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
     } else if let Some((plugin, rest)) = plugin_path(path) {
         // A plugin's own files (a page builder component's stylesheet, for
         // one), from its `static/` directory, while it is enabled.
-        // On a blog that does not run it, as if it were absent.
+        // On a site that does not run it, as if it were absent.
         match state
             .plugin_static_dir(plugin)
-            .filter(|_| crate::plugin::blog_plugins::active_here(plugin))
+            .filter(|_| crate::plugin::site_plugins::active_here(plugin))
         {
             Some(dir) => resolve_static_file(std::slice::from_ref(dir), rest).await,
             None => None,

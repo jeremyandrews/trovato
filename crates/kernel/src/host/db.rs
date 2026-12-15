@@ -5,9 +5,9 @@
 //!
 //! Structured calls (`select`/`insert`/`update`/`delete`) are confined to the
 //! plugin's effective table allowlist, under the protected-table floor in
-//! [`crate::plugin::db_policy`]. On a blog's own host a structured call over a
-//! table that holds blog rows is filtered and stamped by the request's blog
-//! (BG54a, `docs/design/hosted-tenancy.md`, "Plugin storage per blog"). Raw calls are parsed and judged as a tree by
+//! [`crate::plugin::db_policy`]. On a site's own host a structured call over a
+//! table that holds site rows is filtered and stamped by the request's site
+//! (BG54a, `docs/design/hosted-tenancy.md`, "Plugin storage per site"). Raw calls are parsed and judged as a tree by
 //! [`super::sql_guard`], and `query-raw` additionally runs inside a read-only
 //! transaction, which is the control that does not depend on the parser being
 //! right.
@@ -310,9 +310,9 @@ async fn do_execute_raw(
     guard_raw(sql, sql_guard::check_execute_raw(sql))?;
     let scoped = scope_raw(sql)?;
     let stamped = scoped
-        .blog
+        .site
         .filter(|_| !scoped.stamped.is_empty())
-        .map(|blog| (blog, scoped.stamped.as_slice()));
+        .map(|site| (site, scoped.stamped.as_slice()));
     run_execute_checked(pool, &scoped.sql, params, stamped).await
 }
 
@@ -337,10 +337,10 @@ async fn run_execute(
     run_execute_checked(pool, sql, params, None).await
 }
 
-/// [`run_execute`], and when `stamped` names a blog and the trigger stamped
+/// [`run_execute`], and when `stamped` names a site and the trigger stamped
 /// tables the statement writes, a check before it commits that no row it
-/// wrote landed on another blog: a trigger stores the blog of the item a row
-/// names, whatever the statement says, so a write naming another blog's item
+/// wrote landed on another site: a trigger stores the site of the item a row
+/// names, whatever the statement says, so a write naming another site's item
 /// is rolled back and refused with `item-access-denied`.
 async fn run_execute_checked(
     pool: &PgPool,
@@ -382,14 +382,14 @@ async fn run_execute_checked(
         }
     };
 
-    if let Some((blog, tables)) = stamped {
+    if let Some((site, tables)) = stamped {
         for table in tables {
             let Some(check) = stamped_check_sql(table) else {
                 let _ = conn.execute("ROLLBACK").await;
                 return Err(host_errors::ERR_SQL_FAILED);
             };
             let landed_elsewhere = sqlx::query_scalar::<_, bool>(check)
-                .bind(blog)
+                .bind(site)
                 .fetch_one(&mut *conn)
                 .await;
             match landed_elsewhere {
@@ -398,7 +398,7 @@ async fn run_execute_checked(
                     warn!(
                         table = *table,
                         sql = sql,
-                        "plugin raw write refused on a blog host: it wrote a row of another blog"
+                        "plugin raw write refused on a site host: it wrote a row of another site"
                     );
                     let _ = conn.execute("ROLLBACK").await;
                     return Err(host_errors::ERR_ITEM_ACCESS_DENIED);
@@ -441,7 +441,7 @@ async fn clear_and_bump_tables<'a>(tables: impl IntoIterator<Item = &'a str>) {
 
 /// Reject a structured call whose target table is outside the plugin's effective
 /// allowlist (WASM-2 / D-19). Logs the declarative `table-not-declared` detail
-/// and maps to the numeric ABI code. What a call may reach on a blog's host is
+/// and maps to the numeric ABI code. What a call may reach on a site's host is
 /// decided after this, by [`scoping_for`].
 fn enforce_table(policy: &DbPolicy, table: &str) -> std::result::Result<(), i32> {
     policy.check_table(table).map_err(|msg| {
@@ -450,29 +450,29 @@ fn enforce_table(policy: &DbPolicy, table: &str) -> std::result::Result<(), i32>
     })
 }
 
-/// A raw statement as it will run: unchanged off a blog host, scoped to the
-/// blog on one.
+/// A raw statement as it will run: unchanged off a site host, scoped to the
+/// site on one.
 ///
-/// On a blog's own host in `host` resolution mode, `sql` is rewritten by
-/// [`sql_scope::scope`] so it reads only that blog's rows and writes only that
-/// blog; a statement whose shape cannot be scoped is refused with
+/// On a site's own host in `host` resolution mode, `sql` is rewritten by
+/// [`sql_scope::scope`] so it reads only that site's rows and writes only that
+/// site; a statement whose shape cannot be scoped is refused with
 /// `table-not-declared`, the code a refused table has always returned (the SDK
 /// is unchanged), and logged with the statement and the reason. It never runs
 /// unscoped. Outside a `host` mode request, and on the network host, the
 /// statement is returned byte for byte.
 fn scope_raw(sql: &str) -> std::result::Result<ScopedRaw<'_>, i32> {
-    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+    let Some(site) = crate::tenant_scope::site_host_tenant() else {
         return Ok(ScopedRaw {
             sql: std::borrow::Cow::Borrowed(sql),
             stamped: Vec::new(),
-            blog: None,
+            site: None,
         });
     };
-    match sql_scope::scope(sql, blog) {
+    match sql_scope::scope(sql, site) {
         Ok(sql_scope::Scoped::Unchanged) => Ok(ScopedRaw {
             sql: std::borrow::Cow::Borrowed(sql),
             stamped: Vec::new(),
-            blog: Some(blog),
+            site: Some(site),
         }),
         Ok(sql_scope::Scoped::Rewritten {
             sql: scoped,
@@ -480,10 +480,10 @@ fn scope_raw(sql: &str) -> std::result::Result<ScopedRaw<'_>, i32> {
         }) => Ok(ScopedRaw {
             sql: std::borrow::Cow::Owned(scoped),
             stamped,
-            blog: Some(blog),
+            site: Some(site),
         }),
         Err(reason) => {
-            warn!(sql = sql, reason = %reason, "plugin raw SQL refused on a blog host: it cannot be scoped to the blog");
+            warn!(sql = sql, reason = %reason, "plugin raw SQL refused on a site host: it cannot be scoped to the site");
             Err(host_errors::ERR_TABLE_NOT_DECLARED)
         }
     }
@@ -495,14 +495,14 @@ struct ScopedRaw<'a> {
     sql: std::borrow::Cow<'a, str>,
     /// Trigger stamped tables the statement writes.
     stamped: Vec<&'static str>,
-    /// The blog the statement was scoped to, `None` off a blog host.
-    blog: Option<uuid::Uuid>,
+    /// The site the statement was scoped to, `None` off a site host.
+    site: Option<uuid::Uuid>,
 }
 
 /// The statement that asks whether the statement just run wrote a row of
-/// another blog to a trigger stamped table (`$1` is the blog): a row this
+/// another site to a trigger stamped table (`$1` is the site): a row this
 /// transaction wrote carries its transaction id in `xmin`. One literal per
-/// table of [`crate::tenant_scope::PLUGIN_BLOG_TABLES`], never built from
+/// table of [`crate::tenant_scope::PLUGIN_SITE_TABLES`], never built from
 /// plugin input.
 fn stamped_check_sql(table: &str) -> Option<&'static str> {
     Some(match table {
@@ -542,7 +542,7 @@ async fn do_select(
 }
 
 /// A structured SELECT: the columns, `where` as equality on each key, the
-/// order and the limit, and on a blog host the blog's rows only.
+/// order and the limit, and on a site host the site's rows only.
 fn select_stmt(policy: &DbPolicy, query_json: &str, ctx: &Ctx) -> std::result::Result<Stmt, i32> {
     let query: SelectQuery =
         serde_json::from_str(query_json).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
@@ -575,8 +575,8 @@ fn select_stmt(policy: &DbPolicy, query_json: &str, ctx: &Ctx) -> std::result::R
             params.push(val);
         }
     }
-    if let Some(blog) = ctx.read_filter() {
-        conditions.push(blog);
+    if let Some(site) = ctx.read_filter() {
+        conditions.push(site);
     }
     if !conditions.is_empty() {
         sql.push_str(" WHERE ");
@@ -640,7 +640,7 @@ struct SimilarityRequest {
     model: String,
     /// How many results at most.
     limit: u32,
-    /// Rank every blog's items; honoured on the network host only.
+    /// Rank every site's items; honoured on the network host only.
     #[serde(default)]
     network_wide: bool,
 }
@@ -650,11 +650,11 @@ struct SimilarityRequest {
 /// The table must pass the plugin's allowlist and the protected floor, as every
 /// structured call does, and must have the columns `item_id`,
 /// `model`, `embedding` and `tenant_id`; no other column is read. Everything a
-/// request supplies is a bound parameter. The blog scope is applied here, not
-/// by the plugin: a request on a blog's host ranks that blog's items only, and
-/// only a network wide search on the network host spans every blog. The blog
+/// request supplies is a bound parameter. The site scope is applied here, not
+/// by the plugin: a request on a site's host ranks that site's items only, and
+/// only a network wide search on the network host spans every site. The site
 /// scoping of [`scoping_for`] is not asked of the semantic provider (it
-/// exists because plugin SQL names no blog, and this statement always does).
+/// exists because plugin SQL names no site, and this statement always does).
 /// The call answers that one plugin only; any other is refused whatever tables
 /// it declares.
 async fn do_similarity_search(
@@ -753,9 +753,9 @@ struct StoreEmbeddingRequest {
 ///
 /// The same checks as [`do_similarity_search`]: the table passes the plugin's
 /// allowlist and the protected floor, only the semantic provider may call it,
-/// and every value is a bound parameter. The row's blog is the item's, read
-/// from the item row here, never supplied; on a blog's host an item of another
-/// blog is not found, and nothing is written. Answers the rows written, a
+/// and every value is a bound parameter. The row's site is the item's, read
+/// from the item row here, never supplied; on a site's host an item of another
+/// site is not found, and nothing is written. Answers the rows written, a
 /// JSON array that is empty when the item does not exist in this scope.
 async fn do_store_embedding(
     policy: &DbPolicy,
@@ -820,16 +820,16 @@ struct Stmt {
     table: String,
 }
 
-/// How a structured statement is confined to a blog (BG54a).
+/// How a structured statement is confined to a site (BG54a).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Scoping {
-    /// Not confined: off a blog's host, or a table that holds no blog's rows.
+    /// Not confined: off a site's host, or a table that holds no site's rows.
     #[default]
     Open,
-    /// The blog's rows only, and every write stores the blog. `shared` when
-    /// the table's `NULL` rows are the network's: read by every blog, written
+    /// The site's rows only, and every write stores the site. `shared` when
+    /// the table's `NULL` rows are the network's: read by every site, written
     /// by none.
-    Blog { blog: Uuid, shared: bool },
+    Site { site: Uuid, shared: bool },
 }
 
 /// What a statement builder knows besides the plugin's input: how the
@@ -852,51 +852,51 @@ impl Ctx {
         }
     }
 
-    /// The blog, when the statement is confined to one.
-    fn blog(&self) -> Option<Uuid> {
+    /// The site, when the statement is confined to one.
+    fn site(&self) -> Option<Uuid> {
         match self.scoping {
             Scoping::Open => None,
-            Scoping::Blog { blog, .. } => Some(blog),
+            Scoping::Site { site, .. } => Some(site),
         }
     }
 
-    /// The condition a read adds: the blog's rows, and the network's where
-    /// `NULL` is the network's. The blog is a printed [`Uuid`], inlined as
+    /// The condition a read adds: the site's rows, and the network's where
+    /// `NULL` is the network's. The site is a printed [`Uuid`], inlined as
     /// [`crate::tenant_scope::sql_filter`] inlines it.
     fn read_filter(&self) -> Option<String> {
         match self.scoping {
             Scoping::Open => None,
-            Scoping::Blog {
-                blog,
+            Scoping::Site {
+                site,
                 shared: false,
-            } => Some(format!("tenant_id = '{blog}'::uuid")),
-            Scoping::Blog { blog, shared: true } => {
-                Some(format!("(tenant_id = '{blog}'::uuid OR tenant_id IS NULL)"))
+            } => Some(format!("tenant_id = '{site}'::uuid")),
+            Scoping::Site { site, shared: true } => {
+                Some(format!("(tenant_id = '{site}'::uuid OR tenant_id IS NULL)"))
             }
         }
     }
 
-    /// The condition a write adds: the blog's own rows, never the network's.
+    /// The condition a write adds: the site's own rows, never the network's.
     fn write_filter(&self) -> Option<String> {
-        self.blog()
-            .map(|blog| format!("tenant_id = '{blog}'::uuid"))
+        self.site()
+            .map(|site| format!("tenant_id = '{site}'::uuid"))
     }
 
-    /// Take `tenant_id` out of a row a plugin writes on a blog host: the
-    /// blog is stored instead, whatever the plugin sent (logged when it sent
+    /// Take `tenant_id` out of a row a plugin writes on a site host: the
+    /// site is stored instead, whatever the plugin sent (logged when it sent
     /// another).
     fn unstamp(&self, table: &str, row: &mut serde_json::Map<String, serde_json::Value>) {
-        let Some(blog) = self.blog() else {
+        let Some(site) = self.site() else {
             return;
         };
         if let Some(sent) = row.remove("tenant_id")
-            && sent.as_str() != Some(blog.to_string().as_str())
+            && sent.as_str() != Some(site.to_string().as_str())
         {
             warn!(
                 table,
                 sent = %sent,
-                blog = %blog,
-                "plugin write named another tenant_id on a blog host; storing the blog's"
+                site = %site,
+                "plugin write named another tenant_id on a site host; storing the site's"
             );
         }
     }
@@ -913,9 +913,9 @@ fn binds_as_text(value: &serde_json::Value) -> bool {
 
 /// How a structured call over `table` is confined, given the table's shape.
 ///
-/// Off a blog's own host nothing is. On one, a table that holds blog rows
-/// ([`crate::tenant_scope::is_scoped_on_blog_host`], or declared per blog by
-/// this plugin) is confined to the request's blog, the network's `NULL` rows
+/// Off a site's own host nothing is. On one, a table that holds site rows
+/// ([`crate::tenant_scope::is_scoped_on_site_host`], or declared per site by
+/// this plugin) is confined to the request's site, the network's `NULL` rows
 /// readable where its `tenant_id` may be `NULL`. A table the kernel alone
 /// writes ([`crate::tenant_scope::KERNEL_WRITTEN_TABLES`]), and one that
 /// should be scoped but has no `tenant_id`, are refused there: fail closed.
@@ -924,38 +924,38 @@ fn scoping_for(
     table: &str,
     shape: Option<&Arc<TableShape>>,
 ) -> std::result::Result<Scoping, i32> {
-    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+    let Some(site) = crate::tenant_scope::site_host_tenant() else {
         return Ok(Scoping::Open);
     };
     // PostgreSQL folds an unquoted name: `Item` is `item`.
     let table = table.to_ascii_lowercase();
     let table = table.as_str();
     let refused = |why: &str| {
-        warn!(table, why, "plugin db call refused on a blog host");
+        warn!(table, why, "plugin db call refused on a site host");
         host_errors::ERR_TABLE_NOT_DECLARED
     };
     if crate::tenant_scope::KERNEL_WRITTEN_TABLES.contains(&table) {
         return Err(refused("the kernel alone writes it"));
     }
-    if !(crate::tenant_scope::is_scoped_on_blog_host(table) || policy.declares_blog_table(table)) {
+    if !(crate::tenant_scope::is_scoped_on_site_host(table) || policy.declares_site_table(table)) {
         return Ok(Scoping::Open);
     }
     match shape.and_then(|shape| shape.tenant()) {
-        // A `NULL` blog is the network's, read by every blog, only on the
+        // A `NULL` site is the network's, read by every site, only on the
         // kernel's tables that say so (group types, gathers); a plugin's
-        // table whose `tenant_id` may be `NULL` keeps those rows from a blog.
-        Some(tenant) => Ok(Scoping::Blog {
-            blog,
-            shared: tenant.nullable && crate::tenant_scope::is_refused_on_blog_host(table),
+        // table whose `tenant_id` may be `NULL` keeps those rows from a site.
+        Some(tenant) => Ok(Scoping::Site {
+            site,
+            shared: tenant.nullable && crate::tenant_scope::is_refused_on_site_host(table),
         }),
-        None => Err(refused("it holds blog rows but has no tenant_id")),
+        None => Err(refused("it holds site rows but has no tenant_id")),
     }
 }
 
 /// The [`Ctx`] of a structured call over `table`, reading the table's shape
-/// when the statement needs it: on a blog host for a table that holds blog
+/// when the statement needs it: on a site host for a table that holds site
 /// rows, when a value binds as text (`texts`, for its cast), and for an
-/// upsert (`upsert`, for its conflict key). Off a blog host a call that
+/// upsert (`upsert`, for its conflict key). Off a site host a call that
 /// needs none of these reads nothing.
 async fn context(
     policy: &DbPolicy,
@@ -965,10 +965,10 @@ async fn context(
     upsert: bool,
 ) -> std::result::Result<Ctx, i32> {
     let folded = table.to_ascii_lowercase();
-    let scoped_here = crate::tenant_scope::on_blog_host()
-        && (crate::tenant_scope::is_scoped_on_blog_host(&folded)
+    let scoped_here = crate::tenant_scope::on_site_host()
+        && (crate::tenant_scope::is_scoped_on_site_host(&folded)
             || crate::tenant_scope::KERNEL_WRITTEN_TABLES.contains(&folded.as_str())
-            || policy.declares_blog_table(&folded));
+            || policy.declares_site_table(&folded));
     let shape = if scoped_here || texts || upsert {
         let failed = |e: sqlx::Error| {
             warn!(error = %e, table, "plugin db call could not read the table's shape");
@@ -986,9 +986,9 @@ async fn context(
     Ok(Ctx { scoping, shape })
 }
 
-/// Whether the kept shape of a table scoped on a blog host is worth reading
+/// Whether the kept shape of a table scoped on a site host is worth reading
 /// again: a plugin's declared table with no `tenant_id` yet, which another
-/// server's migration may have made per blog since. A kernel table's columns
+/// server's migration may have made per site since. A kernel table's columns
 /// change only with a kernel release, so one with no `tenant_id`
 /// (`group_membership_role`) is refused without asking the catalog again.
 fn wants_fresh_shape(table: &str, shape: Option<&TableShape>) -> bool {
@@ -996,24 +996,24 @@ fn wants_fresh_shape(table: &str, shape: Option<&TableShape>) -> bool {
         && !crate::tenant_scope::is_kernel_scoped_table(table)
 }
 
-/// On a blog host, refuse a write to a trigger stamped table
-/// ([`crate::tenant_scope::PLUGIN_BLOG_TABLES`]) that names an item the blog
-/// does not hold. Their triggers store each row's item's blog over whatever
-/// the statement stamped, so a row naming another blog's item (or no item)
-/// would land on another blog. `values` is the row, or rows, written; with
+/// On a site host, refuse a write to a trigger stamped table
+/// ([`crate::tenant_scope::PLUGIN_SITE_TABLES`]) that names an item the site
+/// does not hold. Their triggers store each row's item's site over whatever
+/// the statement stamped, so a row naming another site's item (or no item)
+/// would land on another site. `values` is the row, or rows, written; with
 /// `required` every row must name its item (an insert), otherwise only a row
-/// that sets it is checked (an update, whose rows are the blog's already).
-async fn check_item_blog(
+/// that sets it is checked (an update, whose rows are the site's already).
+async fn check_item_site(
     pool: &PgPool,
     ctx: &Ctx,
     table: &str,
     values: &str,
     required: bool,
 ) -> std::result::Result<(), i32> {
-    let Some(blog) = ctx.blog() else {
+    let Some(site) = ctx.site() else {
         return Ok(());
     };
-    let Some(column) = crate::tenant_scope::plugin_blog_item_column(&table.to_ascii_lowercase())
+    let Some(column) = crate::tenant_scope::plugin_site_item_column(&table.to_ascii_lowercase())
     else {
         return Ok(());
     };
@@ -1026,7 +1026,7 @@ async fn check_item_blog(
     let denied = || {
         warn!(
             table,
-            "plugin db write refused on a blog host: it names an item the blog does not hold"
+            "plugin db write refused on a site host: it names an item the site does not hold"
         );
         host_errors::ERR_ITEM_ACCESS_DENIED
     };
@@ -1047,11 +1047,11 @@ async fn check_item_blog(
     let held: i64 =
         sqlx::query_scalar("SELECT count(*) FROM item WHERE id::text = ANY($1) AND tenant_id = $2")
             .bind(&wanted)
-            .bind(blog)
+            .bind(site)
             .fetch_one(pool)
             .await
             .map_err(|e| {
-                warn!(error = %e, table, "plugin db write could not check its items' blog");
+                warn!(error = %e, table, "plugin db write could not check its items' site");
                 host_errors::ERR_SQL_FAILED
             })?;
     if usize::try_from(held).ok() == Some(wanted.len()) {
@@ -1096,7 +1096,7 @@ fn any_text(json: &str) -> bool {
 }
 
 /// The columns and placeholders of one row an insert writes, `params`
-/// extended with its values; on a blog host the blog takes `tenant_id`'s
+/// extended with its values; on a site host the site takes `tenant_id`'s
 /// place, inlined.
 fn row_values(
     ctx: &Ctx,
@@ -1112,9 +1112,9 @@ fn row_values(
         columns.push(col);
         params.push(val);
     }
-    if let Some(blog) = ctx.blog() {
+    if let Some(site) = ctx.site() {
         columns.push("tenant_id".to_string());
-        holes.push(format!("'{blog}'::uuid"));
+        holes.push(format!("'{site}'::uuid"));
     }
     (columns, holes)
 }
@@ -1156,7 +1156,7 @@ async fn do_insert(
 ) -> std::result::Result<String, i32> {
     checked_table(policy, table)?;
     let ctx = context(policy, pool, table, any_text(data_json), false).await?;
-    check_item_blog(pool, &ctx, table, data_json, true).await?;
+    check_item_site(pool, &ctx, table, data_json, true).await?;
     let stmt = insert_stmt(policy, table, data_json, &ctx)?;
     // Bypass read-only guard since INSERT RETURNING needs row results.
     let rows = fetch_rows(pool, &stmt.sql, &stmt.params, Access::ReadWrite).await?;
@@ -1165,8 +1165,8 @@ async fn do_insert(
 }
 
 /// A structured UPDATE: `set` columns to values, `add` columns to themselves
-/// plus an integer (`col = col + $n`), rows chosen by `where_json`. On a blog
-/// host only the blog's rows, and never `tenant_id` itself.
+/// plus an integer (`col = col + $n`), rows chosen by `where_json`. On a site
+/// host only the site's rows, and never `tenant_id` itself.
 fn update_stmt(
     policy: &DbPolicy,
     table: &str,
@@ -1185,10 +1185,10 @@ fn update_stmt(
     {
         return Err(bad);
     }
-    if ctx.blog().is_some() && (set.contains_key("tenant_id") || add.contains_key("tenant_id")) {
+    if ctx.site().is_some() && (set.contains_key("tenant_id") || add.contains_key("tenant_id")) {
         warn!(
             table,
-            "plugin update refused on a blog host: it sets tenant_id"
+            "plugin update refused on a site host: it sets tenant_id"
         );
         return Err(bad);
     }
@@ -1223,7 +1223,7 @@ async fn do_update(
     checked_table(policy, table)?;
     let texts = any_text(data_json) || any_text(where_json);
     let ctx = context(policy, pool, table, texts, false).await?;
-    check_item_blog(pool, &ctx, table, data_json, false).await?;
+    check_item_site(pool, &ctx, table, data_json, false).await?;
     let stmt = update_stmt(policy, table, data_json, "{}", where_json, &ctx)?;
     do_execute_structured(pool, &stmt.sql, &stmt.params).await
 }
@@ -1239,7 +1239,7 @@ struct Condition {
 }
 
 /// A `where` as SQL, its values appended to `params` as placeholders, and on
-/// a blog host the blog's rows only ([`Ctx::write_filter`]).
+/// a site host the site's rows only ([`Ctx::write_filter`]).
 ///
 /// A map means equality on each key, as it always has. An array is
 /// `{"field", "op", "value"}` conditions, ANDed, with `op` one of `=`, `!=`,
@@ -1252,8 +1252,8 @@ fn where_sql(
     ctx: &Ctx,
 ) -> std::result::Result<String, i32> {
     let mut parts = where_parts(where_json, params, ctx)?;
-    if let Some(blog) = ctx.write_filter() {
-        parts.push(blog);
+    if let Some(site) = ctx.write_filter() {
+        parts.push(site);
     }
     Ok(parts.join(" AND "))
 }
@@ -1337,7 +1337,7 @@ fn is_scalar(value: &serde_json::Value) -> bool {
     )
 }
 
-/// A structured DELETE; on a blog host of the blog's rows only.
+/// A structured DELETE; on a site host of the site's rows only.
 fn delete_stmt(
     policy: &DbPolicy,
     table: &str,
@@ -1383,10 +1383,10 @@ struct Conflict {
 /// nothing and still returns the row, where `DO NOTHING` would return none.
 ///
 /// A target that is a unique key only with `tenant_id` added (a key the
-/// kernel widened on a table declared per blog) gains `tenant_id`, on any
-/// host. On a blog host the row stores the blog as an insert does, the
-/// update may not name `tenant_id`, and the update reaches the blog's row
-/// only: a conflict with another blog's or the network's row changes nothing.
+/// kernel widened on a table declared per site) gains `tenant_id`, on any
+/// host. On a site host the row stores the site as an insert does, the
+/// update may not name `tenant_id`, and the update reaches the site's row
+/// only: a conflict with another site's or the network's row changes nothing.
 fn upsert_stmt(
     policy: &DbPolicy,
     table: &str,
@@ -1411,7 +1411,7 @@ fn upsert_stmt(
     let update = conflict.update.unwrap_or_else(|| {
         data.keys()
             .filter(|c| {
-                !conflict.target.contains(c) && !(ctx.blog().is_some() && *c == "tenant_id")
+                !conflict.target.contains(c) && !(ctx.site().is_some() && *c == "tenant_id")
             })
             .cloned()
             .collect()
@@ -1426,10 +1426,10 @@ fn upsert_stmt(
     {
         return Err(bad);
     }
-    if ctx.blog().is_some() && update.iter().any(|c| c == "tenant_id") {
+    if ctx.site().is_some() && update.iter().any(|c| c == "tenant_id") {
         warn!(
             table,
-            "plugin upsert refused on a blog host: it updates tenant_id"
+            "plugin upsert refused on a site host: it updates tenant_id"
         );
         return Err(bad);
     }
@@ -1462,7 +1462,7 @@ fn upsert_stmt(
     };
     let guard = ctx
         .write_filter()
-        .map(|blog| format!(" WHERE {table}.{blog}"))
+        .map(|site| format!(" WHERE {table}.{site}"))
         .unwrap_or_default();
     let sql = format!(
         "INSERT INTO {table} ({}) VALUES ({}) ON CONFLICT ({}) DO UPDATE SET {}{guard} RETURNING *",
@@ -1488,7 +1488,7 @@ async fn do_upsert(
 ) -> std::result::Result<String, i32> {
     checked_table(policy, table)?;
     let ctx = context(policy, pool, table, any_text(data_json), true).await?;
-    check_item_blog(pool, &ctx, table, data_json, true).await?;
+    check_item_site(pool, &ctx, table, data_json, true).await?;
     let stmt = upsert_stmt(policy, table, data_json, conflict_json, &ctx)?;
     let rows = fetch_rows(pool, &stmt.sql, &stmt.params, Access::ReadWrite).await?;
     clear_and_bump_tables([table]).await;
@@ -1557,7 +1557,7 @@ async fn plan_op(
             let data = data.to_string();
             checked_table(policy, &table)?;
             let ctx = context(policy, pool, &table, any_text(&data), false).await?;
-            check_item_blog(pool, &ctx, &table, &data, true).await?;
+            check_item_site(pool, &ctx, &table, &data, true).await?;
             Planned {
                 stmt: insert_stmt(policy, &table, &data, &ctx)?,
                 answer: Answer::Row,
@@ -1574,7 +1574,7 @@ async fn plan_op(
             checked_table(policy, &table)?;
             let texts = any_text(&set) || any_text(&where_);
             let ctx = context(policy, pool, &table, texts, false).await?;
-            check_item_blog(pool, &ctx, &table, &set, false).await?;
+            check_item_site(pool, &ctx, &table, &set, false).await?;
             Planned {
                 stmt: update_stmt(policy, &table, &set, &add, &where_, &ctx)?,
                 answer: Answer::Rows { guard },
@@ -1601,7 +1601,7 @@ async fn plan_op(
             let (data, conflict) = (data.to_string(), conflict.to_string());
             checked_table(policy, &table)?;
             let ctx = context(policy, pool, &table, any_text(&data), true).await?;
-            check_item_blog(pool, &ctx, &table, &data, true).await?;
+            check_item_site(pool, &ctx, &table, &data, true).await?;
             Planned {
                 stmt: upsert_stmt(policy, &table, &data, &conflict, &ctx)?,
                 answer: Answer::Row,
@@ -1744,13 +1744,13 @@ async fn do_insert_many(
 ) -> std::result::Result<u64, i32> {
     checked_table(policy, table)?;
     let ctx = context(policy, pool, table, any_text(rows_json), false).await?;
-    check_item_blog(pool, &ctx, table, rows_json, true).await?;
+    check_item_site(pool, &ctx, table, rows_json, true).await?;
     let stmt = insert_many_stmt(policy, table, rows_json, &ctx)?;
     do_execute_structured(pool, &stmt.sql, &stmt.params).await
 }
 
-/// The multi-row INSERT of [`do_insert_many`]; on a blog host every row
-/// stores the blog.
+/// The multi-row INSERT of [`do_insert_many`]; on a site host every row
+/// stores the site.
 fn insert_many_stmt(
     policy: &DbPolicy,
     table: &str,
@@ -2730,8 +2730,8 @@ mod tests {
         )
     }
 
-    /// A blog host's scope (hosted tenancy, `host` mode).
-    fn on_blog() -> crate::tenant_scope::Scope {
+    /// A site host's scope (hosted tenancy, `host` mode).
+    fn on_site() -> crate::tenant_scope::Scope {
         crate::tenant_scope::Scope {
             tenant: uuid::Uuid::now_v7(),
             network_host: false,
@@ -2739,22 +2739,22 @@ mod tests {
     }
 
     /// The query a series plugin runs for an item's siblings: it names no
-    /// tenant, so on a blog host it is scoped to the blog before it reaches
+    /// tenant, so on a site host it is scoped to the site before it reaches
     /// the pool.
     const SIBLINGS: &str = "SELECT i.id, i.title FROM item i \
                             JOIN series_entry s ON s.item_id = i.id WHERE s.series = $1";
 
     #[tokio::test]
-    async fn raw_sql_over_a_per_blog_table_is_scoped_on_a_blog_host() {
-        let blog = on_blog();
-        let (read, write) = crate::tenant_scope::scope(blog, async {
+    async fn raw_sql_over_a_per_site_table_is_scoped_on_a_site_host() {
+        let site = on_site();
+        let (read, write) = crate::tenant_scope::scope(site, async {
             (
                 scope_raw(SIBLINGS).map(|s| s.sql.into_owned()),
                 scope_raw("UPDATE comment SET status = 0").map(|s| s.sql.into_owned()),
             )
         })
         .await;
-        let tenant = format!("'{}'::UUID", blog.tenant);
+        let tenant = format!("'{}'::UUID", site.tenant);
         assert_eq!(
             read.expect("scoped"),
             format!(
@@ -2767,7 +2767,7 @@ mod tests {
             format!("UPDATE comment SET status = 0 WHERE comment.tenant_id = {tenant}")
         );
         // A shape that cannot be scoped is refused with the old code.
-        let refused = crate::tenant_scope::scope(blog, async {
+        let refused = crate::tenant_scope::scope(site, async {
             do_query_raw(&lazy_pool(), "TABLE item", &[])
                 .await
                 .unwrap_err()
@@ -2778,7 +2778,7 @@ mod tests {
             host_errors::ERR_DDL_REJECTED,
             "the guard refuses it first"
         );
-        let refused = crate::tenant_scope::scope(blog, async {
+        let refused = crate::tenant_scope::scope(site, async {
             do_query_raw(
                 &lazy_pool(),
                 "SELECT * FROM ts_stat('SELECT 1 FROM item')",
@@ -2791,11 +2791,11 @@ mod tests {
         assert_eq!(refused, host_errors::ERR_TABLE_NOT_DECLARED);
     }
 
-    /// A batch op naming a per blog table in any case is scoped to the blog
-    /// on a blog host (BG54a; refused before): PostgreSQL folds `Item` to
+    /// A batch op naming a per site table in any case is scoped to the site
+    /// on a site host (BG54a; refused before): PostgreSQL folds `Item` to
     /// `item`, and so does the scoping.
     #[tokio::test]
-    async fn a_batch_op_names_a_per_blog_table_in_any_case_on_a_blog_host() {
+    async fn a_batch_op_names_a_per_site_table_in_any_case_on_a_site_host() {
         let policy = DbPolicy::from_parts("probe", ["Item".to_string()], false);
         let shape = Arc::new(TableShape::new(
             [
@@ -2804,18 +2804,18 @@ mod tests {
             ],
             [],
         ));
-        let blog = on_blog();
+        let site = on_site();
         let scoping =
-            crate::tenant_scope::scope(blog, async { scoping_for(&policy, "Item", Some(&shape)) })
+            crate::tenant_scope::scope(site, async { scoping_for(&policy, "Item", Some(&shape)) })
                 .await;
         assert_eq!(
             scoping,
-            Ok(Scoping::Blog {
-                blog: blog.tenant,
+            Ok(Scoping::Site {
+                site: site.tenant,
                 shared: false
             })
         );
-        // The statement a batch op over `Item` runs stores the blog, as one
+        // The statement a batch op over `Item` runs stores the site, as one
         // over `item` does.
         let ctx = Ctx {
             scoping: scoping.unwrap(),
@@ -2826,19 +2826,19 @@ mod tests {
             stmt.sql,
             format!(
                 "INSERT INTO Item (title, tenant_id) VALUES ($1, '{}'::uuid) RETURNING *",
-                blog.tenant
+                site.tenant
             )
         );
     }
 
-    /// A structured call on a per blog table is no longer refused on a blog
+    /// A structured call on a per site table is no longer refused on a site
     /// host (BG54a): it is scoped, which needs the table's shape, so with no
     /// database it gets as far as the database.
     #[tokio::test]
-    async fn a_structured_call_on_a_per_blog_table_is_scoped_on_a_blog_host() {
+    async fn a_structured_call_on_a_per_site_table_is_scoped_on_a_site_host() {
         let policy = DbPolicy::from_parts("probe", ["item".to_string()], false);
         let q = r#"{"table":"item","columns":["id"]}"#;
-        let failed = crate::tenant_scope::scope(on_blog(), async {
+        let failed = crate::tenant_scope::scope(on_site(), async {
             do_select(&policy, &lazy_pool(), q).await.unwrap_err()
         })
         .await;
@@ -2846,7 +2846,7 @@ mod tests {
     }
 
     /// A plugin that merely declares `item_embeddings` gets no similarity search
-    /// of it, on a single site or on a blog host; the semantic provider is the
+    /// of it, on a single site or on a site host; the semantic provider is the
     /// one that does, so it gets as far as the database.
     #[tokio::test]
     async fn only_the_semantic_provider_searches_embeddings() {
@@ -2856,7 +2856,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(single_site, host_errors::ERR_TABLE_NOT_DECLARED);
-        let refused = crate::tenant_scope::scope(on_blog(), async {
+        let refused = crate::tenant_scope::scope(on_site(), async {
             do_similarity_search(&other, &lazy_pool(), request)
                 .await
                 .unwrap_err()
@@ -2869,7 +2869,7 @@ mod tests {
             ["item_embeddings".to_string()],
             false,
         );
-        let reached_the_database = crate::tenant_scope::scope(on_blog(), async {
+        let reached_the_database = crate::tenant_scope::scope(on_site(), async {
             do_similarity_search(&provider, &lazy_pool(), request)
                 .await
                 .unwrap_err()
@@ -2877,17 +2877,17 @@ mod tests {
         .await;
         assert_eq!(reached_the_database, host_errors::ERR_SQL_FAILED);
     }
-    /// A plugin's raw SQL over a blog tagged kernel table is scoped on a
-    /// blog host: read as the blog's rows and the network's, written as the
-    /// blog's only. Its structured select is scoped too (BG54a), which needs
+    /// A plugin's raw SQL over a site tagged kernel table is scoped on a
+    /// site host: read as the site's rows and the network's, written as the
+    /// site's only. Its structured select is scoped too (BG54a), which needs
     /// the table's shape, so with no database it gets as far as the database.
     #[tokio::test]
-    async fn a_plugins_raw_sql_over_a_blog_tagged_kernel_table_is_scoped_on_a_blog_host() {
+    async fn a_plugins_raw_sql_over_a_site_tagged_kernel_table_is_scoped_on_a_site_host() {
         for table in ["plugin_queue", "config_revision"] {
             let policy = DbPolicy::from_parts("probe", [table.to_string()], false);
             let q = format!(r#"{{"table":"{table}","columns":["id"]}}"#);
-            let blog = on_blog();
-            let (structured, raw) = crate::tenant_scope::scope(blog, async {
+            let site = on_site();
+            let (structured, raw) = crate::tenant_scope::scope(site, async {
                 (
                     do_select(&policy, &lazy_pool(), &q).await.unwrap_err(),
                     scope_raw(&format!("SELECT * FROM {table}")).map(|s| s.sql.into_owned()),
@@ -2899,30 +2899,30 @@ mod tests {
             assert!(
                 raw.contains(&format!(
                     "({table}.tenant_id = '{}'::UUID OR {table}.tenant_id IS NULL)",
-                    blog.tenant
+                    site.tenant
                 )),
                 "{raw}"
             );
-            // Off a blog host, as before.
+            // Off a site host, as before.
             let plain = format!("SELECT * FROM {table}");
             let off = scope_raw(&plain).expect("not refused");
             assert_eq!(off.sql, plain);
         }
     }
 
-    /// A plugin's blog content table (hosted tenancy part 10) stays open to
-    /// its plugin on a blog host, read and written by item id: a book's
+    /// A plugin's site content table (hosted tenancy part 10) stays open to
+    /// its plugin on a site host, read and written by item id: a book's
     /// outline and a document's status save there. Its statements are scoped
-    /// to the blog like any other, and a write is reported so the host checks
-    /// that its row landed on the blog.
+    /// to the site like any other, and a write is reported so the host checks
+    /// that its row landed on the site.
     #[tokio::test]
-    async fn a_plugin_blog_content_table_is_scoped_on_a_blog_host() {
-        for table in crate::tenant_scope::PLUGIN_BLOG_TABLES {
+    async fn a_plugin_site_content_table_is_scoped_on_a_site_host() {
+        for table in crate::tenant_scope::PLUGIN_SITE_TABLES {
             let write = format!("INSERT INTO {table} (item_id) VALUES ($1::uuid)");
             let read = format!("SELECT * FROM {table} WHERE item_id = $1::uuid");
             let joined = format!("SELECT t.* FROM {table} t JOIN item i ON i.id = t.item_id");
-            let blog = on_blog();
-            let (write, read, joined) = crate::tenant_scope::scope(blog, async {
+            let site = on_site();
+            let (write, read, joined) = crate::tenant_scope::scope(site, async {
                 (
                     scope_raw(&write).map(|s| (s.sql.into_owned(), s.stamped)),
                     scope_raw(&read).map(|s| (s.sql.into_owned(), s.stamped)),
@@ -2930,7 +2930,7 @@ mod tests {
                 )
             })
             .await;
-            let tenant = format!("'{}'::UUID", blog.tenant);
+            let tenant = format!("'{}'::UUID", site.tenant);
             let (write_sql, stamped) = write.expect("a write is scoped");
             assert_eq!(stamped, vec![*table], "{table}");
             assert!(write_sql.contains(&tenant), "{write_sql}");
@@ -2940,7 +2940,7 @@ mod tests {
                 read_sql.contains(&format!("{table}.tenant_id = {tenant}")),
                 "{read_sql}"
             );
-            let (joined_sql, _) = joined.expect("a join with a per blog table is scoped");
+            let (joined_sql, _) = joined.expect("a join with a per site table is scoped");
             assert!(
                 joined_sql.contains(&format!("i.tenant_id = {tenant}")),
                 "{joined_sql}"
@@ -2953,23 +2953,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plugin_sql_is_unchanged_off_a_blog_host() {
+    async fn plugin_sql_is_unchanged_off_a_site_host() {
         // No scope (default mode, cron, CLI) and the network host pass, byte
         // for byte.
         let off = scope_raw(SIBLINGS).expect("not refused");
         assert!(matches!(off.sql, std::borrow::Cow::Borrowed(SIBLINGS)));
-        assert_eq!(off.blog, None);
+        assert_eq!(off.site, None);
         let network = crate::tenant_scope::Scope {
             tenant: uuid::Uuid::now_v7(),
             network_host: true,
         };
         let outcome = crate::tenant_scope::scope(network, async {
-            scope_raw(SIBLINGS).map(|s| (s.sql.into_owned(), s.blog))
+            scope_raw(SIBLINGS).map(|s| (s.sql.into_owned(), s.site))
         })
         .await;
         assert_eq!(outcome, Ok((SIBLINGS.to_string(), None)));
-        // A plugin's own table passes on a blog host too, as written.
-        let own = crate::tenant_scope::scope(on_blog(), async {
+        // A plugin's own table passes on a site host too, as written.
+        let own = crate::tenant_scope::scope(on_site(), async {
             scope_raw("SELECT * FROM series_entry").map(|s| s.sql.into_owned())
         })
         .await;
@@ -3093,9 +3093,9 @@ mod tests {
         assert!(!VALID_IDENTIFIER.is_match("Robert'; DROP TABLE students;--"));
     }
 
-    // ── BG54a: plugin storage per blog, in the statement builders ──────
+    // ── BG54a: plugin storage per site, in the statement builders ──────
 
-    const BLOG: uuid::Uuid = uuid::Uuid::from_u128(0x0193_a5a0_0002_7000_8000_0000_0000_00a1);
+    const SITE: uuid::Uuid = uuid::Uuid::from_u128(0x0193_a5a0_0002_7000_8000_0000_0000_00a1);
 
     fn notes_shape() -> Arc<TableShape> {
         Arc::new(TableShape::new(
@@ -3110,9 +3110,9 @@ mod tests {
         ))
     }
 
-    fn on_blog_ctx(shared: bool) -> Ctx {
+    fn on_site_ctx(shared: bool) -> Ctx {
         Ctx {
-            scoping: Scoping::Blog { blog: BLOG, shared },
+            scoping: Scoping::Site { site: SITE, shared },
             shape: Some(notes_shape()),
         }
     }
@@ -3126,29 +3126,29 @@ mod tests {
     }
 
     #[test]
-    fn a_select_on_a_blog_host_is_filtered_to_the_blog() {
+    fn a_select_on_a_site_host_is_filtered_to_the_site() {
         let stmt = select_stmt(
             &notes_policy(),
             r#"{"table":"bg54_note","where":{"run":"r"},"order":[{"column":"slug"}],"limit":5}"#,
-            &on_blog_ctx(false),
+            &on_site_ctx(false),
         )
         .unwrap();
         assert_eq!(
             stmt.sql,
             format!(
-                "SELECT * FROM bg54_note WHERE run = $1 AND tenant_id = '{BLOG}'::uuid \
+                "SELECT * FROM bg54_note WHERE run = $1 AND tenant_id = '{SITE}'::uuid \
                  ORDER BY slug ASC LIMIT $2"
             )
         );
         let bare = select_stmt(
             &notes_policy(),
             r#"{"table":"bg54_note"}"#,
-            &on_blog_ctx(false),
+            &on_site_ctx(false),
         )
         .unwrap();
         assert_eq!(
             bare.sql,
-            format!("SELECT * FROM bg54_note WHERE tenant_id = '{BLOG}'::uuid")
+            format!("SELECT * FROM bg54_note WHERE tenant_id = '{SITE}'::uuid")
         );
     }
 
@@ -3157,84 +3157,84 @@ mod tests {
         let stmt = select_stmt(
             &notes_policy(),
             r#"{"table":"group_type","columns":["machine_name"]}"#,
-            &on_blog_ctx(true),
+            &on_site_ctx(true),
         )
         .unwrap();
         assert_eq!(
             stmt.sql,
             format!(
                 "SELECT machine_name FROM group_type \
-                 WHERE (tenant_id = '{BLOG}'::uuid OR tenant_id IS NULL)"
+                 WHERE (tenant_id = '{SITE}'::uuid OR tenant_id IS NULL)"
             )
         );
     }
 
     #[test]
-    fn an_insert_on_a_blog_host_stores_the_blog_whatever_it_says() {
+    fn an_insert_on_a_site_host_stores_the_site_whatever_it_says() {
         let other = uuid::Uuid::now_v7();
         let stmt = insert_stmt(
             &notes_policy(),
             "bg54_note",
             &format!(r#"{{"slug":"a","tenant_id":"{other}"}}"#),
-            &on_blog_ctx(false),
+            &on_site_ctx(false),
         )
         .unwrap();
         assert_eq!(
             stmt.sql,
             format!(
-                "INSERT INTO bg54_note (slug, tenant_id) VALUES ($1, '{BLOG}'::uuid) RETURNING *"
+                "INSERT INTO bg54_note (slug, tenant_id) VALUES ($1, '{SITE}'::uuid) RETURNING *"
             )
         );
         assert_eq!(stmt.params, vec![serde_json::json!("a")]);
-        // Even a shared table's insert is the blog's, never the network's.
+        // Even a shared table's insert is the site's, never the network's.
         let shared = insert_stmt(
             &notes_policy(),
             "group_type",
             r#"{"slug":"b","tenant_id":null}"#,
-            &on_blog_ctx(true),
+            &on_site_ctx(true),
         )
         .unwrap();
         assert!(
             shared
                 .sql
-                .ends_with(&format!("VALUES ($1, '{BLOG}'::uuid) RETURNING *"))
+                .ends_with(&format!("VALUES ($1, '{SITE}'::uuid) RETURNING *"))
         );
     }
 
     #[test]
-    fn insert_many_on_a_blog_host_stamps_every_row() {
+    fn insert_many_on_a_site_host_stamps_every_row() {
         let stmt = insert_many_stmt(
             &notes_policy(),
             "bg54_note",
             r#"[{"slug":"a"},{"slug":"b"}]"#,
-            &on_blog_ctx(false),
+            &on_site_ctx(false),
         )
         .unwrap();
         assert_eq!(
             stmt.sql,
             format!(
-                "INSERT INTO bg54_note (slug, tenant_id) VALUES ($1, '{BLOG}'::uuid), \
-                 ($2, '{BLOG}'::uuid)"
+                "INSERT INTO bg54_note (slug, tenant_id) VALUES ($1, '{SITE}'::uuid), \
+                 ($2, '{SITE}'::uuid)"
             )
         );
     }
 
     #[test]
-    fn an_update_on_a_blog_host_reaches_the_blogs_rows_and_never_sets_the_blog() {
+    fn an_update_on_a_site_host_reaches_the_sites_rows_and_never_sets_the_site() {
         let stmt = update_stmt(
             &notes_policy(),
             "bg54_note",
             r#"{"title":"t"}"#,
             r#"{"hits":1}"#,
             r#"{"slug":"a"}"#,
-            &on_blog_ctx(false),
+            &on_site_ctx(false),
         )
         .unwrap();
         assert_eq!(
             stmt.sql,
             format!(
                 "UPDATE bg54_note SET title = $1, hits = hits + $2 \
-                 WHERE slug = $3 AND tenant_id = '{BLOG}'::uuid"
+                 WHERE slug = $3 AND tenant_id = '{SITE}'::uuid"
             )
         );
         // A shared table's network rows are never written: the same
@@ -3245,13 +3245,13 @@ mod tests {
             r#"{"label":"x"}"#,
             "{}",
             r#"{"machine_name":"m"}"#,
-            &on_blog_ctx(true),
+            &on_site_ctx(true),
         )
         .unwrap();
         assert!(
             shared
                 .sql
-                .ends_with(&format!("AND tenant_id = '{BLOG}'::uuid"))
+                .ends_with(&format!("AND tenant_id = '{SITE}'::uuid"))
         );
         for (set, add) in [(r#"{"tenant_id":"x"}"#, "{}"), ("{}", r#"{"tenant_id":1}"#)] {
             assert_eq!(
@@ -3261,7 +3261,7 @@ mod tests {
                     set,
                     add,
                     r#"{"slug":"a"}"#,
-                    &on_blog_ctx(false)
+                    &on_site_ctx(false)
                 )
                 .err(),
                 Some(host_errors::ERR_PARAM_DESERIALIZE),
@@ -3271,36 +3271,36 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_on_a_blog_host_reaches_the_blogs_rows_only() {
+    fn a_delete_on_a_site_host_reaches_the_sites_rows_only() {
         let stmt = delete_stmt(
             &notes_policy(),
             "bg54_note",
             r#"[{"field":"slug","op":"in","value":["a","b"]}]"#,
-            &on_blog_ctx(false),
+            &on_site_ctx(false),
         )
         .unwrap();
         assert_eq!(
             stmt.sql,
-            format!("DELETE FROM bg54_note WHERE slug IN ($1, $2) AND tenant_id = '{BLOG}'::uuid")
+            format!("DELETE FROM bg54_note WHERE slug IN ($1, $2) AND tenant_id = '{SITE}'::uuid")
         );
     }
 
     #[test]
-    fn an_upsert_on_a_blog_host_conflicts_on_the_blogs_key_and_updates_its_rows_only() {
+    fn an_upsert_on_a_site_host_conflicts_on_the_sites_key_and_updates_its_rows_only() {
         let stmt = upsert_stmt(
             &notes_policy(),
             "bg54_note",
             r#"{"slug":"a","title":"t"}"#,
             r#"{"target":["slug"]}"#,
-            &on_blog_ctx(false),
+            &on_site_ctx(false),
         )
         .unwrap();
         assert_eq!(
             stmt.sql,
             format!(
-                "INSERT INTO bg54_note (slug, title, tenant_id) VALUES ($1, $2, '{BLOG}'::uuid) \
+                "INSERT INTO bg54_note (slug, title, tenant_id) VALUES ($1, $2, '{SITE}'::uuid) \
                  ON CONFLICT (tenant_id, slug) DO UPDATE SET title = EXCLUDED.title \
-                 WHERE bg54_note.tenant_id = '{BLOG}'::uuid RETURNING *"
+                 WHERE bg54_note.tenant_id = '{SITE}'::uuid RETURNING *"
             )
         );
         assert_eq!(
@@ -3309,16 +3309,16 @@ mod tests {
                 "bg54_note",
                 r#"{"slug":"a","tenant_id":"x"}"#,
                 r#"{"target":["slug"],"update":["tenant_id"]}"#,
-                &on_blog_ctx(false),
+                &on_site_ctx(false),
             )
             .err(),
             Some(host_errors::ERR_PARAM_DESERIALIZE),
-            "an upsert may not update the blog"
+            "an upsert may not update the site"
         );
     }
 
     #[test]
-    fn off_a_blog_host_an_upsert_finds_a_widened_key() {
+    fn off_a_site_host_an_upsert_finds_a_widened_key() {
         let open = Ctx {
             scoping: Scoping::Open,
             shape: Some(notes_shape()),
@@ -3353,7 +3353,7 @@ mod tests {
     }
 
     #[test]
-    fn off_a_blog_host_the_statements_are_as_they_were() {
+    fn off_a_site_host_the_statements_are_as_they_were() {
         let ctx = Ctx::default();
         let p = notes_policy();
         assert_eq!(
@@ -3447,7 +3447,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_scoping_of_a_table_on_a_blog_host() {
+    async fn the_scoping_of_a_table_on_a_site_host() {
         let notes = notes_shape();
         let shared = Arc::new(TableShape::new(
             [
@@ -3472,8 +3472,8 @@ mod tests {
             .map(String::from),
             false,
         );
-        let blog = on_blog();
-        let answers = crate::tenant_scope::scope(blog, async {
+        let site = on_site();
+        let answers = crate::tenant_scope::scope(site, async {
             (
                 scoping_for(&policy, "item", Some(&notes)),
                 scoping_for(&policy, "group_type", Some(&shared)),
@@ -3485,22 +3485,22 @@ mod tests {
         .await;
         assert_eq!(
             answers.0,
-            Ok(Scoping::Blog {
-                blog: blog.tenant,
+            Ok(Scoping::Site {
+                site: site.tenant,
                 shared: false
             })
         );
         assert_eq!(
             answers.1,
-            Ok(Scoping::Blog {
-                blog: blog.tenant,
+            Ok(Scoping::Site {
+                site: site.tenant,
                 shared: true
             })
         );
         assert_eq!(
             answers.2,
             Err(host_errors::ERR_TABLE_NOT_DECLARED),
-            "a per blog table with no tenant_id fails closed"
+            "a per site table with no tenant_id fails closed"
         );
         assert_eq!(
             answers.3,
@@ -3508,7 +3508,7 @@ mod tests {
             "the kernel's own claims stay the kernel's"
         );
         assert_eq!(answers.4, Ok(Scoping::Open), "a plugin's network table");
-        // Off a blog host nothing is scoped.
+        // Off a site host nothing is scoped.
         assert_eq!(
             scoping_for(&policy, "item", Some(&notes)),
             Ok(Scoping::Open)
@@ -3516,8 +3516,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_declared_table_never_shares_its_null_rows_with_a_blog() {
-        crate::tenant_scope::declare_plugin_blog_tables(["bg54_unit_nullable"]);
+    async fn a_declared_table_never_shares_its_null_rows_with_a_site() {
+        crate::tenant_scope::declare_plugin_site_tables(["bg54_unit_nullable"]);
         let nullable = Arc::new(TableShape::new(
             [
                 ("slug", "text", true, false),
@@ -3526,18 +3526,18 @@ mod tests {
             [vec!["tenant_id", "slug"]],
         ));
         let policy = DbPolicy::from_parts("probe", ["bg54_unit_nullable".to_string()], false);
-        let blog = on_blog();
-        let answer = crate::tenant_scope::scope(blog, async {
+        let site = on_site();
+        let answer = crate::tenant_scope::scope(site, async {
             scoping_for(&policy, "bg54_unit_nullable", Some(&nullable))
         })
         .await;
         assert_eq!(
             answer,
-            Ok(Scoping::Blog {
-                blog: blog.tenant,
+            Ok(Scoping::Site {
+                site: site.tenant,
                 shared: false
             }),
-            "a plugin table's NULL tenant is no blog's, not every blog's"
+            "a plugin table's NULL tenant is no site's, not every site's"
         );
     }
 
@@ -3555,11 +3555,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_sql_over_a_declared_blog_table_is_scoped_on_a_blog_host() {
-        crate::tenant_scope::declare_plugin_blog_tables(["bg54_unit_note"]);
+    async fn raw_sql_over_a_declared_site_table_is_scoped_on_a_site_host() {
+        crate::tenant_scope::declare_plugin_site_tables(["bg54_unit_note"]);
         let sql = "SELECT * FROM bg54_unit_note";
-        let blog = on_blog();
-        let scoped = crate::tenant_scope::scope(blog, async {
+        let site = on_site();
+        let scoped = crate::tenant_scope::scope(site, async {
             scope_raw(sql).map(|scoped| scoped.sql.into_owned())
         })
         .await
@@ -3567,11 +3567,11 @@ mod tests {
         assert!(
             scoped.contains(&format!(
                 "bg54_unit_note.tenant_id = '{}'::UUID",
-                blog.tenant
+                site.tenant
             )),
             "{scoped}"
         );
-        let off = scope_raw(sql).expect("off a blog host nothing is refused");
+        let off = scope_raw(sql).expect("off a site host nothing is refused");
         assert_eq!(off.sql, sql);
         assert!(matches!(off.sql, std::borrow::Cow::Borrowed(_)));
     }

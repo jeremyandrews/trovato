@@ -25,20 +25,20 @@ use super::helpers::{
 };
 
 /// Require `administer site` on the network host and a single site, and on a
-/// blog's own host `administer blog gathers`, which opens the blog's own
-/// gathers alone: a gather named in the path that is not the blog's own (a
-/// shared one, or another blog's) answers as a missing one.
+/// site's own host `administer site gathers`, which opens the site's own
+/// gathers alone: a gather named in the path that is not the site's own (a
+/// shared one, or another site's) answers as a missing one.
 async fn require_gather_admin(
     state: &AppState,
     session: &Session,
     query_id: Option<&str>,
 ) -> Result<crate::models::User, axum::response::Response> {
-    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+    let Some(site) = crate::tenant_scope::site_host_tenant() else {
         return require_permission(state, session, "administer site").await;
     };
-    let user = require_permission(state, session, "administer blog gathers").await?;
+    let user = require_permission(state, session, "administer site gathers").await?;
     if let Some(id) = query_id
-        && !state.gather().owned_by(id, blog)
+        && !state.gather().owned_by(id, site)
     {
         return Err(render_not_found());
     }
@@ -582,7 +582,7 @@ fn query_form(
     let mut query_id = FormElement::textfield()
         .title("Query ID")
         .description(
-            "Machine name (e.g., \"blog.recent_posts\"). Lowercase letters, numbers, dots, \
+            "Machine name (e.g., \"site.recent_posts\"). Lowercase letters, numbers, dots, \
              colons, hyphens and underscores. Cannot be changed after creation.",
         )
         .default_value(values.query_id.clone())
@@ -765,9 +765,9 @@ fn read_query(
 /// naming that gather, rather than skipped by the router at the next start.
 ///
 /// Compared by audience, as the live routes serve them: in `host` mode a
-/// blog's own gather only with the shared gathers and that blog's own, a
+/// site's own gather only with the shared gathers and that site's own, a
 /// shared gather with every gather. The owner is the one the save will store
-/// ([`GatherService::owner_on_save`]). A blog is named from the domain
+/// ([`GatherService::owner_on_save`]). A site is named from the domain
 /// directory in memory, so a refusal reads nothing more from the database.
 fn feed_path_errors(
     state: &AppState,
@@ -789,18 +789,18 @@ fn feed_path_errors(
         super::live::is_host_mode(state),
     );
     let domains = state.tenant_domains();
-    let blog_name = |blog: uuid::Uuid| {
+    let site_name = |site: uuid::Uuid| {
         domains
-            .address_of(blog)
+            .address_of(site)
             .and_then(|host| domains.lookup(&host))
             .map_or_else(
-                || blog.to_string(),
+                || site.to_string(),
                 |tenant| tenant.machine_name.to_string(),
             )
     };
     refusals
         .iter()
-        .map(|refusal| ValidationError::form(refusal.message(&blog_name)))
+        .map(|refusal| ValidationError::form(refusal.message(&site_name)))
         .collect()
 }
 

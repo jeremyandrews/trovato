@@ -9,9 +9,9 @@ use super::sitemap::{render_url_entry, xml_response};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::state::AppState;
 
-/// The addresses of the gathers on this blog that have a `canonical_url`
+/// The addresses of the gathers on this site that have a `canonical_url`
 /// with no `{argument}` segment, that `anonymous` may run, and that a URL
-/// alias on this blog sends to the gather: a `canonical_url` alone does not
+/// alias on this site sends to the gather: a `canonical_url` alone does not
 /// serve the page. Each address once; gathers with arguments are not listed.
 pub(super) async fn listing_paths(
     state: &AppState,

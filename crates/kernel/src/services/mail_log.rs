@@ -38,7 +38,7 @@ const MAX_DETAIL_CHARS: usize = 500;
 /// A filter over the outbox. `None` and empty fields match everything.
 #[derive(Debug, Clone, Default)]
 pub struct MailFilter {
-    /// One blog only. The blog owner view always sets it.
+    /// One site only. The site owner view always sets it.
     pub tenant: Option<Uuid>,
     pub status: Option<String>,
     pub kind: Option<String>,
@@ -74,7 +74,7 @@ impl MailFilter {
 pub struct MailRow {
     pub id: i64,
     pub tenant_id: Uuid,
-    pub blog: String,
+    pub site: String,
     pub kind: String,
     pub category: String,
     pub recipient: String,
@@ -92,7 +92,7 @@ pub struct MailRow {
 }
 
 /// The columns a [`MailRow`] reads, `m` being `mail_outbox` and `t` `tenant`.
-const ROW_COLUMNS: &str = "m.id, m.tenant_id, t.name AS blog, m.kind, m.category, m.recipient, \
+const ROW_COLUMNS: &str = "m.id, m.tenant_id, t.name AS site, m.kind, m.category, m.recipient, \
      m.subject, m.status, m.attempts, m.last_error, m.held_reason, \
      to_char(m.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, \
      to_char(m.sent_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS sent_at, \
@@ -134,8 +134,8 @@ pub async fn status_counts(pool: &PgPool, filter: &MailFilter) -> Result<Vec<(St
         .collect())
 }
 
-/// The blogs, for the blog filter: id and name, by name.
-pub async fn blogs(pool: &PgPool) -> Result<Vec<(Uuid, String)>> {
+/// The sites, for the site filter: id and name, by name.
+pub async fn sites(pool: &PgPool) -> Result<Vec<(Uuid, String)>> {
     Ok(
         sqlx::query_as("SELECT id, name FROM tenant ORDER BY name, id")
             .fetch_all(pool)

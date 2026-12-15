@@ -103,27 +103,27 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // (B160, `content::view_counter`). Drupal's statistics permission of the
     // same name. Granted by no migration.
     "view post access counter",
-    // A blog's own mail log, `/admin/mail` (BG18): what the outbox sent for
-    // the blog the request is for, to a member of that blog (`user_tenant`).
+    // A site's own mail log, `/admin/mail` (BG18): what the outbox sent for
+    // the site the request is for, to a member of that site (`user_tenant`).
     // The network's log and suppression list stay `administer site`. Granted
     // by no migration.
-    "view own blog mail",
-    // Add and remove a blog's members and the roles they hold there (hosted
-    // tenancy part 8, `services::blog_roles`): what a blog's owner role
+    "view own site mail",
+    // Add and remove a site's members and the roles they hold there (hosted
+    // tenancy part 8, `services::site_roles`): what a site's owner role
     // holds. Granted by no migration.
-    "administer blog members",
-    // A blog's own item types, gathers and text formats (hosted tenancy part 9):
-    // what a blog's owner role holds to define and edit the blog's own, never
+    "administer site members",
+    // A site's own item types, gathers and text formats (hosted tenancy part 9):
+    // what a site's owner role holds to define and edit the site's own, never
     // a network definition, which stays `administer site`. Granted by no
-    // migration but the blog owner seeding.
-    "administer blog item types",
-    "administer blog gathers",
-    "administer blog text formats",
-    // Enable and disable, on the blog, the catalogue plugins offered to blogs
-    // (hosted tenancy part 10, `plugin::blog_plugins`). Never install,
+    // migration but the site owner seeding.
+    "administer site item types",
+    "administer site gathers",
+    "administer site text formats",
+    // Enable and disable, on the site, the catalogue plugins offered to sites
+    // (hosted tenancy part 10, `plugin::site_plugins`). Never install,
     // upgrade or remove plugin code, which stays the operator's. Granted by
-    // no migration but the blog owner seeding.
-    "administer blog plugins",
+    // no migration but the site owner seeding.
+    "administer site plugins",
     // Content moderation (B158, `content::moderation`): one permission per
     // Content moderation (B158, B301, `content::moderation`): the latest
     // moderated content list. Granted by no migration; an administrator
@@ -212,15 +212,15 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     "view ai usage",
 ];
 
-/// Permissions no blog role ever holds (hosted tenancy part 8): what reaches
+/// Permissions no site role ever holds (hosted tenancy part 8): what reaches
 /// the network's shared definitions (item types, gathers, text formats,
 /// plugins, access rules, stages, themes and templates, languages), every
 /// account on the network, or the running install. Refused when granted to a
-/// blog's own role, and dropped from what any assignment on a blog grants, so
-/// a blog role named anything holds none of them.
+/// site's own role, and dropped from what any assignment on a site grants, so
+/// a site role named anything holds none of them.
 ///
-/// `use <format>` permissions are listed separately: a blog role may use
-/// only the formats in [`BLOG_USABLE_FORMAT_PERMISSIONS`], never an
+/// `use <format>` permissions are listed separately: a site role may use
+/// only the formats in [`SITE_USABLE_FORMAT_PERMISSIONS`], never an
 /// unfiltered one.
 pub const NETWORK_ONLY_PERMISSIONS: &[&str] = &[
     "administer site",
@@ -230,7 +230,7 @@ pub const NETWORK_ONLY_PERMISSIONS: &[&str] = &[
     "administer content",
     "administer content types",
     // Saving a group type creates its item type, which is the network's until
-    // item types are per blog (BG4l).
+    // item types are per site (BG4l).
     "administer group types",
     "administer gathers",
     "administer text formats",
@@ -261,10 +261,10 @@ pub const NETWORK_ONLY_PERMISSIONS: &[&str] = &[
     "view pii",
 ];
 
-/// The `use ...` permissions a blog role may hold. Every other permission
+/// The `use ...` permissions a site role may hold. Every other permission
 /// starting `use ` (an unfiltered text format such as `use full_html`, or a
 /// format the network adds later) is network only.
-pub const BLOG_USABLE_FORMAT_PERMISSIONS: &[&str] = &[
+pub const SITE_USABLE_FORMAT_PERMISSIONS: &[&str] = &[
     "use filtered_html",
     // Not `use ai`: a text format may be named `ai`, and its permission would
     // be the same string. Every name below has a space, which no format's
@@ -277,48 +277,70 @@ pub const BLOG_USABLE_FORMAT_PERMISSIONS: &[&str] = &[
     "use page builder",
 ];
 
-/// Whether `permission` is one no blog role holds
+/// The site permissions that had another name before a hosted site was called
+/// a site (migration `20261231003100`), by their current names. The old name
+/// is the current one with the word `site` replaced.
+pub const RENAMED_SITE_PERMISSIONS: &[&str] = &[
+    "administer site gathers",
+    "administer site item types",
+    "administer site members",
+    "administer site plugins",
+    "administer site text formats",
+    "view own site mail",
+];
+
+/// The current name of `permission` when it is the old name of one of
+/// [`RENAMED_SITE_PERMISSIONS`]: no grant may be stored under an old name,
+/// which nothing checks.
+pub fn renamed_site_permission(permission: &str) -> Option<&'static str> {
+    RENAMED_SITE_PERMISSIONS
+        .iter()
+        .copied()
+        .find(|current| current.replacen("site", "blog", 1) == permission)
+}
+
+/// Whether `permission` is one no site role holds
 /// ([`NETWORK_ONLY_PERMISSIONS`], or a `use ...` permission outside
-/// [`BLOG_USABLE_FORMAT_PERMISSIONS`] that is not one of the editorial
-/// workflow's transitions, which act on the blog's own content).
+/// [`SITE_USABLE_FORMAT_PERMISSIONS`] that is not one of the editorial
+/// workflow's transitions, which act on the site's own content).
 pub fn is_network_only(permission: &str) -> bool {
     NETWORK_ONLY_PERMISSIONS.contains(&permission)
         || (permission.starts_with("use ")
             && !permission.starts_with("use editorial transition ")
-            && !BLOG_USABLE_FORMAT_PERMISSIONS.contains(&permission))
+            && !SITE_USABLE_FORMAT_PERMISSIONS.contains(&permission))
 }
 
-/// Whether `permission` is `use <format>` for a text format `blog` owns, the
-/// one `use ...` permission outside the network's list a blog role may hold.
-pub fn is_blog_format_permission(blog: Uuid, permission: &str) -> bool {
+/// Whether `permission` is `use <format>` for a text format `site` owns, the
+/// one `use ...` permission outside the network's list a site role may hold.
+pub fn is_site_format_permission(site: Uuid, permission: &str) -> bool {
     // A format named like a network permission (`ai`, `stages`) never makes
-    // that permission the blog's to hold.
+    // that permission the site's to hold.
     !NETWORK_ONLY_PERMISSIONS.contains(&permission)
         && !KERNEL_PERMISSIONS.contains(&permission)
         && permission
             .strip_prefix("use ")
-            .is_some_and(|format| crate::content::text_format::blog_owns(blog, format))
+            .is_some_and(|format| crate::content::text_format::site_owns(site, format))
 }
 
-/// Whether a grant of one of the implicit roles holds on the blog `tenant`'s
+/// Whether a grant of one of the implicit roles holds on the site `tenant`'s
 /// own host: from the network's role (`from_network`) only a network only
-/// permission, which no blog role may hold; from the blog's own role only
-/// what a blog role may hold (BG52b).
-pub fn implicit_grant_holds_on_blog(from_network: bool, tenant: Uuid, permission: &str) -> bool {
+/// permission, which no site role may hold; from the site's own role only
+/// what a site role may hold (BG52b).
+pub fn implicit_grant_holds_on_site(from_network: bool, tenant: Uuid, permission: &str) -> bool {
     if from_network {
         is_network_only(permission)
     } else {
-        !is_network_only(permission) || is_blog_format_permission(tenant, permission)
+        !is_network_only(permission) || is_site_format_permission(tenant, permission)
     }
 }
 
-/// A user's assignments on one blog: the names of the roles assigned there
+/// A user's assignments on one site: the names of the roles assigned there
 /// and the permissions they grant, network only permissions already removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BlogAssignments {
-    /// The names of the blog's own roles the user holds there (`local_name`).
+pub struct SiteAssignments {
+    /// The names of the site's own roles the user holds there (`local_name`).
     pub roles: Vec<String>,
-    /// What the roles grant on the blog, never a network only permission.
+    /// What the roles grant on the site, never a network only permission.
     pub permissions: Vec<String>,
 }
 
@@ -371,18 +393,18 @@ pub struct Role {
     /// may omit it the way it may for every other config entity.
     #[serde(default = "Utc::now")]
     pub created: DateTime<Utc>,
-    /// The blog a blog's own role belongs to (hosted tenancy part 8), `None`
-    /// for a network role. Never part of a config file: a blog's role is the
-    /// blog's, not configuration.
+    /// The site a site's own role belongs to (hosted tenancy part 8), `None`
+    /// for a network role. Never part of a config file: a site's role is the
+    /// site's, not configuration.
     #[serde(skip)]
     #[sqlx(default)]
     pub tenant_id: Option<Uuid>,
 }
 
 impl Role {
-    /// Find a network role by ID. A blog's own role (hosted tenancy part 8)
+    /// Find a network role by ID. A site's own role (hosted tenancy part 8)
     /// is not found here: it is reached through
-    /// [`crate::services::blog_roles`] only.
+    /// [`crate::services::site_roles`] only.
     pub async fn find_by_id<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
         id: Uuid,
@@ -398,7 +420,7 @@ impl Role {
         Ok(role)
     }
 
-    /// Find a network role by name (never a blog's own role).
+    /// Find a network role by name (never a site's own role).
     pub async fn find_by_name(pool: &PgPool, name: &str) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
             "SELECT id, name, created FROM roles WHERE name = $1 AND tenant_id IS NULL",
@@ -411,10 +433,10 @@ impl Role {
         Ok(role)
     }
 
-    /// List the network's roles: every role but the blogs' own.
+    /// List the network's roles: every role but the sites' own.
     pub async fn list(pool: &PgPool) -> Result<Vec<Self>> {
         // The statement is the one it always was (the performance fixture
-        // pins its text); the blogs' own roles are left out here.
+        // pins its text); the sites' own roles are left out here.
         let roles = sqlx::query_as::<_, Role>("SELECT * FROM roles ORDER BY name")
             .fetch_all(pool)
             .await
@@ -706,16 +728,16 @@ impl Role {
     }
 
     /// What a signed in user holds on `tenant` from its own roles, one query:
-    /// the blog's `authenticated user` role, which every signed in account
-    /// holds there (BG52b), and the blog's own roles assigned there to an
+    /// the site's `authenticated user` role, which every signed in account
+    /// holds there (BG52b), and the site's own roles assigned there to an
     /// active member (`user_tenant_role`), with what they grant there. A role
-    /// that is not the blog's own is never read, whatever the row says, and a
+    /// that is not the site's own is never read, whatever the row says, and a
     /// network only permission ([`is_network_only`]) is dropped.
-    pub async fn blog_assignments<'e, E: sqlx::PgExecutor<'e>>(
+    pub async fn site_assignments<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
         user_id: Uuid,
         tenant: Uuid,
-    ) -> Result<BlogAssignments> {
+    ) -> Result<SiteAssignments> {
         let rows = sqlx::query_as::<_, (String, Option<String>)>(
             r#"
             SELECT COALESCE(r.local_name, r.name), rp.permission
@@ -737,19 +759,19 @@ impl Role {
         .bind(well_known::AUTHENTICATED_ROLE_NAME)
         .fetch_all(pool)
         .await
-        .context("failed to get the user's roles on the blog")?;
+        .context("failed to get the user's roles on the site")?;
 
         let mut roles = std::collections::BTreeSet::new();
         let mut permissions = std::collections::BTreeSet::new();
         for (role, permission) in rows {
             roles.insert(role);
             if let Some(permission) = permission
-                && (!is_network_only(&permission) || is_blog_format_permission(tenant, &permission))
+                && (!is_network_only(&permission) || is_site_format_permission(tenant, &permission))
             {
                 permissions.insert(permission);
             }
         }
-        Ok(BlogAssignments {
+        Ok(SiteAssignments {
             roles: roles.into_iter().collect(),
             permissions: permissions.into_iter().collect(),
         })
@@ -757,9 +779,9 @@ impl Role {
 
     /// What the anonymous visitor holds on `tenant`'s own host, one query:
     /// the network only permissions of the network's `anonymous user`, which
-    /// no blog role may hold, and what the blog's own `anonymous user` role
+    /// no site role may hold, and what the site's own `anonymous user` role
     /// grants (BG52b), its network only permissions dropped. Sorted.
-    pub async fn blog_anonymous_permissions<'e, E: sqlx::PgExecutor<'e>>(
+    pub async fn site_anonymous_permissions<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
         tenant: Uuid,
     ) -> Result<Vec<String>> {
@@ -773,11 +795,11 @@ impl Role {
         .bind(well_known::ANONYMOUS_ROLE_NAME)
         .fetch_all(pool)
         .await
-        .context("failed to get the anonymous permissions on the blog")?;
+        .context("failed to get the anonymous permissions on the site")?;
         let mut permissions: Vec<String> = rows
             .into_iter()
             .filter(|(network, permission)| {
-                implicit_grant_holds_on_blog(*network, tenant, permission)
+                implicit_grant_holds_on_site(*network, tenant, permission)
             })
             .map(|(_, permission)| permission)
             .collect();

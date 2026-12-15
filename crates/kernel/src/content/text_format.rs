@@ -204,24 +204,24 @@ pub fn built_in() -> Vec<TextFormat> {
 // The registry
 // =============================================================================
 
-/// What the process holds: the network's formats, and for each blog that owns
+/// What the process holds: the network's formats, and for each site that owns
 /// any, the set it sees (the network's and its own, sorted), built once when
 /// the formats load so a render does no work to resolve them.
 struct Registry {
     network: Arc<Vec<TextFormat>>,
     own: HashMap<Uuid, Vec<TextFormat>>,
-    by_blog: HashMap<Uuid, Arc<Vec<TextFormat>>>,
+    by_site: HashMap<Uuid, Arc<Vec<TextFormat>>>,
 }
 
 impl Registry {
     fn rebuild(&mut self) {
-        self.by_blog = self
+        self.by_site = self
             .own
             .iter()
-            .map(|(blog, own)| {
+            .map(|(site, own)| {
                 let mut all: Vec<TextFormat> = self.network.iter().cloned().collect();
                 all.extend(own.iter().cloned());
-                (*blog, Arc::new(sorted(all)))
+                (*site, Arc::new(sorted(all)))
             })
             .collect();
     }
@@ -231,7 +231,7 @@ static REGISTRY: LazyLock<RwLock<Registry>> = LazyLock::new(|| {
     RwLock::new(Registry {
         network: Arc::new(sorted(built_in())),
         own: HashMap::new(),
-        by_blog: HashMap::new(),
+        by_site: HashMap::new(),
     })
 });
 
@@ -241,14 +241,14 @@ fn sorted(mut formats: Vec<TextFormat>) -> Vec<TextFormat> {
 }
 
 /// Every format the request sees, lightest first: the network's, and on a
-/// blog's own host the blog's own with them. From memory, never a query.
+/// site's own host the site's own with them. From memory, never a query.
 pub fn all() -> Arc<Vec<TextFormat>> {
     let guard = match REGISTRY.read() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    crate::tenant_scope::blog_host_tenant()
-        .and_then(|blog| guard.by_blog.get(&blog).cloned())
+    crate::tenant_scope::site_host_tenant()
+        .and_then(|site| guard.by_site.get(&site).cloned())
         .unwrap_or_else(|| guard.network.clone())
 }
 
@@ -257,7 +257,7 @@ pub fn get(format: &str) -> Option<TextFormat> {
     all().iter().find(|f| f.format == format).cloned()
 }
 
-/// Whether `format` is a format of the network, whatever the request's blog.
+/// Whether `format` is a format of the network, whatever the request's site.
 pub fn is_network_format(format: &str) -> bool {
     let guard = match REGISTRY.read() {
         Ok(guard) => guard,
@@ -266,16 +266,16 @@ pub fn is_network_format(format: &str) -> bool {
     guard.network.iter().any(|f| f.format == format)
 }
 
-/// Whether `blog` owns a format named `format` (a `use <format>` permission on
-/// that blog's roles is then one a blog role may hold).
-pub fn blog_owns(blog: Uuid, format: &str) -> bool {
+/// Whether `site` owns a format named `format` (a `use <format>` permission on
+/// that site's roles is then one a site role may hold).
+pub fn site_owns(site: Uuid, format: &str) -> bool {
     let guard = match REGISTRY.read() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
     guard
         .own
-        .get(&blog)
+        .get(&site)
         .is_some_and(|own| own.iter().any(|f| f.format == format))
 }
 
@@ -290,8 +290,8 @@ pub fn replace(formats: Vec<TextFormat>) {
     guard.rebuild();
 }
 
-/// Replace every blog's own formats the registry holds.
-pub fn replace_blog_owned(own: HashMap<Uuid, Vec<TextFormat>>) {
+/// Replace every site's own formats the registry holds.
+pub fn replace_site_owned(own: HashMap<Uuid, Vec<TextFormat>>) {
     let mut guard = match REGISTRY.write() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -301,14 +301,14 @@ pub fn replace_blog_owned(own: HashMap<Uuid, Vec<TextFormat>>) {
 }
 
 /// Load the stored formats into the registry: the network's, and every
-/// blog's own. An empty network table (a database the migration has not
+/// site's own. An empty network table (a database the migration has not
 /// reached) leaves the built-in definitions in place.
 pub async fn reload(pool: &PgPool) -> Result<()> {
     let formats = list_network(pool).await?;
     if !formats.is_empty() {
         replace(formats);
     }
-    replace_blog_owned(list_blog_owned(pool).await?);
+    replace_site_owned(list_site_owned(pool).await?);
     Ok(())
 }
 
@@ -347,17 +347,17 @@ const NETWORK_COLS: &str = "format, name, weight, filter, allowed_tags, allowed_
      convert_newlines, convert_urls";
 
 /// Every stored format the request sees, lightest first: the network's, and
-/// on a blog's own host the blog's own too.
+/// on a site's own host the site's own too.
 pub async fn list(pool: &PgPool) -> Result<Vec<TextFormat>> {
-    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+    let Some(site) = crate::tenant_scope::site_host_tenant() else {
         return list_network(pool).await;
     };
     let rows: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT {NETWORK_COLS} FROM text_format \
-         UNION ALL SELECT {NETWORK_COLS} FROM blog_text_format WHERE tenant_id = $1 \
+         UNION ALL SELECT {NETWORK_COLS} FROM site_text_format WHERE tenant_id = $1 \
          ORDER BY weight, name"
     )))
-    .bind(blog)
+    .bind(site)
     .fetch_all(pool)
     .await
     .context("failed to list text formats")?;
@@ -375,8 +375,8 @@ pub async fn list_network(pool: &PgPool) -> Result<Vec<TextFormat>> {
     Ok(rows.into_iter().filter_map(Row::into_format).collect())
 }
 
-/// Every blog's own stored formats, by blog.
-pub async fn list_blog_owned(pool: &PgPool) -> Result<HashMap<Uuid, Vec<TextFormat>>> {
+/// Every site's own stored formats, by site.
+pub async fn list_site_owned(pool: &PgPool) -> Result<HashMap<Uuid, Vec<TextFormat>>> {
     let rows: Vec<(
         Uuid,
         String,
@@ -389,13 +389,13 @@ pub async fn list_blog_owned(pool: &PgPool) -> Result<HashMap<Uuid, Vec<TextForm
         bool,
     )> = sqlx::query_as(
         "SELECT tenant_id, format, name, weight, filter, allowed_tags, allowed_attributes, \
-             convert_newlines, convert_urls FROM blog_text_format ORDER BY weight, name",
+             convert_newlines, convert_urls FROM site_text_format ORDER BY weight, name",
     )
     .fetch_all(pool)
     .await
-    .context("failed to list blog text formats")?;
+    .context("failed to list site text formats")?;
     let mut own: HashMap<Uuid, Vec<TextFormat>> = HashMap::new();
-    for (blog, format, name, weight, filter, allowed_tags, allowed_attributes, nl, urls) in rows {
+    for (site, format, name, weight, filter, allowed_tags, allowed_attributes, nl, urls) in rows {
         if let Some(format) = (Row {
             format,
             name,
@@ -408,23 +408,23 @@ pub async fn list_blog_owned(pool: &PgPool) -> Result<HashMap<Uuid, Vec<TextForm
         })
         .into_format()
         {
-            own.entry(blog).or_default().push(format);
+            own.entry(site).or_default().push(format);
         }
     }
     Ok(own)
 }
 
-/// One stored format: the request's blog's own, else the network's.
+/// One stored format: the request's site's own, else the network's.
 pub async fn find(pool: &PgPool, format: &str) -> Result<Option<TextFormat>> {
-    if let Some(blog) = crate::tenant_scope::blog_host_tenant() {
+    if let Some(site) = crate::tenant_scope::site_host_tenant() {
         let row: Option<Row> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {NETWORK_COLS} FROM blog_text_format WHERE tenant_id = $1 AND format = $2"
+            "SELECT {NETWORK_COLS} FROM site_text_format WHERE tenant_id = $1 AND format = $2"
         )))
-        .bind(blog)
+        .bind(site)
         .bind(format)
         .fetch_optional(pool)
         .await
-        .context("failed to load blog text format")?;
+        .context("failed to load site text format")?;
         if let Some(own) = row.and_then(Row::into_format) {
             return Ok(Some(own));
         }
@@ -441,15 +441,15 @@ pub async fn find(pool: &PgPool, format: &str) -> Result<Option<TextFormat>> {
 
 /// Insert or update `format`. The caller has validated it ([`validate`]).
 ///
-/// On a blog's own host it is the blog's own format that is written, and a
+/// On a site's own host it is the site's own format that is written, and a
 /// name the network holds, or a filter that leaves HTML unfiltered, is an
 /// error here as the database refuses them whatever writes the row.
 pub async fn save(pool: &PgPool, format: &TextFormat) -> Result<()> {
     let now = chrono::Utc::now().timestamp();
-    let blog = crate::tenant_scope::blog_host_tenant();
-    let sql = match blog {
+    let site = crate::tenant_scope::site_host_tenant();
+    let sql = match site {
         Some(_) => {
-            "INSERT INTO blog_text_format (format, name, weight, filter, allowed_tags, \
+            "INSERT INTO site_text_format (format, name, weight, filter, allowed_tags, \
              allowed_attributes, convert_newlines, convert_urls, created, changed, tenant_id) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10) \
              ON CONFLICT (tenant_id, format) DO UPDATE SET name = EXCLUDED.name, \
@@ -480,8 +480,8 @@ pub async fn save(pool: &PgPool, format: &TextFormat) -> Result<()> {
         .bind(format.convert_newlines)
         .bind(format.convert_urls)
         .bind(now);
-    if let Some(blog) = blog {
-        query = query.bind(blog);
+    if let Some(site) = site {
+        query = query.bind(site);
     }
     query
         .execute(pool)
@@ -491,18 +491,18 @@ pub async fn save(pool: &PgPool, format: &TextFormat) -> Result<()> {
 }
 
 /// Delete a format that is not built in; `false` when there was none to
-/// delete. Its `use <format>` grants go with it. On a blog's own host only the
-/// blog's own format is deleted, and only that blog's roles lose the grant.
+/// delete. Its `use <format>` grants go with it. On a site's own host only the
+/// site's own format is deleted, and only that site's roles lose the grant.
 pub async fn delete(pool: &PgPool, format: &str) -> Result<bool> {
     if BUILT_IN.contains(&format) {
         anyhow::bail!("the {format} text format is built in and cannot be deleted");
     }
-    let blog = crate::tenant_scope::blog_host_tenant();
+    let site = crate::tenant_scope::site_host_tenant();
     let mut tx = pool.begin().await?;
-    let done = match blog {
-        Some(blog) => {
-            sqlx::query("DELETE FROM blog_text_format WHERE tenant_id = $1 AND format = $2")
-                .bind(blog)
+    let done = match site {
+        Some(site) => {
+            sqlx::query("DELETE FROM site_text_format WHERE tenant_id = $1 AND format = $2")
+                .bind(site)
                 .bind(format)
                 .execute(&mut *tx)
                 .await
@@ -516,14 +516,14 @@ pub async fn delete(pool: &PgPool, format: &str) -> Result<bool> {
     }
     .context("failed to delete text format")?;
     if let Some(permission) = permission_for(format) {
-        match blog {
-            Some(blog) => {
+        match site {
+            Some(site) => {
                 sqlx::query(
                     "DELETE FROM role_permissions WHERE permission = $1 \
                      AND role_id IN (SELECT id FROM roles WHERE tenant_id = $2)",
                 )
                 .bind(permission)
-                .bind(blog)
+                .bind(site)
                 .execute(&mut *tx)
                 .await
             }
@@ -576,13 +576,13 @@ pub fn validate(format: &TextFormat, existing: Option<&TextFormat>) -> Vec<(&'st
     if format.name.trim().is_empty() {
         problems.push(("name", "Name is required.".to_string()));
     }
-    // On a blog's own host: never the unfiltered kind, and never a name the
+    // On a site's own host: never the unfiltered kind, and never a name the
     // network holds (the database refuses both whatever writes the row).
-    if crate::tenant_scope::blog_host_tenant().is_some() {
+    if crate::tenant_scope::site_host_tenant().is_some() {
         if format.filter == FilterKind::None {
             problems.push((
                 "filter",
-                "A blog's format cannot leave HTML unfiltered; that is the network's alone."
+                "A site's format cannot leave HTML unfiltered; that is the network's alone."
                     .to_string(),
             ));
         }

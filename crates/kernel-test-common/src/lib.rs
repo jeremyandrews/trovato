@@ -923,10 +923,10 @@ impl TestApp {
             .await;
     }
 
-    /// Put the account `name` on the blog served on `host`, when `host` is a
-    /// blog's own: an account belongs to one tenant and signs in on its host
-    /// only, so a test that signs an account in on a blog's host first makes
-    /// it that blog's. A network host, an unknown host and a single site
+    /// Put the account `name` on the site served on `host`, when `host` is a
+    /// site's own: an account belongs to one tenant and signs in on its host
+    /// only, so a test that signs an account in on a site's host first makes
+    /// it that site's. A network host, an unknown host and a single site
     /// leave the account where it is. Call it before the account is
     /// referenced by anything (membership, authored rows).
     pub async fn put_account_on_host(&self, name: &str, host: &str) {
@@ -936,8 +936,8 @@ impl TestApp {
         if tenant.id == trovato_kernel::models::tenant::DEFAULT_TENANT_ID {
             return;
         }
-        // A blog that holds an account of that name already (the copy a second
-        // blog made for a shared owner) gets the password of the one that has
+        // A site that holds an account of that name already (the copy a second
+        // site made for a shared owner) gets the password of the one that has
         // it, and nothing moves.
         sqlx::query(
             "UPDATE users u SET pass = other.pass FROM \
@@ -948,7 +948,7 @@ impl TestApp {
         .bind(tenant.id)
         .execute(&self.db)
         .await
-        .expect("Failed to give the blog's account a password");
+        .expect("Failed to give the site's account a password");
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM users WHERE LOWER(name) = LOWER($1) AND tenant_id = $2)",
         )
@@ -956,11 +956,11 @@ impl TestApp {
         .bind(tenant.id)
         .fetch_one(&self.db)
         .await
-        .expect("Failed to look up the blog's account");
+        .expect("Failed to look up the site's account");
         if exists {
             return;
         }
-        // A network account moves to the blog, keeping its id.
+        // A network account moves to the site, keeping its id.
         let moved = sqlx::query(
             "UPDATE users SET tenant_id = $2 WHERE LOWER(name) = LOWER($1) AND tenant_id = $3",
         )
@@ -969,13 +969,13 @@ impl TestApp {
         .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
         .execute(&self.db)
         .await
-        .expect("Failed to put the test account on the blog")
+        .expect("Failed to put the test account on the site")
         .rows_affected();
         if moved > 0 {
             return;
         }
-        // One of another blog's: the person signs in here too, as a second
-        // account of this blog with the same name and password.
+        // One of another site's: the person signs in here too, as a second
+        // account of this site with the same name and password.
         sqlx::query(
             "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
              SELECT gen_random_uuid(), name, pass, '', 1, $2 FROM users \
@@ -986,12 +986,12 @@ impl TestApp {
         .bind(tenant.id)
         .execute(&self.db)
         .await
-        .expect("Failed to copy the test account onto the blog");
+        .expect("Failed to copy the test account onto the site");
     }
 
-    /// Make the network account `user_id` an account of the blog `tenant`: the
-    /// account a test then makes a member of that blog or signs in on its
-    /// host. Only a network account moves; one already on a blog stays.
+    /// Make the network account `user_id` an account of the site `tenant`: the
+    /// account a test then makes a member of that site or signs in on its
+    /// host. Only a network account moves; one already on a site stays.
     pub async fn put_account_on_tenant(&self, user_id: Uuid, tenant: Uuid) {
         if tenant == trovato_kernel::models::tenant::DEFAULT_TENANT_ID {
             return;
@@ -1002,7 +1002,7 @@ impl TestApp {
             .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
             .execute(&self.db)
             .await
-            .expect("Failed to put the test account on the blog");
+            .expect("Failed to put the test account on the site");
         sqlx::query("DELETE FROM user_tenant WHERE user_id = $1 AND tenant_id <> $2")
             .bind(user_id)
             .bind(tenant)
@@ -1012,11 +1012,11 @@ impl TestApp {
     }
 
     /// An account of `tenant` standing for `source`, for rows a test writes on
-    /// a blog: content names an author of its own tenant, so a test that wrote
-    /// a blog's item as a network account has the blog hold a copy of it (same
+    /// a site: content names an author of its own tenant, so a test that wrote
+    /// a site's item as a network account has the site hold a copy of it (same
     /// name, no address, no password), made once and found again by its
     /// derived id. `source` itself when it already belongs to `tenant`, and
-    /// for the anonymous account. The copy goes with the blog's rows
+    /// for the anonymous account. The copy goes with the site's rows
     /// (`DELETE FROM users WHERE tenant_id = ...`).
     pub async fn account_on(&self, tenant: Uuid, source: Uuid) -> Uuid {
         if source.is_nil() {
@@ -1030,7 +1030,7 @@ impl TestApp {
         if home.is_none_or(|home| home == tenant) {
             return source;
         }
-        let id = trovato_kernel::services::tenant_service::blog_account_id(tenant, source);
+        let id = trovato_kernel::services::tenant_service::site_account_id(tenant, source);
         sqlx::query(
             "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
              SELECT $1, name, '', '', 1, $2 FROM users WHERE id = $3 ON CONFLICT DO NOTHING",
@@ -1040,8 +1040,8 @@ impl TestApp {
         .bind(source)
         .execute(&self.db)
         .await
-        .expect("Failed to copy the test account onto the blog");
-        // The blog may hold an account of that name already (one a test signed
+        .expect("Failed to copy the test account onto the site");
+        // The site may hold an account of that name already (one a test signed
         // in on its host): that one stands for `source` there.
         sqlx::query_scalar(
             "SELECT u.id FROM users u JOIN users s ON LOWER(s.name) = LOWER(u.name) \
@@ -1051,7 +1051,7 @@ impl TestApp {
         .bind(source)
         .fetch_one(&self.db)
         .await
-        .expect("Failed to find the test account on the blog")
+        .expect("Failed to find the test account on the site")
     }
 
     /// Ensure a plugin is installed in the DB and enabled in-memory.
@@ -1646,7 +1646,7 @@ impl TestApp {
             .drain()
             .await
             .expect("drain the outbox");
-        // Held means the blog's hourly limit was reached, which on a
+        // Held means the site's hourly limit was reached, which on a
         // long-lived local database can follow many suite runs in one hour.
         // Say so here rather than as a confusing sink assertion later.
         assert_eq!(

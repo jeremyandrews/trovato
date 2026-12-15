@@ -44,12 +44,12 @@ impl tera::Filter for TextFormatFilter {
     }
 }
 
-/// What a render is for: an `/admin` page or not, and which blog.
+/// What a render is for: an `/admin` page or not, and which site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderScope {
     /// An `/admin` page, drawn by the network's admin theme.
     pub admin: bool,
-    /// The blog whose theme draws every other page.
+    /// The site whose theme draws every other page.
     pub tenant: uuid::Uuid,
 }
 
@@ -63,7 +63,7 @@ tokio::task_local! {
 }
 
 /// Run `f`, a request for `path`, with the theme chosen for that path: the
-/// admin theme for `/admin`, the blog's theme otherwise. The blog is the
+/// admin theme for `/admin`, the site's theme otherwise. The site is the
 /// request's hosted tenancy scope (`crate::tenant_scope`), or the default
 /// tenant outside one, which is every request on a single site install.
 pub async fn scope_request<F: std::future::Future>(path: &str, f: F) -> F::Output {
@@ -89,9 +89,9 @@ pub fn current_render_scope() -> Option<RenderScope> {
     RENDER_SCOPE.try_with(|scope| *scope).ok()
 }
 
-/// The current render scope's blog, as a front end (not `/admin`) scope:
+/// The current render scope's site, as a front end (not `/admin`) scope:
 /// what a mail a request sends after its answer renders in.
-pub fn current_blog_scope() -> Option<RenderScope> {
+pub fn current_site_scope() -> Option<RenderScope> {
     current_render_scope().map(|scope| RenderScope {
         admin: false,
         ..scope
@@ -99,7 +99,7 @@ pub fn current_blog_scope() -> Option<RenderScope> {
 }
 
 /// Run `f` in `scope`, or in no render scope for `None`: how a task spawned
-/// off a request (a mail sent after the response) names the blog it
+/// off a request (a mail sent after the response) names the site it
 /// renders for, since a spawned task does not inherit the request's.
 pub async fn in_render_scope<F: std::future::Future>(
     scope: Option<RenderScope>,
@@ -763,7 +763,7 @@ fn lint_display_template(path: &Path, name: Option<&str>) -> bool {
     false
 }
 
-/// The per blog theme map, shared by the engine and the Tera functions that
+/// The per site theme map, shared by the engine and the Tera functions that
 /// read it.
 type SharedMap = Arc<std::sync::RwLock<Arc<super::choice::ThemeMap>>>;
 
@@ -780,9 +780,9 @@ fn read_map(shared: &SharedMap) -> Arc<super::choice::ThemeMap> {
 /// by besides stock. Filled as [`ThemeEngine::with_themes`] loads them.
 type ChainTable = Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>;
 
-/// The URL of a blog's compiled sheet, `/_theme/{sha256}.css` (themes
+/// The URL of a site's compiled sheet, `/_theme/{sha256}.css` (themes
 /// part (c)), from its entry in the theme map.
-fn blog_sheet_url(entry: &super::choice::BlogTheme) -> String {
+fn site_sheet_url(entry: &super::choice::SiteTheme) -> String {
     format!("/_theme/{}.css", entry.sheet.sha256)
 }
 
@@ -798,12 +798,12 @@ struct SiteSheets {
     /// Otherwise each theme's own sheet along its `base` chain, the farthest
     /// base first.
     chain: Vec<String>,
-    /// The blog's compiled sheet, outside `/admin`.
-    blog: Option<String>,
+    /// The site's compiled sheet, outside `/admin`.
+    site: Option<String>,
     /// The owner's scheme, when that sheet has scheme blocks (its theme has
     /// palettes): the page then carries the reader's colour scheme control.
     scheme: Option<&'static str>,
-    /// The blog's body face to preload (its roman file), when its theme is
+    /// The site's body face to preload (its roman file), when its theme is
     /// not stock and the face is a web font.
     font_preload: Option<&'static str>,
 }
@@ -814,7 +814,7 @@ impl SiteSheets {
         let mut out = vec![self.base];
         out.extend(self.theme_css);
         out.extend(self.chain);
-        out.extend(self.blog);
+        out.extend(self.site);
         out
     }
 }
@@ -822,10 +822,10 @@ impl SiteSheets {
 /// The stylesheets a page drawn in `scope` links before its page builder
 /// sheets: the shared `base.css`; the stock look `theme.css` when the stock
 /// theme draws it, otherwise each theme's own sheet along its `base` chain;
-/// then the blog's compiled sheet, outside `/admin`.
+/// then the site's compiled sheet, outside `/admin`.
 ///
 /// `base.html` links exactly these (`site_stylesheets()`, by part), and the
-/// page builder canvas links them for the blog's front end
+/// page builder canvas links them for the site's front end
 /// (`canvas_stylesheets()`, as one list), so the canvas is styled as the
 /// page is.
 fn site_stylesheets(
@@ -838,7 +838,7 @@ fn site_stylesheets(
     let theme = match scope {
         None => super::registry::STOCK.to_string(),
         Some(scope) if scope.admin => map.admin.clone(),
-        Some(scope) => map.blog(scope.tenant).theme.clone(),
+        Some(scope) => map.site(scope.tenant).theme.clone(),
     };
     let chain = match chains.read() {
         Ok(table) => table.get(&theme).cloned(),
@@ -856,8 +856,8 @@ fn site_stylesheets(
     };
     let entry = scope
         .filter(|scope| !scope.admin)
-        .map(|scope| map.blog(scope.tenant));
-    let blog = entry.map(blog_sheet_url);
+        .map(|scope| map.site(scope.tenant));
+    let site = entry.map(site_sheet_url);
     let scheme = entry
         .filter(|entry| entry.palette.is_some())
         .map(|entry| entry.settings.scheme.as_str());
@@ -868,7 +868,7 @@ fn site_stylesheets(
         base: format!("/static/css/base.css?v={version}"),
         theme_css,
         chain,
-        blog,
+        site,
         scheme,
         font_preload,
     }
@@ -941,16 +941,16 @@ pub struct ThemeEngine {
     /// reason, paths relative to the theme directory (B138). Listed on the
     /// appearance screen as unusable; never active.
     refused: Vec<(super::registry::ThemeInfo, String)>,
-    /// Which theme each blog renders with and its settings, and the admin
+    /// Which theme each site renders with and its settings, and the admin
     /// theme (`theme::choice`), rebuilt from `site_config` at start and on
     /// every `Themes` generation bump: no query per request.
-    /// Shared with each template set's `blog_stylesheet()` function, which
-    /// links the request's blog's sheet.
+    /// Shared with each template set's `site_stylesheet()` function, which
+    /// links the request's site's sheet.
     map: SharedMap,
     /// Each loaded theme's chain sheets, shared with each template set's
     /// `site_stylesheets()` and `canvas_stylesheets()` functions.
     chains: ChainTable,
-    /// The compiled per blog stylesheets served at `/_theme/{sha256}.css`
+    /// The compiled per site stylesheets served at `/_theme/{sha256}.css`
     /// (themes part (c)).
     sheets: super::sheet::SheetCache,
     /// The `(tenant, sha256)` rows a request has set out to bring up to
@@ -1071,7 +1071,7 @@ impl ThemeEngine {
         let mut tera = Self::build_tera(template_dirs, locale)?;
         let map = SharedMap::default();
         let chains = ChainTable::default();
-        Self::register_blog_stylesheet(&mut tera, map.clone());
+        Self::register_site_stylesheet(&mut tera, map.clone());
         Self::register_site_stylesheets(&mut tera, map.clone(), chains.clone());
         Ok(Self {
             tera,
@@ -1164,34 +1164,34 @@ impl ThemeEngine {
         );
     }
 
-    /// Register `blog_stylesheet()` and `theme_body_classes()` on `tera`,
-    /// each read from the theme map for the blog the current render is for,
-    /// so no row is read, and empty outside a blog's render scope (a render
-    /// with no blog, an `/admin` page). `blog_stylesheet()`: the URL of the
-    /// blog's sheet (`/_theme/{sha256}.css`, themes part (c)).
+    /// Register `site_stylesheet()` and `theme_body_classes()` on `tera`,
+    /// each read from the theme map for the site the current render is for,
+    /// so no row is read, and empty outside a site's render scope (a render
+    /// with no site, an `/admin` page). `site_stylesheet()`: the URL of the
+    /// site's sheet (`/_theme/{sha256}.css`, themes part (c)).
     /// `theme_body_classes()`: the classes of its structural options
     /// ([`super::settings::ThemeSettings::body_classes`]).
-    fn register_blog_stylesheet(tera: &mut Tera, map: SharedMap) {
-        fn blog_value(
+    fn register_site_stylesheet(tera: &mut Tera, map: SharedMap) {
+        fn site_value(
             map: &SharedMap,
-            value: fn(&super::choice::BlogTheme) -> String,
+            value: fn(&super::choice::SiteTheme) -> String,
         ) -> tera::Result<tera::Value> {
             Ok(tera::Value::String(match current_render_scope() {
-                Some(scope) if !scope.admin => value(read_map(map).blog(scope.tenant)),
+                Some(scope) if !scope.admin => value(read_map(map).site(scope.tenant)),
                 _ => String::new(),
             }))
         }
         let sheet_map = map.clone();
         tera.register_function(
-            "blog_stylesheet",
+            "site_stylesheet",
             move |_: &std::collections::HashMap<String, tera::Value>| {
-                blog_value(&sheet_map, blog_sheet_url)
+                site_value(&sheet_map, site_sheet_url)
             },
         );
         tera.register_function(
             "theme_body_classes",
             move |_: &std::collections::HashMap<String, tera::Value>| {
-                blog_value(&map, |entry| entry.body_class.clone())
+                site_value(&map, |entry| entry.body_class.clone())
             },
         );
     }
@@ -1199,10 +1199,10 @@ impl ThemeEngine {
     /// Register `site_stylesheets()` and `canvas_stylesheets()` on `tera`.
     ///
     /// `site_stylesheets()`: the sheets `base.html` links for the current
-    /// render, by part (`base`, `theme_css`, `chain`, `blog`:
+    /// render, by part (`base`, `theme_css`, `chain`, `site`:
     /// [`site_stylesheets`]). `canvas_stylesheets()`: the sheets the
     /// page builder canvas links, those a front end page of the current
-    /// render's blog links before its components' own, the standard
+    /// render's site links before its components' own, the standard
     /// components' sheet last, whatever page (an `/admin` form) renders it.
     fn register_site_stylesheets(tera: &mut Tera, map: SharedMap, chains: ChainTable) {
         let (site_map, site_chains) = (map.clone(), chains.clone());
@@ -1216,7 +1216,7 @@ impl ThemeEngine {
         tera.register_function(
             "canvas_stylesheets",
             move |_: &std::collections::HashMap<String, tera::Value>| {
-                let mut sheets = site_stylesheets(&map, &chains, current_blog_scope()).into_list();
+                let mut sheets = site_stylesheets(&map, &chains, current_site_scope()).into_list();
                 sheets.push(crate::content::page_builder::STANDARD_STYLESHEET.to_string());
                 Ok(tera::Value::Array(
                     sheets.into_iter().map(tera::Value::String).collect(),
@@ -1581,7 +1581,7 @@ impl ThemeEngine {
     }
 
     /// The Tera instance of the theme this request renders with: the admin
-    /// theme inside [`scope_request`] for an `/admin` path, the blog's
+    /// theme inside [`scope_request`] for an `/admin` path, the site's
     /// theme otherwise, the stock theme outside any render scope, and the
     /// stock theme when the chosen one is not loaded.
     pub fn tera(&self) -> &Tera {
@@ -1615,11 +1615,11 @@ impl ThemeEngine {
         match current_render_scope() {
             None => super::registry::STOCK.to_string(),
             Some(scope) if scope.admin => self.map().admin.clone(),
-            Some(scope) => self.map().blog(scope.tenant).theme.clone(),
+            Some(scope) => self.map().site(scope.tenant).theme.clone(),
         }
     }
 
-    /// The settings this request renders with: the blog's for its theme,
+    /// The settings this request renders with: the site's for its theme,
     /// the admin theme's defaults on `/admin`, and the stock theme's
     /// defaults outside any render scope, never the default tenant's.
     pub fn current_settings(&self) -> Arc<super::settings::ThemeSettings> {
@@ -1629,23 +1629,23 @@ impl ThemeEngine {
                 let admin = self.map().admin.clone();
                 self.theme_defaults(&admin)
             }
-            Some(scope) => self.map().blog(scope.tenant).settings.clone(),
+            Some(scope) => self.map().site(scope.tenant).settings.clone(),
         }
     }
 
     /// How many promoted items the default front page lists for this
-    /// request: the blog's theme decides ([`super::choice::BlogTheme`]),
-    /// from the map, with no query; the kernel's ten outside a blog.
+    /// request: the site's theme decides ([`super::choice::SiteTheme`]),
+    /// from the map, with no query; the kernel's ten outside a site.
     pub fn current_front_page_listing(&self) -> i64 {
         match current_render_scope() {
-            Some(scope) if !scope.admin => self.map().blog(scope.tenant).front_page_listing,
+            Some(scope) if !scope.admin => self.map().site(scope.tenant).front_page_listing,
             _ => super::settings::DEFAULT_FRONT_PAGE_LISTING,
         }
     }
 
     /// The theme `tenant` renders with, and its settings for it.
-    pub fn blog_theme(&self, tenant: uuid::Uuid) -> super::choice::BlogTheme {
-        self.map().blog(tenant).clone()
+    pub fn site_theme(&self, tenant: uuid::Uuid) -> super::choice::SiteTheme {
+        self.map().site(tenant).clone()
     }
 
     /// A theme's default settings; the stock theme's for a name not loaded.
@@ -1700,36 +1700,36 @@ impl ThemeEngine {
         let map = self.map();
         ActiveThemes {
             default: map
-                .blog(crate::models::tenant::DEFAULT_TENANT_ID)
+                .site(crate::models::tenant::DEFAULT_TENANT_ID)
                 .theme
                 .clone(),
             admin: map.admin.clone(),
         }
     }
 
-    /// The per blog theme map in use.
+    /// The per site theme map in use.
     pub fn map(&self) -> Arc<super::choice::ThemeMap> {
         read_map(&self.map)
     }
 
-    /// The compiled per blog stylesheets in memory.
+    /// The compiled per site stylesheets in memory.
     pub fn sheets(&self) -> &super::sheet::SheetCache {
         &self.sheets
     }
 
-    /// What `/_theme/{requested}.css` answers on `tenant`'s host: the blog's
+    /// What `/_theme/{requested}.css` answers on `tenant`'s host: the site's
     /// own current sheet, whatever was asked (themes part (c)).
     pub fn serve_sheet(&self, tenant: uuid::Uuid, requested: &str) -> super::sheet::Answer {
         let map = self.map();
-        let blog = map.blog(tenant);
+        let site = map.site(tenant);
         let mut answer = super::sheet::answer(
             &self.sheets,
             tenant,
-            &blog.theme,
-            &blog.settings,
-            blog.palette.as_deref(),
-            blog.code,
-            &blog.sheet,
+            &site.theme,
+            &site.settings,
+            site.palette.as_deref(),
+            site.code,
+            &site.sheet,
             requested,
         );
         if let Some(store) = &answer.store
@@ -1746,7 +1746,7 @@ impl ThemeEngine {
         self.repairs.lock().remove(&(tenant, sha256.to_string()));
     }
 
-    /// Replace the per blog theme map.
+    /// Replace the per site theme map.
     pub(crate) fn set_map(&self, map: super::choice::ThemeMap) {
         let map = Arc::new(map);
         match self.map.write() {
@@ -1787,7 +1787,7 @@ impl ThemeEngine {
     }
 
     /// Switch the default tenant's theme and the admin theme. A name that is
-    /// not a loaded theme is the stock theme. Every other blog keeps its
+    /// not a loaded theme is the stock theme. Every other site keeps its
     /// entry.
     pub fn set_active(&self, active: ActiveThemes) {
         let known = |name: &str| {
@@ -1805,19 +1805,19 @@ impl ThemeEngine {
         let mut map = (*self.map()).clone();
         map.admin = known(&active.admin);
         let tenant = crate::models::tenant::DEFAULT_TENANT_ID;
-        let entry = match map.blogs.get(&tenant) {
+        let entry = match map.sites.get(&tenant) {
             Some(entry) if entry.theme == default => entry.clone(),
             _ => {
                 let stock = super::settings::ThemeSchema::default();
                 let schema = self.loaded(&default).map_or(&stock, |info| &info.schema);
-                super::choice::BlogTheme::compiled(
+                super::choice::SiteTheme::compiled(
                     default.clone(),
                     self.theme_defaults(&default),
                     schema,
                 )
             }
         };
-        map.blogs.insert(tenant, entry);
+        map.sites.insert(tenant, entry);
         self.set_map(map);
     }
 
@@ -1847,7 +1847,7 @@ impl ThemeEngine {
                 Ok(mut tera) => {
                     Self::register_theme_name(&mut tera, &info.machine_name);
                     Self::register_theme_assets(&mut tera, Some(&info));
-                    Self::register_blog_stylesheet(&mut tera, self.map.clone());
+                    Self::register_site_stylesheet(&mut tera, self.map.clone());
                     Self::register_site_stylesheets(
                         &mut tera,
                         self.map.clone(),

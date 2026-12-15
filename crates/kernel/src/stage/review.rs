@@ -347,7 +347,7 @@ impl std::error::Error for StaleReview {}
 pub enum StageRequestError {
     /// No such stage, or no such entry on it.
     NotFound(String),
-    /// The request is malformed or not allowed (Live, a blog host).
+    /// The request is malformed or not allowed (Live, a site host).
     Refused(String),
 }
 
@@ -642,7 +642,7 @@ pub struct ReviewDetails {
     /// Aliases the stage deletes by record: their path.
     pub alias_paths: HashMap<Uuid, String>,
     /// What each staged alias's path points at on Live now, by the staged
-    /// alias's id: the Live alias of the same path, language and blog.
+    /// alias's id: the Live alias of the same path, language and site.
     pub live_alias_sources: HashMap<Uuid, String>,
     /// Other stages' labels.
     pub stage_labels: HashMap<Uuid, String>,
@@ -809,7 +809,7 @@ pub async fn load_details(
     }
 
     // The Live alias each staged alias replaces: the same path, language and
-    // blog on Live. The snapshot holds only the Live aliases deletions take.
+    // site on Live. The snapshot holds only the Live aliases deletions take.
     let staged_aliases: Vec<Uuid> = snapshot.aliases.iter().map(|a| a.id).collect();
     let rows = sqlx::query(
         "SELECT s.id, l.source FROM url_alias s \

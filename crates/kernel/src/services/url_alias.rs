@@ -118,8 +118,8 @@ impl UrlAliasService {
     /// edit in a stage clears, so Live's address and other stages' stay.
     pub async fn clear_for_item_on_its_stage(&self, item: &Item) -> Result<u64> {
         let source = format!("/item/{}", item.id);
-        // This blog's aliases only: another blog's alias naming this item's
-        // path is that blog's row.
+        // This site's aliases only: another site's alias naming this item's
+        // path is that site's row.
         let removed = sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM url_alias WHERE source = $1 AND stage_id = $2{}",
             crate::tenant_scope::sql_filter("tenant_id")

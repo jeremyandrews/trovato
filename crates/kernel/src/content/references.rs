@@ -17,7 +17,7 @@
 //!   when the source's status changes, whatever writes it; `move_rows` when
 //!   its stage does.
 //! - No row names its own source, nor an id that is not an item of the
-//!   source's blog; `tenant_id` is the source's blog. A source written before
+//!   source's site; `tenant_id` is the source's site. A source written before
 //!   its target exists (an import, where records keep their ids and come in
 //!   any order) has its rows written again once the import's items are all
 //!   stored ([`refresh`]).
@@ -94,7 +94,7 @@ fn ids_in(value: &Value, out: &mut BTreeSet<Uuid>) {
 /// stage; `None` is the item row's own (its `stage_id`).
 ///
 /// A reference to the source itself, or to an id that is not an item of the
-/// source's blog, writes no row.
+/// source's site, writes no row.
 ///
 /// # Errors
 ///
@@ -236,7 +236,7 @@ pub struct RebuildReport {
 
 /// Rewrite the `item_reference` rows of items `ids`, inside the caller's
 /// transaction on `conn`: each item's row references and each open stage
-/// revision's, with the field definitions of its own blog, and none on a
+/// revision's, with the field definitions of its own site, and none on a
 /// stage it has no open revision on. The items' rows are locked first.
 /// With `reference_types_only`, an item whose type has no field that names
 /// items is left as it is (an import's second pass); otherwise its rows are
@@ -263,9 +263,9 @@ pub(crate) async fn rewrite(
         if let std::collections::hash_map::Entry::Vacant(slot) =
             definitions.entry((*tenant, item_type.clone()))
         {
-            let blog = (*tenant != DEFAULT_TENANT_ID).then_some(*tenant);
+            let site = (*tenant != DEFAULT_TENANT_ID).then_some(*tenant);
             slot.insert(
-                crate::content::file_refs::load_field_definitions_on(conn, item_type, blog).await?,
+                crate::content::file_refs::load_field_definitions_on(conn, item_type, site).await?,
             );
         }
     }
@@ -343,7 +343,7 @@ pub async fn refresh(pool: &PgPool, ids: &[Uuid]) -> Result<()> {
 /// reads at most.
 pub(crate) const REBUILD_BATCH_SIZE: usize = 1_000;
 
-/// Rewrite the `item_reference` rows of every item of the blog `tenant`,
+/// Rewrite the `item_reference` rows of every item of the site `tenant`,
 /// walking its items by id ([`REBUILD_BATCH`] per transaction, each item's
 /// row locked while its rows are written): its row's references, and each
 /// open stage revision's (`rewrite`). Idempotent; runs online, beside
@@ -390,21 +390,21 @@ pub async fn rebuild(pool: &PgPool, tenant: Uuid) -> Result<RebuildReport> {
     Ok(report)
 }
 
-/// [`rebuild`] for the blog named `machine_name`, or for every blog (the
-/// network's own site first) when `None`. Returns each blog's machine name
+/// [`rebuild`] for the site named `machine_name`, or for every site (the
+/// network's own site first) when `None`. Returns each site's machine name
 /// with what was rebuilt on it.
 ///
 /// # Errors
 ///
-/// No blog with the name, or a statement's failure.
-pub async fn rebuild_blogs(
+/// No site with the name, or a statement's failure.
+pub async fn rebuild_sites(
     pool: &PgPool,
     machine_name: Option<&str>,
 ) -> Result<Vec<(String, RebuildReport)>> {
     use crate::models::tenant::DEFAULT_TENANT_ID;
-    let blogs: Vec<(Uuid, String)> = match machine_name {
+    let sites: Vec<(Uuid, String)> = match machine_name {
         Some(name) => {
-            let scope = crate::tenant_scope::of_blog(pool, name).await?;
+            let scope = crate::tenant_scope::of_site(pool, name).await?;
             vec![(scope.tenant, name.to_string())]
         }
         None => {
@@ -412,14 +412,14 @@ pub async fn rebuild_blogs(
                 .bind(DEFAULT_TENANT_ID)
                 .fetch_all(pool)
                 .await
-                .context("failed to list the blogs")?
+                .context("failed to list the sites")?
         }
     };
-    let mut reports = Vec::with_capacity(blogs.len());
-    for (tenant, name) in blogs {
+    let mut reports = Vec::with_capacity(sites.len());
+    for (tenant, name) in sites {
         let report = rebuild(pool, tenant)
             .await
-            .with_context(|| format!("failed to rebuild the references of blog '{name}'"))?;
+            .with_context(|| format!("failed to rebuild the references of site '{name}'"))?;
         reports.push((name, report));
     }
     Ok(reports)

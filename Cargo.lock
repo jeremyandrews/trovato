@@ -6369,14 +6369,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "test_blog_tables"
-version = "0.107.0"
-dependencies = [
- "serde_json",
- "trovato-sdk",
-]
-
-[[package]]
 name = "test_doc_convert"
 version = "0.107.0"
 dependencies = [
@@ -6629,6 +6621,14 @@ name = "test_site_queries"
 version = "0.107.0"
 dependencies = [
  "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
+name = "test_site_tables"
+version = "0.107.0"
+dependencies = [
  "serde_json",
  "trovato-sdk",
 ]

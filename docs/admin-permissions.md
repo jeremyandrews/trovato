@@ -312,7 +312,7 @@ neither.
 | `/admin/reports/timers/settings`, `/admin/reports/timers/{id}/edit` and the row actions (pause, resume, run now, cancel) | GET, POST | `administer timers` |
 | `/admin/reports/mail`, the network mail log, a message, its Retry and Cancel | GET, POST | `administer site` |
 | `/admin/reports/mail/suppressions`, the suppressed addresses, Remove and add | GET, POST | `administer site` |
-| `/admin/mail`, a blog's own mail log | GET | `view own blog mail` and an active `user_tenant` membership of the blog |
+| `/admin/mail`, a site's own mail log | GET | `view own site mail` and an active `user_tenant` membership of the site |
 | `/admin/reports/page-not-found`, the 404 log's report | GET | `access site reports` or `administer site` |
 | `/admin/reports/page-not-found/settings` | GET, POST | `administer site` |
 
@@ -482,7 +482,7 @@ the admin UI made it: `view {type} content`, `create {type} content`, `edit
 `delete own {type}` and `clone {type} content`. The kernel derives them from the
 type name (`content::type_permissions`), so a role file in the same import that
 adds the type may grant them, the permission grid lists them, and a hosted
-blog's own types get them for the blog's roles. The grid shows a name under
+site's own types get them for the site's roles. The grid shows a name under
 "Content types" unless a plugin declares the same name, which keeps its own
 provider and description; the set is the union. A type named `any`, `own` or
 `content` does not derive `{op} any content` or `{op} own content`, because

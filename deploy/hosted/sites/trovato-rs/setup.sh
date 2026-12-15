@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Move trovato.rs onto a hosted network as the blog `trovato-rs`, in the
-# standalone site's order: the blog, its plugins, the network's languages,
-# then the site's config and its documentation into the blog. A rerun changes
-# no blog, domain or plugin state. It creates no secret: the owner is a new
-# account of the blog, with no password, and a blog another user owns is refused.
+# Move trovato.rs onto a hosted network as the site `trovato-rs`, in the
+# standalone site's order: the site, its plugins, the network's languages,
+# then the site's config and its documentation into the site. A rerun changes
+# no site, domain or plugin state. It creates no secret: the owner is a new
+# account of the site, with no password, and a site another user owns is refused.
 #
 #   deploy/hosted/sites/trovato-rs/setup.sh <trovato-site checkout> <owner>
 #
@@ -20,13 +20,13 @@ OWNER="${2:?usage: setup.sh <trovato-site checkout> <owner>}"
 read -r -a EXEC <<<"${TROVATO_EXEC:-env}"
 BIN="${TROVATO_BIN:-trovato}"
 CATALOGUE="${CATALOGUE:-$(cd "$(dirname "$0")/../.." && pwd)/catalogue.toml}"
-BLOG=trovato-rs
+SITE_MACHINE=trovato-rs
 # The in tree plugins the standalone site enables (its scripts/run.sh).
 PLUGINS="trovato_blog trovato_seo trovato_search trovato_contact trovato_scheduled_publishing
 trovato_redirects trovato_comments trovato_spam trovato_media trovato_image_styles"
 # Files that change a definition the network owns (moderation and a photo field
-# on `page` and `blog`, a feed on `blog_listing`). A blog import refuses the
-# whole directory over them, so they stay out and the blog inherits the
+# on `page` and `blog`, a feed on `blog_listing`). A site import refuses the
+# whole directory over them, so they stay out and the site inherits the
 # network's; STATUS.md lists what that loses.
 NETWORK_HELD="item_type.blog.yml item_type.page.yml gather_query.blog_listing.yml"
 INCOMPLETE=""
@@ -72,24 +72,24 @@ pinned=$(awk '/^[ \t]*\[\[plugin\]\]/ { mine = 0 } /^[ \t]*name[ \t]*=[ \t]*"tro
     exit 1
 }
 
-echo "== the blog"
-accept "a blog named $BLOG already exists$" blog create "$BLOG" --owner "$OWNER" --domain trovato.rs
-run blog member list "$BLOG" | awk -F'\t' -v o="$OWNER" '$1 == o && $3 == "owner" { found = 1 } END { exit !found }' || {
-    echo "setup.sh: the blog $BLOG exists and $OWNER does not own it: nothing changed" >&2
+echo "== the site"
+accept "a site named $SITE_MACHINE already exists$" site create "$SITE_MACHINE" --owner "$OWNER" --domain trovato.rs
+run site member list "$SITE_MACHINE" | awk -F'\t' -v o="$OWNER" '$1 == o && $3 == "owner" { found = 1 } END { exit !found }' || {
+    echo "setup.sh: the site $SITE_MACHINE exists and $OWNER does not own it: nothing changed" >&2
     exit 1
 }
 for domain in trovato.rs www.trovato.rs; do
-    accept "$domain is already a domain of $BLOG$" blog domain add "$BLOG" "$domain"
+    accept "$domain is already a domain of $SITE_MACHINE$" site domain add "$SITE_MACHINE" "$domain"
 done
 
-echo "== trovato_site: operator assigned, on $BLOG only"
+echo "== trovato_site: operator assigned, on $SITE_MACHINE only"
 status=$(plugin_status trovato_site)
 if [ "$status" = missing ]; then
     echo "trovato_site is not on this install's PLUGINS_DIR or does not load (trovato plugin list says why): not assigned" >&2
     INCOMPLETE="$INCOMPLETE trovato_site"
 else
     # Until the policy is stored, a plugin enabled for the install counts as
-    # `required` on every blog: should this step stop, it is disabled again.
+    # `required` on every site: should this step stop, it is disabled again.
     trap 'run plugin disable trovato_site' EXIT
     trap 'exit 130' INT TERM
     if [ "$status" = "not installed" ]; then
@@ -100,10 +100,10 @@ else
     if [ "$status" = disabled ]; then
         run plugin enable trovato_site
     fi
-    # The network host is the blog `default`; another blog that was assigned
+    # The network host is the site `default`; another site that was assigned
     # it before cannot be listed from the CLI yet (STATUS.md).
-    run blog plugin disable default trovato_site
-    run blog plugin enable "$BLOG" trovato_site
+    run site plugin disable default trovato_site
+    run site plugin enable "$SITE_MACHINE" trovato_site
 fi
 
 echo "== the site's in tree plugins"
@@ -114,12 +114,12 @@ for plugin in $PLUGINS; do
         INCOMPLETE="$INCOMPLETE $plugin"
         continue
     fi
-    accept "$plugin is required: it runs on every blog" blog plugin enable "$BLOG" "$plugin"
+    accept "$plugin is required: it runs on every site" site plugin enable "$SITE_MACHINE" "$plugin"
 done
 
-echo "== config: the network's languages, then the blog's config and docs"
+echo "== config: the network's languages, then the site's config and docs"
 # Config import reads a directory where trovato runs, and does not recurse. The
-# languages are the network's: the blog import skips them with a warning.
+# languages are the network's: the site import skips them with a warning.
 STAGE=$("${EXEC[@]}" mktemp -d)
 trap '"${EXEC[@]}" rm -rf "$STAGE"' EXIT
 tar -C "$SITE/config" -cf - . |
@@ -127,8 +127,8 @@ tar -C "$SITE/config" -cf - . |
 run config import "$STAGE/network"
 # An import that stops on one file keeps what it wrote before it; the docs
 # still load.
-run config import "$STAGE/site" --blog "$BLOG" || INCOMPLETE="$INCOMPLETE config"
-run config import "$STAGE/site/docs" --blog "$BLOG" || INCOMPLETE="$INCOMPLETE config/docs"
+run config import "$STAGE/site" --site "$SITE_MACHINE" || INCOMPLETE="$INCOMPLETE config"
+run config import "$STAGE/site/docs" --site "$SITE_MACHINE" || INCOMPLETE="$INCOMPLETE config/docs"
 
 if [ -n "$INCOMPLETE" ]; then
     echo "setup.sh: done, except for:$INCOMPLETE" >&2

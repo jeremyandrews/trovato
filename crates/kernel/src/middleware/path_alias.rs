@@ -230,7 +230,7 @@ async fn lookup_alias(
 /// server next polls the cache generations ([`clear_exact_alias_cache`]).
 const EXACT_ALIAS_TTL: Duration = Duration::from_secs(300);
 
-/// A key of [`EXACT_ALIASES`]: the request's blog (`None` outside a `host`
+/// A key of [`EXACT_ALIASES`]: the request's site (`None` outside a `host`
 /// scope), the path, the session stage, the preferred
 /// language and the other language an alias may be in.
 type ExactAliasKey = (Option<Uuid>, String, Uuid, String, String);

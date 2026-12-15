@@ -43,7 +43,7 @@ A `QueryDefinition` has these parts. Every one but `base_table` is optional.
 | `includes` | Named sub-queries nested into each result row. |
 | `stage_aware` | Whether the base table has a `stage_id` column. True by default; false for tables such as `users` or `role`. |
 | `access` | A permission needed to run the gather at all. |
-| `network_wide` | On a hosted network, marks a gather that deliberately lists every blog's rows. |
+| `network_wide` | On a hosted network, marks a gather that deliberately lists every site's rows. |
 
 A filter has a `field`, an `operator`, a `value`, and optionally `exposed`
 with an `exposed_label` and `widget`, which turn it into a control the visitor
@@ -74,7 +74,7 @@ spread and a row lens or row fields ([display.md](display.md#4-spreads)).
 `GatherQueryBuilder` (`crates/kernel/src/gather/query_builder.rs`) turns a
 definition into SQL with SeaQuery, which builds a syntax tree and binds
 values. It is made for one request: the definition, the stages to read, and
-optionally the viewer, the language and the blog (tenant). Its steps run in a
+optionally the viewer, the language and the site (tenant). Its steps run in a
 fixed order:
 
 1. **Select.** Project the requested fields, and always the five columns item
@@ -90,8 +90,8 @@ fixed order:
    `FALSE` rather than widening the result.
 5. **Access predicate.** The part of item access that SQL can express is added
    as a mandatory condition for the viewer (see below).
-6. **Stage, blog and type.** Restrict `stage_id` to the stages being read,
-   `tenant_id` to the request's blog, and `type` to `item_type`.
+6. **Stage, site and type.** Restrict `stage_id` to the stages being read,
+   `tenant_id` to the request's site, and `type` to `item_type`.
 7. **Grouping.** Apply `group_by`, `having` and `distinct`.
 8. **Sorts and window.** Order, then `LIMIT` and `OFFSET`. An item gather's
    sort, and any gather's sort on related tables, ends with the base `id` in
@@ -282,8 +282,8 @@ The `url` is the page of the gather route that maps the term's category
 through `tag_category`, else `/api/v1/tag/{id}`; an alias whose source is that
 address replaces it. Such a gather must carry a top level `category` equals
 filter on the base table, bound to one value, on save and on every run,
-because every category's terms share the one table. On a blog host it lists
-that blog's terms only. A category owned by a plugin lists only for the
+because every category's terms share the one table. On a site host it lists
+that site's terms only. A category owned by a plugin lists only for the
 viewers the category API shows it to.
 
 An admin entity table is read only by a viewer holding the permission its own

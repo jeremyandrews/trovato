@@ -15,8 +15,8 @@ FAILS=0
 pass() { echo "ok   $1"; }
 fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); sed 's/^/     /' "$WORK/log"; }
 
-# The stand in. State: blog/<name>/owner, blog/<name>/domains,
-# plugin/<name> (status), policy/<name>, on/<blog>/<plugin>, imports; on_disk
+# The stand in. State: site/<name>/owner, site/<name>/domains,
+# plugin/<name> (status), policy/<name>, on/<site>/<plugin>, imports; on_disk
 # lists plugins found but not installed, not_on_disk installed ones whose
 # module is gone.
 cat >"$WORK/trovato" <<'SH'
@@ -24,18 +24,18 @@ cat >"$WORK/trovato" <<'SH'
 set -euo pipefail
 S=$STUB_STATE
 case "$1 $2" in
-"blog create")
-    [ ! -d "$S/blog/$3" ] || { echo "Error: a blog named $3 already exists" >&2; exit 1; }
-    mkdir -p "$S/blog/$3"; echo "$5" >"$S/blog/$3/owner"; echo "$7" >>"$S/blog/$3/domains" ;;
-"blog member")
-    printf '%s\t%s@example.invalid\towner\n' "$(cat "$S/blog/$4/owner")" "$(cat "$S/blog/$4/owner")" ;;
-"blog domain")
-    ! grep -qx "$5" "$S/blog/$4/domains" || { echo "Error: $5 is already a domain of $4" >&2; exit 1; }
-    echo "$5" >>"$S/blog/$4/domains" ;;
-"blog plugin")
+"site create")
+    [ ! -d "$S/site/$3" ] || { echo "Error: a site named $3 already exists" >&2; exit 1; }
+    mkdir -p "$S/site/$3"; echo "$5" >"$S/site/$3/owner"; echo "$7" >>"$S/site/$3/domains" ;;
+"site member")
+    printf '%s\t%s@example.invalid\towner\n' "$(cat "$S/site/$4/owner")" "$(cat "$S/site/$4/owner")" ;;
+"site domain")
+    ! grep -qx "$5" "$S/site/$4/domains" || { echo "Error: $5 is already a domain of $4" >&2; exit 1; }
+    echo "$5" >>"$S/site/$4/domains" ;;
+"site plugin")
     [ -f "$S/plugin/$5" ] || { echo "Error: plugin \"$5\" is not installed" >&2; exit 1; }
     [ "$(cat "$S/policy/$5" 2>/dev/null || echo required)" != required ] ||
-        { echo "Error: $5 is required: it runs on every blog (change it with \`trovato plugin policy\`)" >&2; exit 1; }
+        { echo "Error: $5 is required: it runs on every site (change it with \`trovato plugin policy\`)" >&2; exit 1; }
     mkdir -p "$S/on/$4"
     if [ "$3" = enable ]; then touch "$S/on/$4/$5"; else rm -f "$S/on/$4/$5"; fi ;;
 "plugin list")
@@ -76,16 +76,16 @@ printf '[[plugin]]\nname = "trovato_site"\ngit = "x"\nrev = "%s"\npackage = "tro
     "$(git -C "$SITE" rev-parse HEAD)" >"$WORK/catalogue.toml"
 
 # fresh: an install with an `operator`, the ten in tree plugins enabled
-# (comments blog_choice) and trovato_site on disk, not installed.
+# (comments site_choice) and trovato_site on disk, not installed.
 fresh() {
     export STUB_STATE="$WORK/state"
     rm -rf "$STUB_STATE"
-    mkdir -p "$STUB_STATE/blog/default" "$STUB_STATE/plugin" "$STUB_STATE/policy"
+    mkdir -p "$STUB_STATE/site/default" "$STUB_STATE/plugin" "$STUB_STATE/policy"
     for p in trovato_blog trovato_seo trovato_search trovato_contact trovato_scheduled_publishing \
         trovato_redirects trovato_comments trovato_spam trovato_media trovato_image_styles; do
         echo enabled >"$STUB_STATE/plugin/$p"
     done
-    echo blog_choice >"$STUB_STATE/policy/trovato_comments"
+    echo site_choice >"$STUB_STATE/policy/trovato_comments"
     echo trovato_site >"$STUB_STATE/on_disk"
 }
 
@@ -107,25 +107,25 @@ fi
 if grep -q 'network network language.en.yml language.it.yml' "$STUB_STATE/imports" &&
     grep -q '/site trovato-rs ' "$STUB_STATE/imports" && ! grep '/site trovato-rs ' "$STUB_STATE/imports" | grep -q item_type.page &&
     grep -q '/site/docs trovato-rs item.one.yml' "$STUB_STATE/imports"; then
-    pass "the languages go to the network, the config and docs to the blog, without the network's types"
+    pass "the languages go to the network, the config and docs to the site, without the network's types"
 else
-    fail "the languages go to the network, the config and docs to the blog"; sed 's/^/     /' "$STUB_STATE/imports"
+    fail "the languages go to the network, the config and docs to the site"; sed 's/^/     /' "$STUB_STATE/imports"
 fi
 
 state >"$WORK/before"
 if setup && state | diff "$WORK/before" - >/dev/null; then
-    pass "a second run changes no blog, domain or plugin state"
+    pass "a second run changes no site, domain or plugin state"
 else
-    fail "a second run changes no blog, domain or plugin state"
+    fail "a second run changes no site, domain or plugin state"
 fi
 
 fresh
-mkdir -p "$STUB_STATE/blog/trovato-rs"; echo mallory >"$STUB_STATE/blog/trovato-rs/owner"; touch "$STUB_STATE/blog/trovato-rs/domains"
+mkdir -p "$STUB_STATE/site/trovato-rs"; echo mallory >"$STUB_STATE/site/trovato-rs/owner"; touch "$STUB_STATE/site/trovato-rs/domains"
 state >"$WORK/before"
 if ! setup && state | diff "$WORK/before" - >/dev/null && grep -q 'operator does not own it' "$WORK/log"; then
-    pass "a blog of that name another user owns is refused with nothing changed"
+    pass "a site of that name another user owns is refused with nothing changed"
 else
-    fail "a blog of that name another user owns is refused with nothing changed"
+    fail "a site of that name another user owns is refused with nothing changed"
 fi
 
 fresh
@@ -152,7 +152,7 @@ fi
 
 fresh
 echo changed >"$SITE/config/item_type.news.yml"
-if ! setup && grep -q 'with config/ unchanged' "$WORK/log" && [ ! -d "$STUB_STATE/blog/trovato-rs" ]; then
+if ! setup && grep -q 'with config/ unchanged' "$WORK/log" && [ ! -d "$STUB_STATE/site/trovato-rs" ]; then
     pass "a checkout whose config differs from the pinned commit is refused before any change"
 else
     fail "a checkout whose config differs from the pinned commit is refused before any change"

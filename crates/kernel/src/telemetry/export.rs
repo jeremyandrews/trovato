@@ -269,11 +269,11 @@ mod tests {
     fn the_service_name_and_ratio_are_read() {
         let s = settings(&[
             ("TRACING_EXPORT", "otlp"),
-            ("OTEL_SERVICE_NAME", "blog-eu"),
+            ("OTEL_SERVICE_NAME", "site-eu"),
             ("OTEL_TRACES_SAMPLER_ARG", "0.25"),
         ])
         .unwrap();
-        assert_eq!(s.service_name, "blog-eu");
+        assert_eq!(s.service_name, "site-eu");
         assert!((s.sample_ratio - 0.25).abs() < f64::EPSILON);
         assert_eq!(
             settings(&[("OTEL_SERVICE_NAME", " ")])
@@ -290,7 +290,7 @@ mod tests {
         let exporter = InMemorySpanExporter::default();
         let settings = ExportSettings {
             otlp: true,
-            service_name: "blog-eu".into(),
+            service_name: "site-eu".into(),
             sample_ratio: ratio,
         };
         let provider = provider(&settings, exporter.clone());

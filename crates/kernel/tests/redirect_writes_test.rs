@@ -153,7 +153,7 @@ fn an_update_that_would_complete_a_loop_is_refused() {
 }
 
 // ---------------------------------------------------------------------------
-// Reserved paths (BG4 part a): a blog owner cannot redirect away a kernel
+// Reserved paths (BG4 part a): a site owner cannot redirect away a kernel
 // path, even behind a language prefix, and the real path still answers.
 // ---------------------------------------------------------------------------
 

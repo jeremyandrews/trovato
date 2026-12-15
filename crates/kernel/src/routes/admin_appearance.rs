@@ -193,7 +193,7 @@ async fn appearance_submit(
                 format!("There is no theme named {name}."),
             ));
         } else if field == "default_theme" {
-            // Themes part (b): the default tenant is a blog like any other,
+            // Themes part (b): the default tenant is a site like any other,
             // so its theme must be offered to it (`themes_offered`, or its
             // own `themes_extra`). With neither stored, every theme but an
             // `extra_only` one is, as before.

@@ -1,12 +1,12 @@
-//! `trovato generate --demo themes`: the five demo blogs every theme's
+//! `trovato generate --demo themes`: the five demo sites every theme's
 //! screenshots and accessibility checks read (`docs/design/themes.md`, "Demo
 //! content (part (f))").
 //!
 //! The words are `assets/demo/themes.toml`; the photos sit beside it, with
 //! where each came from in `SOURCES.md`. Every account, file, post and comment
-//! id, and each blog's tenant id, is derived from its name in that file and
+//! id, and each site's tenant id, is derived from its name in that file and
 //! every date is written there, so the same file always writes the same rows.
-//! The blogs are made by `create_blog_with_id`, the path `trovato blog create`
+//! The sites are made by `create_site_with_id`, the path `trovato site create`
 //! takes, with those ids.
 //!
 //! The posts are `demo_post` items, a network type only this command creates:
@@ -30,7 +30,7 @@ use crate::state::AppState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Demo {
-    /// Five blogs for the themes: a sailing log, a family journal, kernel
+    /// Five sites for the themes: a sailing log, a family journal, kernel
     /// news, photography and a magazine.
     Themes,
 }
@@ -38,21 +38,21 @@ pub enum Demo {
 /// The item type of every demo post.
 pub const ITEM_TYPE: &str = "demo_post";
 
-/// Every demo blog's host is `<machine name>.demo.test`.
+/// Every demo site's host is `<machine name>.demo.test`.
 pub const BASE_DOMAIN: &str = "demo.test";
 
 /// A position: decimal latitude, a comma, decimal longitude, each in range.
 const POSITION_PATTERN: &str =
     r"-?(90(\.0+)?|[1-8]?[0-9](\.[0-9]+)?), ?-?(180(\.0+)?|(1[0-7][0-9]|[1-9]?[0-9])(\.[0-9]+)?)";
 
-/// The demo's people, blogs and posts, as `themes.toml` writes them.
+/// The demo's people, sites and posts, as `themes.toml` writes them.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Content {
     person: Vec<Person>,
     /// Alt text by photo file name.
     alt: BTreeMap<String, String>,
-    blog: Vec<Blog>,
+    site: Vec<Site>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,10 +65,10 @@ struct Person {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Blog {
+struct Site {
     machine_name: String,
     name: String,
-    /// The first owns the blog; the rest are its authors.
+    /// The first owns the site; the rest are its authors.
     authors: Vec<String>,
     #[serde(default)]
     categories: Vec<String>,
@@ -120,7 +120,7 @@ fn id(key: &str) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
-/// The tenant id of the demo blog `machine_name`, the same on every run.
+/// The tenant id of the demo site `machine_name`, the same on every run.
 pub fn tenant_id(machine_name: &str) -> Uuid {
     id(&format!("tenant:{machine_name}"))
 }
@@ -248,7 +248,7 @@ pub async fn seed(
         crate::models::CreateItemType {
             type_name: ITEM_TYPE.to_string(),
             label: "Demo post".to_string(),
-            description: Some("A post of the theme demo blogs".to_string()),
+            description: Some("A post of the theme demo sites".to_string()),
             has_title: Some(true),
             title_label: None,
             plugin: "core".to_string(),
@@ -259,31 +259,31 @@ pub async fn seed(
     save_lenses(pool, &definitions).await?;
 
     let mut posts = 0u64;
-    for blog in &content.blog {
-        let owner = blog
+    for site in &content.site {
+        let owner = site
             .authors
             .first()
-            .with_context(|| format!("{} names no author", blog.machine_name))?;
+            .with_context(|| format!("{} names no author", site.machine_name))?;
         let owner = id(&format!("user:{owner}"));
-        let tenant = crate::services::tenant_service::create_blog_with_id(
+        let tenant = crate::services::tenant_service::create_site_with_id(
             pool,
-            Some(tenant_id(&blog.machine_name)),
-            &blog.name,
-            &blog.machine_name,
+            Some(tenant_id(&site.machine_name)),
+            &site.name,
+            &site.machine_name,
             owner,
             Some(BASE_DOMAIN),
             network_host,
             None,
         )
         .await
-        .with_context(|| format!("creating the blog {}", blog.machine_name))?
+        .with_context(|| format!("creating the site {}", site.machine_name))?
         .tenant
         .id;
-        // The blog's own accounts, one for each author: copies of the people
-        // above, with their passwords, since an account belongs to one blog
-        // (the owner's was made with the blog; it takes the password).
-        let mut everyone: Vec<&String> = blog.authors.iter().collect();
-        for post in &blog.post {
+        // The site's own accounts, one for each author: copies of the people
+        // above, with their passwords, since an account belongs to one site
+        // (the owner's was made with the site; it takes the password).
+        let mut everyone: Vec<&String> = site.authors.iter().collect();
+        for post in &site.post {
             everyone.push(&post.author);
             everyone.extend(post.comment.iter().map(|c| &c.by));
         }
@@ -291,7 +291,7 @@ pub async fn seed(
         everyone.retain(|name| seen.insert(name.as_str()));
         for author in everyone {
             let source = id(&format!("user:{author}"));
-            let own = crate::services::tenant_service::blog_account_id(tenant, source);
+            let own = crate::services::tenant_service::site_account_id(tenant, source);
             sqlx::query(
                 "INSERT INTO users (id, name, display_name, pass, mail, status, created, \
                  pass_changed, tenant_id) \
@@ -305,16 +305,16 @@ pub async fn seed(
             .bind(tenant)
             .execute(pool)
             .await
-            .with_context(|| format!("writing {author}'s account on {}", blog.machine_name))?;
+            .with_context(|| format!("writing {author}'s account on {}", site.machine_name))?;
         }
-        for author in blog.authors.iter().skip(1) {
-            crate::services::blog_roles::add_member(pool, &blog.machine_name, author, &["author"])
+        for author in site.authors.iter().skip(1) {
+            crate::services::site_roles::add_member(pool, &site.machine_name, author, &["author"])
                 .await?;
         }
         crate::models::SiteConfig::set_for_tenant(
             pool,
             "site_name",
-            serde_json::json!(blog.name),
+            serde_json::json!(site.name),
             tenant,
         )
         .await?;
@@ -323,12 +323,12 @@ pub async fn seed(
         let avatars = content
             .person
             .iter()
-            .filter(|p| blog.authors.contains(&p.name))
+            .filter(|p| site.authors.contains(&p.name))
             .filter_map(|p| p.avatar.as_deref().map(|a| (p, a)));
         for (person, avatar) in avatars {
-            let file = store(state, &content, assets, blog, tenant, &person.name, avatar).await?;
+            let file = store(state, &content, assets, site, tenant, &person.name, avatar).await?;
             sqlx::query("UPDATE users SET data = data || jsonb_build_object('avatar', $2::text) WHERE id = $1")
-                .bind(crate::services::tenant_service::blog_account_id(
+                .bind(crate::services::tenant_service::site_account_id(
                     tenant,
                     id(&format!("user:{}", person.name)),
                 ))
@@ -337,8 +337,8 @@ pub async fn seed(
                 .await?;
         }
         let mut tags = HashMap::new();
-        for (n, label) in blog.categories.iter().enumerate() {
-            let tag = id(&format!("tag:{}:{label}", blog.machine_name));
+        for (n, label) in site.categories.iter().enumerate() {
+            let tag = id(&format!("tag:{}:{label}", site.machine_name));
             sqlx::query(
                 "INSERT INTO category_tag (id, category_id, label, weight, created, changed, slug, \
                  tenant_id) VALUES ($1, 'tags', $2, $3, 0, 0, $4, $5)",
@@ -348,7 +348,7 @@ pub async fn seed(
             .bind(i32::try_from(n)?)
             .bind(format!(
                 "{}-{}",
-                blog.machine_name,
+                site.machine_name,
                 label.to_lowercase().replace(' ', "-")
             ))
             .bind(tenant)
@@ -365,8 +365,8 @@ pub async fn seed(
             tags.insert(label.as_str(), tag);
         }
 
-        for post in &blog.post {
-            let key = format!("{}:{}", blog.machine_name, post.title);
+        for post in &site.post {
+            let key = format!("{}:{}", site.machine_name, post.title);
             let mut fields = serde_json::json!({
                 "field_body": { "value": post.body.trim(), "format": "filtered_html" },
             });
@@ -375,7 +375,7 @@ pub async fn seed(
                     Some(file) => *file,
                     None => {
                         let file =
-                            store(state, &content, assets, blog, tenant, &post.author, image)
+                            store(state, &content, assets, site, tenant, &post.author, image)
                                 .await?;
                         photos.insert(image, file);
                         file
@@ -408,7 +408,7 @@ pub async fn seed(
             }
             let item = id(&format!("item:{key}"));
             let created = timestamp(&post.date)?;
-            let author = crate::services::tenant_service::blog_account_id(
+            let author = crate::services::tenant_service::site_account_id(
                 tenant,
                 id(&format!("user:{}", post.author)),
             );
@@ -473,7 +473,7 @@ pub async fn seed(
                 .bind(comment_id)
                 .bind(item)
                 .bind(parents.last())
-                .bind(crate::services::tenant_service::blog_account_id(
+                .bind(crate::services::tenant_service::site_account_id(
                     tenant,
                     id(&format!("user:{}", comment.by)),
                 ))
@@ -498,19 +498,19 @@ pub async fn seed(
         crate::models::SiteConfig::set(pool, key, value).await?;
     }
     report.phases.push(super::PhaseReport {
-        name: "demo blogs",
+        name: "demo sites",
         rows: posts,
         seconds: started.elapsed().as_secs_f64(),
     });
     Ok(report)
 }
 
-/// Store the photo `file` on `blog` as `owner`'s, with its alt text.
+/// Store the photo `file` on `site` as `owner`'s, with its alt text.
 async fn store(
     state: &AppState,
     content: &Content,
     assets: &Path,
-    blog: &Blog,
+    site: &Site,
     tenant: Uuid,
     owner: &str,
     file: &str,
@@ -524,8 +524,8 @@ async fn store(
     let stored = state
         .files()
         .store_within_ceiling(StoreFile {
-            id: id(&format!("file:{}:{file}", blog.machine_name)),
-            owner_id: crate::services::tenant_service::blog_account_id(
+            id: id(&format!("file:{}:{file}", site.machine_name)),
+            owner_id: crate::services::tenant_service::site_account_id(
                 tenant,
                 id(&format!("user:{owner}")),
             ),

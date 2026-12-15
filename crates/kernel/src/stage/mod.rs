@@ -589,11 +589,11 @@ impl StageService {
         stage_id: Uuid,
         resolution: ConflictResolution,
     ) -> Result<PublishResult> {
-        // A publish moves every blog's content on the stage at once, so in
+        // A publish moves every site's content on the stage at once, so in
         // `host` mode it runs from the network host only, never from one
-        // blog's host (hosted tenancy part 2: fail closed until publishing
-        // is scoped per blog).
-        service::refuse_blog_host("publishing")?;
+        // site's host (hosted tenancy part 2: fail closed until publishing
+        // is scoped per site).
+        service::refuse_site_host("publishing")?;
         if stage_id == LIVE_STAGE_ID {
             return Ok(PublishResult::failure(
                 stage_id,

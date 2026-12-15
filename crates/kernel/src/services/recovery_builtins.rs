@@ -192,7 +192,7 @@ impl RecoveryProvider for EmailRecoveryProvider {
                     });
                 }
 
-                // The blog the recovery was asked on names itself (BG52a);
+                // The site the recovery was asked on names itself (BG52a);
                 // the name read at boot is the fallback.
                 let site_name = crate::models::SiteConfig::site_name_here(&self.pool)
                     .await

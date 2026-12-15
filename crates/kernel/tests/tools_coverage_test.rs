@@ -24,7 +24,7 @@ use trovato_kernel::tools::surface_allowlist::ROUTES_ALLOWED;
 /// The number of state changing handlers still on `pending`. It only goes
 /// down: when a domain moves onto the invoker, lower it to the count the test
 /// prints.
-// 139: main added `admin_blog_plugins::turn_on` and `turn_off` (plugins domain) after the
+// 139: main added `admin_site_plugins::turn_on` and `turn_off` (plugins domain) after the
 // item domain moved; they are two new pending entries, not growth from items.
 const PENDING_MAX: usize = 139;
 

@@ -3,7 +3,7 @@ name = "trovato_series"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Blog series navigation for Trovato items"
+description = "Site series navigation for Trovato items"
 
 [lints]
 workspace = true

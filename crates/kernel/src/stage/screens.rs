@@ -451,7 +451,7 @@ impl StageService {
         expected: Option<&DiscardPreview>,
     ) -> Result<serde_json::Value> {
         if let groups::Owner::Registered(kind) = groups::owner_of(key) {
-            super::service::refuse_blog_host("discard")?;
+            super::service::refuse_site_host("discard")?;
             super::service::refuse_live(stage_id)?;
             kind.discard(self, stage_id, user, key).await?;
             return Ok(serde_json::json!({ "discarded": key }));

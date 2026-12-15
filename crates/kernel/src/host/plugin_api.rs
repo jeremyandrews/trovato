@@ -268,11 +268,11 @@ pub(crate) async fn do_invoke(
     check_payload_size(payload.len())?;
 
     // Target must be installed + enabled (present in the runtime) and, on a
-    // blog's own host, run by the blog (hosted tenancy part 10): a plugin
-    // the blog does not run is not found, as an absent one.
+    // site's own host, run by the site (hosted tenancy part 10): a plugin
+    // the site does not run is not found, as an absent one.
     let Some(plugin) = runtime
         .get_plugin(target)
-        .filter(|_| crate::plugin::blog_plugins::active_here(target))
+        .filter(|_| crate::plugin::site_plugins::active_here(target))
     else {
         return Err(format!("{ERR_TARGET_NOT_FOUND}: {target}"));
     };
@@ -357,7 +357,7 @@ pub(crate) async fn do_invoke(
 pub(crate) fn plugin_is_invocable(runtime: &PluginRuntime, name: &str) -> bool {
     match runtime
         .get_plugin(name)
-        .filter(|_| crate::plugin::blog_plugins::active_here(name))
+        .filter(|_| crate::plugin::site_plugins::active_here(name))
     {
         Some(plugin) => plugin
             .info
