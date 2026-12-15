@@ -175,6 +175,31 @@ impl SiteLock {
         out
     }
 
+    /// Hold the lock shared while `body` runs and release it when `body`
+    /// returns: [`SiteLock::hold_while`] for a reader. For code that reads the
+    /// guarded state once and keeps what it read (an app that snapshots a
+    /// setting as it is built), so a writer in the other process never leaves
+    /// its value in the app. Inside a test that already holds the lock, in
+    /// either mode, just runs `body`.
+    ///
+    /// # Panics
+    ///
+    /// When the database cannot be reached.
+    pub async fn hold_shared_while<T>(
+        &'static self,
+        body: impl std::future::Future<Output = T>,
+    ) -> T {
+        if self.held().is_some() {
+            return body.await;
+        }
+        let guard = self.local.read().await;
+        let conn = self.acquire(Held::Shared).await;
+        let out = body.await;
+        release(self.name, Held::Shared, conn).await;
+        drop(guard);
+        out
+    }
+
     fn held(&self) -> Option<Held> {
         HELD.with(|held| held.borrow().get(self.name).copied())
     }

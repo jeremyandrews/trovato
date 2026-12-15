@@ -165,6 +165,9 @@ async fn body_string(response: Response) -> String {
     String::from_utf8_lossy(&bytes).to_string()
 }
 
+/// Turn with `language_prefix_default`: every app snapshots it as it is built.
+static PREFIX_DEFAULT: common::SiteLock = common::SiteLock::new("language_prefix_default");
+
 /// Set `language_prefix_default` before a `TestApp` is built: `AppState`
 /// snapshots it at construction (see `LanguageSet::load`), so it has to be
 /// written to the database before `TestApp::with_config` runs, on a pool of
@@ -340,6 +343,7 @@ fn a_gather_listing_carries_the_items_tag() {
         // before the app is built (`AppState` snapshots it at construction,
         // same as the languages themselves). Reset after, so no other test in
         // the suite inherits it.
+        PREFIX_DEFAULT.hold().await;
         seed_prefix_default(true).await;
         common::defer_cleanup(|| async {
             seed_prefix_default(false).await;

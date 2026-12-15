@@ -478,7 +478,12 @@ impl TestApp {
         seed_test_languages(&config.database_url).await;
 
         // Initialize the REAL AppState (database, redis, plugins, templates, etc.)
-        let state = AppState::new(&config)
+        // `AppState` snapshots `language_prefix_default` as it is built, so the
+        // build is a shared turn with the tests that change it: an app built
+        // while the other copy had it on would answer under `/en/` for good.
+        static PREFIX_DEFAULT: SiteLock = SiteLock::new("language_prefix_default");
+        let state = PREFIX_DEFAULT
+            .hold_shared_while(AppState::new(&config))
             .await
             .expect("Failed to initialize AppState");
 

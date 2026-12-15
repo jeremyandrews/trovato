@@ -113,6 +113,8 @@ fn delete_user_on_exit(app: &TestApp, name: &str) {
 /// Open registration for the test, and put the settings back after. Only one
 /// test in this file opens it, so no other test here sees it change.
 async fn open_registration(app: &TestApp) {
+    static REGISTRATION: common::SiteLock = common::SiteLock::new("user_registration");
+    REGISTRATION.hold().await;
     let mut saved = Vec::new();
     for key in ["user_registration", "allow_user_registration"] {
         saved.push((key, SiteConfig::get(&app.db, key).await.ok().flatten()));
