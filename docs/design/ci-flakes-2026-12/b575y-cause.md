@@ -52,7 +52,12 @@ includes an empty array.
 service: *CreateArtifact* when the step starts (which fixes `expires_at`,
 the step's start plus `retention-days`), the blob upload, and
 *FinalizeArtifact* with the size and digest. The REST listing shows the
-artifact only once it is finalized.
+artifact only once it is finalized: polling the fix commit's run
+(49443614248) every third of a second from the upload step's start, the
+listing answered `{"total_count":0,"artifacts":[]}` 8 times while the step
+uploaded, then from 02:23:57 the finished artifact (`expired` false,
+`created_at` 02:23:57, `expires_at` 02:23:51 the next day) 116 times, with
+no partial shape between.
 
 The listing's two halves are not read together. Polling the listing of
 this pull request's own first run (49441993236) every half second around
@@ -98,8 +103,9 @@ Two more things the API showed while this was checked:
   and an `expires_at` not in the past, and expired only when its
   `expires_at` is in the past;
 - reads a count with no usable artifact listed, or one listed and not yet
-  finished, as "pending" and asks again on the next poll, saying so in the
-  log;
+  finished, as "pending" (the second shape, an artifact listed with
+  `expired` set and no `expires_at`, was not seen and is tested as a
+  guard) and asks again on the next poll, saying so in the log;
 - treats a failed artifacts, run or job list call as no answer and asks
   again on the next poll;
 - stops when Build tests has succeeded and its artifact is still not listed
