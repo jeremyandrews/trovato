@@ -10,7 +10,7 @@
 -- release drops the anonymous account (the contract step).
 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS service_kind VARCHAR(16) NULL;
--- trovato:contract 0.107.0: a unique index on a column the previous release never writes (NULL on every row it creates), so its writes cannot violate it
+-- trovato:contract 0.106.0: a unique index on a column the previous release never writes (NULL on every row it creates), so its writes cannot violate it
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_service_kind
     ON users (tenant_id, service_kind) WHERE service_kind IS NOT NULL;
 
@@ -223,6 +223,7 @@ BEGIN
     WHERE (r.tenant_id IS NULL AND r.name = 'system')
        OR (r.tenant_id IS NOT NULL AND r.local_name = 'system'
            AND blog_implicit_role_may_hold('create ' || item_type || ' content'))
+    FOR KEY SHARE OF r
     ON CONFLICT DO NOTHING;
 END;
 $$;
