@@ -51,15 +51,18 @@ export const palettes = process.env.THEME_PALETTES?.split(',') ??
 if (palettes.length === 0) throw new Error(`no palettes for ${theme}: set THEME_PALETTES`);
 export const fontBudget =
   1000 * Number(inherited((text) => value(table(text, ''), 'font_budget_kb')) ?? 120);
-export const firstWebFont = inherited((text) => table(text, 'options').match(/^fonts = \[(.*)\]/m)?.[1])
-  ?.match(/"([a-z0-9-]+)"/g)
-  .map((f) => f.slice(1, -1))
-  .find((f) => !f.startsWith('system-'));
-// Whether the theme's default faces are web fonts (the kernel's are the
-// system sans).
-export const defaultsLoadFonts = ['font_heading', 'font_body']
-  .map((key) => inherited((text) => value(table(text, 'defaults'), key)) ?? 'system-sans')
-  .some((font) => !font.startsWith('system-'));
+// The fonts the theme offers, and the first that is a web font.
+export const fonts =
+  inherited((text) => table(text, 'options').match(/^fonts = \[(.*)\]/m)?.[1])
+    ?.match(/"([a-z0-9-]+)"/g)
+    .map((f) => f.slice(1, -1)) ?? [];
+export const firstWebFont = fonts.find((f) => !f.startsWith('system-'));
+// The theme's default faces (the kernel's are the system sans), and whether
+// they are web fonts.
+export const defaultFaces = Object.fromEntries(
+  ['font_heading', 'font_body'].map((key) => [key, inherited((text) => value(table(text, 'defaults'), key)) ?? 'system-sans']),
+);
+export const defaultsLoadFonts = Object.values(defaultFaces).some((font) => !font.startsWith('system-'));
 
 // The site each theme's signature is drawn for (docs/design/themes.md,
 // "Demo content (part (f))").
@@ -107,6 +110,41 @@ export const test = base.extend({
     expect(elsewhere, 'requests to another host').toEqual([]);
   },
 });
+
+// `check(page, view)` on each page of `list`, opened in every palette,
+// light and dark, at each size, with `settings` beside the palette. Each
+// test carries its view for the job summary.
+export const jobSizes = [390, 1440].map((width) => ({ width, height: 900 }));
+export function eachView(check, name, { settings = {}, sizes = jobSizes, list = pages } = {}) {
+  for (const palette of palettes) {
+    test.describe(`${name}, ${palette}`, () => {
+      test.beforeAll(async () => {
+        await useSettings({ palette, ...settings });
+      });
+
+      for (const scheme of ['light', 'dark']) {
+        for (const size of sizes) {
+          for (const [page, address, shows] of list) {
+            const view = { check: name, palette, scheme, width: size.width, page };
+            test(`${page}, ${scheme}, ${size.width}`, async ({ page: tab }) => {
+              viewed(view);
+              await tab.emulateMedia({ colorScheme: scheme });
+              await tab.setViewportSize(size);
+              await open(tab, address, shows);
+              await check(tab, view);
+            });
+          }
+        }
+      }
+    });
+  }
+}
+
+// Marks the running test with `view`; scripts/summary.mjs reads it, with
+// the test's outcome, from the JSON report.
+export function viewed(view) {
+  test.info().annotations.push({ type: 'view', description: JSON.stringify(view) });
+}
 
 export async function open(page, address, shows) {
   const response = await page.goto(address);
@@ -165,6 +203,11 @@ async function sheet(host) {
   const found = html.match(/\/_theme\/[0-9a-f]{64}\.css/)?.[0];
   if (!found) throw new Error(`${host} links no site stylesheet`);
   return found;
+}
+
+// A screenshot kept with the run's results, named for the theme and `name`.
+export function shoot(page, name, options = {}) {
+  return page.screenshot({ path: join(results, 'screenshots', `${theme}-${name}.png`), ...options });
 }
 
 export function record(file, row) {

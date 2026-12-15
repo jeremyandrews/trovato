@@ -77,6 +77,8 @@ a {
 }
 
 .site-branding__name {
+    display: inline-block;
+    min-block-size: 1.5rem;
     color: var(--text);
     font-weight: 600;
     text-decoration: none;
@@ -384,4 +386,14 @@ button.form-submit {
     align-items: center;
     min-block-size: 1.5rem;
     margin-inline-end: 1rem;
+}
+
+/* A link or label on a line of its own is a 24px target whatever the
+   face: an inline box is only as tall as the font's own metrics, 20px for
+   some system serifs. */
+.lens a,
+.comments__login-prompt a,
+.search-filter-type label {
+    display: inline-block;
+    min-block-size: 1.5rem;
 }
