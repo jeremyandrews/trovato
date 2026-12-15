@@ -189,6 +189,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | stage, workflow, configuration, appearance | POST | `/admin/system/ai/off/confirm` | `admin_ai_switch::confirm` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/system/ai/on` | `admin_ai_switch::on` | pending |
 | search, queue, timers, plugins | POST | `/admin/config/search` | `admin_search::save_form` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/plugins` | `admin_network::save_policies` | pending |
 | search, queue, timers, plugins | POST | `/admin/network/sites` | `admin_network::create_site` | pending |
 | search, queue, timers, plugins | POST | `/admin/network/sites/{site}/domains` | `admin_network::add_domain` | pending |
 | search, queue, timers, plugins | POST | `/admin/network/sites/{site}/domains/primary` | `admin_network::set_primary_domain` | pending |
@@ -198,7 +199,6 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | search, queue, timers, plugins | POST | `/admin/network/sites/{site}/plugins/assign` | `admin_network::assign_plugin` | pending |
 | search, queue, timers, plugins | POST | `/admin/network/sites/{site}/plugins/unassign` | `admin_network::unassign_plugin` | pending |
 | search, queue, timers, plugins | POST | `/admin/network/sites/{site}/status` | `admin_network::set_status` | pending |
-| search, queue, timers, plugins | POST | `/admin/network/plugins` | `admin_network::save_policies` | pending |
 | search, queue, timers, plugins | POST | `/admin/plugins/toggle` | `plugin_admin::toggle_plugin` | pending |
 | search, queue, timers, plugins | POST | `/admin/reports/cron` | `admin_reports::run_cron_now` | pending |
 | search, queue, timers, plugins | POST | `/admin/reports/cron/queue-runner` | `admin_reports::save_queue_runner_settings` | pending |
