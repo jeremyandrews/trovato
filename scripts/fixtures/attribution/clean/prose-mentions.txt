@@ -1,0 +1,6 @@
+[B3] AI: the Anthropic provider streams tool calls
+
+Claude models return tool calls as content blocks; the Anthropic provider now
+reads them while streaming. Anthropic's API and Claude's context window are
+described in docs/ai.md, and the claude-opus model ids are listed there.
+Generated with care, not with a model.
