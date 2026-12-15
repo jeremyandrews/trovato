@@ -1,0 +1,66 @@
+name: Attribution
+
+# THE ATTRIBUTION CHECK (BG108). Fails a pull request whose title, body or
+# commits (base..head, merge commits included) carry a line that credits an
+# AI tool, or whose commits name the tool as author or committer; on a push to
+# `main` it audits the pushed range (before..after) the same way, so history
+# already on `main` is never checked again. Required for merge. What counts is
+# in .config/attribution-patterns.txt; scripts/attribution-check.sh does the
+# work, the same script the commit-msg hook in .githooks/ runs, and
+# scripts/attribution-check-test.sh (run by ci.yml) tests it. CONTRIBUTING.md,
+# "AI-assisted contributions", names the other three layers.
+#
+# Its own workflow, with no path filter, for the reason the Flake gate has
+# one: ci.yml skips a Markdown only pull request, and a required check that
+# never reports would hold that pull request forever. And `edited` is among
+# the pull request events here, so a body edited after the last push is
+# checked again, without running the rest of CI.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  # The newest event of a pull request carries its newest title, body and
+  # head, so an older run has nothing left to say. Pushes never cancel.
+  group: attribution-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  attribution:
+    name: Attribution
+    runs-on: ubuntu-latest
+    # Catches a hang only: the check reads a few commit messages.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # The whole history, so both ends of the range are present.
+          fetch-depth: 0
+
+      # A pull request is checked with the base branch's script and patterns
+      # when the base has them, so a pull request cannot loosen the check
+      # that judges it; a change to the patterns takes effect once merged.
+      - name: No AI attribution in the commits, title or body
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          check=./scripts/attribution-check.sh
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] \
+            && git cat-file -e "$BASE_SHA:scripts/attribution-check.sh" 2>/dev/null \
+            && git cat-file -e "$BASE_SHA:.config/attribution-patterns.txt" 2>/dev/null; then
+            gate="$RUNNER_TEMP/attribution-gate"
+            mkdir -p "$gate/scripts" "$gate/.config"
+            git show "$BASE_SHA:scripts/attribution-check.sh" > "$gate/scripts/attribution-check.sh"
+            git show "$BASE_SHA:.config/attribution-patterns.txt" > "$gate/.config/attribution-patterns.txt"
+            chmod +x "$gate/scripts/attribution-check.sh"
+            check="$gate/scripts/attribution-check.sh"
+            echo "Using the check and patterns of the base, $BASE_SHA"
+          fi
+          "$check" ci
