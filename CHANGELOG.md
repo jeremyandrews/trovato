@@ -1568,6 +1568,10 @@ The AWS alerts page root once per console visit and send plain text. The single 
 
 Every page and morning alert now has an input transformer, one template per kind of event: a sentence first, then labelled lines (rule, account, region, who, event, source IP, MFA, time, event id) and a link to the event in CloudTrail event history or, for GuardDuty, to the finding, instead of the event's JSON. `deploy/aws/scripts/test-alert-patterns.sh` learns `exists` and renders every template over sample events. Each env needs a `tofu apply` to take it.
 
+Webhook endpoints are managed at `/admin/config/webhooks` now. An administrator holding `administer webhooks` can add, edit and delete endpoints, send a test event (`webhook.ping`), rotate an endpoint's secret, read each endpoint's delivery log and redeliver one delivery. The kernel makes the secret (32 random bytes as hex), shows it once after an add or a rotation and never again, and refuses a URL that is not `https`, or not an `http` destination the operator allowed for the plugin in `PLUGIN_HTTP_PRIVATE_ALLOW`. The pages are served only while `trovato_webhooks` is enabled. `docs/plugins/webhooks.md` documents the payload, the headers and how a receiver checks `X-Trovato-Signature`.
+
+The `WEBHOOK_ENCRYPTION_KEY` row is gone from `INSTALL.md`: nothing ever read that variable, so this is not a behavior change.
+
 ## v0.106.0 — 2026-12-06
 
 Trovato is at 0.106.0 and the plugin API is `(0, 106)`. A plugin that declares

@@ -163,6 +163,12 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | stage, workflow, configuration, appearance | POST | `/admin/config/site` | `admin_config::site_config_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/site/maintenance` | `admin_config::maintenance_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/site/test-email` | `admin_config::test_email` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/webhooks/add` | `admin_webhook::add_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/webhooks/{id}/delete` | `admin_webhook::delete_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/webhooks/{id}/deliveries/{delivery}/redeliver` | `admin_webhook::redeliver` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/webhooks/{id}/edit` | `admin_webhook::edit_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/webhooks/{id}/rotate` | `admin_webhook::rotate` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/webhooks/{id}/test` | `admin_webhook::send_test` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/preferences` | `admin_shell::preferences_save` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/preferences/nav` | `admin_shell::save_nav_state` | allowlisted: the signed in person's own admin menu open state (a per user display preference, not site content) |
 | stage, workflow, configuration, appearance | POST | `/admin/proposals/{id}/apply` | `admin_proposals::apply_proposal` | pending |

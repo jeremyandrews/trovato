@@ -339,6 +339,10 @@ struct AppStateInner {
     /// plugin enabled later with every redirect ignored (B371).
     redirect_cache: Arc<services::redirect::RedirectCache>,
 
+    /// The operator's `PLUGIN_HTTP_PRIVATE_ALLOW` entries, kept so the webhook
+    /// admin can tell an endpoint the plugin may reach from one it may not.
+    plugin_http_private_allow: Arc<crate::plugin_http_allow::PluginHttpAllow>,
+
     /// The configured front page path, cached, and the application `/` is
     /// dispatched through (`routes::front`).
     front_page: crate::routes::front::FrontPageConfig,
@@ -1925,6 +1929,7 @@ impl AppState {
                 oauth,
                 locale,
                 redirect_cache,
+                plugin_http_private_allow: Arc::new(config.plugin_http_private_allow.clone()),
                 front_page: crate::routes::front::FrontPageConfig::default(),
                 not_found_log,
                 comments,
@@ -2788,6 +2793,16 @@ impl AppState {
     pub fn redirect_cache(&self) -> Option<&Arc<services::redirect::RedirectCache>> {
         self.is_plugin_enabled("trovato_redirects")
             .then_some(&self.inner.redirect_cache)
+    }
+
+    /// Whether the operator's `PLUGIN_HTTP_PRIVATE_ALLOW` lets `plugin` reach
+    /// `url` over a private or loopback address.
+    pub(crate) fn plugin_http_private_allowed(&self, plugin: &str, url: &url::Url) -> bool {
+        self.inner
+            .plugin_http_private_allow
+            .entries()
+            .iter()
+            .any(|entry| entry.matches(plugin, url))
     }
 
     /// The configured front page path, cached (`routes::front`).
