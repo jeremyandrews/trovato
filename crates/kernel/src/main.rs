@@ -682,6 +682,21 @@ enum DomainAction {
         #[arg(long, value_delimiter = ',')]
         related_origins: Vec<String>,
     },
+    /// Rewrite links to the old origin stored in content (item fields, comment
+    /// bodies, menu links, tile configuration, redirect destinations, site
+    /// configuration) after a domain move. A dry run unless `--apply`.
+    RewriteLinks {
+        /// The old origin, e.g. `https://old.example`. Both `http://` and
+        /// `https://` forms of its host are rewritten.
+        #[arg(long)]
+        from: String,
+        /// The new origin, e.g. `https://new.example`.
+        #[arg(long)]
+        to: String,
+        /// Rewrite for real, in one transaction. Without it nothing changes.
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3828,11 +3843,16 @@ async fn run_search_command(action: SearchAction) -> Result<()> {
 /// `trovato domain check`: report, change nothing, exit 1 when an account
 /// would be locked out.
 async fn run_domain_command(action: DomainAction) -> Result<()> {
-    let DomainAction::Check {
-        site_url,
-        rp_id,
-        related_origins,
-    } = action;
+    let (site_url, rp_id, related_origins) = match action {
+        DomainAction::Check {
+            site_url,
+            rp_id,
+            related_origins,
+        } => (site_url, rp_id, related_origins),
+        DomainAction::RewriteLinks { from, to, apply } => {
+            return run_rewrite_links(&from, &to, apply).await;
+        }
+    };
     let config = Config::from_env().context("failed to load configuration")?;
     let current = services::webauthn::RelyingPartySettings::resolve(
         &config.site_url,
@@ -3849,6 +3869,7 @@ async fn run_domain_command(action: DomainAction) -> Result<()> {
         .context("failed to create database pool")?;
     let report = services::domain_check::check(&pool, &current.rp_id, &new.rp_id).await?;
     print!("{}", report.render());
+    print_alias_state(&config, &site_url, &pool).await;
     if report.exit_code() != 0 {
         std::process::exit(report.exit_code());
     }
@@ -4347,5 +4368,79 @@ mod generate_cli_tests {
                 "{option}: {err}"
             );
         }
+    }
+}
+
+/// `trovato domain rewrite-links`.
+async fn run_rewrite_links(from: &str, to: &str, apply: bool) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    let report = services::domain_rewrite::run(&pool, from, to, apply).await?;
+    print!("{}", report.render());
+    if apply && report.total_rows() > 0 {
+        // Pages, menus, tiles and the site settings were all rendered from the
+        // old text.
+        println!(
+            "{}",
+            bump_from_cli(
+                &config,
+                &[
+                    CacheKind::Items,
+                    CacheKind::Menus,
+                    CacheKind::Gather,
+                    CacheKind::Redirects,
+                    CacheKind::SiteConfig,
+                ]
+            )
+            .await
+        );
+    }
+    Ok(())
+}
+
+/// The alias and link rewrite state `trovato domain check` adds to its report.
+/// Read only; a failure of its own is printed, not fatal.
+async fn print_alias_state(config: &Config, new_site_url: &str, pool: &sqlx::PgPool) {
+    let host_of = |url: &str| {
+        url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    };
+    let (Some(old_host), Some(new_host)) = (host_of(&config.site_url), host_of(new_site_url))
+    else {
+        return;
+    };
+    println!();
+    if old_host == new_host {
+        println!(
+            "SITE_URL is already {new_host}. SITE_URL_ALIASES: {}.",
+            if config.site_url_aliases.is_empty() {
+                "none".to_string()
+            } else {
+                config.site_url_aliases.join(", ")
+            }
+        );
+        println!("Old origin to rewrite: use `trovato domain rewrite-links --from <old origin> --to <new origin>`.");
+        return;
+    }
+    if config.site_url_aliases.contains(&old_host) {
+        println!("Old host {old_host} is in SITE_URL_ALIASES: it will redirect to the new host.");
+    } else {
+        println!(
+            "Old host {old_host} is NOT in SITE_URL_ALIASES: after the move it would keep \
+             serving a duplicate of the site. Set SITE_URL_ALIASES={old_host}."
+        );
+    }
+    let (Ok(from), Ok(to)) = (
+        services::domain_rewrite::parse_origin(&config.site_url),
+        services::domain_rewrite::parse_origin(new_site_url),
+    ) else {
+        return;
+    };
+    match services::domain_rewrite::run(pool, &from, &to, false).await {
+        Ok(report) => print!("{}", report.render()),
+        Err(e) => println!("Stored link survey failed: {e:#}"),
     }
 }

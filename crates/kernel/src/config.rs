@@ -468,6 +468,10 @@ pub struct RuntimeConfig {
     /// relative path against.
     pub site_url: String,
 
+    /// `SITE_URL_ALIASES`, normalised: host names (lower case, no port) whose
+    /// requests are answered with a `301` to the same path on `SITE_URL`.
+    pub site_url_aliases: Vec<String>,
+
     /// D-26 over-fetch and backfill bounds for access-filtered gather pages.
     pub gather_access: crate::gather::GatherAccessConfig,
 
@@ -633,6 +637,14 @@ pub struct Config {
 
     /// Public site URL for constructing links in emails.
     pub site_url: String,
+
+    /// `SITE_URL_ALIASES`: comma separated host names (no scheme) that used to
+    /// be the site's address. A request whose `Host` is one of them gets a `301`
+    /// to the same path and query on `SITE_URL`'s origin, except the health
+    /// probes, the ACME challenge and the WebAuthn related origins document.
+    /// Startup refuses an alias equal to the `SITE_URL` host (a redirect loop).
+    /// Empty by default: no redirect.
+    pub site_url_aliases: Vec<String>,
 
     /// `WEBAUTHN_RP_ID`: the WebAuthn relying party id passkeys are bound to.
     ///
@@ -917,6 +929,34 @@ pub(crate) fn resolve_cron_key(raw: Option<String>) -> Option<String> {
 
 /// Resolve `COOKIE_SECURE`, refusing a combination that cannot be right.
 ///
+/// Parse `SITE_URL_ALIASES`: comma separated host names, lower cased, port and
+/// trailing dot stripped. A scheme, a path or an alias equal to the `SITE_URL`
+/// host is a hard error naming the variable: the last would redirect forever.
+pub(crate) fn parse_site_url_aliases(raw: &str, site_url: &str) -> Result<Vec<String>> {
+    let site_host = url::Url::parse(site_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    let mut out: Vec<String> = Vec::new();
+    for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        if entry.contains("://") || entry.contains('/') {
+            anyhow::bail!(
+                "SITE_URL_ALIASES: '{entry}' must be a bare host name, with no scheme or path"
+            );
+        }
+        let host = crate::models::tenant::normalize_host(entry)
+            .ok_or_else(|| anyhow::anyhow!("SITE_URL_ALIASES: '{entry}' is not a host name"))?;
+        if site_host.as_deref() == Some(host.as_str()) {
+            anyhow::bail!(
+                "SITE_URL_ALIASES: '{entry}' is the host of SITE_URL; redirecting it would loop"
+            );
+        }
+        if !out.contains(&host) {
+            out.push(host);
+        }
+    }
+    Ok(out)
+}
+
 /// `never` with an `https://` `SITE_URL` is refused: that site is served over
 /// HTTPS, so dropping `Secure` only lets the session cookie leak over any plain
 /// HTTP request to the same host. `never` with `COOKIE_SAME_SITE=none` is
@@ -1159,6 +1199,11 @@ impl Config {
 
         let site_url = get("SITE_URL").unwrap_or_else(|| format!("http://localhost:{port}"));
 
+        let site_url_aliases = parse_site_url_aliases(
+            get("SITE_URL_ALIASES").as_deref().unwrap_or_default(),
+            &site_url,
+        )?;
+
         // The WebAuthn relying party. A wrong value is a hard error naming the
         // variable: a quietly dropped one would strand every registered passkey.
         let webauthn_rp_id = get("WEBAUTHN_RP_ID")
@@ -1319,6 +1364,7 @@ impl Config {
             )
             .max(1),
             site_url: site_url.clone(),
+            site_url_aliases: site_url_aliases.clone(),
             gather_access: crate::gather::GatherAccessConfig::from_lookup(get),
             // 30 days.
             search_expand_cache_ttl: parse_or(get, "CACHE_TTL_SEARCH_EXPAND", 2_592_000),
@@ -1372,6 +1418,7 @@ impl Config {
             slots,
             geocode_cache_days,
             site_url,
+            site_url_aliases,
             webauthn_rp_id,
             webauthn_related_origins,
             gather_max_page_size,
@@ -2092,6 +2139,39 @@ mod config_tests {
         let config = with_db(&[("SITE_URL", "https://example.com")]);
         assert_eq!(config.webauthn_rp_id, None);
         assert!(config.webauthn_related_origins.is_empty());
+    }
+
+    #[test]
+    fn site_url_aliases_are_normalised_and_default_empty() {
+        assert!(with_db(&[]).site_url_aliases.is_empty());
+        let config = with_db(&[
+            ("SITE_URL", "https://new.example.test"),
+            (
+                "SITE_URL_ALIASES",
+                " Old.Example.Test:8443 , other.example.test,old.example.test",
+            ),
+        ]);
+        assert_eq!(
+            config.site_url_aliases,
+            vec!["old.example.test", "other.example.test"]
+        );
+    }
+
+    #[test]
+    fn site_url_alias_equal_to_the_site_host_fails_startup() {
+        let err = config_from(&[
+            ("DATABASE_URL", "postgres://localhost/x"),
+            ("SITE_URL", "https://new.example.test"),
+            ("SITE_URL_ALIASES", "NEW.example.test"),
+        ])
+        .expect_err("a looping alias must fail startup");
+        assert!(err.to_string().contains("SITE_URL_ALIASES"), "{err}");
+        let err = config_from(&[
+            ("DATABASE_URL", "postgres://localhost/x"),
+            ("SITE_URL_ALIASES", "https://old.example.test"),
+        ])
+        .expect_err("a scheme must fail startup");
+        assert!(err.to_string().contains("SITE_URL_ALIASES"), "{err}");
     }
 
     #[test]

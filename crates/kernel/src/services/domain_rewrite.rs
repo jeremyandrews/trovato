@@ -1,0 +1,344 @@
+//! `trovato domain rewrite-links`: links to the old domain stored in content (B392).
+//!
+//! After a domain move the kernel builds every link it makes from the new
+//! `SITE_URL`, but an editor's absolute links to the old origin sit in stored
+//! text. This finds them, counts them per table and column, and with `apply`
+//! rewrites them in one transaction. An item's change is a new revision with
+//! the log message `Domain move: <old> to <new>`; every other row is updated in
+//! place. Plugin owned tables are left alone, except `redirect` (the redirects
+//! plugin's table, whose destinations are links by nature), which is touched
+//! only where it exists.
+//!
+//! A link matches when it starts with `http://` or `https://`, then the old
+//! host (any letter case) and the host ends there: `https://old.example` does
+//! not match `https://old.example.org`, `https://old.example-shop.test` or
+//! `https://old.example:8443`.
+
+use anyhow::{Context, Result, bail};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// Examples kept per table and column.
+pub const MAX_EXAMPLES: usize = 10;
+
+/// One stored text and the queries that count, show and rewrite it. `$1` is
+/// the match pattern, `$2` the replacement.
+struct Target {
+    table: &'static str,
+    column: &'static str,
+    /// Only where the table exists (a plugin's table).
+    optional: bool,
+    count: &'static str,
+    examples: &'static str,
+    update: &'static str,
+}
+
+/// Every stored text, besides item fields, that can hold a link.
+const TARGETS: &[Target] = &[
+    Target {
+        table: "comment",
+        column: "body",
+        optional: false,
+        count: "SELECT COUNT(*) FROM comment WHERE body ~* $1",
+        examples: "SELECT substring(body FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM comment WHERE body ~* $1 ORDER BY id LIMIT 10",
+        update: "UPDATE comment SET body = regexp_replace(body, $1, $2, 'gi') WHERE body ~* $1",
+    },
+    Target {
+        table: "menu_link",
+        column: "path",
+        optional: false,
+        count: "SELECT COUNT(*) FROM menu_link WHERE path ~* $1",
+        examples: "SELECT substring(path FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM menu_link WHERE path ~* $1 ORDER BY id LIMIT 10",
+        update: "UPDATE menu_link SET path = regexp_replace(path, $1, $2, 'gi') WHERE path ~* $1",
+    },
+    Target {
+        table: "tile",
+        column: "config",
+        optional: false,
+        count: "SELECT COUNT(*) FROM tile WHERE config::text ~* $1",
+        examples: "SELECT substring(config::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM tile WHERE config::text ~* $1 ORDER BY id LIMIT 10",
+        update: "UPDATE tile SET config = regexp_replace(config::text, $1, $2, 'gi')::jsonb WHERE config::text ~* $1",
+    },
+    Target {
+        table: "site_config",
+        column: "value",
+        optional: false,
+        count: "SELECT COUNT(*) FROM site_config WHERE value::text ~* $1",
+        examples: "SELECT substring(value::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM site_config WHERE value::text ~* $1 ORDER BY key LIMIT 10",
+        update: "UPDATE site_config SET value = regexp_replace(value::text, $1, $2, 'gi')::jsonb WHERE value::text ~* $1",
+    },
+    Target {
+        table: "redirect",
+        column: "destination",
+        optional: true,
+        count: "SELECT COUNT(*) FROM redirect WHERE destination ~* $1",
+        examples: "SELECT substring(destination FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM redirect WHERE destination ~* $1 ORDER BY id LIMIT 10",
+        update: "UPDATE redirect SET destination = regexp_replace(destination, $1, $2, 'gi') WHERE destination ~* $1",
+    },
+];
+
+/// Items are rewritten as a new revision, so they have their own queries.
+const ITEM_COUNT: &str = "SELECT COUNT(*) FROM item WHERE fields::text ~* $1";
+const ITEM_EXAMPLES: &str = "SELECT substring(fields::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM item WHERE fields::text ~* $1 ORDER BY id LIMIT 10";
+const ITEM_IDS: &str = "SELECT id FROM item WHERE fields::text ~* $1 ORDER BY id";
+const ITEM_REVISION: &str = "INSERT INTO item_revision \
+     (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days) \
+     SELECT $3, i.id, COALESCE(r.author_id, i.author_id), i.title, i.status, \
+            regexp_replace(i.fields::text, $1, $2, 'gi')::jsonb, $4, $5, r.moderation_state, i.tenant_id, i.retention_days \
+     FROM item i LEFT JOIN item_revision r ON r.id = i.current_revision_id WHERE i.id = $6";
+const ITEM_UPDATE: &str = "UPDATE item SET fields = regexp_replace(fields::text, $1, $2, 'gi')::jsonb, \
+     current_revision_id = $3, changed = $4 WHERE id = $5";
+
+/// What one table and column holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetReport {
+    /// The table.
+    pub table: &'static str,
+    /// The column.
+    pub column: &'static str,
+    /// Rows containing the old origin.
+    pub rows: usize,
+    /// Up to [`MAX_EXAMPLES`] snippets around a match.
+    pub examples: Vec<String>,
+}
+
+/// The survey of a move, and whether it was applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewriteReport {
+    /// The old origin, as given.
+    pub from: String,
+    /// The new origin, as given.
+    pub to: String,
+    /// Whether the rows were rewritten.
+    pub applied: bool,
+    /// One entry per table and column, counted before any rewrite.
+    pub targets: Vec<TargetReport>,
+}
+
+impl RewriteReport {
+    /// Rows containing the old origin, all targets.
+    pub fn total_rows(&self) -> usize {
+        self.targets.iter().map(|t| t.rows).sum()
+    }
+
+    /// The report as the command prints it.
+    pub fn render(&self) -> String {
+        let mut out = format!("Links to {} (http:// and https://) -> {}\n", self.from, self.to);
+        for t in &self.targets {
+            out.push_str(&format!("{}.{}: {} rows\n", t.table, t.column, t.rows));
+            for e in &t.examples {
+                out.push_str(&format!("    ...{}...\n", e.replace('\n', " ")));
+            }
+        }
+        if self.applied {
+            out.push_str(&format!("Rewrote {} rows.\n", self.total_rows()));
+        } else {
+            out.push_str(&format!(
+                "{} rows would change. Nothing was changed; add --apply to rewrite them.\n",
+                self.total_rows()
+            ));
+        }
+        out
+    }
+}
+
+/// An origin as `scheme://host[:port]`, no path.
+///
+/// # Errors
+///
+/// Anything that is not an `http://` or `https://` origin.
+pub fn parse_origin(raw: &str) -> Result<String> {
+    let url = url::Url::parse(raw.trim()).with_context(|| format!("'{raw}' is not a URL"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("'{raw}' must start with http:// or https://");
+    }
+    if url.host_str().is_none()
+        || !matches!(url.path(), "" | "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("'{raw}' must be an origin: scheme and host only, no path");
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+fn regex_escape(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if !c.is_ascii_alphanumeric() {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The Postgres pattern for the old origin: either scheme, the host, and a
+/// host boundary (no more host characters, no `.label`, no port unless the
+/// origin names one).
+pub fn pattern_for(from: &str) -> Result<String> {
+    let origin = parse_origin(from)?;
+    let rest = origin
+        .split_once("://")
+        .map(|(_, r)| r)
+        .context("origin has no scheme")?;
+    let boundary = if rest.contains(':') {
+        "(?![A-Za-z0-9_-]|\\.[A-Za-z0-9-])"
+    } else {
+        "(?![A-Za-z0-9_-]|\\.[A-Za-z0-9-]|:[0-9])"
+    };
+    Ok(format!("https?://{}{}", regex_escape(rest), boundary))
+}
+
+/// The replacement text for `to`, escaped for `regexp_replace`.
+fn replacement_for(to: &str) -> Result<String> {
+    Ok(parse_origin(to)?.replace('\\', "\\\\").replace('&', "\\&"))
+}
+
+/// The log message of an item's revision.
+pub fn log_message(from: &str, to: &str) -> String {
+    format!("Domain move: {from} to {to}")
+}
+
+/// Count, and with `apply` rewrite, the links to `from` stored in content.
+///
+/// One transaction: a dry run is read only; an apply commits all or nothing.
+///
+/// # Errors
+///
+/// A bad origin, both origins equal, or a database error (nothing is changed).
+pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<RewriteReport> {
+    let from = parse_origin(from)?;
+    let to = parse_origin(to)?;
+    if from.eq_ignore_ascii_case(&to) {
+        bail!("--from and --to are the same origin; nothing to rewrite");
+    }
+    let pattern = pattern_for(&from)?;
+    let replacement = replacement_for(&to)?;
+
+    let mut tx = pool.begin().await.context("failed to start the rewrite")?;
+    if !apply {
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .context("failed to start a read only transaction")?;
+    }
+    let mut targets = Vec::new();
+
+    let rows: i64 = sqlx::query_scalar(ITEM_COUNT).bind(&pattern).fetch_one(&mut *tx).await?;
+    let examples: Vec<Option<String>> = sqlx::query_scalar(ITEM_EXAMPLES)
+        .bind(&pattern)
+        .fetch_all(&mut *tx)
+        .await?;
+    targets.push(TargetReport {
+        table: "item",
+        column: "fields (new revision)",
+        rows: usize::try_from(rows).unwrap_or(0),
+        examples: examples.into_iter().flatten().collect(),
+    });
+
+    for t in TARGETS {
+        if t.optional {
+            let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+                .bind(t.table)
+                .fetch_one(&mut *tx)
+                .await?;
+            if exists.is_none() {
+                continue;
+            }
+        }
+        let rows: i64 = sqlx::query_scalar(t.count)
+            .bind(&pattern)
+            .fetch_one(&mut *tx)
+            .await
+            .with_context(|| format!("failed to count {}.{}", t.table, t.column))?;
+        let examples: Vec<Option<String>> = sqlx::query_scalar(t.examples)
+            .bind(&pattern)
+            .fetch_all(&mut *tx)
+            .await?;
+        targets.push(TargetReport {
+            table: t.table,
+            column: t.column,
+            rows: usize::try_from(rows).unwrap_or(0),
+            examples: examples.into_iter().flatten().take(MAX_EXAMPLES).collect(),
+        });
+    }
+
+    if apply {
+        let log = log_message(&from, &to);
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        )
+        .unwrap_or(0);
+        let ids: Vec<Uuid> = sqlx::query_scalar(ITEM_IDS).bind(&pattern).fetch_all(&mut *tx).await?;
+        for id in ids {
+            let revision = Uuid::now_v7();
+            sqlx::query(ITEM_REVISION)
+                .bind(&pattern)
+                .bind(&replacement)
+                .bind(revision)
+                .bind(now)
+                .bind(&log)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("failed to add a revision to item {id}"))?;
+            sqlx::query(ITEM_UPDATE)
+                .bind(&pattern)
+                .bind(&replacement)
+                .bind(revision)
+                .bind(now)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for t in TARGETS {
+            if !targets.iter().any(|r| r.table == t.table) {
+                continue;
+            }
+            sqlx::query(t.update)
+                .bind(&pattern)
+                .bind(&replacement)
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("failed to rewrite {}.{}", t.table, t.column))?;
+        }
+        tx.commit().await.context("failed to commit the rewrite")?;
+    } else {
+        tx.rollback().await.ok();
+    }
+
+    Ok(RewriteReport {
+        from,
+        to,
+        applied: apply,
+        targets,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // tests
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origins_are_validated() {
+        assert_eq!(parse_origin("https://Old.Example/").unwrap(), "https://old.example");
+        assert_eq!(parse_origin("http://a.test:8080").unwrap(), "http://a.test:8080");
+        assert!(parse_origin("old.example").is_err());
+        assert!(parse_origin("https://old.example/blog").is_err());
+        assert!(parse_origin("ftp://old.example").is_err());
+    }
+
+    #[test]
+    fn pattern_names_both_schemes_and_a_boundary() {
+        let p = pattern_for("https://old.example").unwrap();
+        assert!(p.starts_with("https?://old\\.example"), "{p}");
+        assert!(p.contains(":[0-9]"), "{p}");
+        let with_port = pattern_for("https://old.example:8443").unwrap();
+        assert!(!with_port.contains(":[0-9]"), "{with_port}");
+    }
+}
