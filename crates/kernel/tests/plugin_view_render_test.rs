@@ -75,15 +75,14 @@ fn serial<F: std::future::Future<Output = ()>>(body: F) {
         if ids.is_empty() {
             return;
         }
-        trovato_test_utils::env::load_dotenv();
-        if let Ok(url) = std::env::var("DATABASE_URL")
-            && let Ok(pool) = PgPool::connect(&url).await
-        {
-            let _ = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
-                .bind(&ids)
-                .execute(&pool)
-                .await;
-        }
+        let pool = PgPool::connect(&database_url())
+            .await
+            .expect("connect to remove the seeded items");
+        sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+            .bind(&ids)
+            .execute(&pool)
+            .await
+            .expect("remove the seeded items");
     });
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
@@ -123,11 +122,17 @@ fn dispatcher() -> Arc<TapDispatcher> {
         .clone()
 }
 
-async fn fresh_pool() -> PgPool {
+/// The database the tests and their cleanup both use.
+fn database_url() -> String {
     trovato_test_utils::env::load_dotenv();
-    let url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:5432/trovato".to_string());
-    let pool = PgPool::connect(&url).await.expect("connect test DB");
+    std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:5432/trovato".to_string())
+}
+
+async fn fresh_pool() -> PgPool {
+    let pool = PgPool::connect(&database_url())
+        .await
+        .expect("connect test DB");
     trovato_kernel::db::run_migrations(&pool)
         .await
         .expect("run kernel migrations");

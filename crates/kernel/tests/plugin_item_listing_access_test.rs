@@ -7,7 +7,7 @@
 //! `ItemService::check_access` denies them. Both now pass what they found
 //! through the `visible-items` host call before they show or count it.
 //!
-//! The fixture is a series of four blog posts and a book of five pages (a
+//! The fixture is a series of five blog posts and a book of six pages (a
 //! root, a public page, a page in a private group with a public child, an
 //! unpublished page, a page on an Internal stage). Four viewers (an
 //! outsider, a member of the group, an editor who bypasses group rules and
@@ -468,11 +468,17 @@ fn series_and_book_listings_show_a_viewer_only_what_check_access_allows() {
                 .collect();
             for (pos, id) in expected.iter().enumerate() {
                 let (status, html) = get(app, &viewer.cookies, &format!("/item/{id}")).await;
-                if status != StatusCode::OK {
+                if *id == series[3] {
                     // Allowed but not on the page the request reads (the
                     // Internal stage): nothing to render here.
                     continue;
                 }
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{} reads the part {id}",
+                    viewer.name
+                );
                 let nav = between(&html, "<nav class=\"series-nav\"", "</nav>").unwrap_or("");
                 if expected.len() < 2 {
                     if !nav.is_empty() {
@@ -488,6 +494,18 @@ fn series_and_book_listings_show_a_viewer_only_what_check_access_allows() {
                     ));
                 }
                 let links = linked_ids(nav);
+                // Exactly the neighbours the viewer may open are linked.
+                let neighbours: BTreeSet<Uuid> = [pos.checked_sub(1), Some(pos + 1)]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|at| expected.get(at).copied())
+                    .collect();
+                if links != neighbours {
+                    failures.push(format!(
+                        "{} on {id}: nav links {links:?}, expected {neighbours:?}",
+                        viewer.name
+                    ));
+                }
                 for hidden in series.iter().filter(|s| !expected.contains(s)) {
                     if links.contains(hidden) {
                         failures.push(format!("{} is linked a hidden part {hidden}", viewer.name));

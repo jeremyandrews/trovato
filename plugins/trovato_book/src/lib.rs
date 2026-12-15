@@ -337,6 +337,12 @@ fn book_remove_confirm(request: &ApiRequest) -> ApiResponse {
     let Some(page) = load_page(&item_id).filter(|page| &page.book_id == book_id) else {
         return ApiResponse::error(404, "that item is not a page in this book");
     };
+    // The screen shows the page's title and link, so it answers as a missing page
+    // when the viewer may not open the page or the book's root.
+    let shown = visible_set(&[page.item_id.clone(), book_id.clone()]);
+    if !shown.contains(&page.item_id) || !shown.contains(book_id) {
+        return ApiResponse::error(404, "that item is not a page in this book");
+    }
 
     let consequence = if page.parent_item_id.is_none() {
         "It is the book's root page, so the whole book is removed."
@@ -423,7 +429,7 @@ fn form_errors(form_id: &str, values: &serde_json::Value) -> Vec<(&'static str, 
                     // The whole reason placement is validated here rather than
                     // by a constraint: a self-referential foreign key permits a
                     // cycle, and a cyclic book is one that cannot be read.
-                    Some(_) if would_cycle(&load_book(&book_id), &item_id, &parent) => {
+                    Some(_) if would_cycle(&load_book_all(&book_id), &item_id, &parent) => {
                         errors.push((
                             "parent_item_id",
                             "A page cannot be placed under itself or under one of its own \
@@ -858,8 +864,10 @@ fn load_page(item_id: &str) -> Option<Page> {
     }
 }
 
-/// Every page row of one book, whatever the viewer may open. Only
-/// [`load_book`] reads it, and it filters before anything is shown.
+/// Every page row of one book, whatever the viewer may open. [`load_book`]
+/// filters it before anything is shown; the placement check reads it whole so
+/// a page hidden from the viewer still counts as a descendant when it looks
+/// for a cycle, and it never reaches the viewer.
 fn load_book_all(book_id: &str) -> Vec<Page> {
     match raw_rows(
         "SELECT bp.item_id, bp.book_id, bp.parent_item_id, bp.weight, i.title \
@@ -892,8 +900,8 @@ fn visible_set(ids: &[String]) -> HashSet<String> {
             Ok(found) => seen.extend(found),
             Err(code) => {
                 host::log(
-                    PLUGIN_NAME,
                     "error",
+                    PLUGIN_NAME,
                     &format!("access filter failed: {code}"),
                 );
                 return HashSet::new();
@@ -951,74 +959,90 @@ fn load_book(book_id: &str) -> Vec<Page> {
 
 /// Every book the viewer may open, with the count of its pages they may open.
 fn load_books() -> Vec<BookSummary> {
-    // One row per page, with the book root's title. Counting happens here,
-    // after the access filter, not in SQL.
-    let rows = match raw_rows(
-        "SELECT bp.book_id, bp.item_id, i.title \
+    // One row per book: its root's title and its page ids. A row per page would
+    // overrun the raw read's output buffer on a large site. Counting happens
+    // here, after the access filter, not in SQL.
+    let books_pages: Vec<(String, String, Vec<String>)> = match raw_rows(
+        "SELECT bp.book_id::text AS book_id, i.title, \
+                json_agg(bp.item_id::text) AS pages \
          FROM book_page bp JOIN item i ON i.id = bp.book_id \
-         ORDER BY i.title",
+         GROUP BY bp.book_id, i.title ORDER BY i.title, bp.book_id",
         &[],
     ) {
-        Some(rows) => rows,
-        None => {
-            let mut rows: Vec<serde_json::Value> = select(
-                serde_json::json!({"table": "book_page", "columns": ["book_id", "item_id"]}),
-            )
-            .into_iter()
+        Some(rows) => rows
+            .iter()
             .filter_map(|row| {
-                let title = item_title(row.get("book_id")?.as_str()?)?;
-                let mut row = row;
-                row.as_object_mut()?
-                    .insert("title".to_string(), serde_json::json!(title));
-                Some(row)
+                let pages = row
+                    .get("pages")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                Some((
+                    row.get("book_id")?.as_str()?.to_string(),
+                    row.get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("(untitled)")
+                        .to_string(),
+                    pages,
+                ))
             })
-            .collect();
-            rows.sort_by(|a, b| a["title"].as_str().cmp(&b["title"].as_str()));
+            .collect(),
+        None => {
+            // Group first, so a root's title is read once per book, not once
+            // per page.
+            let mut order: Vec<String> = Vec::new();
+            let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+            for row in
+                select(serde_json::json!({"table": "book_page", "columns": ["book_id", "item_id"]}))
+            {
+                let (Some(book), Some(page)) = (
+                    row.get("book_id").and_then(|v| v.as_str()),
+                    row.get("item_id").and_then(|v| v.as_str()),
+                ) else {
+                    continue;
+                };
+                grouped
+                    .entry(book.to_string())
+                    .or_insert_with(|| {
+                        order.push(book.to_string());
+                        Vec::new()
+                    })
+                    .push(page.to_string());
+            }
+            let mut rows: Vec<(String, String, Vec<String>)> = order
+                .into_iter()
+                .filter_map(|book| {
+                    let title = item_title(&book)?;
+                    let pages = grouped.remove(&book)?;
+                    Some((book, title, pages))
+                })
+                .collect();
+            rows.sort_by(|a, b| a.1.cmp(&b.1));
             rows
         }
     };
+
     let mut ids: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
-    for row in &rows {
-        for key in ["book_id", "item_id"] {
-            if let Some(id) = row.get(key).and_then(|v| v.as_str())
-                && seen.insert(id.to_string())
-            {
-                ids.push(id.to_string());
+    for (book, _, pages) in &books_pages {
+        for id in std::iter::once(book).chain(pages) {
+            if seen.insert(id.clone()) {
+                ids.push(id.clone());
             }
         }
     }
     let visible = visible_set(&ids);
 
-    let mut books: Vec<BookSummary> = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
-    for row in &rows {
-        let (Some(book), Some(page)) = (
-            row.get("book_id").and_then(|v| v.as_str()),
-            row.get("item_id").and_then(|v| v.as_str()),
-        ) else {
-            continue;
-        };
-        if !visible.contains(book) {
-            continue;
-        }
-        let at = *index.entry(book.to_string()).or_insert_with(|| {
-            books.push(BookSummary {
-                book_id: book.to_string(),
-                title: row
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("(untitled)")
-                    .to_string(),
-                pages: 0,
-            });
-            books.len() - 1
-        });
-        if visible.contains(page) {
-            books[at].pages += 1;
-        }
-    }
-    books
+    books_pages
+        .into_iter()
+        .filter(|(book, _, _)| visible.contains(book))
+        .map(|(book_id, title, pages)| BookSummary {
+            book_id,
+            title,
+            pages: pages.iter().filter(|p| visible.contains(*p)).count(),
+        })
+        .collect()
 }
 
 /// Whether an item exists. A page has to be an item; a typo should say so rather
