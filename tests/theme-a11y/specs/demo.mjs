@@ -51,10 +51,12 @@ export const palettes = process.env.THEME_PALETTES?.split(',') ??
 if (palettes.length === 0) throw new Error(`no palettes for ${theme}: set THEME_PALETTES`);
 export const fontBudget =
   1000 * Number(inherited((text) => value(table(text, ''), 'font_budget_kb')) ?? 120);
-export const firstWebFont = inherited((text) => table(text, 'options').match(/^fonts = \[(.*)\]/m)?.[1])
-  ?.match(/"([a-z0-9-]+)"/g)
-  .map((f) => f.slice(1, -1))
-  .find((f) => !f.startsWith('system-'));
+// The fonts the theme offers, and the first that is a web font.
+export const fonts =
+  inherited((text) => table(text, 'options').match(/^fonts = \[(.*)\]/m)?.[1])
+    ?.match(/"([a-z0-9-]+)"/g)
+    .map((f) => f.slice(1, -1)) ?? [];
+export const firstWebFont = fonts.find((f) => !f.startsWith('system-'));
 // Whether the theme's default faces are web fonts (the kernel's are the
 // system sans).
 export const defaultsLoadFonts = ['font_heading', 'font_body']
@@ -127,18 +129,23 @@ export function eachView(check, name, { settings = {}, sizes = jobSizes, list = 
               await tab.emulateMedia({ colorScheme: scheme });
               await tab.setViewportSize(size);
               await open(tab, address, shows);
-              let passed = false;
-              try {
-                await check(tab, view);
-                passed = true;
-              } finally {
-                record('checks.jsonl', { ...view, passed });
-              }
+              await recorded(view, () => check(tab, view));
             });
           }
         }
       }
     });
+  }
+}
+
+// Runs `check`, keeping `row` and whether it passed in checks.jsonl.
+export async function recorded(row, check) {
+  let passed = false;
+  try {
+    await check();
+    passed = true;
+  } finally {
+    record('checks.jsonl', { ...row, passed });
   }
 }
 
@@ -199,6 +206,11 @@ async function sheet(host) {
   const found = html.match(/\/_theme\/[0-9a-f]{64}\.css/)?.[0];
   if (!found) throw new Error(`${host} links no blog stylesheet`);
   return found;
+}
+
+// A screenshot kept with the run's results, named for the theme and `name`.
+export function shoot(page, name, options = {}) {
+  return page.screenshot({ path: join(results, 'screenshots', `${theme}-${name}.png`), ...options });
 }
 
 export function record(file, row) {

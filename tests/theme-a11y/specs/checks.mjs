@@ -1,7 +1,9 @@
-// The checks more than one spec runs: reflow, text spacing and focus. Each
+// The checks more than one spec runs: axe, reflow, text spacing and focus. Each
 // takes an opened page and fails its test on what it finds.
 import { expect } from '@playwright/test';
+import AxeBuilder from '@axe-core/playwright';
 import { PNG } from 'pngjs';
+import { record } from './demo.mjs';
 
 // What every check measures in the page: whether a box is clipped to a pixel
 // (visually hidden), a name for an element (numbered, so two alike stay
@@ -16,13 +18,22 @@ export async function helpers(page) {
       tiny: (box) => box.width <= 1 || box.height <= 1,
       name(el) {
         if (!numbers.has(el)) numbers.set(el, (counted += 1));
-        const label = (el.textContent || el.getAttribute('name') || '').trim().slice(0, 30);
+        const label = (el.textContent || el.getAttribute('name') || '').replace(/\s+/g, ' ').trim().slice(0, 30);
         return `${el.tagName.toLowerCase()}${[...el.classList].map((c) => `.${c}`).join('')} "${label}" #${numbers.get(el)}`;
       },
       inSentence: (el) =>
         getComputedStyle(el).display === 'inline' && block(el).textContent.trim() !== el.textContent.trim(),
     };
   });
+}
+
+const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
+// The violations axe finds on the opened page, its incomplete results kept
+// in axe.jsonl beside `view`.
+export async function axeViolations(page, view) {
+  const axe = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+  record('axe.jsonl', { ...view, violations: axe.violations.length, incomplete: axe.incomplete.map((r) => r.id) });
+  return axe.violations.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.target.join(' ')) }));
 }
 
 // WCAG 1.4.10: the page never scrolls sideways, and no box sits past either

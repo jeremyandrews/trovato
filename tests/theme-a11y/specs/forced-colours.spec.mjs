@@ -4,11 +4,19 @@
 // the system's own; one with no class of the theme's must be one of those.
 import { expect } from '@playwright/test';
 import { focusVisible, helpers } from './checks.mjs';
-import { eachView } from './demo.mjs';
+import { eachView, palettes, shoot } from './demo.mjs';
 
-eachView(async (page) => {
+eachView(async (page, view) => {
   await page.emulateMedia({ forcedColors: 'active' });
   await focusVisible(page);
+  // For the contact sheet: a link and then a button focused by the keyboard.
+  if (view.page === 'login' && view.width === 1440 && view.palette === palettes[0]) {
+    await page.focus('#remember_me');
+    for (const control of ['link', 'button']) {
+      await page.keyboard.press('Tab');
+      await shoot(page, `forced-colours-${view.scheme}-${control}`);
+    }
+  }
   await helpers(page);
   const { edgeless, drawn } = await page.evaluate(() => {
     const { tiny, name } = window.a11y;

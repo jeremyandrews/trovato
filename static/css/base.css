@@ -318,10 +318,39 @@ a {
     font-size: 1.1rem;
 }
 
-/* Focus indicators for keyboard navigation */
+/* Focus indicators for keyboard navigation: 3px, since a 2px ring round a
+   rounded button covers less than the button's own 2px perimeter. The
+   margin keeps the whole ring on screen when Tab scrolls to a control. */
 :focus-visible {
-    outline: 2px solid var(--primary);
+    outline: 3px solid var(--primary);
     outline-offset: 2px;
+    scroll-margin-block: 1rem;
+}
+
+/* A disabled control says so by more than its colour. The browser draws a
+   native checkbox or radio disabled itself. */
+:is(button, input:not([type="checkbox"], [type="radio"]), select, textarea):disabled {
+    outline: 0.0625rem dashed currentColor;
+    outline-offset: -0.25rem;
+}
+
+/* Forced colours drop every fill, so a button needs an edge of its own;
+   important, since every component sheet sets its own border. */
+@media (forced-colors: active) {
+    button {
+        border: 0.0625rem solid ButtonText !important;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+        animation-duration: 0.01s !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01s !important;
+        scroll-behavior: auto !important;
+    }
 }
 
 /* Visually hidden but accessible to screen readers. `.sr-only` is the
@@ -720,6 +749,8 @@ a {
 }
 
 .login-form__forgot {
+    display: inline-block;
+    min-block-size: 1.5rem;
     color: var(--primary);
     font-weight: 500;
     font-size: 0.8125rem;

@@ -77,6 +77,8 @@ a {
 }
 
 .site-branding__name {
+    display: inline-block;
+    min-block-size: 1.5rem;
     color: var(--text);
     font-weight: 600;
     text-decoration: none;
