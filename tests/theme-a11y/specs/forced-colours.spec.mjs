@@ -3,7 +3,7 @@
 // checkbox or radio the browser draws itself (`appearance: auto`) keeps
 // the system's own; one with no class of the theme's must be one of those.
 import { expect } from '@playwright/test';
-import { focusVisible, helpers } from './checks.mjs';
+import { focusVisible } from './checks.mjs';
 import { eachView, palettes, shoot } from './demo.mjs';
 
 eachView(async (page, view) => {
@@ -17,26 +17,15 @@ eachView(async (page, view) => {
       await shoot(page, `forced-colours-${view.scheme}-${control}`);
     }
   }
-  await helpers(page);
   const { edgeless, drawn } = await page.evaluate(() => {
-    const { tiny, name } = window.a11y;
+    const { name, drawn: drawnIn, native, edges } = window.a11y;
     const controls = [...document.querySelectorAll('button, input, select, textarea')].filter((el) =>
       el.checkVisibility(),
     );
-    const native = (el) => ['checkbox', 'radio'].includes(el.type) && getComputedStyle(el).appearance === 'auto';
-    const edged = (el) => {
-      const style = getComputedStyle(el);
-      const line = (width, kind) => parseFloat(width) >= 1 && !['none', 'hidden'].includes(kind);
-      return (
-        ['Top', 'Right', 'Bottom', 'Left'].every((side) => line(style[`border${side}Width`], style[`border${side}Style`])) ||
-        line(style.outlineWidth, style.outlineStyle)
-      );
-    };
+    const wide = (edge) => parseFloat(edge) >= 1;
+    const edged = (el) => edges(el).slice(0, 4).every(wide) || wide(edges(el)[4]);
     return {
-      edgeless: controls
-        .filter((el) => !native(el))
-        .filter((el) => !edged(tiny(el.getBoundingClientRect()) && el.labels?.[0] ? el.labels[0] : el))
-        .map(name),
+      edgeless: controls.filter((el) => !native(el) && !edged(drawnIn(el))).map(name),
       drawn: controls
         .filter((el) => ['checkbox', 'radio'].includes(el.type) && !el.classList.length && !native(el))
         .map(name),

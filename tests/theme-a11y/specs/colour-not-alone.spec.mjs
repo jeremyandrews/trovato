@@ -14,30 +14,30 @@ import { eachView, palettes, shoot } from './demo.mjs';
 async function expectMarked(page) {
   await helpers(page);
   const { plainLinks, unmarked } = await page.evaluate(() => {
-    const { name, inSentence } = window.a11y;
+    const { name, inSentence, native, edges } = window.a11y;
     // A focused control would lose its focus ring when disabled.
     document.activeElement?.blur();
     const look = (el, { words = true } = {}) => {
       const style = getComputedStyle(el);
-      const line = (width, kind) => (parseFloat(width) > 0 && !['none', 'hidden'].includes(kind) ? `${width} ${kind}` : 'none');
       const content = (pseudo) => getComputedStyle(el, pseudo).content.replace(/^normal$/, 'none');
       return JSON.stringify([
         style.fontWeight,
         style.textDecorationLine,
-        ['Top', 'Right', 'Bottom', 'Left'].map((side) => line(style[`border${side}Width`], style[`border${side}Style`])),
-        line(style.outlineWidth, style.outlineStyle),
+        edges(el),
         content('::before'),
         content('::after'),
         el.querySelectorAll('svg, img').length,
         words && el.innerText,
       ]);
     };
-    // Whether `el` looks different with `toggle(el, true)` than without.
-    const changes = (el, toggle) => {
+    // Whether `el` looks different with `set(el, true)` than with
+    // `set(el, false)`; it is left as it `was`.
+    const changes = (el, set, was) => {
+      set(el, false);
       const plain = look(el);
-      toggle(el, true);
+      set(el, true);
       const marked = look(el);
-      toggle(el, false);
+      set(el, was);
       return plain !== marked;
     };
     const unmarked = [];
@@ -50,14 +50,13 @@ async function expectMarked(page) {
     }
     for (const attribute of ['aria-selected', 'aria-pressed', 'aria-invalid']) {
       for (const el of document.querySelectorAll(`[${attribute}="true"]`)) {
-        if (!changes(el, (it, on) => it.setAttribute(attribute, String(on)))) unmarked.push(`${name(el)}: ${attribute}`);
+        if (!changes(el, (it, on) => it.setAttribute(attribute, String(on)), true)) unmarked.push(`${name(el)}: ${attribute}`);
       }
     }
     // The browser draws a native checkbox or radio, disabled or not.
-    const native = (el) => ['checkbox', 'radio'].includes(el.type) && getComputedStyle(el).appearance === 'auto';
     for (const control of document.querySelectorAll('button, input:not([type="hidden"]), select, textarea')) {
       if (!control.checkVisibility() || control.disabled || native(control)) continue;
-      if (!changes(control, (it, on) => (it.disabled = on))) unmarked.push(`${name(control)}: disabled`);
+      if (!changes(control, (it, on) => (it.disabled = on), false)) unmarked.push(`${name(control)}: disabled`);
     }
     const plainLinks = [...document.querySelectorAll('a[href]')]
       .filter((a) => a.checkVisibility() && inSentence(a) && !getComputedStyle(a).textDecorationLine.includes('underline'))

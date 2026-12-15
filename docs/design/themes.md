@@ -3174,9 +3174,9 @@ mode and width.
   font (as heading and body), scheme and palette, and accents `#ff0000`,
   `#80ff00`, `#00ffff` and `#8000ff`, a quarter of the wheel apart. On the
   front page, the thread, a listing (search) and login: axe at 1440, then
-  reflow and text spacing at 320 by 256. It reads the options from the
-  theme's manifest, so a later theme's part adds its shard and gets the
-  sweep with it.
+  reflow and text spacing at 320 by 256. The fonts and palettes come from
+  the theme's manifest, the other values are every one the settings schema
+  allows, so a later theme's part adds its shard and gets the sweep with it.
 - **Screenshots** for the contact sheet, kept with the job's results: the
   login page in forced colours with a link and then a button focused, the
   thread under deuteranopia (CDP `Emulation.setEmulatedVisionDeficiency`,

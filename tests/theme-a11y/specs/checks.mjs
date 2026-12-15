@@ -7,8 +7,10 @@ import { record } from './demo.mjs';
 
 // What every check measures in the page: whether a box is clipped to a pixel
 // (visually hidden), a name for an element (numbered, so two alike stay
-// apart), and whether a link sits inline in running text (a block that holds
-// more text than the link).
+// apart), whether a link sits inline in running text (a block that holds
+// more text than the link), the box a control is drawn in (its label, when
+// it is clipped to a pixel), whether the browser draws it (a native checkbox
+// or radio), and its four borders and outline as drawn.
 export async function helpers(page) {
   await page.evaluate(() => {
     const numbers = new WeakMap();
@@ -23,6 +25,16 @@ export async function helpers(page) {
       },
       inSentence: (el) =>
         getComputedStyle(el).display === 'inline' && block(el).textContent.trim() !== el.textContent.trim(),
+      drawn: (el) => (window.a11y.tiny(el.getBoundingClientRect()) && el.labels?.[0]) || el,
+      native: (el) => ['checkbox', 'radio'].includes(el.type) && getComputedStyle(el).appearance === 'auto',
+      edges(el) {
+        const style = getComputedStyle(el);
+        const line = (width, kind) => (parseFloat(width) > 0 && !['none', 'hidden'].includes(kind) ? `${width} ${kind}` : 'none');
+        return [
+          ...['Top', 'Right', 'Bottom', 'Left'].map((side) => line(style[`border${side}Width`], style[`border${side}Style`])),
+          line(style.outlineWidth, style.outlineStyle),
+        ];
+      },
     };
   });
 }
@@ -153,13 +165,13 @@ export async function focusVisible(page) {
 // its focus there, and clicking its label works it, so the label is its
 // target.
 function focusedStop() {
-  const { tiny, name, inSentence } = window.a11y;
+  const { tiny, name, inSentence, drawn: drawnIn } = window.a11y;
   const el = document.activeElement;
   window.focusWalk ??= [];
   if (!el || el === document.body || window.focusWalk.includes(el)) return null;
   window.focusWalk.push(el);
   const label = el.labels?.[0];
-  const drawn = tiny(el.getBoundingClientRect()) && label ? label : el;
+  const drawn = drawnIn(el);
   const rects = [...drawn.getClientRects()]
     .filter((r) => !tiny(r))
     .map(({ x, y, width, height }) => ({ x, y, width, height }));
