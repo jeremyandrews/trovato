@@ -120,7 +120,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `trovato cache`: `clear`
   - `trovato config`: `export`, `import`
   - `trovato doc`: `convert`
-  - `trovato domain`: `check`
+  - `trovato domain`: `check`, `rewrite-links`
   - `trovato drupal`: `extract`
   - `trovato export`: `books`, `groups`, `users`
   - `trovato files`: `migrate-to-s3`

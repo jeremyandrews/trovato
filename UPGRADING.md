@@ -96,7 +96,7 @@ accepts migrations it does not know unless one is marked incompatible.
 When the newer release is fixed, upgrade again. Its migrations are already
 applied, so `trovato migrate` finds nothing to do.
 
-## v0.107.0 — 2026-12-15
+## v0.107.0 — 2026-12-16
 
 ### Three migrations end rollback by image
 
@@ -1167,6 +1167,17 @@ manifests now.
 found with `query-raw` should pass the ids through `host::visible_items(&ids,
 "view")` first; see [plugin-capabilities.md](docs/plugin-capabilities.md#raw_sql).
 Nothing is needed for an operator.
+
+### Moving to a new domain: `SITE_URL_ALIASES` and `trovato domain rewrite-links`
+
+Nothing changes unless you set `SITE_URL_ALIASES`, which is empty by default, so
+no request is redirected. If you move a site to a new domain, set it to the old
+host name; the old host then answers `301` to the new one (health probes, ACME
+challenges and `/.well-known/webauthn` excepted). Startup refuses an alias that
+is the `SITE_URL` host. Stored links, and the sender address (`SMTP_FROM_EMAIL`
+and `site_mail`), are moved by hand: see
+[changing the domain](docs/operations/changing-domain.md). To find out whether
+this concerns you: whether `SITE_URL` is changing.
 
 ## v0.106.0 — 2026-12-06
 

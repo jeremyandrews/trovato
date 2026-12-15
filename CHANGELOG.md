@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.107.0 — 2026-12-15
+## v0.107.0 — 2026-12-16
 
 Trovato is at 0.107.0 and the plugin API is `(0, 107)`. The kernel accepts any
 plugin API with the same major and a minor no newer than its own, and refuses
@@ -1581,6 +1581,8 @@ required Attribution check refuses a pull request whose title, body or commits
 carry them (and audits each push to `main`), and squash merges take the pull
 request's title and body. What counts is `.config/attribution-patterns.txt`,
 read by `scripts/attribution-check.sh`.
+
+After a domain move, hosts listed in `SITE_URL_ALIASES` answer a permanent redirect to the same path on `SITE_URL` (health probes, ACME challenges and the WebAuthn document excepted), and `trovato domain rewrite-links` rewrites stored links to the old origin; see `docs/operations/changing-domain.md`.
 
 ## v0.106.0 — 2026-12-06
 

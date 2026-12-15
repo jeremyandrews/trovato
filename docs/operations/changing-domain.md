@@ -66,4 +66,114 @@ survive a change of domain: feed readers do not announce every post again.
 
 ## Old domain redirect and stored links
 
-Coming in B392.
+The kernel builds every absolute URL from `SITE_URL`, never from the request's
+`Host`, and answers on any host. Without more, the old domain keeps serving a
+full copy of the site after a move: search ranking splits, and users stay on
+the old address. `SITE_URL_ALIASES` fixes that; `trovato domain rewrite-links`
+fixes the links editors pasted into content. The runbook below is the whole
+move, in order.
+
+### Runbook
+
+1. **Check.** `trovato domain check --site-url https://new.example.org` (and the
+   passkey variants above). It also prints whether the old host is in
+   `SITE_URL_ALIASES` and a dry run of the stored link counts.
+2. **DNS and certificate.** Point the new host at the site and get a certificate
+   for it. Keep the old host's DNS and certificate: a browser must be able to
+   reach the old host over TLS to receive the redirect. If you renew with HTTP-01,
+   `/.well-known/acme-challenge/*` is answered on the old host, not redirected.
+3. **Settings.**
+   - `SITE_URL=https://new.example.org`
+   - `SITE_URL_ALIASES=old.example.org` (comma separated host names, no scheme;
+     a `www.` form is a separate host)
+   - the passkey settings you chose above (`WEBAUTHN_RP_ID`,
+     `WEBAUTHN_RELATED_ORIGINS`).
+4. **Mail.** The sender address is two settings, and a move needs both:
+   - `SMTP_FROM_EMAIL` in the environment, and
+   - `site_mail` at `/admin/config/site` (the address the site names as its own).
+
+   Before you switch, publish SPF, DKIM and DMARC records for the new mail
+   domain, and have your SMTP provider verify it. Mail from an address on a
+   domain with no records lands in spam or is refused.
+5. **Restart.** Startup refuses a `SITE_URL_ALIASES` entry that is the host of
+   `SITE_URL` (it would redirect forever), naming the variable.
+6. **Stored links.** Dry run first, then apply:
+
+   ```sh
+   trovato domain rewrite-links --from https://old.example.org --to https://new.example.org
+   trovato domain rewrite-links --from https://old.example.org --to https://new.example.org --apply
+   ```
+
+7. **Sitemap.** Submit the new site's sitemap (`https://new.example.org/sitemap.xml`)
+   in the search engines' consoles, and use their change of address tools if
+   they offer one for the old property.
+8. **Retire the alias.** Keep `SITE_URL_ALIASES` and the old host's DNS and
+   certificate for **at least a year**: search engines and other sites keep
+   linking to the old address for that long. To retire it, remove the entry,
+   restart, and let the old host's DNS go (or point it elsewhere). From then on
+   the old host serves whatever its DNS says, not this site.
+
+### What the redirect does
+
+A request whose `Host` (port stripped, any letter case) is an alias gets a
+`301` to the same path and query on `SITE_URL`'s origin, before the site
+resolves which site it is for, so it holds on every host mode. Answered normally
+on the alias, because a load balancer or a browser asks them by any host:
+
+- `/health`, `/health/live` and `/health/ready`;
+- `/.well-known/acme-challenge/*`;
+- `/.well-known/webauthn` (the related origins document above).
+
+With no aliases the behaviour is exactly what it was. A host that is neither
+`SITE_URL`'s, an alias nor a hosted site's domain is served as before: the
+kernel does not start refusing unknown hosts, so development and IP access keep
+working. An alias belongs to the install, not to one hosted site; a hosted
+site's own domains are managed with `trovato site domain`, and its previous
+domain is not redirected by this setting (see Known limits).
+
+### What `rewrite-links` covers
+
+It matches `http://` and `https://` followed by the old host (any letter case),
+where the host ends: `https://old.example.org` does not match
+`https://old.example.org.evil.test`, `https://old.example.org-shop.test` or
+`https://old.example.org:8443` (give `--from https://old.example.org:8443` to
+move that origin). Dry run is the default: it prints, per table and column, how
+many rows hold the old origin and up to 10 examples, and changes nothing.
+The old host's default port (`:443` or `:80`) is rewritten with it. A link whose
+host is really something else (`https://old.example.org@other.test/`) or that
+sits inside another scheme (`custom-https://old.example.org/`) is left alone.
+A move of the scheme alone (`http://old.example.org` to
+`https://old.example.org`) rewrites only the old scheme, so a second run finds
+nothing. The text is rewritten as stored, so a JSON object key that is itself a
+link to the old origin is renamed too; two menu links in one menu that differ
+only by `http://` or `https://` become equal and make the apply fail, rolling
+everything back: remove one first. Examples show stored text (control
+characters blanked), so read a dry run's output with care when links carry
+tokens.
+`--apply` rewrites in one transaction (all or nothing), then drops the running
+servers' caches of items, menus, gathers, redirects and site settings, and the
+stored pages.
+
+| Stored text | Rewritten as |
+| --- | --- |
+| `item.fields`, every field value of an item | a new revision, log message `Domain move: <old> to <new>`; the item's current fields change with it |
+| `comment.body` | in place |
+| `menu_link.path` | in place |
+| `tile.config` | in place |
+| `site_config.value` | in place |
+| `redirect.destination`, where the redirects plugin's table exists | in place |
+
+Left out: older item revisions (history stays as written) and staged revisions
+not yet published (they still hold the old links; republish after editing them),
+`redirect.source` (a path, not a link), protocol relative links
+(`//old.example.org/x`), plugin owned tables other than `redirect`, and links
+in files or in the search index (`trovato search rebuild` refreshes the index).
+The command runs over every site of the install. Run `--apply` once; a second
+run finds nothing and changes nothing.
+
+### Known limits
+
+- A hosted site that changes its primary domain does not get a redirect from
+  the previous one: the `tenant_domain` table maps a domain to a site and has
+  no "moved from" state. Keep the previous domain added to the site, or
+  redirect it at your proxy.
