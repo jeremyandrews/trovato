@@ -26,7 +26,9 @@ use trovato_kernel::tools::surface_allowlist::ROUTES_ALLOWED;
 /// prints.
 // 139: main added `admin_site_plugins::turn_on` and `turn_off` (plugins domain) after the
 // item domain moved; they are two new pending entries, not growth from items.
-const PENDING_MAX: usize = 139;
+// 140: B358 adds `plugin_admin::plugin_settings_submit`, the plugin settings screen save, beside
+// `plugin_admin::toggle_plugin` on the same screen family; one new pending entry.
+const PENDING_MAX: usize = 140;
 
 /// The domain order the prompts that follow take (also written in
 /// `docs/design/tools-coverage.md`).

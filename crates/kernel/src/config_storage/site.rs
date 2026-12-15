@@ -63,12 +63,12 @@ pub async fn scope(pool: &PgPool, machine_name: &str) -> Result<crate::tenant_sc
 ///   naming the plugin.
 ///
 /// Every other key is the network's, and so is every secret
-/// ([`super::SECRET_VARIABLE_KEYS`]), even of a plugin the site runs: a
+/// (`is_secret`: a [`super::SECRET_VARIABLE_KEYS`] entry or a declared `secret` setting), even of a plugin the site runs: a
 /// config set carries a secret only as an `env:` reference, which is never
 /// resolved for a site, and the import's secret check reads the network's
 /// row, so a site's secret could neither be loaded nor round trip.
-pub fn variable_not_per_site(key: &str, runs: &HashSet<String>) -> Option<String> {
-    if super::SECRET_VARIABLE_KEYS.contains(&key) {
+pub fn variable_not_per_site(key: &str, runs: &HashSet<String>, is_secret: bool) -> Option<String> {
+    if is_secret {
         return Some(
             "a secret stays the network's: a config set carries it only as an `env:` \
              reference, which is never resolved for a site"
@@ -283,7 +283,7 @@ mod tests {
             crate::theme::registry::DEFAULT_THEME_KEY,
             "plugin.trovato_field_access_ref.field_rules",
         ] {
-            assert_eq!(variable_not_per_site(key, &runs), None, "{key}");
+            assert_eq!(variable_not_per_site(key, &runs, false), None, "{key}");
         }
         for key in [
             "site_mail",
@@ -295,7 +295,7 @@ mod tests {
             "plugin.trovato_field_access_ref",
             "plugin.trovato_field_access_ref.",
         ] {
-            assert!(variable_not_per_site(key, &runs).is_some(), "{key}");
+            assert!(variable_not_per_site(key, &runs, false).is_some(), "{key}");
         }
         // A secret of a plugin the site runs is still the network's.
         let runs_captcha: HashSet<String> = ["trovato_captcha".to_string()].into();
@@ -303,13 +303,21 @@ mod tests {
             let runs_it: HashSet<String> = plugin_of_variable(key)
                 .map(|p| [p.to_string()].into())
                 .unwrap_or_default();
-            assert!(variable_not_per_site(key, &runs_it).is_some(), "{key}");
+            assert!(
+                variable_not_per_site(key, &runs_it, true).is_some(),
+                "{key}"
+            );
         }
         assert!(
-            variable_not_per_site("plugin.trovato_captcha.turnstile_secret_key", &runs_captcha)
-                .is_some_and(|reason| reason.contains("secret"))
+            variable_not_per_site(
+                "plugin.trovato_captcha.turnstile_secret_key",
+                &runs_captcha,
+                true
+            )
+            .is_some_and(|reason| reason.contains("secret"))
         );
-        let Some(reason) = variable_not_per_site("plugin.trovato_seo.settings", &runs) else {
+        let Some(reason) = variable_not_per_site("plugin.trovato_seo.settings", &runs, false)
+        else {
             panic!("a plugin the site does not run is the network's");
         };
         assert!(reason.contains("trovato_seo"), "{reason}");

@@ -218,6 +218,8 @@ fn props_summary(fields: &[FieldDefinition]) -> serde_json::Value {
             | FieldKind::Field { .. }
             | FieldKind::Lens
             | FieldKind::Look
+            | FieldKind::Email
+            | FieldKind::Secret { .. }
             | FieldKind::ImageSet => ("string", vec![]),
         };
         entry.insert("type".into(), ty.into());
