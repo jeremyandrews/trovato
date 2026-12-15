@@ -162,23 +162,24 @@ export async function focusVisible(page) {
 
 // The element Tab just reached, or null once Tab has left the page or come
 // round again. A control drawn by its label (one clipped to a pixel) shows
-// its focus there, and clicking its label works it, so the label is its
-// target.
+// its focus there. Clicking its label works it too, so either the control
+// or its label may be the 24 by 24 target.
 function focusedStop() {
   const { tiny, name, inSentence, drawn: drawnIn } = window.a11y;
   const el = document.activeElement;
   window.focusWalk ??= [];
   if (!el || el === document.body || window.focusWalk.includes(el)) return null;
   window.focusWalk.push(el);
-  const label = el.labels?.[0];
   const drawn = drawnIn(el);
   const rects = [...drawn.getClientRects()]
     .filter((r) => !tiny(r))
     .map(({ x, y, width, height }) => ({ x, y, width, height }));
   const [first] = rects;
   const hit = first && document.elementFromPoint(first.x + first.width / 2, first.y + first.height / 2);
-  const target = (label ?? el).getBoundingClientRect();
-  const small = !inSentence(el) && (target.width < 24 - 0.01 || target.height < 24 - 0.01);
+  const big = (box) => box.width >= 24 - 0.01 && box.height >= 24 - 0.01;
+  const targets = [el, ...(el.labels ?? [])].map((it) => it.getBoundingClientRect());
+  const target = targets.at(-1);
+  const small = !inSentence(el) && !targets.some(big);
   return {
     name: name(el),
     rects,
