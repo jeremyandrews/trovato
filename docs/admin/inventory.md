@@ -12,7 +12,7 @@ Columns: the path as registered; its methods; its group; the handler and where i
 - Appearance: 3 routes
 - People: 18 routes
 - Extend: 14 routes
-- Configuration: 29 routes
+- Configuration: 37 routes
 - Reports: 10 routes
 
 <!-- kernel routes -->
@@ -174,6 +174,14 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/config/redirects/{id}/delete` | GET,POST | Configuration | `GET: delete_redirect_form \| POST: delete_redirect` (GET: crates/kernel/src/routes/admin_redirect.rs:492 \| POST: crates/kernel/src/routes/admin_redirect.rs:530) | GET: admin/redirect-delete.html \| POST: redirect | require_permission("administer redirects"); CSRF; plugin trovato_redirects enabled |
 | `/admin/config/redirects/{id}/edit` | GET,POST | Configuration | `GET: edit_redirect_form \| POST: edit_redirect_submit` (crates/kernel/src/routes/admin_redirect.rs:194, crates/kernel/src/routes/admin_redirect.rs:247) | GET: admin/redirect-form.html \| POST: redirect (re-renders admin/redirect-form.html on error) | require_permission("administer redirects"); CSRF on POST; plugin trovato_redirects enabled |
 | `/admin/config/redirects/add` | GET,POST | Configuration | `GET: add_redirect_form \| POST: add_redirect_submit` (crates/kernel/src/routes/admin_redirect.rs:127, crates/kernel/src/routes/admin_redirect.rs:153) | GET: admin/redirect-form.html \| POST: redirect (re-renders admin/redirect-form.html on error) | require_permission("administer redirects"); CSRF on POST; plugin trovato_redirects enabled |
+| `/admin/config/webhooks` | GET | Configuration | `list_webhooks` (crates/kernel/src/routes/admin_webhook.rs:380) | admin/webhooks.html | require_permission("administer webhooks"); plugin trovato_webhooks enabled |
+| `/admin/config/webhooks/{id}/delete` | GET,POST | Configuration | `GET: delete_confirm \| POST: delete_submit` (GET: crates/kernel/src/routes/admin_webhook.rs:600 \| POST: crates/kernel/src/routes/admin_webhook.rs:629) | GET: admin/webhook-delete.html \| POST: redirect | require_permission("administer webhooks"); CSRF on POST; plugin trovato_webhooks enabled |
+| `/admin/config/webhooks/{id}/deliveries` | GET | Configuration | `deliveries` (crates/kernel/src/routes/admin_webhook.rs:756) | admin/webhook-deliveries.html | require_permission("administer webhooks"); plugin trovato_webhooks enabled |
+| `/admin/config/webhooks/{id}/deliveries/{delivery}/redeliver` | POST | Configuration | `redeliver` (crates/kernel/src/routes/admin_webhook.rs:835) | redirect | require_permission("administer webhooks"); CSRF on POST; plugin trovato_webhooks enabled |
+| `/admin/config/webhooks/{id}/edit` | GET,POST | Configuration | `GET: edit_form \| POST: edit_submit` (crates/kernel/src/routes/admin_webhook.rs:534, crates/kernel/src/routes/admin_webhook.rs:557) | GET: admin/webhook-form.html \| POST: redirect (re-renders admin/webhook-form.html on error) | require_permission("administer webhooks"); CSRF on POST; plugin trovato_webhooks enabled |
+| `/admin/config/webhooks/{id}/rotate` | POST | Configuration | `rotate` (crates/kernel/src/routes/admin_webhook.rs:689) | redirect | require_permission("administer webhooks"); CSRF on POST; plugin trovato_webhooks enabled |
+| `/admin/config/webhooks/{id}/test` | POST | Configuration | `send_test` (crates/kernel/src/routes/admin_webhook.rs:721) | redirect | require_permission("administer webhooks"); CSRF on POST; plugin trovato_webhooks enabled |
+| `/admin/config/webhooks/add` | GET,POST | Configuration | `GET: add_form \| POST: add_submit` (crates/kernel/src/routes/admin_webhook.rs:472, crates/kernel/src/routes/admin_webhook.rs:489) | GET: admin/webhook-form.html \| POST: redirect (re-renders admin/webhook-form.html on error) | require_permission("administer webhooks"); CSRF on POST; plugin trovato_webhooks enabled |
 | `/admin/config/performance` | GET,POST | Configuration | `GET: performance_page \| POST: clear_caches` (crates/kernel/src/routes/admin_performance.rs) | GET: admin/config/performance.html \| POST: redirect | require_any_permission("clear caches", "administer site"); CSRF on POST |
 | `/admin/config/search` | GET,POST | Configuration | `GET: show_form \| POST: save_form` (GET: crates/kernel/src/routes/admin_search.rs:638 \| POST: crates/kernel/src/routes/admin_search.rs:655) | GET: admin/config/search.html \| POST: redirect (re-renders admin/config/search.html on error) | require_permission("administer site") |
 | `/admin/config/media` | GET,POST | Configuration | `GET: media_config_form \| POST: media_config_submit` (crates/kernel/src/routes/admin_config.rs) | GET: admin/config/media.html \| POST: redirect (re-renders admin/config/media.html on error) | require_permission("administer site") |
@@ -250,4 +258,3 @@ Plugins name admin pages two ways. A `tap_page` route (the plugin serves the pag
 | `/admin/config/redirects` | nav only | Configuration | - (plugins/trovato_redirects/src/lib.rs:18) | served by kernel admin_redirect::list_redirects (since B164-2) | administer redirects | trovato_redirects |
 | `/admin/content/scheduled` | nav only entry, page served by the `scheduled_items` gather route (`display.routes`, migration 002) | Content | plugins/trovato_scheduled_publishing/migrations/002_scheduled_items_listing.sql | 200 (403 without the permission, 401 anonymous) | schedule publishing | trovato_scheduled_publishing |
 | `/admin/config/seo` | nav only | Configuration | - (plugins/trovato_seo/src/lib.rs:27) | NOT ROUTED (404) | administer seo | trovato_seo |
-| `/admin/config/webhooks` | nav only | Configuration | - (plugins/trovato_webhooks/src/lib.rs:19) | NOT ROUTED (404) | administer webhooks | trovato_webhooks |
