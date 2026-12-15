@@ -145,16 +145,14 @@ impl RedirectCache {
         // Cache miss or expired — ask the loader (the database)
         let redirect = load().await?;
 
-        // Cache the result if under capacity
+        // Cache the result if under capacity. At capacity, expired entries
+        // are swept (at most once a second, see `claim_sweep`) and the
+        // result cached if that made room; otherwise it is served uncached.
+        if self.entries.len() >= MAX_CACHE_ENTRIES && self.claim_sweep(now) {
+            self.evict_expired(now);
+        }
         if self.entries.len() < MAX_CACHE_ENTRIES {
             self.store(key, redirect.clone(), now);
-        } else {
-            // Over capacity — evict expired entries, then try again
-            self.evict_expired(now);
-            if self.entries.len() < MAX_CACHE_ENTRIES {
-                self.store(key, redirect.clone(), now);
-            }
-            // If still over capacity, skip caching (serve from DB)
         }
 
         Ok(redirect)
@@ -176,18 +174,7 @@ impl RedirectCache {
         }
         let site = key.0;
         if !self.shares.try_take(site) {
-            let last = self.last_sweep.load(std::sync::atomic::Ordering::Relaxed);
-            if now <= last
-                || self
-                    .last_sweep
-                    .compare_exchange(
-                        last,
-                        now,
-                        std::sync::atomic::Ordering::Relaxed,
-                        std::sync::atomic::Ordering::Relaxed,
-                    )
-                    .is_err()
-            {
+            if !self.claim_sweep(now) {
                 return;
             }
             self.evict_expired(now);
@@ -199,6 +186,21 @@ impl RedirectCache {
             // Another lookup stored the key meanwhile: its place stands.
             self.shares.release(site);
         }
+    }
+
+    /// Whether this caller sweeps expired entries at `now` (seconds): true
+    /// for the first caller in a second, false for every other one then. A
+    /// sweep is a pass over the whole map, and a flood of distinct paths
+    /// against a full cache would otherwise run one per request; entries
+    /// expire on whole seconds, so one sweep a second frees all a sweep can.
+    fn claim_sweep(&self, now: i64) -> bool {
+        use std::sync::atomic::Ordering;
+        let last = self.last_sweep.load(Ordering::Relaxed);
+        now > last
+            && self
+                .last_sweep
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
     }
 
     /// Remove all expired entries from the cache.
@@ -235,9 +237,18 @@ impl RedirectCache {
     }
 
     /// Clear the entire cache.
+    ///
+    /// Each entry gives its site's place back as it is removed, rather than
+    /// every count being reset after the map is emptied: a lookup storing
+    /// meanwhile takes its place before it inserts, so an entry it inserts
+    /// into a part of the map already cleared keeps its count, and one the
+    /// clear still reaches gives it back. A reset after the fact would leave
+    /// such an entry uncounted, letting its site pass its share.
     pub fn clear(&self) {
-        self.entries.clear();
-        self.shares.clear();
+        self.entries.retain(|key, _| {
+            self.shares.release(key.0);
+            false
+        });
     }
 }
 
@@ -758,6 +769,60 @@ impl RedirectService {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The entries `site` holds in `cache`, counted from the map itself.
+    fn stored_for(cache: &RedirectCache, site: Option<Uuid>) -> usize {
+        cache.entries.iter().filter(|e| e.key().0 == site).count()
+    }
+
+    #[test]
+    fn a_clear_racing_stores_leaves_each_site_counted_right() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cache = RedirectCache::new();
+        let site = Some(Uuid::now_v7());
+        let now = chrono::Utc::now().timestamp();
+        for round in 0..3 {
+            let clearing = AtomicBool::new(true);
+            std::thread::scope(|threads| {
+                for writer in 0..4 {
+                    let (cache, clearing) = (&cache, &clearing);
+                    threads.spawn(move || {
+                        let mut n = 0u64;
+                        while clearing.load(Ordering::Relaxed) {
+                            let key = (site, format!("/r{round}/w{writer}/{n}"), String::new());
+                            cache.store(key, None, now);
+                            n += 1;
+                        }
+                    });
+                }
+                threads.spawn(|| {
+                    for _ in 0..30 {
+                        cache.clear();
+                    }
+                    clearing.store(false, Ordering::Relaxed);
+                });
+            });
+            assert_eq!(
+                cache.shares.held(site),
+                stored_for(&cache, site),
+                "round {round}: the count matches the entries that survived the clears"
+            );
+            cache.clear();
+            assert_eq!(cache.shares.held(site), 0, "a clear gives every place back");
+        }
+    }
+
+    #[test]
+    fn a_full_cache_is_swept_at_most_once_a_second() {
+        let cache = RedirectCache::new();
+        let now = chrono::Utc::now().timestamp();
+        assert!(cache.claim_sweep(now), "the first sweep in a second runs");
+        for _ in 0..1_000 {
+            assert!(!cache.claim_sweep(now), "no other sweep runs that second");
+        }
+        assert!(!cache.claim_sweep(now - 1), "nor one for an earlier second");
+        assert!(cache.claim_sweep(now + 1), "the next second sweeps again");
+    }
 
     // -------------------------------------------------------------------------
     // Query normalization (B164)

@@ -2622,19 +2622,20 @@ async fn site_limits(
     writes: Option<u32>,
     clear: bool,
 ) -> Result<()> {
-    let current = services::site_roles::rate_limits(pool, machine_name).await?;
-    let changed = clear || requests.is_some() || writes.is_some();
+    let change = trovato_kernel::middleware::SiteRateLimits { requests, writes };
+    let changed = clear || change != Default::default();
+    // A change is merged into what is stored in one statement, never read
+    // here and written back whole, so a concurrent change of the other
+    // budget is kept.
     let limits = if clear {
-        trovato_kernel::middleware::SiteRateLimits::default()
+        let cleared = trovato_kernel::middleware::SiteRateLimits::default();
+        services::site_roles::set_rate_limits(pool, machine_name, cleared).await?;
+        cleared
+    } else if changed {
+        services::site_roles::update_rate_limits(pool, machine_name, change).await?
     } else {
-        trovato_kernel::middleware::SiteRateLimits {
-            requests: requests.or(current.requests),
-            writes: writes.or(current.writes),
-        }
+        services::site_roles::rate_limits(pool, machine_name).await?
     };
-    if changed {
-        services::site_roles::set_rate_limits(pool, machine_name, limits).await?;
-    }
     let defaults = trovato_kernel::middleware::RateLimitConfig::default();
     let describe = |own: Option<u32>, default: u32, what: &str| match own {
         Some(n) => format!("{n} {what} a minute (its own)"),

@@ -988,6 +988,14 @@ bump the command sends (within a second; within the directory's minute refresh
 on a server that missed the bump). The network host and a single site have no
 site budget.
 
+The per IP bucket stays the client's own across every host, as it was: an
+address that floods one site spends that address's allowance, and its next
+request to any host is refused once the allowance is gone, whatever the
+other site's budget. What the site budget adds is that a flood from many
+addresses at one site stops at that site's budget, and that no request to
+one site moves another site's counter. Visitors sharing an address (one
+office behind one NAT) share its allowance on every host, as before.
+
 **A share of each cache per site.** The redirect cache and the exact alias
 cache are keyed by site and path and capped at 10,000 entries for the whole
 install. Each site now holds at most a fifth of the cap; a site at its share
@@ -1005,13 +1013,31 @@ lookup it cost before the cache. Measured on the redirect cache with the two
 site test below: with no share the quiet site's hit rate fell from 0.80 to
 0.46 beside the flood; with the share it stays at 0.80.
 
+What a share bounds is one flooding site, not the cap itself: a flood takes
+at most a fifth, so the other sites keep at least four fifths whatever one
+site does. The cap is still one cap. When the other sites' own working sets
+already hold more than four fifths of it (many sites, each well below its
+share), a flood's fifth takes places they would otherwise have used: the
+redirect cache then caches no new path for anyone until entries expire
+(within 60 seconds), and the alias cache admits a new entry only over a
+less often used one (moka's frequency based admission, which keeps entries
+read more than once ahead of a flood's paths read once). Each such miss
+costs the one indexed lookup it cost before the cache, not a refusal. A
+redirect cache full of live entries is swept for expired ones at most once a
+second, so a flood of distinct paths against it never makes each request a
+pass over the whole cache. When that many sites are active on one server
+the cap is the setting to raise; a share sized to the number of active sites
+is left for when a measurement shows the cap too small.
+
 **A gather save rebuilds its own site's router.** The live routes keep a
 fingerprint of what every router holds (the shared gathers, the plugins' menu
 entries, the vocabulary owners) and one of each site's own gathers. A change
 to one site's gathers builds that site's router and keeps every other one; a
 change to anything every router holds builds them all, and a single site has
 one router, rebuilt as before. A site saving its gathers in a loop pays only
-for its own router (`RouteBuildCounts` counts each build). A save also keeps
+for its own router and its own feed plan (`RouteBuildCounts` counts each
+build); every save still hashes every gather to find what changed, a pass
+that serializes each definition and builds nothing. A save also keeps
 in memory the timestamps and plugin it stored, so the reload its own bump
 starts reads back the same gather and builds nothing again; before, every
 save built every router twice, once for the save and once for the reload.
@@ -1031,13 +1057,16 @@ three runs:
 | Median page latency | 4.0 to 4.1 ms | 6.5 to 7.0 ms |
 | 90th percentile | 7.2 to 11.1 ms | 8.8 to 9.7 ms |
 
-The latency that remains is the flood's share of the same cores (it runs in
-the same process), the shared hardware's own cost. On a CI runner with a
-second copy of the test beside it (the flake gate) the medians were 16 to
-19 ms alone and 89 to 95 ms beside the flood, the hit rate 0.800 in both. The
-test's bound: the hit rate within 2 points of alone, the median within ten
-times alone plus 100 ms, generous so a loaded runner cannot fail it; it
-catches a quiet site that is starved or refused, not one sharing its cores.
+The flood runs in the same process on the same cores, and the latency that
+remains is most likely that (the measurement records elapsed time, not CPU
+time or lock waits, so this is not profiled). On a CI runner with a second
+copy of the test beside it (the flake gate) the medians were 16 to 19 ms
+alone and 89 to 95 ms beside the flood, the hit rate 0.800 in both. The
+test's bounds: the hit rate within 2 points of alone, the median within ten
+times alone plus 100 ms, generous so a loaded runner cannot fail it; every
+page of the quiet site answers beside the flood with the status it answers
+alone (a refusal or an error fails the test), and the flood's requests are
+answered without a server error and its saves made.
 
 ## Self contained part plan
 

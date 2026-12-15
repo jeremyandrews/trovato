@@ -103,11 +103,6 @@ impl SiteShares {
             .and_then(|site| self.held.get(&site).map(|held| *held))
             .unwrap_or(0)
     }
-
-    /// Forget every count, when the cache itself is emptied at once.
-    pub fn clear(&self) {
-        self.held.clear();
-    }
 }
 
 /// A moka cache keyed by site and `K`, capped at one capacity for the whole
@@ -147,26 +142,28 @@ where
         Self { cache, shares }
     }
 
-    /// The entry of `site` (`None`: no site's) at `key`.
-    pub fn get(&self, site: Option<Uuid>, key: &K) -> Option<V> {
-        self.cache.get(&(site, key.clone()))
+    /// The entry at `key`: its site (`None`: no site's) and the rest. The
+    /// caller builds the key once and lends it, so a lookup copies nothing.
+    pub fn get(&self, key: &(Option<Uuid>, K)) -> Option<V> {
+        self.cache.get(key)
     }
 
-    /// Store `value` at `key` for `site`, unless the site holds its share
-    /// already or a live entry is there (which is kept).
-    pub fn insert(&self, site: Option<Uuid>, key: K, value: V) {
+    /// Store `value` at `key` (its site and the rest), unless the site holds
+    /// its share already or a live entry is there (which is kept).
+    pub fn insert(&self, key: (Option<Uuid>, K), value: V) {
+        let site = key.0;
         if !self.shares.try_take(site) {
             return;
         }
-        let entry = self.cache.entry((site, key)).or_insert(value);
+        let entry = self.cache.entry(key).or_insert(value);
         if !entry.is_fresh() {
             self.shares.release(site);
         }
     }
 
-    /// Drop `site`'s entry at `key`, if any.
-    pub fn invalidate(&self, site: Option<Uuid>, key: &K) {
-        self.cache.invalidate(&(site, key.clone()));
+    /// Drop the entry at `key`, if any.
+    pub fn invalidate(&self, key: &(Option<Uuid>, K)) {
+        self.cache.invalidate(key);
     }
 
     /// Drop every entry. Each site's place comes back as moka reports the
@@ -228,19 +225,19 @@ mod tests {
         let cache: SiteShareCache<u32, u32> = SiteShareCache::new(50, Duration::from_secs(60));
         let a = Some(Uuid::now_v7());
         for n in 0..10 {
-            cache.insert(a, n, n);
+            cache.insert((a, n), n);
         }
         cache.run_pending_tasks();
         assert_eq!(cache.held(a), 10, "the share is 10");
-        cache.insert(a, 99, 99);
+        cache.insert((a, 99), 99);
         assert_eq!(
-            cache.get(a, &99),
+            cache.get(&(a, 99)),
             None,
             "a site at its share caches nothing more"
         );
         // Storing a key already there keeps the entry and the count.
-        cache.insert(a, 3, 300);
-        assert_eq!(cache.get(a, &3), Some(3));
+        cache.insert((a, 3), 300);
+        assert_eq!(cache.get(&(a, 3)), Some(3));
         assert_eq!(cache.held(a), 10);
         cache.invalidate_all();
         cache.run_pending_tasks();
@@ -249,7 +246,7 @@ mod tests {
             0,
             "every place comes back when the cache is emptied"
         );
-        cache.insert(a, 99, 99);
-        assert_eq!(cache.get(a, &99), Some(99));
+        cache.insert((a, 99), 99);
+        assert_eq!(cache.get(&(a, 99)), Some(99));
     }
 }

@@ -2458,6 +2458,12 @@ impl AppState {
             .for_tenant(crate::tenant_scope::tenant())
     }
 
+    /// The feeds advertised per audience, every one: what a rebuild of some
+    /// sites' routers keeps of the others' (`routes::live`).
+    pub(crate) fn feed_audiences(&self) -> Arc<crate::routes::live::FeedAudiences> {
+        Arc::clone(&self.inner.feeds.read())
+    }
+
     /// Replace the feeds advertised per audience, when the live routes are
     /// rebuilt (`routes::live`).
     pub fn set_feeds(&self, feeds: crate::routes::live::FeedAudiences) {

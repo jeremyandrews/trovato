@@ -230,9 +230,10 @@ async fn lookup_alias(
 /// server next polls the cache generations ([`clear_exact_alias_cache`]).
 const EXACT_ALIAS_TTL: Duration = Duration::from_secs(300);
 
-/// A key of [`EXACT_ALIASES`] within the request's site (`None` outside a
-/// `host` scope, the cache's own first key part): the path, the session
-/// stage, the preferred language and the other language an alias may be in.
+/// A key of [`EXACT_ALIASES`] within the request's site (the site, `None`
+/// outside a `host` scope, is the key's first part, beside this): the path,
+/// the session stage, the preferred language and the other language an alias
+/// may be in.
 type ExactAliasKey = (String, Uuid, String, String);
 
 /// How many answers the exact alias cache keeps, every site's together. Each site
@@ -276,14 +277,16 @@ async fn cached_exact_alias(
     language: &str,
     default_language: &str,
 ) -> ExactAliases {
-    let site = crate::tenant_scope::tenant();
     let key = (
-        path.to_string(),
-        stage_id,
-        language.to_string(),
-        default_language.to_string(),
+        crate::tenant_scope::tenant(),
+        (
+            path.to_string(),
+            stage_id,
+            language.to_string(),
+            default_language.to_string(),
+        ),
     );
-    if let Some(cached) = EXACT_ALIASES.get(site, &key) {
+    if let Some(cached) = EXACT_ALIASES.get(&key) {
         return cached;
     }
     let generation = EXACT_ALIAS_GENERATION.load(Ordering::Acquire);
@@ -309,9 +312,9 @@ async fn cached_exact_alias(
         live: candidate(live, LIVE_STAGE_ID),
     };
     if cacheable {
-        EXACT_ALIASES.insert(site, key.clone(), found.clone());
+        EXACT_ALIASES.insert(key.clone(), found.clone());
         if EXACT_ALIAS_GENERATION.load(Ordering::Acquire) != generation {
-            EXACT_ALIASES.invalidate(site, &key);
+            EXACT_ALIASES.invalidate(&key);
         }
     }
     found
@@ -719,15 +722,15 @@ mod tests {
         let found = cached_exact_alias(&pool, "/b415-unreachable", stage, "it", "en").await;
         assert!(found.staged.is_none() && found.live.is_none());
         let key = (
-            "/b415-unreachable".to_string(),
-            stage,
-            "it".to_string(),
-            "en".to_string(),
+            None,
+            (
+                "/b415-unreachable".to_string(),
+                stage,
+                "it".to_string(),
+                "en".to_string(),
+            ),
         );
-        assert!(
-            EXACT_ALIASES.get(None, &key).is_none(),
-            "a failure is not kept"
-        );
+        assert!(EXACT_ALIASES.get(&key).is_none(), "a failure is not kept");
     }
 
     #[test]

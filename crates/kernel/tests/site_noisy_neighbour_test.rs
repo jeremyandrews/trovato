@@ -48,6 +48,22 @@ static LIMITED_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 static ROUTED_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 static SINGLE_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
+/// A client address of the test's own, labelled `label`, whose rate limit
+/// counters in every bucket (and the credential buckets keyed by it) are
+/// removed when the test ends.
+fn client_ip(app: &TestApp, label: &str) -> String {
+    let ip = common::test_ip_for(&format!("{label}-{}", suffix()));
+    let limiter = app.state.rate_limiter().clone();
+    let key = ip.clone();
+    defer_cleanup(move || async move {
+        for bucket in trovato_kernel::middleware::BUCKETS {
+            let _ = limiter.reset(bucket, &key).await;
+            let _ = limiter.reset(bucket, &format!("credential:{key}")).await;
+        }
+    });
+    ip
+}
+
 /// Build an app on the shared runtime from a thread of its own, as the other
 /// `host` mode targets do.
 fn init(cell: &'static std::sync::OnceLock<TestApp>, build: fn() -> BoxedApp) -> &'static TestApp {
@@ -250,8 +266,8 @@ fn a_site_over_its_request_budget_is_refused_and_another_site_is_served() {
         wait_for_limits(app, a, limits).await;
 
         // One address each, so no per IP bucket is anywhere near its limit.
-        let ip_a = common::test_ip_for(&format!("bg66a-ra-{}", suffix()));
-        let ip_b = common::test_ip_for(&format!("bg66a-rb-{}", suffix()));
+        let ip_a = client_ip(app, "bg66a-ra");
+        let ip_b = client_ip(app, "bg66a-rb");
         let mut on_a = Vec::new();
         let mut on_b = Vec::new();
         for _ in 0..8 {
@@ -305,8 +321,8 @@ fn a_site_over_its_write_budget_is_refused_writes_and_another_site_is_not() {
             .expect("set site A's write budget");
         wait_for_limits(app, a, limits).await;
 
-        let ip_a = common::test_ip_for(&format!("bg66a-wa-{}", suffix()));
-        let ip_b = common::test_ip_for(&format!("bg66a-wb-{}", suffix()));
+        let ip_a = client_ip(app, "bg66a-wa");
+        let ip_b = client_ip(app, "bg66a-wb");
         let mut writes_a = Vec::new();
         let mut writes_b = Vec::new();
         for _ in 0..4 {
@@ -346,7 +362,7 @@ fn a_site_over_its_write_budget_is_refused_writes_and_another_site_is_not() {
 fn the_network_host_has_no_site_budget() {
     run_test(async {
         let app = limited_app();
-        let ip = common::test_ip_for(&format!("bg66a-net-{}", suffix()));
+        let ip = client_ip(app, "bg66a-net");
         for _ in 0..3 {
             let (status, _) = send(app, "GET", NETWORK_HOST, "/user/login", &ip).await;
             assert_ne!(status, StatusCode::TOO_MANY_REQUESTS);
@@ -440,7 +456,7 @@ fn the_operator_sets_a_site_budget_from_the_cli() {
             "the command reports the budget it set: {out}"
         );
 
-        let ip = common::test_ip_for(&format!("bg66a-cli-{}", suffix()));
+        let ip = client_ip(app, "bg66a-cli");
         let mut statuses = Vec::new();
         for _ in 0..4 {
             statuses.push(send(app, "GET", &host_a, "/user/login", &ip).await.0);
@@ -470,6 +486,45 @@ fn the_operator_sets_a_site_budget_from_the_cli() {
 
         let (code, out) = trovato(&["site", "limits", &name_a, "--requests", "0"]).await;
         assert_ne!(code, Some(0), "a budget of 0 is refused: {out}");
+    });
+}
+
+/// Two operators changing different budgets of one site at once both keep
+/// their change: each change is merged into what is stored in one
+/// statement, never read, merged and written back whole.
+#[test]
+fn concurrent_changes_to_different_budgets_both_hold() {
+    run_test(async {
+        let app = limited_app();
+        let owner = owner(app).await;
+        let (_, _, name) = seed_site(app, "bg66a-merge", owner).await;
+        for round in 1..=20u32 {
+            let requests = SiteRateLimits {
+                requests: Some(1_000 + round),
+                writes: None,
+            };
+            let writes = SiteRateLimits {
+                requests: None,
+                writes: Some(100 + round),
+            };
+            let (a, b) = tokio::join!(
+                trovato_kernel::services::site_roles::update_rate_limits(&app.db, &name, requests),
+                trovato_kernel::services::site_roles::update_rate_limits(&app.db, &name, writes),
+            );
+            a.expect("change the request budget");
+            b.expect("change the write budget");
+            let stored = trovato_kernel::services::site_roles::rate_limits(&app.db, &name)
+                .await
+                .expect("read the budgets");
+            assert_eq!(
+                stored,
+                SiteRateLimits {
+                    requests: Some(1_000 + round),
+                    writes: Some(100 + round),
+                },
+                "round {round}: both changes hold"
+            );
+        }
     });
 }
 
@@ -561,34 +616,34 @@ fn a_flood_of_distinct_paths_leaves_another_sites_alias_entries() {
         );
         let (a, b) = (Some(Uuid::now_v7()), Some(Uuid::now_v7()));
         for n in 0..50 {
-            cache.insert(b, format!("/b/warm-{n}"), n);
+            cache.insert((b, format!("/b/warm-{n}")), n);
         }
         // B's warm entries are read as a busy page reads them.
         for _ in 0..3 {
             for n in 0..50 {
-                assert_eq!(cache.get(b, &format!("/b/warm-{n}")), Some(n));
+                assert_eq!(cache.get(&(b, format!("/b/warm-{n}"))), Some(n));
             }
         }
         for n in 0..20_000u32 {
-            let key = format!("/a/flood-{n}");
-            if cache.get(a, &key).is_none() {
-                cache.insert(a, key, n);
+            let key = (a, format!("/a/flood-{n}"));
+            if cache.get(&key).is_none() {
+                cache.insert(key, n);
             }
         }
         cache.run_pending_tasks();
         let kept = (0..50)
-            .filter(|n| cache.get(b, &format!("/b/warm-{n}")) == Some(*n))
+            .filter(|n| cache.get(&(b, format!("/b/warm-{n}"))) == Some(*n))
             .count();
         assert_eq!(
             kept, 50,
             "every warm entry of site B survives site A's flood"
         );
         for n in 0..50 {
-            cache.insert(b, format!("/b/new-{n}"), n);
+            cache.insert((b, format!("/b/new-{n}")), n);
         }
         cache.run_pending_tasks();
         let admitted = (0..50)
-            .filter(|n| cache.get(b, &format!("/b/new-{n}")) == Some(*n))
+            .filter(|n| cache.get(&(b, format!("/b/new-{n}"))) == Some(*n))
             .count();
         assert_eq!(
             admitted, 50,
@@ -736,7 +791,9 @@ async fn quiet_load(
 /// cores, in the same process, which is the shared hardware's own cost, and a
 /// CI runner shares them with a second copy of this test (the flake gate)
 /// besides; it catches a quiet site that is starved or refused, not one that
-/// is slowed by the CPU the flood takes.
+/// is slowed by the CPU the flood takes. The flood is checked to have run
+/// (its requests answered, its saves made), and the quiet site to answer
+/// every page beside it exactly as it does alone.
 #[test]
 fn a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency() {
     run_test(async {
@@ -752,17 +809,19 @@ fn a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency() {
         )
         .await
         .expect("site A's gather");
-        let ip_b = common::test_ip_for(&format!("bg66a-fb-{}", suffix()));
-        let ip_a = common::test_ip_for(&format!("bg66a-fa-{}", suffix()));
+        let ip_b = client_ip(app, "bg66a-fb");
+        let ip_a = client_ip(app, "bg66a-fa");
 
         // B's page latency, alone: the median of 3 runs of 20 requests.
         let pages = ["/", "/user/login", "/bg66a-quiet-missing"];
         let mut alone_latency = Vec::new();
+        let mut alone_statuses = Vec::new();
         for _ in 0..3 {
             for n in 0..20 {
                 let started = Instant::now();
-                send(app, "GET", &host_b, pages[n % pages.len()], &ip_b).await;
+                let (status, _) = send(app, "GET", &host_b, pages[n % pages.len()], &ip_b).await;
                 alone_latency.push(started.elapsed());
+                alone_statuses.push(status);
             }
         }
         let alone_p90 = p90(&mut alone_latency);
@@ -776,10 +835,12 @@ fn a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency() {
         // The flood on site A, beside B's load.
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let requests_done = Arc::new(AtomicU64::new(0));
+        let server_errors = Arc::new(AtomicU64::new(0));
         let mut requesters = Vec::new();
         for lane in 0..4 {
             let stop = Arc::clone(&stop);
             let done = Arc::clone(&requests_done);
+            let errors = Arc::clone(&server_errors);
             let host_a = host_a.clone();
             let ip_a = ip_a.clone();
             requesters.push(tokio::spawn(async move {
@@ -787,7 +848,7 @@ fn a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency() {
                 let mut n = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     // Lane 0 writes, the others read.
-                    send(
+                    let (status, _) = send(
                         app,
                         if lane == 0 { "POST" } else { "GET" },
                         &host_a,
@@ -795,6 +856,9 @@ fn a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency() {
                         &ip_a,
                     )
                     .await;
+                    if status.is_server_error() {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
                     n += 1;
                     done.fetch_add(1, Ordering::Relaxed);
                 }
@@ -821,11 +885,13 @@ fn a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency() {
         let beside_started = Instant::now();
         let beside_hits = quiet_load(&cache, b, 20, 25, Some(a)).await;
         let mut beside_latency = Vec::new();
+        let mut beside_statuses = Vec::new();
         for _ in 0..3 {
             for n in 0..20 {
                 let started = Instant::now();
-                send(app, "GET", &host_b, pages[n % pages.len()], &ip_b).await;
+                let (status, _) = send(app, "GET", &host_b, pages[n % pages.len()], &ip_b).await;
                 beside_latency.push(started.elapsed());
+                beside_statuses.push(status);
             }
         }
         let beside_p90 = p90(&mut beside_latency);
@@ -844,6 +910,19 @@ fn a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency() {
              {beside_took:?}: 20000 distinct cached paths, {} requests, {} gather saves",
             requests_done.load(Ordering::Relaxed),
             saves_done.load(Ordering::Relaxed),
+        );
+        assert!(
+            requests_done.load(Ordering::Relaxed) > 0 && saves_done.load(Ordering::Relaxed) > 0,
+            "the flood ran: its requests and its gather saves were made"
+        );
+        assert_eq!(
+            server_errors.load(Ordering::Relaxed),
+            0,
+            "the flood's requests were answered, not failed"
+        );
+        assert_eq!(
+            beside_statuses, alone_statuses,
+            "the quiet site answers each of its pages beside the flood as it does alone"
         );
         assert!(
             beside_hits >= alone_hits - 0.02,
@@ -868,12 +947,7 @@ fn a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency() {
 fn a_single_site_has_no_site_budget() {
     run_test(async {
         let app = TestApp::with_rate_limits(|_| {}).await;
-        let ip = common::test_ip_for(&format!("bg66a-single-{}", suffix()));
-        let limiter = app.state.rate_limiter().clone();
-        let key = ip.clone();
-        defer_cleanup(move || async move {
-            let _ = limiter.reset("page", &key).await;
-        });
+        let ip = client_ip(&app, "bg66a-single");
         for _ in 0..3 {
             let response = app
                 .request(
@@ -945,7 +1019,7 @@ fn a_single_site_keeps_the_whole_alias_cache() {
         );
         let capacity = trovato_kernel::middleware::EXACT_ALIAS_CAPACITY;
         for n in 0..capacity as u32 {
-            cache.insert(None, format!("/single/{n}"), n);
+            cache.insert((None, format!("/single/{n}")), n);
         }
         cache.run_pending_tasks();
         assert_eq!(

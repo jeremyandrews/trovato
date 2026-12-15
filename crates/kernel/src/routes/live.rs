@@ -100,15 +100,19 @@ impl RouteBuildCounts {
         self.counts.lock().clone()
     }
 
-    /// Count one build: of every router when `full`, and of each of `sites`.
-    fn record(&self, full: bool, sites: impl IntoIterator<Item = Uuid>) {
+    /// Count one build: of every router when `full`, and of each of `built`;
+    /// and forget the count of every site that has no router of its own now
+    /// (`has_router` false), so the counts hold the sites served today, not
+    /// every site the process has ever built a router for.
+    fn record(&self, full: bool, built: &[Uuid], has_router: impl Fn(&Uuid) -> bool) {
         let mut counts = self.counts.lock();
         if full {
             counts.full += 1;
         }
-        for site in sites {
-            *counts.sites.entry(site).or_insert(0) += 1;
+        for site in built {
+            *counts.sites.entry(*site).or_insert(0) += 1;
         }
+        counts.sites.retain(|site, _| has_router(site));
     }
 }
 
@@ -157,9 +161,7 @@ impl LiveRoutes {
         gather_routes: bool,
     ) -> anyhow::Result<Arc<Self>> {
         let (set, fingerprint) = build_set(state, &kernel, gather_routes)?;
-        state
-            .live_route_builds()
-            .record(true, set.sites.keys().copied());
+        record_full(state, &set);
         let live = Arc::new(Self {
             current: parking_lot::RwLock::new(set),
             built_from: parking_lot::Mutex::new(fingerprint),
@@ -203,9 +205,7 @@ impl LiveRoutes {
         }
         match build_set(&self.state, &self.kernel, self.gather_routes) {
             Ok((set, fingerprint)) => {
-                self.state
-                    .live_route_builds()
-                    .record(true, set.sites.keys().copied());
+                record_full(&self.state, &set);
                 // The old set is dropped after the write lock is released.
                 let old = std::mem::replace(&mut *self.current.write(), set);
                 drop(old);
@@ -244,10 +244,14 @@ impl LiveRoutes {
         };
         let mut skips = (*state.plugin_route_skips()).clone();
         let mut sites = self.current.read().sites.clone();
+        // The feeds of the shared audience and of every site not rebuilt
+        // stand as they are: only a rebuilt site's own are planned again.
+        let mut feeds = state.feed_audiences().clone_shallow();
         let mut rebuilt = Vec::new();
         for tenant in built.sites.keys().filter(|t| !prints.sites.contains_key(t)) {
             sites.remove(tenant);
             skips.sites.remove(tenant);
+            feeds.sites.remove(tenant);
         }
         for (tenant, print) in &prints.sites {
             if built.sites.get(tenant) == Some(print) {
@@ -258,28 +262,27 @@ impl LiveRoutes {
             let Some(own) = audiences.owned.get(tenant) else {
                 sites.remove(tenant);
                 skips.sites.remove(tenant);
+                feeds.sites.remove(tenant);
                 continue;
             };
-            let audience = format!("site {tenant}");
-            let (router, site_skips) =
-                build_tolerant(&build, &audiences.shared, own.clone(), &audience)?;
-            let own_skips: Vec<_> = site_skips
-                .into_iter()
-                .filter(|route| !skips.shared.contains(route))
-                .collect();
+            let (router, own_skips) =
+                site_router(&build, &audiences.shared, *tenant, own, &skips.shared)?;
             if own_skips.is_empty() {
                 skips.sites.remove(tenant);
             } else {
                 skips.sites.insert(*tenant, own_skips);
             }
             sites.insert(*tenant, router);
+            feeds
+                .sites
+                .insert(*tenant, FeedAdverts::of_site(&audiences.shared, own));
             rebuilt.push(*tenant);
         }
-        state.set_feeds(FeedAudiences::of(&audiences, true));
+        state.set_feeds(feeds);
         state.set_plugin_route_skips(skips);
         state
             .live_route_builds()
-            .record(false, rebuilt.iter().copied());
+            .record(false, &rebuilt, |site| sites.contains_key(site));
         // The old routers are dropped after the write lock is released.
         let old = std::mem::replace(&mut self.current.write().sites, sites);
         drop(old);
@@ -375,6 +378,34 @@ fn canonical(value: serde_json::Value) -> serde_json::Value {
         }
         other => other,
     }
+}
+
+/// Count a build of every router of `set`.
+fn record_full(state: &AppState, set: &RouteSet) {
+    let built: Vec<Uuid> = set.sites.keys().copied().collect();
+    state
+        .live_route_builds()
+        .record(true, &built, |site| set.sites.contains_key(site));
+}
+
+/// The router of `tenant`, from the shared gathers and its `own`, and the
+/// plugin routes it skips beyond those every router skips (`shared_skips`):
+/// one site's router, the same whether every router is built at once or only
+/// this one.
+fn site_router<T>(
+    build: &impl Fn(&[GatherQuery]) -> anyhow::Result<(T, Vec<super::plugin_api::SkippedRoute>)>,
+    shared: &[GatherQuery],
+    tenant: Uuid,
+    own: &[GatherQuery],
+    shared_skips: &[super::plugin_api::SkippedRoute],
+) -> anyhow::Result<(T, Vec<super::plugin_api::SkippedRoute>)> {
+    let audience = format!("site {tenant}");
+    let (router, skips) = build_tolerant(build, shared, own.to_vec(), &audience)?;
+    let own_skips = skips
+        .into_iter()
+        .filter(|route| !shared_skips.contains(route))
+        .collect();
+    Ok((router, own_skips))
 }
 
 /// Build the router of `base` and `extra`. When their routes collide, the
@@ -490,6 +521,13 @@ impl FeedAdverts {
         let links = super::feed::feed_links_in(&plan, queries);
         Arc::new(Self { links, plan })
     }
+
+    /// The feeds of one site's host: the shared gathers' and its `own`.
+    fn of_site(shared: &[GatherQuery], own: &[GatherQuery]) -> Arc<Self> {
+        let mut queries = shared.to_vec();
+        queries.extend(own.iter().cloned());
+        Self::of(&queries)
+    }
 }
 
 /// [`FeedAdverts`] for each audience the live routes serve (see the module
@@ -516,9 +554,7 @@ impl FeedAudiences {
             if !host_mode {
                 every.extend(own.iter().cloned());
             }
-            let mut queries = audiences.shared.clone();
-            queries.extend(own.iter().cloned());
-            sites.insert(*tenant, FeedAdverts::of(&queries));
+            sites.insert(*tenant, FeedAdverts::of_site(&audiences.shared, own));
         }
         let unscoped = if host_mode || audiences.owned.is_empty() {
             Arc::clone(&shared)
@@ -529,6 +565,15 @@ impl FeedAudiences {
             unscoped,
             shared,
             sites,
+        }
+    }
+
+    /// A copy sharing every audience's adverts, to replace some sites' in.
+    fn clone_shallow(&self) -> Self {
+        Self {
+            unscoped: Arc::clone(&self.unscoped),
+            shared: Arc::clone(&self.shared),
+            sites: self.sites.clone(),
         }
     }
 
@@ -568,12 +613,8 @@ fn build_set(
         if !host_mode {
             every.extend(own.iter().cloned());
         }
-        let audience = format!("site {tenant}");
-        let (router, skips) = build_tolerant(&build, &audiences.shared, own.clone(), &audience)?;
-        let own_skips: Vec<_> = skips
-            .into_iter()
-            .filter(|route| !shared_skips.contains(route))
-            .collect();
+        let (router, own_skips) =
+            site_router(&build, &audiences.shared, *tenant, own, &shared_skips)?;
         if !own_skips.is_empty() {
             site_skips.insert(*tenant, own_skips);
         }
@@ -875,6 +916,21 @@ async fn record_live_route(request: Request<Body>, next: axum::middleware::Next)
 
 #[cfg(test)]
 mod tests {
+    use super::{RouteBuildCounts, Uuid};
+
+    #[test]
+    fn build_counts_forget_a_site_with_no_router_of_its_own() {
+        let counts = RouteBuildCounts::default();
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        counts.record(true, &[a, b], |_| true);
+        counts.record(false, &[a], |site| *site == a);
+        let snapshot = counts.snapshot();
+        assert_eq!(snapshot.full, 1);
+        assert_eq!(snapshot.site(a), 2);
+        assert_eq!(snapshot.site(b), 0, "b has no router now");
+        assert_eq!(snapshot.sites.len(), 1, "only the sites served are kept");
+    }
+
     #[test]
     fn a_route_has_a_parameter_unless_its_braces_are_literal() {
         assert!(super::has_parameter("/trips/{year}"));

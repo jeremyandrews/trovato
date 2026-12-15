@@ -553,6 +553,44 @@ pub async fn set_rate_limits(
     Ok(())
 }
 
+/// Change some of a site's own rate limit budgets (BG66a) and leave the
+/// rest as stored: each `Some` in `change` is set, each `None` is kept. The
+/// merge is one `UPDATE`, so two operators changing different budgets of one
+/// site at once both keep their change, which a read, a merge here and a
+/// whole write ([`set_rate_limits`]) would not. Returns the budgets stored
+/// after the change.
+///
+/// # Errors
+///
+/// When there is no such site, a count is 0, or the write fails.
+pub async fn update_rate_limits(
+    pool: &PgPool,
+    machine_name: &str,
+    change: SiteRateLimits,
+) -> Result<SiteRateLimits> {
+    if change.requests == Some(0) || change.writes == Some(0) {
+        bail!("a site's budget is at least 1 a minute; leave it out for the install default");
+    }
+    let tenant = find_site(pool, machine_name).await?;
+    // Only the fields being set: a `None` is not serialized, so `||` keeps
+    // whatever the stored object has for it.
+    let patch = serde_json::to_value(change).context("failed to encode the rate limits")?;
+    let stored: Option<serde_json::Value> = sqlx::query_scalar(
+        "UPDATE tenant SET data = jsonb_set(COALESCE(data, '{}'::jsonb), '{rate_limit}', \
+             COALESCE(data -> 'rate_limit', '{}'::jsonb) || $2::jsonb) \
+         WHERE id = $1 RETURNING data -> 'rate_limit'",
+    )
+    .bind(tenant.id)
+    .bind(patch)
+    .fetch_one(pool)
+    .await
+    .context("failed to store the site's rate limits")?;
+    bump(CacheKind::TenantDomains);
+    Ok(stored
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default())
+}
+
 /// The BG69 migration, which gave every site permission its current name.
 #[cfg(test)]
 pub(crate) const SITE_RENAME_MIGRATION: &str =
