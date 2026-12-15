@@ -32,6 +32,31 @@ runs, so a target that is not here may still collide on a later run.
 | [Fixed Redis database](#fixed-redis-database) | 1 | `performance_test`'s Redis database 13 |
 | [Not a collision](#not-a-collision) | 1 | `tokenizer_parity` fails the same way in both lanes |
 
+## The gate on this pull request
+
+With the process-local lock class fixed, the gate on this pull request
+(run [49517786572](https://github.com/jeremyandrews/trovato/actions/runs/49517786572),
+head `9deca135f`) failed 37 targets on its first run, down from 103. 32 are
+in the classes below that this pull request does not fix, and
+`tokenizer_parity` is not a collision. The other four:
+
+- `integration_test`: its registration tests, which now take the
+  `user_registration` lock, found registration already closed in both
+  copies. The setting was left by targets that write `user_registration`
+  with no cross-process lock: with none at all (`access_rules_test`,
+  `rate_limit_roles_test`), or with a process-local one in targets that did
+  not fail themselves and so are not in the table (`registration_mode_test`,
+  `external_login_test`). That is
+  [state left by another target](#state-left-by-another-target); those
+  writers taking the same `user_registration` `SiteLock` would fix it.
+- `webauthn_management_test`, new here: fixed names, the fixed users
+  `fresh_user` clears of credentials, as in `webauthn_authentication_test`.
+- `cache_metrics_test`, new here: counts disturbed, a warm item load
+  counted no cache hit because the other copy's writes moved the item cache.
+- `bulk_action_test`, new here: the content listing came back without its
+  bulk form for `items_the_user_may_not_edit_are_counted_failed`; not yet
+  diagnosed.
+
 ## Every target
 
 | Target | Failing tests | Cause | Fix |
@@ -72,7 +97,7 @@ runs, so a target that is not here may still collide on a later run.
 | `group_conversation_plan_test` | `the_inbox_and_the_thread_read_through_indexes` | fixed names: fixed table `b298d_seed_plan` and fixed user ids | not fixed |
 | `group_test` | `fifty_grouped_items_cost_the_same_queries_as_fifty_ungrouped` | counts disturbed: cache generations bumped by the other copy between the warm render and the counted one | not fixed |
 | `image_metadata_test` | `storing_the_same_id_twice_writes_nothing_the_second_time` | unguarded network-wide state: `file_metadata_policy`, read without the file's (in-process) policy lock | not fixed |
-| `integration_test` | `e2e_ai_chat_rate_limit_returns_429`, `json_registration_creates_inactive_user`, `json_registration_returns_404_when_disabled`, `registration_form_returns_403_when_disabled` | process-local lock: `allow_user_registration` under `REGISTRATION_LOCK`, `ai_chat` under `AI_CHAT_LOCK` | locks fixed; `e2e_admin_list_users` still fails on the accounts each run leaves |
+| `integration_test` | `e2e_ai_chat_rate_limit_returns_429`, `json_registration_creates_inactive_user`, `json_registration_returns_404_when_disabled`, `registration_form_returns_403_when_disabled` | process-local lock: `allow_user_registration` under `REGISTRATION_LOCK`, `ai_chat` under `AI_CHAT_LOCK` | locks fixed; registration tests fail on `user_registration` left set by writers with no lock, and `e2e_admin_list_users` on the accounts each run leaves |
 | `item_form_roundtrip_test` | `a_record_reference_survives_an_edit` | fixed names: the created item found by the fixed title `Refers` | not fixed |
 | `item_render_parity_test` | `every_seeded_item_renders_as_its_snapshot` | fixed names: fixed item ids, types and admin, deleted by type | not fixed |
 | `item_save_landing_test` | `a_save_never_lands_on_another_site`, `an_alias_given_on_the_add_form_is_where_the_item_lives`, `the_admin_forms_land_on_the_item`, `the_item_forms_land_on_the_item_with_a_message` | state left by another target: `language_prefix_default` left on by an earlier target (`/en/` redirects) | not fixed |
