@@ -354,7 +354,7 @@ trovato-kernel::security_event_atomicity_test 5.3
 trovato-kernel::server_timing_test 5.2
 trovato-kernel::session_ended_security_test 4.0
 trovato-kernel::session_management_test 6.2
-trovato-kernel::site_noisy_neighbour_test 25.0
+trovato-kernel::site_noisy_neighbour_test 8.0
 trovato-kernel::site_operations_test 6.6 0.7
 trovato-kernel::site_queries_test 7.1
 trovato-kernel::site_url_ip_test 4.8

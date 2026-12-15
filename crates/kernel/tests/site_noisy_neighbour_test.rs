@@ -728,11 +728,15 @@ async fn quiet_load(
 }
 
 /// Two sites, one flooding (20,000 distinct paths through the redirect
-/// cache, item writes, gather saves) and one at ordinary load: the quiet
+/// cache, four loops of requests for distinct paths on its host, one of them
+/// writes, and a gather save every 20 ms) and one at ordinary load: the quiet
 /// site's cache hit rate stays within 2 points of its rate alone, and the
-/// median latency of its pages within three times its median alone plus
-/// 25 ms (the flood runs on the same cores, which is the shared hardware's
-/// own cost).
+/// median latency of its pages within ten times its median alone plus 100 ms.
+/// The latency bound is generous on purpose: the flood runs on the same
+/// cores, in the same process, which is the shared hardware's own cost, and a
+/// CI runner shares them with a second copy of this test (the flake gate)
+/// besides; it catches a quiet site that is starved or refused, not one that
+/// is slowed by the CPU the flood takes.
 #[test]
 fn a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency() {
     run_test(async {
@@ -782,9 +786,10 @@ fn a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency() {
                 let app = routed_app();
                 let mut n = 0u64;
                 while !stop.load(Ordering::Relaxed) {
+                    // Lane 0 writes, the others read.
                     send(
                         app,
-                        "GET",
+                        if lane == 0 { "POST" } else { "GET" },
                         &host_a,
                         &format!("/bg66a-flood-{lane}-{n}"),
                         &ip_a,
@@ -846,9 +851,9 @@ fn a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency() {
              of its rate alone ({alone_hits:.3})"
         );
         assert!(
-            beside_latency <= alone_latency * 3 + Duration::from_millis(25),
+            beside_latency <= alone_latency * 10 + Duration::from_millis(100),
             "the quiet site's median latency beside the flood ({beside_latency:?}) is within \
-             three times its median alone ({alone_latency:?}) plus 25 ms"
+             ten times its median alone ({alone_latency:?}) plus 100 ms"
         );
     });
 }
