@@ -15,6 +15,7 @@ pub mod admin_config;
 pub mod admin_confirm;
 pub mod admin_content;
 pub mod admin_content_type;
+pub mod admin_customise;
 pub mod admin_dashboard;
 #[cfg(test)]
 mod admin_design_tests;

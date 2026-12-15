@@ -1,0 +1,75 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{{ t(s="Customise {name}", name=theme.name) }}{% endblock page_title %}
+
+{% block content %}
+<p><a href="/admin/appearance">{{ t(s="Back to the themes") }}</a></p>
+<h2>{{ theme.name }}</h2>
+{% if theme.for_line %}<p>{{ t(s="For: {who}", who=theme.for_line) }}</p>{% endif %}
+
+<div id="appearance-status" role="status" class="customise-status"{% if message %} data-message="{{ t(s=message) }}"{% endif %}></div>
+{% if message %}<noscript><p class="notice">{{ t(s=message) }}</p></noscript>{% endif %}
+
+{% if confirm_reset %}
+<form class="admin-card customise-confirm" action="/admin/appearance/customise" method="post" aria-labelledby="reset-heading">
+    <input type="hidden" name="_token" value="{{ csrf_token }}">
+    <input type="hidden" name="theme" value="{{ theme.machine_name }}">
+    <h3 id="reset-heading">{{ t(s="Reset to theme defaults?") }}</h3>
+    <p>{{ t(s="This puts every colour and setting of {name} back to how the theme ships.", name=theme.name) }}</p>
+    <button class="button button--danger" type="submit" name="op" value="reset">{{ t(s="Yes, reset") }}</button>
+        <a class="button button--secondary" href="/admin/appearance/customise?theme={{ theme.machine_name }}">{{ t(s="Cancel") }}</a>
+</form>
+{% endif %}
+
+<form class="customise" action="/admin/appearance/customise" method="post" data-accent-url="/admin/appearance/customise/accent">
+    <input type="hidden" name="_token" value="{{ csrf_token }}">
+    <input type="hidden" name="theme" value="{{ theme.machine_name }}">
+
+    <section class="admin-card" aria-labelledby="group-colours">
+        <h3 id="group-colours">{{ t(s="Colours") }}</h3>
+        {% if colours.palettes %}
+        <fieldset class="customise-field">
+            <legend>{{ t(s="Palette") }}</legend>
+            <div class="palette-picks">
+                {% for p in colours.palettes %}
+                <label class="palette-pick">
+                    <input type="radio" name="palette" value="{{ p.id }}"{% if p.checked %} checked{% endif %}>
+                    <svg class="palette-swatch" viewBox="0 0 80 20" aria-hidden="true" focusable="false">{% for c in p.swatch %}<rect x="{{ loop.index0 * 10 }}" y="0" width="10" height="20" fill="{{ c }}"/>{% endfor %}</svg>
+                    <span class="palette-pick__name">{{ p.name }}</span>
+                </label>
+                {% endfor %}
+            </div>
+        </fieldset>
+        {% include "admin/appearance-accent.html" %}
+        {% endif %}
+        <fieldset class="customise-field">
+            <legend>{{ t(s="Light or dark") }}</legend>
+            {% for s in colours.schemes %}
+            <label class="scheme-pick">
+                <input type="radio" name="scheme" value="{{ s.value }}"{% if s.checked %} checked{% endif %}>
+                {% if s.value == "device" %}{{ t(s="Device") }}{% elif s.value == "light" %}{{ t(s="Light") }}{% else %}{{ t(s="Dark") }}{% endif %}
+            </label>
+            {% endfor %}
+        </fieldset>
+    </section>
+
+    {% for group in ["Type", "Layout", "Header and images"] %}
+    <section class="admin-card" aria-labelledby="group-{{ loop.index }}">
+        <h3 id="group-{{ loop.index }}">{{ t(s=group) }}</h3>
+        <p class="customise-hint">{{ t(s="Nothing to change here yet.") }}</p>
+    </section>
+    {% endfor %}
+
+    <div class="action-bar">
+        {% if is_current %}
+        <button class="button" type="submit" name="op" value="save">{{ t(s="Save") }}</button>
+        {% else %}
+        <button class="button" type="submit" name="op" value="save_use">{{ t(s="Save and use this theme") }}</button>
+        <button class="button button--secondary" type="submit" name="op" value="save">{{ t(s="Save for later") }}</button>
+        {% endif %}
+        <button class="button button--secondary" type="submit" name="op" value="discard" formnovalidate>{{ t(s="Discard") }}</button>
+        <a class="button button--secondary" href="/admin/appearance/customise?theme={{ theme.machine_name }}&amp;confirm=reset">{{ t(s="Reset to theme defaults") }}</a>
+    </div>
+</form>
+<script src="/static/js/customise.js?v={{ asset_version() }}" defer></script>
+{% endblock content %}

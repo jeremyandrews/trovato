@@ -1860,6 +1860,7 @@ pub fn router() -> Router<AppState> {
         .merge(super::admin_text_format::router())
         // Appearance: the default and admin themes (B108)
         .merge(super::admin_appearance::router())
+        .merge(super::admin_customise::router())
         // Plugin-queue dead-letter admin (P11d / D-46)
         // AJAX endpoint
         .route("/system/ajax", post(ajax_callback))

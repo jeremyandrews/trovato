@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::SiteConfig;
 use trovato_kernel::theme::choice::{self, Writer};
-use trovato_kernel::theme::{ThemeSettings, registry};
+use trovato_kernel::theme::registry;
+use trovato_kernel::theme::settings::ThemeSettings;
 use uuid::Uuid;
 
 const NETWORK_HOST: &str = "network.theme-gallery-test.invalid";
@@ -62,7 +63,6 @@ fn app() -> &'static TestApp {
 struct Blog {
     host: String,
     tenant: Uuid,
-    owner: String,
     cookies: String,
 }
 
@@ -120,7 +120,7 @@ async fn blog(app: &'static TestApp, label: &str) -> Blog {
     .await
     .expect("create site");
     let tenant = created.tenant.id;
-    let db = app.db.clone();
+    let (db, name) = (app.db.clone(), owner.clone());
     defer_cleanup(move || async move {
         for sql in [
             "DELETE FROM site_config WHERE tenant_id = $1",
@@ -129,7 +129,7 @@ async fn blog(app: &'static TestApp, label: &str) -> Blog {
             let _ = sqlx::query(sql).bind(tenant).execute(&db).await;
         }
         let _ = sqlx::query("DELETE FROM users WHERE name = $1 OR tenant_id = $2")
-            .bind(&owner)
+            .bind(&name)
             .bind(tenant)
             .execute(&db)
             .await;
@@ -147,7 +147,6 @@ async fn blog(app: &'static TestApp, label: &str) -> Blog {
     Blog {
         host,
         tenant,
-        owner,
         cookies,
     }
 }
@@ -430,19 +429,12 @@ fn reset_returns_the_themes_defaults_and_discard_writes_nothing() {
 }
 
 #[test]
-fn another_site_s_owner_and_a_member_without_the_owner_role_are_refused_everywhere() {
+fn another_sites_owner_is_refused_on_every_route() {
     run_test(async {
         let app = app();
         take_turn(app).await;
         let (a, b) = (blog(app, "ref-a").await, blog(app, "ref-b").await);
         // B's owner, on A's host with B's session.
-        let intruder = Blog {
-            host: a.host.clone(),
-            tenant: a.tenant,
-            owner: b.owner.clone(),
-            cookies: b.cookies.clone(),
-        };
-        let _ = &intruder.owner;
         let page = format!("{CUSTOMISE}?theme=harbour");
         let get_routes = [GALLERY, &page, "/admin/appearance/harbour/screenshot"];
         let post_routes = [
@@ -453,7 +445,8 @@ fn another_site_s_owner_and_a_member_without_the_owner_role_are_refused_everywhe
             ),
         ];
         for path in get_routes {
-            let (status, _) = get(app, &intruder, path).await;
+            let (status, _, _) =
+                send(app, &a.host, &b.cookies, Request::get(path), String::new()).await;
             assert!(
                 [StatusCode::FORBIDDEN, StatusCode::UNAUTHORIZED].contains(&status),
                 "{path}: {status}"
