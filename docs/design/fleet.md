@@ -181,10 +181,10 @@ are "copied in real time to a second data center in a different region" and
 served from it if the primary fails; the primary cannot be changed once
 chosen (https://wordpress.com/support/choose-your-sites-primary-data-center/,
 https://wordpress.com/blog/2022/12/16/maximize-your-sites-performance-by-choosing-your-primary-data-center/).
-In 2010 it held "10^8 blogs spread across 10^2 master servers, each
-containing 10^3 databases"
+In 2010 it held about 10^8 sites on 10^2 master servers, each holding
+10^3 databases (paraphrased)
 (https://lists.wordpress.org/pipermail/wp-hackers/2010-May/031913.html); in
-2011 "24 million blogs across more than 550 MySQL servers"
+2011 24 million sites on more than 550 MySQL servers (paraphrased)
 (https://barry.blog/2011/07/20/hyperdb-lag-detection/). HyperDB places
 tables in databases by callbacks and fails over between hosts that hold the
 same data (https://wordpress.org/plugins/hyperdb/). How the edge routes a
@@ -199,9 +199,9 @@ replicas.
 **Ghost(Pro): one stack, no sharding.** Ghost(Pro) runs "the same stack" as
 self hosting, and Ghost says "Clustering or sharding is not supported"; it
 scales with a CDN in front of one instance (https://docs.ghost.org/hosting).
-A 2016 post describes cache servers that "direct requests to the correct
-blogs" in front of an app server pool and one MySQL cluster of about 500 GB
-for tens of thousands of blogs
+A 2016 post describes cache servers that direct each request to the right
+site, in front of an app server pool and one MySQL cluster of about 500 GB
+for tens of thousands of sites (paraphrased)
 (https://ghost.org/changelog/migrating-to-digitalocean/); whether each site
 is its own process today is unverified. Custom domains are a CNAME to the
 site's `ghost.io` name, with automatic certificates
