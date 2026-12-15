@@ -141,6 +141,8 @@ async fn clean_queue(pool: &PgPool) {
 async fn turn() -> &'static Fixture {
     let fixture = fixture();
     hold_until_cleanup(TURN.lock().await);
+    // The plugin's queue is shared by every process and test file that drains it.
+    common::hold_across_processes(&fixture.app.db, "trovato_webhooks_queue").await;
     common::ensure_plugin_tables(&fixture.app, PLUGIN);
     fixture.app.state.set_plugin_enabled(PLUGIN, true);
     clean_queue(&fixture.app.db).await;

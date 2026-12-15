@@ -27,9 +27,9 @@
             <tr>
                 <th scope="row"><code id="row-{{ delivery.id }}">{{ delivery.event }}</code></th>
                 <td>{{ list::status(label=delivery.status, kind=delivery.kind) }}</td>
-                <td>{% if delivery.status_code %}{{ delivery.status_code }}{% else %}-{% endif %}</td>
+                <td>{% if delivery.status_code %}{{ delivery.status_code }}{% else %}{{ t(s="None") }}{% endif %}</td>
                 <td>{{ delivery.attempts }}</td>
-                <td>{% if delivery.duration_ms is number %}{{ delivery.duration_ms }} ms{% else %}-{% endif %}</td>
+                <td>{% if delivery.duration_ms is number %}{{ t(s="{ms} ms", ms=delivery.duration_ms) }}{% else %}{{ t(s="None") }}{% endif %}</td>
                 <td>{{ admin_time(ts=delivery.created) }}</td>
                 <td>{{ delivery.response }}</td>
                 <td class="operations">
