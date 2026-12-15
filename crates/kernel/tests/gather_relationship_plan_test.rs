@@ -32,6 +32,8 @@ fn scale() -> Scale {
 #[test]
 fn relationship_gathers_keep_their_indexes() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("gather_relationship_seed:relationship_gathers_keep_their_indexes");
+        TURN.hold().await;
         let app = shared_app().await;
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
         seed::register_tables();
