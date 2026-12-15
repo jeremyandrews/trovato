@@ -7,6 +7,17 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Moving to a new domain: `SITE_URL_ALIASES` and `trovato domain rewrite-links`
+
+Nothing changes unless you set `SITE_URL_ALIASES`, which is empty by default, so
+no request is redirected. If you move a site to a new domain, set it to the old
+host name; the old host then answers `301` to the new one (health probes, ACME
+challenges and `/.well-known/webauthn` excepted). Startup refuses an alias that
+is the `SITE_URL` host. Stored links, and the sender address (`SMTP_FROM_EMAIL`
+and `site_mail`), are moved by hand: see
+[changing the domain](docs/operations/changing-domain.md). To find out whether
+this concerns you: whether `SITE_URL` is changing.
+
 <!-- guard: the old names, for upgrading -->
 ## Site replaces blog: commands, paths, permissions, tables and a manifest key
 

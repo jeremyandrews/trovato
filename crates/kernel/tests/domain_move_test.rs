@@ -9,6 +9,7 @@ mod common;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use common::TestApp;
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::services::domain_rewrite;
 use uuid::Uuid;
 
@@ -45,7 +46,10 @@ fn alias_host_gets_a_301_keeping_path_and_query() {
         );
         let root = get(&app, "old.example.test", "/").await;
         assert_eq!(root.status(), StatusCode::MOVED_PERMANENTLY);
-        assert_eq!(root.headers()[header::LOCATION], "https://new.example.test/");
+        assert_eq!(
+            root.headers()[header::LOCATION],
+            "https://new.example.test/"
+        );
     });
 }
 
@@ -132,19 +136,31 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
         sqlx::query("INSERT INTO item_revision (id,item_id,author_id,title,status,fields,created,log) VALUES ($1,$2,$3,'B392 item',1,$4::jsonb,1,'first')")
             .bind(revision).bind(item).bind(author).bind(&body).execute(&db).await.unwrap();
         sqlx::query("UPDATE item SET current_revision_id=$1 WHERE id=$2")
-            .bind(revision).bind(item).execute(&db).await.unwrap();
+            .bind(revision)
+            .bind(item)
+            .execute(&db)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO comment(id,item_id,author_id,body,status,created,changed) VALUES ($1,$2,$3,$4,1,1,1)")
             .bind(comment).bind(item).bind(author)
             .bind(format!("see {from}/x and HTTP://{} done", old_host.to_uppercase()))
             .execute(&db).await.unwrap();
-        sqlx::query("INSERT INTO menu_link (id,menu_name,path,title,weight,hidden,plugin,stage_id,created,changed) VALUES ($1,'b392',$2,'B392',0,false,'core','live',0,0)")
-            .bind(menu).bind(format!("{from}/menu")).execute(&db).await.unwrap();
-        sqlx::query("INSERT INTO tile (id,machine_name,label,config,stage_id) VALUES ($1,$2,'B392','{}','live')")
-            .bind(tile).bind(format!("b392_{tag}")).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO menu_link (id,menu_name,path,title,weight,hidden,plugin,stage_id,created,changed) VALUES ($1,'b392',$2,'B392',0,false,'core',$3,0,0)")
+            .bind(menu).bind(format!("{from}/menu")).bind(LIVE_STAGE_ID).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO tile (id,machine_name,label,config,stage_id) VALUES ($1,$2,'B392','{}',$3)")
+            .bind(tile).bind(format!("b392_{tag}")).bind(LIVE_STAGE_ID).execute(&db).await.unwrap();
         sqlx::query("UPDATE tile SET config = jsonb_build_object('html', $2::text) WHERE id=$1")
-            .bind(tile).bind(format!("<a href=\"{from}/t\">t</a>")).execute(&db).await.unwrap();
+            .bind(tile)
+            .bind(format!("<a href=\"{from}/t\">t</a>"))
+            .execute(&db)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO site_config (key,value) VALUES ($1, to_jsonb($2::text))")
-            .bind(&config_key).bind(format!("{from}/")).execute(&db).await.unwrap();
+            .bind(&config_key)
+            .bind(format!("{from}/"))
+            .execute(&db)
+            .await
+            .unwrap();
 
         let cleanup_db = db.clone();
         let cleanup_key = config_key.clone();
@@ -167,7 +183,10 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
         let dry = domain_rewrite::run(&db, &from, to, false).await.unwrap();
         assert!(!dry.applied);
         let rows = |r: &domain_rewrite::RewriteReport, t: &str| {
-            r.targets.iter().find(|x| x.table == t).map_or(0, |x| x.rows)
+            r.targets
+                .iter()
+                .find(|x| x.table == t)
+                .map_or(0, |x| x.rows)
         };
         for table in ["item", "comment", "menu_link", "tile", "site_config"] {
             assert_eq!(rows(&dry, table), 1, "{table}");
@@ -188,18 +207,33 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
         };
         assert_eq!(revisions().await.unwrap(), 1);
         let stored: String = sqlx::query_scalar("SELECT fields::text FROM item WHERE id=$1")
-            .bind(item).fetch_one(&db).await.unwrap();
+            .bind(item)
+            .fetch_one(&db)
+            .await
+            .unwrap();
         assert!(stored.contains(&format!("https://{old_host}/b")));
 
         // Apply.
         let applied = domain_rewrite::run(&db, &from, to, true).await.unwrap();
         assert!(applied.applied);
         let fields: String = sqlx::query_scalar("SELECT fields::text FROM item WHERE id=$1")
-            .bind(item).fetch_one(&db).await.unwrap();
+            .bind(item)
+            .fetch_one(&db)
+            .await
+            .unwrap();
         assert!(fields.contains("https://new.example.test/a"), "{fields}");
-        assert!(fields.contains("https://new.example.test/b?x=1"), "{fields}");
-        assert!(fields.contains(&format!("{from}.org/c")), "boundary: {fields}");
-        assert!(fields.contains(&format!("{from}-shop.test/d")), "boundary: {fields}");
+        assert!(
+            fields.contains("https://new.example.test/b?x=1"),
+            "{fields}"
+        );
+        assert!(
+            fields.contains(&format!("{from}.org/c")),
+            "boundary: {fields}"
+        );
+        assert!(
+            fields.contains(&format!("{from}-shop.test/d")),
+            "boundary: {fields}"
+        );
         assert!(!fields.contains(&format!("http://{old_host}/")), "{fields}");
         assert_eq!(revisions().await.unwrap(), 2);
         let (log, current_fields): (String, String) = sqlx::query_as(
@@ -208,16 +242,35 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
         assert_eq!(log, format!("Domain move: {from} to {to}"));
         assert_eq!(current_fields, fields);
         let comment_body: String = sqlx::query_scalar("SELECT body FROM comment WHERE id=$1")
-            .bind(comment).fetch_one(&db).await.unwrap();
-        assert_eq!(comment_body, "see https://new.example.test/x and https://new.example.test done");
+            .bind(comment)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            comment_body,
+            "see https://new.example.test/x and https://new.example.test done"
+        );
         let path: String = sqlx::query_scalar("SELECT path FROM menu_link WHERE id=$1")
-            .bind(menu).fetch_one(&db).await.unwrap();
+            .bind(menu)
+            .fetch_one(&db)
+            .await
+            .unwrap();
         assert_eq!(path, "https://new.example.test/menu");
         let tile_cfg: String = sqlx::query_scalar("SELECT config::text FROM tile WHERE id=$1")
-            .bind(tile).fetch_one(&db).await.unwrap();
-        assert!(tile_cfg.contains("https://new.example.test/t"), "{tile_cfg}");
-        let site: String = sqlx::query_scalar("SELECT value #>> '{}' FROM site_config WHERE key=$1")
-            .bind(&config_key).fetch_one(&db).await.unwrap();
+            .bind(tile)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert!(
+            tile_cfg.contains("https://new.example.test/t"),
+            "{tile_cfg}"
+        );
+        let site: String =
+            sqlx::query_scalar("SELECT value #>> '{}' FROM site_config WHERE key=$1")
+                .bind(&config_key)
+                .fetch_one(&db)
+                .await
+                .unwrap();
         assert_eq!(site, "https://new.example.test/");
 
         // A second run finds nothing and adds no revision.

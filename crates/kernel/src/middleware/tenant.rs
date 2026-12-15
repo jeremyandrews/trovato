@@ -292,7 +292,10 @@ pub async fn resolve_tenant(
         &state.runtime().site_url_aliases,
         &state.runtime().site_url,
         request.method(),
-        request.headers().get(header::HOST).and_then(|h| h.to_str().ok()),
+        request
+            .headers()
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok()),
         request.uri(),
     ) {
         return (

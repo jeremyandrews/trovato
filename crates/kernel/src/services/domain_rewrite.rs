@@ -123,7 +123,10 @@ impl RewriteReport {
 
     /// The report as the command prints it.
     pub fn render(&self) -> String {
-        let mut out = format!("Links to {} (http:// and https://) -> {}\n", self.from, self.to);
+        let mut out = format!(
+            "Links to {} (http:// and https://) -> {}\n",
+            self.from, self.to
+        );
         for t in &self.targets {
             out.push_str(&format!("{}.{}: {} rows\n", t.table, t.column, t.rows));
             for e in &t.examples {
@@ -225,7 +228,10 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
     }
     let mut targets = Vec::new();
 
-    let rows: i64 = sqlx::query_scalar(ITEM_COUNT).bind(&pattern).fetch_one(&mut *tx).await?;
+    let rows: i64 = sqlx::query_scalar(ITEM_COUNT)
+        .bind(&pattern)
+        .fetch_one(&mut *tx)
+        .await?;
     let examples: Vec<Option<String>> = sqlx::query_scalar(ITEM_EXAMPLES)
         .bind(&pattern)
         .fetch_all(&mut *tx)
@@ -273,7 +279,10 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
                 .unwrap_or(0),
         )
         .unwrap_or(0);
-        let ids: Vec<Uuid> = sqlx::query_scalar(ITEM_IDS).bind(&pattern).fetch_all(&mut *tx).await?;
+        let ids: Vec<Uuid> = sqlx::query_scalar(ITEM_IDS)
+            .bind(&pattern)
+            .fetch_all(&mut *tx)
+            .await?;
         for id in ids {
             let revision = Uuid::now_v7();
             sqlx::query(ITEM_REVISION)
@@ -326,8 +335,14 @@ mod tests {
 
     #[test]
     fn origins_are_validated() {
-        assert_eq!(parse_origin("https://Old.Example/").unwrap(), "https://old.example");
-        assert_eq!(parse_origin("http://a.test:8080").unwrap(), "http://a.test:8080");
+        assert_eq!(
+            parse_origin("https://Old.Example/").unwrap(),
+            "https://old.example"
+        );
+        assert_eq!(
+            parse_origin("http://a.test:8080").unwrap(),
+            "http://a.test:8080"
+        );
         assert!(parse_origin("old.example").is_err());
         assert!(parse_origin("https://old.example/blog").is_err());
         assert!(parse_origin("ftp://old.example").is_err());

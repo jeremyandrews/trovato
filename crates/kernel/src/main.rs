@@ -4422,7 +4422,9 @@ async fn print_alias_state(config: &Config, new_site_url: &str, pool: &sqlx::PgP
                 config.site_url_aliases.join(", ")
             }
         );
-        println!("Old origin to rewrite: use `trovato domain rewrite-links --from <old origin> --to <new origin>`.");
+        println!(
+            "Old origin to rewrite: use `trovato domain rewrite-links --from <old origin> --to <new origin>`."
+        );
         return;
     }
     if config.site_url_aliases.contains(&old_host) {
