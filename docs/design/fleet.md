@@ -32,6 +32,13 @@ each decision changes between them:
 | Installs at 15,000 sites | 60 | 8 |
 | Installs at 100,000 sites | 400 | 50 |
 
+The two numbers are the **fill target**, what an install holds when placement
+closes it: 80% of the limit BG64 measures (a measured limit of about 310 or
+2,500). Every count below (installs, waves, connections, cost) is at the fill
+target, so it is what the fleet actually runs; the fleet also keeps two open
+installs per region partly filled (decision 4), a rounding error at either
+size.
+
 **The first rule: the control plane never serves.** Serving a site never
 depends on the fleet layer being up. An outage of the registry, the router's
 control side, or the fleet tooling stops changes (creates, moves, upgrades,
@@ -261,12 +268,16 @@ that knows where each tenant lives and forwards, the backends unaware of
 the routing; and forwarding across regions from that router rather than
 from DNS.
 
-**What the survey settles.** Every host that scales to millions of tenants
-keeps a routing table outside the tenants' databases and looks the host up
-at a proxy it runs (Shopify's Sorting Hat, Ghost's cache servers, Fly's
-replay); none changes DNS to move a tenant. Moves are routine (Shopify moves
-pods daily), balanced on measured load. Custom domains are a CNAME to one
-target and a certificate the edge issues.
+**What the survey settles.** Of the hosts that document it, each keeps a
+routing table outside the tenants' databases and looks the host up at a
+proxy it runs (Shopify's Sorting Hat, Ghost's cache servers in 2016, Fly's
+replay), and Shopify moves tenants by updating that table, not DNS.
+WordPress.com's edge routing, and Substack's and Medium's placement, are not
+documented, so nothing here rests on them. Shopify's moves are routine (its
+pods "move on a daily basis",
+https://shopify.engineering/a-pods-architecture-to-allow-shopify-to-scale)
+and balanced on measured use. Custom domains are a CNAME to one target and a
+certificate the edge issues (Ghost, Cloudflare for SaaS, Fly.io).
 
 ## Decisions
 
@@ -303,8 +314,15 @@ fleet tool to create, suspend or delete; it writes nothing directly.
 **How it stays true.** The install is the truth for what it holds; the
 registry is the truth for where a site should be and where its hosts route.
 A **reconciler** in the fleet tool runs every 5 minutes: it reads each
-install's sites and domains (a read only `trovato site list --json`, a new
-kernel command, run as a Job in the install's namespace) and compares:
+install's sites, states and domains (a read only `trovato site list --json`,
+a new kernel command reading `tenant` and `tenant_domain` only, two indexed
+queries whose cost grows with the install's site count, never with its
+content), run by `kubectl exec` in a running pod of the install, so no pod
+starts. At most 20 installs are read at once; a cycle that is still running
+when the next is due skips it. At 400 installs and an exec of about a second
+a cycle takes about 20 seconds; at 50, a few. Row and file counts are not
+part of it: they come once a day with the usage numbers (decision 6). It
+compares:
 
 | Disagreement | Meaning | Action |
 |---|---|---|
@@ -342,10 +360,17 @@ enough because it is not on the serving path. At 250 sites per install the
 `install` table has 400 rows, at 2,000 it has 50; nothing else changes.
 
 **If this is wrong.** If the registry is lost, the routes still serve
-(decision 2) and every install still holds its sites; the registry is rebuilt
-from the installs (`trovato-fleet registry rebuild`, the reconciler run in
-reverse), losing only the move journal and usage history since the last
-snapshot. If the reconciler is wrong, it reports and does not act, so the
+(decision 2) and every install still holds its sites. It is restored from its
+own backup first (point in time recovery, 5 minute recovery point), which
+brings back every registry only field: placement intent, billing references,
+Cloudflare hostname ids, move state and tombstones. Only if the backups are
+also lost is it rebuilt from outside (`trovato-fleet registry rebuild`):
+sites, states and host names from the installs; Cloudflare hostname ids by
+listing the zone's custom hostnames; billing references from BG5's own
+records. What that cannot recover is named: tombstones (a deleted site has
+no row anywhere; its erasure date is then the deletion's retention end), the
+move journal (a site found on two installs is routed to the one whose copy
+is not frozen, and the other is listed for the operator) and usage history. If the reconciler is wrong, it reports and does not act, so the
 damage is a wrong digest line.
 
 ### 2. Routing
@@ -359,7 +384,20 @@ a router there maps the host name to its install.**
 - Custom domains: one **Cloudflare for SaaS custom hostname** per domain, all
   with the zone's one fallback origin, the home region's front door. The
   customer points a CNAME at `cname.trovato.site`; Cloudflare issues and
-  renews the edge certificate.
+  renews the edge certificate. A CNAME to that shared target proves nothing
+  about who asked for the name, so a domain is proved first: the fleet gives
+  the requesting site a fresh random token for that host name, the owner
+  publishes it as a TXT record at `_trovato.<host>`, and only when the fleet
+  reads it does it create the custom hostname. A token is bound to one site
+  and one host name, expires in 7 days, and is never reused: a domain freed by
+  a deleted site, or held by another site, needs a fresh proof by the new
+  requester, and a name already active on another site is refused until that
+  site removes it. Because the Cloudflare hostname is created only after the
+  proof, pending requests take no Cloudflare quota. Limits: 5 custom domains
+  a site, 2 unproved requests a site at once, and new requests refused fleet
+  wide past 80% of the plan's hostname ceiling (50,000 below Enterprise),
+  which the digest reports from 60%. A created hostname not active in 7 days
+  is deleted.
 - The front door is the region's ALB, with one default rule to the **router**:
   a Deployment of HAProxy (3 replicas, one per zone) whose host map is the
   registry's routes. The router forwards with the request's `Host` unchanged
@@ -372,12 +410,20 @@ a router there maps the host name to its install.**
   more than 1% fewer hosts than the one it replaces is refused by the
   publisher without an explicit flag, and refused again by the routers
   (morning alert), so one bad publish cannot unroute the fleet.
-- A move flips one map line. **No DNS changes on a move**: the host's Cloudflare
+- The map is two tables: host name to site, and site to `(region,
+  install)`. HAProxy looks up both. A move flips the site's one line in the
+  second table, so every host name of the site (its subdomain and its custom
+  domains) moves at once. **No DNS changes on a move**: the host's Cloudflare
   record or custom hostname still points at the same front door, so the move
   is live in under 30 seconds (publish, poll, load).
 - A second region: every router holds the whole fleet's map, entries naming
   `(region, install)`. A request for a site in another region is forwarded to
-  that region's front door. Cloudflare's wildcard and fallback origin then
+  that region's front door with a hop header (`X-Trovato-Hop`, stripped from
+  every request arriving from Cloudflare). A router that receives a forwarded
+  request never forwards it again: it serves it if its own map puts the site
+  in its region, and otherwise answers `503` with `Retry-After: 5`. So two
+  regions holding different map versions during a cross region move cost a
+  few seconds of 503s, never a loop. Cloudflare's wildcard and fallback origin then
   point at a Cloudflare load balancer (price unverified, checked in part
   F23) with both front doors as a failover pool, so either region's routers can take all traffic and forward it.
 
@@ -480,21 +526,37 @@ installs all run the release image, so they share one.
 | Cap | Where | At 250 per install (400 installs) | At 2,000 per install (50 installs) | Lifted by |
 |---|---|---|---|---|
 | 16 Redis databases per Valkey group | `modules/install` validation; ElastiCache default `databases` | needs 25 groups as is | needs 4 groups as is | set `databases` to 1,024 in the cell's parameter group at creation (modifiable, 1 to 10,000) and widen the validation; one group per cell |
-| RDS connections | `max_connections`, 5,000 ceiling by default | 400 installs × 2 to 6 pods × 10 = 8,000 to 24,000 | 50 × 4 to 12 pods × 10 = 2,000 to 6,000 | PgBouncer per cell in transaction mode (as `production-hosting.md` decision 3 already names), each pod's pool through it; and more cells |
+| RDS connections | `max_connections`, 5,000 ceiling by default | 400 installs × 2 to 6 pods × 10 = 8,000 to 24,000 | 50 × 4 to 12 pods × 10 = 2,000 to 6,000 | PgBouncer per cell in transaction mode (as `production-hosting.md` decision 3 already names), each pod's main pool through it, once the kernel keeps its session bound work on a small direct pool (below); and more cells |
 | RDS instances per region | 40, adjustable (https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html) | 10 cells plus the registry | 10 cells plus the registry | not reached |
 | ElastiCache nodes per region | 300, adjustable (https://docs.aws.amazon.com/general/latest/gr/elasticache-service.html) | 20 nodes | 20 nodes | not reached |
 | ACM names per certificate, ALB certificates and rules | see "What `main` does today" | gone | gone | decision 2: one certificate, one rule |
 | SES identities | 10,000 per region, adjustable (https://docs.aws.amazon.com/ses/latest/dg/quotas.html) | a custom domain that sends its own mail takes one | same | a quota raise; until then sites send from the network's identity |
-| Minute cron | a CronJob per install | 400 pod starts a minute | 50 a minute | one cron caller Deployment per region posting to every install's `/cron/<key>` in turn (part F12) |
+| Minute cron | a CronJob per install | 400 pod starts a minute | 50 a minute | one cron caller Deployment per region posting to every install's `/cron/<key>` each minute, concurrently (part F12) |
 
 **Cell size.** `production-hosting.md`'s growth column sizes one
 `db.m8g.xlarge` for about ten thousand sites; that is an assumption, not a
 measurement, and this design uses it until BG64 replaces it: **one cell per
 10,000 sites**, so 2 cells at 15,000 and 10 at 100,000, at either install
 size. At 250 per install a cell holds 40 installs (40 databases, 40 Redis
-databases, PgBouncer mandatory: 40 × 2 pods × 10 = 800 connections at rest);
-at 2,000 per install it holds 5 (PgBouncer needed only past about 17 pods in
-the cell).
+databases, 40 × 2 pods × 10 = 800 connections at rest and up to 2,400 at
+6 pods each, so PgBouncer is mandatory); at 2,000 per install it holds 5,
+20 to 60 pods, 200 to 600 connections, under the 60% line of about 1,020
+(about 100 pods, as `production-hosting.md` decision 3 says), so no pooler.
+
+**What transaction pooling breaks, and the answer.** A transaction pooler
+gives successive transactions any server session, so anything that holds a
+session across statements breaks behind it. The kernel has three: the field
+index build's session advisory locks (`crates/kernel/src/gather/field_index.rs`,
+`LOCK_SQL`, `DDL_TRY_LOCK_SQL` and the lock taken with key 208), and the
+`PgListener`s of the timer worker (`crates/kernel/src/timer/mod.rs`) and the
+import worker (`crates/kernel/src/import/job.rs`, which also holds
+`pg_advisory_lock_shared`); `trovato migrate`'s lock (`crates/kernel/src/migrate.rs`)
+already connects directly. So the kernel first gains a second, small pool
+(`DATABASE_SESSION_URL`, 2 connections a pod, straight to RDS) that every
+session bound path uses, with a test that fails when a session advisory lock
+or a listener is taken on the main pool (part F11a); only then does the main
+pool go through PgBouncer (F11). At 250 per install that is 40 × 6 × 2 = 480
+direct connections a cell at most, inside the budget.
 
 **Alternatives rejected.**
 - *Keep installs in `terraform.tfvars`.* One state with 400 installs is a plan
@@ -516,8 +578,9 @@ console step today, turning on an opt in region, is per region.
 
 **A new site** goes to an `open` install in the region the signup chooses
 (today only Milan), chosen **round robin among open installs**, so a burst of
-signups (or of abuse) spreads. An install is `open` until it reaches 80% of
-its site limit or any BG64 signal passes its threshold, then `closed`. The
+signups (or of abuse) spreads. An install is `open` until it reaches its fill
+target (80% of the limit BG64 measures; 250 or 2,000 in this design) or any
+BG64 signal passes its threshold, then `closed`. The
 fleet keeps at least two open installs per region, and opens a new install
 (`install create`) when open headroom falls below 14 days of the last 30
 days' signups. At 250 per install that is a new install every 1 to 2 weeks
@@ -537,13 +600,18 @@ at 100 signups a week; at 2,000, every few months.
 - **Automatic**: a site whose export is under 1 GB moving between two
   installs in the same region and on the same version, for a reason in the
   table's first three rows or a drain. These are the many.
-- **The operator's yes**: a site over 1 GB, any cross region move, any move
-  the fleet has not made before for that site in 30 days, and every move
-  while a fleet upgrade is in progress. The morning digest lists the proposed
+- **The operator's yes**: a site over 1 GB, any cross region move, a site
+  that has already moved automatically twice in the last 30 days (so a
+  wrong signal cannot bounce a site between installs), and every move while
+  a fleet upgrade is in progress. A site's first move, and a move after a
+  quiet month, are automatic when the first rule holds. The morning digest lists the proposed
   moves with their reasons; `trovato-fleet move approve <ids>` runs them.
 
-**Rate limits**, so a rebalance never overloads an install:
-- one move at a time per install, as source or target;
+**Rate limits**, so a rebalance never overloads an install. They are
+enforced where moves run (`trovato-fleet move`, part F13), so a drain, a
+rebalance and an operator's own move all obey them:
+- one move at a time per install as a target; as a source, one at a time,
+  or up to 3 at once to 3 different targets while the install is draining;
 - at most 20 moves an hour fleet wide, and only in the region's quiet hours
   (01:00 to 06:00 local) unless the operator runs them;
 - a move waits while the source or target install burns its latency budget
@@ -553,12 +621,31 @@ at 100 signups a week; at 2,000, every few months.
   minutes (estimated from its export size) is never automatic, and its owner
   is told the time beforehand.
 
-At 20 moves an hour and 5 quiet hours a night, the fleet moves 100 sites a
-night, 700 a week: draining a 250 site install takes 3 nights, a 2,000 site
-install 3 weeks. That is the clearest difference between the two ends: small
-installs drain and rebalance quickly; large installs need a drain planned a
-month ahead, or a higher rate with one move per install pair rather than per
-install.
+**How fast an install drains.** A source moves its sites one after another
+(three at once while draining), so the drain rate is set by how long one
+move takes from freeze to the map flip, which S31 and BG64 will measure. With
+an assumed 5 minutes a move, 5 quiet hours give 60 moves a night per stream,
+180 with three: a 250 site install drains in 2 nights, a 2,000 site install
+in 12. At 10 minutes a move, the longest an automatic move may take, it is 3
+nights and 23. Latency pauses lengthen both, and the fleet wide cap of 20 an
+hour applies only to rebalancing, not to a drain the operator started. That
+is the clearest difference between the two ends: small installs drain in
+days; a large one needs its drain planned weeks ahead.
+
+**The cutover boundary.** A move commits when the map that sends the site to
+the target is published. Before that, the source is frozen and the target
+holds a disabled copy no request reaches: `move abort` deletes the target's
+copy and thaws the source, losing nothing. After it, the target takes writes
+and there is no abort: the only ways on are `move resume` (mark the source
+`moved`, then delete it after the grace) or a new move back. The source keeps
+its frozen copy until the grace ends (7 days) and is never thawed once the
+map has flipped. If the fleet tool dies before the flip, the source would
+stay frozen with nobody to thaw it, so S28's freeze takes a lease
+(`trovato site freeze --lease 60m`): the install thaws the site by itself
+when the lease runs out without a `moved`, and the fleet tool renews it while
+the move runs. A map published after the lease ran out would send writes to
+a stale copy, so the fleet tool checks the lease is live before it publishes
+and aborts if not.
 
 **Alternatives rejected.** *Fill first* (one install to its limit, then the
 next) keeps installs few but puts every new site, and every new abuser,
@@ -570,7 +657,7 @@ a cross region or large move is a customer visible window that a person
 should choose.
 
 **If this is wrong.** If moves are slower than estimated (BG64 and S31 will
-tell), draining is slower and the 80% close threshold has to fall, which
+tell), draining is slower and the fill target has to fall, which
 needs more installs and raises the per install costs of decision 8.
 
 ### 5. Fleet upgrades
@@ -593,9 +680,15 @@ image upgrade. Every install runs the same image digest except during a wave.
 
 At about 15 minutes per install and 10 at a time, wave 4 takes 7 hours at
 400 installs and under 1 hour at 50. **The fleet runs two versions for at
-most 72 hours** (canary soak, waves, one halted wave's investigation); after
-that the fleet tool says so in the digest every morning and refuses a
-second, newer upgrade until the first is everywhere or rolled back. While two
+most 72 hours** (canary soak, waves, one halted wave's investigation). The
+limit is enforced: when it passes with the wave still incomplete, the fleet
+tool rolls the upgraded installs back to the previous image (`rollback.sh`
+per install, safe because every migration is expand only), unless the
+operator extends it once by up to 72 hours (`upgrade extend`). It also
+refuses a second, newer upgrade while one is open. The one case it cannot
+bound is an incompatible release (below), which cannot roll back by image:
+there the fleet runs two versions until the last install is done, and moves
+wait that long. While two
 versions run, moves between installs on different versions are refused
 (`hosted-tenancy.md`, "Version rule"), so the rebalancer pauses.
 
@@ -616,8 +709,8 @@ only (`upgrades-and-probes.md`, "The compatibility rule"). A release with an
 **incompatible** migration cannot roll back by image: it runs as scheduled
 downtime per install, announced a week ahead, in the quiet hours, 10
 installs at a time at about 15 minutes each, so about 200 a night: 2 nights
-for 400 installs at 250 per install, one night for 50 at 2,000, inside the
-72 hours. The fleet tool refuses to run it without `--incompatible`.
+for 400 installs at 250 per install, one night for 50 at 2,000: planned
+inside the 72 hours, though not bounded by them (above). The fleet tool refuses to run it without `--incompatible`.
 
 **Alternatives rejected.** *All at once*: one bad release takes every site.
 *Blue and green per install*: doubles the pods for the length of a wave,
@@ -646,8 +739,10 @@ at 400 installs barely at all. What pages:
 
 1. **Fleet**: writes failing across a region (the region's synthetic write
    probes through Cloudflare and at the front door failing from two places
-   for 10 minutes), the router's own health, the map older than 1 hour on
-   every router.
+   for 10 minutes), or fewer than 2 ready router pods in a region for 5
+   minutes. A router that cannot poll the map store, or lags behind the
+   published version for 10 minutes, is a morning item: it still routes on
+   the map it has (decision 9).
 2. **Cell**: the database instance unavailable 10 minutes, storage under 5%
    at its maximum, PgBouncer down; held back while the fleet page fires.
 3. **Install**: writes failing on one install by the burn rate rule of
@@ -676,6 +771,15 @@ and messages sent, members. They drive billing (BG5 reads them), the hot site
 signal (decision 4) and support lookups (decision 7). At 100,000 sites, one
 row each a day.
 
+**Alternatives rejected.** *A page per site* (an uptime check per site): at
+100,000 sites any install fault is hundreds of pages, and Grafana's free
+synthetic checks (100,000 runs a month, `production-hosting.md` decision 11)
+cover 2 sites checked every minute. *Per site metric labels*: 100,000 sites
+times even 10 series is a million series, priced far beyond the whole bill;
+the per site numbers are rows, not series. *Paging on causes* (a pod
+restart, a failover): they heal themselves, and at 400 installs their sum
+alone would pass the budget.
+
 **If this is wrong.** If installs page more often than the table allows, the
 operator's nights go first; the fix is never per install tuning by hand but
 raising what heals itself, or fewer, larger installs.
@@ -685,8 +789,8 @@ raising what heals itself, or fewer, larger installs.
 | Task | Today | In the fleet | Operator minutes |
 |---|---|---|---|
 | Create a site | `trovato site create` on the install | self service: signup (BG5, after 1.0) calls `trovato-fleet site create`; placement automatic | 0 |
-| Custom domain | the operator runs `trovato site domain add` and edits Cloudflare | self service: the owner adds the domain on the site's admin; it is pending until the fleet creates the Cloudflare custom hostname and sees it active (the customer's CNAME), then the fleet adds it on the install and in the map | 0; failures in the digest |
-| Restore one site | none per site; point in time recovery of a whole database | `trovato-fleet site restore <site> --at <time>`: restores the install's database at that time to a temporary instance, brings up a temporary install on it, freezes and exports the site there, and, on the owner's written consent, freezes and deletes the live site (S28) and imports the export in its place, ids unchanged (S29, S30); without consent the export is offered to the owner as a download | 15 per restore, about 1 hour unattended |
+| Custom domain | the operator runs `trovato site domain add` and edits Cloudflare | self service: the owner adds the domain on the site's admin; it is pending until the owner proves it with the TXT token and sets the CNAME (decision 2), the fleet creates the Cloudflare custom hostname and sees it active, then the fleet adds it on the install and in the map | 0; failures in the digest |
+| Restore one site | none per site; point in time recovery of a whole database | `trovato-fleet site restore <site> --at <time>`, in stages, nothing destructive until the last: (1) restore the install's database at that time to a temporary instance and the site's files as they were then from the bucket's versions (`production-hosting.md` decision 10); (2) bring up a temporary install on them, running the fleet's current image and migrating the restored database forward, so the export is at today's version; it runs with no mail or message transport, no network egress but the database and the bucket, and S28's freeze with `--discard-outbound`, which drops queued jobs, timers and outboxes instead of running them, so nothing old is sent again; (3) export the site there (S29) and import it into another open install of the same version (S30), disabled, which checks every manifest rule before anything changes; (4) on the owner's written consent, freeze the live site and flip the map to the restored copy, as a move's cutover; the live copy stays frozen through the move grace, so a bad restore is undone by flipping back. Without consent the export is offered to the owner as a download | 15 per restore, about 1 hour unattended |
 | Delete and erase | `trovato site disable`, then rows by hand | the owner deletes on the site's admin: disabled at once, 30 days to change their mind, then `site delete` (S28) runs by itself; backups age out with their retention (14 days of recovery, the snapshot retention), stated in the terms | 0 |
 | Abuse takedown | by hand | a report form; `trovato-fleet site disable <site> --reason abuse` is one command; reports on a site already disabled close themselves | 5 per report |
 | Support lookup | psql on the install | `trovato-fleet site show <host or name or owner email>`: install, state, version, usage, moves, custom domain status, a log link filtered by install and site | 2 per lookup |
@@ -708,6 +812,21 @@ them (rates per 1,000 sites a month: support questions reaching the operator
 | Installs created and retired | 0.1 h | 0.3 h at 250 per install; 0.1 h at 2,000 |
 | Capacity, cost and security review | 1 h | 1.5 h |
 | **Total** | **about 5.5 h** | **about 12.5 h** |
+
+**Where the two ends differ.** Only the install lines: at 250 per install
+the fleet creates an install about every 2 weeks and has 400 that can page
+or halt a wave, so the installs line is 0.3 h and the pages line is at the
+top of its budget; at 2,000 per install, one install every few months and 50
+that can page, 0.1 h and well under budget. The support, abuse and restore
+lines follow sites, not installs.
+
+**Alternatives rejected.** *The operator does creates and custom domains by
+hand* (today's way): at 100 signups a week and 10% adding a domain that is
+2 to 3 hours a week of typing, and every mistake is a customer's outage.
+*Restores by whole install* (point in time recovery of the database): rolls
+back every other site on it. *Abuse handled only by automation* (phishing
+lists, takedown on a report): a false report would take a customer's site
+down with nobody deciding.
 
 The total at 100,000 is inside one person's week with room for building.
 Its largest line is support that reaches the operator: the rate of 1 per
@@ -752,6 +871,14 @@ with sites; the fixed region cost is 9 to 12% of it at 15,000. At $0.18 to $0.34
 site, infrastructure is a small fraction of any plausible price; the
 operator's hours (decision 7), not the bill, are the constraint.
 
+**Alternatives rejected.** *Aurora I/O-Optimized for cells*: rejected for
+now by `production-hosting.md` decision 3, and a cell's database is the
+line it would raise. *A database instance per install*: 400 instances at 250
+per install pass the 40 instance quota ten times and cost a minimum instance
+each. *Hardware of our own* (the 37signals argument in
+`production-hosting.md`'s survey): at $0.18 to $0.34 a site the bill is not
+the constraint; the operator's hours are, and owned hardware adds hours.
+
 **If this is wrong.** The cell line is a third to a half of the bill and rests on one
 untested sentence (ten thousand sites per `db.m8g.xlarge`). If BG64 finds a
 cell holds 5,000, the cost per site rises by about $0.09; if 20,000, it falls
@@ -785,6 +912,20 @@ install's own fault is 250 sites, and a bad wave stops at 1 install, then
 20; at 2,000 it is 2,000, and wave 2 is 3 installs, 6,000 sites. The cell, the
 region and the router are the same size at either end.
 
+**Alternatives rejected.** *A cell per install* (smallest database blast
+radius): see decision 8's cost. *One region for everything forever*: one
+region's outage would be every site's; the design keeps a second region
+possible (decision 2) without building it. *Two routers per region in
+different clusters*: the router's risk is a bad map, which two copies of
+the same map share, so the guard is the map checks, not more routers.
+
+**If this is wrong.** If a failure domain is larger than the table says (a
+shared resource this design missed, as the Redis databases and the load
+balancer's rules were missed before this recheck), one fault pages and
+breaks more sites than the budget assumes. The fleet down drill (part F22)
+and a yearly game day that stops a cell, a router pod and the registry in
+scratch are where the table is tested, not trusted.
+
 ## What this does not build, and why
 
 - **Signup, billing and pricing**: BG5. It reads `site`, `usage_day` and the
@@ -813,31 +954,36 @@ change `deploy/aws/`.
 | F4 | fleet | Site records and creation: `site create` (placement round robin among open installs, the install step as a Job running `trovato site create`), `site show` (support lookup), `site disable --reason`, the open and closed rule | F1 | - | 1.75 h |
 | F5 | fleet | The route map: build from the registry, checksum, the 1% shrink guard, publish to S3 with a `current` pointer | F1 | - | 1 h |
 | F6 | infra | The router: HAProxy Deployment (3 replicas, PDB), a map poller beside it loading through the runtime API, readiness only with a map; the ALB's default rule to it; install network policies and `TRUSTED_PROXIES` admitting it; one wildcard certificate per region | F5 | - | 1.75 h |
-| F7 | infra | Proof of the router locally and in CI: two installs, a map flip moves a host with no restart, the map source down keeps serving, a shrunk map refused, the reader's IP reaching the kernel; HAProxy's load time for 110,000 lines measured | F6 | - | 1.5 h |
+| F7 | infra | Proof of the router locally and in CI: two installs, a map flip moves a host with no restart, the map source down keeps serving, a shrunk map refused, the reader's IP reaching the kernel; HAProxy's load time for a 110,000 line map, and sustained lookups at the region's expected request rate while the map reloads, measured | F6 | - | 1.75 h |
 | F8 | infra | The per install OpenTofu root (secrets, Pod Identity role scoped to the prefix, state key `installs/<name>`); the shared ECR repository and bucket per cell | - | - | 1.75 h |
 | F9 | fleet | `install create`: allocate Redis database and prefix, apply F8's root, `create-site.sql`, render and apply, migrate, `trovato install`, mark open; idempotent rerun | F1, F8 | - | 1.75 h |
 | F10 | infra | Cells: Valkey `databases` set to 1,024 at creation and the `redis_db` validation widened; a cell as a module (RDS instance, Valkey group, bucket) applied per cell | F8 | - | 1.5 h |
-| F11 | infra | PgBouncer per cell in transaction mode with `max_prepared_statements`, installs' pools through it, `trovato migrate` direct; a connection budget check in CI | F10 | - | 1.75 h |
-| F12 | infra | One cron caller per region posting to each install's `/cron/<key>` in turn, replacing the per install CronJob | F6 | - | 1.25 h |
-| F13 | fleet | `site move`: registry `moving`, S28 freeze, S29 export, copy of the prefix, S30 import, enable, map flip, S28 `moved`, delete after the grace; `move resume` and `move abort` at every step | F4, F5, F9 | S28, S29, S30 (and S31 proving them) | 1.75 h |
-| F14 | fleet | Rebalancing: proposals from BG64's signals, the automatic and operator's yes rules, the rate limits, `move approve`, the digest's move list | F3, F13 | BG64 | 1.5 h |
+| F11a | kernel | `DATABASE_SESSION_URL`: a small direct pool for the session bound paths (field index advisory locks, the timer and import listeners, the import's shared lock), defaulting to the main pool when unset; a test that fails when a session advisory lock or `PgListener` uses the main pool | - | - | 1.5 h |
+| F11 | infra | PgBouncer per cell in transaction mode with `max_prepared_statements`, installs' main pools through it, the session pool and `trovato migrate` direct; a connection budget check in CI; a proof that field index locks and timer notifications still work behind it | F10, F11a | - | 1.75 h |
+| F12 | infra | One cron caller per region replacing the per install CronJob: each minute it starts a post to every install's `/cron/<key>` at once, up to 100 in flight, each with a 55 second timeout; an install whose previous post is still running is skipped that minute (as `concurrencyPolicy: Forbid` does today; the kernel's own cron lock stays the guard); a slow or unreachable install delays only itself; a test with one install that never answers | F6 | - | 1.5 h |
+| F13 | fleet | `site move`: registry `moving`, S28 freeze with a lease, S29 export, copy of the prefix, S30 import, enable, the lease checked, map flip (the commit), S28 `moved`, delete after the grace; `move abort` before the flip, `move resume` after it; the rate limits of decision 4 enforced here for every move | F4, F5, F9, F25 | S28, S29, S30 (and S31 proving them) | 1.75 h |
+| F14 | fleet | Rebalancing: proposals from BG64's signals, the automatic and operator's yes rules, `move approve`, the digest's move list | F3, F13 | BG64 | 1.5 h |
 | F15 | fleet | `install drain` and `install retire` | F13 | S28 to S31 | 1.25 h |
 | F16 | fleet | `upgrade <digest>`: canary, waves, probes that halt, `upgrade rollback`, the 72 hour limit and the `--incompatible` path | F1, F9 | BG16 part 3 (the write probe) | 1.75 h |
 | F17 | infra | Alert rules by fleet, cell and install with the hold backs and the three installs rule; the morning digest's delivery; page counts against the budget | F3 | BG16 part 3 (alert rules) | 1.5 h |
 | F18 | kernel | Self service custom domains on the kernel side: an owner adds a domain on the site's admin, it is stored pending with the CNAME to set; the install serves it only once the fleet marks it active | - | - | 1.75 h |
-| F19 | fleet | Custom domains on the fleet side: create the Cloudflare custom hostname, poll its status within the API limit, mark the domain active on the install and in the map, remove on delete | F5, F18 | - | 1.5 h |
-| F20 | fleet | `site restore --at`: database restore to a temporary instance, a temporary install on it, freeze and export there, import over the live site on consent, clean up | F9, F13 | S29, S30 | 1.75 h |
+| F19 | fleet | Custom domains on the fleet side: the TXT ownership token bound to site and host name, the per site and fleet limits, create the Cloudflare custom hostname only after the proof, poll its status within the API limit, delete what is not active in 7 days, mark the domain active on the install and in the map, remove on delete; a written scratch procedure proving a real custom hostname reaches the front door under Full (strict) TLS through the fallback origin | F5, F18 | - | 1.75 h |
+| F20 | fleet | `site restore --at`: database and files at the time, a temporary install with no egress and the current image, freeze with `--discard-outbound`, export, import into another install disabled, cut over on consent with the live copy kept through the grace, clean up | F9, F13, F25 | S29, S30 | 1.75 h |
 | F21 | fleet | The site's end: owner deletion with 30 days' grace, then S28's `delete` by schedule; the registry tombstone and its 90 day removal | F4 | S28 | 1 h |
 | F22 | infra | The fleet down drill: with the registry, S3 and the fleet tool stopped, every install keeps serving reads and writes, proved in CI; the registry's backup and restore drill | F7, F3 | - | 1.25 h |
-| F23 | doc | The second region, designed to apply: the forwarding entries, the Cloudflare failover pool (its price checked), the registry's home, an `envs/` for it; nothing applied | F7 | - | 1 h |
+| F23 | doc | The second region, designed to apply: the forwarding entries and hop rule, the Cloudflare failover pool (its price checked), the registry's home, an `envs/` for it; nothing applied | F7 | - | 1 h |
+| F24 | infra | The registry's own RDS instance (single AZ, point in time recovery 14 days, a daily snapshot copied to Frankfurt), its security group admitting only the fleet tool's role, its credentials in Secrets Manager, its deletion protection | - | - | 1.25 h |
+| F25 | kernel | Freeze options for the fleet: `trovato site freeze --lease <duration>` (the install thaws the site when the lease runs out without `moved`) and `--discard-outbound` (queued jobs, timers and outboxes dropped and listed instead of run) | - | S28 | 1.25 h |
 
-**Size.** 23 parts, about 35 hours of agent work, none over 1.75 hours.
+**Size.** 26 parts (F1 to F25, and F11a), about 39 hours of agent work,
+none over 1.75 hours.
 
-**Order and parallel work.** F1, F2, F8 and F18 can start now, in parallel.
+**Order and parallel work.** F1, F2, F8, F11a, F18 and F24 can start now, in
+parallel; F25 as soon as S28 lands.
 After F1: F4 and F5 in parallel; F3 once F2 is in. F6 then F7 and F12 after
 F5. F9 after F8; F10 then F11 after F8, beside F9. F16 and F17 once F9 and
 F3 are in (and BG16 part 3 for the probes and rules). F19 after F18 and F5.
-The moves (F13, F15, F20, F21) wait on S28 to S30 and are proved once S31
+F11 waits on F11a. The moves (F13, F15, F20, F21) wait on S28 to S30 and F25 and are proved once S31
 is; F14 waits on BG64. F22 and F23 come last. Everything up to F12, F16,
 F17 and F19 is useful before any move exists: a fleet that creates installs
 and sites, routes by map, upgrades in waves and pages well, where a full
