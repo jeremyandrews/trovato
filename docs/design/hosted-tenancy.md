@@ -2888,6 +2888,9 @@ full page, the disable action and the disabled site's `503`. axe-core
 found no serious or critical violation on any once two stock theme colors
 were darkened to meet AA (comment dates and the comment sign in link) and the
 disabled site's bare page gained a language and a title.
+BG69 retook the four network screens and the disabled site's `503` against
+four new sites (`harbour`, `kitchen`, `north` and a disabled `annex`) once
+the screens said site; the front pages and posts were left as taken.
 
 ## What was built
 
