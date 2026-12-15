@@ -28,8 +28,7 @@ may change them. Kernel code refers to them only through the constants
 `models::role::well_known`.
 
 Kubernetes and most IAM systems reference a role by a stable key and show a
-display name beside it; Drupal 8 role configuration entities do the same with
-`id` and `label`. This follows them.
+display name beside it. This follows them.
 
 ## Where a role is referred to
 

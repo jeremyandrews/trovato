@@ -11,8 +11,6 @@
 
 mod common;
 
-use std::collections::HashSet;
-
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{TestApp, defer_cleanup, hold_across_processes, run_test, shared_app, test_ip_for};
@@ -353,17 +351,22 @@ fn the_budget_table_lists_authenticated_once() {
             .await;
         let cookies = app.login(&admin, "test-password-123").await;
         let page = get(app, &cookies, "/admin/system/ai-budgets").await;
-        let rows = page.matches("authenticated").count();
-        assert!(rows > 0, "the page mentions the authenticated role");
-        let labels: HashSet<&str> = page
-            .lines()
-            .filter(|l| l.contains("<th") && l.contains("uthenticated"))
-            .map(str::trim)
+        // One limit field per role and provider, named for the role's machine
+        // name: a single authenticated field, where the page used to carry one
+        // for the role's label and a second for an invented "authenticated".
+        let prefix = format!("name=\"limit_{PROVIDER}_");
+        let fields: Vec<&str> = page
+            .match_indices(&prefix)
+            .map(|(at, _)| {
+                let rest = &page[at + prefix.len()..];
+                &rest[..rest.find('"').unwrap_or(rest.len())]
+            })
+            .filter(|role| role.starts_with("authenticated"))
             .collect();
         assert_eq!(
-            labels.len(),
-            1,
-            "one authenticated column, not an authenticated user and a pseudo role: {labels:?}"
+            fields,
+            ["authenticated"],
+            "one authenticated column, keyed by the machine name"
         );
     });
 }
