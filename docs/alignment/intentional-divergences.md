@@ -66,7 +66,7 @@ Each section documents one deliberate design choice: what Trovato does, why, and
 
 ## 6. An `is_admin` Role Property
 
-**Trovato approach:** As in Drupal 8 and later, a role carries an `is_admin` property and a user holding any such role has every permission. The installer and the upgrade create the `administrator` role with it. There is no flag on the account and no magic user ID. The site always keeps an active user holding such a role.
+**Trovato approach:** A role carries an `is_admin` property and a user holding any such role has every permission. The installer and the upgrade create the `administrator` role with it. There is no flag on the account and no magic user ID. The site always keeps an active user holding such a role.
 
 **Why:** An explicit boolean is self-documenting and queryable. Admin status does not depend on which ID a user happened to get, and no user ID is special.
 
