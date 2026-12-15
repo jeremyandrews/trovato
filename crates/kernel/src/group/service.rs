@@ -121,7 +121,14 @@ pub struct GroupService {
     pub(super) items: Arc<ItemService>,
     content_types: Arc<ContentTypeRegistry>,
     pub(super) email: std::sync::OnceLock<Arc<crate::services::email::EmailService>>,
+    /// Sees every membership event with the tenant scope it ran in; set only
+    /// by tests.
+    probe: std::sync::OnceLock<EventProbe>,
 }
+
+/// What a test watches membership events with: the event's JSON and the
+/// tenant the event ran in (`None` outside a scope).
+pub type EventProbe = Arc<dyn Fn(&str, Option<Uuid>) + Send + Sync>;
 
 impl GroupService {
     /// A service over `items`, whose rule source it shares.
@@ -137,7 +144,15 @@ impl GroupService {
             items,
             content_types,
             email: std::sync::OnceLock::new(),
+            probe: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Watch every membership event, with the tenant it ran in. A test seam:
+    /// nothing in the kernel sets it.
+    #[doc(hidden)]
+    pub fn set_event_probe(&self, probe: EventProbe) {
+        let _ = self.probe.set(probe);
     }
 
     /// Give the service the mail queue its flows notify through.
@@ -940,6 +955,9 @@ impl GroupService {
             roles,
         };
         let json = serde_json::to_string(&payload).unwrap_or_default();
+        if let Some(probe) = self.probe.get() {
+            probe(&json, crate::tenant_scope::tenant());
+        }
         // What the member may see changed; the group's page is one of those
         // things for every cache keyed on it.
         crate::edge_cache::purge([crate::edge_cache::tags::item_tag(group.id)]);

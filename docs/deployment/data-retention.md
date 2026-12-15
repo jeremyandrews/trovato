@@ -28,6 +28,7 @@ every five minutes ([INSTALL.md](../../INSTALL.md#cron)).
 | Search analytics | Daily counts of searches and terms, with no account id | 90 days | `analytics_retention_days` in the search settings | Nothing to delete: the counts name no account. |
 | AI usage log | Token and cost records per request, with the account id | No automatic expiry | None | The account's rows are deleted. |
 | Export archives | The data archive a member requested for themselves | 168 hours | `DATA_EXPORT_RETENTION_HOURS` | The archive jobs and their stored parts are deleted. |
+| Group invitations | A relationship of state invited in a group, with its expiry and the inviting member, never an address (the notification mail is an ordinary mail outbox row, under the two mail rows above) | Until it expires (14 days by default, `invite_expiry_days` on the group type), then deleted by cron within a few ticks | `invite_expiry_days` | Deleted with the account. |
 | Erasure ledger | The bare id of each deleted account and the time | 400 days | `ERASURE_LEDGER_RETENTION_DAYS` | This is what deletion appends to. It holds nothing else. |
 
 Where a row says a retention window "ages out", cron removes it. An item or

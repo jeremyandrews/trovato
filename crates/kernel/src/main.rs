@@ -1785,7 +1785,11 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
             .context("failed to bind to address")?,
     };
 
-    info!(%addr, "Server listening");
+    // The address the socket really holds: the port a `PORT=0` server was
+    // given, which a supervisor or a test reads here instead of choosing a
+    // port beforehand and hoping it stays free until the bind.
+    let bound = listener.local_addr().unwrap_or(addr);
+    info!(%addr, %bound, "Server listening");
 
     // Shutdown (`docs/design/upgrades-and-probes.md` §6). At the signal,
     // readiness turns false and the queue runner stops taking work; on SIGTERM
