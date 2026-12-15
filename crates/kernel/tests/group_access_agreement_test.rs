@@ -46,8 +46,8 @@ use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
 const OPS: [&str; 3] = ["view", "update", "delete"];
-const AUTH: &str = "authenticated user";
-const ANON: &str = "anonymous user";
+const AUTH: &str = "authenticated";
+const ANON: &str = "anonymous";
 
 fn role(
     name: &str,

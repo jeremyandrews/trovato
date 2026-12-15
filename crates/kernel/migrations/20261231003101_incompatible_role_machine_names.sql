@@ -32,7 +32,8 @@ ALTER TABLE roles ADD COLUMN IF NOT EXISTS machine_name VARCHAR(255) NULL;
 CREATE OR REPLACE FUNCTION role_machine_name_slug(label TEXT) RETURNS TEXT
 LANGUAGE sql IMMUTABLE AS $$
     SELECT COALESCE(
-        NULLIF(trim(BOTH '_' FROM regexp_replace(lower(label), '[^a-z0-9]+', '_', 'g')), ''),
+        NULLIF(trim(BOTH '_' FROM left(
+            trim(BOTH '_' FROM regexp_replace(lower(label), '[^a-z0-9]+', '_', 'g')), 56)), ''),
         'role')
 $$;
 
@@ -41,6 +42,11 @@ UPDATE roles SET machine_name = 'anonymous'
  WHERE id = '00000000-0000-0000-0000-000000000001';
 UPDATE roles SET machine_name = 'authenticated'
  WHERE id = '00000000-0000-0000-0000-000000000002';
+
+-- Labels of the roles step 2 merges away, so a stored reference to one of them
+-- still lands on the built in role it was merged into.
+CREATE TEMPORARY TABLE role_merged (label TEXT PRIMARY KEY, machine TEXT NOT NULL)
+    ON COMMIT DROP;
 
 -- 2. Merge any other network role that is the built in role under another
 -- name into it, keeping every assignment and grant.
@@ -63,15 +69,24 @@ BEGIN
         -- A role holding grants the built in one lacks is not merged: that
         -- would give every signed in or anonymous user what only its holders
         -- have. It stays a role of its own and step 3 gives it a suffixed name.
+        -- Its members are signed in accounts, which keep what it grants only if
+        -- the authenticated role grants it too, so that is required as well when
+        -- the target is the anonymous role. Members are never copied to the
+        -- built in role: every signed in account holds the authenticated role
+        -- already, and the anonymous role's grants are never a signed in
+        -- account's.
         IF EXISTS (SELECT 1 FROM role_permissions p
                    WHERE p.role_id = dup.id
-                     AND NOT EXISTS (SELECT 1 FROM role_permissions t
-                                     WHERE t.role_id = target AND t.permission = p.permission)) THEN
-            RAISE NOTICE 'role % not merged: it holds grants % lacks', dup.name, target;
+                     AND (NOT EXISTS (SELECT 1 FROM role_permissions t
+                                      WHERE t.role_id = target AND t.permission = p.permission)
+                          OR NOT EXISTS (SELECT 1 FROM role_permissions a
+                                         WHERE a.role_id = '00000000-0000-0000-0000-000000000002'
+                                           AND a.permission = p.permission))) THEN
+            RAISE NOTICE 'role % not merged: it holds grants the built in roles lack', dup.name;
             CONTINUE;
         END IF;
-        INSERT INTO user_roles (user_id, role_id)
-            SELECT user_id, target FROM user_roles WHERE role_id = dup.id
+        INSERT INTO role_merged (label, machine)
+            VALUES (dup.name, CASE WHEN dup.slug LIKE 'anonymous%' THEN 'anonymous' ELSE 'authenticated' END)
             ON CONFLICT DO NOTHING;
         RAISE NOTICE 'role % merged into %', dup.name, target;
         DELETE FROM roles WHERE id = dup.id;
@@ -130,9 +145,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS roles_blog_machine_name
 CREATE FUNCTION role_ref_machine(t UUID, ref TEXT) RETURNS TEXT
 LANGUAGE sql STABLE AS $$
     SELECT COALESCE(
+        -- The built in machine names mean the built in roles. The AI budget
+        -- page's invented "authenticated" entry is one: it must stay on the
+        -- real role even when a network role is labelled "authenticated".
+        CASE WHEN ref IN ('anonymous', 'authenticated') THEN ref END,
         (SELECT machine_name FROM roles WHERE tenant_id = t AND local_name = ref),
         (SELECT machine_name FROM roles WHERE tenant_id IS NULL AND name = ref),
         (SELECT machine_name FROM roles WHERE tenant_id IS NULL AND machine_name = ref),
+        (SELECT machine FROM role_merged WHERE label = ref),
         CASE ref WHEN 'anonymous user' THEN 'anonymous'
                  WHEN 'authenticated user' THEN 'authenticated' END,
         ref)

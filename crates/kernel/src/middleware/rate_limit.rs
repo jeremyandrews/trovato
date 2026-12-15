@@ -2149,10 +2149,7 @@ mod tests {
         );
         assert_eq!(config.count_for("api", RateLimitCaller::Anonymous), 60);
         assert_eq!(
-            config.count_for(
-                "api",
-                RateLimitCaller::User(&roles(&["authenticated"]))
-            ),
+            config.count_for("api", RateLimitCaller::User(&roles(&["authenticated"]))),
             300
         );
         assert_eq!(

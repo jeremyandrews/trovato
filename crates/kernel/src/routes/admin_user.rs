@@ -2022,23 +2022,16 @@ async fn add_role_submit(
         ));
     }
 
-    let form_state =
-        match admin_form::check(&state, &session, &user, &posted, ROLE_FORM_ID, errors).await {
-            Ok(form_state) => form_state,
-            Err(Ok(errors)) => {
-                return render_role_form(
-                    &state,
-                    &session,
-                    &user,
-                    None,
-                    &name,
-                    &machine_name,
-                    &errors,
-                )
+    let form_state = match admin_form::check(&state, &session, &user, &posted, ROLE_FORM_ID, errors)
+        .await
+    {
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => {
+            return render_role_form(&state, &session, &user, None, &name, &machine_name, &errors)
                 .await;
-            }
-            Err(Err(response)) => return response,
-        };
+        }
+        Err(Err(response)) => return response,
+    };
 
     match state
         .roles()
@@ -2082,7 +2075,8 @@ async fn edit_role_form(
         &role.name,
         &role.machine_name,
         &[],
-    ).await
+    )
+    .await
 }
 
 /// Handle edit role form submission.
@@ -2597,8 +2591,14 @@ async fn permissions_matrix(State(state): State<AppState>, session: Session) -> 
         Err(response) => return response,
     };
 
+    // The template reads `name` as what a person reads: the label. (A `Role`
+    // serializes as its config file does, `label`.)
+    let shown: Vec<serde_json::Value> = roles
+        .iter()
+        .map(|r| serde_json::json!({"id": r.id, "name": r.name, "machine_name": r.machine_name}))
+        .collect();
     let mut context = tera::Context::new();
-    context.insert("roles", &roles);
+    context.insert("roles", &shown);
     context.insert("role_permissions", &role_permissions);
     context.insert("available_permissions", &grid);
     context.insert("form", &form_html);

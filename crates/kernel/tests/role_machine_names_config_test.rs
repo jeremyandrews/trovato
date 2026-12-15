@@ -12,7 +12,6 @@
 
 mod common;
 
-
 use common::{defer_cleanup, run_test, shared_app};
 use sqlx::PgPool;
 use trovato_kernel::config_storage::DirectConfigStorage;
@@ -65,7 +64,10 @@ async fn config_export_then_import_round_trips_machine_names_and_labels() {
         .await
         .expect("export");
     let exported = std::fs::read_to_string(out.path().join(format!("role.{id}.yml"))).unwrap();
-    assert!(exported.contains("machine_name: club_editors"), "{exported}");
+    assert!(
+        exported.contains("machine_name: club_editors"),
+        "{exported}"
+    );
     assert!(exported.contains("label: Club editors"), "{exported}");
 
     let other = DirectConfigStorage::new(second.pool().clone());
@@ -114,7 +116,11 @@ async fn config_import_never_changes_a_machine_name() {
     import_config(&storage, db.pool(), dir.path(), false)
         .await
         .expect("a label change imports");
-    assert!(rows(db.pool()).await.contains(&("first_name".to_string(), "Renamed".to_string())));
+    assert!(
+        rows(db.pool())
+            .await
+            .contains(&("first_name".to_string(), "Renamed".to_string()))
+    );
 }
 
 #[test]
@@ -155,9 +161,15 @@ fn a_blog_role_rename_changes_no_grant_and_no_network_role() {
                 .await
                 .unwrap();
         let account = Uuid::now_v7();
-        let before = Role::blog_assignments(&app.db, account, blog).await.unwrap();
+        let before = Role::blog_assignments(&app.db, account, blog)
+            .await
+            .unwrap();
         assert!(before.permissions.contains(&"search content".to_string()));
-        assert!(before.roles.iter().any(|r| r == "authenticated"), "{:?}", before.roles);
+        assert!(
+            before.roles.iter().any(|r| r == "authenticated"),
+            "{:?}",
+            before.roles
+        );
 
         sqlx::query(
             "UPDATE roles SET local_name = 'Everyone here' \
@@ -168,9 +180,17 @@ fn a_blog_role_rename_changes_no_grant_and_no_network_role() {
         .await
         .unwrap();
 
-        let after = Role::blog_assignments(&app.db, account, blog).await.unwrap();
-        assert_eq!(before.permissions, after.permissions, "the blog's grants hold");
-        assert_eq!(before.roles, after.roles, "the role is still known by its machine name");
+        let after = Role::blog_assignments(&app.db, account, blog)
+            .await
+            .unwrap();
+        assert_eq!(
+            before.permissions, after.permissions,
+            "the blog's grants hold"
+        );
+        assert_eq!(
+            before.roles, after.roles,
+            "the role is still known by its machine name"
+        );
         let network_after: Vec<(Uuid, String)> =
             sqlx::query_as("SELECT id, name FROM roles WHERE tenant_id IS NULL ORDER BY id")
                 .fetch_all(&app.db)

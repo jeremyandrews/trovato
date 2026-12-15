@@ -46,9 +46,7 @@ mod tests {
         let viewer = Viewer::of(&UserContext::anonymous());
         assert_eq!(
             serde_json::to_value(&viewer).ok(),
-            Some(
-                serde_json::json!({"id": null, "authenticated": false, "roles": ["anonymous"]})
-            )
+            Some(serde_json::json!({"id": null, "authenticated": false, "roles": ["anonymous"]}))
         );
     }
 

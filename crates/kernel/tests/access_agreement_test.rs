@@ -72,8 +72,8 @@ use uuid::Uuid;
 
 const SEED: u64 = 401;
 const ITEMS: usize = 2000;
-const AUTH: &str = "authenticated user";
-const ANON: &str = "anonymous user";
+const AUTH: &str = "authenticated";
+const ANON: &str = "anonymous";
 const EVERYTHING: i64 = 1_000_000;
 
 fn role(name: &str, scope: RoleScope, site_roles: &[&str], perms: &[&str]) -> GroupRole {

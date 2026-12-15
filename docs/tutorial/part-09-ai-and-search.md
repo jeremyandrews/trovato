@@ -266,10 +266,11 @@ value:
 ```
 
 and the same three lines for OpenAI, then a `plugin_defaults` line that caps
-Ritrovo's translation drafts at 20,000 tokens a day. The grid has a column
-**authenticated** beside **authenticated user**. The first is not a role you can
-give anyone: it is the kernel's name for every signed-in member, so the 20,000
-covers everyone who signs in, and an editor or publisher gets the higher line. A
+Ritrovo's translation drafts at 20,000 tokens a day. The grid has one column,
+**authenticated** (the role's label, which you may rename; the limit is kept
+under its machine name). It is the role every signed-in member holds without
+being given it, so the 20,000 covers everyone who signs in, and an editor or
+publisher gets the higher line. A
 member gets the highest limit among their roles. The administrator is a flag on
 the account, not a role, so your own calls count against the `authenticated`
 line.

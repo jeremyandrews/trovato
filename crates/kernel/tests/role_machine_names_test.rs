@@ -35,8 +35,12 @@ async fn machine_name_of(app: &TestApp, id: Uuid) -> String {
 /// A signed in user with no role of their own besides `role`.
 async fn user_with(app: &TestApp, role: Uuid) -> User {
     let name = common::username("bg96");
-    app.create_test_user(&name, "Machine-Name-Pass-1", &format!("{name}@example.test"))
-        .await;
+    app.create_test_user(
+        &name,
+        "Machine-Name-Pass-1",
+        &format!("{name}@example.test"),
+    )
+    .await;
     let user = User::find_by_name(&app.db, &name).await.unwrap().unwrap();
     Role::assign_to_user(&app.db, user.id, role).await.unwrap();
     user
@@ -96,7 +100,7 @@ fn renaming_a_role_keeps_its_limits_budget_mapping_and_grants() {
         SiteConfig::set(
             &app.db,
             "upload_limits",
-            serde_json::json!({"default": 1, "roles": { machine.clone(): 3 }}),
+            serde_json::json!({"default": 1, "roles": { machine.clone(): 3000 }}),
         )
         .await
         .unwrap();
@@ -118,7 +122,12 @@ fn renaming_a_role_keeps_its_limits_budget_mapping_and_grants() {
                 .user_role_names(user.id)
                 .await
                 .unwrap();
-            let permissions = app.state.permissions().user_permissions(&user).await.unwrap();
+            let permissions = app
+                .state
+                .permissions()
+                .user_permissions(&user)
+                .await
+                .unwrap();
             let limit = app.state.files().upload_limit(user.id, "text/plain").await;
             let budget = app
                 .state
@@ -135,7 +144,7 @@ fn renaming_a_role_keeps_its_limits_budget_mapping_and_grants() {
         let before = observe().await;
         assert!(before.0.contains(&machine), "{:?}", before.0);
         assert!(before.1.contains("edit any content"));
-        assert_eq!(before.2, 3 * 1024 * 1024, "the upload limit applies");
+        assert_eq!(before.2, 3000, "the upload limit applies");
         assert_eq!(before.3, 777, "the budget applies");
         assert!(before.4, "the group mapping holds");
 
@@ -147,7 +156,11 @@ fn renaming_a_role_keeps_its_limits_budget_mapping_and_grants() {
             .unwrap()
             .expect("the role exists");
 
-        assert_eq!(observe().await, before, "a rename changes nothing but the label");
+        assert_eq!(
+            observe().await,
+            before,
+            "a rename changes nothing but the label"
+        );
         assert_eq!(machine_name_of(app, role.id).await, machine);
         let stored: String = sqlx::query_scalar("SELECT name FROM roles WHERE id = $1")
             .bind(role.id)
@@ -179,11 +192,21 @@ fn renaming_the_authenticated_role_keeps_every_signed_in_users_permissions() {
             drop(db);
         });
 
-        let plain = common::create_test_role(app, &format!("bg96_plain_{}", Uuid::now_v7().simple()))
-            .await;
+        let plain =
+            common::create_test_role(app, &format!("bg96_plain_{}", Uuid::now_v7().simple())).await;
         let user = user_with(app, plain).await;
-        let before = app.state.permissions().user_permissions(&user).await.unwrap();
-        let names_before = app.state.permissions().user_role_names(user.id).await.unwrap();
+        let before = app
+            .state
+            .permissions()
+            .user_permissions(&user)
+            .await
+            .unwrap();
+        let names_before = app
+            .state
+            .permissions()
+            .user_role_names(user.id)
+            .await
+            .unwrap();
         assert!(names_before.iter().any(|n| n == "authenticated"));
         assert!(before.contains("view own profile"), "{before:?}");
 
@@ -193,8 +216,18 @@ fn renaming_the_authenticated_role_keeps_every_signed_in_users_permissions() {
             .await
             .unwrap();
 
-        let after = app.state.permissions().user_permissions(&user).await.unwrap();
-        let names_after = app.state.permissions().user_role_names(user.id).await.unwrap();
+        let after = app
+            .state
+            .permissions()
+            .user_permissions(&user)
+            .await
+            .unwrap();
+        let names_after = app
+            .state
+            .permissions()
+            .user_role_names(user.id)
+            .await
+            .unwrap();
         assert_eq!(before, after);
         assert_eq!(*names_before, *names_after);
         assert!(holds_site_role(&viewer(&user, vec![]), "authenticated"));
@@ -202,10 +235,7 @@ fn renaming_the_authenticated_role_keeps_every_signed_in_users_permissions() {
             machine_name_of(app, AUTHENTICATED_ROLE_ID).await,
             "authenticated"
         );
-        assert_eq!(
-            machine_name_of(app, ANONYMOUS_ROLE_ID).await,
-            "anonymous"
-        );
+        assert_eq!(machine_name_of(app, ANONYMOUS_ROLE_ID).await, "anonymous");
     });
 }
 
@@ -213,8 +243,8 @@ fn renaming_the_authenticated_role_keeps_every_signed_in_users_permissions() {
 fn a_machine_name_cannot_be_changed() {
     run_test(async {
         let app = shared_app().await;
-        let id = common::create_test_role(app, &format!("bg96_fixed_{}", Uuid::now_v7().simple()))
-            .await;
+        let id =
+            common::create_test_role(app, &format!("bg96_fixed_{}", Uuid::now_v7().simple())).await;
         let machine = machine_name_of(app, id).await;
 
         // Not by SQL, whatever writes the row.
@@ -222,7 +252,10 @@ fn a_machine_name_cannot_be_changed() {
             .bind(id)
             .execute(&app.db)
             .await;
-        assert!(by_sql.is_err(), "the database refuses a changed machine name");
+        assert!(
+            by_sql.is_err(),
+            "the database refuses a changed machine name"
+        );
 
         // Not through the edit form, which carries the label only.
         let admin = format!("bg96adm_{}", Uuid::now_v7().simple());
@@ -276,18 +309,19 @@ fn a_machine_name_cannot_be_changed() {
 fn a_new_role_is_refused_a_machine_name_that_is_taken() {
     run_test(async {
         let app = shared_app().await;
-        let first = common::create_test_role(app, &format!("bg96_dup_{}", Uuid::now_v7().simple()))
-            .await;
+        let first =
+            common::create_test_role(app, &format!("bg96_dup_{}", Uuid::now_v7().simple())).await;
         let machine = machine_name_of(app, first).await;
-        let clash = sqlx::query(
-            "INSERT INTO roles (id, name, machine_name) VALUES ($1, $2, $3)",
-        )
-        .bind(Uuid::now_v7())
-        .bind(format!("other label {}", Uuid::now_v7().simple()))
-        .bind(&machine)
-        .execute(&app.db)
-        .await;
-        assert!(clash.is_err(), "machine names are unique among network roles");
+        let clash = sqlx::query("INSERT INTO roles (id, name, machine_name) VALUES ($1, $2, $3)")
+            .bind(Uuid::now_v7())
+            .bind(format!("other label {}", Uuid::now_v7().simple()))
+            .bind(&machine)
+            .execute(&app.db)
+            .await;
+        assert!(
+            clash.is_err(),
+            "machine names are unique among network roles"
+        );
     });
 }
 
@@ -295,6 +329,25 @@ fn a_new_role_is_refused_a_machine_name_that_is_taken() {
 fn the_budget_table_lists_authenticated_once() {
     run_test(async {
         let app = shared_app().await;
+        // The limits grid shows once a provider is configured.
+        hold_across_processes(&app.db, "bg96:ai_providers").await;
+        restore_site_config(app, "ai_providers").await;
+        SiteConfig::set(
+            &app.db,
+            "ai_providers",
+            serde_json::json!([{
+                "id": PROVIDER,
+                "label": "BG96 stub",
+                "protocol": "open_ai_compatible",
+                "base_url": "http://127.0.0.1:9",
+                "api_key_env": "",
+                "models": [{"operation": "chat", "model": "stub-model"}],
+                "rate_limit_rpm": 0,
+                "enabled": true,
+            }]),
+        )
+        .await
+        .unwrap();
         let admin = format!("bg96bud_{}", Uuid::now_v7().simple());
         app.create_test_admin(&admin, "test-password-123", &format!("{admin}@example.com"))
             .await;

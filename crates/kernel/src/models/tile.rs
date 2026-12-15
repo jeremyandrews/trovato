@@ -502,10 +502,7 @@ mod tests {
     #[test]
     fn role_visibility_filter() {
         let tile = make_tile(serde_json::json!({ "roles": ["administrator"] }));
-        let admin_roles = vec![
-            "authenticated".to_string(),
-            "administrator".to_string(),
-        ];
+        let admin_roles = vec!["authenticated".to_string(), "administrator".to_string()];
         let user_roles = vec!["authenticated".to_string()];
         assert!(tile.is_visible("/", &admin_roles, true, None));
         assert!(!tile.is_visible("/", &user_roles, true, None));

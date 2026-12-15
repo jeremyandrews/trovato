@@ -260,11 +260,7 @@ impl RoleService {
 
     /// Create a role with the machine name given. The role and `role.created`
     /// commit together.
-    pub async fn create_with_machine_name(
-        &self,
-        machine_name: &str,
-        label: &str,
-    ) -> Result<Role> {
+    pub async fn create_with_machine_name(&self, machine_name: &str, label: &str) -> Result<Role> {
         let mut tx = self.inner.pool.begin().await?;
         let role = Role::create_with_machine_name(&mut *tx, machine_name, label).await?;
         self.inner

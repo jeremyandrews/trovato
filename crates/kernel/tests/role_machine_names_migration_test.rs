@@ -53,7 +53,9 @@ fn url_for(database: &str) -> String {
 #[tokio::test]
 async fn existing_roles_get_machine_names_and_references_follow() {
     trovato_test_utils::env::load_dotenv();
-    let admin = PgPool::connect(&url_for("postgres")).await.expect("connect");
+    let admin = PgPool::connect(&url_for("postgres"))
+        .await
+        .expect("connect");
     let database = format!("bg96_mig_{}", Uuid::now_v7().simple());
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
         .execute(&admin)
@@ -113,13 +115,18 @@ async fn run(database: &str) {
          ('22222222-0000-0000-0000-000000000001', 'Content Editor', now() - interval '2 day'), \
          ('22222222-0000-0000-0000-000000000002', 'content-editor', now() - interval '1 day'), \
          ('22222222-0000-0000-0000-000000000003', 'authenticated', now()), \
-         ('22222222-0000-0000-0000-000000000004', 'Authenticated User', now())"
+         ('22222222-0000-0000-0000-000000000004', 'Authenticated User', now()), \
+         ('22222222-0000-0000-0000-000000000005', 'Anonymous', now()), \
+         ('22222222-0000-0000-0000-000000000006', 'authenticated-user', now())"
             .to_string(),
         "INSERT INTO role_permissions (role_id, permission) VALUES \
          ('22222222-0000-0000-0000-000000000001', 'edit any content'), \
          ('22222222-0000-0000-0000-000000000002', 'create content'), \
          ('22222222-0000-0000-0000-000000000003', 'access content'), \
-         ('22222222-0000-0000-0000-000000000004', 'administer site')"
+         ('22222222-0000-0000-0000-000000000004', 'administer site'), \
+         ('00000000-0000-0000-0000-000000000001', 'bg96 anonymous only'), \
+         ('22222222-0000-0000-0000-000000000005', 'bg96 anonymous only'), \
+         ('22222222-0000-0000-0000-000000000006', 'access content')"
             .to_string(),
         format!(
             "INSERT INTO users (id, name, pass, mail, tenant_id) VALUES \
@@ -129,11 +136,13 @@ async fn run(database: &str) {
         "INSERT INTO user_roles (user_id, role_id) VALUES \
          ('33333333-0000-0000-0000-000000000001', '22222222-0000-0000-0000-000000000001'), \
          ('33333333-0000-0000-0000-000000000001', '22222222-0000-0000-0000-000000000003'), \
-         ('33333333-0000-0000-0000-000000000002', '22222222-0000-0000-0000-000000000004')"
+         ('33333333-0000-0000-0000-000000000002', '22222222-0000-0000-0000-000000000004'), \
+         ('33333333-0000-0000-0000-000000000002', '22222222-0000-0000-0000-000000000005'), \
+         ('33333333-0000-0000-0000-000000000001', '22222222-0000-0000-0000-000000000006')"
             .to_string(),
         "INSERT INTO group_type (machine_name, label, config, created, changed) VALUES \
          ('club', 'Club', '{\"roles\":[{\"name\":\"member\",\"label\":\"M\",\"scope\":\"insider\",\
-          \"site_roles\":[\"authenticated user\",\"Content Editor\"]}]}', 0, 0)"
+          \"site_roles\":[\"authenticated user\",\"authenticated-user\",\"Content Editor\"]}]}', 0, 0)"
             .to_string(),
         "INSERT INTO site_config (key, value) VALUES \
          ('upload_limits', '{\"default\":5,\"roles\":{\"Content Editor\":80,\"authenticated user\":20}}'), \
@@ -148,7 +157,11 @@ async fn run(database: &str) {
     }
     let before = permissions(&pool).await;
 
-    migrator(None).await.run(&pool).await.expect("the migration");
+    migrator(None)
+        .await
+        .run(&pool)
+        .await
+        .expect("the migration");
 
     let names: Vec<(String, String)> = sqlx::query_as(
         "SELECT name, machine_name FROM roles WHERE tenant_id IS NULL ORDER BY name",
@@ -167,12 +180,21 @@ async fn run(database: &str) {
     assert_eq!(machine("anonymous user"), "anonymous");
     assert_eq!(machine("authenticated user"), "authenticated");
     assert_eq!(machine("Content Editor"), "content_editor");
-    assert_eq!(machine("content-editor"), "content_editor_2", "collisions get a suffix");
+    assert_eq!(
+        machine("content-editor"),
+        "content_editor_2",
+        "collisions get a suffix"
+    );
     assert_eq!(machine("Authenticated User"), "authenticated_user");
     assert!(
-        !names.iter().any(|(l, _)| l == "authenticated"),
-        "the role named like a built in one with nothing extra is merged: {names:?}"
+        !names
+            .iter()
+            .any(|(l, _)| l == "authenticated" || l == "authenticated-user"),
+        "a role named like a built in one with nothing extra is merged: {names:?}"
     );
+    // A role that would hand its signed in holders the anonymous role's grants
+    // (or take theirs) is kept, under a suffixed name.
+    assert_eq!(machine("Anonymous"), "anonymous_2");
     let blog: Vec<String> = sqlx::query_scalar(
         "SELECT machine_name FROM roles WHERE tenant_id = $1 ORDER BY machine_name",
     )
@@ -187,23 +209,34 @@ async fn run(database: &str) {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(site_roles, serde_json::json!(["authenticated", "content_editor"]));
+    assert_eq!(
+        site_roles,
+        serde_json::json!(["authenticated", "content_editor"])
+    );
     let limits: serde_json::Value =
         sqlx::query_scalar("SELECT value -> 'roles' FROM site_config WHERE key = 'upload_limits'")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(limits, serde_json::json!({"content_editor": 80, "authenticated": 20}));
-    let budget: serde_json::Value =
-        sqlx::query_scalar("SELECT value -> 'defaults' -> 'p' FROM site_config WHERE key = 'ai_token_budgets'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    assert_eq!(
+        limits,
+        serde_json::json!({"content_editor": 80, "authenticated": 20})
+    );
+    let budget: serde_json::Value = sqlx::query_scalar(
+        "SELECT value -> 'defaults' -> 'p' FROM site_config WHERE key = 'ai_token_budgets'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(
         budget,
         serde_json::json!({"authenticated": 10000, "anonymous": 100}),
         "one authenticated entry, the more generous"
     );
 
-    assert_eq!(before, permissions(&pool).await, "nobody gained or lost a permission");
+    assert_eq!(
+        before,
+        permissions(&pool).await,
+        "nobody gained or lost a permission"
+    );
 }

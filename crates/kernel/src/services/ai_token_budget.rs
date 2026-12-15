@@ -21,7 +21,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::models::SiteConfig;
-use crate::models::role::well_known::ANONYMOUS_MACHINE_NAME;
+use crate::models::role::well_known::{ANONYMOUS_MACHINE_NAME, AUTHENTICATED_MACHINE_NAME};
 
 /// Site config key for budget configuration.
 const CONFIG_KEY: &str = "ai_token_budgets";
@@ -1017,8 +1017,9 @@ impl AiTokenBudgetService {
             }
         }
 
-        // Also check "authenticated" pseudo-role for any logged-in user
-        if let Some(&auth_limit) = provider_defaults.get("authenticated") {
+        // Every signed in user holds the authenticated role, whether or not it
+        // is listed among their assigned roles, so its limit applies to all.
+        if let Some(&auth_limit) = provider_defaults.get(AUTHENTICATED_MACHINE_NAME) {
             if auth_limit == 0 {
                 return Ok(0);
             }

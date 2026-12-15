@@ -2670,7 +2670,10 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 services::role::record_membership(&audit, user.id, role.id, &name, "added").await;
             }
             if already {
-                println!("User '{username}' already had role '{}'.", role.machine_name);
+                println!(
+                    "User '{username}' already had role '{}'.",
+                    role.machine_name
+                );
             } else {
                 println!("User '{username}' now has role '{}'.", role.machine_name);
                 println!(
@@ -2690,7 +2693,10 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                     .await?;
             tx.commit().await?;
             services::role::record_membership(&audit, user.id, role.id, &name, "removed").await;
-            println!("User '{username}' no longer has role '{}'.", role.machine_name);
+            println!(
+                "User '{username}' no longer has role '{}'.",
+                role.machine_name
+            );
             println!(
                 "{}",
                 bump_from_cli(&config, &[CacheKind::Permissions]).await

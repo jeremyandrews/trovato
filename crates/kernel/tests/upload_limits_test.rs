@@ -422,7 +422,7 @@ fn the_anonymous_role_applies_to_the_anonymous_user() {
         own_the_limits(app).await;
         set_limits(
             app,
-            json!({ "default": 3000, "roles": { "anonymous user": 1500 } }),
+            json!({ "default": 3000, "roles": { "anonymous": 1500 } }),
         )
         .await;
         let files = app.state.files();
