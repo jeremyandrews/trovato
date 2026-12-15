@@ -13193,6 +13193,109 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
     });
 }
 
+// ---------------------------------------------------------------------------
+// B599: the sweep of lapsed group invitations runs each site's events in
+// that site's own scope.
+// ---------------------------------------------------------------------------
+
+/// Every membership event the group service emitted in this binary: the event
+/// JSON and the tenant scope it ran in.
+static GROUP_EVENTS: std::sync::Mutex<Vec<(String, Option<Uuid>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The scope the `expire` delete event of `group` ran in: the outer `None` is
+/// no such event, the inner one an event outside any scope.
+fn expire_scope_of(group: Uuid) -> Vec<Option<Uuid>> {
+    let id = group.to_string();
+    GROUP_EVENTS
+        .lock()
+        .expect("events")
+        .iter()
+        .filter_map(|(json, tenant)| {
+            let e: serde_json::Value = serde_json::from_str(json).ok()?;
+            (e["group_id"] == id.as_str() && e["event"] == "delete" && e["action"] == "expire")
+                .then_some(*tenant)
+        })
+        .collect()
+}
+
+#[test]
+fn the_invitation_sweep_runs_each_blogs_events_in_that_blogs_scope() {
+    run_test(async {
+        let app = host_app();
+        let _sweep = common::sweep_turn(&app.db).await;
+        let _turn = cache_turn_read().await;
+        ensure_item_type(app).await;
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            app.state
+                .groups()
+                .set_event_probe(std::sync::Arc::new(|json, tenant| {
+                    GROUP_EVENTS
+                        .lock()
+                        .expect("events")
+                        .push((json.to_string(), tenant));
+                }));
+        });
+        let network = group_type_name(app, "sweep");
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "b599-ta", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "b599-tb", admin).await;
+        let groups = app.state.groups();
+        groups
+            .save_type(&group_type_named(&network, GroupVisibility::Public))
+            .await
+            .expect("save the type");
+        let group_a = group_on(app, tenant_a, &network, "b599 A group").await;
+        let group_b = group_on(app, tenant_b, &network, "b599 B group").await;
+
+        // One lapsed invitation on each, and one still open on A.
+        let now = chrono::Utc::now().timestamp();
+        for (group, expires) in [
+            (group_a, now - 10),
+            (group_b, now - 10),
+            (group_a, now + 3600),
+        ] {
+            sqlx::query(
+                "INSERT INTO group_relationship \
+                 (id, group_id, kind, target_type, target_id, state, created, data, tenant_id) \
+                 SELECT gen_random_uuid(), $1, 'member', 'user', gen_random_uuid(), 'invited', $2, \
+                        jsonb_build_object('expires', $3::bigint), g.tenant_id \
+                 FROM item g WHERE g.id = $1",
+            )
+            .bind(group)
+            .bind(now - 100)
+            .bind(expires)
+            .execute(&app.db)
+            .await
+            .expect("invitation");
+        }
+
+        // The sweep runs outside any scope, as cron does; another test's
+        // cron run may have done it first, which is the same sweep.
+        for _ in 0..5 {
+            if !expire_scope_of(group_a).is_empty() && !expire_scope_of(group_b).is_empty() {
+                break;
+            }
+            groups.expire_invitations().await.expect("sweep");
+        }
+        assert!(
+            !expire_scope_of(group_a).is_empty() && !expire_scope_of(group_b).is_empty(),
+            "the sweep never reached both blogs"
+        );
+        assert_eq!(expire_scope_of(group_a), vec![Some(tenant_a)]);
+        assert_eq!(expire_scope_of(group_b), vec![Some(tenant_b)]);
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM group_relationship WHERE group_id = ANY($1) AND state = 'invited'",
+        )
+        .bind(vec![group_a, group_b])
+        .fetch_one(&app.db)
+        .await
+        .expect("count");
+        assert_eq!(left, 1, "A's open invitation survives");
+    });
+}
+
 /// A starter site's config directory for BG43b: an item with an alias, a
 /// menu link with a child, a front page variable, a reference to another item,
 /// a file and a reference to it, and a two level tag tree. Nothing is named

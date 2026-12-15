@@ -334,8 +334,16 @@ cannot see it.
 
 An invitation records when it expires and who sent it in the membership's
 `data`. Past its expiry it is not listed, it cannot be accepted (the refusal
-removes it), and `GroupService::expire_invitations` deletes the lapsed ones
-with a `delete` event whose action is `expire`. Inviting again renews it.
+removes it), and the cron run deletes the lapsed ones (`GroupService::sweep_invitations`,
+the task `expire_group_invitations`, at most 500 at a time and repeated within the
+task's time allowance, so a backlog clears over a few ticks)
+with a `delete` event whose action is `expire`, run in the scope of the group's own
+site. An invitation names an existing account and stores no address of its own, and
+an invitation by email only looks the account up, so deleting the invitation removes
+the membership record and never touches the account. The notification mail that
+went with it is an ordinary message in the mail outbox, kept under the mail
+retention windows (see the data retention page), not removed by the sweep. Inviting
+again renews it.
 
 Every flow that tells someone queues its mail through the kernel mail queue, in
 the flow's own transaction, so a flow that rolls back sends nothing: a request
@@ -498,7 +506,7 @@ join, count, list or reason about another blog's group or grouped item.
 - The plugin item host call `query-items` drops a grouped item the viewer may
   not see through `check_access`, after its query, so its pages can come up
   short.
-- The directory and "My groups" are not stored Gather definitions, My groups pages at 50 memberships, the directory lists the first 100 groups of each type, no group type has its own invitation sweep on a schedule (a lapsed invitation is hidden and replaced on use; `expire_invitations` clears at most 500 a call), and the
+- The directory and "My groups" are not stored Gather definitions, My groups pages at 50 memberships, the directory lists the first 100 groups of each type, no group type has its own invitation sweep schedule (the cron run sweeps every site's lapsed invitations, at most 500 a call and repeated within the task's allowance; until it does, a lapsed invitation is hidden and replaced on use), and the
   `follow_group` flag is not registered: the site has no flags to register it
   with.
 - A deleted user's cached grants are not retired; nobody can sign in as
