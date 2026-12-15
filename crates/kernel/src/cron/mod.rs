@@ -2394,7 +2394,7 @@ impl CronService {
                         network_host: site == crate::models::tenant::DEFAULT_TENANT_ID,
                     };
                     let results = crate::tenant_scope::scope(scope, async {
-                        // Inside the blog's scope: the blog's own `system` account.
+                        // Inside the site's scope: the site's own `system` account.
                         let state = RequestState::new(
                             crate::services::system_account::context_or_unloaded(&pool).await,
                             services,

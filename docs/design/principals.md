@@ -60,9 +60,9 @@ Both are real `users` rows with `status = 0` (blocked), no password, and
 be deleted from the admin screen, and the people list marks them as service
 accounts.
 
-- **`system`** holds the `system` role (a network role). On a blog, the blog's own
-  `system` account acts under the blog role `system@<blog>`, seeded from the
-  network role's grants a blog role may hold, and a `create <type> content` grant
+- **`system`** holds the `system` role (a network role). On a site, the site's own
+  `system` account acts under the site role `system@<site>`, seeded from the
+  network role's grants a site role may hold, and a `create <type> content` grant
   for every content type (kept up to date by a trigger on new types).
 - **`deleted user`** owns the content kept from a deleted account: items,
   revisions, comments and files. It replaces "assign to anonymous".
@@ -70,7 +70,7 @@ accounts.
 Hosted installs have one pair per tenant (`seed_principals`, run by a trigger
 on `tenant` insert and by the migration for every existing tenant). The
 BG56 isolation rule holds: an account of one tenant grants nothing on another's
-host, so the network `system` account holds nothing on a blog
+host, so the network `system` account holds nothing on a site
 (`services::system_account::context_of`).
 
 ## Command line
@@ -82,7 +82,7 @@ named. Config import and the importer author items as the account running them.
 
 ## Migration
 
-`20261231003101_principals.sql` adds `users.service_kind`, the `system` role,
+`20261231003201_principals.sql` adds `users.service_kind`, the `system` role,
 both accounts per tenant, and moves every row authored by the nil id: an item
 with no revision at all was written by configuration import (it writes none)
 and goes to `system`; everything else goes to `deleted user`. The nil

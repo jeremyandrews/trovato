@@ -630,7 +630,6 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     }
                     let user = match acting_for(caller.data()) {
                         Acting::BackgroundDenied => return host_errors::ERR_ITEM_BACKGROUND_DENIED,
-                        Acting::Kernel => UserContext::background(),
                         Acting::As(user) => *user,
                     };
                     let items = match service_of(caller.data(), "visible-items") {

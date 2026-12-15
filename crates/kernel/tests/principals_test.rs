@@ -9,7 +9,7 @@
 //! - A command run `--as` a user holds that user's access and no more.
 //! - A deleted account's content belongs to the `deleted user` account.
 //! - The migration leaves no row authored by the nil id.
-//! - On a blog's host a network `system` account grants nothing.
+//! - On a site's host a network `system` account grants nothing.
 //!
 //! Requires Postgres + Redis (the shared `TestApp`). Every row a test creates is
 //! removed by a cleanup registered where it is created.
@@ -22,7 +22,7 @@ use trovato_kernel::models::{CreateItem, Item};
 use trovato_kernel::tap::{Actor, UserContext};
 use uuid::Uuid;
 
-const MIGRATION: &str = include_str!("../migrations/20261231003101_principals.sql");
+const MIGRATION: &str = include_str!("../migrations/20261231003201_principals.sql");
 
 /// An item of the conference type authored by `author`, removed when the test
 /// ends. `status` 0 is unpublished.
@@ -96,15 +96,15 @@ async fn person(app: &TestApp, label: &str) -> Uuid {
     id
 }
 
-/// A blog, removed with its accounts when the test ends.
-async fn blog(app: &TestApp, label: &str) -> Uuid {
+/// A site, removed with its accounts when the test ends.
+async fn site(app: &TestApp, label: &str) -> Uuid {
     let machine = format!(
         "bg95-{label}-{}",
         &Uuid::now_v7().simple().to_string()[20..]
     );
     let tenant = trovato_kernel::models::tenant::Tenant::create(&app.db, &machine, &machine)
         .await
-        .expect("create a blog")
+        .expect("create a site")
         .id;
     let pool = app.db.clone();
     defer_cleanup(move || async move {
@@ -220,9 +220,9 @@ fn background_work_reads_only_what_the_system_role_grants() {
 fn the_loaded_system_principal_holds_exactly_the_roles_grants() {
     run_test(async {
         let app = shared_app().await;
-        let tenant = blog(app, "grants").await;
-        // The blog's own `system` account holds the blog's own `system` role.
-        let on_blog = |pool: sqlx::PgPool| async move {
+        let tenant = site(app, "grants").await;
+        // The site's own `system` account holds the site's own `system` role.
+        let on_site = |pool: sqlx::PgPool| async move {
             trovato_kernel::tenant_scope::scope(
                 trovato_kernel::tenant_scope::Scope {
                     tenant,
@@ -236,7 +236,7 @@ fn the_loaded_system_principal_holds_exactly_the_roles_grants() {
             )
             .await
         };
-        let ctx = on_blog(app.db.clone()).await;
+        let ctx = on_site(app.db.clone()).await;
         assert!(matches!(ctx.actor(), Actor::System(_)));
         assert!(
             ctx.can("view any content"),
@@ -252,7 +252,7 @@ fn the_loaded_system_principal_holds_exactly_the_roles_grants() {
         .execute(&app.db)
         .await
         .unwrap();
-        let ctx = on_blog(app.db.clone()).await;
+        let ctx = on_site(app.db.clone()).await;
         assert!(!ctx.can("view any content"));
         assert!(
             ctx.can("access content"),
@@ -262,10 +262,10 @@ fn the_loaded_system_principal_holds_exactly_the_roles_grants() {
 }
 
 #[test]
-fn a_network_system_account_grants_nothing_on_a_blog() {
+fn a_network_system_account_grants_nothing_on_a_site() {
     run_test(async {
         let app = shared_app().await;
-        let tenant = blog(app, "isolation").await;
+        let tenant = site(app, "isolation").await;
         let network = service(app, ServiceKind::System).await;
         let on_network = trovato_kernel::services::system_account::context_of(
             &app.db,
@@ -276,14 +276,14 @@ fn a_network_system_account_grants_nothing_on_a_blog() {
         .unwrap();
         assert!(on_network.can("view any content"));
 
-        let on_blog =
+        let on_site =
             trovato_kernel::services::system_account::context_of(&app.db, network, tenant)
                 .await
                 .unwrap();
         assert!(
-            on_blog.permissions.is_empty(),
-            "a network service account holds nothing on a blog, got {:?}",
-            on_blog.permissions
+            on_site.permissions.is_empty(),
+            "a network service account holds nothing on a site, got {:?}",
+            on_site.permissions
         );
     });
 }
