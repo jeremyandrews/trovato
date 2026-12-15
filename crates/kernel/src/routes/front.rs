@@ -42,9 +42,6 @@ use crate::tap::UserContext;
 
 use super::helpers::inject_site_context;
 
-/// How many promoted items the default front page lists.
-const PROMOTED_LISTING_LIMIT: i64 = 10;
-
 /// How long a server trusts its cached front page path without a cache
 /// generation bump: the bound on staleness when Redis cannot be reached, or
 /// when the value was written straight into `site_config`.
@@ -447,17 +444,18 @@ async fn render_promoted_listing(
     // (`list_promoted` is a raw query, not `ItemService::load`, so nothing
     // else records it).
     crate::edge_cache::tags::record_items();
+    let limit = state.theme().current_front_page_listing();
 
     // Over-fetch so a few items the viewer may not see do not leave the
     // listing short.
     let candidates = state
         .items()
-        .list_promoted(PROMOTED_LISTING_LIMIT * 3, 0)
+        .list_promoted(limit * 3, 0)
         .await
         .unwrap_or_default();
     let promoted = state
         .items()
-        .filter_page_for_view(candidates, viewer, "view", PROMOTED_LISTING_LIMIT as usize)
+        .filter_page_for_view(candidates, viewer, "view", limit as usize)
         .await;
 
     if promoted.is_empty() {

@@ -1164,22 +1164,34 @@ impl ThemeEngine {
         );
     }
 
-    /// Register `blog_stylesheet()` on `tera`: the URL of the per blog sheet
-    /// of the blog the current render is for (`/_theme/{sha256}.css`, themes
-    /// part (c)), read from the theme map, so no row is read. Empty outside
-    /// a blog's render scope (a render with no blog, an `/admin` page),
-    /// which links no per blog sheet.
+    /// Register `blog_stylesheet()` and `theme_body_classes()` on `tera`,
+    /// each read from the theme map for the blog the current render is for,
+    /// so no row is read, and empty outside a blog's render scope (a render
+    /// with no blog, an `/admin` page). `blog_stylesheet()`: the URL of the
+    /// blog's sheet (`/_theme/{sha256}.css`, themes part (c)).
+    /// `theme_body_classes()`: the classes of its structural options
+    /// ([`super::settings::ThemeSettings::body_classes`]).
     fn register_blog_stylesheet(tera: &mut Tera, map: SharedMap) {
+        fn blog_value(
+            map: &SharedMap,
+            value: fn(&super::choice::BlogTheme) -> String,
+        ) -> tera::Result<tera::Value> {
+            Ok(tera::Value::String(match current_render_scope() {
+                Some(scope) if !scope.admin => value(read_map(map).blog(scope.tenant)),
+                _ => String::new(),
+            }))
+        }
+        let sheet_map = map.clone();
         tera.register_function(
             "blog_stylesheet",
             move |_: &std::collections::HashMap<String, tera::Value>| {
-                let url = match current_render_scope() {
-                    Some(scope) if !scope.admin => {
-                        blog_sheet_url(read_map(&map).blog(scope.tenant))
-                    }
-                    _ => String::new(),
-                };
-                Ok(tera::Value::String(url))
+                blog_value(&sheet_map, blog_sheet_url)
+            },
+        );
+        tera.register_function(
+            "theme_body_classes",
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                blog_value(&map, |entry| entry.body_class.clone())
             },
         );
     }
@@ -1618,6 +1630,16 @@ impl ThemeEngine {
                 self.theme_defaults(&admin)
             }
             Some(scope) => self.map().blog(scope.tenant).settings.clone(),
+        }
+    }
+
+    /// How many promoted items the default front page lists for this
+    /// request: the blog's theme decides ([`super::choice::BlogTheme`]),
+    /// from the map, with no query; the kernel's ten outside a blog.
+    pub fn current_front_page_listing(&self) -> i64 {
+        match current_render_scope() {
+            Some(scope) if !scope.admin => self.map().blog(scope.tenant).front_page_listing,
+            _ => super::settings::DEFAULT_FRONT_PAGE_LISTING,
         }
     }
 

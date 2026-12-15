@@ -403,13 +403,14 @@ impl AppState {
         Self::start(config, true).await
     }
 
-    /// The application state a command that only reads needs, the plugins
-    /// loaded as `serve` loads them, without the writes a starting server
-    /// makes for itself: no migrations, no catalogue row for a newly found
-    /// plugin, no pending `tap_install` claimed (a command that exits would
-    /// leave a claimed hook unrun) and no permission registry stored. What
-    /// `trovato plugin list` and `trovato blog plugin enable` read the
-    /// plugins' routes from.
+    /// The application state a command that does not serve needs, the
+    /// plugins and themes loaded as `serve` loads them, without the writes a
+    /// starting server makes for itself: no migrations, no catalogue row for
+    /// a newly found plugin, no pending `tap_install` claimed (a command that
+    /// exits would leave a claimed hook unrun) and no permission registry
+    /// stored. What `trovato plugin list` and `trovato blog plugin enable`
+    /// read the plugins' routes from, and what `trovato theme set` writes
+    /// through.
     pub async fn for_inspection(config: &Config) -> Result<Self> {
         Self::start(config, false).await
     }

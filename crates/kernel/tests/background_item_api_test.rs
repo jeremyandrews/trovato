@@ -128,6 +128,9 @@ async fn restore_status(pool: &PgPool, name: &str, saved: SavedStatus) {
 
 /// A connection holding [`FIXTURE_LOCK`], and the pool it came from.
 async fn locked() -> (PgPool, sqlx::pool::PoolConnection<sqlx::Postgres>) {
+    // Every test here builds an `AppState`, whose HTTP clients need the TLS
+    // provider; installed here, not by whichever test happens to run first.
+    trovato_kernel::tls::install_crypto_provider();
     trovato_test_utils::env::load_dotenv();
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     common::ensure_database_migrated(&database_url).await;
@@ -651,5 +654,142 @@ fn a_failed_startup_leaves_tap_install_pending() {
             "a template that does not parse stops startup"
         );
         assert!(!called, "a failed startup claimed tap_install");
+    });
+}
+
+/// A command that sets a blog's theme makes none of the writes a starting
+/// server makes for itself.
+///
+/// It loads the plugins and themes as a server does, then exits. Started as
+/// a server, it could claim a pending `tap_install` it would never run (a
+/// claim stands whether or not its dispatch runs, so the next server to
+/// start would skip the hook). That claim waits on the plugin's module and
+/// is rarely reached before the command exits, so what is checked is the
+/// write the same start makes at once: a catalogue row for a plugin it finds
+/// on disk with none.
+#[test]
+fn the_theme_command_makes_no_starting_servers_writes() {
+    const NAME: &str = "test_item_background_cli_found";
+    run_test(async {
+        let (pool, lock) = locked().await;
+
+        // A blog to set, with an owner of its own, both removed at the end.
+        let suffix = &Uuid::now_v7().simple().to_string()[16..];
+        let owner = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO users (id, name, pass, mail, status, is_admin) \
+             VALUES ($1, $2, '', $3, 1, false)",
+        )
+        .bind(owner)
+        .bind(format!("u40-cli-owner-{suffix}"))
+        .bind(format!("u40-cli-owner-{suffix}@example.com"))
+        .execute(&pool)
+        .await
+        .expect("an owner");
+        let created = trovato_kernel::services::tenant_service::create_blog(
+            &pool,
+            "Theme command",
+            &format!("u40-cli-{suffix}"),
+            owner,
+            Some("u40-cli.test"),
+            Some("network.u40-cli.test"),
+            None,
+        )
+        .await
+        .expect("a blog");
+        let tenant = created.tenant.id;
+        let host = created.primary_domain.expect("a primary domain");
+        common::defer_cleanup(move || async move {
+            // A pool of its own: the test closes its pool when it unlocks
+            // the fixture, before this runs.
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+            let db = PgPool::connect(&url).await.expect("a pool for the cleanup");
+            // The blog's own rows, its roles among them, then the blog.
+            for statement in [
+                "DELETE FROM plugin_tenant WHERE tenant_id = $1",
+                "DELETE FROM user_tenant_role WHERE tenant_id = $1",
+                "DELETE FROM user_tenant WHERE tenant_id = $1",
+                "DELETE FROM role_permissions WHERE role_id IN \
+                 (SELECT id FROM roles WHERE tenant_id = $1)",
+                "DELETE FROM roles WHERE tenant_id = $1",
+                "DELETE FROM tenant_domain WHERE tenant_id = $1",
+                "DELETE FROM site_config WHERE tenant_id = $1",
+                "DELETE FROM tenant WHERE id = $1",
+            ] {
+                sqlx::query(statement)
+                    .bind(tenant)
+                    .execute(&db)
+                    .await
+                    .unwrap_or_else(|e| panic!("{statement}: {e}"));
+            }
+            sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(owner)
+                .execute(&db)
+                .await
+                .expect("remove the owner");
+            db.close().await;
+        });
+
+        // A plugin on disk with no catalogue row.
+        let saved = save_status(&pool, NAME).await;
+        sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+            .bind(NAME)
+            .execute(&pool)
+            .await
+            .expect("no catalogue row");
+
+        let plugins = fixture_dir(NAME, true);
+        let uploads =
+            std::env::temp_dir().join(format!("trovato-u40-up-{}", Uuid::now_v7().simple()));
+        let root = common::project_root();
+        trovato_test_utils::env::load_dotenv();
+        let ran = tokio::process::Command::new(env!("CARGO_BIN_EXE_trovato"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env(
+                "DATABASE_URL",
+                std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
+            )
+            .env("REDIS_URL", trovato_test_utils::env::redis_url())
+            .env("DATABASE_MAX_CONNECTIONS", "5")
+            .env("RUST_LOG", "warn")
+            .env("TEMPLATES_DIR", root.join("templates"))
+            .env("STATIC_DIR", root.join("static"))
+            .env("THEMES_DIR", root.join("themes"))
+            .env("UPLOADS_DIR", &uploads)
+            .env("PLUGINS_DIR", &plugins)
+            .args(["theme", "set", &host, "foglio"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .expect("run trovato");
+
+        let catalogued: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM plugin_status WHERE name = $1)")
+                .bind(NAME)
+                .fetch_one(&pool)
+                .await
+                .expect("read the catalogue");
+        let theme: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT value FROM site_config WHERE tenant_id = $1 AND key = 'theme_default'",
+        )
+        .bind(tenant)
+        .fetch_optional(&pool)
+        .await
+        .expect("read the blog's theme");
+
+        restore_status(&pool, NAME, saved).await;
+        unlock(pool, lock).await;
+        std::fs::remove_dir_all(&plugins).ok();
+        std::fs::remove_dir_all(&uploads).ok();
+
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{stderr}");
+        assert_eq!(theme, Some(json!("foglio")), "the command set the theme");
+        assert!(
+            !catalogued,
+            "the theme command wrote a starting server's rows"
+        );
     });
 }
