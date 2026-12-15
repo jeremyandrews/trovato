@@ -2319,11 +2319,13 @@ if [ "$(cat "$reply")" = FAIL ]; then
 fi
 jq -r "$filter" < "$reply"
 FAKE
-# Returns at once; a wait that never ends fails after 300 polls instead.
+# Returns at once; a wait that never ends fails after 300 polls instead. At
+# call WAIT_TERM_AT it sends the script the signal of the step's timeout.
 cat > "$WORK/wait/bin/sleep" <<'FAKE'
 #!/usr/bin/env bash
 n=$(($(cat "$WAIT_FAKE/sleep.calls" 2> /dev/null || echo 0) + 1))
 echo "$n" > "$WAIT_FAKE/sleep.calls"
+if [ "$n" = "${WAIT_TERM_AT:-}" ]; then kill -TERM "$PPID"; fi
 [ "$n" -le 300 ]
 FAKE
 chmod +x "$WORK/wait/bin/gh" "$WORK/wait/bin/sleep"
@@ -2336,6 +2338,8 @@ PAST='{"total_count":1,"artifacts":[{"id":5,"name":"prebuilt-tests","expired":tr
 COUNTED='{"total_count":1,"artifacts":[]}'
 # Listed but not finished: expired is set and expires_at not yet.
 UNFINISHED='{"total_count":1,"artifacts":[{"id":5,"name":"prebuilt-tests","expired":true,"created_at":"2026-12-14T16:16:45Z","updated_at":"2026-12-14T16:16:45Z","expires_at":null}]}'
+# Listed, not expired, but with no expires_at: not shown finished.
+NO_EXPIRY='{"total_count":1,"artifacts":[{"id":5,"name":"prebuilt-tests","expired":false,"created_at":"2026-12-14T16:16:45Z","updated_at":"2026-12-14T16:16:45Z","expires_at":null}]}'
 RUNNING='{"jobs":[{"name":"Build tests","conclusion":null}]}'
 SUCCEEDED='{"jobs":[{"name":"Build tests","conclusion":"success"}]}'
 FAILED='{"jobs":[{"name":"Build tests","conclusion":"failure"}]}'
@@ -2352,7 +2356,7 @@ wait_scenario() {
   : > "$WAIT_DIR/output"
 }
 wait_prebuilt() {
-  env PATH="$WORK/wait/bin:$PATH" WAIT_FAKE="$WAIT_DIR" GITHUB_REPOSITORY=o/r GITHUB_OUTPUT="$WAIT_DIR/output" \
+  env PATH="$WORK/wait/bin:$PATH" WAIT_FAKE="$WAIT_DIR" WAIT_TERM_AT="${TERM_AT:-}" GITHUB_REPOSITORY=o/r GITHUB_OUTPUT="$WAIT_DIR/output" \
     "$ROOT/scripts/ci-wait-prebuilt.sh" "$@"
 }
 # says <name> <text>: the last command's output must contain the text.
@@ -2372,12 +2376,19 @@ echo "$COUNTED" > "$WAIT_DIR/artifacts.1"
 echo "$COUNTED" > "$WAIT_DIR/artifacts.2"
 echo "$READY" > "$WAIT_DIR/artifacts"
 expect "wait: an artifact counted but not yet listed is waited for, not expired" 0 wait_prebuilt 7 1
-says "wait: and the wait then finds it" "waited"
+if [ "$(calls artifacts)" = 3 ]; then pass "wait: and finds it on the third poll"; else fail "wait: and finds it on the third poll ($(calls artifacts))"; fi
 
 wait_scenario unfinished
 echo "$UNFINISHED" > "$WAIT_DIR/artifacts.1"
 echo "$READY" > "$WAIT_DIR/artifacts"
 expect "wait: an artifact listed with no expires_at yet is waited for, not expired" 0 wait_prebuilt 7 1
+if [ "$(calls artifacts)" = 2 ]; then pass "wait: and finds it on the second poll"; else fail "wait: and finds it on the second poll ($(calls artifacts))"; fi
+
+wait_scenario no-expiry
+echo "$NO_EXPIRY" > "$WAIT_DIR/artifacts.1"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: an artifact listed not expired but with no expires_at is waited for, not ready" 0 wait_prebuilt 7 1
+if [ "$(calls artifacts)" = 2 ]; then pass "wait: and is ready on the second poll"; else fail "wait: and is ready on the second poll ($(calls artifacts))"; fi
 
 wait_scenario api-fails
 echo FAIL > "$WAIT_DIR/artifacts.1"
@@ -2387,10 +2398,10 @@ expect "wait: a failed artifacts call is retried on the next poll" 0 wait_prebui
 
 wait_scenario jobs-fail
 echo FAIL > "$WAIT_DIR/jobs.1"
-echo "$NONE" > "$WAIT_DIR/artifacts.4"
-echo "$READY" > "$WAIT_DIR/artifacts.5"
-expect "wait: a failed job list call is retried on the next poll" 0 wait_prebuilt 7 1
-if [ "$(calls jobs)" -ge 1 ]; then pass "wait: the job list was asked"; else fail "wait: the job list was asked"; fi
+echo "$FAILED" > "$WAIT_DIR/jobs"
+expect "wait: a failed job list call is retried at the next check" 1 wait_prebuilt 7 1
+says "wait: which then sees Build tests fail" "::error::Build tests ended failure in run 7"
+if [ "$(calls jobs)" = 2 ]; then pass "wait: on the second job list call"; else fail "wait: on the second job list call ($(calls jobs))"; fi
 
 wait_scenario past
 echo "$PAST" > "$WAIT_DIR/artifacts"
@@ -2403,11 +2414,19 @@ expect "wait: Build tests ending in failure fails the wait" 1 wait_prebuilt 7 1
 says "wait: and names Build tests' conclusion" "::error::Build tests ended failure in run 7"
 if [ "$(calls artifacts)" -le 3 ]; then pass "wait: at its first job list check"; else fail "wait: at its first job list check ($(calls artifacts) artifact polls)"; fi
 
+wait_scenario timeout
+TERM_AT=5
+expect "wait: the step's timeout ends the wait with an error" 1 wait_prebuilt 7 1
+TERM_AT=
+says "wait: saying what it last saw" "::error::the wait for run 7's prebuilt-tests artifact reached the step's timeout; the last listing read none and Build tests was not finished"
+
 wait_scenario removed
 echo "$SUCCEEDED" > "$WAIT_DIR/jobs"
-expect "wait: Build tests succeeded and no artifact listed a check later fails" 1 wait_prebuilt 7 1
-says "wait: and says to re-run all jobs" "::error::Build tests succeeded in run 7 but its prebuilt-tests artifact is not listed a minute later"
-if [ "$(calls artifacts)" = 6 ]; then pass "wait: at its second job list check"; else fail "wait: at its second job list check ($(calls artifacts) artifact polls)"; fi
+TERM_AT=12
+expect "wait: Build tests succeeded and no artifact listed keeps waiting to the timeout" 1 wait_prebuilt 7 1
+TERM_AT=
+says "wait: then says the artifact was removed" "Build tests succeeded but the artifact is not listed, so it has been removed (it is kept a day); re-run all"
+if [ "$(calls artifacts)" = 12 ]; then pass "wait: not before the timeout"; else fail "wait: not before the timeout ($(calls artifacts) artifact polls)"; fi
 
 wait_scenario listing-lags
 echo "$SUCCEEDED" > "$WAIT_DIR/jobs"
@@ -2419,6 +2438,12 @@ echo '{"workflow_runs":[]}' > "$WAIT_DIR/runs"
 expect "wait: --sha with no CI run of the commit in 10 minutes fails" 1 wait_prebuilt --sha abc123 pull_request
 says "wait: and says there is no CI run" "::error::no CI run (ci.yml) of abc123 for pull_request after 10 minutes"
 if [ "$(calls runs)" = 30 ]; then pass "wait: after 30 polls"; else fail "wait: after 30 polls ($(calls runs))"; fi
+
+wait_scenario sha-build-failed
+echo "$FAILED" > "$WAIT_DIR/jobs"
+expect "wait: --sha stops when Build tests of the run's latest attempt fails" 1 wait_prebuilt --sha abc123 pull_request
+says "wait: and names its conclusion" "::error::Build tests ended failure in run 77"
+if [ "$(calls run)" -ge 1 ]; then pass "wait: having asked for the latest attempt"; else fail "wait: having asked for the latest attempt"; fi
 
 wait_scenario sha
 echo '{"workflow_runs":[]}' > "$WAIT_DIR/runs.1"

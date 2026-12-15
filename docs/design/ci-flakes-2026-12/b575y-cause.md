@@ -99,21 +99,35 @@ Two more things the API showed while this was checked:
 
 `scripts/ci-wait-prebuilt.sh` now:
 
-- calls the artifact ready only when it is listed with `expired: false`
-  and an `expires_at` not in the past, and expired only when its
-  `expires_at` is in the past;
-- reads a count with no usable artifact listed, or one listed and not yet
-  finished, as "pending" (the second shape, an artifact listed with
-  `expired` set and no `expires_at`, was not seen and is tested as a
-  guard) and asks again on the next poll, saying so in the log;
+- calls the artifact ready only when it is listed with an `id`,
+  `expired: false` and an `expires_at` not in the past, and expired only
+  when its `expires_at` is in the past;
+- reads any other answer that counts or lists the artifact as "pending"
+  and asks again on the next poll, saying so in the log. That covers a
+  count with no artifact listed and an artifact listed with no
+  `expires_at` (with `expired` true or false); neither was seen, and both
+  are tested as guards;
 - treats a failed artifacts, run or job list call as no answer and asks
   again on the next poll;
-- stops when Build tests has succeeded and its artifact is still not listed
-  at the next job check, a minute later, saying to re-run all jobs (the
-  case of an artifact removed after its day, which used to wait 40
-  minutes).
+- ends with an `::error::` when the step's own timeout stops it, naming
+  what it last saw. When Build tests has succeeded and the artifact is
+  still not listed, that is an artifact removed after its day, and the
+  message says to re-run all jobs. The wait sleeps in the background so the
+  signal is handled at once.
+
+An artifact missing from the list after Build tests succeeded is not
+treated as an end state before the timeout: no answer seen so far proves
+it will not appear, and failing early would bring back a false failure of
+the kind this fixes.
 
 The poll rate is unchanged: one listing every 20 s and the job list every
 third poll. `scripts/ci-scripts-test.sh` drives the script with a fake `gh`
-and covers each case; on the old script the pending shapes failed as
-expired and the failed calls ended the step.
+and a fake `sleep` (which can send the timeout's signal) and covers each
+case, checking how many polls each wait took; on the old script the
+pending shapes failed as expired and the failed calls ended the step.
+
+A related lead, not fixed here: a full re-run of a workflow replaces the
+first attempt's artifact (`overwrite: true`), and the run level listing
+can still show the old one while the new Build tests runs, so a shard may
+accept it and then fail to download it once it is replaced. That is the
+earlier "No artifacts found for ID" download failure, a separate step.

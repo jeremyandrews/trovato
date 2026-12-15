@@ -702,7 +702,7 @@ jobs:
       # 20 s and the job list every third: about 30 calls a shard for a
       # build of eight minutes, and at most 160 over the step's whole 40, so
       # several runs at once stay inside the token's 1,000 calls an hour.
-      # An artifact counted but not yet listed (for a second or two as Build
+      # A listing whose count and list disagree (for a second or so as Build
       # tests' upload finishes) and a failed API call are asked again on the
       # next poll, never read as expired (B575y).
       #
@@ -712,7 +712,8 @@ jobs:
       #
       # The artifact is kept a day (Build tests' upload). Re-running a failed
       # shard within the day reuses it; after that it is removed from the
-      # list and the shard says to re-run all jobs, which builds it again.
+      # list, and at this step's timeout the shard says to re-run all jobs,
+      # which builds it again.
       - name: Wait for Build tests
         timeout-minutes: 40
         env:

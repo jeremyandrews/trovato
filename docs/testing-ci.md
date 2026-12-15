@@ -135,13 +135,13 @@ fixture four times. Now:
   minutes for runners after the build was done. So the Test job does not
   need Build tests: each shard sets up and then polls the run's artifacts
   for `prebuilt-tests` (stopping with Build tests' own conclusion if that
-  ends without one). For a second or two as Build tests' upload finishes
-  the listing counts the artifact before it lists it, and the API can fail
-  once; both are asked again on the next poll, not read as an expired
-  artifact (B575y, [the cause](design/ci-flakes-2026-12/b575y-cause.md)).
+  ends without one). For a second or so as Build tests' upload finishes,
+  the listing's count and its list of artifacts can disagree, and an API
+  call can fail; both are asked again on the next poll, not read as an
+  expired artifact (B575y, [the cause](design/ci-flakes-2026-12/b575y-cause.md)).
   The artifact is kept a day, then removed from the list: re-running only a
-  failed shard reuses it within the day, and after that the shard fails
-  saying to re-run all jobs, which builds it again. A waiting shard holds its
+  failed shard reuses it within the day; after that the shard waits until
+  its step's timeout and then says to re-run all jobs, which builds it again. A waiting shard holds its
   runner; measured against `needs:`, the shards still finished sooner.
 
 `scripts/ci-test-shard.sh` with neither variable set builds and runs a
