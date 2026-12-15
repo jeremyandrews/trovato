@@ -1,7 +1,7 @@
-/* Foglio: a single sheet. One column of words at the blog's measure,
-   headings and body in the blog's faces (the system serif by default),
+/* Foglio: a single sheet. One column of words at the site's measure,
+   headings and body in the site's faces (the system serif by default),
    meta in the system sans. Nothing decorative: no rules, cards, shadows,
-   gradients or rounded boxes. Colours are the palette's, from the blog's
+   gradients or rounded boxes. Colours are the palette's, from the site's
    sheet; sizes are rem or em; layout uses logical properties. */
 
 :root {
@@ -129,7 +129,7 @@ a {
     padding-inline: 0.25rem;
 }
 
-/* The front page: the blog's name, then every title under its year. */
+/* The front page: the site's name, then every title under its year. */
 .front-hero h1 {
     margin-block: 0 0.25em;
 }

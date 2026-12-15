@@ -17,7 +17,7 @@ label.
 The editor's canvas shows the page as a visitor will see it. It is a frame
 that links the stylesheets the item's published page links: the shared
 `base.css`, the theme's sheets along its `base` chain (or the stock theme's
-`theme.css`), the blog's compiled sheet, `/static/css/page-builder.css`, and
+`theme.css`), the site's compiled sheet, `/static/css/page-builder.css`, and
 each sheet a component or a gather's spread on the page declares. The kernel
 lists the first four with the same function the stock `base.html` links them
 with (`site_stylesheets()`; the widget's `data-canvas-stylesheets` attribute

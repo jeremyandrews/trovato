@@ -107,7 +107,7 @@ async fn your_content(state: &AppState, viewer: &UserContext) -> Option<Panel> {
     if !viewer.authenticated {
         return None;
     }
-    // The viewer's content on this request's blog (hosted tenancy part 2).
+    // The viewer's content on this request's site (hosted tenancy part 2).
     let tenant = crate::tenant_scope::sql_filter("tenant_id");
     let (total, unpublished): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*), COUNT(*) FILTER (WHERE status <> 1) FROM item WHERE author_id = $1{tenant}",

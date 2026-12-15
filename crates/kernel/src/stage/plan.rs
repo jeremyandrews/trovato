@@ -88,8 +88,8 @@ pub struct StagedAlias {
     pub language: String,
     /// What it points at, e.g. `/item/{id}`.
     pub source: String,
-    /// The blog the row is on (`tenant_id`); `None` in a snapshot recorded
-    /// before rows named their blog, which matches any blog.
+    /// The site the row is on (`tenant_id`); `None` in a snapshot recorded
+    /// before rows named their site, which matches any site.
     #[serde(default)]
     pub tenant: Option<Uuid>,
 }
@@ -104,8 +104,8 @@ pub struct StagedMenuLink {
     /// Its parent link (`menu_link.parent_id`), if any.
     #[serde(default)]
     pub parent: Option<Uuid>,
-    /// The blog the row is on (`tenant_id`); `None` in a snapshot recorded
-    /// before rows named their blog, which matches any blog.
+    /// The site the row is on (`tenant_id`); `None` in a snapshot recorded
+    /// before rows named their site, which matches any site.
     #[serde(default)]
     pub tenant: Option<Uuid>,
 }
@@ -165,8 +165,8 @@ pub struct LiveAlias {
     pub alias: String,
     /// What it points at.
     pub source: String,
-    /// The blog the row is on (`tenant_id`); `None` in a snapshot recorded
-    /// before rows named their blog, which matches any blog.
+    /// The site the row is on (`tenant_id`); `None` in a snapshot recorded
+    /// before rows named their site, which matches any site.
     #[serde(default)]
     pub tenant: Option<Uuid>,
 }
@@ -179,8 +179,8 @@ pub struct LiveMenuLink {
     pub id: Uuid,
     /// The path it links to.
     pub path: String,
-    /// The blog the row is on (`tenant_id`); `None` in a snapshot recorded
-    /// before rows named their blog, which matches any blog.
+    /// The site the row is on (`tenant_id`); `None` in a snapshot recorded
+    /// before rows named their site, which matches any site.
     #[serde(default)]
     pub tenant: Option<Uuid>,
 }
@@ -906,13 +906,13 @@ fn cascade_of_deletions(
         .map(|a| (a.id, a.tenant, a.alias.clone()));
     let aliases: Vec<(Uuid, Option<Uuid>, String)> = live_aliases.chain(staged_aliases).collect();
 
-    // An alias path is a blog's own: another blog's link to the same path
+    // An alias path is a site's own: another site's link to the same path
     // (its own `/about`) is not a dependent of the deleted item.
     let alias_paths: Vec<(Option<Uuid>, &str)> = aliases
         .iter()
         .map(|(_, tenant, alias)| (*tenant, alias.as_str()))
         .collect();
-    let same_blog = |a: Option<Uuid>, b: Option<Uuid>| a.is_none() || b.is_none() || a == b;
+    let same_site = |a: Option<Uuid>, b: Option<Uuid>| a.is_none() || b.is_none() || a == b;
     let links: BTreeSet<Uuid> = snapshot
         .live
         .menu_links
@@ -929,7 +929,7 @@ fn cascade_of_deletions(
             points_at_deleted(path)
                 || alias_paths
                     .iter()
-                    .any(|(alias_tenant, alias)| alias == path && same_blog(*alias_tenant, *tenant))
+                    .any(|(alias_tenant, alias)| alias == path && same_site(*alias_tenant, *tenant))
         })
         .map(|(id, _, _)| id)
         .collect();

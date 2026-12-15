@@ -336,8 +336,8 @@ pub async fn inject_site_context_for(
     context: &mut tera::Context,
     path: &str,
 ) {
-    // Load site name and slogan in a single query: on a blog's own host,
-    // the blog's own name and slogan.
+    // Load site name and slogan in a single query: on a site's own host,
+    // the site's own name and slogan.
     let all_config = SiteConfig::all_shown_here(state.db()).await;
     if let Err(e) = &all_config {
         tracing::warn!(error = %e, "could not read the site settings");
@@ -1575,7 +1575,7 @@ fn route_page_title(state: &AppState, viewer: &UserContext, path: &str) -> Optio
     let menu = state
         .menu_registry()
         .get(path)
-        .filter(|menu| crate::plugin::blog_plugins::active_here(&menu.plugin))?;
+        .filter(|menu| crate::plugin::site_plugins::active_here(&menu.plugin))?;
     let is_page = menu.handler_type == "page"
         && menu.method.eq_ignore_ascii_case("GET")
         && !menu.path.contains('{')

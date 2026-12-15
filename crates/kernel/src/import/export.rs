@@ -148,8 +148,8 @@ pub async fn export_groups(pool: &PgPool) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-/// The `user` records of the current scope's accounts, by name: the blog's
-/// own accounts in a blog's scope, the network's in the default tenant's.
+/// The `user` records of the current scope's accounts, by name: the site's
+/// own accounts in a site's scope, the network's in the default tenant's.
 ///
 /// Carries the id, name, address, display name, status and creation date a
 /// record holds, and no password, no role and no session: a person sets a

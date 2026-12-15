@@ -157,31 +157,31 @@ pub(crate) fn file_field_ids_in(
 }
 
 /// The field definitions of `item_type`, read inside the caller's
-/// transaction, as the request's blog sees them (its own type of the name
+/// transaction, as the request's site sees them (its own type of the name
 /// first). A type with no row, or no parseable field list, has none, so
 /// only the string scan applies to its items.
 pub(crate) async fn load_field_definitions(
     conn: &mut PgConnection,
     item_type: &str,
 ) -> Result<Vec<FieldDefinition>> {
-    load_field_definitions_on(conn, item_type, crate::tenant_scope::blog_host_tenant()).await
+    load_field_definitions_on(conn, item_type, crate::tenant_scope::site_host_tenant()).await
 }
 
-/// [`load_field_definitions`] as the blog `blog` sees them (`None`: the
+/// [`load_field_definitions`] as the site `site` sees them (`None`: the
 /// network's types only).
 pub(crate) async fn load_field_definitions_on(
     conn: &mut PgConnection,
     item_type: &str,
-    blog: Option<Uuid>,
+    site: Option<Uuid>,
 ) -> Result<Vec<FieldDefinition>> {
     let raw: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT settings -> 'fields' FROM (\
-                SELECT type, settings, 0 AS rank FROM blog_item_type WHERE tenant_id = $2 \
+                SELECT type, settings, 0 AS rank FROM site_item_type WHERE tenant_id = $2 \
                 UNION ALL SELECT type, settings, 1 FROM item_type) t \
              WHERE type = $1 ORDER BY rank LIMIT 1",
     )
     .bind(item_type)
-    .bind(blog)
+    .bind(site)
     .fetch_optional(&mut *conn)
     .await
     .context("failed to read the item type's fields")?
@@ -189,9 +189,9 @@ pub(crate) async fn load_field_definitions_on(
     Ok(parse_definitions(raw))
 }
 
-/// The field definitions of `item_type` as item `id`'s own blog sees them,
-/// whichever host the caller serves: a network host write to a blog's item
-/// judges it by the blog's own type of the name. One statement.
+/// The field definitions of `item_type` as item `id`'s own site sees them,
+/// whichever host the caller serves: a network host write to a site's item
+/// judges it by the site's own type of the name. One statement.
 pub(crate) async fn load_item_field_definitions(
     conn: &mut PgConnection,
     id: Uuid,
@@ -199,7 +199,7 @@ pub(crate) async fn load_item_field_definitions(
 ) -> Result<Vec<FieldDefinition>> {
     let raw: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT settings -> 'fields' FROM (\
-                SELECT type, settings, 0 AS rank FROM blog_item_type \
+                SELECT type, settings, 0 AS rank FROM site_item_type \
                 WHERE tenant_id = (SELECT NULLIF(tenant_id, $3) FROM item WHERE id = $2) \
                 UNION ALL SELECT type, settings, 1 FROM item_type) t \
              WHERE type = $1 ORDER BY rank LIMIT 1",
@@ -243,13 +243,13 @@ pub(crate) async fn load_type_checks(
     let row: Option<Row> = sqlx::query_as(
         "SELECT settings -> 'fields', settings -> 'rules', settings -> 'title_constraints', \
                 title_label FROM (\
-                SELECT type, settings, title_label, 0 AS rank FROM blog_item_type \
+                SELECT type, settings, title_label, 0 AS rank FROM site_item_type \
                 WHERE tenant_id = $2 \
                 UNION ALL SELECT type, settings, title_label, 1 FROM item_type) t \
              WHERE type = $1 ORDER BY rank LIMIT 1",
     )
     .bind(item_type)
-    .bind(crate::tenant_scope::blog_host_tenant())
+    .bind(crate::tenant_scope::site_host_tenant())
     .fetch_optional(&mut *conn)
     .await
     .context("failed to read the item type's fields and rules")?;
@@ -299,9 +299,9 @@ pub(crate) async fn sync_item_file_references(
     if refs.uris.is_empty() && refs.ids.is_empty() {
         return Ok(());
     }
-    // The item's own blog, not the request's: a stage published from the
-    // network host, config import and the CLI all write items of any blog.
-    // A file of another blog than the item's is skipped, as a file that does
+    // The item's own site, not the request's: a stage published from the
+    // network host, config import and the CLI all write items of any site.
+    // A file of another site than the item's is skipped, as a file that does
     // not exist is.
     sqlx::query(
         "INSERT INTO file_reference (file_id, item_id, tenant_id) \

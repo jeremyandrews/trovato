@@ -959,14 +959,14 @@ STUB
 chmod +x "$WORK/dep/bin/kubectl"
 # No real waits: a Job that never finishes fails in a moment, not 15 minutes.
 printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/dep/bin/sleep"; chmod +x "$WORK/dep/bin/sleep"
-mkdir -p "$WORK/dep/sites/blog" "$WORK/dep/state"
-printf 'kind: Job\nmetadata:\n  name: migrate-${RELEASE}\nspec:\n  image: ${IMAGE}\n' > "$WORK/dep/sites/blog/migrate-job.yaml.template"
-printf 'kind: Deployment\n        image: old\n' > "$WORK/dep/sites/blog/50-deployment.yaml"
+mkdir -p "$WORK/dep/sites/site" "$WORK/dep/state"
+printf 'kind: Job\nmetadata:\n  name: migrate-${RELEASE}\nspec:\n  image: ${IMAGE}\n' > "$WORK/dep/sites/site/migrate-job.yaml.template"
+printf 'kind: Deployment\n        image: old\n' > "$WORK/dep/sites/site/50-deployment.yaml"
 V1="registry.example/trovato@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 V2="registry.example/trovato@sha256:2222222222222222222222222222222222222222222222222222222222222222"
 V3="registry.example/trovato@sha256:3333333333333333333333333333333333333333333333333333333333333333"
 dep() { PATH="$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" SITES_DIR="$WORK/dep/sites" TMPDIR="$WORK" "$ROOT/deploy/aws/scripts/$1" "${@:2}"; }
-restart() { PATH="$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" kubectl --context trovato -n blog rollout restart deployment/trovato; }
+restart() { PATH="$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" kubectl --context trovato -n site rollout restart deployment/trovato; }
 dep_state() { # dep_state <name>: the image, the recorded previous image, the log
   { printf 'image: %s\n' "$(cat "$WORK/dep/state/image" 2>/dev/null || true)"
     printf 'previous: %s\n' "$(cat "$WORK/dep/state/previous" 2>/dev/null || true)"
@@ -974,42 +974,42 @@ dep_state() { # dep_state <name>: the image, the recorded previous image, the lo
   : > "$WORK/dep/state/log"
 }
 
-expect "deploy: a rollback before any deploy fails" 1 dep rollback.sh blog
-expect "deploy: the first release of a site" 0 dep deploy.sh blog "$V1"
+expect "deploy: a rollback before any deploy fails" 1 dep rollback.sh site
+expect "deploy: the first release of a site" 0 dep deploy.sh site "$V1"
 dep_state first
 expect "deploy: the first release migrates, then applies the Deployment" 0 before "$WORK/dep/first" "log: applied job migrate-111111111111" "log: applied deployment"
 has "deploy: the first release runs its image" "$WORK/dep/first" "image: $V1"
-has "deploy: the manifest names the image" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V1"
-expect "deploy: with no earlier release, rollback fails" 1 dep rollback.sh blog
-expect "deploy: a second release" 0 dep deploy.sh blog "$V2"
+has "deploy: the manifest names the image" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V1"
+expect "deploy: with no earlier release, rollback fails" 1 dep rollback.sh site
+expect "deploy: a second release" 0 dep deploy.sh site "$V2"
 dep_state second
 expect "deploy: the second release migrates, then sets the image" 0 before "$WORK/dep/second" "log: applied job migrate-222222222222" "log: set image $V2"
 has "deploy: the second release runs its image" "$WORK/dep/second" "image: $V2"
 has "deploy: the release it replaced is recorded" "$WORK/dep/second" "previous: $V1"
 
 touch "$WORK/dep/state/fail"
-expect "deploy: a release whose migration fails fails" 1 dep deploy.sh blog "$V3"
+expect "deploy: a release whose migration fails fails" 1 dep deploy.sh site "$V3"
 dep_state failed
 has "deploy: a failed migration leaves the running image" "$WORK/dep/failed" "image: $V2"
 expect "deploy: a failed migration sets no image" 1 grep -q "set image" "$WORK/dep/failed"
-has "deploy: a failed migration leaves the manifest" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V2"
+has "deploy: a failed migration leaves the manifest" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V2"
 rm "$WORK/dep/state/fail"
-expect "deploy: the same release again, once the migration is fixed" 0 dep deploy.sh blog "$V3"
+expect "deploy: the same release again, once the migration is fixed" 0 dep deploy.sh site "$V3"
 dep_state retried
 expect "deploy: the retry deletes the failed Job and runs it again" 0 before "$WORK/dep/retried" "log: deleted job migrate-333333333333" "log: applied job migrate-333333333333"
 has "deploy: the retry runs its image" "$WORK/dep/retried" "image: $V3"
-expect "deploy: the running release again" 0 dep deploy.sh blog "$V3"
+expect "deploy: the running release again" 0 dep deploy.sh site "$V3"
 dep_state same
 has "deploy: keeps the release before as the way back" "$WORK/dep/same" "previous: $V2"
 touch "$WORK/dep/state/unreachable"
-expect "deploy: a cluster it cannot ask fails" 1 dep deploy.sh blog "$V2"
+expect "deploy: a cluster it cannot ask fails" 1 dep deploy.sh site "$V2"
 dep_state unreachable
 has "deploy: and leaves the running image" "$WORK/dep/unreachable" "image: $V3"
 has "deploy: and the way back" "$WORK/dep/unreachable" "previous: $V2"
 expect "deploy: and applies nothing" 1 grep -q "applied deployment" "$WORK/dep/unreachable"
 rm "$WORK/dep/state/unreachable"
 touch "$WORK/dep/state/stuck"
-expect "deploy: a rollout that does not finish fails" 1 dep deploy.sh blog "$V3"
+expect "deploy: a rollout that does not finish fails" 1 dep deploy.sh site "$V3"
 rm "$WORK/dep/state/stuck"
 
 # add-site.sh run again on a site with servers: another image is refused
@@ -1018,7 +1018,7 @@ mkdir -p "$WORK/add/bin"
 for c in tofu aws; do printf '#!/usr/bin/env bash\necho "%s $*" >> "$DEP_STATE/log"\nexit 1\n' "$c" > "$WORK/add/bin/$c"; chmod +x "$WORK/add/bin/$c"; done
 add_site() { PATH="$WORK/add/bin:$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" SITES_DIR="$WORK/dep/sites" TMPDIR="$WORK" "$ROOT/deploy/aws/scripts/add-site.sh" "$@"; }
 : > "$WORK/dep/state/log"
-expect "add-site: again with another image fails" 1 add_site blog "$V1"
+expect "add-site: again with another image fails" 1 add_site site "$V1"
 dep_state add
 has "add-site: and the site keeps its release" "$WORK/dep/add" "image: $V3"
 expect "add-site: and nothing else is called" 1 grep -qE "log: (tofu|aws|applied|set image)" "$WORK/dep/add"
@@ -1027,40 +1027,40 @@ expect "add-site: and nothing else is called" 1 grep -qE "log: (tofu|aws|applied
 # revision before is the same release: rollback must go to the release
 # before, which `rollout undo` would not.
 expect "deploy: a restart" 0 restart
-expect "deploy: rollback after a restart" 0 dep rollback.sh blog
+expect "deploy: rollback after a restart" 0 dep rollback.sh site
 dep_state back
 has "deploy: rollback runs the release before" "$WORK/dep/back" "image: $V2"
 has "deploy: rollback records the release it left" "$WORK/dep/back" "previous: $V3"
-has "deploy: rollback updates the manifest" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V2"
-expect "deploy: rollback to a named release" 0 dep rollback.sh blog "$V1"
+has "deploy: rollback updates the manifest" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V2"
+expect "deploy: rollback to a named release" 0 dep rollback.sh site "$V1"
 dep_state named
 has "deploy: the named release runs" "$WORK/dep/named" "image: $V1"
-expect "deploy: a rollback to the running release is refused" 1 dep rollback.sh blog "$V1"
+expect "deploy: a rollback to the running release is refused" 1 dep rollback.sh site "$V1"
 # A rollback whose rollout times out, then run again: it finishes that
 # rollback (the release it left becomes the way back, the manifest follows)
 # and never goes forward to the release it was leaving.
-expect "deploy: a release to roll back from" 0 dep deploy.sh blog "$V3"
+expect "deploy: a release to roll back from" 0 dep deploy.sh site "$V3"
 touch "$WORK/dep/state/stuck"
-expect "deploy: a rollback that times out fails" 1 dep rollback.sh blog
+expect "deploy: a rollback that times out fails" 1 dep rollback.sh site
 dep_state stuck
 has "deploy: until it is up, the release it left is not the way back" "$WORK/dep/stuck" "previous: $V1"
-has "deploy: and the manifest still names the release it left" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V3"
+has "deploy: and the manifest still names the release it left" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V3"
 rm "$WORK/dep/state/stuck"
-expect "deploy: running it again finishes the rollback" 0 dep rollback.sh blog
+expect "deploy: running it again finishes the rollback" 0 dep rollback.sh site
 dep_state finished
 has "deploy: still on the release before, not a roll forward" "$WORK/dep/finished" "image: $V1"
 expect "deploy: and sets no image" 1 grep -q "set image" "$WORK/dep/finished"
 has "deploy: the release it left is now the way back" "$WORK/dep/finished" "previous: $V3"
-has "deploy: and the manifest follows" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V1"
-expect "deploy: a third run is refused" 1 dep rollback.sh blog "$V1"
+has "deploy: and the manifest follows" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V1"
+expect "deploy: a third run is refused" 1 dep rollback.sh site "$V1"
 touch "$WORK/dep/state/stuck"
-dep rollback.sh blog >/dev/null 2>&1 || true
+dep rollback.sh site >/dev/null 2>&1 || true
 rm "$WORK/dep/state/stuck"
 has "deploy: a stopped rollback is marked" "$WORK/dep/state/from" "$V1"
-expect "deploy: a deploy after it" 0 dep deploy.sh blog "$V2"
+expect "deploy: a deploy after it" 0 dep deploy.sh site "$V2"
 expect "deploy: ends that rollback" 1 test -e "$WORK/dep/state/from"
-expect "deploy: a tag instead of a digest is refused" 1 dep deploy.sh blog registry.example/trovato:latest
-expect "deploy: a rollback to a tag is refused" 1 dep rollback.sh blog registry.example/trovato:latest
+expect "deploy: a tag instead of a digest is refused" 1 dep deploy.sh site registry.example/trovato:latest
+expect "deploy: a rollback to a tag is refused" 1 dep rollback.sh site registry.example/trovato:latest
 
 # ── deploy/aws/scripts/lib.sh check_site (BG16b) ────────────────────────────
 site_name() { ( TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && check_site "$1" ); }
@@ -1074,17 +1074,17 @@ expect "site: a hyphen inside passes" 0 site_name trovato-rs
 expect "site: two characters fail" 1 site_name ab
 expect "site: twenty-one characters fail" 1 site_name abcdefghij0123456789x
 expect "site: a trailing hyphen fails" 1 site_name trovato-
-expect "site: a leading digit fails" 1 site_name 1blog
-expect "site: upper case fails" 1 site_name Blog
+expect "site: a leading digit fails" 1 site_name 1site
+expect "site: upper case fails" 1 site_name Site
 expect "site: the dba namespace is refused" 1 site_name trovato-dba
 expect "site: the shared secrets' name is refused" 1 site_name shared
 expect "site: a kube- namespace is refused" 1 site_name kube-system
 expect "site: external-secrets is refused" 1 site_name external-secrets
 expect "site: default is refused" 1 site_name default
 expect "site: dba is refused" 1 site_name dba
-expect "site: an aws- name is refused" 1 site_name aws-blog
-expect "site: an eks- name is refused" 1 site_name eks-blog
-expect "site: an amazon- name is refused" 1 site_name amazon-blog
+expect "site: an aws- name is refused" 1 site_name aws-site
+expect "site: an eks- name is refused" 1 site_name eks-site
+expect "site: an amazon- name is refused" 1 site_name amazon-site
 expect "site: postgres is refused" 1 site_name postgres
 expect "site: template1 is refused" 1 site_name template1
 expect "site: rdsadmin is refused" 1 site_name rdsadmin

@@ -61,10 +61,10 @@ pub struct GatherQueryBuilder {
     /// When set, adds `WHERE tenant_id = $id` to all queries.
     /// `None` means no tenant filtering (backward compatible).
     tenant_id: Option<Uuid>,
-    /// The tenant whose rows a join onto a per blog table may reach
+    /// The tenant whose rows a join onto a per site table may reach
     /// (hosted tenancy part 2). Set by [`Self::with_tenant`], and on its own
     /// by [`Self::with_join_tenant`] for a gather whose base table is shared:
-    /// a shared base row must not lead to another blog's tag or item.
+    /// a shared base row must not lead to another site's tag or item.
     join_tenant_id: Option<Uuid>,
     /// The viewer whose SQL-expressible access is pushed into the query as a
     /// mandatory predicate (Story 3.4). `None` disables the SQL predicate
@@ -159,8 +159,8 @@ impl GatherQueryBuilder {
         self
     }
 
-    /// Restrict joins onto per blog tables to `tenant_id`'s rows (and the
-    /// shared ones a blog sees: the network's vocabularies, the workflow
+    /// Restrict joins onto per site tables to `tenant_id`'s rows (and the
+    /// shared ones a site sees: the network's vocabularies, the workflow
     /// stages) without filtering the base table.
     pub fn with_join_tenant(mut self, tenant_id: Uuid) -> Self {
         self.join_tenant_id = Some(tenant_id);
@@ -296,7 +296,7 @@ impl GatherQueryBuilder {
         self.add_filters(&mut query);
 
         // Filter by tenant (multi-tenancy — injected automatically), ahead of
-        // the access predicate: the blog is the wall, group rules only
+        // the access predicate: the site is the wall, group rules only
         // narrow what it admits (hosted tenancy part 7).
         self.add_tenant_filter(&mut query);
 
@@ -371,7 +371,7 @@ impl GatherQueryBuilder {
         query.to_string(PostgresQueryBuilder)
     }
 
-    /// `base.tenant_id = <blog>` when the query is scoped to a blog.
+    /// `base.tenant_id = <site>` when the query is scoped to a site.
     fn add_tenant_filter(&self, query: &mut SelectStatement) {
         if let Some(tid) = self.tenant_id {
             query.and_where(
@@ -771,7 +771,7 @@ impl GatherQueryBuilder {
             ))
             .equals((Alias::new(&rel.name), Alias::new(&rel.foreign_field)));
 
-            // The row scope, conditions and the blog's visibility belong in
+            // The row scope, conditions and the site's visibility belong in
             // the ON clause, so a LEFT join keeps its base rows and an INNER
             // join drops them alike. With none of them the join is what it
             // always was.
@@ -802,14 +802,14 @@ impl GatherQueryBuilder {
         }
     }
 
-    /// What a blog sees of a per blog table a relationship reaches: its own
-    /// rows, plus what a blog shares (the network's vocabularies and the
+    /// What a site sees of a per site table a relationship reaches: its own
+    /// rows, plus what a site shares (the network's vocabularies and the
     /// workflow stages, as the category models read them). `None` without a
-    /// tenant, or for a table that is not per blog. Applied to joins and to
+    /// tenant, or for a table that is not per site. Applied to joins and to
     /// `exists` subqueries alike.
     fn tenant_visibility(&self, rel: &QueryRelationship) -> Option<Cond> {
         let tid = self.join_tenant_id?;
-        if !crate::tenant_scope::gathers_per_blog(&rel.target_table) {
+        if !crate::tenant_scope::gathers_per_site(&rel.target_table) {
             return None;
         }
         let tenant_col = Expr::col((Alias::new(&rel.name), Alias::new("tenant_id")));

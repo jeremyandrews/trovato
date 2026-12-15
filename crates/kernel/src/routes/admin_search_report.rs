@@ -3,7 +3,7 @@
 //! `GET /admin/reports/search?days=7|30|90`: totals, the top queries, the top
 //! queries that found nothing, the expansion cache hit rate and the follow-up
 //! sentiment counts, read from the two daily analytics tables. Each list is one
-//! aggregate query, over the request's blog's rows only in `host` mode.
+//! aggregate query, over the request's site's rows only in `host` mode.
 
 use axum::Router;
 use axum::extract::{Query, State};
@@ -86,8 +86,8 @@ async fn report(
     let since = chrono::Utc::now().date_naive() - chrono::Duration::days(i64::from(days) - 1);
     let pool = state.db();
 
-    // Each blog's report counts its own searches only (hosted tenancy part
-    // 6): `/*TENANT*/` is the request's blog in a `host` scope, nothing on a
+    // Each site's report counts its own searches only (hosted tenancy part
+    // 6): `/*TENANT*/` is the request's site in a `host` scope, nothing on a
     // single site, whose statements are unchanged.
     let totals_sql = tenant_scope::scoped_sql(
         "SELECT COALESCE(SUM(searches), 0)::bigint AS searches, \

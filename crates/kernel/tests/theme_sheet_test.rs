@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Themes part (c): each blog's settings compiled to its own stylesheet,
-//! served at `/_theme/{sha256}.css` on the blog's own host, linked by
+//! Themes part (c): each site's settings compiled to its own stylesheet,
+//! served at `/_theme/{sha256}.css` on the site's own host, linked by
 //! `base.html` after the theme sheets along the `base` chain, and theme
 //! static files versioned by content hash (`docs/design/themes.md`,
 //! "Compilation (part (c))" and the part (c) rows of "Tests and CI for later
@@ -126,13 +126,13 @@ async fn seed_user(app: &'static TestApp, name: &str) -> uuid::Uuid {
     id
 }
 
-/// A blog through the production service, routed; removed with its own
+/// A site through the production service, routed; removed with its own
 /// `site_config` rows when the test ends.
-async fn seed_blog(app: &'static TestApp, label: &str) -> (String, uuid::Uuid) {
+async fn seed_site(app: &'static TestApp, label: &str) -> (String, uuid::Uuid) {
     let suffix = &uuid::Uuid::now_v7().simple().to_string()[16..];
     let machine_name = format!("{label}-{suffix}");
     let owner = seed_user(app, &format!("bg27c-owner-{suffix}")).await;
-    let created = trovato_kernel::services::tenant_service::create_blog(
+    let created = trovato_kernel::services::tenant_service::create_site(
         &app.db,
         label,
         &machine_name,
@@ -142,7 +142,7 @@ async fn seed_blog(app: &'static TestApp, label: &str) -> (String, uuid::Uuid) {
         None,
     )
     .await
-    .expect("create blog");
+    .expect("create site");
     let tenant = created.tenant.id;
     let db = app.db.clone();
     defer_cleanup(move || async move {
@@ -195,11 +195,11 @@ async fn get(app: &TestApp, host: &str, path: &str, cookie: Option<&str>) -> Got
     }
 }
 
-/// The per blog sheet a page links: `/_theme/<hash>.css`, the hash.
+/// The per site sheet a page links: `/_theme/<hash>.css`, the hash.
 fn linked_sheet(page: &str) -> String {
     let start = page
         .find("href=\"/_theme/")
-        .unwrap_or_else(|| panic!("no per blog sheet linked in:\n{page}"))
+        .unwrap_or_else(|| panic!("no per site sheet linked in:\n{page}"))
         + "href=\"/_theme/".len();
     let hash = &page[start..start + 64];
     assert_eq!(&page[start + 64..start + 69], ".css\"", "{page}");
@@ -210,7 +210,7 @@ fn sha256(body: &str) -> String {
     hex::encode(sha2::Sha256::digest(body.as_bytes()))
 }
 
-/// The `theme_css.<theme>` row a blog has, if any.
+/// The `theme_css.<theme>` row a site has, if any.
 async fn css_row(app: &TestApp, tenant: uuid::Uuid, theme: &str) -> Option<serde_json::Value> {
     SiteConfig::get_own_for_tenant(&app.db, &format!("theme_css.{theme}"), tenant)
         .await
@@ -250,11 +250,11 @@ async fn wait_for_row_compiler(app: &TestApp, tenant: uuid::Uuid, compiler: u32)
 }
 
 /// A single site install with no saved settings: the stock theme links its
-/// sheets as before plus the per blog sheet, whose values are the kernel
+/// sheets as before plus the per site sheet, whose values are the kernel
 /// defaults (the same as `base.css` declares, checked by the compiler's own
 /// test), served as the current hash.
 #[test]
-fn a_blog_with_no_saved_settings_links_the_stock_defaults_sheet() {
+fn a_site_with_no_saved_settings_links_the_stock_defaults_sheet() {
     run_test(async {
         let app = app();
         take_turn(app).await;
@@ -263,10 +263,10 @@ fn a_blog_with_no_saved_settings_links_the_stock_defaults_sheet() {
         let hash = linked_sheet(&page.body);
         let base = page.body.find("/static/css/base.css?v=").unwrap();
         let theme = page.body.find("/static/css/theme.css?v=").unwrap();
-        let blog = page.body.find("/_theme/").unwrap();
+        let site = page.body.find("/_theme/").unwrap();
         assert!(
-            base < theme && theme < blog,
-            "base.css, theme.css, then the blog's"
+            base < theme && theme < site,
+            "base.css, theme.css, then the site's"
         );
         assert!(
             !page.body.contains("/static/themes/"),
@@ -329,22 +329,22 @@ fn the_site_sheets_keep_the_head_bytes_they_always_had() {
     });
 }
 
-/// A page preloads its blog's saved body face, its roman file once, and
+/// A page preloads its site's saved body face, its roman file once, and
 /// nothing when the body face is a system stack or the theme is stock; the
-/// blog's sheet loads that file and the preloaded URL is served.
+/// site's sheet loads that file and the preloaded URL is served.
 #[test]
-fn a_page_preloads_the_blogs_web_body_face_once() {
+fn a_page_preloads_the_sites_web_body_face_once() {
     run_test(async {
         let app = app();
         take_turn(app).await;
         let engine = app.state.theme();
-        let (host, blog) = seed_blog(app, "bg27eb-preload").await;
+        let (host, site) = seed_site(app, "bg27eb-preload").await;
         let preloads = |body: &str| body.matches("rel=\"preload\"").count();
         let stock = get(app, &host, "/user/login", None).await;
         assert_eq!(preloads(&stock.body), 0, "stock preloads nothing");
 
         let write = |key: &'static str, value: serde_json::Value| async move {
-            choice::write(&app.db, engine, blog, Writer::BlogRole, key, value).await
+            choice::write(&app.db, engine, site, Writer::SiteRole, key, value).await
         };
         write(
             "theme_settings.stock",
@@ -409,18 +409,18 @@ fn a_page_preloads_the_blogs_web_body_face_once() {
 
 /// `base.html` links, after `base.css`, each theme's own sheet along the
 /// `base` chain from the farthest base to the rendering theme, versioned by
-/// content, then the blog's sheet, and adds no inline style or script.
+/// content, then the site's sheet, and adds no inline style or script.
 #[test]
-fn a_child_theme_links_its_chain_then_the_blogs_sheet() {
+fn a_child_theme_links_its_chain_then_the_sites_sheet() {
     run_test(async {
         let app = app();
         take_turn(app).await;
-        let (host, blog) = seed_blog(app, "bg27c-link").await;
+        let (host, site) = seed_site(app, "bg27c-link").await;
         choice::write(
             &app.db,
             app.state.theme(),
-            blog,
-            Writer::BlogRole,
+            site,
+            Writer::SiteRole,
             "theme_default",
             "keel".into(),
         )
@@ -474,19 +474,19 @@ fn theme_asset_versions_a_theme_file_by_its_content() {
     run_test(async {
         let app = app();
         take_turn(app).await;
-        let (host, blog) = seed_blog(app, "bg27c-asset").await;
+        let (host, site) = seed_site(app, "bg27c-asset").await;
         choice::write(
             &app.db,
             app.state.theme(),
-            blog,
-            Writer::BlogRole,
+            site,
+            Writer::SiteRole,
             "theme_default",
             "keel".into(),
         )
         .await
         .unwrap();
         let render = |template: &'static str| async move {
-            trovato_kernel::theme::scope_request_for("/", blog, async {
+            trovato_kernel::theme::scope_request_for("/", site, async {
                 let mut tera = app.state.theme().tera().clone();
                 tera.render_str(template, &tera::Context::new())
             })
@@ -545,13 +545,13 @@ fn a_settings_save_stores_its_sheet_hash_in_the_same_transaction() {
         let app = app();
         take_turn(app).await;
         let engine = app.state.theme();
-        let (host, blog) = seed_blog(app, "bg27c-save").await;
+        let (host, site) = seed_site(app, "bg27c-save").await;
         let write = |key: &'static str, value: serde_json::Value| async move {
-            choice::write(&app.db, engine, blog, Writer::BlogRole, key, value).await
+            choice::write(&app.db, engine, site, Writer::SiteRole, key, value).await
         };
         write("theme_default", "mast".into()).await.unwrap();
         assert!(
-            css_row(app, blog, "mast").await.is_none(),
+            css_row(app, site, "mast").await.is_none(),
             "nothing saved yet"
         );
 
@@ -561,7 +561,7 @@ fn a_settings_save_stores_its_sheet_hash_in_the_same_transaction() {
         )
         .await
         .unwrap();
-        let row = css_row(app, blog, "mast")
+        let row = css_row(app, site, "mast")
             .await
             .expect("theme_css.mast stored");
         assert_eq!(row["compiler"], trovato_kernel::theme::compile::COMPILER);
@@ -573,7 +573,7 @@ fn a_settings_save_stores_its_sheet_hash_in_the_same_transaction() {
             "SELECT updated FROM site_config WHERE tenant_id = $1 \
              AND key IN ('theme_settings.mast', 'theme_css.mast')",
         )
-        .bind(blog)
+        .bind(site)
         .fetch_all(&app.db)
         .await
         .unwrap();
@@ -594,15 +594,15 @@ fn a_settings_save_stores_its_sheet_hash_in_the_same_transaction() {
         )
         .await
         .unwrap();
-        let row = css_row(app, blog, "mast").await.unwrap();
+        let row = css_row(app, site, "mast").await.unwrap();
         assert_eq!(row["settings_rev"], 2, "every save bumps the revision");
         assert_ne!(row["sha256"], hash);
 
-        for writer in [Writer::BlogRole, Writer::NetworkAdmin] {
+        for writer in [Writer::SiteRole, Writer::NetworkAdmin] {
             let e = choice::write(
                 &app.db,
                 engine,
-                blog,
+                site,
                 writer,
                 "theme_css.mast",
                 serde_json::json!({ "sha256": "0".repeat(64), "compiler": 1, "settings_rev": 9 }),
@@ -611,27 +611,27 @@ fn a_settings_save_stores_its_sheet_hash_in_the_same_transaction() {
             .unwrap_err();
             assert!(matches!(e, WriteError::NotAllowed(_)), "{e}");
         }
-        assert_eq!(css_row(app, blog, "mast").await.unwrap()["settings_rev"], 2);
+        assert_eq!(css_row(app, site, "mast").await.unwrap()["settings_rev"], 2);
     });
 }
 
-/// The route's cache rules: blog B's hash asked on blog A's host gets A's
+/// The route's cache rules: site B's hash asked on site A's host gets A's
 /// sheet as `private` and nothing is cached under B's hash; a malformed name
-/// is 404; a save on one blog leaves the other's cached sheet in place.
+/// is 404; a save on one site leaves the other's cached sheet in place.
 #[test]
-fn another_blogs_hash_gets_this_blogs_sheet_privately() {
+fn another_sites_hash_gets_this_sites_sheet_privately() {
     run_test(async {
         let app = app();
         take_turn(app).await;
         let engine = app.state.theme();
-        let (host_a, blog_a) = seed_blog(app, "bg27c-a").await;
-        let (host_b, blog_b) = seed_blog(app, "bg27c-b").await;
-        for (blog, size) in [(blog_a, 1.05), (blog_b, 1.25)] {
+        let (host_a, site_a) = seed_site(app, "bg27c-a").await;
+        let (host_b, site_b) = seed_site(app, "bg27c-b").await;
+        for (site, size) in [(site_a, 1.05), (site_b, 1.25)] {
             choice::write(
                 &app.db,
                 engine,
-                blog,
-                Writer::BlogRole,
+                site,
+                Writer::SiteRole,
                 "theme_settings.stock",
                 serde_json::json!({ "text_size": size }),
             )
@@ -650,10 +650,10 @@ fn another_blogs_hash_gets_this_blogs_sheet_privately() {
         let cross = get(app, &host_a, &format!("/_theme/{hash_b}.css"), None).await;
         assert_eq!(cross.status, StatusCode::OK);
         assert_eq!(cross.header(header::CACHE_CONTROL), Some(PRIVATE));
-        assert_eq!(cross.body, own_a.body, "blog A's sheet, from the host");
+        assert_eq!(cross.body, own_a.body, "site A's sheet, from the host");
         assert!(cross.body.contains("--text-scale: 1.05;"));
         assert!(
-            !engine.sheets().contains(blog_a, &hash_b),
+            !engine.sheets().contains(site_a, &hash_b),
             "nothing under B's hash"
         );
         assert_eq!(engine.sheets().len(), cached_before, "nothing inserted");
@@ -661,7 +661,7 @@ fn another_blogs_hash_gets_this_blogs_sheet_privately() {
         let other = get(app, &host_a, &format!("/_theme/{unknown}.css"), None).await;
         assert_eq!(other.header(header::CACHE_CONTROL), Some(PRIVATE));
         assert_eq!(other.body, own_a.body);
-        assert!(!engine.sheets().contains(blog_a, &unknown));
+        assert!(!engine.sheets().contains(site_a, &unknown));
 
         for bad in [
             format!("/_theme/{}.css", hash_a.to_uppercase()),
@@ -681,19 +681,19 @@ fn another_blogs_hash_gets_this_blogs_sheet_privately() {
         assert!(!bare.body.contains("--text-scale"));
 
         // A save on A: B's cached sheet stays; A's new sheet is its own.
-        assert!(engine.sheets().contains(blog_b, &hash_b));
+        assert!(engine.sheets().contains(site_b, &hash_b));
         choice::write(
             &app.db,
             engine,
-            blog_a,
-            Writer::BlogRole,
+            site_a,
+            Writer::SiteRole,
             "theme_settings.stock",
             serde_json::json!({ "text_size": 1.1 }),
         )
         .await
         .unwrap();
         assert!(
-            engine.sheets().contains(blog_b, &hash_b),
+            engine.sheets().contains(site_b, &hash_b),
             "B's entry survives A's save"
         );
         let new_a = linked_sheet(&get(app, &host_a, "/user/login", None).await.body);
@@ -720,12 +720,12 @@ fn a_stale_hash_after_a_compiler_change_is_never_immutable() {
         let app = app();
         take_turn(app).await;
         let engine = app.state.theme();
-        let (host, blog) = seed_blog(app, "bg27c-stale").await;
+        let (host, site) = seed_site(app, "bg27c-stale").await;
         choice::write(
             &app.db,
             engine,
-            blog,
-            Writer::BlogRole,
+            site,
+            Writer::SiteRole,
             "theme_settings.stock",
             serde_json::json!({ "density": "compact" }),
         )
@@ -735,7 +735,7 @@ fn a_stale_hash_after_a_compiler_change_is_never_immutable() {
         let got = get(app, &host, &format!("/_theme/{old}.css"), None).await;
         assert_eq!(got.header(header::CACHE_CONTROL), Some(IMMUTABLE));
         assert!(
-            engine.sheets().contains(blog, &old),
+            engine.sheets().contains(site, &old),
             "the old sheet is cached"
         );
 
@@ -745,7 +745,7 @@ fn a_stale_hash_after_a_compiler_change_is_never_immutable() {
             &app.db,
             "theme_settings.stock",
             serde_json::json!({ "v": 1, "values": { "density": "airy" } }),
-            blog,
+            site,
         )
         .await
         .unwrap();
@@ -753,7 +753,7 @@ fn a_stale_hash_after_a_compiler_change_is_never_immutable() {
             &app.db,
             "theme_css.stock",
             serde_json::json!({ "sha256": old, "compiler": compiler, "settings_rev": 1 }),
-            blog,
+            site,
         )
         .await
         .unwrap();
@@ -768,30 +768,30 @@ fn a_stale_hash_after_a_compiler_change_is_never_immutable() {
         let now = get(app, &host, &format!("/_theme/{new}.css"), None).await;
         assert_eq!(now.header(header::CACHE_CONTROL), Some(IMMUTABLE));
         assert_eq!(sha256(&now.body), new);
-        wait_for_row(app, blog, &new).await;
-        let row = css_row(app, blog, "stock").await.unwrap();
+        wait_for_row(app, site, &new).await;
+        let row = css_row(app, site, "stock").await.unwrap();
         assert_eq!(row["settings_rev"], 1, "at the revision it compiled");
         assert_eq!(row["compiler"], compiler);
 
         // An older compiler's row for these very bytes, with the sheet
         // already in the memory cache: the next request for it repairs the
         // row, with no restart and no save.
-        assert!(engine.sheets().contains(blog, &new));
+        assert!(engine.sheets().contains(site, &new));
         SiteConfig::set_for_tenant(
             &app.db,
             "theme_css.stock",
             serde_json::json!({ "sha256": new, "compiler": 0, "settings_rev": 1 }),
-            blog,
+            site,
         )
         .await
         .unwrap();
         registry::load_active(&app.db, engine).await;
-        assert!(engine.blog_theme(blog).sheet.needs_store);
+        assert!(engine.site_theme(site).sheet.needs_store);
         let warm = get(app, &host, &format!("/_theme/{new}.css"), None).await;
         assert_eq!(warm.header(header::CACHE_CONTROL), Some(IMMUTABLE));
-        wait_for_row_compiler(app, blog, compiler).await;
+        wait_for_row_compiler(app, site, compiler).await;
         assert_eq!(
-            css_row(app, blog, "stock").await.unwrap()["sha256"],
+            css_row(app, site, "stock").await.unwrap()["sha256"],
             new.as_str()
         );
 
@@ -802,15 +802,15 @@ fn a_stale_hash_after_a_compiler_change_is_never_immutable() {
             &app.db,
             "theme_css.stock",
             serde_json::json!({ "sha256": other, "compiler": compiler + 1, "settings_rev": 1 }),
-            blog,
+            site,
         )
         .await
         .unwrap();
         registry::load_active(&app.db, engine).await;
-        assert_eq!(engine.blog_theme(blog).sheet.sha256, new);
+        assert_eq!(engine.site_theme(site).sheet.sha256, new);
         let got = get(app, &host, &format!("/_theme/{other}.css"), None).await;
         assert_eq!(got.header(header::CACHE_CONTROL), Some(PRIVATE));
-        assert!(!engine.sheets().contains(blog, &other));
+        assert!(!engine.sheets().contains(site, &other));
     });
 }
 
@@ -822,13 +822,13 @@ fn a_recompile_never_overwrites_a_later_save_or_a_newer_compiler() {
         let app = app();
         take_turn(app).await;
         let engine = app.state.theme();
-        let (_, blog) = seed_blog(app, "bg27c-cas").await;
+        let (_, site) = seed_site(app, "bg27c-cas").await;
         let save = |size: f64| async move {
             choice::write(
                 &app.db,
                 engine,
-                blog,
-                Writer::BlogRole,
+                site,
+                Writer::SiteRole,
                 "theme_settings.stock",
                 serde_json::json!({ "text_size": size }),
             )
@@ -837,7 +837,7 @@ fn a_recompile_never_overwrites_a_later_save_or_a_newer_compiler() {
         };
         let compiler = trovato_kernel::theme::compile::COMPILER;
         let recompile = |sha: &'static str, rev: i64, compiler: u32| async move {
-            choice::store_recompiled(&app.db, blog, "stock", &sha.repeat(64), rev, compiler)
+            choice::store_recompiled(&app.db, site, "stock", &sha.repeat(64), rev, compiler)
                 .await
                 .unwrap()
         };
@@ -845,22 +845,22 @@ fn a_recompile_never_overwrites_a_later_save_or_a_newer_compiler() {
         // No row yet (settings saved before part (c)): a recompile inserts.
         assert!(recompile("1", 0, compiler).await);
         assert_eq!(
-            css_row(app, blog, "stock").await.unwrap()["settings_rev"],
+            css_row(app, site, "stock").await.unwrap()["settings_rev"],
             0
         );
 
         save(1.05).await; // rev 1
-        let saved = css_row(app, blog, "stock").await.unwrap();
+        let saved = css_row(app, site, "stock").await.unwrap();
         assert_eq!(saved["settings_rev"], 1);
         // A recompile that read the settings at rev 0, landing after the save:
         // refused, the save keeps its own hash.
         assert!(!recompile("2", 0, compiler).await);
-        assert_eq!(css_row(app, blog, "stock").await.unwrap(), saved);
+        assert_eq!(css_row(app, site, "stock").await.unwrap(), saved);
 
         // At the current revision: stored.
         assert!(recompile("3", 1, compiler).await);
         assert_eq!(
-            css_row(app, blog, "stock").await.unwrap()["sha256"],
+            css_row(app, site, "stock").await.unwrap()["sha256"],
             "3".repeat(64)
         );
         // The same again changes nothing.
@@ -870,18 +870,18 @@ fn a_recompile_never_overwrites_a_later_save_or_a_newer_compiler() {
         // the newer one may repair its own.
         assert!(recompile("4", 1, compiler + 1).await);
         assert!(!recompile("5", 1, compiler).await);
-        let row = css_row(app, blog, "stock").await.unwrap();
+        let row = css_row(app, site, "stock").await.unwrap();
         assert_eq!(row["sha256"], "4".repeat(64));
         assert_eq!(row["compiler"], compiler + 1);
         assert!(recompile("6", 1, compiler + 1).await);
 
         // A save always writes its own hash, whatever compiler wrote last.
         save(1.2).await;
-        let row = css_row(app, blog, "stock").await.unwrap();
+        let row = css_row(app, site, "stock").await.unwrap();
         assert_eq!(row["settings_rev"], 2);
         assert_eq!(row["compiler"], compiler);
         assert!(
-            choice::store_recompiled(&app.db, blog, "stock", "not a hash", 2, compiler)
+            choice::store_recompiled(&app.db, site, "stock", "not a hash", 2, compiler)
                 .await
                 .is_err()
         );
@@ -959,7 +959,7 @@ fn the_theme_prefix_is_reserved() {
 }
 
 /// `trovato theme set` refuses what a save refuses, in the save's own words,
-/// and then stores nothing; what it sets, the blog's pages draw, with the
+/// and then stores nothing; what it sets, the site's pages draw, with the
 /// theme's structural options as classes on `<body>`.
 #[test]
 fn the_theme_command_refuses_and_sets_as_a_save_does() {
@@ -968,7 +968,7 @@ fn the_theme_command_refuses_and_sets_as_a_save_does() {
         let app = app();
         take_turn(app).await;
         let engine = app.state.theme();
-        let (host, blog) = seed_blog(app, "bg27fb-cmd").await;
+        let (host, site) = seed_site(app, "bg27fb-cmd").await;
         let set = |theme: &'static str, settings: Option<serde_json::Value>| {
             choice::set_for_host(&app.db, engine, &host, theme, settings)
         };
@@ -994,14 +994,14 @@ fn the_theme_command_refuses_and_sets_as_a_save_does() {
             ),
         ];
         for (theme, settings, key, value) in cases {
-            let saved = choice::write(&app.db, engine, blog, Writer::NetworkAdmin, key, value)
+            let saved = choice::write(&app.db, engine, site, Writer::NetworkAdmin, key, value)
                 .await
                 .unwrap_err();
             let refused = set(theme, settings).await.unwrap_err();
             assert!(matches!(refused, WriteError::Refused(_)), "{refused}");
             assert_eq!(refused.to_string(), saved.to_string());
         }
-        assert_eq!(engine.blog_theme(blog).theme, "stock", "nothing stored");
+        assert_eq!(engine.site_theme(site).theme, "stock", "nothing stored");
         let e = choice::set_for_host(&app.db, engine, "nowhere.invalid", "mast", None)
             .await
             .unwrap_err();
@@ -1011,9 +1011,9 @@ fn the_theme_command_refuses_and_sets_as_a_save_does() {
             set("mast", Some(json!({ "post_list": "full" })))
                 .await
                 .unwrap(),
-            blog
+            site
         );
-        assert_eq!(engine.blog_theme(blog).theme, "mast");
+        assert_eq!(engine.site_theme(site).theme, "mast");
         let page = get(app, &host, "/user/login", None).await;
         assert!(
             page.body.contains("<body class=\"theme-list--full\">"),

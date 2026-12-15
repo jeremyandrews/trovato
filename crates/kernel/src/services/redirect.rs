@@ -27,10 +27,10 @@ struct CachedEntry {
 /// In-memory redirect cache with TTL and size bounds.
 ///
 /// Caches both hits and misses to avoid repeated DB queries for unknown paths.
-/// Key is `(tenant, source, language)`, the tenant being the request's blog in
-/// `host` mode (`None` outside one, where lookups are not filtered): two blogs
-/// may each own the same source, and a blog never reads another's entry. The
-/// 10,000 entry cap is one cap shared by every blog.
+/// Key is `(tenant, source, language)`, the tenant being the request's site in
+/// `host` mode (`None` outside one, where lookups are not filtered): two sites
+/// may each own the same source, and a site never reads another's entry. The
+/// 10,000 entry cap is one cap shared by every site.
 pub struct RedirectCache {
     entries: DashMap<(Option<Uuid>, String, String), CachedEntry>,
 }
@@ -139,7 +139,7 @@ impl RedirectCache {
         self.entries.retain(|_, entry| entry.expires_at > now);
     }
 
-    /// Invalidate a specific cached redirect entry of the current blog.
+    /// Invalidate a specific cached redirect entry of the current site.
     ///
     /// Call this after creating, updating, or deleting a redirect.
     pub fn invalidate(&self, source: &str, language: &str) {

@@ -424,12 +424,12 @@ const ELIGIBLE: &str = "j.state = 'queued' \
 /// same tenant's job at the same moment (the unique index on a running job's
 /// tenant refuses the second).
 ///
-/// On a `host` mode install the blogs take turns (BG66b): the claim takes the
-/// oldest eligible job of the first blog after the one the last claim served,
-/// in tenant order, wrapping round. A blog with three imports queued takes
-/// its turn once, not three times ahead of every later blog. The turn is kept
+/// On a `host` mode install the sites take turns (BG66b): the claim takes the
+/// oldest eligible job of the first site after the one the last claim served,
+/// in tenant order, wrapping round. A site with three imports queued takes
+/// its turn once, not three times ahead of every later site. The turn is kept
 /// in `background_turn`, read and moved in this one statement, and the
-/// `(tenant_id, created, id)` index finds a blog's oldest job without reading
+/// `(tenant_id, created, id)` index finds a site's oldest job without reading
 /// the rest of the queue.
 pub async fn claim<'e, E>(executor: E, instance: &str) -> Result<Option<Job>>
 where
@@ -438,7 +438,7 @@ where
     claim_with(executor, instance, crate::background_fair::hosted()).await
 }
 
-/// [`claim`], with whether the blogs take turns given rather than read from the
+/// [`claim`], with whether the sites take turns given rather than read from the
 /// install, so a test can run either claim in one process.
 pub async fn claim_with<'e, E>(executor: E, instance: &str, hosted: bool) -> Result<Option<Job>>
 where

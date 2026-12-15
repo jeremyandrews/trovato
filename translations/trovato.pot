@@ -979,14 +979,8 @@ msgstr ""
 msgid "Blocked users cannot log in."
 msgstr ""
 
-#: crates/kernel/src/routes/admin_mail.rs:279
-#: templates/admin/reports/mail-detail.html:51
-#: templates/admin/reports/mail.html:41
-msgid "Blog"
-msgstr ""
-
 #: templates/admin/reports/mail.html:12
-msgid "Blog mail"
+msgid "Site mail"
 msgstr ""
 
 #: crates/kernel/src/routes/tile_admin.rs:418
@@ -3465,7 +3459,7 @@ msgid "No audit entry matches this filter."
 msgstr ""
 
 #: templates/admin/reports/mail-suppressions.html:13
-msgid "No blog on the network mails these addresses. A hard bounce or an address added here stops all mail; a spam complaint stops bulk mail only."
+msgid "No site on the network mails these addresses. A hard bounce or an address added here stops all mail; a spam complaint stops bulk mail only."
 msgstr ""
 
 #: templates/gather/query--blog_listing.html:9
@@ -3473,7 +3467,7 @@ msgid "No blog posts yet."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_mail.rs:699
-msgid "No blog will mail {address} until it is removed here."
+msgid "No site will mail {address} until it is removed here."
 msgstr ""
 
 #: templates/admin/categories.html:65
@@ -5285,6 +5279,9 @@ msgstr ""
 msgid "Single parent"
 msgstr ""
 
+#: crates/kernel/src/routes/admin_mail.rs:279
+#: templates/admin/reports/mail-detail.html:51
+#: templates/admin/reports/mail.html:41
 #: templates/script-text.html:118
 msgid "Site"
 msgstr ""
@@ -5649,7 +5646,7 @@ msgid "The machine name of the menu to show, such as main."
 msgstr ""
 
 #: templates/admin/reports/mail.html:14
-msgid "The mail this blog sent and is sending, kept for {days} days."
+msgid "The mail this site sent and is sending, kept for {days} days."
 msgstr ""
 
 #: templates/script-text.html:24

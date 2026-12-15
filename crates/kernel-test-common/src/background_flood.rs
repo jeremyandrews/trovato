@@ -1,19 +1,19 @@
-//! The two blog background flood (BG66b): blog A queues a backlog of plugin
-//! jobs, timers and mail, blog B queues one of each (and a password reset),
+//! The two site background flood (BG66b): site A queues a backlog of plugin
+//! jobs, timers and mail, site B queues one of each (and a password reset),
 //! and a claim must reach B's within a stated number of claims while A's
 //! backlog drains.
 //!
 //! Everything is seeded inside the caller's transaction, which the caller rolls
-//! back, so the scenario owns nothing and leaves nothing: no blog, queue row,
+//! back, so the scenario owns nothing and leaves nothing: no site, queue row,
 //! timer, mail, or turn row outlives the test. Fairness is counted in claims,
 //! never in wall clock time. The capacity load test (BG64) seeds the same
-//! shape at 1,000 to 10,000 blogs by calling [`seed`] with a bigger [`Flood`]
-//! and seeding more blogs beside the two.
+//! shape at 1,000 to 10,000 sites by calling [`seed`] with a bigger [`Flood`]
+//! and seeding more sites beside the two.
 
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-/// How much blog A floods.
+/// How much site A floods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Flood {
     /// Plugin queue rows.
@@ -38,12 +38,12 @@ impl Default for Flood {
     }
 }
 
-/// The two blogs and the names their rows carry.
+/// The two sites and the names their rows carry.
 #[derive(Debug, Clone)]
-pub struct TwoBlogs {
-    /// The blog that floods.
+pub struct TwoSites {
+    /// The site that floods.
     pub a: Uuid,
-    /// The blog with one of everything, queued after the flood.
+    /// The site with one of everything, queued after the flood.
     pub b: Uuid,
     /// The plugin name of every queue row.
     pub plugin: String,
@@ -51,18 +51,18 @@ pub struct TwoBlogs {
     pub queue: &'static str,
     /// The owner of every timer.
     pub owner: String,
-    /// The address blog B's password reset goes to.
+    /// The address site B's password reset goes to.
     pub reset_recipient: String,
-    /// What blog A flooded.
+    /// What site A flooded.
     pub flood: Flood,
 }
 
-/// Queue row `payload` of blog B, to tell it from A's.
-pub const B_PAYLOAD: &str = "blog-b";
+/// Queue row `payload` of site B, to tell it from A's.
+pub const B_PAYLOAD: &str = "site-b";
 
-/// Seed both blogs in `conn` (a transaction the caller rolls back). `tag`
+/// Seed both sites in `conn` (a transaction the caller rolls back). `tag`
 /// makes the names unique to the caller.
-pub async fn seed(conn: &mut PgConnection, tag: &str, flood: Flood) -> TwoBlogs {
+pub async fn seed(conn: &mut PgConnection, tag: &str, flood: Flood) -> TwoSites {
     let a = Uuid::now_v7();
     let b = Uuid::now_v7();
     for (id, label) in [(a, "a"), (b, "b")] {
@@ -71,9 +71,9 @@ pub async fn seed(conn: &mut PgConnection, tag: &str, flood: Flood) -> TwoBlogs 
             .bind(format!("bg66b-{label}-{}", &id.simple().to_string()[20..]))
             .execute(&mut *conn)
             .await
-            .expect("insert a blog");
+            .expect("insert a site");
     }
-    let scenario = TwoBlogs {
+    let scenario = TwoSites {
         a,
         b,
         plugin: format!("bg66b_{tag}"),
@@ -85,14 +85,14 @@ pub async fn seed(conn: &mut PgConnection, tag: &str, flood: Flood) -> TwoBlogs 
 
     // Plugin queue: A's rows are older than B's one.
     for (tenant, n, created, payload) in [
-        (a, flood.queue, 1_i64, "blog-a"),
+        (a, flood.queue, 1_i64, "site-a"),
         (b, 1, 2_000_000_000, B_PAYLOAD),
     ] {
         sqlx::query(
             "INSERT INTO plugin_queue \
                (plugin_name, queue_name, payload, created_at, priority, max_attempts, \
                 next_attempt_at, status, attempts, locked_until, tenant_id) \
-             SELECT $1, $2, jsonb_build_object('blog', $3::text), $4 + g, 0, 3, 0, 'ready', 0, 0, $5 \
+             SELECT $1, $2, jsonb_build_object('site', $3::text), $4 + g, 0, 3, 0, 'ready', 0, 0, $5 \
              FROM generate_series(1, $6::bigint) g",
         )
         .bind(&scenario.plugin)
@@ -173,22 +173,22 @@ pub async fn seed(conn: &mut PgConnection, tag: &str, flood: Flood) -> TwoBlogs 
 /// What a run of claims did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Served {
-    /// Claims made until blog B was first served; `None` if it never was.
+    /// Claims made until site B was first served; `None` if it never was.
     pub claims_to_serve_b: Option<usize>,
-    /// Rows of blog A claimed in those claims.
+    /// Rows of site A claimed in those claims.
     pub a_rows: usize,
     /// The most rows one claim returned.
     pub most_in_one_claim: usize,
 }
 
 impl Served {
-    /// Record claim number `n` (counting from 1), which returned `blogs`, the
-    /// blog of every row it took. `true` once blog B has been served, which is
+    /// Record claim number `n` (counting from 1), which returned `sites`, the
+    /// site of every row it took. `true` once site B has been served, which is
     /// when the caller stops claiming. Counts claims, never time.
-    pub fn record(&mut self, n: usize, blogs: &[Option<Uuid>], a: Uuid, b: Uuid) -> bool {
-        self.most_in_one_claim = self.most_in_one_claim.max(blogs.len());
-        self.a_rows += blogs.iter().filter(|t| **t == Some(a)).count();
-        if self.claims_to_serve_b.is_none() && blogs.contains(&Some(b)) {
+    pub fn record(&mut self, n: usize, sites: &[Option<Uuid>], a: Uuid, b: Uuid) -> bool {
+        self.most_in_one_claim = self.most_in_one_claim.max(sites.len());
+        self.a_rows += sites.iter().filter(|t| **t == Some(a)).count();
+        if self.claims_to_serve_b.is_none() && sites.contains(&Some(b)) {
             self.claims_to_serve_b = Some(n);
             return true;
         }

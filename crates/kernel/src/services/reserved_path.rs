@@ -1,13 +1,13 @@
-//! A path a blog owner may never claim with a redirect or an alias (BG4 part a).
+//! A path a site owner may never claim with a redirect or an alias (BG4 part a).
 //!
-//! Without this check, a blog owner's own redirect or alias could shadow a
+//! Without this check, a site owner's own redirect or alias could shadow a
 //! kernel path, `/user/login` redirected to an outside destination is a
 //! phishing hole, not a configuration mistake. One function, [`is_reserved`],
 //! used by `Redirect::create`/`update` and `UrlAliasService::create`,
 //! `update` and `set_for_item`, so there is one place to extend the reserved
 //! list. Operator-only writers (the Drupal importer, config import, pathauto
 //! patterns an administrator sets, gather's canonical redirects) do not call
-//! it: they are not a blog owner's input.
+//! it: they are not a site owner's input.
 //!
 //! Under `/user` the rule is the kernel's account routes themselves
 //! (`crate::routes::account`, the definition the router serves them from),
@@ -45,7 +45,7 @@ pub fn is_reserved_path(path: &str) -> bool {
 
 /// Whether `path` is reserved, either as written or once a leading language
 /// prefix is stripped (`/it/user/login` counts the same as `/user/login`, so
-/// a blog owner cannot route around the check by adding one).
+/// a site owner cannot route around the check by adding one).
 ///
 /// The prefix is stripped only when it names a language of the site, as the
 /// language-negotiation middleware strips it before a redirect or alias is
@@ -196,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_blog_paths_are_not_reserved() {
+    fn ordinary_site_paths_are_not_reserved() {
         for path in [
             "/my-first-post",
             "/about",
@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn the_site_root_is_reserved() {
-        // A blog's content lives under its own paths; the root is the
+        // A site's content lives under its own paths; the root is the
         // kernel's front-page dispatch, not a thing to redirect away from.
         assert!(is_reserved_path("/"));
     }

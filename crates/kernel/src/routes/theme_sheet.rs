@@ -1,10 +1,10 @@
-//! `GET /_theme/{sha256}.css`: a blog's compiled theme settings (themes part
+//! `GET /_theme/{sha256}.css`: a site's compiled theme settings (themes part
 //! (c), `docs/design/themes.md`, "Compilation (part (c))").
 //!
-//! The blog is the one the request's host resolved to (its render scope),
+//! The site is the one the request's host resolved to (its render scope),
 //! never one named by the URL: the hash only says which bytes the page
-//! expected. The blog's current hash is served `public, max-age=31536000,
-//! immutable`; any other well formed name gets the blog's current sheet as
+//! expected. The site's current hash is served `public, max-age=31536000,
+//! immutable`; any other well formed name gets the site's current sheet as
 //! `private, max-age=300`, and a name that is not 64 lowercase hex
 //! characters and `.css` is 404. The handler never touches the session; if a
 //! layer outside it adds `Set-Cookie` anyway, the edge cache layer sends
@@ -35,7 +35,7 @@ pub fn is_sheet_path(path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// The per blog stylesheet router.
+/// The per site stylesheet router.
 pub fn router() -> Router<AppState> {
     Router::new().route("/_theme/{name}", get(serve_sheet))
 }
@@ -69,7 +69,7 @@ async fn serve_sheet(State(state): State<AppState>, Path(name): Path<String>) ->
     response
 }
 
-/// Bring the blog's stored row up to date with the hash just served, with
+/// Bring the site's stored row up to date with the hash just served, with
 /// the compare and swap. The pages already link that hash, so nothing is
 /// rebuilt; a failure is retried by a later request.
 async fn store(state: AppState, recompiled: Recompiled) {

@@ -71,7 +71,7 @@ The kernel source is organized by responsibility.
 | `gather/` | Gather queries and categories ([Design-Query-Engine.md](Design-Query-Engine.md)) |
 | `stage/` | Stages, review and publish ([stage-workflow.md](stage-workflow.md)) |
 | `form/` | The Form API with CSRF, multi-step forms and AJAX ([forms-pipeline.md](forms-pipeline.md)) |
-| `theme/` | The Tera engine, the render tree consumer, per blog stylesheets ([Design-Render-Theme.md](Design-Render-Theme.md), [themes.md](themes.md)) |
+| `theme/` | The Tera engine, the render tree consumer, per site stylesheets ([Design-Render-Theme.md](Design-Render-Theme.md), [themes.md](themes.md)) |
 | `menu/` | The menu registry fed by `tap_menu`, and navigation and breadcrumbs ([Design-Web-Layer.md](Design-Web-Layer.md)) |
 | `cache/`, `edge_cache/` | The Redis cache with tag invalidation, cache generations, and edge cache headers and tags ([cache-invalidation.md](cache-invalidation.md)) |
 | `file/` | Upload validation and the local and S3 storage backends |
@@ -92,7 +92,7 @@ The kernel source is organized by responsibility.
 1. The front page rewrite, so `/` is served as the configured front page path before routing.
 2. Trace and request timing (`Server-Timing`), then security headers, then CORS.
 3. Edge cache headers, set on the way out so they see the session layer's cookie.
-4. Tenant resolution, which picks the blog a request is for and answers an unknown host with a bare 404 before any session loads. In the default mode it does nothing ([hosted-tenancy.md](hosted-tenancy.md)).
+4. Tenant resolution, which picks the site a request is for and answers an unknown host with a bare 404 before any session loads. In the default mode it does nothing ([hosted-tenancy.md](hosted-tenancy.md)).
 5. The Redis backed session layer, then theme scoping (the admin theme under `/admin`, the default theme elsewhere).
 6. The error page renderer, which turns marked errors into the themed error page for a browser and the error body for other clients.
 7. Client address resolution, then per IP rate limiting, bearer token and API token authentication, and per user rate limiting.
@@ -200,7 +200,7 @@ See [stage-workflow.md](stage-workflow.md).
 | `recovery_codes`, `recovery_email_challenges` | Account recovery |
 | `user_mail_preference`, `user_subscriptions` | Mail opt outs and subscriptions |
 | `group_type`, `group_relationship`, `group_membership_role`, `group_stats` | Groups and who belongs to them ([groups.md](../groups.md)) |
-| `tenant`, `tenant_domain`, `user_tenant` | Blogs and the hosts and users that belong to them. Content tables carry a `tenant_id` |
+| `tenant`, `tenant_domain`, `user_tenant` | Sites and the hosts and users that belong to them. Content tables carry a `tenant_id` |
 
 ### Configuration and plugins
 

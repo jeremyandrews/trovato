@@ -78,10 +78,10 @@ scheduler also skips its turn when cron finished anywhere less than an interval
 ago, so several servers together run cron about once per interval, not once
 each. No cron sidecar is needed on any server.
 
-In `host` mode the rotation that makes background claims take turns across blogs lives in
+In `host` mode the rotation that makes background claims take turns across sites lives in
 Postgres (the `background_turn` table, one row per queue, timers, mail and
 messages), read and advanced by the claim's own statement, so every server
-sees the same turn and nothing is kept per server. The blogs `tap_cron` visits
+sees the same turn and nothing is kept per server. The sites `tap_cron` visits
 first on the next tick are in Redis (`cron:tap_cron_resume`).
 
 The Pagefind index is rebuilt by whichever server's cron run takes the lock.

@@ -110,7 +110,7 @@ const CLAIM_ATTEMPTS: usize = 3;
 /// before its transaction: a definition that turns `unique` on takes the
 /// lock exclusively (the `item_unique_definition_guard` trigger), so it
 /// either committed before and is read here, or waits for this write and
-/// then sees its values. The definitions are those of the item's own blog,
+/// then sees its values. The definitions are those of the item's own site,
 /// whichever host the write came from. A type with neither a unique field
 /// nor a field that names items stops there; one whose references are as
 /// they were writes none.
@@ -118,7 +118,7 @@ const CLAIM_ATTEMPTS: usize = 3;
 /// # Errors
 ///
 /// [`InvalidFieldValues`] with a `unique` refusal for each field whose new
-/// value another item of the type holds on the item's blog; the caller rolls
+/// value another item of the type holds on the item's site; the caller rolls
 /// its transaction back. Or a statement's failure.
 pub async fn apply_row_effects(
     conn: &mut PgConnection,
@@ -294,7 +294,7 @@ async fn claim(
     let mut wanted = added;
     for _ in 0..CLAIM_ATTEMPTS {
         let (names, keys) = split(&wanted);
-        // The claim takes the item's blog, and exists only with its item:
+        // The claim takes the item's site, and exists only with its item:
         // the row is read in the statement that writes the claim.
         let claimed: Vec<(String, String)> = sqlx::query_as(
             "INSERT INTO item_unique (tenant_id, item_type, field, value_key, item_id, stage_id) \

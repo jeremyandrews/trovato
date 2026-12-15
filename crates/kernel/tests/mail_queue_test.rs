@@ -6,11 +6,11 @@
 //! nothing is lost while the mail server is down, a rolled back write sends
 //! nothing, a retried request sends once, a permanent refusal stops at once,
 //! account mail never waits behind bulk mail, a bounced address is not mailed
-//! again, a blog over its limit is held and not dropped, two workers never send
+//! again, a site over its limit is held and not dropped, two workers never send
 //! one message twice, and a stopped worker leaves nothing claimed.
 //!
 //! The messages go over real SMTP to a loopback sink, and each test drains only
-//! its own rows (its own blog, or its own recipients), because the outbox is
+//! its own rows (its own site, or its own recipients), because the outbox is
 //! shared by every test using the database. Requires Postgres and Redis.
 
 mod common;
@@ -46,8 +46,8 @@ fn outbox(pool: &PgPool, port: u16, config: MailConfig) -> Arc<EmailService> {
     ))
 }
 
-/// A blog of its own for one test, removed afterwards with its mail.
-async fn blog(pool: &PgPool, limits: Option<serde_json::Value>) -> Uuid {
+/// A site of its own for one test, removed afterwards with its mail.
+async fn site(pool: &PgPool, limits: Option<serde_json::Value>) -> Uuid {
     let id = Uuid::now_v7();
     let data = limits.map_or_else(
         || serde_json::json!({}),
@@ -55,12 +55,12 @@ async fn blog(pool: &PgPool, limits: Option<serde_json::Value>) -> Uuid {
     );
     sqlx::query("INSERT INTO tenant (id, name, machine_name, data) VALUES ($1, $2, $3, $4)")
         .bind(id)
-        .bind(format!("BG18 blog {}", id.simple()))
+        .bind(format!("BG18 site {}", id.simple()))
         .bind(format!("bg18_{}", id.simple()))
         .bind(data)
         .execute(pool)
         .await
-        .expect("create a test blog");
+        .expect("create a test site");
     let pool = pool.clone();
     defer_cleanup(move || async move {
         sqlx::query("DELETE FROM tenant WHERE id = $1")
@@ -260,7 +260,7 @@ fn temporary_failures_stop_at_the_attempt_cap_and_stay_visible() {
                 ..MailConfig::default()
             },
         );
-        let tenant = blog(&app.db, None).await;
+        let tenant = site(&app.db, None).await;
         let to = address("cap");
         let id = mail
             .queue_now(NewMail::notification("test", &to, "Capped", "Body").tenant(tenant))
@@ -295,7 +295,7 @@ fn a_rolled_back_transaction_queues_nothing() {
         let app = shared_app().await;
         let sink = SmtpSink::start().await;
         let mail = outbox(&app.db, sink.port, MailConfig::default());
-        let tenant = blog(&app.db, None).await;
+        let tenant = site(&app.db, None).await;
         let rolled_back = address("rollback");
         let committed = address("commit");
 
@@ -762,7 +762,7 @@ fn an_authentication_refusal_is_retried_not_failed() {
         let app = shared_app().await;
         let sink = SmtpSink::start().await;
         let mail = outbox(&app.db, sink.port, MailConfig::default());
-        let tenant = blog(&app.db, None).await;
+        let tenant = site(&app.db, None).await;
         let to = address("authfail");
         let id = mail
             .queue_now(NewMail::account("test", &to, "Auth", "Body").tenant(tenant))
@@ -837,7 +837,7 @@ fn a_retried_request_with_the_same_dedupe_key_sends_once() {
     });
 }
 
-/// Two workers draining the same blog at once never send one message twice.
+/// Two workers draining the same site at once never send one message twice.
 #[test]
 fn two_workers_never_send_the_same_message() {
     run_test(async {
@@ -851,7 +851,7 @@ fn two_workers_never_send_the_same_message() {
                 ..MailConfig::default()
             },
         );
-        let tenant = blog(&app.db, None).await;
+        let tenant = site(&app.db, None).await;
         let recipients: Vec<String> = (0..40).map(|_| address("pair")).collect();
         for to in &recipients {
             mail.queue_now(NewMail::notification("test", to, "Pair", "Body").tenant(tenant))
@@ -883,7 +883,7 @@ fn a_permanent_failure_stops_retrying() {
         let app = shared_app().await;
         let sink = SmtpSink::start().await;
         let mail = outbox(&app.db, sink.port, MailConfig::default());
-        let tenant = blog(&app.db, None).await;
+        let tenant = site(&app.db, None).await;
         let to = address("bounce");
         let id = mail
             .queue_now(NewMail::notification("test", &to, "Refused", "Body").tenant(tenant))
@@ -912,15 +912,15 @@ fn a_permanent_failure_stops_retrying() {
 }
 
 /// A hard bounce suppresses every later message to the address, for every
-/// blog; a complaint suppresses bulk mail only, so account mail still goes.
+/// site; a complaint suppresses bulk mail only, so account mail still goes.
 #[test]
 fn a_bounced_or_complaining_address_is_suppressed() {
     run_test(async {
         let app = shared_app().await;
         let sink = SmtpSink::start().await;
         let mail = outbox(&app.db, sink.port, MailConfig::default());
-        let one = blog(&app.db, None).await;
-        let two = blog(&app.db, None).await;
+        let one = site(&app.db, None).await;
+        let two = site(&app.db, None).await;
         let bounced = address("hard");
         let complained = address("spam");
         for (addr, reason) in [(&bounced, "hard_bounce"), (&complained, "complaint")] {
@@ -941,7 +941,7 @@ fn a_bounced_or_complaining_address_is_suppressed() {
             });
         }
 
-        // The bounce was recorded once; both blogs are stopped by it.
+        // The bounce was recorded once; both sites are stopped by it.
         for tenant in [one, two] {
             mail.queue_now(NewMail::account("test", &bounced, "Account", "Body").tenant(tenant))
                 .await
@@ -993,7 +993,7 @@ fn a_bounced_or_complaining_address_is_suppressed() {
 }
 
 /// An address suppressed by hand, through what `trovato mail suppress`
-/// calls (B341), gets no mail from any blog; taken off the list again, it
+/// calls (B341), gets no mail from any site; taken off the list again, it
 /// does.
 #[test]
 fn an_address_suppressed_by_hand_is_not_mailed() {
@@ -1001,7 +1001,7 @@ fn an_address_suppressed_by_hand_is_not_mailed() {
         let app = shared_app().await;
         let sink = SmtpSink::start().await;
         let mail = outbox(&app.db, sink.port, MailConfig::default());
-        let tenant = blog(&app.db, None).await;
+        let tenant = site(&app.db, None).await;
         let to = address("byhand");
         assert_eq!(
             mail_worker::suppress_address(&app.db, &to, Some("asked by support"))
@@ -1056,7 +1056,7 @@ fn bulk_mail_never_delays_a_queued_verification() {
         let app = shared_app().await;
         let sink = SmtpSink::start().await;
         let mail = outbox(&app.db, sink.port, MailConfig::default());
-        let tenant = blog(&app.db, None).await;
+        let tenant = site(&app.db, None).await;
         let readers: Vec<String> = (0..25).map(|_| address("reader")).collect();
         for to in &readers {
             mail.queue_now(
@@ -1106,15 +1106,15 @@ fn bulk_mail_never_delays_a_queued_verification() {
     });
 }
 
-/// A blog over its hourly limit is held, not dropped: the rest wait with the
+/// A site over its hourly limit is held, not dropped: the rest wait with the
 /// reason on the row, and go when the limit allows.
 #[test]
-fn a_blog_over_its_limit_is_held_not_dropped() {
+fn a_site_over_its_limit_is_held_not_dropped() {
     run_test(async {
         let app = shared_app().await;
         let sink = SmtpSink::start().await;
         // A batch of two: the last message is never claimed, so it is held
-        // only through the blog-wide hold, not by being put back.
+        // only through the site-wide hold, not by being put back.
         let mail = outbox(
             &app.db,
             sink.port,
@@ -1123,7 +1123,7 @@ fn a_blog_over_its_limit_is_held_not_dropped() {
                 ..MailConfig::default()
             },
         );
-        let tenant = blog(&app.db, Some(serde_json::json!({ "hourly": 2 }))).await;
+        let tenant = site(&app.db, Some(serde_json::json!({ "hourly": 2 }))).await;
         let readers: Vec<String> = (0..5).map(|_| address("capped")).collect();
         for to in &readers {
             mail.queue_now(
@@ -1173,12 +1173,12 @@ fn a_blog_over_its_limit_is_held_not_dropped() {
             .await
             .unwrap();
 
-        // The network raises the blog's limit, through what `trovato mail
+        // The network raises the site's limit, through what `trovato mail
         // limits` calls (B341); the held mail goes.
-        mail_worker::set_blog_mail_limits(
+        mail_worker::set_site_mail_limits(
             &app.db,
             tenant,
-            &mail_worker::BlogMailLimits {
+            &mail_worker::SiteMailLimits {
                 hourly: Some(10),
                 ..Default::default()
             },
@@ -1212,7 +1212,7 @@ fn retention_skips_a_row_requeued_while_it_waited() {
         let app = shared_app().await;
         let dead = ReservedPort::new();
         let mail = outbox(&app.db, dead.port(), MailConfig::default());
-        let tenant = blog(&app.db, None).await;
+        let tenant = site(&app.db, None).await;
         // 8 days, body held: a body to clear. 91 days, body cleared: a row to delete.
         for (days, purged) in [(8_i32, false), (91, true)] {
             let id = mail
@@ -1308,7 +1308,7 @@ fn retention_clears_old_bodies_and_deletes_old_rows() {
         let app = shared_app().await;
         let dead = ReservedPort::new();
         let mail = outbox(&app.db, dead.port(), MailConfig::default());
-        let tenant = blog(&app.db, None).await;
+        let tenant = site(&app.db, None).await;
         let mut ids = Vec::new();
         for tag in ["fresh", "old", "ancient", "waiting"] {
             ids.push(
@@ -1381,7 +1381,7 @@ fn worker_shutdown_leaves_no_message_claimed_forever() {
         let app = shared_app().await;
         let sink = SmtpSink::start().await;
         let mail = outbox(&app.db, sink.port, MailConfig::default());
-        let tenant = blog(&app.db, None).await;
+        let tenant = site(&app.db, None).await;
         for _ in 0..5 {
             mail.queue_now(
                 NewMail::notification("test", &address("stop"), "Stop", "Body").tenant(tenant),
@@ -1468,7 +1468,7 @@ fn throughput() {
         let app = shared_app().await;
         let sink = SmtpSink::start().await;
         let mail = outbox(&app.db, sink.port, MailConfig::default());
-        let tenant = blog(&app.db, None).await;
+        let tenant = site(&app.db, None).await;
         let count = 2000;
 
         let started = std::time::Instant::now();

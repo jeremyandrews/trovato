@@ -3,9 +3,9 @@
 //! Provides persistent key-value configuration storage via the
 //! `site_config` table. Variable keys are namespaced by plugin name
 //! to prevent collisions: `plugin.{plugin_name}.{key}`. In `host` mode a
-//! variable is the request's blog's (hosted tenancy part 4): `set` stores it
-//! on the blog, and `get` reads the blog's own value, else the network's.
-//! Outside a blog (a single site, the network host, a network wide job) both
+//! variable is the request's site's (hosted tenancy part 4): `set` stores it
+//! on the site, and `get` reads the site's own value, else the network's.
+//! Outside a site (a single site, the network host, a network wide job) both
 //! use the default tenant, as they always did.
 //!
 //! # An unset variable is indistinguishable from a set one
@@ -140,7 +140,7 @@ pub fn register_variables_functions(linker: &mut Linker<PluginState>) -> Result<
                     // Try to read from site_config via DB
                     let value = if let Some(services) = caller.data().request.services() {
                         let pool = services.db.clone();
-                        // The request's blog's own value, else the
+                        // The request's site's own value, else the
                         // network's (hosted tenancy part 4); the default
                         // tenant reads exactly what it always read.
                         match SiteConfig::get_for_tenant(

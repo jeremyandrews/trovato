@@ -1170,7 +1170,7 @@ async fn b83b_user(app: &TestApp, prefix: &str, permissions: &[&str]) -> (Uuid, 
 fn b83b_the_login_form_is_altered_and_a_refusal_signs_nobody_in() {
     run(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
-        let (_, _, name) = b83b_user(app, "b83blogin", &[]).await;
+        let (_, _, name) = b83b_user(app, "b83sitein", &[]).await;
         let ip = common::test_ip_for(&name);
 
         let (_, denied) = visit(app, "", "/admin", &ip).await;

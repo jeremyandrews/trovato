@@ -520,7 +520,7 @@ a test compares them link by link.
 | Settings | a setting field's label, hint and synonyms | the field itself (`/admin/config/site#site_slogan`) | the form it is on |
 | Content | item titles; the 8 most recently changed, then "All matches in Content" | the item's edit form | `/admin/content` |
 | People | account names and email addresses | the account's edit form | `/admin/people` |
-| Plugins | the pages enabled plugins declare (label, section, card description), and the plugins page's rows by name and description | the page, or the plugin's row (`/admin/plugins#plugin-blog`) | that page, or `/admin/plugins` |
+| Plugins | the pages enabled plugins declare (label, section, card description), and the plugins page's rows by name and description | the page, or the plugin's row (`/admin/plugins#plugin-trovato_blog`) | that page, or `/admin/plugins` |
 | Log messages | site log message text; the 8 newest | the site log filtered to it | `/admin/reports/log` |
 
 The gate of each group is the gate of the page it links to, through the

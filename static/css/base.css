@@ -114,9 +114,9 @@
     --transition-fast: 150ms cubic-bezier(0.4, 0, 0.2, 1);
     --transition: 200ms cubic-bezier(0.4, 0, 0.2, 1);
 
-    /* Type and spacing: the defaults of the per blog sheet
+    /* Type and spacing: the defaults of the per site sheet
        (/_theme/<sha256>.css, docs/design/themes.md, "Compilation (part (c))"),
-       which sets them from the blog's theme settings. No rule here reads
+       which sets them from the site's theme settings. No rule here reads
        them; a theme's own sheet does. The compiler's test holds these to the
        kernel defaults it compiles. */
     --text-scale: 1;

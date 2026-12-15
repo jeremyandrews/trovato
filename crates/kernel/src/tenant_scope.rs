@@ -1,9 +1,9 @@
-//! The blog a request is scoped to, in `host` resolution mode (hosted
+//! The site a request is scoped to, in `host` resolution mode (hosted
 //! tenancy part 2, `docs/design/hosted-tenancy.md`).
 //!
 //! [`crate::middleware::tenant::resolve_tenant`] runs every `host` mode
 //! request inside [`scope`], so the item, revision, comment and category
-//! models read the request's blog from here instead of taking it as an
+//! models read the request's site from here instead of taking it as an
 //! argument through every one of their few hundred callers (and through the
 //! frozen plugin API). Reads filter by it; writes store it.
 //!
@@ -22,11 +22,11 @@ use crate::models::tenant::DEFAULT_TENANT_ID;
 
 pub mod inventory;
 
-/// The blog a request was resolved to, and whether it arrived on the
-/// configured network host rather than on a blog's own host.
+/// The site a request was resolved to, and whether it arrived on the
+/// configured network host rather than on a site's own host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scope {
-    /// The resolved tenant: a blog, or [`DEFAULT_TENANT_ID`] on the network
+    /// The resolved tenant: a site, or [`DEFAULT_TENANT_ID`] on the network
     /// host.
     pub tenant: Uuid,
     /// `true` on the configured network host (and on the exempt probe
@@ -53,21 +53,21 @@ pub fn tenant() -> Option<Uuid> {
     current().map(|scope| scope.tenant)
 }
 
-/// The tenant a write stores: the request's blog, or the default tenant.
+/// The tenant a write stores: the request's site, or the default tenant.
 pub fn write_tenant() -> Uuid {
     tenant().unwrap_or(DEFAULT_TENANT_ID)
 }
 
 /// The tenant a background job enqueued now carries (hosted tenancy part 4):
-/// the request's blog, or `None` (network wide) outside a scope and on the
+/// the request's site, or `None` (network wide) outside a scope and on the
 /// network host, which is what every job carried before.
 pub fn job_tenant() -> Option<Uuid> {
     tenant().filter(|tenant| *tenant != DEFAULT_TENANT_ID)
 }
 
-/// Run a background job's `future` on the blog it was enqueued from: inside
-/// that blog's scope, as a request on the blog's own host runs, so every read
-/// and write the job makes is the blog's. A network wide job (`None`) runs
+/// Run a background job's `future` on the site it was enqueued from: inside
+/// that site's scope, as a request on the site's own host runs, so every read
+/// and write the job makes is the site's. A network wide job (`None`) runs
 /// with no scope, as every job ran before.
 pub async fn for_job<F: Future>(tenant: Option<Uuid>, future: F) -> F::Output {
     match tenant {
@@ -86,7 +86,7 @@ pub async fn for_job<F: Future>(tenant: Option<Uuid>, future: F) -> F::Output {
 }
 
 /// Run `future` in `scope`, or as it is for `None`: how a task spawned off
-/// a request (a mail sent after the response) keeps the request's blog,
+/// a request (a mail sent after the response) keeps the request's site,
 /// since a spawned task does not inherit the request's scope. Pair with
 /// [`current`] read before spawning. `None` does not leave a scope already
 /// entered: a task-local cannot be unset, so call this at the start of a
@@ -98,20 +98,20 @@ pub async fn within<F: Future>(scope: Option<Scope>, future: F) -> F::Output {
     }
 }
 
-/// The scope a command run with `--blog <machine_name>` runs in: the blog's,
+/// The scope a command run with `--site <machine_name>` runs in: the site's,
 /// as a request on its own host, or the network host's when the name is the
-/// network's own site. A name no blog has is an error naming it.
-pub async fn of_blog(pool: &sqlx::PgPool, machine_name: &str) -> anyhow::Result<Scope> {
+/// network's own site. A name no site has is an error naming it.
+pub async fn of_site(pool: &sqlx::PgPool, machine_name: &str) -> anyhow::Result<Scope> {
     let tenant = crate::models::tenant::Tenant::find_by_machine_name(pool, machine_name)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("no blog with machine name '{machine_name}'"))?;
+        .ok_or_else(|| anyhow::anyhow!("no site with machine name '{machine_name}'"))?;
     Ok(Scope {
         tenant: tenant.id,
         network_host: tenant.id == DEFAULT_TENANT_ID,
     })
 }
 
-/// Run `f` as the network host sees things, when inside a blog's scope;
+/// Run `f` as the network host sees things, when inside a site's scope;
 /// as it is outside one.
 pub fn as_network<R>(f: impl FnOnce() -> R) -> R {
     if current().is_none() {
@@ -129,9 +129,9 @@ pub fn admits(row_tenant: Uuid) -> bool {
     tenant().is_none_or(|tenant| tenant == row_tenant)
 }
 
-/// Whether the current request arrived on a blog's own host (never the
+/// Whether the current request arrived on a site's own host (never the
 /// network host): where a network wide gather must not answer.
-pub fn on_blog_host() -> bool {
+pub fn on_site_host() -> bool {
     current().is_some_and(|scope| !scope.network_host)
 }
 
@@ -140,7 +140,7 @@ pub fn on_blog_host() -> bool {
 /// A response body that is a stream (an SSE turn, say) is polled by the
 /// server after [`crate::middleware::tenant::resolve_tenant`] has returned,
 /// outside the request's scope; wrapping it here keeps every read and write
-/// it makes on the request's blog. Outside a scope it is the stream as is.
+/// it makes on the request's site. Outside a scope it is the stream as is.
 pub fn scoped_stream<S: futures_core::Stream>(stream: S) -> ScopedStream<S> {
     ScopedStream {
         scope: current(),
@@ -169,9 +169,9 @@ impl<S: futures_core::Stream> futures_core::Stream for ScopedStream<S> {
     }
 }
 
-/// The tables that carry a `tenant_id` column and hold one blog's rows: a
-/// gather over any of them is filtered to the request's blog in `host` mode.
-pub const PER_BLOG_TABLES: &[&str] = &[
+/// The tables that carry a `tenant_id` column and hold one site's rows: a
+/// gather over any of them is filtered to the request's site in `host` mode.
+pub const PER_SITE_TABLES: &[&str] = &[
     "item",
     "item_revision",
     "comment",
@@ -186,24 +186,24 @@ pub const PER_BLOG_TABLES: &[&str] = &[
     "redirect",
 ];
 
-/// Kernel tables whose rows name their blog in `tenant_id` but which no
-/// plugin reads by blog: the job queue (`NULL` for a network wide job) and
+/// Kernel tables whose rows name their site in `tenant_id` but which no
+/// plugin reads by site: the job queue (`NULL` for a network wide job) and
 /// the settings revisions, and the gather definitions (`NULL` for a shared
 /// gather, hosted tenancy part 5). A plugin's own SQL over them names no
-/// blog, so on a blog host the kernel adds it (BG54b: read as the blog's
-/// rows and the network's, written as the blog's only); a plugin reaches its
+/// site, so on a site host the kernel adds it (BG54b: read as the site's
+/// rows and the network's, written as the site's only); a plugin reaches its
 /// jobs through the `queue` host interface. The search
 /// tables (hosted tenancy part 6) are here too: item embeddings, the search
 /// statistics, the assistant conversations and the proposals name their
-/// blog, and a plugin's SQL over them would read every blog's. So do the
+/// site, and a plugin's SQL over them would read every site's. So do the
 /// group tables (hosted tenancy part 7): a group type (`NULL` for the
-/// network's) and a relationship name their blog, and the counts and
-/// individual roles hang off a blog's group; a plugin reaches groups through
-/// the `group-api` host interface, which answers per blog. The unique field
+/// network's) and a relationship name their site, and the counts and
+/// individual roles hang off a site's group; a plugin reaches groups through
+/// the `group-api` host interface, which answers per site. The unique field
 /// claims (`item_unique`, BG11p4) and the item reference index
-/// (`item_reference`, BG15b) are keyed by their blog and written only by the
+/// (`item_reference`, BG15b) are keyed by their site and written only by the
 /// kernel's item writes.
-pub const BLOG_TAGGED_TABLES: &[&str] = &[
+pub const SITE_TAGGED_TABLES: &[&str] = &[
     "plugin_queue",
     "config_revision",
     "gather_query",
@@ -216,73 +216,73 @@ pub const BLOG_TAGGED_TABLES: &[&str] = &[
     "group_relationship",
     "group_stats",
     "group_membership_role",
-    "blog_item_type",
-    "blog_text_format",
+    "site_item_type",
+    "site_text_format",
     "item_unique",
     "item_reference",
 ];
 
-/// Plugin owned tables that hold one blog's content and name it in
+/// Plugin owned tables that hold one site's content and name it in
 /// `tenant_id` (hosted tenancy part 10): each row is about an item and takes
-/// the item's blog, stored by a trigger whatever writes it, so the owning
-/// plugin's own SQL stores each row on the right blog without naming one.
+/// the item's site, stored by a trigger whatever writes it, so the owning
+/// plugin's own SQL stores each row on the right site without naming one.
 /// The plugins read and write them by item id, an item the request already
-/// reached on its blog, so their plugin's raw SQL on a blog host is scoped
-/// to the blog like any other (BG54b), and a write that lands a row on another
-/// blog's item is refused, so a book's outline and a document's conversion
-/// status still save there. A structured call over them is filtered by blog
-/// since BG54a ([`is_scoped_on_blog_host`]).
-/// (`redirect`, the other plugin table that holds blog content, is in
-/// [`PER_BLOG_TABLES`] since part 3.)
-pub const PLUGIN_BLOG_TABLES: &[&str] = &[
+/// reached on its site, so their plugin's raw SQL on a site host is scoped
+/// to the site like any other (BG54b), and a write that lands a row on another
+/// site's item is refused, so a book's outline and a document's conversion
+/// status still save there. A structured call over them is filtered by site
+/// since BG54a ([`is_scoped_on_site_host`]).
+/// (`redirect`, the other plugin table that holds site content, is in
+/// [`PER_SITE_TABLES`] since part 3.)
+pub const PLUGIN_SITE_TABLES: &[&str] = &[
     "book_page",
     "item_translation",
     "editing_lock",
     "doc_ingest_status",
 ];
 
-/// The column of each [`PLUGIN_BLOG_TABLES`] table that names the item
-/// whose blog its trigger stores in `tenant_id`.
-pub const PLUGIN_BLOG_ITEM_COLUMNS: &[(&str, &str)] = &[
+/// The column of each [`PLUGIN_SITE_TABLES`] table that names the item
+/// whose site its trigger stores in `tenant_id`.
+pub const PLUGIN_SITE_ITEM_COLUMNS: &[(&str, &str)] = &[
     ("book_page", "item_id"),
     ("item_translation", "item_id"),
     ("editing_lock", "entity_id"),
     ("doc_ingest_status", "item_id"),
 ];
 
-/// The column naming the item whose blog a trigger stamps on `table`'s rows,
-/// for a [`PLUGIN_BLOG_TABLES`] table.
-pub fn plugin_blog_item_column(table: &str) -> Option<&'static str> {
-    PLUGIN_BLOG_ITEM_COLUMNS
+/// The column naming the item whose site a trigger stamps on `table`'s rows,
+/// for a [`PLUGIN_SITE_TABLES`] table.
+pub fn plugin_site_item_column(table: &str) -> Option<&'static str> {
+    PLUGIN_SITE_ITEM_COLUMNS
         .iter()
         .find(|(name, _)| *name == table)
         .map(|(_, column)| *column)
 }
 
-/// Whether `table` is a kernel table that holds or names a blog: a per blog
-/// table ([`PER_BLOG_TABLES`]) or one whose rows name their blog
-/// ([`BLOG_TAGGED_TABLES`]). A plugin's structured calls and raw SQL over it
-/// are scoped to the blog on a blog host.
-pub fn is_refused_on_blog_host(table: &str) -> bool {
-    is_per_blog_table(table) || BLOG_TAGGED_TABLES.contains(&table)
+/// Whether `table` is a kernel table that holds or names a site: a per site
+/// table ([`PER_SITE_TABLES`]) or one whose rows name their site
+/// ([`SITE_TAGGED_TABLES`]). A plugin's structured calls and raw SQL over it
+/// are scoped to the site on a site host.
+pub fn is_refused_on_site_host(table: &str) -> bool {
+    is_per_site_table(table) || SITE_TAGGED_TABLES.contains(&table)
 }
 
-/// Kernel tables keyed by blog that only the kernel's item writes change:
+/// Kernel tables keyed by site that only the kernel's item writes change:
 /// the unique field claims (`item_unique`, BG11p4) and the item reference
 /// index (`item_reference`, BG15b). A plugin's structured call over them
-/// stays refused on a blog host (BG54a scopes the others instead).
+/// stays refused on a site host (BG54a scopes the others instead).
 pub const KERNEL_WRITTEN_TABLES: &[&str] = &["item_unique", "item_reference"];
 
-/// The tables loaded plugins declare per blog (`[capabilities]
-/// blog_tables`, BG54a), every plugin's together: a table one plugin
-/// declares holds one blog's rows whichever plugin reaches it.
-static DECLARED_BLOG_TABLES: std::sync::LazyLock<
+/// The tables loaded plugins declare per site (`[capabilities]
+/// site_tables`, BG54a), every plugin's together: a table one plugin
+/// declares holds one site's rows whichever plugin reaches it.
+static DECLARED_SITE_TABLES: std::sync::LazyLock<
     std::sync::RwLock<std::collections::HashSet<String>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// Record `tables` as declared per blog by a loaded plugin. Only ever adds.
-pub fn declare_plugin_blog_tables<S: AsRef<str>>(tables: impl IntoIterator<Item = S>) {
-    let mut declared = DECLARED_BLOG_TABLES
+/// Record `tables` as declared per site by a loaded plugin. Only ever adds.
+pub fn declare_plugin_site_tables<S: AsRef<str>>(tables: impl IntoIterator<Item = S>) {
+    let mut declared = DECLARED_SITE_TABLES
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for table in tables {
@@ -290,39 +290,39 @@ pub fn declare_plugin_blog_tables<S: AsRef<str>>(tables: impl IntoIterator<Item 
     }
 }
 
-/// Whether a loaded plugin declares `table` per blog.
-pub fn is_declared_blog_table(table: &str) -> bool {
-    DECLARED_BLOG_TABLES
+/// Whether a loaded plugin declares `table` per site.
+pub fn is_declared_site_table(table: &str) -> bool {
+    DECLARED_SITE_TABLES
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains(table)
 }
 
-/// Whether `table` is one of the kernel's tables that hold or name a blog,
+/// Whether `table` is one of the kernel's tables that hold or name a site,
 /// or that answer on the network only: never a plugin's to declare per
-/// blog.
+/// site.
 pub fn is_kernel_scoped_table(table: &str) -> bool {
-    is_refused_on_blog_host(table) || is_network_only_table(table)
+    is_refused_on_site_host(table) || is_network_only_table(table)
 }
 
 /// Whether a plugin's structured call over `table` is filtered and stamped
-/// by the blog on a blog host (BG54a): the per blog, blog tagged and plugin
-/// blog content tables, and every table a loaded plugin declares per blog.
-pub fn is_scoped_on_blog_host(table: &str) -> bool {
-    is_refused_on_blog_host(table)
-        || PLUGIN_BLOG_TABLES.contains(&table)
-        || is_declared_blog_table(table)
+/// by the site on a site host (BG54a): the per site, site tagged and plugin
+/// site content tables, and every table a loaded plugin declares per site.
+pub fn is_scoped_on_site_host(table: &str) -> bool {
+    is_refused_on_site_host(table)
+        || PLUGIN_SITE_TABLES.contains(&table)
+        || is_declared_site_table(table)
 }
 
-/// Network tables that record every blog's activity but carry no
-/// `tenant_id` yet: in `host` mode nothing over them answers on a blog host,
-/// so a blog's admin cannot read another blog's titles from them.
+/// Network tables that record every site's activity but carry no
+/// `tenant_id` yet: in `host` mode nothing over them answers on a site host,
+/// so a site's admin cannot read another site's titles from them.
 pub const NETWORK_ONLY_TABLES: &[&str] = &["audit_log"];
 
-/// The blog of a request on a blog's own host, `None` on the network host
-/// and outside a scope: what a read of rows that name their blog (where
+/// The site of a request on a site's own host, `None` on the network host
+/// and outside a scope: what a read of rows that name their site (where
 /// `NULL` is network wide) is limited to.
-pub fn blog_host_tenant() -> Option<Uuid> {
+pub fn site_host_tenant() -> Option<Uuid> {
     current()
         .filter(|scope| !scope.network_host)
         .map(|scope| scope.tenant)
@@ -333,18 +333,18 @@ pub fn is_network_only_table(table: &str) -> bool {
     NETWORK_ONLY_TABLES.contains(&table)
 }
 
-/// Whether `table` holds one blog's rows (see [`PER_BLOG_TABLES`]).
-pub fn is_per_blog_table(table: &str) -> bool {
-    PER_BLOG_TABLES.contains(&table)
+/// Whether `table` holds one site's rows (see [`PER_SITE_TABLES`]).
+pub fn is_per_site_table(table: &str) -> bool {
+    PER_SITE_TABLES.contains(&table)
 }
 
 /// Whether a gather, or a plugin's `query` call, over `table` lists only the
-/// request's blog's rows: a kernel per blog table (see [`is_per_blog_table`]),
-/// and, on a blog's own host, a table a loaded plugin declares per blog
-/// (BG54a). Off a blog's host a declared table is read as it was.
-pub fn gathers_per_blog(table: &str) -> bool {
-    is_per_blog_table(table)
-        || (on_blog_host() && is_declared_blog_table(&table.to_ascii_lowercase()))
+/// request's site's rows: a kernel per site table (see [`is_per_site_table`]),
+/// and, on a site's own host, a table a loaded plugin declares per site
+/// (BG54a). Off a site's host a declared table is read as it was.
+pub fn gathers_per_site(table: &str) -> bool {
+    is_per_site_table(table)
+        || (on_site_host() && is_declared_site_table(&table.to_ascii_lowercase()))
 }
 
 /// `"{column} = '{tenant}'"` in a scope, `None` outside one: the tenant
@@ -368,7 +368,7 @@ pub fn sql_filter(column: &str) -> String {
 
 /// `sql` with [`sql_filter`] on its `tenant_id` column where the marker
 /// `/*TENANT*/` stands: an `AND tenant_id = ...` in a scope, nothing outside
-/// one. The per blog models write their statements with the marker.
+/// one. The per site models write their statements with the marker.
 pub fn scoped_sql(sql: &str) -> String {
     sql.replace("/*TENANT*/", &sql_filter("tenant_id"))
 }
@@ -413,9 +413,9 @@ pub fn sql_filter_tenant_strict(column: &str) -> String {
     format!(" AND {column} = '{tenant}'::uuid")
 }
 
-/// The tags the current request's blog sees, as an `AND` condition on
+/// The tags the current request's site sees, as an `AND` condition on
 /// `category_tag` columns under `prefix` (`""` or `"t."`): its own tags, and
-/// the workflow stages (tags of the `stages` vocabulary), which every blog
+/// the workflow stages (tags of the `stages` vocabulary), which every site
 /// shares. Empty outside a scope.
 pub fn sql_filter_tag(prefix: &str) -> String {
     match tenant() {
@@ -427,8 +427,8 @@ pub fn sql_filter_tag(prefix: &str) -> String {
 }
 
 /// Like [`sql_filter`], for a shared definition (a vocabulary): the
-/// network's own definitions are every blog's, a blog's own ones are that
-/// blog's alone.
+/// network's own definitions are every site's, a site's own ones are that
+/// site's alone.
 pub fn sql_filter_shared(column: &str) -> String {
     match tenant() {
         Some(tenant) if tenant != DEFAULT_TENANT_ID => {
@@ -439,13 +439,13 @@ pub fn sql_filter_shared(column: &str) -> String {
     }
 }
 
-/// The base URL, with no trailing slash, that a blog's absolute links name
+/// The base URL, with no trailing slash, that a site's absolute links name
 /// (hosted tenancy part 5): `site_url` (the network's `SITE_URL`) as it is
 /// when `address` is `None`, which is every request of a single site and of
-/// the network host; otherwise `address` (the blog's stored primary domain,
+/// the network host; otherwise `address` (the site's stored primary domain,
 /// never a request's `Host`) under `site_url`'s scheme and explicit port.
 ///
-/// A `site_url` that does not parse gives `https`, the scheme a public blog
+/// A `site_url` that does not parse gives `https`, the scheme a public site
 /// is served on.
 pub fn base_url_for<'a>(site_url: &'a str, address: Option<&str>) -> std::borrow::Cow<'a, str> {
     let Some(host) = address else {
@@ -465,8 +465,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_plugins_sql_over_blog_owned_gathers_is_scoped_on_a_blog_host() {
-        assert!(is_refused_on_blog_host("gather_query"));
+    fn a_plugins_sql_over_site_owned_gathers_is_scoped_on_a_site_host() {
+        assert!(is_refused_on_site_host("gather_query"));
     }
 
     #[test]
@@ -486,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blogs_base_url_is_its_address_under_the_networks_scheme_and_port() {
+    fn a_sites_base_url_is_its_address_under_the_networks_scheme_and_port() {
         assert_eq!(
             base_url_for("https://network.example", Some("a.example")),
             "https://a.example"
@@ -506,37 +506,37 @@ mod tests {
         assert_eq!(tenant(), None);
         assert_eq!(write_tenant(), DEFAULT_TENANT_ID);
         assert!(admits(Uuid::now_v7()));
-        assert!(!on_blog_host());
+        assert!(!on_site_host());
         assert_eq!(sql_filter("i.tenant_id"), "");
         assert_eq!(sql_filter_shared("tenant_id"), "");
     }
 
     #[tokio::test]
-    async fn a_blog_scope_admits_only_its_own_rows() {
-        let blog = Uuid::now_v7();
+    async fn a_site_scope_admits_only_its_own_rows() {
+        let site = Uuid::now_v7();
         let other = Uuid::now_v7();
         scope(
             Scope {
-                tenant: blog,
+                tenant: site,
                 network_host: false,
             },
             async {
-                assert_eq!(write_tenant(), blog);
-                assert!(admits(blog));
+                assert_eq!(write_tenant(), site);
+                assert!(admits(site));
                 assert!(!admits(other));
                 assert!(!admits(DEFAULT_TENANT_ID));
                 assert_eq!(
                     sql_filter_shared("tenant_id"),
-                    format!(" AND tenant_id IN ('{blog}'::uuid, '{DEFAULT_TENANT_ID}'::uuid)")
+                    format!(" AND tenant_id IN ('{site}'::uuid, '{DEFAULT_TENANT_ID}'::uuid)")
                 );
                 assert_eq!(
                     sql_filter_tag("t."),
-                    format!(" AND (t.tenant_id = '{blog}'::uuid OR t.category_id = 'stages')")
+                    format!(" AND (t.tenant_id = '{site}'::uuid OR t.category_id = 'stages')")
                 );
-                assert!(on_blog_host());
+                assert!(on_site_host());
                 assert_eq!(
                     sql_filter("tenant_id"),
-                    format!(" AND tenant_id = '{blog}'::uuid")
+                    format!(" AND tenant_id = '{site}'::uuid")
                 );
             },
         )
@@ -546,10 +546,10 @@ mod tests {
     #[tokio::test]
     async fn a_scoped_stream_keeps_its_scope_when_polled_outside_it() {
         use tokio_stream::StreamExt;
-        let blog = Uuid::now_v7();
+        let site = Uuid::now_v7();
         let stream = scope(
             Scope {
-                tenant: blog,
+                tenant: site,
                 network_host: false,
             },
             async { scoped_stream(async_stream::stream! { yield tenant(); }) },
@@ -557,23 +557,23 @@ mod tests {
         .await;
         // Polled here, after the scope above has ended.
         let seen: Vec<_> = stream.collect().await;
-        assert_eq!(seen, vec![Some(blog)]);
+        assert_eq!(seen, vec![Some(site)]);
         assert_eq!(tenant(), None);
     }
 
     #[tokio::test]
-    async fn a_job_carries_its_blog_and_runs_on_it() {
+    async fn a_job_carries_its_site_and_runs_on_it() {
         assert_eq!(job_tenant(), None);
-        let blog = Uuid::now_v7();
+        let site = Uuid::now_v7();
         let carried = scope(
             Scope {
-                tenant: blog,
+                tenant: site,
                 network_host: false,
             },
             async { job_tenant() },
         )
         .await;
-        assert_eq!(carried, Some(blog));
+        assert_eq!(carried, Some(site));
         let on_network = scope(
             Scope {
                 tenant: DEFAULT_TENANT_ID,
@@ -583,20 +583,20 @@ mod tests {
         )
         .await;
         assert_eq!(on_network, None, "a network host job is network wide");
-        assert_eq!(for_job(carried, async { tenant() }).await, Some(blog));
-        assert!(for_job(carried, async { on_blog_host() }).await);
+        assert_eq!(for_job(carried, async { tenant() }).await, Some(site));
+        assert!(for_job(carried, async { on_site_host() }).await);
         assert_eq!(for_job(None, async { tenant() }).await, None);
     }
 
     #[tokio::test]
-    async fn the_network_host_is_not_a_blog_host() {
+    async fn the_network_host_is_not_a_site_host() {
         scope(
             Scope {
                 tenant: DEFAULT_TENANT_ID,
                 network_host: true,
             },
             async {
-                assert!(!on_blog_host());
+                assert!(!on_site_host());
                 assert!(admits(DEFAULT_TENANT_ID));
                 assert_eq!(
                     sql_filter_shared("tenant_id"),

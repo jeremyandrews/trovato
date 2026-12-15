@@ -1,4 +1,4 @@
-// The demo blogs' comment threads (BG27fa), run by hand against a server
+// The demo sites' comment threads (BG27fa), run by hand against a server
 // seeded with `trovato generate --demo themes` and started with
 // TENANT_RESOLUTION_METHOD=host: `npx playwright test -c bg27fa`.
 // DEMO_PORT is the server's port (default 3000); every <name>.demo.test

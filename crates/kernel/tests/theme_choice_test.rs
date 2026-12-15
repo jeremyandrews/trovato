@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Themes part (b): each blog's own theme in one process, no default tenant
+//! Themes part (b): each site's own theme in one process, no default tenant
 //! fallback, `base` inheritance served end to end, and the theme key write
 //! path (`docs/design/themes.md`, "Settings schema (part (b))" and
 //! "Inheritance (part (b))").
@@ -68,7 +68,7 @@ fn app() -> &'static TestApp {
 }
 
 /// Take the file's lock, and when the test ends delete every theme row it
-/// may have written (the default tenant's and the blogs'), reload the map,
+/// may have written (the default tenant's and the sites'), reload the map,
 /// and let any late generation bump land while the lock is still held.
 async fn take_turn(app: &'static TestApp) {
     common::hold_until_cleanup(THEMES.lock().await);
@@ -105,9 +105,9 @@ async fn wait_for_route(app: &TestApp, hostname: &str, tenant: uuid::Uuid) {
     }
 }
 
-/// A blog through the production service, routed; removed with its own
+/// A site through the production service, routed; removed with its own
 /// `site_config` rows when the test ends.
-async fn seed_blog(app: &'static TestApp, label: &str) -> (String, uuid::Uuid) {
+async fn seed_site(app: &'static TestApp, label: &str) -> (String, uuid::Uuid) {
     let suffix = &uuid::Uuid::now_v7().simple().to_string()[16..];
     let machine_name = format!("{label}-{suffix}");
     let owner_name = format!("bg27b-owner-{suffix}");
@@ -122,7 +122,7 @@ async fn seed_blog(app: &'static TestApp, label: &str) -> (String, uuid::Uuid) {
         .fetch_one(&app.db)
         .await
         .unwrap();
-    let created = trovato_kernel::services::tenant_service::create_blog(
+    let created = trovato_kernel::services::tenant_service::create_site(
         &app.db,
         label,
         &machine_name,
@@ -132,7 +132,7 @@ async fn seed_blog(app: &'static TestApp, label: &str) -> (String, uuid::Uuid) {
         None,
     )
     .await
-    .expect("create blog");
+    .expect("create site");
     let tenant = created.tenant.id;
     let db = app.db.clone();
     defer_cleanup(move || async move {
@@ -177,22 +177,22 @@ async fn page(app: &TestApp, host: &str, path: &str) -> (StatusCode, String) {
     )
 }
 
-/// Two blogs on two hosts render their own themes in the same process, and
-/// the network host its own: one blog's choice never reaches another, and a
-/// blog with no choice of its own does not get the default tenant's.
+/// Two sites on two hosts render their own themes in the same process, and
+/// the network host its own: one site's choice never reaches another, and a
+/// site with no choice of its own does not get the default tenant's.
 #[test]
-fn two_blogs_on_two_hosts_render_their_own_themes() {
+fn two_sites_on_two_hosts_render_their_own_themes() {
     run_test(async {
         let app = app();
         take_turn(app).await;
-        let (host_a, blog_a) = seed_blog(app, "bg27b-a").await;
-        let (host_b, blog_b) = seed_blog(app, "bg27b-b").await;
-        let (host_c, _) = seed_blog(app, "bg27b-c").await;
+        let (host_a, site_a) = seed_site(app, "bg27b-a").await;
+        let (host_b, site_b) = seed_site(app, "bg27b-b").await;
+        let (host_c, _) = seed_site(app, "bg27b-c").await;
 
-        SiteConfig::set_for_tenant(&app.db, "theme_default", "lakeside".into(), blog_a)
+        SiteConfig::set_for_tenant(&app.db, "theme_default", "lakeside".into(), site_a)
             .await
             .unwrap();
-        SiteConfig::set_for_tenant(&app.db, "theme_default", "harbour".into(), blog_b)
+        SiteConfig::set_for_tenant(&app.db, "theme_default", "harbour".into(), site_b)
             .await
             .unwrap();
         SiteConfig::set(&app.db, "theme_default", "harbour".into())
@@ -202,18 +202,18 @@ fn two_blogs_on_two_hosts_render_their_own_themes() {
 
         let (status, a) = page(app, &host_a, "/user/login").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(a.contains(LAKESIDE_CSS), "blog A draws Lakeside");
+        assert!(a.contains(LAKESIDE_CSS), "site A draws Lakeside");
         assert!(!a.contains(HARBOUR_CSS), "and nothing of Harbour");
 
         let (_, b) = page(app, &host_b, "/user/login").await;
-        assert!(b.contains(HARBOUR_CSS), "blog B draws Harbour");
+        assert!(b.contains(HARBOUR_CSS), "site B draws Harbour");
         assert!(!b.contains(LAKESIDE_CSS), "and nothing of Lakeside");
         // Harbour replaces base.html and has palettes: its template links
-        // the blog's sheet after its own and carries the colour scheme.
+        // the site's sheet after its own and carries the colour scheme.
         let own = b.find(HARBOUR_CSS).unwrap();
         let sheet = b
             .find("href=\"/_theme/")
-            .expect("blog B links its own sheet");
+            .expect("site B links its own sheet");
         assert!(sheet > own, "after Harbour's sheet, so it wins");
         assert!(b.contains("data-scheme-default=\"device\""));
         assert!(b.contains("/static/js/scheme.js"));
@@ -223,7 +223,7 @@ fn two_blogs_on_two_hosts_render_their_own_themes() {
             "Lakeside has no palettes"
         );
 
-        // Blog C stores nothing: the network default, which is unset, so
+        // Site C stores nothing: the network default, which is unset, so
         // stock; never the default tenant's Harbour.
         let (_, c) = page(app, &host_c, "/user/login").await;
         assert!(!c.contains(HARBOUR_CSS), "no default tenant fallback");
@@ -243,10 +243,10 @@ fn two_blogs_on_two_hosts_render_their_own_themes() {
     });
 }
 
-/// A render with no blog in scope (a background task) uses stock, never
+/// A render with no site in scope (a background task) uses stock, never
 /// the default tenant's theme.
 #[test]
-fn a_render_with_no_blog_in_scope_is_stock() {
+fn a_render_with_no_site_in_scope_is_stock() {
     run_test(async {
         let app = app();
         take_turn(app).await;
@@ -350,20 +350,20 @@ fn get_own_for_tenant_never_falls_back_and_never_resolves() {
     run_test(async {
         let app = app();
         take_turn(app).await;
-        let (_, blog) = seed_blog(app, "bg27b-own").await;
+        let (_, site) = seed_site(app, "bg27b-own").await;
         let key = "theme_default";
         SiteConfig::set(&app.db, key, "env:HOME".into())
             .await
             .unwrap();
         assert_eq!(
-            SiteConfig::get_own_for_tenant(&app.db, key, blog)
+            SiteConfig::get_own_for_tenant(&app.db, key, site)
                 .await
                 .unwrap(),
             None,
-            "the blog has no row: none, not the default tenant's"
+            "the site has no row: none, not the default tenant's"
         );
         assert_eq!(
-            SiteConfig::get_for_tenant(&app.db, key, blog)
+            SiteConfig::get_for_tenant(&app.db, key, site)
                 .await
                 .unwrap(),
             Some("env:HOME".into()),
@@ -376,11 +376,11 @@ fn get_own_for_tenant_never_falls_back_and_never_resolves() {
             Some("env:HOME".into()),
             "the default tenant's own value as stored, not resolved"
         );
-        SiteConfig::set_for_tenant(&app.db, key, "literal:x".into(), blog)
+        SiteConfig::set_for_tenant(&app.db, key, "literal:x".into(), site)
             .await
             .unwrap();
         assert_eq!(
-            SiteConfig::get_own_for_tenant(&app.db, key, blog)
+            SiteConfig::get_own_for_tenant(&app.db, key, site)
                 .await
                 .unwrap(),
             Some("literal:x".into())
@@ -388,12 +388,12 @@ fn get_own_for_tenant_never_falls_back_and_never_resolves() {
     });
 }
 
-/// The blog role allowlist: a blog's theme choice and settings, nothing
+/// The site role allowlist: a site's theme choice and settings, nothing
 /// network wide.
 #[test]
-fn the_blog_role_allowlist_holds_only_the_blog_theme_keys() {
+fn the_site_role_allowlist_holds_only_the_site_theme_keys() {
     for key in ["theme_default", "theme_settings.harbour"] {
-        assert!(SiteConfig::blog_role_may_write(key), "{key}");
+        assert!(SiteConfig::site_role_may_write(key), "{key}");
     }
     for key in [
         "themes_extra",
@@ -404,7 +404,7 @@ fn the_blog_role_allowlist_holds_only_the_blog_theme_keys() {
         "theme_settings.",
         "user_registration",
     ] {
-        assert!(!SiteConfig::blog_role_may_write(key), "{key}");
+        assert!(!SiteConfig::site_role_may_write(key), "{key}");
     }
 }
 
@@ -416,33 +416,33 @@ fn theme_writes_are_checked_and_applied() {
         let app = app();
         take_turn(app).await;
         let engine = app.state.theme();
-        let (_, blog) = seed_blog(app, "bg27b-write").await;
+        let (_, site) = seed_site(app, "bg27b-write").await;
         let write = |tenant, writer, key: &'static str, value: serde_json::Value| async move {
             choice::write(&app.db, engine, tenant, writer, key, value).await
         };
 
-        // A blog role writes its own choice; it is applied at once.
-        write(blog, Writer::BlogRole, "theme_default", "harbour".into())
+        // A site role writes its own choice; it is applied at once.
+        write(site, Writer::SiteRole, "theme_default", "harbour".into())
             .await
             .unwrap();
-        assert_eq!(engine.blog_theme(blog).theme, "harbour");
-        assert_eq!(engine.blog_theme(DEFAULT_TENANT_ID).theme, "stock");
+        assert_eq!(engine.site_theme(site).theme, "harbour");
+        assert_eq!(engine.site_theme(DEFAULT_TENANT_ID).theme, "stock");
 
-        // Network only and kernel keys are not a blog role's.
+        // Network only and kernel keys are not a site role's.
         for key in [
             "themes_extra",
             "themes_offered",
             "theme_network_default",
             "theme_css.harbour",
         ] {
-            let e = write(blog, Writer::BlogRole, key, serde_json::json!(["cove"]))
+            let e = write(site, Writer::SiteRole, key, serde_json::json!(["cove"]))
                 .await
                 .unwrap_err();
             assert!(matches!(e, WriteError::NotAllowed(_)), "{key}: {e}");
         }
-        // A network key is never a blog's, whoever writes it.
+        // A network key is never a site's, whoever writes it.
         let e = write(
-            blog,
+            site,
             Writer::NetworkAdmin,
             "themes_offered",
             serde_json::json!(["stock"]),
@@ -452,7 +452,7 @@ fn theme_writes_are_checked_and_applied() {
         assert!(matches!(e, WriteError::NotAllowed(_)), "{e}");
 
         // An extra_only theme is not offered, nor installable network wide.
-        let e = write(blog, Writer::BlogRole, "theme_default", "cove".into())
+        let e = write(site, Writer::SiteRole, "theme_default", "cove".into())
             .await
             .unwrap_err();
         assert!(e.to_string().contains("not offered"), "{e}");
@@ -468,24 +468,24 @@ fn theme_writes_are_checked_and_applied() {
                 .unwrap_err();
             assert!(matches!(e, WriteError::Refused(_)), "{key}: {e}");
         }
-        let e = write(blog, Writer::BlogRole, "theme_default", "nonesuch".into())
+        let e = write(site, Writer::SiteRole, "theme_default", "nonesuch".into())
             .await
             .unwrap_err();
         assert!(e.to_string().contains("not installed"), "{e}");
 
-        // Once in the blog's extras, the blog may choose it.
+        // Once in the site's extras, the site may choose it.
         write(
-            blog,
+            site,
             Writer::NetworkAdmin,
             "themes_extra",
             serde_json::json!(["cove"]),
         )
         .await
         .unwrap();
-        write(blog, Writer::BlogRole, "theme_default", "cove".into())
+        write(site, Writer::SiteRole, "theme_default", "cove".into())
             .await
             .unwrap();
-        assert_eq!(engine.blog_theme(blog).theme, "cove");
+        assert_eq!(engine.site_theme(site).theme, "cove");
 
         // Offering only lakeside: harbour is refused, naming what is offered;
         // a network default outside it is refused.
@@ -497,12 +497,12 @@ fn theme_writes_are_checked_and_applied() {
         )
         .await
         .unwrap();
-        let e = write(blog, Writer::BlogRole, "theme_default", "harbour".into())
+        let e = write(site, Writer::SiteRole, "theme_default", "harbour".into())
             .await
             .unwrap_err();
         assert_eq!(
             e.to_string(),
-            "The theme harbour is not offered to this blog. The themes offered are: lakeside, cove."
+            "The theme harbour is not offered to this site. The themes offered are: lakeside, cove."
         );
         let e = write(
             DEFAULT_TENANT_ID,
@@ -522,16 +522,16 @@ fn theme_writes_are_checked_and_applied() {
         .await
         .unwrap();
         assert_eq!(
-            engine.blog_theme(uuid::Uuid::now_v7()).theme,
+            engine.site_theme(uuid::Uuid::now_v7()).theme,
             "lakeside",
-            "a blog with no choice: the network default"
+            "a site with no choice: the network default"
         );
 
         // Settings: validated, stored resolved, applied; refused when the
-        // theme is not offered to the blog or a value does not validate.
+        // theme is not offered to the site or a value does not validate.
         let stored = write(
-            blog,
-            Writer::BlogRole,
+            site,
+            Writer::SiteRole,
             "theme_settings.cove",
             serde_json::json!({ "scheme": "dark", "post_list": "full" }),
         )
@@ -539,7 +539,7 @@ fn theme_writes_are_checked_and_applied() {
         .unwrap();
         assert_eq!(stored["v"], 1);
         assert_eq!(stored["values"]["palette"], "secca", "cove's default");
-        let settings = engine.blog_theme(blog).settings;
+        let settings = engine.site_theme(site).settings;
         assert_eq!(settings.scheme, Scheme::Dark);
         assert_eq!(settings.post_list, Some(PostList::Full));
         for (key, value) in [
@@ -554,13 +554,13 @@ fn theme_writes_are_checked_and_applied() {
                 serde_json::json!({ "scheme": "dark" }),
             ),
         ] {
-            let e = write(blog, Writer::BlogRole, key, value.clone())
+            let e = write(site, Writer::SiteRole, key, value.clone())
                 .await
                 .unwrap_err();
             assert!(matches!(e, WriteError::Refused(_)), "{key} {value}: {e}");
         }
         assert_eq!(
-            engine.blog_theme(blog).settings.post_list,
+            engine.site_theme(site).settings.post_list,
             Some(PostList::Full),
             "a refused write changes nothing"
         );
@@ -568,17 +568,17 @@ fn theme_writes_are_checked_and_applied() {
 }
 
 /// The read path: a stored value that no longer validates is that field's
-/// default alone; an unknown key is ignored; a blog with no settings has the
+/// default alone; an unknown key is ignored; a site with no settings has the
 /// theme's defaults, never the default tenant's.
 #[test]
-fn stored_settings_are_read_per_field_and_never_another_blogs() {
+fn stored_settings_are_read_per_field_and_never_another_sites() {
     run_test(async {
         let app = app();
         take_turn(app).await;
         let engine = app.state.theme();
-        let (_, blog) = seed_blog(app, "bg27b-read").await;
-        let (_, other) = seed_blog(app, "bg27b-other").await;
-        for tenant in [DEFAULT_TENANT_ID, blog, other] {
+        let (_, site) = seed_site(app, "bg27b-read").await;
+        let (_, other) = seed_site(app, "bg27b-other").await;
+        for tenant in [DEFAULT_TENANT_ID, site, other] {
             SiteConfig::set_for_tenant(&app.db, "theme_default", "harbour".into(), tenant)
                 .await
                 .unwrap();
@@ -596,17 +596,17 @@ fn stored_settings_are_read_per_field_and_never_another_blogs() {
             serde_json::json!({ "v": 1, "values": {
                 "scheme": "dark", "post_list": "grid", "palette": "gone", "mystery": 1
             } }),
-            blog,
+            site,
         )
         .await
         .unwrap();
         registry::load_active(&app.db, engine).await;
 
-        let mine = engine.blog_theme(blog).settings;
+        let mine = engine.site_theme(site).settings;
         assert_eq!(mine.scheme, Scheme::Dark, "the good field is kept");
         assert_eq!(mine.post_list, Some(PostList::Log), "harbour's default");
         assert_eq!(mine.palette.as_deref(), Some("bonaccia"));
-        let theirs = engine.blog_theme(other).settings;
+        let theirs = engine.site_theme(other).settings;
         assert_eq!(theirs.scheme, Scheme::Device, "harbour's defaults");
         assert_eq!(
             theirs.post_list,
@@ -639,7 +639,7 @@ fn a_theme_write_bumps_the_generation_and_other_servers_pick_it_up() {
         let app = app();
         take_turn(app).await;
         let engine = app.state.theme();
-        let (_, blog) = seed_blog(app, "bg27b-bump").await;
+        let (_, site) = seed_site(app, "bg27b-bump").await;
         common::settle_cache_generations().await;
 
         let before = current(app.state.redis(), CacheKind::Themes)
@@ -648,8 +648,8 @@ fn a_theme_write_bumps_the_generation_and_other_servers_pick_it_up() {
         choice::write(
             &app.db,
             engine,
-            blog,
-            Writer::BlogRole,
+            site,
+            Writer::SiteRole,
             "theme_default",
             "lakeside".into(),
         )
@@ -668,14 +668,14 @@ fn a_theme_write_bumps_the_generation_and_other_servers_pick_it_up() {
         sqlx::query(
             "UPDATE site_config SET value = '\"harbour\"' WHERE tenant_id = $1 AND key = 'theme_default'",
         )
-        .bind(blog)
+        .bind(site)
         .execute(&app.db)
         .await
         .unwrap();
-        assert_eq!(engine.blog_theme(blog).theme, "lakeside", "not yet seen");
+        assert_eq!(engine.site_theme(site).theme, "lakeside", "not yet seen");
         bump(CacheKind::Themes);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while engine.blog_theme(blog).theme != "harbour" {
+        while engine.site_theme(site).theme != "harbour" {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the bump did not rebuild this server's theme map within 10 s"
@@ -685,15 +685,15 @@ fn a_theme_write_bumps_the_generation_and_other_servers_pick_it_up() {
     });
 }
 
-/// Wait until `blog` renders with `theme` on this server.
-async fn wait_for_blog_theme(app: &TestApp, blog: uuid::Uuid, theme: &str, what: &str) {
+/// Wait until `site` renders with `theme` on this server.
+async fn wait_for_site_theme(app: &TestApp, site: uuid::Uuid, theme: &str, what: &str) {
     let engine = app.state.theme();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while engine.blog_theme(blog).theme != theme {
+    while engine.site_theme(site).theme != theme {
         assert!(
             std::time::Instant::now() < deadline,
             "{what} did not rebuild the theme map within 10 s: {} is not {theme}",
-            engine.blog_theme(blog).theme
+            engine.site_theme(site).theme
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -708,15 +708,15 @@ fn a_theme_key_written_through_site_config_or_config_storage_rebuilds_the_map() 
         use trovato_kernel::config_storage::ConfigEntity;
         let app = app();
         take_turn(app).await;
-        let (_, chooser) = seed_blog(app, "bg27b-direct").await;
-        let (_, bystander) = seed_blog(app, "bg27b-direct-none").await;
+        let (_, chooser) = seed_site(app, "bg27b-direct").await;
+        let (_, bystander) = seed_site(app, "bg27b-direct-none").await;
         common::settle_cache_generations().await;
-        assert_eq!(app.state.theme().blog_theme(chooser).theme, registry::STOCK);
+        assert_eq!(app.state.theme().site_theme(chooser).theme, registry::STOCK);
 
         SiteConfig::set_for_tenant(&app.db, "theme_default", "harbour".into(), chooser)
             .await
             .unwrap();
-        wait_for_blog_theme(app, chooser, "harbour", "SiteConfig::set_for_tenant").await;
+        wait_for_site_theme(app, chooser, "harbour", "SiteConfig::set_for_tenant").await;
 
         let storage = app.state.config_storage();
         storage
@@ -726,22 +726,22 @@ fn a_theme_key_written_through_site_config_or_config_storage_rebuilds_the_map() 
             })
             .await
             .unwrap();
-        wait_for_blog_theme(app, bystander, "harbour", "a config storage save").await;
+        wait_for_site_theme(app, bystander, "harbour", "a config storage save").await;
 
         storage
             .delete("variable", "theme_network_default")
             .await
             .unwrap();
-        wait_for_blog_theme(app, bystander, registry::STOCK, "a config storage delete").await;
+        wait_for_site_theme(app, bystander, registry::STOCK, "a config storage delete").await;
 
         SiteConfig::set(&app.db, "theme_network_default", "harbour".into())
             .await
             .unwrap();
-        wait_for_blog_theme(app, bystander, "harbour", "SiteConfig::set").await;
+        wait_for_site_theme(app, bystander, "harbour", "SiteConfig::set").await;
         SiteConfig::delete(&app.db, "theme_network_default")
             .await
             .unwrap();
-        wait_for_blog_theme(app, bystander, registry::STOCK, "SiteConfig::delete").await;
+        wait_for_site_theme(app, bystander, registry::STOCK, "SiteConfig::delete").await;
     });
 }
 
@@ -771,7 +771,7 @@ fn saving_the_active_theme_applies_its_saved_settings_at_once() {
         )
         .await
         .unwrap();
-        let site = engine.blog_theme(DEFAULT_TENANT_ID);
+        let site = engine.site_theme(DEFAULT_TENANT_ID);
         assert_eq!(site.theme, "harbour");
         assert_eq!(
             site.settings.post_list,

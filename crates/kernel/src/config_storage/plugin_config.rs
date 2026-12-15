@@ -620,7 +620,7 @@ pub async fn save_row(pool: &PgPool, row: &PluginRow) -> Result<()> {
 
     for key in &shape.unique {
         // A row exported before its table gained `tenant_id` (hosted tenancy
-        // part 3) names no blog; it is inserted with the column's default, the
+        // part 3) names no site; it is inserted with the column's default, the
         // default tenant, so that is the key it collides on.
         let tenant_missing = !row.row.contains_key("tenant_id");
         if !key

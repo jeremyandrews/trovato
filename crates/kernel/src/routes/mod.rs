@@ -11,7 +11,6 @@ pub mod admin_ai_switch;
 pub mod admin_alias;
 pub mod admin_appearance;
 pub mod admin_audit;
-pub mod admin_blog_plugins;
 pub mod admin_config;
 pub mod admin_confirm;
 pub mod admin_content;
@@ -38,6 +37,7 @@ pub mod admin_search_index;
 pub mod admin_search_report;
 pub mod admin_security;
 pub mod admin_shell;
+pub mod admin_site_plugins;
 pub mod admin_stage;
 pub mod admin_stage_publish;
 pub mod admin_taxonomy;
@@ -123,7 +123,7 @@ macro_rules! plugin_gate {
             if state.is_plugin_enabled($plugin) {
                 next.run(req).await
             } else if state.is_network_enabled($plugin) {
-                // Enabled, but not run by this blog (hosted tenancy part
+                // Enabled, but not run by this site (hosted tenancy part
                 // 10): the answer of a path nothing serves, naming no plugin.
                 crate::routes::helpers::render_not_found()
             } else {

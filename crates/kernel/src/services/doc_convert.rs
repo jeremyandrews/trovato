@@ -150,7 +150,7 @@ impl DocConvertService {
     /// or unreadable key.
     pub async fn settings(&self) -> DocConvertSettings {
         let network = self.read_settings(None).await;
-        // A hosted blog may tighten the network's limits, never loosen them.
+        // A hosted site may tighten the network's limits, never loosen them.
         match crate::tenant_scope::job_tenant() {
             Some(tenant) => {
                 let own = self.read_settings(Some(tenant)).await;
@@ -284,7 +284,7 @@ impl DocConvertService {
         }
     }
 
-    /// The tenant owning the source file, so its images belong to the same blog
+    /// The tenant owning the source file, so its images belong to the same site
     /// even when a network wide job (no scope) runs the conversion.
     async fn source_tenant(&self, file_id: Uuid) -> Uuid {
         sqlx::query_scalar("SELECT tenant_id FROM file_managed WHERE id = $1")

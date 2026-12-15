@@ -12,7 +12,7 @@
 // it at startup (`register_joinable_table`), so this site's joinable tables
 // are the built in ones. `file_managed` stands in for the follow table: the
 // script gives twelve of the site's authors one uploaded file each (real
-// rows, fixed ids so a rerun changes nothing), and the feed lists the blog
+// rows, fixed ids so a rerun changes nothing), and the feed lists the site
 // posts whose author has uploaded one.
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';

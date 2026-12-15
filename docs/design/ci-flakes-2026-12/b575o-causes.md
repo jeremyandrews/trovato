@@ -5,7 +5,7 @@
 The test asserted that the median time to add a known account stayed within
 three times, plus 50 ms, of the time for an unknown name. The product runs
 the same three statements for both (`add_member` in
-`crates/kernel/src/services/blog_roles.rs`), so no code path differs. A
+`crates/kernel/src/services/site_roles.rs`), so no code path differs. A
 wall clock comparison of two paths that do the same work measures the
 machine, not the product: the failures in `b575o-before.md` went both ways
 (the known name slower in run 7 and 18 of the first series, the unknown one
@@ -22,9 +22,9 @@ Fix: the test counts what the add does, through the statement listener the
 performance tests use. `statements_of_add` (nested in the test, so the flake
 gate selects only this test) returns the normalised text of every statement,
 in order, and the test asserts the known and the unknown list are equal and
-not empty. The known accounts belong to the blog's tenant, so the add
+not empty. The known accounts belong to the site's tenant, so the add
 resolves them and writes their membership rows; the test checks the account
-holds the role after, which an account the blog cannot resolve would not.
+holds the role after, which an account the site cannot resolve would not.
 A control in the same test shows the comparison fails for a path that runs
 different work (an add refused before it looks at any account). What the
 statement comparison cannot see is work outside SQL that depends on the

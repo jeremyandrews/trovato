@@ -829,12 +829,12 @@ async fn add_user_submit(
             if values.notify && !state.account_mail_unavailable() {
                 // After the answer, as every kernel mail is: the request does
                 // not wait on the mail server.
-                // In the blog's front end theme, as before: a spawned task
+                // In the site's front end theme, as before: a spawned task
                 // does not inherit the request's render scope.
                 tokio::spawn(crate::tenant_scope::within(
                     crate::tenant_scope::current(),
                     crate::theme::in_render_scope(
-                        crate::theme::current_blog_scope(),
+                        crate::theme::current_site_scope(),
                         send_welcome_mail(state.clone(), user.clone()),
                     ),
                 ));

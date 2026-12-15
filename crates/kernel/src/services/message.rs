@@ -47,8 +47,8 @@ use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher, 
 const CLAIM_LEASE_SECS: i64 = 300;
 /// Seconds between polls when nothing wakes the worker.
 const POLL_SECS: u64 = 2;
-/// The message claim of a `host` mode install draining every blog, in turns
-/// across blogs (`$1` resource, `$2` blogs to visit, `$3` rows per blog, `$4`
+/// The message claim of a `host` mode install draining every site, in turns
+/// across sites (`$1` resource, `$2` sites to visit, `$3` rows per site, `$4`
 /// rows in all, `$5` lease seconds, `$6` this worker). Public so a test and
 /// the benchmark run exactly this statement.
 pub const MESSAGE_CLAIM_FAIR_SQL: &str = crate::fair_claim!(
@@ -391,7 +391,7 @@ pub enum MessageError {
     /// The body is empty, too long, or has a control character.
     #[error("{0}")]
     InvalidBody(String),
-    /// The blog's daily cap is reached.
+    /// The site's daily cap is reached.
     #[error("the daily message limit ({0}) is reached for this site; try again tomorrow")]
     DailyLimit(i64),
     /// The recipient's hourly cap is reached.
@@ -476,7 +476,7 @@ impl MessageService {
     /// `plugin:<machine name>`) and is kept on the row.
     ///
     /// Every check runs before anything is written, and the two caps are counted
-    /// and the row inserted under one lock per blog, so concurrent callers
+    /// and the row inserted under one lock per site, so concurrent callers
     /// cannot get past a cap together.
     ///
     /// # Errors
@@ -497,7 +497,7 @@ impl MessageService {
         let storage = |e: sqlx::Error| MessageError::Storage(e.to_string());
 
         let mut tx = self.pool.begin().await.map_err(storage)?;
-        // One queue write per blog at a time, until commit; with both caps
+        // One queue write per site at a time, until commit; with both caps
         // off there is nothing to serialise.
         if self.config.daily_limit > 0 || self.config.recipient_hourly_limit > 0 {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -765,10 +765,10 @@ impl MessageWorker {
         Ok(rows)
     }
 
-    /// [`Self::claim`] for a `host` mode install draining every blog: blogs
-    /// with due messages take turns, at most [`crate::background_fair::blog_cap`]
+    /// [`Self::claim`] for a `host` mode install draining every site: sites
+    /// with due messages take turns, at most [`crate::background_fair::site_cap`]
     /// rows of one while another has some, and a second claim fills what the
-    /// blogs visited could not.
+    /// sites visited could not.
     async fn claim_fair(&self) -> Result<Vec<Claimed>> {
         let run = |(ring, cap): (i64, i64), total: usize| {
             sqlx::query_as::<_, Claimed>(MESSAGE_CLAIM_FAIR_SQL)

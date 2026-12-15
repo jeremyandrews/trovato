@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! The hosting network on one domain: `BASE_DOMAIN` and `NETWORK_HOST` are
-//! both `trovato.site`. The network answers at the apex and each blog at
-//! `<blog>.trovato.site`.
+//! both `trovato.site`. The network answers at the apex and each site at
+//! `<site>.trovato.site`.
 //!
 //! Requires Postgres + Redis. Builds its own app, since it needs host
 //! resolution and its own two settings.
@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{TestApp, defer_cleanup, run_test};
 use trovato_kernel::middleware::TenantResolution;
-use trovato_kernel::services::tenant_service::{add_domain, create_blog};
+use trovato_kernel::services::tenant_service::{add_domain, create_site};
 
 const ONE_DOMAIN: &str = "trovato.site";
 
@@ -58,9 +58,9 @@ async fn wait_for_route(app: &TestApp, hostname: &str, tenant: uuid::Uuid) {
     }
 }
 
-/// Create the blog `machine_name` under the one domain, with cleanup registered.
-async fn seed_blog(app: &TestApp, machine_name: &str) -> (String, uuid::Uuid) {
-    // A blog left by an aborted earlier run of this test would refuse the
+/// Create the site `machine_name` under the one domain, with cleanup registered.
+async fn seed_site(app: &TestApp, machine_name: &str) -> (String, uuid::Uuid) {
+    // A site left by an aborted earlier run of this test would refuse the
     // name; remove only a tenant whose accounts are all this fixture's own.
     let _ = sqlx::query(
         "DELETE FROM tenant t WHERE t.machine_name = $1
@@ -95,7 +95,7 @@ async fn seed_blog(app: &TestApp, machine_name: &str) -> (String, uuid::Uuid) {
             .execute(&owner_db)
             .await;
     });
-    let created = create_blog(
+    let created = create_site(
         &app.db,
         "Jib notes",
         machine_name,
@@ -105,7 +105,7 @@ async fn seed_blog(app: &TestApp, machine_name: &str) -> (String, uuid::Uuid) {
         None,
     )
     .await
-    .expect("create blog under the one domain");
+    .expect("create site under the one domain");
     let tenant_id = created.tenant.id;
     let db = app.db.clone();
     defer_cleanup(move || async move {
@@ -131,10 +131,10 @@ fn tenant_the_apex_serves_the_network() {
 }
 
 #[test]
-fn tenant_a_blog_lives_at_its_machine_name_under_the_apex() {
+fn tenant_a_site_lives_at_its_machine_name_under_the_apex() {
     run_test(async {
         let app = app();
-        let (hostname, tenant) = seed_blog(app, "jibnotes").await;
+        let (hostname, tenant) = seed_site(app, "jibnotes").await;
         assert_eq!(hostname, "jibnotes.trovato.site");
         wait_for_route(app, &hostname, tenant).await;
         assert_eq!(metrics_status(app, &hostname).await, StatusCode::OK);
@@ -147,10 +147,10 @@ fn tenant_a_blog_lives_at_its_machine_name_under_the_apex() {
 }
 
 #[test]
-fn tenant_a_blog_cannot_take_the_apex_or_the_network_labels() {
+fn tenant_a_site_cannot_take_the_apex_or_the_network_labels() {
     run_test(async {
         let app = app();
-        seed_blog(app, "guarded").await;
+        seed_site(app, "guarded").await;
         for host in ["trovato.site", "www.trovato.site", "admin.trovato.site"] {
             let error = add_domain(&app.db, "guarded", host, Some(ONE_DOMAIN), Some(ONE_DOMAIN))
                 .await
@@ -169,7 +169,7 @@ fn tenant_a_custom_domain_on_or_under_the_one_domain_is_refused() {
         let app = app();
         let owner = uuid::Uuid::nil();
         for domain in ["trovato.site", "other.trovato.site", "a.b.trovato.site"] {
-            let error = create_blog(
+            let error = create_site(
                 &app.db,
                 "C",
                 "one-domain-custom",
@@ -196,11 +196,11 @@ fn tenant_a_custom_domain_on_or_under_the_one_domain_is_refused() {
 }
 
 #[test]
-fn tenant_blog_creation_refuses_the_network_labels() {
+fn tenant_site_creation_refuses_the_network_labels() {
     run_test(async {
         let app = app();
         for label in ["www", "admin"] {
-            let error = create_blog(
+            let error = create_site(
                 &app.db,
                 "Reserved",
                 label,

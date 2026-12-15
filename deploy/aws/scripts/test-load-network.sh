@@ -63,13 +63,13 @@ if run network && grep -q 'item\.0193a5a0.*variable.site_front_page.yml' "$STATE
     ok "the network's config is imported, and nothing else without --trovato-rs"
 else bad "the network's config import"; fi
 
-# 2. The owner is a new blog account: no network user is needed, and the
+# 2. The owner is a new site account: no network user is needed, and the
 # command that sets its password reads it unechoed.
 : >"$STATE/imports"
 if run network --trovato-rs "$WORK/checkout" alice &&
-    grep -q 'user reset-password alice --blog trovato-rs' "$WORK/log" &&
+    grep -q 'user reset-password alice --site trovato-rs' "$WORK/log" &&
     grep -q "read -rs" "$WORK/log" && grep -q 'rollout restart' "$WORK/log"; then
-    ok "the blog owner's password command is printed, with no network user needed"
+    ok "the site owner's password command is printed, with no network user needed"
 else bad "the owner's password command"; fi
 
 # 3. With the owner: import first, then setup with the exec prefix.

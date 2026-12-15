@@ -223,9 +223,9 @@ async fn bump(conn: &mut crate::redis_conn::SharedConnection, key: &str) -> Resu
     Ok(attempts)
 }
 
-/// The form of a username every key is built from. A blog's accounts are its
-/// own, so a name on a blog keeps its failures apart from the same name on
-/// the network or on another blog: the tenant leads the name, except for the
+/// The form of a username every key is built from. A site's accounts are its
+/// own, so a name on a site keeps its failures apart from the same name on
+/// the network or on another site: the tenant leads the name, except for the
 /// default tenant, whose keys are what they always were.
 fn normalize(username: &str) -> String {
     let name = username.trim().to_lowercase();
@@ -313,7 +313,7 @@ mod tenant_tests {
     use crate::tenant_scope::{Scope, scope};
     use uuid::Uuid;
 
-    /// Two blogs' `alice` are two accounts: their failure counters and locks
+    /// Two sites' `alice` are two accounts: their failure counters and locks
     /// are two sets of keys, and the network's keys are what they were.
     #[tokio::test]
     async fn the_same_name_on_two_tenants_has_separate_keys() {

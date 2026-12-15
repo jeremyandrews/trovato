@@ -2,7 +2,7 @@
 // accessibility` CI job"): one theme a run, THEME, against a server seeded by
 // scripts/seed-site.sh and listening on THEME_A11Y_PORT (default 3000). Every
 // <name>.demo.test resolves to this machine. One worker: the palette specs
-// switch the blogs' settings with `trovato theme set` between groups.
+// switch the sites' settings with `trovato theme set` between groups.
 import { defineConfig, devices } from '@playwright/test';
 
 export default defineConfig({

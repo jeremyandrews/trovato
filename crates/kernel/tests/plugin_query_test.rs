@@ -27,7 +27,7 @@ use uuid::Uuid;
 use wasmtime::{Engine, Linker, Module, Store};
 
 /// This file's own content types, so its rows never meet another file's.
-const BLOG: &str = "b80q_blog";
+const SITE: &str = "b80q_site";
 const NEWS: &str = "b80q_news";
 const DOCS: &str = "b80q_docs";
 
@@ -192,7 +192,7 @@ fn editor() -> UserContext {
 }
 
 async fn ensure_types(app: &TestApp) {
-    for machine in [BLOG, NEWS, DOCS] {
+    for machine in [SITE, NEWS, DOCS] {
         sqlx::query(
             "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
              VALUES ($1, $1, 'query seam fixture', true, 'Title', 'core', '{}'::jsonb) \
@@ -390,7 +390,7 @@ fn a_definition_naming_an_undeclared_table_is_refused() {
 fn stage_aware_false_on_content_is_refused() {
     run_test(async {
         let app = shared_app().await;
-        let mut definition = of_type(BLOG);
+        let mut definition = of_type(SITE);
         definition["stage_aware"] = json!(false);
         let answer = run_query(app, visitor(), definition, json!({})).await;
         assert_eq!(answer.code, host_errors::ERR_QUERY_INVALID);
@@ -408,16 +408,16 @@ fn the_seam_hides_an_unpublished_item_from_a_visitor_and_not_an_editor() {
     run_test(async {
         let app = shared_app().await;
         ensure_types(app).await;
-        let draft = seed(app, BLOG, 0, 1_000, LIVE_STAGE_ID, json!({})).await;
-        let published = seed(app, BLOG, 1, 1_001, LIVE_STAGE_ID, json!({})).await;
+        let draft = seed(app, SITE, 0, 1_000, LIVE_STAGE_ID, json!({})).await;
+        let published = seed(app, SITE, 1, 1_001, LIVE_STAGE_ID, json!({})).await;
 
-        let seen = run_query(app, visitor(), of_type(BLOG), json!({}))
+        let seen = run_query(app, visitor(), of_type(SITE), json!({}))
             .await
             .ids();
         assert!(seen.contains(&published.to_string()), "{seen:?}");
         assert!(!seen.contains(&draft.to_string()), "a visitor saw a draft");
 
-        let seen = run_query(app, editor(), of_type(BLOG), json!({}))
+        let seen = run_query(app, editor(), of_type(SITE), json!({}))
             .await
             .ids();
         assert!(seen.contains(&draft.to_string()), "an editor must see it");
@@ -431,8 +431,8 @@ fn query_items_hides_an_unpublished_item_from_a_visitor_and_not_an_editor() {
     run_test(async {
         let app = shared_app().await;
         ensure_types(app).await;
-        let draft = seed(app, BLOG, 0, 1_002, LIVE_STAGE_ID, json!({})).await;
-        let wat = query_items_probe(&json!({"type": BLOG, "limit": 100}).to_string());
+        let draft = seed(app, SITE, 0, 1_002, LIVE_STAGE_ID, json!({})).await;
+        let wat = query_items_probe(&json!({"type": SITE, "limit": 100}).to_string());
 
         let answer = probe(app, &wat, visitor(), policy(&[]), false).await;
         assert!(answer.code >= 0);
@@ -499,14 +499,14 @@ fn a_background_call_needs_item_background_for_content_only() {
     run_test(async {
         let app = shared_app().await;
         ensure_types(app).await;
-        let wat = query_probe(&of_type(BLOG).to_string(), "{}");
+        let wat = query_probe(&of_type(SITE).to_string(), "{}");
         let answer = probe(app, &wat, UserContext::background(), policy(&[]), false).await;
         assert_eq!(answer.code, host_errors::ERR_ITEM_BACKGROUND_DENIED);
 
         let answer = probe(app, &wat, UserContext::background(), policy(&[]), true).await;
         assert!(answer.code > 0, "with item_background: {}", answer.code);
 
-        let item = seed(app, BLOG, 1, 1_007, LIVE_STAGE_ID, json!({})).await;
+        let item = seed(app, SITE, 1, 1_007, LIVE_STAGE_ID, json!({})).await;
         own_table(app, item).await;
         let own = json!({"base_table": OWN_TABLE, "stage_aware": false});
         let answer = probe(
@@ -536,7 +536,7 @@ fn a_plugins_own_table_has_no_item_predicate() {
     run_test(async {
         let app = shared_app().await;
         ensure_types(app).await;
-        let item = seed(app, BLOG, 1, 1_008, LIVE_STAGE_ID, json!({})).await;
+        let item = seed(app, SITE, 1, 1_008, LIVE_STAGE_ID, json!({})).await;
         own_table(app, item).await;
 
         // Stage-aware by default; the seam forces it off for an own table,
@@ -606,10 +606,10 @@ fn each_bound_returns_its_error() {
         let bound = host_errors::ERR_QUERY_BOUND;
         let invalid = host_errors::ERR_QUERY_INVALID;
 
-        let answer = run_query(app, visitor(), of_type(BLOG), json!({"per_page": 101})).await;
+        let answer = run_query(app, visitor(), of_type(SITE), json!({"per_page": 101})).await;
         assert_eq!(answer.code, bound, "per_page");
 
-        let mut filters = of_type(BLOG);
+        let mut filters = of_type(SITE);
         filters["filters"] = json!(
             (0..33)
                 .map(|_| json!({"field": "status", "operator": "equals", "value": 1}))
@@ -621,7 +621,7 @@ fn each_bound_returns_its_error() {
             "filters"
         );
 
-        let mut sorts = of_type(BLOG);
+        let mut sorts = of_type(SITE);
         sorts["sorts"] = json!(
             (0..9)
                 .map(|_| json!({"field": "created", "direction": "asc"}))
@@ -633,7 +633,7 @@ fn each_bound_returns_its_error() {
             "sorts"
         );
 
-        let mut joins = of_type(BLOG);
+        let mut joins = of_type(SITE);
         joins["relationships"] = json!(
             (0..4)
                 .map(
@@ -648,7 +648,7 @@ fn each_bound_returns_its_error() {
             "joins"
         );
 
-        let mut includes = of_type(BLOG);
+        let mut includes = of_type(SITE);
         includes["includes"] = json!({"child": {
             "definition": of_type(NEWS), "parent_field": "id", "child_field": "id"}});
         assert_eq!(
@@ -657,7 +657,7 @@ fn each_bound_returns_its_error() {
             "includes"
         );
 
-        let mut semantic = of_type(BLOG);
+        let mut semantic = of_type(SITE);
         semantic["filters"] = json!([{"field": "title", "operator": "semantic_similarity",
                                       "value": "anything"}]);
         assert_eq!(
@@ -672,7 +672,7 @@ fn each_bound_returns_its_error() {
 // The six statements' reads
 // =============================================================================
 
-/// Statement 1: the newest blog and news posts together, ordered by `created`,
+/// Statement 1: the newest site and news posts together, ordered by `created`,
 /// limited, each with its URL: the alias when there is one, `/item/{id}` when
 /// there is not.
 #[test]
@@ -681,9 +681,9 @@ fn two_types_sorted_by_created_with_a_limit_and_urls() {
         let app = shared_app().await;
         ensure_types(app).await;
         let base = 2_000_000_000 + i64::from(rand_offset());
-        let oldest = seed(app, BLOG, 1, base, LIVE_STAGE_ID, json!({})).await;
+        let oldest = seed(app, SITE, 1, base, LIVE_STAGE_ID, json!({})).await;
         let middle = seed(app, NEWS, 1, base + 1, LIVE_STAGE_ID, json!({})).await;
-        let newest = seed(app, BLOG, 1, base + 2, LIVE_STAGE_ID, json!({})).await;
+        let newest = seed(app, SITE, 1, base + 2, LIVE_STAGE_ID, json!({})).await;
         let draft = seed(app, NEWS, 0, base + 3, LIVE_STAGE_ID, json!({})).await;
         let path = format!("/b80q/{newest}");
         alias(app, newest, &path).await;
@@ -691,7 +691,7 @@ fn two_types_sorted_by_created_with_a_limit_and_urls() {
         let definition = json!({
             "base_table": "item",
             "filters": [
-                {"field": "type", "operator": "in", "value": [BLOG, NEWS]},
+                {"field": "type", "operator": "in", "value": [SITE, NEWS]},
                 {"field": "created", "operator": "greater_or_equal", "value": base},
                 {"field": "status", "operator": "equals", "value": 1}
             ],
@@ -786,7 +786,7 @@ fn a_lookup_by_alias_returns_one_field_of_one_item() {
 // B80.3: grouping and aggregates through the seam
 // =============================================================================
 
-/// An `or` group: blog or news, not docs, among this test's items only.
+/// An `or` group: site or news, not docs, among this test's items only.
 #[test]
 fn an_or_group_returns_either_type() {
     run_test(async {
@@ -794,7 +794,7 @@ fn an_or_group_returns_either_type() {
         ensure_types(app).await;
         let run = Uuid::now_v7().to_string();
         let marker = json!({"run": run});
-        let blog = seed(app, BLOG, 1, 1_020, LIVE_STAGE_ID, marker.clone()).await;
+        let site = seed(app, SITE, 1, 1_020, LIVE_STAGE_ID, marker.clone()).await;
         let news = seed(app, NEWS, 1, 1_021, LIVE_STAGE_ID, marker.clone()).await;
         let docs = seed(app, DOCS, 1, 1_022, LIVE_STAGE_ID, marker).await;
 
@@ -804,7 +804,7 @@ fn an_or_group_returns_either_type() {
             "filter_groups": [{
                 "conjunction": "or",
                 "filters": [
-                    {"field": "type", "operator": "equals", "value": BLOG},
+                    {"field": "type", "operator": "equals", "value": SITE},
                     {"field": "type", "operator": "equals", "value": NEWS}
                 ]
             }],
@@ -813,7 +813,7 @@ fn an_or_group_returns_either_type() {
         let answer = run_query(app, visitor(), definition, json!({})).await;
         assert_eq!(
             answer.ids(),
-            vec![blog.to_string(), news.to_string()],
+            vec![site.to_string(), news.to_string()],
             "{}",
             answer.body
         );
@@ -829,8 +829,8 @@ fn aggregates_on_a_plugins_own_table() {
     run_test(async {
         let app = shared_app().await;
         ensure_types(app).await;
-        let twice = seed(app, BLOG, 1, 1_023, LIVE_STAGE_ID, json!({})).await;
-        let once = seed(app, BLOG, 1, 1_024, LIVE_STAGE_ID, json!({})).await;
+        let twice = seed(app, SITE, 1, 1_023, LIVE_STAGE_ID, json!({})).await;
+        let once = seed(app, SITE, 1, 1_024, LIVE_STAGE_ID, json!({})).await;
         own_table(app, twice).await;
         own_table(app, twice).await;
         own_table(app, once).await;
@@ -883,7 +883,7 @@ fn group_bounds_return_the_bound_error() {
     run_test(async {
         let app = shared_app().await;
         let leaf = json!({"filters": [{"field": "status", "operator": "equals", "value": 1}]});
-        let mut deep = of_type(BLOG);
+        let mut deep = of_type(SITE);
         deep["filter_groups"] = json!([{"groups": [{"groups": [{"groups": [leaf]}]}]}]);
         assert_eq!(
             run_query(app, visitor(), deep, json!({})).await.code,
@@ -891,7 +891,7 @@ fn group_bounds_return_the_bound_error() {
             "nesting"
         );
 
-        let mut many = of_type(BLOG);
+        let mut many = of_type(SITE);
         many["filters"] = json!([{"field": "status", "operator": "equals", "value": 1}]);
         many["filter_groups"] = json!([{
             "conjunction": "or",

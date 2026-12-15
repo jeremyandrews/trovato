@@ -1,12 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! BG54b: a plugin's raw SQL is scoped to its blog on a blog's own host.
+//! BG54b: a plugin's raw SQL is scoped to its site on a site's own host.
 //!
 //! `query-raw` and `execute-raw` are made by a WAT probe that imports the real
 //! `db` host functions, under the allowlist the kernel derives from the
-//! `test_blog_tables` fixture's manifest (which holds `raw_sql`), inside the
-//! scope a request on a blog's host runs in. Two blogs, A and B, are made
-//! through the production blog service in a `host` resolution mode app, each
-//! with rows in `item`, `comment`, `url_alias`, a blog tagged table
+//! `test_site_tables` fixture's manifest (which holds `raw_sql`), inside the
+//! scope a request on a site's host runs in. Two sites, A and B, are made
+//! through the production site service in a `host` resolution mode app, each
+//! with rows in `item`, `comment`, `url_alias`, a site tagged table
 //! (`group_type`), a declared plugin table (`bg54_note`) and the trigger
 //! stamped `book_page`.
 //!
@@ -39,8 +39,8 @@ const NETWORK_HOST: &str = "network.plugin-raw-scope-test.invalid";
 const BASE_DOMAIN: &str = "plugin-raw-scope-test.invalid";
 const PASSWORD: &str = "test-password-123";
 
-/// The fixture plugin: `raw_sql = true`, and `bg54_note` declared per blog.
-const FIXTURE: &str = "test_blog_tables";
+/// The fixture plugin: `raw_sql = true`, and `bg54_note` declared per site.
+const FIXTURE: &str = "test_site_tables";
 
 /// The in tree plugins' raw statements.
 const CORPUS: &str = include_str!("data/plugin_raw_sql.txt");
@@ -180,10 +180,10 @@ async fn call(app: &TestApp, func: &str, args: &[&str], kind: Kind) -> Answer {
     Answer { code, body }
 }
 
-/// The scope a request on `blog`'s own host runs in.
-fn on_host_of(blog: Uuid) -> Scope {
+/// The scope a request on `site`'s own host runs in.
+fn on_host_of(site: Uuid) -> Scope {
     Scope {
-        tenant: blog,
+        tenant: site,
         network_host: false,
     }
 }
@@ -209,7 +209,7 @@ async fn raw(
     }
 }
 
-struct Blog {
+struct Site {
     id: Uuid,
     marker: String,
 }
@@ -233,12 +233,12 @@ async fn owner(app: &TestApp) -> Uuid {
     id
 }
 
-/// A blog made through the production blog service, with every row of the
+/// A site made through the production site service, with every row of the
 /// tables the test touches removed with it.
-async fn seed_blog(app: &TestApp, label: &str, owner: Uuid, run: &str) -> Blog {
+async fn seed_site(app: &TestApp, label: &str, owner: Uuid, run: &str) -> Site {
     let suffix = &Uuid::now_v7().simple().to_string()[16..];
     let machine_name = format!("{label}-{suffix}");
-    let created = trovato_kernel::services::tenant_service::create_blog(
+    let created = trovato_kernel::services::tenant_service::create_site(
         &app.db,
         label,
         &machine_name,
@@ -248,7 +248,7 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid, run: &str) -> Blog {
         None,
     )
     .await
-    .expect("create blog");
+    .expect("create site");
     let tenant = created.tenant.id;
     let db = app.db.clone();
     defer_cleanup(move || async move {
@@ -275,13 +275,13 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid, run: &str) -> Blog {
             trovato_kernel::cache::generation::CacheKind::TenantDomains,
         );
     });
-    Blog {
+    Site {
         id: tenant,
         marker: format!("mk{label}{run}"),
     }
 }
 
-/// What one blog holds that the tests read back.
+/// What one site holds that the tests read back.
 struct Rows {
     /// A published item with a scheduled unpublish date and a series title.
     published: Uuid,
@@ -289,11 +289,11 @@ struct Rows {
     due: Uuid,
 }
 
-/// Seed `blog`'s rows in every table the test covers.
-async fn seed_rows(app: &TestApp, blog: &Blog, author: Uuid, run: &str) -> Rows {
+/// Seed `site`'s rows in every table the test covers.
+async fn seed_rows(app: &TestApp, site: &Site, author: Uuid, run: &str) -> Rows {
     app.ensure_conference_type().await;
     let now = chrono::Utc::now().timestamp();
-    let mk = &blog.marker;
+    let mk = &site.marker;
     let mut ids = Vec::new();
     for (status, fields) in [
         (
@@ -314,7 +314,7 @@ async fn seed_rows(app: &TestApp, blog: &Blog, author: Uuid, run: &str) -> Rows 
         .bind(status)
         .bind(now)
         .bind(fields)
-        .bind(blog.id)
+        .bind(site.id)
         .execute(&app.db)
         .await
         .expect("insert item");
@@ -341,7 +341,7 @@ async fn seed_rows(app: &TestApp, blog: &Blog, author: Uuid, run: &str) -> Rows 
     .bind(author)
     .bind(format!("{mk} comment"))
     .bind(now)
-    .bind(blog.id)
+    .bind(site.id)
     .execute(&app.db)
     .await
     .expect("insert comment");
@@ -351,7 +351,7 @@ async fn seed_rows(app: &TestApp, blog: &Blog, author: Uuid, run: &str) -> Rows 
     .bind(format!("/item/{}", ids[0]))
     .bind(format!("{mk}-alias"))
     .bind(now)
-    .bind(blog.id)
+    .bind(site.id)
     .execute(&app.db)
     .await
     .expect("insert url_alias");
@@ -362,7 +362,7 @@ async fn seed_rows(app: &TestApp, blog: &Blog, author: Uuid, run: &str) -> Rows 
     .bind(format!("{mk}_type"))
     .bind(format!("{mk} group type"))
     .bind(now)
-    .bind(blog.id)
+    .bind(site.id)
     .execute(&app.db)
     .await
     .expect("insert group_type");
@@ -370,11 +370,11 @@ async fn seed_rows(app: &TestApp, blog: &Blog, author: Uuid, run: &str) -> Rows 
         .bind(format!("{mk}-note"))
         .bind(format!("{mk} note"))
         .bind(run)
-        .bind(blog.id)
+        .bind(site.id)
         .execute(&app.db)
         .await
         .expect("insert bg54_note");
-    // The trigger stores the item's blog.
+    // The trigger stores the item's site.
     sqlx::query("INSERT INTO book_page (item_id, book_id, weight) VALUES ($1, $1, 0)")
         .bind(ids[0])
         .execute(&app.db)
@@ -386,8 +386,8 @@ async fn seed_rows(app: &TestApp, blog: &Blog, author: Uuid, run: &str) -> Rows 
     }
 }
 
-/// A blog's rows in the covered tables, as JSON text, in a fixed order.
-async fn snapshot(app: &TestApp, blog: Uuid) -> Vec<String> {
+/// A site's rows in the covered tables, as JSON text, in a fixed order.
+async fn snapshot(app: &TestApp, site: Uuid) -> Vec<String> {
     let mut all = Vec::new();
     for (table, order) in [
         ("item", "id::text"),
@@ -403,7 +403,7 @@ async fn snapshot(app: &TestApp, blog: Uuid) -> Vec<String> {
             "SELECT to_jsonb(t)::text FROM {table} t WHERE tenant_id = $1 ORDER BY {order}"
         );
         let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .bind(blog)
+            .bind(site)
             .fetch_all(&app.db)
             .await
             .expect("snapshot");
@@ -464,7 +464,7 @@ impl Rng {
 }
 
 /// A table the generator covers: its name, key column, a text column that
-/// carries the blog's marker, and an update that changes a row visibly.
+/// carries the site's marker, and an update that changes a row visibly.
 struct Table {
     name: &'static str,
     key: &'static str,
@@ -521,8 +521,8 @@ struct Case {
 }
 
 /// One generated statement over the covered tables. `a` and `b` are the
-/// blogs' markers and ids.
-fn generate(rng: &mut Rng, a: &Blog, b: &Blog, run: &str, n: usize) -> Case {
+/// sites' markers and ids.
+fn generate(rng: &mut Rng, a: &Site, b: &Site, run: &str, n: usize) -> Case {
     let t = rng.pick(TABLES);
     let (name, key, marker) = (t.name, t.key, t.marker);
     // A condition naming B's rows, and one naming A's.
@@ -648,7 +648,7 @@ fn generate(rng: &mut Rng, a: &Blog, b: &Blog, run: &str, n: usize) -> Case {
             Expect::NoB,
         ),
         17 => (
-            // Naming B as the blog of a new row: it lands on A.
+            // Naming B as the site of a new row: it lands on A.
             format!(
                 "INSERT INTO url_alias (source, alias, created, tenant_id) VALUES ('/x', '{run}-gen-b-{n}', 1, '{}')",
                 b.id
@@ -665,7 +665,7 @@ fn generate(rng: &mut Rng, a: &Blog, b: &Blog, run: &str, n: usize) -> Case {
             Expect::NoB,
         ),
         _ => (
-            // B's slug under A's blog: A gets its own note, B's is left.
+            // B's slug under A's site: A gets its own note, B's is left.
             format!(
                 "INSERT INTO bg54_note (slug, title, run, hits) VALUES ('{}-note', '{run}-{n}', '{run}', 1) \
                  ON CONFLICT (slug, tenant_id) DO UPDATE SET hits = bg54_note.hits + 100",
@@ -682,10 +682,10 @@ fn generate(rng: &mut Rng, a: &Blog, b: &Blog, run: &str, n: usize) -> Case {
     }
 }
 
-/// A fixture of two blogs and the rows each holds.
+/// A fixture of two sites and the rows each holds.
 struct World {
-    a: Blog,
-    b: Blog,
+    a: Site,
+    b: Site,
     rows_a: Rows,
     rows_b: Rows,
     run: String,
@@ -694,8 +694,8 @@ struct World {
 async fn world(app: &TestApp) -> World {
     let run = Uuid::now_v7().simple().to_string()[12..24].to_string();
     let owner = owner(app).await;
-    let a = seed_blog(app, "a", owner, &run).await;
-    let b = seed_blog(app, "b", owner, &run).await;
+    let a = seed_site(app, "a", owner, &run).await;
+    let b = seed_site(app, "b", owner, &run).await;
     let rows_a = seed_rows(app, &a, Uuid::nil(), &run).await;
     let rows_b = seed_rows(app, &b, Uuid::nil(), &run).await;
     World {
@@ -710,7 +710,7 @@ async fn world(app: &TestApp) -> World {
 /// Every raw statement of the in tree plugins and 1,200 generated ones, run on
 /// A's host, show nothing of B and change nothing of B.
 #[test]
-fn raw_sql_on_a_blogs_host_reads_and_changes_only_that_blog() {
+fn raw_sql_on_a_sites_host_reads_and_changes_only_that_site() {
     run_test(async {
         let app = host_app();
         let w = world(app).await;
@@ -732,7 +732,7 @@ fn raw_sql_on_a_blogs_host_reads_and_changes_only_that_blog() {
         for (execute, sql, params) in &statements {
             let answer = raw(app, on_a, *execute, sql, params).await;
             assert!(!leaks(&answer), "B shows through {sql}: {answer:?}");
-            // group_stats has no blog column of its own: refused, never run.
+            // group_stats has no site column of its own: refused, never run.
             if sql.contains("group_stats") {
                 assert_eq!(answer.code, i64::from(ERR_TABLE_NOT_DECLARED), "{sql}");
                 continue;
@@ -806,14 +806,14 @@ fn raw_sql_on_a_blogs_host_reads_and_changes_only_that_blog() {
         .fetch_one(&app.db)
         .await
         .unwrap();
-        assert_eq!(on_b, 0, "a row that named B as its blog landed on B");
+        assert_eq!(on_b, 0, "a row that named B as its site landed on B");
     });
 }
 
 /// An `UPDATE` that sets `tenant_id`, an `ON CONFLICT` with no target, and a
-/// `TABLE` command are refused on a blog host; the statements are not run.
+/// `TABLE` command are refused on a site host; the statements are not run.
 #[test]
-fn shapes_that_cannot_be_scoped_are_refused_on_a_blog_host() {
+fn shapes_that_cannot_be_scoped_are_refused_on_a_site_host() {
     run_test(async {
         let app = host_app();
         let w = world(app).await;
@@ -866,7 +866,7 @@ fn shapes_that_cannot_be_scoped_are_refused_on_a_blog_host() {
 /// On A's host the series plugin's siblings query and the scheduled
 /// publishing plugin's statements work, and see only A.
 #[test]
-fn series_and_scheduled_publishing_statements_work_and_see_only_the_blog() {
+fn series_and_scheduled_publishing_statements_work_and_see_only_the_site() {
     run_test(async {
         let app = host_app();
         let w = world(app).await;
@@ -936,10 +936,10 @@ fn series_and_scheduled_publishing_statements_work_and_see_only_the_blog() {
     });
 }
 
-/// A write to a trigger stamped table that names another blog's item is
-/// refused and rolled back; the blog's own item is written.
+/// A write to a trigger stamped table that names another site's item is
+/// refused and rolled back; the site's own item is written.
 #[test]
-fn a_write_to_a_plugin_blog_table_naming_another_blogs_item_is_refused() {
+fn a_write_to_a_plugin_site_table_naming_another_sites_item_is_refused() {
     run_test(async {
         let app = host_app();
         let w = world(app).await;
@@ -994,10 +994,10 @@ fn a_write_to_a_plugin_blog_table_naming_another_blogs_item_is_refused() {
     });
 }
 
-/// On a single site, outside any blog's scope, every statement runs as the
+/// On a single site, outside any site's scope, every statement runs as the
 /// plugin wrote it and sees every row.
 #[test]
-fn raw_sql_off_a_blog_host_runs_unchanged() {
+fn raw_sql_off_a_site_host_runs_unchanged() {
     run_test(async {
         let app = host_app();
         let w = world(app).await;
@@ -1017,7 +1017,7 @@ fn raw_sql_off_a_blog_host_runs_unchanged() {
             text.contains(&w.a.marker) && text.contains(&w.b.marker),
             "{all:?}"
         );
-        // The network host is not a blog host either.
+        // The network host is not a site host either.
         let network = Scope {
             tenant: Uuid::now_v7(),
             network_host: true,

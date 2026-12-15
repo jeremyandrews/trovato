@@ -726,10 +726,10 @@ impl FileService {
             ..file
         };
 
-        // Only this blog's own row counts: an id held by another blog's file
+        // Only this site's own row counts: an id held by another site's file
         // is neither read nor overwritten.
-        // Outside a blog scope (config import) the row is found on whatever
-        // blog holds it, and stays on that blog.
+        // Outside a site scope (config import) the row is found on whatever
+        // site holds it, and stays on that site.
         let found: Option<(String, Uuid)> = sqlx::query_as(AssertSqlSafe(tenant_scoped(
             "SELECT uri, tenant_id FROM file_managed WHERE id = $1 /*TENANT*/",
         )))
@@ -766,7 +766,7 @@ impl FileService {
 
         let now = chrono::Utc::now().timestamp();
         let alt_text = file.alt_text.map(|t| t.trim().to_string());
-        // An id another blog's file holds updates nothing (the tenant guard in
+        // An id another site's file holds updates nothing (the tenant guard in
         // the upsert), which is a refusal, with the new bytes taken back out.
         let written = sqlx::query(
             r#"
@@ -845,7 +845,7 @@ impl FileService {
         // Determine tenant prefix for URI. Default tenant uses no prefix
         // (backward compatible with existing files).
         let tenant_prefix = match tenant_id {
-            // The blog's id, not its name: no lookup per upload, and a blog
+            // The site's id, not its name: no lookup per upload, and a site
             // named like a reserved route (`styles`) cannot capture the path.
             Some(t) if t != crate::models::tenant::DEFAULT_TENANT_ID => {
                 format!("{}/", t.simple())

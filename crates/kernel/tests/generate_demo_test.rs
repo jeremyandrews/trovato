@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! `trovato generate --demo themes` (BG27fa): the five demo blogs every
+//! `trovato generate --demo themes` (BG27fa): the five demo sites every
 //! theme's screenshots and accessibility checks read, written once, into an
 //! empty database only.
 //!
@@ -32,9 +32,9 @@ async fn app(label: &str) -> (ScratchDb, tempfile::TempDir, TestApp) {
     (db, uploads, app)
 }
 
-/// A demo blog's posts, by what each holds.
+/// A demo site's posts, by what each holds.
 #[derive(Debug, PartialEq, Eq)]
-struct Blog {
+struct Site {
     posts: i64,
     authors: i64,
     years: i64,
@@ -46,7 +46,7 @@ struct Blog {
     most_comments: i32,
 }
 
-async fn blog(pool: &sqlx::PgPool, host: &str) -> Blog {
+async fn site(pool: &sqlx::PgPool, host: &str) -> Site {
     let row: (i64, i64, i64, i64, i64, i64, i64, i32, i32) = sqlx::query_as(
         "SELECT count(*), count(DISTINCT i.author_id), \
            count(DISTINCT extract(year FROM to_timestamp(i.created))), \
@@ -65,7 +65,7 @@ async fn blog(pool: &sqlx::PgPool, host: &str) -> Blog {
     .fetch_one(pool)
     .await
     .unwrap_or_else(|e| panic!("{host}: {e}"));
-    Blog {
+    Site {
         posts: row.0,
         authors: row.1,
         years: row.2,
@@ -99,10 +99,10 @@ async fn rows(pool: &sqlx::PgPool) -> Vec<i64> {
     counts
 }
 
-/// On an empty database the demo writes the five blogs with what each is
+/// On an empty database the demo writes the five sites with what each is
 /// for; a second run writes nothing.
 #[test]
-fn the_demo_writes_five_blogs_once() {
+fn the_demo_writes_five_sites_once() {
     run_test(async {
         let (_db, _uploads, app) = app("demo").await;
         let assets = common::project_root().join("assets/demo");
@@ -113,11 +113,11 @@ fn the_demo_writes_five_blogs_once() {
             .expect("the demo on an empty database");
         assert!(!report.already_present);
 
-        let sailing = blog(pool, "sailing.demo.test").await;
+        let sailing = site(pool, "sailing.demo.test").await;
         assert!(sailing.posts >= 12, "{sailing:?}");
         assert!(sailing.with_place_conditions_position >= 12, "{sailing:?}");
 
-        let family = blog(pool, "family.demo.test").await;
+        let family = site(pool, "family.demo.test").await;
         assert!(family.posts > 30, "{family:?}");
         assert_eq!(family.authors, 2, "{family:?}");
         assert!(family.years >= 3, "{family:?}");
@@ -131,7 +131,7 @@ fn the_demo_writes_five_blogs_once() {
         .unwrap();
         assert_eq!(avatars, 2, "both family authors have an avatar");
 
-        let kernel = blog(pool, "kernel.demo.test").await;
+        let kernel = site(pool, "kernel.demo.test").await;
         assert_eq!(kernel.most_comments, 40, "{kernel:?}");
         let bodies = |pattern: &'static str| async move {
             sqlx::query_scalar::<_, i64>(
@@ -152,7 +152,7 @@ fn the_demo_writes_five_blogs_once() {
             "mail three deep"
         );
 
-        let photos = blog(pool, "photos.demo.test").await;
+        let photos = site(pool, "photos.demo.test").await;
         assert_eq!((photos.posts, photos.with_image), (24, 24), "{photos:?}");
         let files: Vec<String> = sqlx::query_scalar(
             "SELECT f.filename FROM item i JOIN tenant_domain d ON d.tenant_id = i.tenant_id \
@@ -173,7 +173,7 @@ fn the_demo_writes_five_blogs_once() {
             "tall, square and wide"
         );
 
-        let magazine = blog(pool, "magazine.demo.test").await;
+        let magazine = site(pool, "magazine.demo.test").await;
         assert_eq!(
             (magazine.authors, magazine.categories, magazine.sticky),
             (3, 4, 1),
@@ -188,7 +188,7 @@ fn the_demo_writes_five_blogs_once() {
         .unwrap();
         assert_eq!(
             misplaced, 0,
-            "each tag's hierarchy row is in the tag's blog"
+            "each tag's hierarchy row is in the tag's site"
         );
 
         for machine in ["sailing", "family", "kernel", "photos", "magazine"] {

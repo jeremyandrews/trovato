@@ -130,8 +130,8 @@ pub async fn enqueue<'e, E: PgExecutor<'e>>(
 /// granting outsiders `view content`, queues them, so the next drain takes
 /// them out of the anonymous index as any other write to them would.
 ///
-/// For a blog's own type (`owner`), only that blog's items: a group of a
-/// type of the same name on another blog is another type.
+/// For a site's own type (`owner`), only that site's items: a group of a
+/// type of the same name on another site is another type.
 pub async fn group_type_items<'e, E: PgExecutor<'e>>(
     executor: E,
     group_type: &str,
@@ -158,8 +158,8 @@ pub async fn group_type_items<'e, E: PgExecutor<'e>>(
 /// Queue every item of `item_type` that the index holds or may hold: those
 /// published on the live stage, and those with a page in the ledger. For a
 /// change to the type's search switches or field weights, which can change
-/// every one of its pages, or take them all out. On a blog host only that
-/// blog's items are queued: another blog may own a type of the same name.
+/// every one of its pages, or take them all out. On a site host only that
+/// site's items are queued: another site may own a type of the same name.
 /// One statement.
 pub async fn enqueue_type<'e, E: PgExecutor<'e>>(
     executor: E,
@@ -180,7 +180,7 @@ pub async fn enqueue_type<'e, E: PgExecutor<'e>>(
     .bind(item_type)
     .bind(LIVE_STAGE_ID)
     .bind(reason)
-    .bind(crate::tenant_scope::blog_host_tenant())
+    .bind(crate::tenant_scope::site_host_tenant())
     .execute(executor)
     .await
     .context("queue a content type for the search index")?;

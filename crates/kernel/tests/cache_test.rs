@@ -778,32 +778,32 @@ async fn reported(
     seen
 }
 
-/// BG62: a bump for one blog tells every server, the writing one included, to
-/// drop that blog's entries of the kind and nothing else: no whole kind, no
-/// other blog.
+/// BG62: a bump for one site tells every server, the writing one included, to
+/// drop that site's entries of the kind and nothing else: no whole kind, no
+/// other site.
 #[test]
-fn a_bump_for_one_blog_reaches_every_server_as_that_blog_only() {
+fn a_bump_for_one_site_reaches_every_server_as_that_site_only() {
     use trovato_kernel::cache::generation::Invalidation;
     let key = format!("cache:gen:test:{}", Uuid::now_v7());
     let stream = format!("{key}:scoped");
     with_own_runtime_then_delete(&[key.as_str(), stream.as_str()], async {
         let (writer, other, mut wrx, mut orx) = two_scoped_servers(&key).await;
-        let (blog_a, blog_b) = (Uuid::now_v7(), Uuid::now_v7());
-        writer.bump_tenant(CacheKind::Items, blog_a);
-        writer.bump_tenant(CacheKind::Items, blog_a);
-        writer.bump_tenant(CacheKind::Permissions, blog_a);
+        let (site_a, site_b) = (Uuid::now_v7(), Uuid::now_v7());
+        writer.bump_tenant(CacheKind::Items, site_a);
+        writer.bump_tenant(CacheKind::Items, site_a);
+        writer.bump_tenant(CacheKind::Permissions, site_a);
         for rx in [&mut wrx, &mut orx] {
             let got = reported(rx).await;
-            assert!(got.contains(&Invalidation::Tenant(CacheKind::Items, blog_a)));
-            assert!(got.contains(&Invalidation::Tenant(CacheKind::Permissions, blog_a)));
+            assert!(got.contains(&Invalidation::Tenant(CacheKind::Items, site_a)));
+            assert!(got.contains(&Invalidation::Tenant(CacheKind::Permissions, site_a)));
             // A repeated bump is one clear within a poll and may be two across
             // polls: no more than that, and nothing else.
             let distinct: std::collections::HashSet<_> = got.iter().copied().collect();
             assert_eq!(distinct.len(), 2, "{got:?}");
             assert!(
                 !got.iter().any(|i| matches!(i, Invalidation::Kind(_))
-                    || i == &Invalidation::Tenant(CacheKind::Items, blog_b)),
-                "only blog A's entries may be dropped: {got:?}"
+                    || i == &Invalidation::Tenant(CacheKind::Items, site_b)),
+                "only site A's entries may be dropped: {got:?}"
             );
         }
         // A bump of the whole kind still reaches both as the whole kind.
@@ -815,10 +815,10 @@ fn a_bump_for_one_blog_reaches_every_server_as_that_blog_only() {
     });
 }
 
-/// A bump for one blog that could not reach Redis is owed and sent once
-/// Redis answers, as a bump of the blog and not of the whole kind.
+/// A bump for one site that could not reach Redis is owed and sent once
+/// Redis answers, as a bump of the site and not of the whole kind.
 #[test]
-fn a_bump_for_one_blog_that_fails_is_owed_and_arrives() {
+fn a_bump_for_one_site_that_fails_is_owed_and_arrives() {
     use trovato_kernel::cache::generation::{Generations, Invalidation};
     let key = format!("cache:gen:test:{}", Uuid::now_v7());
     let stream = format!("{key}:scoped");
@@ -836,11 +836,11 @@ fn a_bump_for_one_blog_that_fails_is_owed_and_arrives() {
                 let _ = tx.send(inv);
             }
         });
-        let blog = Uuid::now_v7();
+        let site = Uuid::now_v7();
         cut.set_down(true).await;
-        writer.bump_tenant(CacheKind::Items, blog);
+        writer.bump_tenant(CacheKind::Items, site);
         let deadline = tokio::time::Instant::now() + CLEAR_DEADLINE;
-        while !writer.owes_tenant(CacheKind::Items, blog) {
+        while !writer.owes_tenant(CacheKind::Items, site) {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "the failed bump was not owed"
@@ -854,15 +854,15 @@ fn a_bump_for_one_blog_that_fails_is_owed_and_arrives() {
         while got.is_empty() && tokio::time::Instant::now() < deadline {
             got = reported(&mut rx).await;
         }
-        assert_eq!(got, [Invalidation::Tenant(CacheKind::Items, blog)]);
-        assert!(!writer.owes_tenant(CacheKind::Items, blog));
+        assert_eq!(got, [Invalidation::Tenant(CacheKind::Items, site)]);
+        assert!(!writer.owes_tenant(CacheKind::Items, site));
     });
 }
 
-/// A stream entry this server cannot read says nothing about which blog
+/// A stream entry this server cannot read says nothing about which site
 /// changed, so it clears every kind, as a Redis reset does.
 #[test]
-fn an_unreadable_per_blog_bump_clears_every_kind() {
+fn an_unreadable_per_site_bump_clears_every_kind() {
     use trovato_kernel::cache::generation::Generations;
     let key = format!("cache:gen:test:{}", Uuid::now_v7());
     let stream = format!("{key}:scoped");
@@ -897,7 +897,7 @@ fn an_unreadable_per_blog_bump_clears_every_kind() {
 
 /// A stream that lost entries without the hash noticing (the key evicted, or
 /// evicted and made again by a later write) is a shortfall against the count
-/// the writers kept, so every kind is cleared rather than the blogs' entries
+/// the writers kept, so every kind is cleared rather than the sites' entries
 /// the stream no longer names.
 #[test]
 fn a_stream_that_lost_entries_clears_every_kind() {
@@ -912,7 +912,7 @@ fn a_stream_that_lost_entries_clears_every_kind() {
             .await
             .unwrap();
         // What a writer does: an entry and the count, together.
-        let add = |blog: Uuid| {
+        let add = |site: Uuid| {
             let mut pipe = redis::pipe();
             pipe.atomic()
                 .cmd("XADD")
@@ -921,7 +921,7 @@ fn a_stream_that_lost_entries_clears_every_kind() {
                 .arg("k")
                 .arg("items")
                 .arg("t")
-                .arg(blog.to_string())
+                .arg(site.to_string())
                 .ignore()
                 .hincr(&key, "_scoped_seq", 1)
                 .ignore();

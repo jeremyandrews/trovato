@@ -525,7 +525,7 @@ async fn set_parents(
         .await
         .map_err(AppError::internal)?;
     if !found {
-        // Another blog's tag, in `host` mode.
+        // Another site's tag, in `host` mode.
         return Err(AppError::not_found_id("tag", id));
     }
 

@@ -306,12 +306,12 @@ async fn queue_reset_mail(state: &AppState, client_id: String, email: String) {
         return;
     }
 
-    // The mail renders in the request's blog's theme, and is sent for its
-    // blog: a spawned task inherits neither the render nor the blog scope.
+    // The mail renders in the request's site's theme, and is sent for its
+    // site: a spawned task inherits neither the render nor the site scope.
     tokio::spawn(crate::tenant_scope::within(
         crate::tenant_scope::current(),
         crate::theme::in_render_scope(
-            crate::theme::current_blog_scope(),
+            crate::theme::current_site_scope(),
             send_reset_mail(state.clone(), email, client_id),
         ),
     ));

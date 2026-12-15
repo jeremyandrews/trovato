@@ -1777,9 +1777,9 @@ pub fn router() -> Router<AppState> {
         .merge(super::admin_performance::router())
         // Languages (B161)
         .merge(super::admin_language::router())
-        // The network's blogs, on a hosted network's own host (BG4j)
+        // The network's sites, on a hosted network's own host (BG4j)
         .merge(super::admin_network::router())
-        .merge(super::admin_blog_plugins::router())
+        .merge(super::admin_site_plugins::router())
         // Search settings and the search report
         .merge(super::admin_search::router())
         .merge(super::admin_shell::router())

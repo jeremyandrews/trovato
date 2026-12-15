@@ -29,8 +29,8 @@
 //! theme written before still loads unchanged, except that since part (d) a
 //! palette must carry its token sets.
 //!
-//! Which theme each blog uses is stored in `site_config` (`theme_default`
-//! per blog, `theme_admin` for the network; see `theme::choice`), read at
+//! Which theme each site uses is stored in `site_config` (`theme_default`
+//! per site, `theme_admin` for the network; see `theme::choice`), read at
 //! start and kept in the engine; the appearance screen changes the default
 //! tenant's there and on every other server through the `Themes` cache
 //! generation, without a restart.
@@ -67,7 +67,7 @@ pub struct ThemeInfo {
     pub for_line: String,
     /// The theme this one extends: `stock`, or another theme's machine name.
     pub base: String,
-    /// Offered to a blog only through that blog's `themes_extra`.
+    /// Offered to a site only through that site's `themes_extra`.
     pub extra_only: bool,
     /// Why the theme declares a font budget over the default.
     pub font_budget_reason: String,
@@ -422,7 +422,7 @@ fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(The
     (themes, refused)
 }
 
-/// Read every blog's stored theme choice and settings and apply them to
+/// Read every site's stored theme choice and settings and apply them to
 /// `engine` (`theme::choice::build_map`). A missing or unreadable choice, or
 /// a theme that is no longer installed or offered, resolves as
 /// `theme::choice` says, down to the stock theme. `false` when the rows

@@ -2238,7 +2238,7 @@ pub(crate) async fn comment_mail_context(
     Some(CommentMail {
         to,
         site_name,
-        // The item's own blog address (hosted tenancy part 5).
+        // The item's own site address (hosted tenancy part 5).
         action_url: format!("{}/item/{}", state.base_url(), item.id),
         item_title: item.title.clone(),
         item_author_id: item.author_id,

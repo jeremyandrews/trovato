@@ -78,8 +78,8 @@ pub(crate) async fn write_document(
         ),
         (
             "votes",
-            // The user's own votes only. A vote carries no blog column, so a blog scoped
-            // export keeps the votes on targets of that blog.
+            // The user's own votes only. A vote carries no site column, so a site scoped
+            // export keeps the votes on targets of that site.
             "SELECT to_jsonb(entry) FROM (SELECT kind,target_type,target_id,value,reaction,created,changed FROM vote WHERE user_id=$1 AND ($2::uuid IS NULL \
              OR EXISTS (SELECT 1 FROM item i WHERE vote.target_type='item' AND i.id=vote.target_id AND i.tenant_id=$2) \
              OR EXISTS (SELECT 1 FROM comment c WHERE vote.target_type='comment' AND c.id=vote.target_id AND c.tenant_id=$2)) ORDER BY created DESC,id) entry",
@@ -123,7 +123,7 @@ pub struct ArchiveWorker {
     pub mail: Option<Arc<EmailService>>,
     /// Site address used in notifications.
     pub site_url: String,
-    /// Canonical addresses for jobs requested on a hosted blog.
+    /// Canonical addresses for jobs requested on a hosted site.
     pub domains: Arc<crate::middleware::TenantDirectory>,
     /// Maximum bytes per downloadable volume.
     pub part_max: usize,
@@ -156,8 +156,8 @@ impl ArchiveWorker {
         }
         let mut tx = self.pool.begin().await?;
         let hosted = crate::background_fair::hosted();
-        // On a `host` mode install the blogs take turns: the job claimed is
-        // the oldest of the first blog after the one served last, in blog
+        // On a `host` mode install the sites take turns: the job claimed is
+        // the oldest of the first site after the one served last, in site
         // order, wrapping round (BG66b). Otherwise the oldest job.
         let turn: Uuid = if hosted {
             sqlx::query_scalar(

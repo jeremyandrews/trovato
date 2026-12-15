@@ -35,7 +35,7 @@ use wasmtime::{Engine, Linker, Module, Store};
 /// The second content type of the test that owns `term`, so a filter has
 /// something to tell apart. Each test has its own, so one test's cleanup
 /// never removes the type another is still using.
-fn blog_of(term: &str) -> String {
+fn site_of(term: &str) -> String {
     format!("b257b{}", &term[term.len() - 12..])
 }
 
@@ -90,17 +90,17 @@ async fn item(app: &TestApp, item_type: &str, term: &str, suffix: &str, status: 
     id
 }
 
-/// Two pages and three blogs matching `term`, created in this order (page
-/// "b", page "d", blog "a", blog "c", blog "e"); returns (pages, blogs).
+/// Two pages and three sites matching `term`, created in this order (page
+/// "b", page "d", site "a", site "c", site "e"); returns (pages, sites).
 async fn fixture(app: &TestApp, term: &str) -> (Vec<Uuid>, Vec<Uuid>) {
     let mut pages = Vec::new();
-    let mut blogs = Vec::new();
+    let mut sites = Vec::new();
     pages.push(item(app, "page", term, "b", 1).await);
     pages.push(item(app, "page", term, "d", 1).await);
-    blogs.push(item(app, &blog_of(term), term, "a", 1).await);
-    blogs.push(item(app, &blog_of(term), term, "c", 1).await);
-    blogs.push(item(app, &blog_of(term), term, "e", 1).await);
-    (pages, blogs)
+    sites.push(item(app, &site_of(term), term, "a", 1).await);
+    sites.push(item(app, &site_of(term), term, "c", 1).await);
+    sites.push(item(app, &site_of(term), term, "e", 1).await);
+    (pages, sites)
 }
 
 async fn get(app: &TestApp, path: &str, cookies: &str) -> (StatusCode, String) {
@@ -175,21 +175,21 @@ fn backend_type_filter_and_sorts_change_the_answer() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257be");
-        let (pages, blogs) = fixture(app, &term).await;
+        let (pages, sites) = fixture(app, &term).await;
 
         let all = SearchFilter::default();
         assert_eq!(backend(app, &term, &all, 50, 0).await.0, 5);
 
-        let only_blogs = SearchFilter {
-            types: vec![blog_of(&term)],
+        let only_sites = SearchFilter {
+            types: vec![site_of(&term)],
             ..Default::default()
         };
-        let (total, ids) = backend(app, &term, &only_blogs, 50, 0).await;
+        let (total, ids) = backend(app, &term, &only_sites, 50, 0).await;
         assert_eq!(total, 3, "the total counts only the filtered type");
-        assert!(ids.iter().all(|id| blogs.contains(id)));
+        assert!(ids.iter().all(|id| sites.contains(id)));
 
         let both = SearchFilter {
-            types: vec![blog_of(&term), "page".to_string()],
+            types: vec![site_of(&term), "page".to_string()],
             ..Default::default()
         };
         assert_eq!(backend(app, &term, &both, 50, 0).await.0, 5);
@@ -200,17 +200,17 @@ fn backend_type_filter_and_sorts_change_the_answer() {
         };
         let (_, newest) = backend(app, &term, &sorted(SearchSort::Newest), 50, 0).await;
         let (_, oldest) = backend(app, &term, &sorted(SearchSort::Oldest), 50, 0).await;
-        assert_eq!(newest.first(), Some(&blogs[2]), "newest first");
+        assert_eq!(newest.first(), Some(&sites[2]), "newest first");
         assert_eq!(oldest.first(), Some(&pages[0]), "oldest first");
         let mut reversed = oldest.clone();
         reversed.reverse();
         assert_eq!(newest, reversed, "oldest is newest backwards");
 
-        // Title order: a (blog), b (page), c (blog), d (page), e (blog).
+        // Title order: a (site), b (page), c (site), d (page), e (site).
         let (_, by_title) = backend(app, &term, &sorted(SearchSort::Title), 50, 0).await;
         assert_eq!(
             by_title,
-            vec![blogs[0], pages[0], blogs[1], pages[1], blogs[2]]
+            vec![sites[0], pages[0], sites[1], pages[1], sites[2]]
         );
 
         // Paging is stable: the pages of a sort join into the whole order.
@@ -229,24 +229,24 @@ fn backend_id_restriction_narrows_and_empty_matches_nothing() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257ids");
-        let (pages, blogs) = fixture(app, &term).await;
+        let (pages, sites) = fixture(app, &term).await;
 
         let restricted = SearchFilter {
-            item_ids: Some(vec![pages[0], blogs[1], Uuid::now_v7()]),
+            item_ids: Some(vec![pages[0], sites[1], Uuid::now_v7()]),
             ..Default::default()
         };
         let (total, ids) = backend(app, &term, &restricted, 50, 0).await;
         assert_eq!(total, 2, "an id that is no item adds nothing");
-        assert!(ids.contains(&pages[0]) && ids.contains(&blogs[1]));
+        assert!(ids.contains(&pages[0]) && ids.contains(&sites[1]));
 
         let with_type = SearchFilter {
-            types: vec![blog_of(&term)],
-            item_ids: Some(vec![pages[0], blogs[1]]),
+            types: vec![site_of(&term)],
+            item_ids: Some(vec![pages[0], sites[1]]),
             ..Default::default()
         };
         assert_eq!(
             backend(app, &term, &with_type, 50, 0).await,
-            (1, vec![blogs[1]])
+            (1, vec![sites[1]])
         );
 
         let none = SearchFilter {
@@ -264,8 +264,8 @@ fn backend_filter_cannot_widen_access() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257acc");
-        let draft = item(app, &blog_of(&term), &term, "draft", 0).await;
-        let live = item(app, &blog_of(&term), &term, "live", 1).await;
+        let draft = item(app, &site_of(&term), &term, "draft", 0).await;
+        let live = item(app, &site_of(&term), &term, "live", 1).await;
         let visibility = app
             .state
             .items()
@@ -275,7 +275,7 @@ fn backend_filter_cannot_widen_access() {
             )
             .await;
         let filter = SearchFilter {
-            types: vec![blog_of(&term)],
+            types: vec![site_of(&term)],
             item_ids: Some(vec![draft, live]),
             ..Default::default()
         };
@@ -297,19 +297,19 @@ fn backend_type_list_and_offered_types() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257typ");
-        let blog = blog_of(&term);
+        let site = site_of(&term);
         fixture(app, &term).await;
 
         let mut asked: Vec<String> = (0..80).map(|n| format!("nosuchtype{n}")).collect();
         asked.push("page".to_string());
         asked.push("page".to_string());
-        asked.push(blog.clone());
+        asked.push(site.clone());
         let known = app.state.search().known_types(&asked).await.unwrap();
-        assert_eq!(known, vec!["page".to_string(), blog.clone()]);
+        assert_eq!(known, vec!["page".to_string(), site.clone()]);
 
         // A type with only an unpublished item is offered to the one who may
         // see it and not to a visitor who may not.
-        let drafts = format!("{}d", blog_of(&term));
+        let drafts = format!("{}d", site_of(&term));
         let draft_term = unique_term("zqb257drf");
         item(app, &drafts, &draft_term, "mine", 0).await;
         let visitor = app
@@ -346,7 +346,7 @@ fn backend_type_list_and_offered_types() {
             .filterable_types(&term, &admin_visibility)
             .await
             .unwrap();
-        assert_eq!(offered, vec![blog, "page".to_string()]);
+        assert_eq!(offered, vec![site, "page".to_string()]);
         assert!(
             app.state
                 .search()
@@ -367,24 +367,24 @@ fn json_type_and_sort_parameters() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257json");
-        let blog = blog_of(&term);
-        let (pages, blogs) = fixture(app, &term).await;
+        let site = site_of(&term);
+        let (pages, sites) = fixture(app, &term).await;
         let cookies = searcher(app, "b257json").await;
 
         let (total, _) = api(app, &format!("q={term}"), &cookies).await;
         assert_eq!(total, 5);
-        let (total, ids) = api(app, &format!("q={term}&type={blog}"), &cookies).await;
+        let (total, ids) = api(app, &format!("q={term}&type={site}"), &cookies).await;
         assert_eq!(total, 3, "a type filter changes the count");
-        assert!(ids.iter().all(|id| strings(&blogs).contains(id)));
+        assert!(ids.iter().all(|id| strings(&sites).contains(id)));
 
         // Repeated, comma list, and both.
-        let (total, _) = api(app, &format!("q={term}&type={blog}&type=page"), &cookies).await;
+        let (total, _) = api(app, &format!("q={term}&type={site}&type=page"), &cookies).await;
         assert_eq!(total, 5);
-        let (total, _) = api(app, &format!("q={term}&type={blog},page"), &cookies).await;
+        let (total, _) = api(app, &format!("q={term}&type={site},page"), &cookies).await;
         assert_eq!(total, 5);
         let (total, _) = api(
             app,
-            &format!("q={term}&type=page&type={blog},page"),
+            &format!("q={term}&type=page&type={site},page"),
             &cookies,
         )
         .await;
@@ -393,12 +393,12 @@ fn json_type_and_sort_parameters() {
         // An unknown type is ignored, not an error and not an empty page.
         let (total, _) = api(app, &format!("q={term}&type=nosuchtype"), &cookies).await;
         assert_eq!(total, 5);
-        let (total, _) = api(app, &format!("q={term}&type={blog},nosuchtype"), &cookies).await;
+        let (total, _) = api(app, &format!("q={term}&type={site},nosuchtype"), &cookies).await;
         assert_eq!(total, 3);
 
         let (_, newest) = api(app, &format!("q={term}&sort=newest&per_page=50"), &cookies).await;
         let (_, oldest) = api(app, &format!("q={term}&sort=oldest&per_page=50"), &cookies).await;
-        assert_eq!(newest.first(), Some(&blogs[2].to_string()));
+        assert_eq!(newest.first(), Some(&sites[2].to_string()));
         assert_eq!(oldest.first(), Some(&pages[0].to_string()));
         assert_ne!(newest.first(), oldest.first());
 
@@ -421,7 +421,7 @@ fn json_type_and_sort_parameters() {
         }
         assert_eq!(
             walked,
-            strings(&[blogs[0], pages[0], blogs[1], pages[1], blogs[2]])
+            strings(&[sites[0], pages[0], sites[1], pages[1], sites[2]])
         );
     });
 }
@@ -433,13 +433,13 @@ fn html_form_and_pager_keep_parameters() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257html");
-        let blog = blog_of(&term);
+        let site = site_of(&term);
         fixture(app, &term).await;
         let cookies = searcher(app, "b257html").await;
 
         let (status, html) = get(
             app,
-            &format!("/search?q={term}&type={blog}&sort=title&limit=2"),
+            &format!("/search?q={term}&type={site}&sort=title&limit=2"),
             &cookies,
         )
         .await;
@@ -456,7 +456,7 @@ fn html_form_and_pager_keep_parameters() {
             "<input type=\"hidden\" name=\"q\" value=\"{term}\">"
         )));
         // Every checkbox has its label.
-        for name in [blog_of(&term).as_str(), "page"] {
+        for name in [site_of(&term).as_str(), "page"] {
             assert!(
                 html.contains(&format!("id=\"search-type-{name}\"")),
                 "{name} is offered"
@@ -465,7 +465,7 @@ fn html_form_and_pager_keep_parameters() {
         }
         // Current values are kept.
         let blog_box = html
-            .find(&format!("id=\"search-type-{}\"", blog_of(&term)))
+            .find(&format!("id=\"search-type-{}\"", site_of(&term)))
             .unwrap();
         assert!(html[blog_box..blog_box + 120].contains("checked"));
         let page_box = html.find("id=\"search-type-page\"").unwrap();
@@ -477,14 +477,14 @@ fn html_form_and_pager_keep_parameters() {
         // The pager keeps q, type, sort and limit.
         assert!(
             html.contains(&format!(
-                "/search?q={term}&amp;type={blog}&amp;sort=title&amp;limit=2&amp;page=2"
+                "/search?q={term}&amp;type={site}&amp;sort=title&amp;limit=2&amp;page=2"
             )),
             "{html}"
         );
 
         // Editing the query keeps the filter, the sort and the page size: the
         // search box carries them as hidden fields.
-        for (name, value) in [("type", blog.as_str()), ("sort", "title"), ("limit", "2")] {
+        for (name, value) in [("type", site.as_str()), ("sort", "title"), ("limit", "2")] {
             let tag = html
                 .match_indices("<input")
                 .map(|(i, _)| &html[i..i + html[i..].find('>').unwrap()])
@@ -629,7 +629,7 @@ fn host_search_filters_sorts_and_restricts() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257host");
-        let (pages, blogs) = fixture(app, &term).await;
+        let (pages, sites) = fixture(app, &term).await;
         let user = || viewer(&["search content", "access content"]);
 
         let all = search_items(app, &json!({"query": term, "limit": 50}), user(), false).await;
@@ -639,15 +639,15 @@ fn host_search_filters_sorts_and_restricts() {
         assert!(first["type"].is_string());
         assert!(first.get("excerpt").is_some());
 
-        let blogs_only = search_items(
+        let sites_only = search_items(
             app,
-            &json!({"query": term, "types": [blog_of(&term), "nosuchtype"], "sort": "title"}),
+            &json!({"query": term, "types": [site_of(&term), "nosuchtype"], "sort": "title"}),
             user(),
             false,
         )
         .await;
-        assert_eq!(blogs_only.json()["total"], 3);
-        assert_eq!(blogs_only.ids(), strings(&blogs));
+        assert_eq!(sites_only.json()["total"], 3);
+        assert_eq!(sites_only.ids(), strings(&sites));
 
         let newest = search_items(
             app,
@@ -657,18 +657,18 @@ fn host_search_filters_sorts_and_restricts() {
         )
         .await;
         assert_eq!(newest.json()["total"], 5, "the total ignores the page");
-        assert_eq!(newest.ids(), strings(&[blogs[1]]));
+        assert_eq!(newest.ids(), strings(&[sites[1]]));
 
         // A plugin's grouping: only these items.
         let group = search_items(
             app,
-            &json!({"query": term, "item_ids": [pages[1], blogs[0]], "sort": "oldest"}),
+            &json!({"query": term, "item_ids": [pages[1], sites[0]], "sort": "oldest"}),
             user(),
             false,
         )
         .await;
         assert_eq!(group.json()["total"], 2);
-        assert_eq!(group.ids(), strings(&[pages[1], blogs[0]]));
+        assert_eq!(group.ids(), strings(&[pages[1], sites[0]]));
     });
 }
 
@@ -680,8 +680,8 @@ fn host_search_never_shows_what_the_search_page_hides() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257priv");
-        let live = item(app, &blog_of(&term), &term, "live", 1).await;
-        let draft = item(app, &blog_of(&term), &term, "draft", 0).await;
+        let live = item(app, &site_of(&term), &term, "live", 1).await;
+        let draft = item(app, &site_of(&term), &term, "draft", 0).await;
         let user = viewer(&["search content", "access content"]);
 
         let answer = search_items(
@@ -718,7 +718,7 @@ fn host_search_needs_the_search_permissions() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257perm");
-        item(app, &blog_of(&term), &term, "live", 1).await;
+        item(app, &site_of(&term), &term, "live", 1).await;
         for perms in [&[][..], &["search content"][..], &["access content"][..]] {
             let answer = search_items(app, &json!({"query": term}), viewer(perms), false).await;
             assert_eq!(
@@ -788,7 +788,7 @@ fn host_search_background_needs_the_capability() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257bg");
-        item(app, &blog_of(&term), &term, "live", 1).await;
+        item(app, &site_of(&term), &term, "live", 1).await;
         let denied = search_items(
             app,
             &json!({"query": term}),

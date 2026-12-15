@@ -8,7 +8,7 @@ account_id = "000000000000"
 # The networks the admins run kubectl from (README, step 7), each /16 or narrower.
 admin_cidrs = ["192.0.2.10/32"]
 
-# The first site is the project website (ruling 3); the blog network is
+# The first site is the project website (ruling 3); the hosted network is
 # added the same way when it exists (README, Adding a site).
 sites = {
   trovato-rs = {

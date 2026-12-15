@@ -847,7 +847,7 @@ fn group_import_reports_violations_and_keeps_nothing() {
             .expect_err("in use");
         assert!(format!("{err:#}").contains("still in groups"), "{err:#}");
 
-        // A network type's name is not a blog's to take: a run scoped to a blog
+        // A network type's name is not a site's to take: a run scoped to a site
         // refuses a record of that name and leaves the stored type alone.
         let mut loosened = team_type.clone();
         loosened["max_members"] = json!(5);
@@ -859,7 +859,7 @@ fn group_import_reports_violations_and_keeps_nothing() {
             run_import(app, &[loosened], false),
         )
         .await
-        .expect_err("a blog may not write a group type");
+        .expect_err("a site may not write a group type");
         assert!(format!("{err:#}").contains("network type"), "{err:#}");
         let stored: serde_json::Value =
             sqlx::query_scalar("SELECT config FROM group_type WHERE machine_name = $1")

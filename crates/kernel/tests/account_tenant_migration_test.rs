@@ -2,8 +2,8 @@
 //! The migration that gives every account a tenant (BG56), on a fixture.
 //!
 //! A scratch database is migrated to the release before it, filled with an
-//! operator, a network only account, an account on one blog and an account on
-//! two blogs with content on both, then migrated on. The counts and owners
+//! operator, a network only account, an account on one site and an account on
+//! two sites with content on both, then migrated on. The counts and owners
 //! must follow the rule in `UPGRADING.md`, every reference must resolve, and
 //! one query must find no account referenced from another tenant.
 //!
@@ -93,11 +93,11 @@ async fn run(database: &str) {
         "INSERT INTO users (id, name, pass, mail, is_admin) VALUES \
          ('aaaaaaaa-0000-7000-8000-000000000001', 'operator', '', 'op@x.test', TRUE), \
          ('aaaaaaaa-0000-7000-8000-000000000002', 'netonly', '', 'n@x.test', FALSE), \
-         ('aaaaaaaa-0000-7000-8000-000000000003', 'oneblog', 'secret', 'o@x.test', FALSE), \
-         ('aaaaaaaa-0000-7000-8000-000000000004', 'twoblogs', 'secret', 't@x.test', FALSE), \
+         ('aaaaaaaa-0000-7000-8000-000000000003', 'onesite', 'secret', 'o@x.test', FALSE), \
+         ('aaaaaaaa-0000-7000-8000-000000000004', 'twosites', 'secret', 't@x.test', FALSE), \
          ('aaaaaaaa-0000-7000-8000-000000000005', 'both', '', 'b@x.test', FALSE)"
             .to_string(),
-        // The seeded default membership of every account, and the blogs'.
+        // The seeded default membership of every account, and the sites'.
         format!(
             "INSERT INTO user_tenant (user_id, tenant_id) \
              SELECT id, '{NETWORK}' FROM users WHERE id <> '00000000-0000-0000-0000-000000000000' \
@@ -110,8 +110,8 @@ async fn run(database: &str) {
              ('aaaaaaaa-0000-7000-8000-000000000004', '{TWO}'), \
              ('aaaaaaaa-0000-7000-8000-000000000005', '{TWO}')"
         ),
-        // `twoblogs` authors one item on blog one and two on blog two; `both`
-        // authors one on the network and is a member of blog two.
+        // `twosites` authors one item on site one and two on site two; `both`
+        // authors one on the network and is a member of site two.
         format!(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, tenant_id) VALUES \
              ('bbbbbbbb-0000-7000-8000-000000000001', 'page', 'a', 'aaaaaaaa-0000-7000-8000-000000000004', 1, 0, 0, '{ONE}'), \
@@ -154,12 +154,12 @@ async fn run(database: &str) {
     assert_eq!(
         tenant_of("netonly").await,
         vec![net],
-        "an account no blog references is kept"
+        "an account no site references is kept"
     );
     assert_eq!(
-        tenant_of("oneblog").await,
+        tenant_of("onesite").await,
         vec![one],
-        "an account on one blog moves to it"
+        "an account on one site moves to it"
     );
     let mut both = tenant_of("both").await;
     both.sort();
@@ -167,19 +167,19 @@ async fn run(database: &str) {
     expected.sort();
     assert_eq!(
         both, expected,
-        "referenced on the network and on blog two, it stays on the network and blog two gets a copy"
+        "referenced on the network and on site two, it stays on the network and site two gets a copy"
     );
-    let mut split = tenant_of("twoblogs").await;
+    let mut split = tenant_of("twosites").await;
     split.sort();
     assert_eq!(
         split,
         vec![one, two],
-        "an account on two blogs has one copy per blog"
+        "an account on two sites has one copy per site"
     );
 
     // The copy holds no password; the account that kept its id keeps it.
     let kept: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE name = 'twoblogs' AND pass <> ''")
+        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE name = 'twosites' AND pass <> ''")
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -193,8 +193,8 @@ async fn run(database: &str) {
     .unwrap();
     assert_eq!(
         owner_of_c,
-        format!("twoblogs:{TWO}"),
-        "the blog's content names the blog's account"
+        format!("twosites:{TWO}"),
+        "the site's content names the site's account"
     );
 
     // Every reference resolves, and none crosses tenants.
@@ -215,7 +215,7 @@ async fn run(database: &str) {
            WHERE u.tenant_id <> i.tenant_id AND u.id <> '00000000-0000-0000-0000-000000000000' \
          UNION ALL SELECT 'membership', ut.user_id FROM user_tenant ut \
            JOIN users u ON u.id = ut.user_id WHERE u.tenant_id <> ut.tenant_id \
-         UNION ALL SELECT 'blog role', utr.user_id FROM user_tenant_role utr \
+         UNION ALL SELECT 'site role', utr.user_id FROM user_tenant_role utr \
            JOIN users u ON u.id = utr.user_id WHERE u.tenant_id <> utr.tenant_id \
          UNION ALL SELECT 'network role', ur.user_id FROM user_roles ur \
            JOIN users u ON u.id = ur.user_id WHERE u.tenant_id <> '0193a5a0-0001-7000-8000-000000000001'",
@@ -228,8 +228,8 @@ async fn run(database: &str) {
         "an account is referenced from another tenant: {crossing:?}"
     );
 
-    // The per tenant keys: the same name and address on two blogs are fine,
-    // on one blog they are not.
+    // The per tenant keys: the same name and address on two sites are fine,
+    // on one site they are not.
     for tenant in [ONE, TWO] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO users (id, name, pass, mail, tenant_id) \
@@ -237,7 +237,7 @@ async fn run(database: &str) {
         )))
         .execute(&pool)
         .await
-        .expect("alice on each blog");
+        .expect("alice on each site");
     }
     let twice = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO users (id, name, pass, mail, tenant_id) \
@@ -245,6 +245,6 @@ async fn run(database: &str) {
     )))
     .execute(&pool)
     .await;
-    assert!(twice.is_err(), "a name is unique within a blog");
+    assert!(twice.is_err(), "a name is unique within a site");
     pool.close().await;
 }

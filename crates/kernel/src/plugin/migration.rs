@@ -79,13 +79,13 @@ async fn run_plugin_migrations_on(
 
     if pending.is_empty() {
         debug!(plugin = plugin_name, "no pending migrations");
-        // The tables it declares per blog, on every start: a release that
+        // The tables it declares per site, on every start: a release that
         // adds a declaration to a plugin with no new migration still gets
-        // its tables made per blog.
-        if !super::blog_tables::declared(info).is_empty() {
+        // its tables made per site.
+        if !super::site_tables::declared(info).is_empty() {
             let mut tx = conn.begin().await?;
             let changed =
-                super::blog_tables::make_per_blog(&mut tx, plugin_name, info, plugin_dir).await?;
+                super::site_tables::make_per_site(&mut tx, plugin_name, info, plugin_dir).await?;
             tx.commit().await?;
             if changed {
                 crate::host::table_shape::forget_all();
@@ -154,8 +154,8 @@ async fn run_plugin_migrations_on(
     }
 
     // After the plugin's own migrations, in their transaction: the tables it
-    // declares per blog get `tenant_id` and per blog unique keys (BG54a).
-    super::blog_tables::make_per_blog(&mut tx, plugin_name, info, plugin_dir).await?;
+    // declares per site get `tenant_id` and per site unique keys (BG54a).
+    super::site_tables::make_per_site(&mut tx, plugin_name, info, plugin_dir).await?;
 
     tx.commit().await?;
     crate::host::table_shape::forget_all();

@@ -1,6 +1,6 @@
 # The persistent Trovato hosted network install on the Studio (Compose project
 # trovato-hosted). Created by BG33 on 2026-12-11. Never reset, prune or remove
-# it or its volumes: other runs keep their blogs on it. Secrets come from
+# it or its volumes: other runs keep their sites on it. Secrets come from
 # install.env (mode 0600) by interpolation, so every compose command names it:
 #   docker compose -p trovato-hosted --project-directory /Users/jandrews/trovato-hosted \
 #     --env-file /Users/jandrews/trovato-hosted/install.env <command>
