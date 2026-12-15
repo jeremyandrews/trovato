@@ -129,6 +129,8 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 # Parses the RSS and Atom the feed routes emit, so the feed tests check them
 # with a real reader's parser rather than by string matching alone.
 feed-rs = "2"
+# Decompresses the gzip the static route sends, in `static_cache_test`.
+flate2 = "1"
 uuid = { workspace = true }
 # `trovato_test_utils::env` is the workspace's one mechanism for touching the
 # process environment from a test (guard, restore-on-drop, one shared lock).
