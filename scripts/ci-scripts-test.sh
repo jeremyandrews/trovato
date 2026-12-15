@@ -2284,6 +2284,132 @@ if /bin/bash -c '[ "${BASH_VERSINFO[0]}" -lt 4 ]'; then
   expect "bash 3.2: and its \"(\" form passes" 0 "$B32" "$WORK/b32"
 fi
 
+# ── ci-wait-prebuilt.sh (B575y) ──────────────────────────────────────────────
+# The wait for Build tests' artifact, against a fake gh that answers each API
+# path from canned replies (<kind>.<n> for its nth call, else <kind>) and a
+# sleep that returns at once. The two shards that failed (runs 49330675401
+# and 49135439857, docs/design/ci-flakes-2026-12/b575y-cause.md) read the
+# artifact as expired the second Build tests' upload finished.
+
+mkdir -p "$WORK/wait/bin"
+cat > "$WORK/wait/bin/gh" <<'FAKE'
+#!/usr/bin/env bash
+# gh api PATH [--jq FILTER]: the next canned reply for PATH's kind.
+set -u
+[ "$1" = api ] || exit 2
+path=$2
+shift 2
+filter=.
+while [ $# -gt 0 ]; do
+  if [ "$1" = --jq ]; then filter=$2; shift 2; else shift; fi
+done
+case "$path" in
+  (*/artifacts\?name=prebuilt-tests) kind=artifacts ;;
+  (*/attempts/*/jobs*) kind=jobs ;;
+  (*/workflows/ci.yml/runs*) kind=runs ;;
+  (*) kind=run ;;
+esac
+n=$(($(cat "$WAIT_FAKE/$kind.calls" 2> /dev/null || echo 0) + 1))
+echo "$n" > "$WAIT_FAKE/$kind.calls"
+reply="$WAIT_FAKE/$kind.$n"
+[ -e "$reply" ] || reply="$WAIT_FAKE/$kind"
+if [ "$(cat "$reply")" = FAIL ]; then
+  echo "gh: Server Error (HTTP 502)" >&2
+  exit 1
+fi
+jq -r "$filter" < "$reply"
+FAKE
+printf '#!/bin/sh\nexit 0\n' > "$WORK/wait/bin/sleep"
+chmod +x "$WORK/wait/bin/gh" "$WORK/wait/bin/sleep"
+
+NONE='{"total_count":0,"artifacts":[]}'
+READY='{"total_count":1,"artifacts":[{"id":5,"name":"prebuilt-tests","expired":false,"created_at":"2026-12-14T16:16:45Z","updated_at":"2026-12-14T16:16:51Z","expires_at":"2099-12-15T16:16:51Z"}]}'
+PAST='{"total_count":1,"artifacts":[{"id":5,"name":"prebuilt-tests","expired":true,"created_at":"2020-12-14T16:16:45Z","updated_at":"2020-12-14T16:16:51Z","expires_at":"2020-12-15T16:16:51Z"}]}'
+# Counted, not yet listed: the upload's finalize has made the artifact but the
+# list does not show it yet.
+COUNTED='{"total_count":1,"artifacts":[]}'
+# Listed but not finished: expired is set and expires_at not yet.
+UNFINISHED='{"total_count":1,"artifacts":[{"id":5,"name":"prebuilt-tests","expired":true,"created_at":"2026-12-14T16:16:45Z","updated_at":"2026-12-14T16:16:45Z","expires_at":null}]}'
+RUNNING='{"jobs":[{"name":"Build tests","conclusion":null}]}'
+FAILED='{"jobs":[{"name":"Build tests","conclusion":"failure"}]}'
+
+# wait_scenario <name>: a fresh directory of replies; Build tests running.
+wait_scenario() {
+  WAIT_DIR="$WORK/wait/$1"
+  rm -rf "$WAIT_DIR"
+  mkdir -p "$WAIT_DIR"
+  echo "$NONE" > "$WAIT_DIR/artifacts"
+  echo "$RUNNING" > "$WAIT_DIR/jobs"
+  echo '{"run_attempt":1}' > "$WAIT_DIR/run"
+  echo '{"workflow_runs":[{"id":77}]}' > "$WAIT_DIR/runs"
+  : > "$WAIT_DIR/output"
+}
+wait_prebuilt() {
+  env PATH="$WORK/wait/bin:$PATH" WAIT_FAKE="$WAIT_DIR" GITHUB_REPOSITORY=o/r GITHUB_OUTPUT="$WAIT_DIR/output" \
+    "$ROOT/scripts/ci-wait-prebuilt.sh" "$@"
+}
+# says <name> <text>: the last command's output must contain the text.
+says() {
+  if grep -qF -- "$2" "$WORK/out"; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     got:    /' "$WORK/out"; fi
+}
+calls() { cat "$WAIT_DIR/$1.calls" 2> /dev/null || echo 0; }
+
+wait_scenario ready
+echo "$NONE" > "$WAIT_DIR/artifacts.1"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: the artifact once listed and usable ends the wait" 0 wait_prebuilt 7 1
+has "wait: it writes the run id" "$WAIT_DIR/output" "run_id=7"
+
+wait_scenario counted
+echo "$COUNTED" > "$WAIT_DIR/artifacts.1"
+echo "$COUNTED" > "$WAIT_DIR/artifacts.2"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: an artifact counted but not yet listed is waited for, not expired" 0 wait_prebuilt 7 1
+says "wait: and the wait then finds it" "waited"
+
+wait_scenario unfinished
+echo "$UNFINISHED" > "$WAIT_DIR/artifacts.1"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: an artifact listed with no expires_at yet is waited for, not expired" 0 wait_prebuilt 7 1
+
+wait_scenario api-fails
+echo FAIL > "$WAIT_DIR/artifacts.1"
+echo FAIL > "$WAIT_DIR/jobs.1"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: a failed artifacts call is retried on the next poll" 0 wait_prebuilt 7 1
+
+wait_scenario jobs-fail
+echo FAIL > "$WAIT_DIR/jobs.1"
+echo "$NONE" > "$WAIT_DIR/artifacts.4"
+echo "$READY" > "$WAIT_DIR/artifacts.5"
+expect "wait: a failed job list call is retried on the next poll" 0 wait_prebuilt 7 1
+if [ "$(calls jobs)" -ge 1 ]; then pass "wait: the job list was asked"; else fail "wait: the job list was asked"; fi
+
+wait_scenario past
+echo "$PAST" > "$WAIT_DIR/artifacts"
+expect "wait: an artifact past its expires_at fails" 1 wait_prebuilt 7 1
+says "wait: and says it has expired" "::error::Build tests' prebuilt-tests artifact of run 7 has expired"
+
+wait_scenario build-failed
+echo "$FAILED" > "$WAIT_DIR/jobs"
+expect "wait: Build tests ending in failure fails the wait" 1 wait_prebuilt 7 1
+says "wait: and names Build tests' conclusion" "::error::Build tests ended failure in run 7"
+if [ "$(calls artifacts)" -le 3 ]; then pass "wait: at its first job list check"; else fail "wait: at its first job list check ($(calls artifacts) artifact polls)"; fi
+
+wait_scenario sha-no-run
+echo '{"workflow_runs":[]}' > "$WAIT_DIR/runs"
+expect "wait: --sha with no CI run of the commit in 10 minutes fails" 1 wait_prebuilt --sha abc123 pull_request
+says "wait: and says there is no CI run" "::error::no CI run (ci.yml) of abc123 for pull_request after 10 minutes"
+if [ "$(calls runs)" = 30 ]; then pass "wait: after 30 polls"; else fail "wait: after 30 polls ($(calls runs))"; fi
+
+wait_scenario sha
+echo '{"workflow_runs":[]}' > "$WAIT_DIR/runs.1"
+echo FAIL > "$WAIT_DIR/runs.2"
+echo "$COUNTED" > "$WAIT_DIR/artifacts.1"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: --sha finds the run, then its artifact" 0 wait_prebuilt --sha abc123 pull_request
+has "wait: and writes that run's id" "$WAIT_DIR/output" "run_id=77"
+
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS check(s) failed"
