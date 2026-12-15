@@ -39,9 +39,23 @@ expect() {
   if [ "$got" = "$want" ]; then pass "$name"; else fail "$name"; sed 's/^/     /' "$WORK/out"; fi
 }
 
+# expect_status <name> <status> <command...>: the command exits with exactly
+# that status (2 is an error, 1 a hit).
+expect_status() {
+  local name=$1 want=$2; shift 2
+  got=0; "$@" > "$WORK/out" 2>&1 || got=$?
+  if [ "$got" = "$want" ]; then pass "$name"; else fail "$name (exit $got)"; sed 's/^/     /' "$WORK/out"; fi
+}
+
 # expect_out <name> <text>: the last command's output contains the text.
 expect_out() {
   if grep -qF -- "$2" "$WORK/out"; then pass "$1"; else fail "$1"; sed 's/^/     /' "$WORK/out"; fi
+}
+
+# expect_absent <name> <text>: the last command's output lacks the text. It
+# reads that output as it is; running it through expect would truncate it.
+expect_absent() {
+  if grep -qF -- "$2" "$WORK/out"; then fail "$1"; sed 's/^/     /' "$WORK/out"; else pass "$1"; fi
 }
 
 # ── messages ────────────────────────────────────────────────────────────────
@@ -76,10 +90,18 @@ expect "check: the report has one line per hit" 0 test "$(grep -c '^body: ' "$WO
 expect "check: a squash message with three trailers reports three" 1 "$CHECK" check-text message "$FIX/flagged/main-4a7b7124.txt"
 expect "check: and nothing else of it" 0 test "$(grep -c '^message: ' "$WORK/out")" = 3
 
-# Pull request bodies arrive from GitHub with CRLF line ends.
-sed 's/$/\r/' "$FIX/flagged/session-trailer.txt" > "$WORK/crlf.txt"
+# Pull request bodies arrive from GitHub with CRLF line ends. (awk, not
+# sed: BSD sed writes a literal r for \r.)
+crlf() { awk '{ printf "%s\r\n", $0 }' "$1"; }
+crlf "$FIX/flagged/generated-plain.txt" > "$WORK/crlf.txt"
+expect "check: the CRLF fixture has a CR on every line" 0 test "$(tr -cd '\r' < "$WORK/crlf.txt" | wc -c | tr -d ' ')" = "$(wc -l < "$WORK/crlf.txt" | tr -d ' ')"
+# The footer pattern ends in the name, so a CR after it would hide nothing;
+# an anchored pattern at the end of a line is what a CR could defeat.
+printf 'x\n\nModel: Claude Opus 5\n' > "$WORK/anchored.txt"
+crlf "$WORK/anchored.txt" > "$WORK/crlf-anchored.txt"
+expect "check: a CRLF line an end-anchored pattern catches is refused" 1 "$CHECK" check-text body "$WORK/crlf-anchored.txt"
 expect "check: a CRLF body is refused" 1 "$CHECK" check-text body "$WORK/crlf.txt"
-sed 's/$/\r/' "$FIX/clean/human-coauthor.txt" > "$WORK/crlf-clean.txt"
+crlf "$FIX/clean/human-coauthor.txt" > "$WORK/crlf-clean.txt"
 expect "check: a clean CRLF body passes" 0 "$CHECK" check-text body "$WORK/crlf-clean.txt"
 
 # Standard input, for a title or body piped in.
@@ -87,11 +109,33 @@ expect "check: stdin is read when no file is named" 1 sh -c "printf 'x\n\nGenera
 expect "check: an empty text passes" 0 sh -c "printf '' | '$CHECK' check-text body"
 
 # A bad pattern file is an error, not a silent pass.
-printf 'line: (\n' > "$WORK/bad-patterns.txt"
-expect "patterns: a pattern grep refuses fails the check" 1 env ATTRIBUTION_PATTERNS="$WORK/bad-patterns.txt" "$CHECK" check-text message "$FIX/clean/plain.txt"
+printf 'line (\n' > "$WORK/bad-patterns.txt"
+expect_status "patterns: a pattern grep cannot compile is an error" 2 env ATTRIBUTION_PATTERNS="$WORK/bad-patterns.txt" "$CHECK" check-text message "$FIX/clean/plain.txt"
 printf '# nothing here\n' > "$WORK/empty-patterns.txt"
-expect "patterns: a file with no line pattern fails the check" 1 env ATTRIBUTION_PATTERNS="$WORK/empty-patterns.txt" "$CHECK" check-text message "$FIX/clean/plain.txt"
-expect "usage: an unknown mode fails" 1 "$CHECK" frobnicate
+expect_out "patterns: and says which kind" "a line pattern"
+printf 'line: x\n' > "$WORK/kind-patterns.txt"
+expect_status "patterns: an unknown kind is an error" 2 env ATTRIBUTION_PATTERNS="$WORK/kind-patterns.txt" "$CHECK" check-text message "$FIX/clean/plain.txt"
+expect_status "patterns: a file with no line pattern is an error" 2 env ATTRIBUTION_PATTERNS="$WORK/empty-patterns.txt" "$CHECK" check-text message "$FIX/clean/plain.txt"
+expect_status "usage: an unknown mode is an error" 2 "$CHECK" frobnicate
+
+# A grep that fails while scanning (status 2) is an error, never a clean
+# result, and strip leaves the message as it was. The fake grep compiles
+# patterns against /dev/null as the real one does, and fails on anything else.
+mkdir "$WORK/badgrep"
+REAL_GREP=$(command -v grep)
+# shellcheck disable=SC2016 # the fake grep expands its own arguments
+printf '#!/bin/sh\nfor a in "$@"; do last=$a; done\n[ "$last" = /dev/null ] && exec %s "$@"\nexit 2\n' "$REAL_GREP" > "$WORK/badgrep/grep"
+chmod +x "$WORK/badgrep/grep"
+expect_status "grep: a failed scan of a text is an error" 2 env PATH="$WORK/badgrep:$PATH" "$CHECK" check-text message "$FIX/flagged/session-trailer.txt"
+cp "$FIX/flagged/session-trailer.txt" "$WORK/msg"
+expect_status "grep: a failed scan stops strip" 2 env PATH="$WORK/badgrep:$PATH" "$CHECK" strip "$WORK/msg"
+expect "grep: and the message is left as it was" 0 cmp "$FIX/flagged/session-trailer.txt" "$WORK/msg"
+
+# A scissors line does not shelter what follows it: under --cleanup=verbatim
+# git keeps it all.
+printf 'Fix it\n# ------------------------ >8 ------------------------\nClaude-Session: https://claude.ai/code/session_x\n' > "$WORK/msg"
+expect "strip: a line after a scissors line is stripped too" 0 "$CHECK" strip "$WORK/msg"
+expect "strip: and the message passes the check" 0 "$CHECK" check-text message "$WORK/msg"
 
 # ── commit ranges ───────────────────────────────────────────────────────────
 
@@ -127,9 +171,10 @@ expect "range: a range that includes a flagged commit is refused" 1 range "$BASE
 expect_out "range: names the commit with the tool as author" "$BAD_AUTHOR author: Claude <someone@example.com>"
 expect_out "range: names the commit with the vendor's address as committer" "$BAD_COMMITTER committer: A Person <noreply@anthropic.com>"
 expect_out "range: checks merge commits" "$BAD_MERGE message: Claude-Session: https://claude.ai/code/session_x"
-expect "range: names no clean commit" 1 grep -q "$CLEAN_HEAD" "$WORK/out"
-expect "range: never reaches commits before the base" 1 grep -q "$OLD_BAD" "$WORK/out"
-expect "range: an unknown base is an error" 1 range 0123456789012345678901234567890123456789 "$HEAD_SHA"
+expect_absent "range: names no clean commit" "$CLEAN_HEAD"
+expect_absent "range: never reaches commits before the base" "$OLD_BAD"
+expect "range: one line per hit, no more" 0 test "$(wc -l < "$WORK/out" | tr -d ' ')" = 3
+expect_status "range: an unknown base is an error" 2 range 0123456789012345678901234567890123456789 "$HEAD_SHA"
 
 # Identities that only resemble the tool's pass.
 GIT_AUTHOR_NAME='Claude Monet' GIT_AUTHOR_EMAIL=claude@example.fr commit -m "a person named Claude"
@@ -138,6 +183,13 @@ expect "range: a person whose first name is Claude passes" 0 range "$HEAD_SHA" "
 GIT_AUTHOR_NAME='claude[bot]' GIT_AUTHOR_EMAIL=bot@example.com commit -m "the bot"
 BOT=$(g rev-parse HEAD)
 expect "range: the tool's bot identity is refused" 1 range "$PERSON" "$BOT"
+GIT_AUTHOR_NAME='Claude Opus 5 (1M context)' GIT_AUTHOR_EMAIL=model@example.com commit -m "a model as author"
+MODEL_AUTHOR=$(g rev-parse HEAD)
+GIT_COMMITTER_NAME='Claude Sonnet 4' GIT_COMMITTER_EMAIL=model@example.com commit -m "a model as committer"
+MODEL_COMMITTER=$(g rev-parse HEAD)
+expect "range: a model of the tool as author or committer is refused" 1 range "$BOT" "$MODEL_COMMITTER"
+expect_out "range: names the model author" "$MODEL_AUTHOR author: Claude Opus 5 (1M context) <model@example.com>"
+expect_out "range: names the model committer" "$MODEL_COMMITTER committer: Claude Sonnet 4 <model@example.com>"
 
 # ── CI events ───────────────────────────────────────────────────────────────
 
@@ -169,8 +221,8 @@ push_event "$WORK/push-bad.json" "$BASE" "$HEAD_SHA"
 expect "ci: a flagged push fails the audit" 1 ci push "$WORK/push-bad.json"
 push_event "$WORK/push-new.json" 0000000000000000000000000000000000000000 "$BAD_AUTHOR"
 expect "ci: a push with no before checks the pushed commit alone" 1 ci push "$WORK/push-new.json"
-expect "ci: and not its ancestors" 1 grep -q "$OLD_BAD" "$WORK/out"
-expect "ci: another event is an error" 1 ci schedule "$WORK/push-clean.json"
+expect_absent "ci: and not its ancestors" "$OLD_BAD"
+expect_status "ci: another event is an error" 2 ci schedule "$WORK/push-clean.json"
 
 # ── the commit-msg hook ─────────────────────────────────────────────────────
 
@@ -196,6 +248,12 @@ for f in "$FIX"/clean/*.txt; do
   { hg log -1 --format=%B 2>&1 || true; } | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' > "$WORK/logged"
   expect "hook: the commit from clean/$n is unchanged" 0 diff -u "$f" "$WORK/logged"
 done
+# --cleanup=verbatim keeps a scissors line and everything after it.
+printf 'Fix it\n# ------------------------ >8 ------------------------\nClaude-Session: https://claude.ai/code/session_x\n' > "$WORK/scissors.txt"
+expect "hook: a verbatim commit with a scissors line succeeds" 0 hg commit -q --allow-empty --cleanup=verbatim -F "$WORK/scissors.txt"
+hg log -1 --format=%B > "$WORK/logged" 2>&1 || true
+expect "hook: and stores no attribution after the scissors line" 0 "$CHECK" check-text message "$WORK/logged"
+expect "hook: the scissors line itself is kept, verbatim" 0 grep -q '>8' "$WORK/logged"
 
 # ── .claude/settings.json ───────────────────────────────────────────────────
 
@@ -216,8 +274,18 @@ expect "session start: sets core.hooksPath where none is set" 0 env CLAUDE_PROJE
 expect "session start: to .githooks" 0 test "$(git -C "$P" config --get core.hooksPath)" = .githooks
 expect "session start: runs again without harm" 0 env CLAUDE_PROJECT_DIR="$P" sh -c "$START"
 git -C "$P" config core.hooksPath /somewhere/else
-expect "session start: leaves a hooks path someone else set" 0 env CLAUDE_PROJECT_DIR="$P" sh -c "$START"
-expect "session start: untouched" 0 test "$(git -C "$P" config --get core.hooksPath)" = /somewhere/else
+expect "session start: replaces another hooks path in the repository's config" 0 env CLAUDE_PROJECT_DIR="$P" sh -c "$START"
+expect "session start: with .githooks" 0 test "$(git -C "$P" config --get core.hooksPath)" = .githooks
+printf '[core]\n\thooksPath = /global/hooks\n' > "$WORK/global.gitconfig"
+git -C "$P" config --unset core.hooksPath || true
+expect "session start: overrides a global hooks path for this repository" 0 env GIT_CONFIG_GLOBAL="$WORK/global.gitconfig" CLAUDE_PROJECT_DIR="$P" sh -c "$START"
+expect "session start: with .githooks" 0 test "$(git -C "$P" config --local --get core.hooksPath)" = .githooks
+# A hooks path from the environment (a wrapper's, which runs the
+# repository's own hooks after its own) applies to that process tree only;
+# writing the repository's config would reach every worktree that shares it.
+git -C "$P" config --unset core.hooksPath || true
+expect "session start: leaves a hooks path set from the environment" 0 env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/wrapper/hooks CLAUDE_PROJECT_DIR="$P" sh -c "$START"
+expect "session start: and writes no config" 1 git -C "$P" config --local --get core.hooksPath
 
 echo
 if [ "$FAILS" -gt 0 ]; then

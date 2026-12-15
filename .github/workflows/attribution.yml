@@ -41,8 +41,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          # The whole history, so both ends of the range are present.
+          # Every commit, so both ends of the range and their merge base are
+          # present (no depth is known to be enough), but no file contents
+          # beyond the checkout: the check reads commit metadata, and the two
+          # base files below are fetched on demand.
           fetch-depth: 0
+          filter: blob:none
 
       # A pull request is checked with the base branch's script and patterns
       # when the base has them, so a pull request cannot loosen the check

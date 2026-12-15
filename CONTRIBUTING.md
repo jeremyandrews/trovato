@@ -48,8 +48,9 @@ git config core.hooksPath .githooks
 ```
 
 The `commit-msg` hook then deletes attribution lines from your message as you
-commit (the same line turns on the fmt and clippy `pre-commit` hook). Claude
-Code sessions run that line themselves at start, and read
+commit, and refuses the commit if any is left (the same line turns on the fmt
+and clippy `pre-commit` hook). Claude Code sessions run that line themselves at
+start, unless a hooks path is already set in their environment, and read
 `.claude/settings.json`, which turns the tool's own commit and pull request
 attribution off. The Attribution check in CI fails a pull request whose title,
 body or commits carry attribution, or whose commits name the tool as author or
