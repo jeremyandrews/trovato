@@ -286,14 +286,24 @@ BEGIN
     IF NEW.machine_name IS NOT NULL THEN
         RETURN NEW;
     END IF;
-    base := role_machine_name_slug(COALESCE(NEW.local_name, NEW.name));
+    -- A blog's implicit roles are seeded by the function of the release that
+    -- inserted the blog, which may write no machine name: the two are known by
+    -- the built in machine names.
+    base := CASE WHEN NEW.tenant_id IS NOT NULL AND NEW.local_name = 'anonymous user'
+                 THEN 'anonymous'
+                 WHEN NEW.tenant_id IS NOT NULL AND NEW.local_name = 'authenticated user'
+                 THEN 'authenticated'
+                 ELSE role_machine_name_slug(COALESCE(NEW.local_name, NEW.name)) END;
     candidate := base;
     WHILE EXISTS (SELECT 1 FROM roles o
                   WHERE o.machine_name = candidate
                     AND o.tenant_id IS NOT DISTINCT FROM NEW.tenant_id)
           OR (candidate IN ('anonymous', 'authenticated')
               AND NEW.id NOT IN ('00000000-0000-0000-0000-000000000001',
-                                 '00000000-0000-0000-0000-000000000002'))
+                                 '00000000-0000-0000-0000-000000000002')
+              AND (NEW.tenant_id IS NULL OR NEW.local_name IS DISTINCT FROM
+                   (CASE candidate WHEN 'anonymous' THEN 'anonymous user'
+                                   ELSE 'authenticated user' END)))
     LOOP
         n := n + 1;
         candidate := base || '_' || n;

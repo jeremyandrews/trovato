@@ -1525,7 +1525,13 @@ fn a_denying_budget_refuses_the_turn_before_the_provider_is_called() {
         // A one-token limit on the role this user is alone in, so the budget
         // being spent is unambiguously theirs and no sibling test is touched.
         grant(app, user, PERM).await;
-        let role = format!("assistant_role_{user}");
+        // Budgets are keyed by the role's machine name, which `grant` made from
+        // the label `assistant_role_<user>`.
+        let role: String = sqlx::query_scalar("SELECT machine_name FROM roles WHERE name = $1")
+            .bind(format!("assistant_role_{user}"))
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
         SiteConfig::set(
             &app.db,
             "ai_token_budgets",

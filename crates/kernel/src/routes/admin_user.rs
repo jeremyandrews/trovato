@@ -1824,13 +1824,15 @@ async fn list_roles(State(state): State<AppState>, session: Session) -> Response
 /// The machine name on the role form: a field on the add form (left empty, it
 /// is made from the label), and on the edit form text only, because a machine
 /// name is fixed when the role is created.
-fn machine_name_element(editing: bool, machine_name: &str) -> FormElement {
+/// `shown` and `note` are the edit form's two sentences, already translated
+/// (the machine name goes in before the first is looked up).
+fn machine_name_element(editing: bool, machine_name: &str, shown: &str, note: &str) -> FormElement {
     if editing {
-        // A machine name is lowercase letters, digits and underscores only.
+        let escape = super::helpers::html_escape;
         FormElement::markup(format!(
-            "<p><strong>Machine name</strong>: <code>{machine_name}</code><br>\n\
-             <small>Everything that refers to this role (group rules, limits, \
-             budgets, config files) uses this name. It cannot be changed.</small></p>"
+            "<p><strong>{}</strong><br><small>{}</small></p>",
+            escape(shown),
+            escape(note)
         ))
         .weight(1)
     } else {
@@ -1852,6 +1854,7 @@ fn role_form(
     editing: Option<uuid::Uuid>,
     name: &str,
     machine_name: &str,
+    machine_words: (&str, &str),
     cancel: String,
 ) -> crate::form::Form {
     let action = match editing {
@@ -1874,7 +1877,12 @@ fn role_form(
         )
         .element(
             "machine_name",
-            machine_name_element(editing.is_some(), machine_name),
+            machine_name_element(
+                editing.is_some(),
+                machine_name,
+                machine_words.0,
+                machine_words.1,
+            ),
         )
         .element(
             "op",
@@ -1911,6 +1919,21 @@ async fn render_role_form(
         None => None,
     };
     let machine_name = stored.as_deref().unwrap_or(machine_name);
+    // The edit form's two sentences about the fixed machine name.
+    let shown = words(
+        state,
+        Some(actor),
+        "Machine name: {name}",
+        &[("name", machine_name)],
+    )
+    .await;
+    let note = words(
+        state,
+        Some(actor),
+        "Everything that refers to this role (group rules, limits, budgets, config files) uses this name. It cannot be changed.",
+        &[],
+    )
+    .await;
     let path = match editing {
         Some(id) => format!("/admin/people/roles/{id}/edit"),
         None => "/admin/people/roles/add".to_string(),
@@ -1920,7 +1943,7 @@ async fn render_role_form(
         state,
         session,
         actor,
-        role_form(editing, name, machine_name, cancel),
+        role_form(editing, name, machine_name, (&shown, &note), cancel),
         errors,
     )
     .await

@@ -91,10 +91,22 @@ rewrites every stored reference in the table above. It is named
 `UPGRADING.md`.
 
 A network role named like a built in one (`authenticated`, `Authenticated
-User`) is merged into the built in role, its members kept, only when it grants
-nothing the built in role does not already grant. Otherwise merging would hand
-its grants to every signed in user, so it stays a role of its own under a
-suffixed machine name and the migration says so in a notice.
+User`, `Anonymous`) is merged into the built in role only when it grants nothing
+the built in role does not already grant, and, for the anonymous role, nothing
+the authenticated role lacks (its holders are signed in, so they keep what it
+gave through the authenticated role). Members are not copied: every signed in
+account already holds the authenticated role, and the anonymous role's grants
+are never a signed in account's. Otherwise merging would give or take
+permissions, so the role stays a role of its own under a suffixed machine name
+and the migration says so in a notice. A stored reference to a merged role's
+label is rewritten to the built in machine name, and a stored `authenticated`
+key (the budget page's old pseudo role) always means the built in role.
+
+A role inserted without a machine name (a plugin migration, or the previous
+release during a rolling start) gets one from a trigger: its label slugged,
+with a numeric suffix when taken. The trigger also gives a blog's two seeded
+roles the built in machine names, whichever release's seeding function wrote
+them.
 
 Before and after, over seeded users and blogs, every account holds the same
 permissions, which `role_machine_names_migration_test` asserts.
