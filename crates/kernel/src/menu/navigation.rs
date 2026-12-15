@@ -901,11 +901,11 @@ mod tests {
             "a read from before the clear was stored"
         );
 
-        fill_config_menus(&cache, &lock, key.clone(), || async {
+        let refilled = fill_config_menus(&cache, &lock, key.clone(), || async {
             Ok(ConfigMenus::default())
         })
-        .await
-        .expect("a load with no clear in flight");
+        .await;
+        assert!(refilled.is_ok(), "a load with no clear in flight");
         assert!(cache.get(&key).is_some());
     }
 
