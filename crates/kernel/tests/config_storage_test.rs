@@ -667,7 +667,7 @@ fn config_export_carries_tag_slug() {
             .expect("failed to save category");
 
         let tag_id = Uuid::now_v7();
-        let slug = format!("slug-{}", &tag_id.simple().to_string()[..8]);
+        let slug = format!("slug-{}", tag_id.simple());
         let now = chrono::Utc::now().timestamp();
 
         app.config_storage()

@@ -80,7 +80,9 @@ struct Tags {
 async fn ensure_category(app: &TestApp, id: &str, label: &str) {
     let categories = app.state.categories();
     if categories.get_category(id).await.unwrap().is_none() {
-        categories
+        // The other copy of this binary may seed it between the check and the
+        // insert; the category is there to find then.
+        let created = categories
             .create_category(CreateCategory {
                 id: id.to_string(),
                 label: label.to_string(),
@@ -88,8 +90,13 @@ async fn ensure_category(app: &TestApp, id: &str, label: &str) {
                 hierarchy: Some(1),
                 weight: None,
             })
-            .await
-            .expect("create category");
+            .await;
+        if let Err(error) = created {
+            assert!(
+                categories.get_category(id).await.unwrap().is_some(),
+                "create category: {error:#}"
+            );
+        }
     }
 }
 
@@ -106,7 +113,10 @@ async fn ensure_tag(
     {
         return tag.id;
     }
-    app.state
+    // The other copy of this binary seeds the same tag: when its insert won,
+    // ours hits the unique slug and the tag is there to find.
+    let created = app
+        .state
         .categories()
         .create_tag(CreateTag {
             category_id: category.to_string(),
@@ -116,9 +126,15 @@ async fn ensure_tag(
             weight: None,
             parent_ids: parent.map(|p| vec![p]),
         })
-        .await
-        .expect("create tag")
-        .id
+        .await;
+    match created {
+        Ok(tag) => tag.id,
+        Err(error) => trovato_kernel::models::Tag::find_by_slug(&app.db, category, slug)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("create tag: {error:#}"))
+            .id,
+    }
 }
 
 /// Seed the categories, tags, probe type and the gather route that gives a
