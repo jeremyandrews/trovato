@@ -16,6 +16,9 @@
 //! breaking a rule refuses its theme with the palette, the mode, the rule and
 //! the numbers.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
+
 use serde::{Deserialize, Serialize};
 
 use super::accent;
@@ -40,6 +43,17 @@ pub const CODE_HUES: [f64; 4] = [145.0, 300.0, 230.0, 75.0];
 /// The steps a code token search moves in: [`Oklch::DECIMALS`] places, so
 /// what is checked is what a sheet writes.
 const CODE_STEPS: i32 = 10_000;
+
+/// What [`Tokens::code_lightness_chroma`] found, by the grounds it read. A
+/// palette's grounds never change and the search is most of what compiling
+/// its sheet costs, so each is searched once; cleared whole at
+/// [`CODE_FOUND_LIMIT`].
+static CODE_FOUND: LazyLock<Mutex<HashMap<Vec<u64>, (f64, f64)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// How many sets of grounds [`CODE_FOUND`] holds at most: more than every
+/// shipped palette's two modes.
+const CODE_FOUND_LIMIT: usize = 256;
 
 /// A colour scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +148,31 @@ impl Tokens {
     /// every surface, and the chroma they share there: `CODE_CHROMA`, or
     /// less where one of the hues would leave the gamut.
     pub fn code_lightness_chroma(&self) -> (f64, f64) {
+        // What the search reads: the surfaces, and which side of
+        // `--surface-code` the text is on.
+        let grounds: Vec<u64> = self
+            .surfaces()
+            .iter()
+            .flat_map(|c| [c.l, c.c, c.h])
+            .chain([self.text.l])
+            .map(f64::to_bits)
+            .collect();
+        // A poisoned lock only means another thread panicked holding it; the
+        // map is still a valid cache.
+        let found = || CODE_FOUND.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&hit) = found().get(&grounds) {
+            return hit;
+        }
+        let searched = self.search_code_lightness_chroma();
+        let mut cache = found();
+        if cache.len() >= CODE_FOUND_LIMIT {
+            cache.clear();
+        }
+        cache.insert(grounds, searched);
+        searched
+    }
+
+    fn search_code_lightness_chroma(&self) -> (f64, f64) {
         let steps = f64::from(CODE_STEPS);
         let at = |k: i32| {
             let l = f64::from(k) / steps;

@@ -403,13 +403,14 @@ impl AppState {
         Self::start(config, true).await
     }
 
-    /// The application state a command that only reads needs, the plugins
-    /// loaded as `serve` loads them, without the writes a starting server
-    /// makes for itself: no migrations, no catalogue row for a newly found
-    /// plugin, no pending `tap_install` claimed (a command that exits would
-    /// leave a claimed hook unrun) and no permission registry stored. What
-    /// `trovato plugin list` and `trovato blog plugin enable` read the
-    /// plugins' routes from.
+    /// The application state a command that does not serve needs, the
+    /// plugins and themes loaded as `serve` loads them, without the writes a
+    /// starting server makes for itself: no migrations, no catalogue row for
+    /// a newly found plugin, no pending `tap_install` claimed (a command that
+    /// exits would leave a claimed hook unrun) and no permission registry
+    /// stored. What `trovato plugin list` and `trovato blog plugin enable`
+    /// read the plugins' routes from, and what `trovato theme set` writes
+    /// through.
     pub async fn for_inspection(config: &Config) -> Result<Self> {
         Self::start(config, false).await
     }
@@ -1485,6 +1486,7 @@ impl AppState {
         // anonymous visitor who downloads it. The one `ItemService`, not a
         // second one: a second would carry its own field-access cache.
         cron.set_item_service(items.clone());
+        cron.set_group_service(groups.clone());
         // And the gather service, so `query` from `tap_cron` and
         // `tap_queue_worker` runs on the same one request dispatch binds above.
         cron.set_gather_service(gather.clone());

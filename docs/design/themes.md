@@ -382,6 +382,7 @@ base = "stock"                                  # see Inheritance
 extra_only = false                              # true: offered only through a blog's themes_extra
 font_budget_kb = 120                            # at most 250, with a reason when over 120
 font_budget_reason = ""
+# titles_per_page = 30                         # a `titles` front page lists this many, 1 to 50; 10 when left out
 
 [options]
 sidebar = ["none", "right"]
@@ -2982,6 +2983,129 @@ kernel stores no image width or height for a file, and no user avatar.
   Colour contrast is checked on the comment text at 1440 and 390 apart from
   stock's comment date and link colours, which fail 4.5:1 as on `main` and
   are part (d)'s.
+
+## Part (f), second third: what this run built
+
+**Facts rechecked on `origin/main` at `0eb7b273` (2026-12-14).** As the task
+stated: no `themes/` directory, `THEMES_DIR` defaulting to `./themes`, a
+`Dockerfile` copying `static/` only, `post_list` drawn by
+`display/post_list.rs` with no structural class on `<body>`, and no theme
+command. Two differ. The front page listed the 10 newest promoted posts
+whatever the list style, so Foglio's year headings showed one year. A
+theme may now ask for more with `titles_per_page` in `theme.toml` (at most
+50, inherited by a child), used only when the blog's list is `titles`;
+Foglio asks for 30, and every theme that does not ask keeps 10, so a
+third party theme offering `titles` lists what it did. Still no pager. And the
+demo has no category page: no gather maps its categories to pages, and
+`/blog` is the network's alone, so the job checks no category page yet.
+
+- **Foglio,** `themes/foglio/`: `theme.toml` and `static/css/foglio.css`,
+  no template of its own (no page needed markup the kernel does not draw).
+  One column at `--measure`, headings and body in `--font-heading` and
+  `--font-body` (the system serif by default), meta in the system sans, no
+  rules, cards, shadows or gradients (it sets base.css's `--shadow*` to
+  `none` and its radii small), links underlined in running text, every size
+  in `rem` or `em`, logical properties throughout. Options: `post_list`
+  `titles` (default) and `full`, `header_style` `plain`; fonts the two system
+  stacks, Atkinson Hyperlegible Next and the four bundled serifs, with
+  `font_budget_kb = 200` so Literata can be the body face (197 KB); the
+  defaults load no web font. Three things Foglio's sheet does that the kernel
+  sheets do not: code blocks wrap (`pre-wrap`) instead of scrolling, since a
+  scrolling `pre` is a region no keyboard reaches (axe
+  `scrollable-region-focusable`); the lead photo's box is 3:2 before the file
+  arrives, since the kernel stores no image size and the text under it moved
+  (layout shift 0.08 measured); and a submit button's label is
+  `--on-primary`, since `forms.css` draws it white, which a dark palette's
+  light accent cannot carry (1.9:1).
+- **Palettes.** Bianco, Seppia and Inchiostro carry the design's key values
+  (page, text, accent per mode) unchanged and every other token derived by
+  the rules under "The six themes". Moved, because a part (d) rule or the
+  job refused the derived value:
+
+  | Palette, mode | Token | By the rule | Shipped | Why |
+  |---|---|---|---|---|
+  | Bianco light | `text-muted`, `text-faint` | `oklch(0.515 0 0)` | `oklch(0.505 0 0)` | 4.37:1 on the secondary button fill |
+  | Bianco dark | `text-muted`, `text-faint` | `oklch(0.646 0 0)` | `oklch(0.651 0 0)` | 4.50:1, rounding under, on the same fill |
+  | Seppia light | `text-muted`, `text-faint` | `oklch(0.495 0.026 66)` | `oklch(0.49 0.026 66)` | as Bianco light |
+  | Seppia dark | `text-muted`, `text-faint` | `oklch(0.66 0.018 78)` | `oklch(0.665 0.018 78)` | as Bianco dark |
+  | Inchiostro light | `text-muted`, `text-faint` | `oklch(0.508 0.028 259)` | `oklch(0.503 0.028 259)` | as Bianco light |
+  | Inchiostro dark | `text-muted`, `text-faint` | `oklch(0.653 0.02 255)` | `oklch(0.658 0.02 255)` | as Bianco dark |
+  | every light set | `diff-add`, `diff-del` | 0.03 apart | 0.09 apart | under 0.08 OKLab apart in achromatopsia |
+  | every dark set | `diff-add`, `diff-del` | 0.03 apart | 0.12 apart | as above |
+  | Bianco, Seppia, Inchiostro light | `ok` | about 0.49 | 0.35, 0.329, 0.344 | under 0.08 from `error` in deuteranopia |
+  | Bianco, Seppia, Inchiostro dark | `ok` | about 0.64 | 0.749, 0.764, 0.766 | as above |
+
+  The state colours are the lightness at hue 145, 75 and 25 nearest the page
+  that reaches 4.6:1 on the page, a card and their own message fill: the
+  first set stopped at 4.5:1 and Chromium drew the warning message at
+  4.48:1.
+- **Structural options as classes on `<body>`.** `theme_body_classes()`, a
+  Tera function beside `blog_stylesheet()`, reads the blog's entry in the
+  theme map (`BlogTheme::body_class`, worked out when the map is built, so no
+  row and no query per render): `theme-sidebar--<v>`, `theme-header--<v>`,
+  `theme-list--<v>`, `theme-images--<v>`, one per option the theme declares,
+  each from the enum's own `as_str()` (`ThemeSettings::body_classes`). Stock
+  declares none, so its `<body>` is byte for byte what it was.
+- **`trovato theme set <host> <machine name> [--settings <file>]`**
+  (`theme::choice::set_for_host`): the blog answering at the host, written
+  through `choice::write` as a network administrator, settings first so a
+  refused setting leaves the theme as it was, then a `Themes` bump.
+- **`screenshot_dark`** in `theme.toml` names the gallery's dark screenshot
+  beside `screenshot`; Foglio's two are the family journal at 1440.
+- **The `Theme accessibility` job** (`.github/workflows/ci.yml`,
+  `tests/theme-a11y/`), one shard per theme in its matrix (`foglio`), 30
+  minutes each. It seeds the demo, opens registration, puts every demo blog
+  on the theme, and checks the family journal's front page, search, login
+  and register, the family's six deep thread and Kernel Weekly's code post:
+  axe with the WCAG 2.2 A and AA tags, zero violations, in every palette
+  (switched with `trovato theme set` between groups), light and dark, at
+  390 and 1440; reflow
+  at 320 by 256; the structure rules; and the budget on the front page and
+  the thread, with the theme's defaults and again with its first web font
+  as heading and body, so the font checks see fonts load. A request to
+  another host fails whichever check's page made it, so a resource only a
+  narrow width or a web font setting asks for is caught too, and a response
+  that fails or cannot be read fails the budget rather than count as small.
+  A page over 30 s of checks fails. The run's axe and performance tables go to the job
+  summary; the results and the front page and thread screenshots are
+  uploaded.
+- **Measured** (Foglio, Bianco, defaults): stylesheets on first view
+  `base.css` 45.5 KB raw, 9.9 gzip; `foglio.css` 7.9, 2.3; the blog's sheet
+  5.7, 1.3: 13.5 KB gzip against 30. Web fonts none (48.2 KB, Atkinson's
+  roman, with the font settings). Layout shift 0 both ways. The post with no
+  images: HTML 3.9 KB gzip and the three sheets, 17.1 KB against 25; the
+  kernel's scripts add 8.3 KB gzip, which the design's count leaves out.
+- **Not built here:** Foglio's `titles` lines carry no date (the kernel's
+  `compact` lens draws the title only, for `dense` too); the front page
+  pager; a category page in the demo; text spacing, focus, forced colours,
+  reduced motion and large print (BG27fc).
+
+### Running the job against your own theme
+
+The job is plain Playwright against a seeded server, so a self hoster runs
+it on a child theme the same way CI does. From the repository root, with
+PostgreSQL and Redis running and the theme's directory under a `THEMES_DIR`
+entry:
+
+```sh
+cargo build -p trovato-kernel --bin trovato
+export DATABASE_URL=postgres://…/theme_check TENANT_RESOLUTION_METHOD=host \
+    THEME=mytheme THEME_A11Y_PASSWORD=anything TROVATO=target/debug/trovato
+tests/theme-a11y/scripts/seed-site.sh
+target/debug/trovato serve &          # PORT 3000, or set THEME_A11Y_PORT
+cd tests/theme-a11y && npm ci && npx playwright install chromium
+THEME_BLOG=family npm test            # the demo blog the theme is drawn for
+node scripts/summary.mjs              # the axe and performance tables
+```
+
+`THEME_BLOG` names the demo blog whose front page, search and account pages
+are checked (`sailing`, `family`, `kernel`, `photos` or `magazine`); a theme
+the job already knows needs none. The theme is found as the kernel finds it,
+in each `THEMES_DIR` entry with a later one winning, and its palettes, fonts,
+defaults and font budget are read from its `theme.toml` and, for what a
+child leaves out, its base's. `THEME_PALETTES` (`bianco,seppia`) narrows
+the palettes checked. The database must start empty, as the seed refuses
+one that is not.
 
 ## Part (m), first third: what this run built
 

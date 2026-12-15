@@ -7698,6 +7698,26 @@ fn group_roles_and_bypass_read_the_viewers_roles_on_the_current_blog() {
 /// row grants it the permission that would.
 #[test]
 fn membership_never_reveals_the_networks_accounts() {
+    // The add's answer with the normalised text of every statement it ran, in
+    // order. Nested here, not a helper of the file, so the flake gate selects
+    // this test and not every test of the target.
+    async fn statements_of_add(
+        app: &TestApp,
+        machine: &str,
+        name: &str,
+        roles: &[&str],
+    ) -> (Result<(), String>, Vec<String>) {
+        use std::sync::Arc;
+        use trovato_kernel::telemetry::{RequestProfile, profile};
+        let profile = Arc::new(RequestProfile::new(None, true));
+        let answer = profile::scope(
+            profile.clone(),
+            blog_roles::add_member(&app.db, machine, name, roles),
+        )
+        .await
+        .map_err(|e| e.to_string());
+        (answer, profile.snapshot().statements)
+    }
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
@@ -7711,38 +7731,54 @@ fn membership_never_reveals_the_networks_accounts() {
         let stranger = account(app, "stranger").await;
 
         let mut failures = Vec::new();
-        // The same answer, and the same timing class: each statement the
-        // add runs for a known name, it runs for an unknown one.
-        let mut known = Vec::new();
-        let mut unknown = Vec::new();
+        // The same answer, from the same work: each statement the add runs
+        // for a known name, it runs for an unknown one, in the same order.
+        // The statements are counted, not timed: a clock comparison of two
+        // paths that do the same work measures the machine, not the product.
+        count_statements();
         for round in 0..5 {
+            // An account of A, which the add resolves and writes rows for.
             let someone = account(app, &format!("known{round}")).await;
-            let start = std::time::Instant::now();
-            let a =
-                blog_roles::add_member(&app.db, &machine_a, &someone.name, &[blog_roles::AUTHOR])
-                    .await;
-            known.push(start.elapsed());
-            let start = std::time::Instant::now();
-            let b = blog_roles::add_member(
-                &app.db,
-                &machine_a,
-                &format!("bg4i_nobody_{}", Uuid::now_v7().simple()),
-                &[blog_roles::AUTHOR],
+            app.put_account_on_tenant(someone.id, tenant_a).await;
+            let (a, known) =
+                statements_of_add(app, &machine_a, &someone.name, &[blog_roles::AUTHOR]).await;
+            let nobody = format!("bg4i_nobody_{}", Uuid::now_v7().simple());
+            let (b, unknown) =
+                statements_of_add(app, &machine_a, &nobody, &[blog_roles::AUTHOR]).await;
+            // The paths differ in what they write: the known account
+            // holds the role (the unknown name has no account to hold one).
+            let held: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM user_tenant_role WHERE user_id = $1 AND tenant_id = $2",
             )
-            .await;
-            unknown.push(start.elapsed());
+            .bind(someone.id)
+            .bind(tenant_a)
+            .fetch_one(&app.db)
+            .await
+            .expect("count the known account's roles");
+            if held != 1 {
+                failures.push(format!("the known account holds {held} roles, not 1"));
+            }
             if format!("{a:?}") != format!("{b:?}") {
                 failures.push(format!("known {a:?} and unknown {b:?} answer differently"));
             }
+            if known.is_empty() {
+                failures.push("the add ran no statements: nothing was observed".into());
+            }
+            if known != unknown {
+                failures.push(format!(
+                    "a known name ran {known:#?}, an unknown one {unknown:#?}"
+                ));
+            }
         }
-        known.sort();
-        unknown.sort();
-        let (k, u) = (known[2], unknown[2]);
-        let slack = std::time::Duration::from_millis(50);
-        if k > u * 3 + slack || u > k * 3 + slack {
-            failures.push(format!(
-                "median add took {k:?} for a known name, {u:?} for an unknown one"
-            ));
+
+        // The comparison tells different work apart: an add refused before it
+        // looks at any account runs fewer statements than one that resolves a name.
+        let (_, resolved) =
+            statements_of_add(app, &machine_a, "bg4i_nobody", &[blog_roles::AUTHOR]).await;
+        let (refused, early) =
+            statements_of_add(app, &machine_a, "bg4i_nobody", &["no_such_role"]).await;
+        if refused.is_ok() || resolved == early || resolved.len() <= early.len() {
+            failures.push("the statement comparison cannot tell different work apart".into());
         }
 
         // A's members are A's: never B's member, never a stranger.
@@ -7766,6 +7802,7 @@ fn membership_never_reveals_the_networks_accounts() {
 
         // Deleting an account takes its roles on every blog with it.
         let leaving = account(app, "leaving").await;
+        app.put_account_on_tenant(leaving.id, tenant_a).await;
         blog_roles::add_member(&app.db, &machine_a, &leaving.name, &[blog_roles::AUTHOR])
             .await
             .expect("add the leaving member");
@@ -13153,6 +13190,109 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
             "bg62 blog b item",
             "B is still served from its cache"
         );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// B599: the sweep of lapsed group invitations runs each site's events in
+// that site's own scope.
+// ---------------------------------------------------------------------------
+
+/// Every membership event the group service emitted in this binary: the event
+/// JSON and the tenant scope it ran in.
+static GROUP_EVENTS: std::sync::Mutex<Vec<(String, Option<Uuid>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The scope the `expire` delete event of `group` ran in: the outer `None` is
+/// no such event, the inner one an event outside any scope.
+fn expire_scope_of(group: Uuid) -> Vec<Option<Uuid>> {
+    let id = group.to_string();
+    GROUP_EVENTS
+        .lock()
+        .expect("events")
+        .iter()
+        .filter_map(|(json, tenant)| {
+            let e: serde_json::Value = serde_json::from_str(json).ok()?;
+            (e["group_id"] == id.as_str() && e["event"] == "delete" && e["action"] == "expire")
+                .then_some(*tenant)
+        })
+        .collect()
+}
+
+#[test]
+fn the_invitation_sweep_runs_each_blogs_events_in_that_blogs_scope() {
+    run_test(async {
+        let app = host_app();
+        let _sweep = common::sweep_turn(&app.db).await;
+        let _turn = cache_turn_read().await;
+        ensure_item_type(app).await;
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            app.state
+                .groups()
+                .set_event_probe(std::sync::Arc::new(|json, tenant| {
+                    GROUP_EVENTS
+                        .lock()
+                        .expect("events")
+                        .push((json.to_string(), tenant));
+                }));
+        });
+        let network = group_type_name(app, "sweep");
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "b599-ta", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "b599-tb", admin).await;
+        let groups = app.state.groups();
+        groups
+            .save_type(&group_type_named(&network, GroupVisibility::Public))
+            .await
+            .expect("save the type");
+        let group_a = group_on(app, tenant_a, &network, "b599 A group").await;
+        let group_b = group_on(app, tenant_b, &network, "b599 B group").await;
+
+        // One lapsed invitation on each, and one still open on A.
+        let now = chrono::Utc::now().timestamp();
+        for (group, expires) in [
+            (group_a, now - 10),
+            (group_b, now - 10),
+            (group_a, now + 3600),
+        ] {
+            sqlx::query(
+                "INSERT INTO group_relationship \
+                 (id, group_id, kind, target_type, target_id, state, created, data, tenant_id) \
+                 SELECT gen_random_uuid(), $1, 'member', 'user', gen_random_uuid(), 'invited', $2, \
+                        jsonb_build_object('expires', $3::bigint), g.tenant_id \
+                 FROM item g WHERE g.id = $1",
+            )
+            .bind(group)
+            .bind(now - 100)
+            .bind(expires)
+            .execute(&app.db)
+            .await
+            .expect("invitation");
+        }
+
+        // The sweep runs outside any scope, as cron does; another test's
+        // cron run may have done it first, which is the same sweep.
+        for _ in 0..5 {
+            if !expire_scope_of(group_a).is_empty() && !expire_scope_of(group_b).is_empty() {
+                break;
+            }
+            groups.expire_invitations().await.expect("sweep");
+        }
+        assert!(
+            !expire_scope_of(group_a).is_empty() && !expire_scope_of(group_b).is_empty(),
+            "the sweep never reached both blogs"
+        );
+        assert_eq!(expire_scope_of(group_a), vec![Some(tenant_a)]);
+        assert_eq!(expire_scope_of(group_b), vec![Some(tenant_b)]);
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM group_relationship WHERE group_id = ANY($1) AND state = 'invited'",
+        )
+        .bind(vec![group_a, group_b])
+        .fetch_one(&app.db)
+        .await
+        .expect("count");
+        assert_eq!(left, 1, "A's open invitation survives");
     });
 }
 

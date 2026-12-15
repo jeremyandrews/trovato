@@ -1882,3 +1882,30 @@ impl Drop for Served {
         self.task.abort();
     }
 }
+
+// =============================================================================
+// Taking turns on the invitation sweep
+// =============================================================================
+
+/// Holds the database wide lock that serializes tests which lapse invitations
+/// and then watch a sweep delete them. Dropping it closes the connection that
+/// holds the session lock, which releases it.
+pub struct SweepTurn {
+    _conn: sqlx::PgConnection,
+}
+
+/// Wait for this test's turn at the invitation sweep.
+///
+/// The sweep covers every site's lapsed invitations, and the flake gate runs
+/// two processes against one database: without a turn, the other process's
+/// cron run deletes this test's invitations and emits their events where this
+/// process cannot see them. The lock lives on a detached connection so a
+/// failing test cannot leave it on a pooled one.
+pub async fn sweep_turn(db: &PgPool) -> SweepTurn {
+    let mut conn = db.acquire().await.expect("a connection").detach();
+    sqlx::query("SELECT pg_advisory_lock(5990001)")
+        .execute(&mut conn)
+        .await
+        .expect("the sweep lock");
+    SweepTurn { _conn: conn }
+}

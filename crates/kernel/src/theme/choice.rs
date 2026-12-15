@@ -75,6 +75,12 @@ pub struct BlogTheme {
     pub code: Option<FontId>,
     /// The per blog sheet its pages link (`/_theme/{sha256}.css`).
     pub sheet: SheetRef,
+    /// The `<body>` classes of its structural options
+    /// ([`ThemeSettings::body_classes`]), space separated.
+    pub body_class: String,
+    /// How many promoted items its default front page lists
+    /// ([`ThemeSchema::front_page_listing`]).
+    pub front_page_listing: i64,
 }
 
 impl BlogTheme {
@@ -84,6 +90,8 @@ impl BlogTheme {
         let palette = SheetPalette::new(schema, &settings).map(Arc::new);
         Self {
             sheet: SheetRef::compiled(&settings, palette.as_deref(), schema.font_code),
+            body_class: settings.body_classes(&schema.options).join(" "),
+            front_page_listing: schema.front_page_listing(&settings),
             theme,
             settings,
             palette,
@@ -361,6 +369,8 @@ pub fn build_map_reusing(
         blogs.insert(
             tenant,
             BlogTheme {
+                body_class: settings.body_classes(&schema.options).join(" "),
+                front_page_listing: schema.front_page_listing(&settings),
                 theme,
                 settings,
                 palette,
@@ -698,6 +708,40 @@ pub async fn write(
     crate::cache::generation::bump(crate::cache::generation::CacheKind::Themes);
     crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
     Ok(stored)
+}
+
+/// `trovato theme set`: the blog answering at `host` uses `theme`, with
+/// `settings` when given, written by a network administrator through
+/// [`write()`], so it is refused exactly as a save is. The settings go first,
+/// so a refused setting leaves the blog's theme as it was. Returns the blog.
+pub async fn set_for_host(
+    pool: &sqlx::PgPool,
+    engine: &super::ThemeEngine,
+    host: &str,
+    theme: &str,
+    settings: Option<Value>,
+) -> Result<Uuid, WriteError> {
+    let refused = || WriteError::Refused(format!("No blog answers at {host}."));
+    let hostname = crate::models::tenant::normalize_host(host).ok_or_else(refused)?;
+    let tenant = crate::models::tenant::TenantDomain::find_by_hostname(pool, &hostname)
+        .await?
+        .ok_or_else(refused)?
+        .tenant_id;
+    if let Some(settings) = settings {
+        let key = format!("{SETTINGS_PREFIX}{theme}");
+        write(pool, engine, tenant, Writer::NetworkAdmin, &key, settings).await?;
+    }
+    let name = Value::String(theme.to_string());
+    write(
+        pool,
+        engine,
+        tenant,
+        Writer::NetworkAdmin,
+        DEFAULT_THEME_KEY,
+        name,
+    )
+    .await?;
+    Ok(tenant)
 }
 
 /// `settings_rev` of a stored `theme_css` row, 0 when it has none: SQL

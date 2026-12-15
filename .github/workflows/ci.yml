@@ -1691,6 +1691,100 @@ jobs:
             ${{ runner.temp }}/trovato.log
           retention-days: 7
 
+  theme-a11y:
+    name: Theme accessibility (${{ matrix.theme }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # One shard per shipped theme; each theme part adds its own.
+        theme: [foglio]
+    services:
+      postgres:
+        image: public.ecr.aws/docker/library/postgres:16
+        env:
+          POSTGRES_USER: trovato
+          POSTGRES_PASSWORD: trovato
+          POSTGRES_DB: trovato_theme_a11y
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      redis:
+        image: public.ecr.aws/docker/library/redis:7
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    env:
+      DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_theme_a11y
+      REDIS_URL: redis://127.0.0.1:6379
+      RUST_LOG: warn
+      PORT: 3000
+      SITE_URL: http://localhost:3000
+      COOKIE_SECURE: never
+      TENANT_RESOLUTION_METHOD: host
+      THEME: ${{ matrix.theme }}
+      THEME_A11Y_PORT: 3000
+      TROVATO: target/debug/trovato
+      # A throwaway site on the runner; not a secret.
+      THEME_A11Y_PASSWORD: theme-check-only
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the kernel
+        run: cargo build -p trovato-kernel --bin trovato
+      - name: Seed the theme demo
+        run: tests/theme-a11y/scripts/seed-site.sh
+      - name: Start the site
+        run: |
+          nohup target/debug/trovato serve > "$RUNNER_TEMP/trovato.log" 2>&1 &
+          for i in $(seq 1 60); do
+            curl -sf http://localhost:3000/health > /dev/null && exit 0
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/trovato.log"
+          exit 1
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/theme-a11y/package-lock.json
+      - name: Install the browser checks
+        working-directory: tests/theme-a11y
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Run the browser checks
+        working-directory: tests/theme-a11y
+        run: npm test
+      - name: Summarise
+        if: always()
+        working-directory: tests/theme-a11y
+        run: node scripts/summary.mjs >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the results and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: theme-a11y-${{ matrix.theme }}
+          path: |
+            tests/theme-a11y/test-results/
+            ${{ runner.temp }}/trovato.log
+          retention-days: 14
+
   terminology:
     if: github.event_name != 'schedule'
     name: Terminology Check
