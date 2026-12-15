@@ -10,7 +10,7 @@ export default defineConfig({
   workers: 1,
   // A page whose checks take longer than this fails.
   timeout: 30_000,
-  reporter: [['list']],
+  reporter: [['list'], ['json', { outputFile: 'test-results/results.json' }]],
   outputDir: 'test-results/output',
   use: {
     ...devices['Desktop Chrome'],

@@ -3124,9 +3124,11 @@ the `[BG101]` regions nor the `[BG100]` menus were on `main`; the checks
 run on the six pages as they are.
 
 Every check runs on every page in every palette, light and dark, at 390 and
-1440, unless it says otherwise; `eachView` in `specs/demo.mjs` is that loop,
-and its results go to the job summary as one table row per check, palette,
-mode and width.
+1440, unless it says otherwise; `eachView` in `specs/demo.mjs` is that loop.
+Each test carries its view, and the job summary counts outcomes from
+Playwright's JSON report, one table row per check, palette, mode and width,
+so a page that fails to open, or that requests another host, counts as a
+failure.
 
 - **Text spacing** (WCAG 1.4.12, `text-spacing.spec.mjs`). In a context
   with `bypassCSP` (the sheet is inline), the W3C bookmarklet's values
@@ -3138,19 +3140,21 @@ mode and width.
   1px (visually hidden text) is skipped.
 - **Focus** (WCAG 2.4.7, 2.4.11, 2.5.8, `focus.spec.mjs`). From the top of
   the page, whatever a form focused on load, Tab until focus leaves the page
-  or comes round. Each control's boxes grown by 8px are shot focused and
+  or comes round; every visible control Tab can reach (a radio through any
+  one of its group) must have been reached, so a trap fails. Each control's boxes grown by 8px are shot focused and
   then blurred, animations off; the pixels that change must be at least
   twice the summed perimeters of its client rects, a 2px ring. A control
   clipped to 1px is judged by its `label`. The point at the middle of its
   first rect must hit the control or something inside it (no sticky header
   over it). Its target (its label's, when it has one) is at least 24 by 24,
-  except a link inline in running text, which WCAG exempts.
+  except a link in running text (the block round it has words outside its
+  links), which WCAG exempts.
 - **Forced colours** (`forced-colours.spec.mjs`). `forcedColors: 'active'`,
   the focus walk again, then every visible button, input, select and
   textarea (its label when clipped) has a border on every side or an
   outline at least 1px wide. A checkbox or radio whose `appearance` is
   `auto` is drawn by the system and exempt, and every one with no class of
-  the theme's must be such.
+  the theme's (the kernel's are `form-` ones) must be such.
 - **Reduced motion** (`reduced-motion.spec.mjs`). `reducedMotion:
   'reduce'`; no element or `::before` or `::after` has a transition, or an
   animation that names one, longer than 0.01s.
@@ -3158,25 +3162,34 @@ mode and width.
   zoom 160% on a 1280 by 800 window: an 800 by 500 viewport at 1.6 device
   pixels each. Reflow and text spacing again.
 - **Colour not alone** (WCAG 1.4.1, `colour-not-alone.spec.mjs`). Every
-  link inline in running text is underlined. An element in a state differs
+  link in running text, inline or inline block, is underlined. An element in a state differs
   from its plain state by `font-weight`, `text-decoration-line`, a border or
   outline width or style, `::before` or `::after` `content`, an icon child,
   or its text; colour, size and opacity do not count. The current menu link
-  is compared with another link of its menu; every control is compared with
-  itself disabled, and anything `aria-selected`, `aria-pressed` or
-  `aria-invalid` with itself without the state. The register form,
-  submitted with mismatched passwords and then valid, must each time show
-  words in a message that were not on the page before. The demo pages carry
+  is compared with every other link of its menu, and the front page must
+  mark one; every control, disabled already or not, is compared with itself
+  disabled and enabled, and anything `aria-selected`, `aria-pressed` or
+  `aria-invalid` with itself without the state. The register form
+  submitted with mismatched passwords must show words in a message that
+  were not on the page before, and submitted valid its success notice. The demo pages carry
   no `aria-selected` or `aria-pressed` item, and no field the kernel marks
   `aria-invalid`; the check judges them where a page has them.
 - **The option sweep** (`sweep.spec.mjs`). Each option alone, the rest the
-  theme's defaults: text size 1.00 and 1.25, each line length, density,
-  font (as heading and body), scheme and palette, and accents `#ff0000`,
-  `#80ff00`, `#00ffff` and `#8000ff`, a quarter of the wheel apart. On the
-  front page, the thread, a listing (search) and login: axe at 1440, then
-  reflow and text spacing at 320 by 256. The fonts and palettes come from
-  the theme's manifest, the other values are every one the settings schema
-  allows, so a later theme's part adds its shard and gets the sweep with it.
+  theme's defaults: text size 1.00 and 1.25, each line length and density,
+  each font as the heading and, apart, as the body face (but the face's
+  default, which every other option has), each scheme and palette, and
+  accents `#ff0000`, `#80ff00`, `#00ffff` and `#8000ff`, a quarter of the
+  wheel apart. On the front page, the thread, a listing (search) and login:
+  axe at 1440, then reflow and text spacing at 320 by 256. The fonts and palettes come from the theme's manifest, so a later
+  theme's part adds its shard and gets the sweep with it. Of the six text
+  sizes only the ends are swept, and of the accents four hues.
+- **The checks' own tests** (`checks.spec.mjs`). Small pages written to
+  fail a check, each next to the same page put right: a keyboard trap, two
+  small links in a menu, an inline block link in a sentence with no
+  underline, a current link marked by colour beside a bold one, a button
+  disabled in the page and greyed only, and a kernel checkbox drawn by the
+  theme under forced colours. Each faulty page must fail with its fault
+  named, and each right one pass.
 - **Screenshots** for the contact sheet, kept with the job's results: the
   login page in forced colours with a link and then a button focused, the
   thread under deuteranopia (CDP `Emulation.setEmulatedVisionDeficiency`,
@@ -3201,8 +3214,8 @@ form messages passed as they were.
 
 **Shard time.** One shard still fits, so the job is not split: on CI the
 `foglio` shard ran 20 minutes in all (building the kernel with a cold cache
-8.7 of them), the browser checks 10 of them for 690 tests, against the 30
-minute limit; on a Mac Studio the browser checks take 8.7 minutes. A failing
+8.7 of them), the browser checks 10 of them, against the 30 minute limit;
+on a Mac Studio the 736 browser tests take 9.3 minutes. A failing
 test costs more than a passing one (Playwright starts a new worker, which
 sets the sites' settings again), so a run with many failures can pass the
 limit; the first CI run here, with 96, did.

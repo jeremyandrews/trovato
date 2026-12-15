@@ -57,11 +57,12 @@ export const fonts =
     ?.match(/"([a-z0-9-]+)"/g)
     .map((f) => f.slice(1, -1)) ?? [];
 export const firstWebFont = fonts.find((f) => !f.startsWith('system-'));
-// Whether the theme's default faces are web fonts (the kernel's are the
-// system sans).
-export const defaultsLoadFonts = ['font_heading', 'font_body']
-  .map((key) => inherited((text) => value(table(text, 'defaults'), key)) ?? 'system-sans')
-  .some((font) => !font.startsWith('system-'));
+// The theme's default faces (the kernel's are the system sans), and whether
+// they are web fonts.
+export const defaultFaces = Object.fromEntries(
+  ['font_heading', 'font_body'].map((key) => [key, inherited((text) => value(table(text, 'defaults'), key)) ?? 'system-sans']),
+);
+export const defaultsLoadFonts = Object.values(defaultFaces).some((font) => !font.startsWith('system-'));
 
 // The site each theme's signature is drawn for (docs/design/themes.md,
 // "Demo content (part (f))").
@@ -112,7 +113,7 @@ export const test = base.extend({
 
 // `check(page, view)` on each page of `list`, opened in every palette,
 // light and dark, at each size, with `settings` beside the palette. Each
-// result goes to checks.jsonl for the job summary.
+// test carries its view for the job summary.
 export const jobSizes = [390, 1440].map((width) => ({ width, height: 900 }));
 export function eachView(check, name, { settings = {}, sizes = jobSizes, list = pages } = {}) {
   for (const palette of palettes) {
@@ -126,10 +127,11 @@ export function eachView(check, name, { settings = {}, sizes = jobSizes, list = 
           for (const [page, address, shows] of list) {
             const view = { check: name, palette, scheme, width: size.width, page };
             test(`${page}, ${scheme}, ${size.width}`, async ({ page: tab }) => {
+              viewed(view);
               await tab.emulateMedia({ colorScheme: scheme });
               await tab.setViewportSize(size);
               await open(tab, address, shows);
-              await recorded(view, () => check(tab, view));
+              await check(tab, view);
             });
           }
         }
@@ -138,15 +140,10 @@ export function eachView(check, name, { settings = {}, sizes = jobSizes, list = 
   }
 }
 
-// Runs `check`, keeping `row` and whether it passed in checks.jsonl.
-export async function recorded(row, check) {
-  let passed = false;
-  try {
-    await check();
-    passed = true;
-  } finally {
-    record('checks.jsonl', { ...row, passed });
-  }
+// Marks the running test with `view`; scripts/summary.mjs reads it, with
+// the test's outcome, from the JSON report.
+export function viewed(view) {
+  test.info().annotations.push({ type: 'view', description: JSON.stringify(view) });
 }
 
 export async function open(page, address, shows) {

@@ -1,11 +1,12 @@
 // Every token option on its own at each of its values (for the text size,
-// its two ends; for the accent, four hues a quarter of the wheel apart), the
+// its two ends; for the accent, four hues a quarter of the wheel apart; for
+// a face, each font but its default, which every other option uses), the
 // rest as the theme sets them, on the front page, the thread, a listing
 // (search) and login: axe at 1440, then reflow and text spacing at 320 by
 // 256.
 import { expect } from '@playwright/test';
 import { axeViolations, keepsTextSpacing, reflows } from './checks.mjs';
-import { fonts, open, pages, palettes, recorded, test, useSettings } from './demo.mjs';
+import { defaultFaces, fonts, open, pages, palettes, test, useSettings, viewed } from './demo.mjs';
 
 test.use({ bypassCSP: true });
 
@@ -14,7 +15,9 @@ const options = [
   ...[1, 1.25].map((text_size) => ({ text_size })),
   ...['narrow', 'medium', 'wide'].map((line_length) => ({ line_length })),
   ...['airy', 'regular', 'compact'].map((density) => ({ density })),
-  ...fonts.map((font) => ({ font_heading: font, font_body: font })),
+  ...fonts.flatMap((font) =>
+    Object.entries(defaultFaces).filter(([, face]) => face !== font).map(([key]) => ({ [key]: font })),
+  ),
   ...['device', 'light', 'dark'].map((scheme) => ({ scheme })),
   ...palettes.map((palette) => ({ palette })),
   ...['#ff0000', '#80ff00', '#00ffff', '#8000ff'].map((accent) => ({ accent })),
@@ -37,9 +40,10 @@ for (const option of options) {
       ]) {
         test(`${name}, ${width}`, async ({ page }) => {
           const view = { check: 'sweep', option: label, width, page: name };
+          viewed(view);
           await page.setViewportSize({ width, height });
           await open(page, address, shows);
-          await recorded(view, () => check(page, view));
+          await check(page, view);
         });
       }
     }

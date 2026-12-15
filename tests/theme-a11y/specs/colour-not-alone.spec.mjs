@@ -1,71 +1,10 @@
-// WCAG 1.4.1: colour is never the only signal. A link in running text is
-// underlined, and an element in a state differs from its plain state by
-// more than colour, size or opacity: its weight, a text line, a border or
-// outline, generated content, an icon, or words saying so. The states: the
-// current page's menu link (against another link of its menu); a control
-// disabled, an item selected or pressed and a field marked invalid (each
-// against itself without the state); and the register form submitted
-// invalid and then valid (each answered in words the page did not show
-// before).
+// WCAG 1.4.1: colour is never the only signal (`expectMarked`), on every
+// page, with the front page's menu marking where the reader is, and on the
+// register form submitted invalid (answered in words the page did not show
+// before) and then valid (answered with its success notice).
 import { expect } from '@playwright/test';
-import { helpers } from './checks.mjs';
+import { expectMarked } from './checks.mjs';
 import { eachView, palettes, shoot } from './demo.mjs';
-
-async function expectMarked(page) {
-  await helpers(page);
-  const { plainLinks, unmarked } = await page.evaluate(() => {
-    const { name, inSentence, native, edges } = window.a11y;
-    // A focused control would lose its focus ring when disabled.
-    document.activeElement?.blur();
-    const look = (el, { words = true } = {}) => {
-      const style = getComputedStyle(el);
-      const content = (pseudo) => getComputedStyle(el, pseudo).content.replace(/^normal$/, 'none');
-      return JSON.stringify([
-        style.fontWeight,
-        style.textDecorationLine,
-        edges(el),
-        content('::before'),
-        content('::after'),
-        el.querySelectorAll('svg, img').length,
-        words && el.innerText,
-      ]);
-    };
-    // Whether `el` looks different with `set(el, true)` than with
-    // `set(el, false)`; it is left as it `was`.
-    const changes = (el, set, was) => {
-      set(el, false);
-      const plain = look(el);
-      set(el, true);
-      const marked = look(el);
-      set(el, was);
-      return plain !== marked;
-    };
-    const unmarked = [];
-    for (const current of document.querySelectorAll('nav [aria-current]:not([aria-current="false"])')) {
-      const others = (scope) => [...(scope?.querySelectorAll('a') ?? [])].filter((a) => !a.hasAttribute('aria-current'));
-      const [other] = [...others(current.closest('ul, ol')), ...others(current.closest('nav'))];
-      if (other && look(current, { words: false }) === look(other, { words: false })) {
-        unmarked.push(`${name(current)}: current`);
-      }
-    }
-    for (const attribute of ['aria-selected', 'aria-pressed', 'aria-invalid']) {
-      for (const el of document.querySelectorAll(`[${attribute}="true"]`)) {
-        if (!changes(el, (it, on) => it.setAttribute(attribute, String(on)), true)) unmarked.push(`${name(el)}: ${attribute}`);
-      }
-    }
-    // The browser draws a native checkbox or radio, disabled or not.
-    for (const control of document.querySelectorAll('button, input:not([type="hidden"]), select, textarea')) {
-      if (!control.checkVisibility() || control.disabled || native(control)) continue;
-      if (!changes(control, (it, on) => (it.disabled = on), false)) unmarked.push(`${name(control)}: disabled`);
-    }
-    const plainLinks = [...document.querySelectorAll('a[href]')]
-      .filter((a) => a.checkVisibility() && inSentence(a) && !getComputedStyle(a).textDecorationLine.includes('underline'))
-      .map(name);
-    return { plainLinks, unmarked };
-  });
-  expect(plainLinks, 'links in running text without an underline').toEqual([]);
-  expect(unmarked, 'states shown by colour alone').toEqual([]);
-}
 
 // The words the page shows in its messages that it did not show before
 // `act`.
@@ -80,6 +19,7 @@ async function newWords(page, act) {
 
 eachView(async (page, view) => {
   await expectMarked(page);
+  if (view.page === 'front') await expect(page.locator('nav a[aria-current="page"]'), 'the current menu link').not.toHaveCount(0);
   // For the contact sheet: the post's text as a reader without green cones
   // sees it, its link told apart by the underline.
   if (view.page === 'thread' && view.width === 1440 && view.palette === palettes[0]) {
@@ -91,7 +31,7 @@ eachView(async (page, view) => {
   }
   if (view.page !== 'register') return;
   const user = `colour${Date.now()}${Math.floor(Math.random() * 1e6)}`;
-  const submit = (confirm) => async () => {
+  const submit = async (confirm) => {
     await page.fill('#password', 'colour-check-only');
     await page.fill('#confirm_password', confirm);
     await page.click('#op');
@@ -99,7 +39,8 @@ eachView(async (page, view) => {
   };
   await page.fill('#username', user);
   await page.fill('#mail', `${user}@example.com`);
-  expect(await newWords(page, submit('something-else-entirely')), 'an invalid submission says why').not.toEqual([]);
+  expect(await newWords(page, () => submit('something-else-entirely')), 'an invalid submission says why').not.toEqual([]);
   await expectMarked(page);
-  expect(await newWords(page, submit('colour-check-only')), 'a valid submission says so').not.toEqual([]);
+  await submit('colour-check-only');
+  await expect(page.locator('main .notice--ok'), 'a valid submission says so').toHaveText(/\p{L}/u);
 }, 'colour not alone');

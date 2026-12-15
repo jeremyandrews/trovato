@@ -9,11 +9,23 @@ const rows = (file) =>
     : [];
 const kb = (n) => (n / 1000).toFixed(1);
 
+// Every test the report holds, with the view it was marked with, if any.
+const report = existsSync('test-results/results.json')
+  ? JSON.parse(readFileSync('test-results/results.json', 'utf8'))
+  : { suites: [] };
+const tests = (suite) => [
+  ...(suite.specs ?? []).flatMap((spec) => spec.tests),
+  ...(suite.suites ?? []).flatMap(tests),
+];
 const views = new Map();
-for (const r of rows('checks.jsonl')) {
+for (const t of report.suites.flatMap(tests)) {
+  const marks = [...t.annotations, ...t.results.flatMap((r) => r.annotations ?? [])];
+  const view = marks.find((a) => a.type === 'view');
+  if (!view) continue;
+  const r = JSON.parse(view.description);
   const key = [r.check, r.option ?? r.palette, r.scheme ?? '', r.width].join(' | ');
   const [passed, total] = views.get(key) ?? [0, 0];
-  views.set(key, [passed + r.passed, total + 1]);
+  views.set(key, [passed + (t.status === 'expected'), total + 1]);
 }
 console.log('| Check | Palette or option | Mode | Width | Pages passed | Result |\n|---|---|---|---|---|---|');
 for (const [key, [passed, total]] of views) {
