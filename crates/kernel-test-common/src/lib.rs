@@ -1909,7 +1909,8 @@ pub async fn sweep_turn(db: &PgPool) -> SweepTurn {
         .await
         .expect("the sweep lock");
     SweepTurn { _conn: conn }
-=======
+}
+
 /// The advisory lock suites take around enabling a fixture plugin for a boot.
 const BOOT_PLUGIN_LOCK: i64 = 0x0040_0000_0001;
 
