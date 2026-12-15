@@ -163,6 +163,15 @@ pub enum FieldKind {
     Look,
     /// An image set, by name.
     ImageSet,
+    /// One email address, checked with the parser the kernel uses for an
+    /// account's email. Offered to plugin settings only.
+    Email,
+    /// A value never shown once stored: the form says only whether one is
+    /// set. Offered to plugin settings only.
+    Secret {
+        /// Most characters allowed.
+        max_length: usize,
+    },
     /// A value per breakpoint: `{ base, sm, md, lg, xl }`, `base` required,
     /// each a value of `of`.
     Responsive {
@@ -195,6 +204,8 @@ impl FieldKind {
             Self::Lens => "lens",
             Self::Look => "look",
             Self::ImageSet => "image_set",
+            Self::Email => "email",
+            Self::Secret { .. } => "secret",
             Self::Responsive { .. } => "responsive",
         }
     }
@@ -231,6 +242,15 @@ pub struct FieldDefinition {
     /// Why the field is kept, if it is only kept so stored pages validate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deprecated: Option<String>,
+    /// A plugin setting kept out of the main list: the form draws every
+    /// advanced setting in one closed "Advanced settings" group after the
+    /// rest. Plugin settings only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub advanced: bool,
+    /// A plugin setting's group label: settings sharing one are drawn in one
+    /// fieldset with that legend. Plugin settings only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
     /// The type and its limits.
     #[serde(flatten)]
     pub kind: FieldKind,
@@ -245,6 +265,10 @@ pub enum Surface {
     PageBuilder,
     /// A display definition (spread, look, lens): every kind.
     Display,
+    /// A plugin's `[config.settings.<name>]` table in its manifest: `text`,
+    /// `integer`, `number`, `boolean`, `select`, `url`, `duration`, `email`
+    /// and `secret`.
+    PluginSettings,
 }
 
 /// The kinds every surface reads, in the page builder's error message order.
@@ -275,6 +299,14 @@ const DISPLAY_KINDS: &[&str] = &[
     "image_set",
     "responsive",
 ];
+
+/// The kinds a plugin setting may use.
+const PLUGIN_KINDS: &[&str] = &[
+    "text", "integer", "number", "boolean", "select", "url", "duration", "email", "secret",
+];
+
+/// Default most characters of a `secret` setting.
+pub const DEFAULT_SECRET_MAX_LENGTH: usize = 512;
 
 /// The kinds a `responsive` setting may hold per breakpoint: single values,
 /// not objects or lists.
@@ -317,6 +349,10 @@ pub struct RawField {
     hidden: bool,
     #[serde(default)]
     deprecated: Option<String>,
+    #[serde(default)]
+    advanced: Option<bool>,
+    #[serde(default)]
+    section: Option<String>,
     // text, rich_text
     #[serde(default)]
     max_length: Option<usize>,
@@ -426,6 +462,16 @@ impl RawField {
                 "field name '{name}' must be letters, digits and underscores, starting with a letter"
             );
         }
+        if surface != Surface::PluginSettings && (self.advanced.is_some() || self.section.is_some())
+        {
+            bail!("field '{name}': 'advanced' and 'section' apply to plugin settings only");
+        }
+        if self.kind == "secret" && self.default.is_some() {
+            bail!(
+                "field '{name}': a secret setting must not declare a default; a default would \
+                 ship the secret in the manifest"
+            );
+        }
         let kind = self.check_kind(classes, depth, surface)?;
         Ok(FieldDefinition {
             name,
@@ -435,6 +481,8 @@ impl RawField {
             default: self.default.map(toml_to_json),
             hidden: self.hidden,
             deprecated: self.deprecated,
+            advanced: self.advanced.unwrap_or(false),
+            section: self.section,
             kind,
         })
     }
@@ -442,7 +490,17 @@ impl RawField {
     /// The kind this field declares, with its keys checked.
     fn check_kind(&self, classes: &[String], depth: usize, surface: Surface) -> Result<FieldKind> {
         let name = &self.name;
-        let display = surface == Surface::Display;
+        let plugin = surface == Surface::PluginSettings;
+        if plugin && !PLUGIN_KINDS.contains(&self.kind.as_str()) {
+            bail!(
+                "field '{name}' has type '{}', which a plugin setting cannot use (expected {})",
+                self.kind,
+                PLUGIN_KINDS.join(", ")
+            );
+        }
+        // Plugin settings read the display layer's integer and duration too.
+        let display = surface == Surface::Display
+            || (plugin && matches!(self.kind.as_str(), "integer" | "duration"));
         let allowed: &[&str] = match self.kind.as_str() {
             "text" => &["max_length", "min_length", "multiline"],
             "rich_text" => &["max_length", "min_heading"],
@@ -456,6 +514,8 @@ impl RawField {
             "integer" if display => &["min", "max", "step"],
             "duration" if display => &["min", "max"],
             "spacing" | "aspect_ratio" | "color" | "lens" | "look" | "image_set" if display => &[],
+            "email" if plugin => &[],
+            "secret" if plugin => &["max_length"],
             "field" if display => &["types"],
             // The inner kind's keys are checked when the inner kind is.
             "responsive" if display => &[
@@ -494,10 +554,17 @@ impl RawField {
                 {
                     bail!("field '{name}': min_length {min} is more than max_length {max}");
                 }
+                let multiline = self.multiline.unwrap_or(false);
+                // A plugin setting is stored in `site_config`, so it always
+                // has a limit: 255 characters, or 8192 for a textarea.
+                let max_length = match (self.max_length, plugin) {
+                    (None, true) => Some(if multiline { 8192 } else { 255 }),
+                    (given, _) => given,
+                };
                 FieldKind::Text {
-                    max_length: self.max_length,
+                    max_length,
                     min_length: self.min_length,
-                    multiline: self.multiline.unwrap_or(false),
+                    multiline,
                 }
             }
             "rich_text" => {
@@ -522,6 +589,10 @@ impl RawField {
                     integer: self.integer.unwrap_or(false),
                 }
             }
+            "email" => FieldKind::Email,
+            "secret" => FieldKind::Secret {
+                max_length: self.max_length.unwrap_or(DEFAULT_SECRET_MAX_LENGTH),
+            },
             "heading_level" => FieldKind::HeadingLevel,
             "url" => FieldKind::Url,
             "boolean" => FieldKind::Boolean,
