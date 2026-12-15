@@ -59,7 +59,10 @@ fn gunzip(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: header::HeaderName) -> &'a str {
-    headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
 }
 
 #[test]
@@ -75,7 +78,10 @@ fn a_fixed_name_pagefind_file_revalidates_with_a_304() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(header_str(&headers, header::CACHE_CONTROL), "no-cache");
         let etag = header_str(&headers, header::ETAG).to_string();
-        assert!(etag.starts_with('"') && etag.ends_with('"'), "strong ETag: {etag}");
+        assert!(
+            etag.starts_with('"') && etag.ends_with('"'),
+            "strong ETag: {etag}"
+        );
         assert!(headers.contains_key(header::LAST_MODIFIED), "Last-Modified");
         assert_eq!(bytes, body.as_bytes());
 
@@ -117,12 +123,8 @@ fn scolta_js_is_gzipped_when_accepted_and_plain_otherwise() {
         )
         .unwrap();
 
-        let (status, headers, body) = get(
-            app,
-            "/static/js/scolta.js",
-            &[("accept-encoding", "gzip")],
-        )
-        .await;
+        let (status, headers, body) =
+            get(app, "/static/js/scolta.js", &[("accept-encoding", "gzip")]).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(header_str(&headers, header::CONTENT_ENCODING), "gzip");
         assert!(header_str(&headers, header::VARY).contains("Accept-Encoding"));
@@ -145,7 +147,10 @@ fn scolta_js_is_gzipped_when_accepted_and_plain_otherwise() {
         assert_eq!(status, StatusCode::OK);
         assert!(!headers.contains_key(header::CONTENT_ENCODING));
         assert!(header_str(&headers, header::VARY).contains("Accept-Encoding"));
-        assert!(header_str(&headers, header::ETAG).starts_with('"'), "strong");
+        assert!(
+            header_str(&headers, header::ETAG).starts_with('"'),
+            "strong"
+        );
         assert_eq!(body, plain_file);
     });
 }

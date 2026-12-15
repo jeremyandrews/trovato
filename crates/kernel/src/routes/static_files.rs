@@ -5,20 +5,107 @@ use axum::{
     Router,
     body::Body,
     extract::{Path, State},
-    http::{Response, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Response, StatusCode, header},
+    middleware::{self, Next},
     routing::get,
 };
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use tokio::fs;
+use tower_http::compression::{CompressionLayer, Predicate, predicate::SizeAbove};
 use tracing::warn;
 
 use crate::state::AppState;
 
 /// Create the static files router.
+///
+/// Gzip applies to this route only (not the dynamic pages or the API), and
+/// only to the types in [`is_compressible`]. Compression is the inner layer
+/// and [`weaken_etag_when_encoded`] the outer one, so the weakening sees the
+/// encoded response.
 pub fn router() -> Router<AppState> {
+    let compression = CompressionLayer::new()
+        .gzip(true)
+        .no_br()
+        .no_deflate()
+        .no_zstd()
+        .compress_when(SizeAbove::new(32).and(Compressible));
     Router::new()
         .route("/static/{*path}", get(serve_static))
+        .layer(compression)
+        .layer(middleware::from_fn(weaken_etag_when_encoded))
         .merge(super::theme_sheet::router())
+}
+
+/// Whether a `Content-Type` is worth gzipping: text, JavaScript, JSON and SVG.
+/// Pagefind's index files (`application/octet-stream`) and its WASM
+/// (`application/wasm`) are gzip inside already and fall outside this list.
+fn is_compressible(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or("").trim();
+    essence.starts_with("text/")
+        || matches!(
+            essence,
+            "application/javascript" | "application/json" | "image/svg+xml"
+        )
+}
+
+/// tower-http predicate over [`is_compressible`].
+#[derive(Clone, Copy)]
+struct Compressible;
+
+impl Predicate for Compressible {
+    fn should_compress<B>(&self, response: &Response<B>) -> bool
+    where
+        B: axum::body::HttpBody,
+    {
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_compressible)
+    }
+}
+
+/// A strong `ETag` names exact bytes, and the gzip body is not the bytes the
+/// tag was hashed over, so a response that went out encoded carries the tag as
+/// a weak one (`W/"..."`). `If-None-Match` is compared weakly, so a client
+/// that revalidates with it still gets its 304.
+async fn weaken_etag_when_encoded(request: axum::extract::Request, next: Next) -> Response<Body> {
+    let mut response = next.run(request).await;
+    if response.headers().contains_key(header::CONTENT_ENCODING)
+        && let Some(etag) = response.headers().get(header::ETAG)
+        && let Ok(text) = etag.to_str()
+        && !text.starts_with("W/")
+        && let Ok(weak) = HeaderValue::from_str(&format!("W/{text}"))
+    {
+        response.headers_mut().insert(header::ETAG, weak);
+    }
+    response
+}
+
+/// The strong validator of a file's bytes: a quoted SHA-256 prefix (128 bits).
+fn etag_of(content: &[u8]) -> String {
+    format!("\"{}\"", hex::encode(&Sha256::digest(content)[..16]))
+}
+
+/// Whether the request's `If-None-Match` names `etag` (weak comparison, `*`
+/// matches anything).
+fn none_match(request: &HeaderMap, etag: &str) -> bool {
+    request
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|inm| {
+            inm.split(',')
+                .map(str::trim)
+                .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
+        })
+}
+
+/// An HTTP-date (`Sun, 06 Nov 1994 08:49:37 GMT`).
+fn http_date(time: std::time::SystemTime) -> Option<String> {
+    let secs = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, 0)
+        .map(|dt| dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
 }
 
 /// Serve a static file.
@@ -28,7 +115,11 @@ pub fn router() -> Router<AppState> {
 /// every single request — which meant serving a file was the busiest environment
 /// reader in the process, and that a test could only steer it by mutating a
 /// process-global.
-async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -> Response<Body> {
+async fn serve_static(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    request_headers: HeaderMap,
+) -> Response<Body> {
     let path = path.trim_start_matches('/');
 
     let runtime = state.runtime();
@@ -40,13 +131,18 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
         if crate::cron::static_index_off(runtime.tenant_resolution) {
             return not_found();
         }
-        // The index's content addressed files never change under their names.
+        // The index's content addressed files never change under their names,
+        // so they are immutable for as long as a cache may keep them (one
+        // day, as before: removed content must not outlive that).
         // The fixed-name ones (`pagefind.js`, the UI files, the WASM and
         // `pagefind-entry.json`) are revalidated on every use, so a browser
-        // never pairs a cached runtime with an index from another release.
-        if !trovato_search_index::publish::is_content_addressed(rest) {
-            cache_control = "no-cache";
-        }
+        // never pairs a cached runtime with an index from another release;
+        // the `ETag` below makes that revalidation a 304.
+        cache_control = if trovato_search_index::publish::is_content_addressed(rest) {
+            "public, max-age=86400, immutable"
+        } else {
+            "no-cache"
+        };
         // The Pagefind index is served from wherever it is built, and only
         // from there, so a server never mixes its files with a stale copy.
         resolve_static_file(std::slice::from_ref(&runtime.pagefind_output_dir), rest).await
@@ -92,14 +188,33 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
     // Determine content type
     let content_type = mime_from_path(&file_path);
 
-    // Infallible: Response::builder() with hard-coded valid status and headers cannot fail
-    #[allow(clippy::unwrap_used)]
-    Response::builder()
-        .status(StatusCode::OK)
+    let etag = etag_of(&content);
+    let last_modified = fs::metadata(&file_path)
+        .await
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(http_date);
+
+    let mut builder = Response::builder()
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, cache_control)
-        .body(Body::from(content))
-        .unwrap()
+        .header(header::ETAG, &etag);
+    if let Some(date) = last_modified {
+        builder = builder.header(header::LAST_MODIFIED, date);
+    }
+    // The body depends on `Accept-Encoding` for the types gzip applies to,
+    // the 304 included, so a shared cache keeps the variants apart.
+    if is_compressible(content_type) {
+        builder = builder.header(header::VARY, "Accept-Encoding");
+    }
+    let (status, body) = if none_match(&request_headers, &etag) {
+        (StatusCode::NOT_MODIFIED, Body::empty())
+    } else {
+        (StatusCode::OK, Body::from(content))
+    };
+    // Infallible: Response::builder() with hard-coded valid status and headers cannot fail
+    #[allow(clippy::unwrap_used)]
+    builder.status(status).body(body).unwrap()
 }
 
 /// The part of a `/static/` path inside the Pagefind index, if it is one.
