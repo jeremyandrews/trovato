@@ -3078,7 +3078,7 @@ demo has no category page: no gather maps its categories to pages, and
 - **Not built here:** Foglio's `titles` lines carry no date (the kernel's
   `compact` lens draws the title only, for `dense` too); the front page
   pager; a category page in the demo; text spacing, focus, forced colours,
-  reduced motion and large print (BG27fc).
+  reduced motion and large print (BG27fc, below).
 
 ### Running the job against your own theme
 
@@ -3106,6 +3106,99 @@ defaults and font budget are read from its `theme.toml` and, for what a
 child leaves out, its base's. `THEME_PALETTES` (`bianco,seppia`) narrows
 the palettes checked. The database must start empty, as the seed refuses
 one that is not.
+
+## Part (f), last third: what this run built
+
+**Facts rechecked on `origin/main` at `a893b501` (2026-12-15).** As BG27fb
+left them: the job's one shard (`foglio`), its six pages, `trovato theme
+set` between palette groups, and the settings bounds in
+`theme/settings.rs` (`text_size` six steps 1.00 to 1.25, `line_length`,
+`density`, the theme's fonts, `scheme`, `palette`, `accent` as `#rrggbb`).
+Two things the checks needed were missing. The demo's posts had no link in
+their text, so nothing tested an underline in running text; the deep
+thread's post now links "the fig tree" to the post of that name. And the
+site's own rate limits (`search` 20 a minute, `register` 3 an hour) refuse
+a run that opens search several hundred times and registers on every
+pass, so the job's seed config raises both for the throwaway site. Neither
+the `[BG101]` regions nor the `[BG100]` menus were on `main`; the checks
+run on the six pages as they are.
+
+Every check runs on every page in every palette, light and dark, at 390 and
+1440, unless it says otherwise; `eachView` in `specs/demo.mjs` is that loop,
+and its results go to the job summary as one table row per check, palette,
+mode and width.
+
+- **Text spacing** (WCAG 1.4.12, `text-spacing.spec.mjs`). In a context
+  with `bypassCSP` (the sheet is inline), the W3C bookmarklet's values
+  (line height 1.5, letter spacing 0.12em, word spacing 0.16em, paragraphs
+  2em apart). Before and after, the elements that clip their overflow and
+  whose `scrollHeight` passes `clientHeight` by more than 1, and each pair of
+  sibling boxes that overlap (an inline box by its line fragments, from
+  `getClientRects()`); a fault only after the sheet fails. A box clipped to
+  1px (visually hidden text) is skipped.
+- **Focus** (WCAG 2.4.7, 2.4.11, 2.5.8, `focus.spec.mjs`). From the top of
+  the page, whatever a form focused on load, Tab until focus leaves the page
+  or comes round. Each control's boxes grown by 8px are shot focused and
+  then blurred, animations off; the pixels that change must be at least
+  twice the summed perimeters of its client rects, a 2px ring. A control
+  clipped to 1px is judged by its `label`. The point at the middle of its
+  first rect must hit the control or something inside it (no sticky header
+  over it). Its target (its label's, when it has one) is at least 24 by 24,
+  except a link inline in running text, which WCAG exempts.
+- **Forced colours** (`forced-colours.spec.mjs`). `forcedColors: 'active'`,
+  the focus walk again, then every visible button, input, select and
+  textarea (its label when clipped) has a border on every side or an
+  outline at least 1px wide. A checkbox or radio whose `appearance` is
+  `auto` is drawn by the system and exempt, and every one with no class of
+  the theme's must be such.
+- **Reduced motion** (`reduced-motion.spec.mjs`). `reducedMotion:
+  'reduce'`; no element or `::before` or `::after` has a transition, or an
+  animation that names one, longer than 0.01s.
+- **Large print** (`large-print.spec.mjs`). `text_size` 1.25 and browser
+  zoom 160% on a 1280 by 800 window: an 800 by 500 viewport at 1.6 device
+  pixels each. Reflow and text spacing again.
+- **Colour not alone** (WCAG 1.4.1, `colour-not-alone.spec.mjs`). Every
+  link inline in running text is underlined. An element in a state differs
+  from its plain state by `font-weight`, `text-decoration-line`, a border or
+  outline width or style, `::before` or `::after` `content`, an icon child,
+  or its text; colour, size and opacity do not count. The current menu link
+  is compared with another link of its menu; every control is compared with
+  itself disabled, and anything `aria-selected`, `aria-pressed` or
+  `aria-invalid` with itself without the state. The register form,
+  submitted with mismatched passwords and then valid, must each time show
+  words in a message that were not on the page before. The demo pages carry
+  no `aria-selected` or `aria-pressed` item, and no field the kernel marks
+  `aria-invalid`; the check judges them where a page has them.
+- **The option sweep** (`sweep.spec.mjs`). Each option alone, the rest the
+  theme's defaults: text size 1.00 and 1.25, each line length, density,
+  font (as heading and body), scheme and palette, and accents `#ff0000`,
+  `#80ff00`, `#00ffff` and `#8000ff`, a quarter of the wheel apart. On the
+  front page, the thread, a listing (search) and login: axe at 1440, then
+  reflow and text spacing at 320 by 256. It reads the options from the
+  theme's manifest, so a later theme's part adds its shard and gets the
+  sweep with it.
+- **Screenshots** for the contact sheet, kept with the job's results: the
+  login page in forced colours with a link and then a button focused, the
+  thread under deuteranopia (CDP `Emulation.setEmulatedVisionDeficiency`,
+  shots only), and the thread in large print, each in light and dark.
+  `docs/images/bg27fc/foglio.png` is the sheet.
+
+**What the checks found, and the fixes** (in `static/css/base.css` unless
+named, so for every theme):
+
+| Check | Found | Fix |
+|---|---|---|
+| Reduced motion | the kernel's 0.15s and 0.2s transitions on comments, fields and buttons ran regardless | a `prefers-reduced-motion: reduce` block holds every transition and animation to 0.01s and turns off smooth scrolling |
+| Focus | a 2px ring at 2px offset round a rounded button changes fewer pixels than the button's own 2px perimeter (490 of 508 on "Sign in") | the kernel ring is 3px; stock's own sheet keeps its 2px, so stock looks the same |
+| Focus | Tab scrolls a control just into view, so the ring below it was off screen | `scroll-margin-block: 1rem` on `:focus-visible` |
+| Focus | Foglio's blog name 17px tall, the login page's "Forgot password?" 17px | both `inline-block` at least 1.5rem tall (`foglio.css`, and `base.css` for the login link) |
+| Forced colours | the submit buttons and the search "Apply" button have no border, so with their fill gone they were bare text | under `forced-colors: active` every button has a 1px `ButtonText` border |
+| Colour not alone | every field and button disabled looked the same but for its colour | a disabled control (not a native checkbox or radio) has a 1px dashed outline inside its edge |
+
+Text spacing, large print, the underlines, the current menu link and the
+form messages passed as they were.
+
+**Shard time.** SHARD_TIMES
 
 ## Part (m), first third: what this run built
 

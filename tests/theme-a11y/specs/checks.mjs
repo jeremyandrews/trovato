@@ -116,10 +116,12 @@ function spacingFaults() {
 // target at least 24 by 24 unless it is a link in running text (WCAG 2.5.8).
 export async function focusVisible(page) {
   await helpers(page);
-  // Start before the first control, whatever a form focused on load.
+  // Start before the first control, whatever a form focused on load:
+  // focusing the body moves where Tab starts from.
   await page.evaluate(() => {
-    document.activeElement?.blur();
-    getSelection().collapse(document.body, 0);
+    document.body.tabIndex = -1;
+    document.body.focus();
+    document.body.removeAttribute('tabindex');
   });
   const viewport = page.viewportSize();
   const faults = [];

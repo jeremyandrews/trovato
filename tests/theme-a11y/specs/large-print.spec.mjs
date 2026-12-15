@@ -9,7 +9,7 @@ test.use({ bypassCSP: true, deviceScaleFactor: 1.6 });
 eachView(
   async (page, view) => {
     if (view.page === 'thread' && view.palette === palettes[0]) {
-      await page.locator('.item__content p').first().scrollIntoViewIfNeeded();
+      await page.getByRole('link', { name: 'the fig tree' }).scrollIntoViewIfNeeded();
       await shoot(page, `large-print-${view.scheme}`);
     }
     await reflows(page);
