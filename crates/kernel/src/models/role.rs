@@ -16,24 +16,15 @@ pub mod well_known {
     /// Authenticated user role (assigned to all logged-in users).
     pub const AUTHENTICATED_ROLE_ID: Uuid = Uuid::from_u128(2);
 
-    /// The anonymous role's machine name: what kernel code, group role
-    /// mappings, limits and budgets refer to it by. It never changes, whatever
-    /// the role is called.
-    pub const ANONYMOUS_MACHINE_NAME: &str = "anonymous";
+    /// The anonymous role's name, as the migration seeds it.
+    pub const ANONYMOUS_ROLE_NAME: &str = "anonymous user";
 
-    /// The authenticated role's machine name, as above.
-    pub const AUTHENTICATED_MACHINE_NAME: &str = "authenticated";
+    /// The authenticated role's name, as the migration seeds it.
+    pub const AUTHENTICATED_ROLE_NAME: &str = "authenticated user";
 
-    /// The anonymous role's label as the migration seeds it, which an
-    /// administrator may change. Only ever shown, never matched.
-    pub const ANONYMOUS_ROLE_LABEL: &str = "anonymous user";
-
-    /// The authenticated role's label as the migration seeds it.
-    pub const AUTHENTICATED_ROLE_LABEL: &str = "authenticated user";
-
-    /// The machine name of the `system` role the background service account
-    /// holds, as the migration seeds it.
-    pub const SYSTEM_MACHINE_NAME: &str = "system";
+    /// The `system` role the background service account holds, as the
+    /// migration seeds it.
+    pub const SYSTEM_ROLE_NAME: &str = "system";
 }
 
 /// Permissions the kernel itself defines.
@@ -401,8 +392,11 @@ pub fn implicit_grant_holds_on_site(from_network: bool, tenant: Uuid, permission
 /// and the permissions they grant, network only permissions already removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SiteAssignments {
-    /// The machine names of the site's own roles the user holds there.
+    /// The names of the site's own roles the user holds there (`local_name`).
     pub roles: Vec<String>,
+    /// Whether one of the roles assigned there has `is_admin`: the user then
+    /// holds every permission on this site, and on no other.
+    pub is_admin: bool,
     /// What the roles grant on the site, never a network only permission.
     pub permissions: Vec<String>,
 }
@@ -447,85 +441,23 @@ impl GrantDiff {
     }
 }
 
-/// The longest a machine name may be.
-pub const MACHINE_NAME_MAX: usize = 64;
-
-/// Whether `name` is a well formed role machine name: lowercase letters,
-/// digits and underscores, starting with a letter or digit, at most
-/// [`MACHINE_NAME_MAX`] long.
-pub fn is_valid_machine_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MACHINE_NAME_MAX
-        && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
-
-/// A label as a machine name: lowercased, every run of other characters one
-/// underscore, none at either end. The database applies the same rule
-/// (`role_machine_name_slug`) to a role inserted without one, except for a
-/// label with no letter or digit: this returns an empty string, so the admin
-/// form and a config import ask for a name, while the database falls back to
-/// `role` for code that inserts a role directly.
-pub fn machine_name_from_label(label: &str) -> String {
-    let mut out = String::new();
-    for c in label.chars().flat_map(char::to_lowercase) {
-        if c.is_ascii_lowercase() || c.is_ascii_digit() {
-            out.push(c);
-        } else if !out.ends_with('_') && !out.is_empty() {
-            out.push('_');
-        }
-    }
-    // Room for a numeric suffix within [`MACHINE_NAME_MAX`].
-    out.truncate(56);
-    out.trim_end_matches('_').to_string()
-}
-
-/// The machine name a stored reference to a role means. A machine name is
-/// itself; the two implicit roles' names from before machine names
-/// (`anonymous user`, `authenticated user`) are `anonymous` and
-/// `authenticated`; any other name is read as a label and folded the way the
-/// migration derived machine names ([`machine_name_from_label`]). Applied where
-/// a caller hands the kernel a role reference to store (a group type's site
-/// roles), so a plugin or a file written against the old names keeps mapping
-/// the role it meant instead of silently mapping none.
-pub fn machine_name_of_reference(name: &str) -> String {
-    if is_valid_machine_name(name) {
-        return name.to_string();
-    }
-    let trimmed = name.trim();
-    if trimmed.eq_ignore_ascii_case(well_known::ANONYMOUS_ROLE_LABEL) {
-        return well_known::ANONYMOUS_MACHINE_NAME.to_string();
-    }
-    if trimmed.eq_ignore_ascii_case(well_known::AUTHENTICATED_ROLE_LABEL) {
-        return well_known::AUTHENTICATED_MACHINE_NAME.to_string();
-    }
-    machine_name_from_label(trimmed)
-}
-
 /// Role record.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Role {
     pub id: Uuid,
-    /// The role's machine name: lowercase letters, digits and underscores,
-    /// unique among the network's roles (and among a site's own), fixed once
-    /// the role exists. Every reference to a role (a group rule's site roles,
-    /// an upload limit, an AI budget, a rate limit, a config file) names it by
-    /// this and never by the label. A config file written before machine names
-    /// existed omits it, and one is derived from the label on import.
-    #[serde(default)]
-    #[sqlx(default)]
-    pub machine_name: String,
-    /// The label: what a person reads, free to change. Stored in the `name`
-    /// column and written as `label` in a config file (`name` is read as an
-    /// alias, for files from before machine names).
-    #[serde(rename = "label", alias = "name")]
     pub name: String,
     /// Defaults to the time of deserialization, so a hand-written config file
     /// may omit it the way it may for every other config entity.
     #[serde(default = "Utc::now")]
     pub created: DateTime<Utc>,
+    /// Whether holding this role grants every permission, as Drupal's role
+    /// property of the same name does. The one way a user holds every
+    /// permission: no account is special by a flag or an id. A network role
+    /// with it grants nothing on a site's host; a site's own role with it
+    /// grants everything on that site only.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub is_admin: bool,
     /// The site a site's own role belongs to (hosted tenancy part 8), `None`
     /// for a network role. Never part of a config file: a site's role is the
     /// site's, not configuration.
@@ -543,7 +475,7 @@ impl Role {
         id: Uuid,
     ) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
-            "SELECT id, machine_name, name, created FROM roles WHERE id = $1 AND tenant_id IS NULL",
+            "SELECT id, name, created, is_admin FROM roles WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(id)
         .fetch_optional(pool)
@@ -553,29 +485,10 @@ impl Role {
         Ok(role)
     }
 
-    /// Find a network role by its machine name (never a site's own role).
-    pub async fn find_by_machine_name<'e, E: sqlx::PgExecutor<'e>>(
-        pool: E,
-        machine_name: &str,
-    ) -> Result<Option<Self>> {
-        let role = sqlx::query_as::<_, Role>(
-            "SELECT id, machine_name, name, created FROM roles \
-             WHERE machine_name = $1 AND tenant_id IS NULL",
-        )
-        .bind(machine_name)
-        .fetch_optional(pool)
-        .await
-        .context("failed to fetch role by machine name")?;
-
-        Ok(role)
-    }
-
-    /// Find a network role by its label (never a site's own role). A label
-    /// is for people: it is how a duplicate label is refused, never how a
-    /// role is referred to.
+    /// Find a network role by name (never a site's own role).
     pub async fn find_by_name(pool: &PgPool, name: &str) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
-            "SELECT id, machine_name, name, created FROM roles WHERE name = $1 AND tenant_id IS NULL",
+            "SELECT id, name, created, is_admin FROM roles WHERE name = $1 AND tenant_id IS NULL",
         )
         .bind(name)
         .fetch_optional(pool)
@@ -600,9 +513,7 @@ impl Role {
             .collect())
     }
 
-    /// Create a role from its label; the database derives its machine name
-    /// from the label, made unique with a numeric suffix when the name is
-    /// taken. Use [`Self::create_with_machine_name`] to choose it.
+    /// Create a new role.
     pub async fn create<'e, E: sqlx::PgExecutor<'e>>(pool: E, name: &str) -> Result<Self> {
         let id = Uuid::now_v7();
 
@@ -617,35 +528,24 @@ impl Role {
         Ok(role)
     }
 
-    /// Create a role with the machine name given, which must be well formed
-    /// ([`is_valid_machine_name`]) and unused among the network's roles. It
-    /// is the role's for good.
-    pub async fn create_with_machine_name<'e, E: sqlx::PgExecutor<'e>>(
+    /// Set whether a role grants every permission. The caller holds the last
+    /// administrator guard ([`AdminGuard`]) around it.
+    pub async fn set_is_admin<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
-        machine_name: &str,
-        label: &str,
-    ) -> Result<Self> {
-        anyhow::ensure!(
-            is_valid_machine_name(machine_name),
-            "a role's machine name is lowercase letters, digits and underscores"
-        );
-        let id = Uuid::now_v7();
-
-        let role = sqlx::query_as::<_, Role>(
-            "INSERT INTO roles (id, machine_name, name) VALUES ($1, $2, $3) RETURNING *",
+        id: Uuid,
+        is_admin: bool,
+    ) -> Result<Option<Self>> {
+        sqlx::query_as::<_, Role>(
+            "UPDATE roles SET is_admin = $1 WHERE id = $2 AND tenant_id IS NULL RETURNING *",
         )
+        .bind(is_admin)
         .bind(id)
-        .bind(machine_name)
-        .bind(label)
-        .fetch_one(pool)
+        .fetch_optional(pool)
         .await
-        .context("failed to create role")?;
-
-        Ok(role)
+        .context("failed to set the administrator property of a role")
     }
 
-    /// Change a role's label. Its machine name is not an argument and is not
-    /// written: nothing that refers to the role reads the label.
+    /// Update a role's name.
     pub async fn update<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
         id: Uuid,
@@ -859,9 +759,8 @@ impl Role {
         Ok(roles)
     }
 
-    /// The labels of the roles each of `user_ids` holds, `(user_id, label)` by
-    /// label: one query for a page of the people list. A label is unique among
-    /// roles (`roles.name`), so a caller tells a role by it.
+    /// The role names each of `user_ids` holds, `(user_id, name)` by name: one
+    /// query for a page of the people list.
     pub async fn names_for_users(pool: &PgPool, user_ids: &[Uuid]) -> Result<Vec<(Uuid, String)>> {
         sqlx::query_as::<_, (Uuid, String)>(
             "SELECT ur.user_id, r.name FROM user_roles ur \
@@ -921,9 +820,9 @@ impl Role {
         user_id: Uuid,
         tenant: Uuid,
     ) -> Result<SiteAssignments> {
-        let rows = sqlx::query_as::<_, (String, Option<String>)>(
+        let rows = sqlx::query_as::<_, (String, bool, Option<String>)>(
             r#"
-            SELECT r.machine_name, rp.permission
+            SELECT COALESCE(r.local_name, r.name), r.is_admin, rp.permission
             FROM user_tenant_role utr
             JOIN user_tenant ut
               ON ut.user_id = utr.user_id AND ut.tenant_id = utr.tenant_id AND ut.is_active
@@ -931,23 +830,25 @@ impl Role {
             LEFT JOIN role_permissions rp ON rp.role_id = r.id
             WHERE utr.user_id = $1 AND utr.tenant_id = $2
             UNION ALL
-            SELECT r.machine_name, rp.permission
+            SELECT r.local_name, false, rp.permission
             FROM roles r
             LEFT JOIN role_permissions rp ON rp.role_id = r.id
-            WHERE r.tenant_id = $2 AND r.machine_name = $3
+            WHERE r.tenant_id = $2 AND r.local_name = $3
             "#,
         )
         .bind(user_id)
         .bind(tenant)
-        .bind(well_known::AUTHENTICATED_MACHINE_NAME)
+        .bind(well_known::AUTHENTICATED_ROLE_NAME)
         .fetch_all(pool)
         .await
         .context("failed to get the user's roles on the site")?;
 
         let mut roles = std::collections::BTreeSet::new();
         let mut permissions = std::collections::BTreeSet::new();
-        for (role, permission) in rows {
+        let mut is_admin = false;
+        for (role, role_is_admin, permission) in rows {
             roles.insert(role);
+            is_admin |= role_is_admin;
             if let Some(permission) = permission
                 && (!is_network_only(&permission) || is_site_format_permission(tenant, &permission))
             {
@@ -956,6 +857,7 @@ impl Role {
         }
         Ok(SiteAssignments {
             roles: roles.into_iter().collect(),
+            is_admin,
             permissions: permissions.into_iter().collect(),
         })
     }
@@ -971,11 +873,11 @@ impl Role {
         let rows = sqlx::query_as::<_, (bool, String)>(
             "SELECT r.tenant_id IS NULL, rp.permission FROM roles r \
              JOIN role_permissions rp ON rp.role_id = r.id \
-             WHERE r.id = $1 OR (r.tenant_id = $2 AND r.machine_name = $3)",
+             WHERE r.id = $1 OR (r.tenant_id = $2 AND r.local_name = $3)",
         )
         .bind(well_known::ANONYMOUS_ROLE_ID)
         .bind(tenant)
-        .bind(well_known::ANONYMOUS_MACHINE_NAME)
+        .bind(well_known::ANONYMOUS_ROLE_NAME)
         .fetch_all(pool)
         .await
         .context("failed to get the anonymous permissions on the site")?;
@@ -1007,6 +909,107 @@ impl Role {
         .context("failed to get user permissions")?;
 
         Ok(permissions)
+    }
+}
+
+/// The name of the role the installer and the migration create with
+/// [`Role::is_admin`] set. Nothing reads the name for a decision: the
+/// property decides. It exists so the installer, the command line and a
+/// person can find the role.
+pub const ADMINISTRATOR_ROLE_NAME: &str = "administrator";
+
+/// The refusal for a change that would leave no active user holding a role
+/// with [`Role::is_admin`]. Carries the reason for the person who asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastAdministrator {
+    /// What was being done, for the message: "removing the role from this
+    /// user", "blocking this user", and so on.
+    pub action: &'static str,
+}
+
+impl std::fmt::Display for LastAdministrator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Refused: {} would leave no active user holding an administrator role \
+             (a role with the every permission setting). Give such a role to \
+             another active user first.",
+            self.action
+        )
+    }
+}
+
+impl std::error::Error for LastAdministrator {}
+
+/// The last administrator guard, held across one change in its transaction.
+///
+/// [`AdminGuard::begin`] takes a transaction scoped advisory lock (so two
+/// concurrent removals cannot each see the other's administrator) and counts
+/// the active users holding a network role with `is_admin`. After the change
+/// has been made on the same connection, [`AdminGuard::finish`] counts again
+/// and refuses when the site had an administrator and now has none. A site
+/// that had none to begin with (a fresh install) is never refused, so this
+/// only ever stops a change from taking the last one away.
+#[derive(Debug)]
+pub struct AdminGuard {
+    before: i64,
+}
+
+/// Active users holding a network role with `is_admin`, the one count the
+/// guard and the user model share.
+pub(crate) const ACTIVE_ADMIN_COUNT: &str = "SELECT COUNT(DISTINCT u.id) FROM users u \
+     JOIN user_roles ur ON ur.user_id = u.id \
+     JOIN roles r ON r.id = ur.role_id \
+     WHERE r.is_admin AND r.tenant_id IS NULL AND u.status = 1 \
+       AND u.id <> '00000000-0000-0000-0000-000000000000'";
+
+impl AdminGuard {
+    /// Lock and count, on the transaction that will make the change.
+    pub async fn begin(conn: &mut sqlx::PgConnection) -> Result<Self> {
+        sqlx::query("SELECT pg_advisory_xact_lock(9401)")
+            .execute(&mut *conn)
+            .await
+            .context("failed to lock the administrator guard")?;
+        let before = sqlx::query_scalar::<_, i64>(ACTIVE_ADMIN_COUNT)
+            .fetch_one(&mut *conn)
+            .await
+            .context("failed to count the administrators")?;
+        Ok(Self { before })
+    }
+
+    /// Count again after the change; refuse with `action` when it took the
+    /// last administrator away. The caller rolls its transaction back on `Err`
+    /// and may downcast the error to [`LastAdministrator`].
+    pub async fn finish(self, conn: &mut sqlx::PgConnection, action: &'static str) -> Result<()> {
+        if self.before == 0 {
+            return Ok(());
+        }
+        let after = sqlx::query_scalar::<_, i64>(ACTIVE_ADMIN_COUNT)
+            .fetch_one(&mut *conn)
+            .await
+            .context("failed to count the administrators")?;
+        if after == 0 {
+            return Err(LastAdministrator { action }.into());
+        }
+        Ok(())
+    }
+}
+
+/// Whether a holder of a role with `is_admin` holds `permission` on the
+/// request's host: everything off a site; on a site's host everything but
+/// what no site role may hold ([`is_network_only`]), so a site's own
+/// administrator role never reaches the network's definitions, accounts or
+/// install. A network role with `is_admin` is not a holder on a site's host
+/// at all (`PermissionService` leaves it out there).
+pub fn administrator_holds(permission: &str) -> bool {
+    match crate::tenant_scope::current()
+        .filter(|scope| {
+            !scope.network_host && scope.tenant != crate::models::tenant::DEFAULT_TENANT_ID
+        })
+        .map(|scope| scope.tenant)
+    {
+        None => true,
+        Some(site) => !is_network_only(permission) || is_site_format_permission(site, permission),
     }
 }
 
