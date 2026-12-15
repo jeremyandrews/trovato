@@ -101,6 +101,10 @@ struct Directory {
     /// The disabled sites (`tenant.status = false`, hosted tenancy part 8),
     /// each with what the gate needs to know about it.
     disabled: HashMap<uuid::Uuid, DisabledSite>,
+    /// Each site's own rate limit budgets, where the operator set any
+    /// (`trovato site limits`, BG66a); a site not here has the install wide
+    /// defaults.
+    rate_limits: HashMap<uuid::Uuid, crate::middleware::SiteRateLimits>,
 }
 
 /// What [`refuse_on_disabled_site`] knows about one disabled site: who may still
@@ -133,6 +137,18 @@ impl TenantDirectory {
         self.map.read().addresses.get(&tenant).cloned()
     }
 
+    /// `tenant`'s own rate limit budgets (BG66a), the default (both `None`)
+    /// when the operator set none. Read by the rate limit layer on every
+    /// request on a site's host: a hash lookup and a copy, no allocation.
+    pub fn rate_limits_of(&self, tenant: uuid::Uuid) -> crate::middleware::SiteRateLimits {
+        self.map
+            .read()
+            .rate_limits
+            .get(&tenant)
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Whether `tenant` is a disabled site.
     pub fn is_disabled(&self, tenant: uuid::Uuid) -> bool {
         self.map.read().disabled.contains_key(&tenant)
@@ -163,17 +179,45 @@ impl TenantDirectory {
     pub async fn reload_from_db(&self, pool: &PgPool) -> anyhow::Result<()> {
         // Ordered so each site's address domain comes first among its rows:
         // the primary one, else the oldest, then by name.
-        let rows = sqlx::query_as::<_, (String, uuid::Uuid, String, String)>(
-            "SELECT td.hostname, t.id, t.name, t.machine_name \
+        // The site's own rate limit budgets ride the same statement: a site
+        // with no domain answers no request, so it needs none.
+        let rows = sqlx::query_as::<
+            _,
+            (
+                String,
+                uuid::Uuid,
+                String,
+                String,
+                Option<serde_json::Value>,
+            ),
+        >(
+            "SELECT td.hostname, t.id, t.name, t.machine_name, t.data -> 'rate_limit' \
              FROM tenant_domain td JOIN tenant t ON t.id = td.tenant_id \
              ORDER BY td.is_primary DESC, td.created, td.hostname",
         )
         .fetch_all(pool)
         .await?;
         let mut addresses: HashMap<uuid::Uuid, Arc<str>> = HashMap::new();
+        let mut rate_limits: HashMap<uuid::Uuid, crate::middleware::SiteRateLimits> =
+            HashMap::new();
         let map: HashMap<String, TenantContext> = rows
             .into_iter()
-            .map(|(hostname, id, name, machine_name)| {
+            .map(|(hostname, id, name, machine_name, limits)| {
+                if let Some(limits) = limits
+                    && !rate_limits.contains_key(&id)
+                {
+                    match serde_json::from_value::<crate::middleware::SiteRateLimits>(limits) {
+                        Ok(limits) if !limits.is_default() => {
+                            rate_limits.insert(id, limits);
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!(
+                            site = %id,
+                            error = %e,
+                            "a site's stored rate limits do not parse; it has the defaults"
+                        ),
+                    }
+                }
                 // The network's address is `SITE_URL`, whatever names the
                 // default site also answers on (the `BASE_DOMAIN` apex).
                 if id != DEFAULT_TENANT_ID {
@@ -215,6 +259,7 @@ impl TenantDirectory {
                 hosts: map,
                 addresses,
                 disabled,
+                rate_limits,
             }),
         );
         drop(old);

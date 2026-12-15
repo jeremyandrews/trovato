@@ -400,6 +400,24 @@ enum SiteAction {
         #[command(subcommand)]
         action: SitePluginAction,
     },
+    /// A site's own rate limit budgets, requests and writes a minute counted
+    /// on its own host across every server: show them, set either, or clear
+    /// both back to the install wide defaults (`rate_limit.site`,
+    /// `rate_limit.site_writes`). Live on every server within a second.
+    Limits {
+        /// The site's machine name.
+        machine_name: String,
+        /// Requests a minute on the site's host (static files excepted).
+        #[arg(long)]
+        requests: Option<u32>,
+        /// Writes (any method but GET, HEAD and OPTIONS) a minute on the
+        /// site's host.
+        #[arg(long)]
+        writes: Option<u32>,
+        /// Give the site the install wide defaults again.
+        #[arg(long, conflicts_with_all = ["requests", "writes"])]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2594,6 +2612,48 @@ async fn set_site_enabled(
     Ok(())
 }
 
+/// `trovato site limits`: show a site's budgets, or set the ones given (the
+/// other kept) or clear both, then the bump that tells every server.
+async fn site_limits(
+    pool: &sqlx::PgPool,
+    config: &Config,
+    machine_name: &str,
+    requests: Option<u32>,
+    writes: Option<u32>,
+    clear: bool,
+) -> Result<()> {
+    let current = services::site_roles::rate_limits(pool, machine_name).await?;
+    let changed = clear || requests.is_some() || writes.is_some();
+    let limits = if clear {
+        trovato_kernel::middleware::SiteRateLimits::default()
+    } else {
+        trovato_kernel::middleware::SiteRateLimits {
+            requests: requests.or(current.requests),
+            writes: writes.or(current.writes),
+        }
+    };
+    if changed {
+        services::site_roles::set_rate_limits(pool, machine_name, limits).await?;
+    }
+    let defaults = trovato_kernel::middleware::RateLimitConfig::default();
+    let describe = |own: Option<u32>, default: u32, what: &str| match own {
+        Some(n) => format!("{n} {what} a minute (its own)"),
+        None => format!("{what} a minute: the install default ({default} unless configured)"),
+    };
+    println!(
+        "{machine_name}: {}; {}.",
+        describe(limits.requests, defaults.site.0, "requests"),
+        describe(limits.writes, defaults.site_writes.0, "writes"),
+    );
+    if changed {
+        println!(
+            "{}",
+            bump_from_cli(config, &[CacheKind::TenantDomains]).await
+        );
+    }
+    Ok(())
+}
+
 /// `trovato site`: `create` calls into `services::tenant_service`, the rest
 /// into `services::site_roles`, the same paths the admin screens a later
 /// part adds call through.
@@ -2757,6 +2817,14 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
         }
         SiteAction::Disable { machine_name } => {
             set_site_enabled(&pool, &config, &machine_name, false).await?;
+        }
+        SiteAction::Limits {
+            machine_name,
+            requests,
+            writes,
+            clear,
+        } => {
+            site_limits(&pool, &config, &machine_name, requests, writes, clear).await?;
         }
         SiteAction::Enable { machine_name } => {
             set_site_enabled(&pool, &config, &machine_name, true).await?;
