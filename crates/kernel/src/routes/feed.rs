@@ -1609,14 +1609,8 @@ impl Validators {
     /// when it is sent, `If-Modified-Since` only when it is not (RFC 9110
     /// §13.2.2).
     fn matches(&self, request: &HeaderMap) -> bool {
-        if let Some(inm) = request.get(header::IF_NONE_MATCH) {
-            let Ok(inm) = inm.to_str() else {
-                return false;
-            };
-            return inm
-                .split(',')
-                .map(str::trim)
-                .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == self.etag);
+        if request.contains_key(header::IF_NONE_MATCH) {
+            return super::static_files::none_match(request, &self.etag);
         }
         let (Some(ims), Some(newest)) =
             (request.get(header::IF_MODIFIED_SINCE), self.last_modified)

@@ -343,9 +343,10 @@ BL-153 for what is still open.
 
 ### Static files: validators, lifetimes and gzip (B286)
 
-Every `/static/` response carries a strong `ETag` (a hash of the file's bytes)
-and a `Last-Modified`, and a request whose `If-None-Match` names the `ETag`
-gets a `304` with no body.
+A `/static/` response for a file that exists carries an `ETag` (a hash of the
+file's bytes) and a `Last-Modified` (the file's modification time, left out if
+the file system does not give one), and a request whose `If-None-Match` names
+the `ETag` gets a `304` with no body.
 
 | Files | `Cache-Control` |
 | --- | --- |
@@ -355,12 +356,18 @@ gets a `304` with no body.
 
 The lifetime stays one day so removed content does not outlive it in caches.
 
-Text, JavaScript, CSS, JSON and SVG (over 32 bytes) are gzip compressed when
-the browser sends `Accept-Encoding: gzip`, on `/static/` only, with
+Text, JavaScript, CSS, JSON and SVG of 32 bytes or more are gzip compressed
+when the browser sends `Accept-Encoding: gzip`, on `/static/` only, with
 `Vary: Accept-Encoding`. Pagefind's index files and WASM are gzip inside
-already and are never compressed again. A compressed response carries its
-`ETag` as a weak one (`W/"..."`), because the tag hashes the file and not the
-encoded body; `If-None-Match` still matches it. A reverse proxy that already
-compresses can stay in front as is (a response that already has a
-`Content-Encoding` is left alone), or can be set to pass `/static/` through if
-you would rather it did the work.
+already and are never compressed again. The `ETag` is strong, except on a
+response that may go out gzipped (an eligible type, 32 bytes or more, and a
+request that accepts gzip): there it is weak (`W/"..."`), on the `200` and on
+the `304` alike, because the tag hashes the file and not the encoded body.
+`If-None-Match` is compared weakly, so revalidation still gets its `304`.
+
+A reverse proxy that already compresses can stay in front as is: a response
+that already has a `Content-Encoding` is left alone. To have the proxy do the
+compressing instead, make it send no `Accept-Encoding` to the kernel for
+`/static/` (nginx: `proxy_set_header Accept-Encoding "";` in that location,
+with `gzip on;` for the browser side). The kernel has no switch to turn its
+own compression off.

@@ -134,7 +134,7 @@ fn scolta_js_is_gzipped_when_accepted_and_plain_otherwise() {
         // goes out weak, and a revalidation with it still gets a 304.
         let etag = header_str(&headers, header::ETAG).to_string();
         assert!(etag.starts_with("W/\""), "weak on an encoded body: {etag}");
-        let (status, _, body) = get(
+        let (status, headers304, body) = get(
             app,
             "/static/js/scolta.js",
             &[("accept-encoding", "gzip"), ("if-none-match", &etag)],
@@ -142,6 +142,8 @@ fn scolta_js_is_gzipped_when_accepted_and_plain_otherwise() {
         .await;
         assert_eq!(status, StatusCode::NOT_MODIFIED);
         assert!(body.is_empty());
+        assert_eq!(header_str(&headers304, header::ETAG), etag, "the 200's tag");
+        assert!(header_str(&headers304, header::VARY).contains("Accept-Encoding"));
 
         let (status, headers, body) = get(app, "/static/js/scolta.js", &[]).await;
         assert_eq!(status, StatusCode::OK);
@@ -177,5 +179,30 @@ fn pagefind_index_files_and_wasm_are_never_compressed() {
             assert!(!headers.contains_key(header::CONTENT_ENCODING), "{name}");
             assert_eq!(body, big, "{name}");
         }
+    });
+}
+
+#[test]
+fn every_if_none_match_field_counts_and_a_quoted_comma_is_not_a_separator() {
+    run_test(async {
+        let app = shared_app().await;
+        let url = "/static/js/scolta.js";
+        let (_, headers, _) = get(app, url, &[]).await;
+        let etag = header_str(&headers, header::ETAG).to_string();
+
+        // A match in the second field is a match.
+        let (status, _, body) = get(
+            app,
+            url,
+            &[("if-none-match", "\"other\""), ("if-none-match", &etag)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+
+        // One opaque tag that contains a comma and a `*` is not a wildcard.
+        let (status, _, body) = get(app, url, &[("if-none-match", "\"a,*,b\"")]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.is_empty());
     });
 }
