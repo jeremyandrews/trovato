@@ -191,6 +191,45 @@ included, and a person steering a service is seen under their own identity. A
 change to these rules takes effect only with a `tofu apply` in each env that
 uses the module (management, log-archive and each install).
 
+#### What a root console visit sends, and what an alert looks like
+
+Root pages on what matters, once per console visit: the sign-in (a failed one
+too), then one page for each change root makes, and one for any read-only call
+by root that did not come from a console session (root has no access keys, so
+such a call is a stranger). A read-only call from a console session pages
+nothing and sends no mail: the sign-in already announced the session, and the
+trail keeps every call. (Before, every call root made was a page, and the
+console's own background reads made about thirty in a minute.)
+
+Every alert, page and morning, is plain text: one sentence first, then
+labelled lines, then a link to the full event (CloudTrail event history, or
+the finding in GuardDuty),
+never the event's JSON. A root sign-in arrives as:
+
+```text
+Root user sign-in attempt to the Trovato console, result Success, account 953326304502.
+rule: A root user sign-in attempt to the console (success or failure)
+result: Success
+account: 953326304502
+region: us-east-1
+who: arn:aws:iam::953326304502:root
+event: signin.amazonaws.com ConsoleLogin
+source IP: 45.141.229.84
+MFA: Yes
+time (UTC): 2026-12-15T14:08:01Z
+event id: bbbbbbbb-0000-0000-0000-000000000002
+https://us-east-1.console.aws.amazon.com/cloudtrailv2/home?region=us-east-1#/events/bbbbbbbb-0000-0000-0000-000000000002
+```
+
+A value the event does not carry leaves its line empty (`MFA: `). EventBridge
+mails every such alert from SNS with the subject "AWS Notification Message";
+`scripts/test-alert-patterns.sh` renders each template over sample events.
+
+This change reaches an account only with a `tofu apply` in every env that uses
+the alerts module: management first, then log-archive, then each install and
+scratch (the `tofu apply` commands: management above, log-archive and the
+installs in the steps below).
+
 ### Step 5. Admin sessions, the state grant, and no more bootstrap user
 
 On each admin's machine, one profile per account (the start URL is the
