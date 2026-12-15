@@ -82,8 +82,9 @@ async fn on<F: std::future::Future>(tenant: Uuid, fut: F) -> F::Output {
 /// Every boundary list is keyed by the types set to stay out of the sitemap, so
 /// a test that creates such a type (a writer) would rebuild the list under a
 /// test that changes rows between two reads (a reader) and renumber its chunks.
-static EXCLUSIONS: std::sync::LazyLock<std::sync::Arc<tokio::sync::RwLock<()>>> =
-    std::sync::LazyLock::new(Default::default);
+/// A turn that holds across processes: a writer in the other copy renumbers the
+/// chunks the same way.
+static EXCLUSIONS: common::SiteLock = common::SiteLock::new("sitemap_exclusions");
 
 /// A type of this test's own, removed when it ends.
 async fn item_type(app: &TestApp, name: &str, settings: serde_json::Value) {
@@ -275,7 +276,7 @@ fn the_chunks_together_list_each_item_once_newest_change_first() {
 #[test]
 fn an_item_edited_between_two_chunk_reads_is_not_listed_twice() {
     run_test(async {
-        common::hold_until_cleanup(EXCLUSIONS.clone().read_owned().await);
+        EXCLUSIONS.hold_shared().await;
         let app = shared_app().await;
         let tenant = site(app).await;
         item_type(app, "b501_edit", serde_json::json!({ "fields": [] })).await;
@@ -296,7 +297,7 @@ fn an_item_edited_between_two_chunk_reads_is_not_listed_twice() {
 #[test]
 fn a_chunk_never_lists_more_than_the_chunk_size() {
     run_test(async {
-        common::hold_until_cleanup(EXCLUSIONS.clone().read_owned().await);
+        EXCLUSIONS.hold_shared().await;
         let app = shared_app().await;
         let tenant = site(app).await;
         item_type(app, "b501_limit", serde_json::json!({ "fields": [] })).await;
@@ -314,7 +315,7 @@ fn a_chunk_never_lists_more_than_the_chunk_size() {
 #[test]
 fn a_type_left_out_of_the_sitemap_lists_none_of_its_items() {
     run_test(async {
-        common::hold_until_cleanup(EXCLUSIONS.clone().write_owned().await);
+        EXCLUSIONS.hold().await;
         let app = shared_app().await;
         let tenant = site(app).await;
         item_type(app, "b501_listed", serde_json::json!({ "fields": [] })).await;
@@ -614,7 +615,7 @@ async fn stored_settings(app: &TestApp, name: &str) -> serde_json::Value {
 #[test]
 fn the_content_type_form_saves_both_sitemap_settings() {
     run_test(async {
-        common::hold_until_cleanup(EXCLUSIONS.clone().write_owned().await);
+        EXCLUSIONS.hold().await;
         let app = shared_app().await;
         form_type(app, "b501_form_saved").await;
 
@@ -658,7 +659,7 @@ fn the_content_type_form_refuses_a_field_that_is_not_a_checkbox() {
 #[test]
 fn an_item_written_while_the_boundary_list_is_cached_is_listed_at_once() {
     run_test(async {
-        common::hold_until_cleanup(EXCLUSIONS.clone().read_owned().await);
+        EXCLUSIONS.hold_shared().await;
         let app = shared_app().await;
         let tenant = site(app).await;
         item_type(app, "b501_rebuild", serde_json::json!({ "fields": [] })).await;
@@ -692,7 +693,7 @@ fn an_item_written_while_the_boundary_list_is_cached_is_listed_at_once() {
 #[test]
 fn a_site_with_nothing_to_list_keeps_its_empty_list_instead_of_walking_again() {
     run_test(async {
-        common::hold_until_cleanup(EXCLUSIONS.clone().write_owned().await);
+        EXCLUSIONS.hold().await;
         let app = shared_app().await;
         let tenant = site(app).await;
         item_type(
