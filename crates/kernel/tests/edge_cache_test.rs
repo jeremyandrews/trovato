@@ -44,6 +44,19 @@ const ITEM_TYPE: &str = "edge_cache_test_item";
 /// Advisory-lock key guarding this file's item-type seeding.
 const TYPE_SEED_LOCK: i64 = 0x_B303_0000_0001;
 
+/// `TestApp::with_config`, and the app's pool closed when the test ends. The app
+/// keeps background tasks that hold the pool, so a dropped app's connections
+/// stay open for the life of the process: one per test here would run the
+/// server out of connections beside the other copy of this binary.
+async fn build_app(customize: impl FnOnce(&mut trovato_kernel::config::Config)) -> TestApp {
+    let app = TestApp::with_config(customize).await;
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        pool.close().await;
+    });
+    app
+}
+
 fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
 }
@@ -197,7 +210,7 @@ fn small_pool(c: &mut trovato_kernel::config::Config) {
 
 /// Build a `TestApp` with edge caching on: 60s browser, 600s shared.
 async fn app_with_edge_cache_on() -> TestApp {
-    TestApp::with_config(|c| {
+    build_app(|c| {
         small_pool(c);
         c.runtime.edge_cache.max_age = 60;
         c.runtime.edge_cache.s_maxage = 600;
@@ -611,7 +624,7 @@ fn a_404_is_never_public() {
 fn with_settings_unset_the_anonymous_page_carries_no_public_and_the_signed_in_one_is_private() {
     run_test(async {
         let _guard = TEST_SERIAL.lock().await;
-        let app = TestApp::with_config(small_pool).await;
+        let app = build_app(small_pool).await;
         let id = create_published_item(&app, "B303 unset settings item", 0).await;
 
         let response = get(&app, &prefixed_item_path(id)).await;
@@ -637,7 +650,7 @@ fn with_settings_unset_the_anonymous_page_carries_no_public_and_the_signed_in_on
 fn a_configured_tag_header_name_is_comma_separated() {
     run_test(async {
         let _guard = TEST_SERIAL.lock().await;
-        let app = TestApp::with_config(|c| {
+        let app = build_app(|c| {
             small_pool(c);
             c.runtime.edge_cache.max_age = 60;
             c.runtime.edge_cache.s_maxage = 600;
@@ -766,7 +779,7 @@ fn trovato_cdn_purge_http_delivers_item_tile_and_everything_purges() {
         trovato_kernel::host::allow_loopback_http_for_tests(&mock_url);
         let dispatcher = load_purge_http_dispatcher();
 
-        let app = TestApp::with_config(small_pool).await;
+        let app = build_app(small_pool).await;
         trovato_kernel::models::SiteConfig::set(
             &app.db,
             "plugin.trovato_cdn_purge_http.url",
@@ -1042,7 +1055,7 @@ fn form_pairs_by_form_id(html: &str, form_id: &str) -> (String, String) {
 fn the_admin_purge_form_validates_and_takes_both_scopes() {
     run_test(async {
         let _guard = TEST_SERIAL.lock().await;
-        let app = TestApp::with_config(small_pool).await;
+        let app = build_app(small_pool).await;
 
         let name = username("b303purgeform");
         app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
@@ -1193,7 +1206,7 @@ fn the_admin_everything_purge_dispatches_all_true_through_a_real_plugin() {
         .expect("install trovato_cdn_purge_http");
         setup_pool.close().await;
 
-        let app = TestApp::with_config(|c| {
+        let app = build_app(|c| {
             small_pool(c);
             c.plugins_dirs = vec![plugins_dir()];
         })
@@ -1279,7 +1292,7 @@ fn the_admin_everything_purge_dispatches_all_true_through_a_real_plugin() {
 fn the_admin_purge_form_refuses_anyone_without_permission() {
     run_test(async {
         let _guard = TEST_SERIAL.lock().await;
-        let app = TestApp::with_config(small_pool).await;
+        let app = build_app(small_pool).await;
         let name = username("b303purgedenied");
         app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
             .await;
@@ -1411,7 +1424,7 @@ async fn recording_purge_plugin() -> (
     let (mock_url, bodies) = recording_server().await;
     trovato_kernel::host::allow_loopback_http_for_tests(&mock_url);
     let dispatcher = load_purge_http_dispatcher();
-    let app = TestApp::with_config(small_pool).await;
+    let app = build_app(small_pool).await;
     trovato_kernel::models::SiteConfig::set(&app.db, URL_KEY, serde_json::json!(mock_url))
         .await
         .expect("configure the purge plugin's url");

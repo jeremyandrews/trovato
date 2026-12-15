@@ -72,10 +72,15 @@ async fn mode_on(app: &TestApp) -> bool {
         .unwrap_or(false)
 }
 
+/// Maintenance mode answers every page 503, so the test that turns it on holds
+/// the turn of that name alone, across processes.
+static MAINTENANCE: common::SiteLock = common::SiteLock::new("maintenance_mode");
+
 #[test]
 fn maintenance_mode_turns_the_site_away_except_for_admins_and_sign_in() {
     run_test(async {
         let app = shared_app().await;
+        MAINTENANCE.hold().await;
         let db = app.db.clone();
         common::defer_cleanup(move || async move {
             SiteConfig::set(&db, MAINTENANCE_MODE_KEY, serde_json::json!(false))
