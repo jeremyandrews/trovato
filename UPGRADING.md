@@ -1027,6 +1027,119 @@ element the same way. Run the site with `CSP_REPORT_ONLY=true` and watch the
 browser console, or a configured `CSP_REPORT_URI`, for a `style-src` violation
 naming the file to fix.
 
+### `DATA_DIR`
+
+**Who this affects:** only a site that sets the new `DATA_DIR`. Nothing moves
+without it: with `DATA_DIR` unset, uploads and the search index stay where
+they are today. A site that sets it must move its existing `uploads` and
+`static/pagefind` directories under `$DATA_DIR` first (as `uploads` and
+`pagefind`), or set `UPLOADS_DIR` and `PAGEFIND_OUTPUT_DIR` to the old places.
+See [read only root](docs/deployment/read-only-root.md).
+
+### The unversioned `/api/...` paths are gone, and the stage routes call tools
+
+**Who this affects:** any client that still calls a kernel JSON route at its
+old unversioned path (`/api/items`, `/api/item/{id}`, `/api/comment/{id}`,
+`/api/category`, `/api/tag`, `/api/tokens`, `/api/batch`, `/api/search`,
+`/api/query/{id}`, `/api/block-editor/...`, `/api/ai/assist`,
+`/api/openapi.json` and the rest of the deprecated aliases), and any client of
+the stage routes under `/api/v1/stages`.
+
+**What changed:**
+
+- Every deprecated alias answered `Deprecation: true` since the `/api/v1`
+  prefix arrived. They now answer 404. Use the same path under `/api/v1`.
+- `GET /api/v1/stages`, `GET /api/v1/stages/{id}/review`,
+  `POST /api/v1/stages/{id}/publish` and `POST /api/v1/stages/{id}/discard` are
+  adapters over the tools `stage_list`, `stage_review`, `stage_publish` and
+  `stage_discard`. The paths are unchanged; the answers differ:
+  - the list is `{data, total, page, per_page}`, not a bare array;
+  - a stale publish is `409` with `{error: "conflict", message, detail}`, the
+    fresh review under `detail` (it was `{error: "stale_review", message,
+    review}`);
+  - a refused request (a bad entity key) is `422` with the field error shape
+    (it was `400`);
+  - `preview` in a discard body must be `true` or `false`; any other value is
+    `400` and nothing is discarded;
+  - `discard` with `preview: true` answers the tool's description
+    (`{summary, details}`), not the bare preview;
+  - a publish or discard by an API token that does not hold the `apply` grant
+    is stored as a proposal and answers `202`; a browser session and a token
+    with `apply` still run it directly.
+- `/api/v1/openapi.json` now takes the request and response schemas of a route
+  that is an adapter from the tool registry (`x-tool`, `x-effect`).
+
+**To find out before upgrading** whether a client is affected, look in the web
+server's access log for `/api/` paths that do not start with `/api/v1/`; the
+responses to them already carry the `Deprecation` header.
+
+### A plugin exposes an operation as a tool, and `tap_api` is gone
+
+**Who this affects:** every plugin that implements `tap_api` or
+`tap_assistant_tool`, uses `MenuRoute::api`, or builds an `AssistantTool`, and
+every client of a plugin's JSON route. A site that runs only the plugins in this
+repository needs nothing: they are migrated.
+
+**What changed, and the replacement for each:**
+
+- The tap `tap_api` is removed from the SDK, the WIT and the dispatcher. A
+  page for a browser (HTML, a form, a redirect, a download) is a plugin page
+  route: declare it with `MenuRoute::route(method, path, callback)` (what
+  `MenuRoute::api` was, with `handler_type = "route"`) and answer it in the new
+  tap `tap_page`, whose input and output are the unchanged `ApiRequest` and
+  `ApiResponse`. List `tap_page` in `[taps] implements` instead of `tap_api`.
+- A route that served JSON is a tool. Declare it in the new tap `tap_tools`
+  (`ToolDeclaration`) and answer it in the new tap `tap_tool` (`ToolRequest`,
+  `ToolResponse`). It is then on `GET /api/v1/tools`, `POST /api/v1/tools/{name}`,
+  MCP and the AI Assistant, through one invoker. Its old path is gone; the
+  tool name is `<plugin>_<action>`.
+- A menu entry with `handler_type = "api"` is dropped at startup, with the
+  reason shown on `/admin/plugins` (the site still boots). Use
+  `handler_type = "route"` for a page, a tool for JSON.
+- `tap_assistant_tool` is removed, with the types `AssistantTool`,
+  `AssistantToolKind`, `AssistantToolMode`, `AssistantToolCall`,
+  `AssistantToolResult` and `AssistantRisk`, and `RegisteredScope::tool` and
+  `write_tool_count`. `AssistantScope::tools` is now a list of registered tool
+  names (`AssistantScope::tool(name)` and `tools([...])` take names); a scope
+  naming an unknown tool is dropped at boot with a reason. Declare each tool in
+  `tap_tools`, with its effect (`read`, `write` or `destructive`) in place of
+  the old kind and risk: a write becomes a proposal on the Assistant as before,
+  and a `destructive` tool is high risk on the card.
+- `AssistantRegistry::from_tap_results` and `register` take a second argument,
+  the check that a tool name is registered, for a plugin workspace that
+  validates its own scopes.
+- Over the JSON API a plugin's write is now a tool call: a person in a browser
+  session or a token holding the `apply` grant runs it directly; any other
+  caller gets a proposal (`202`). The legacy `error` key the old plugin routes
+  added to their error bodies is not on the tools surface.
+- The plugin API version is unchanged (`0.107`, not yet released); a plugin
+  built for `0.107` before this change must be rebuilt.
+
+**To find out before upgrading** whether a plugin is affected, search its source
+for `tap_api`, `tap_assistant_tool`, `MenuRoute::api` and `AssistantTool`, and
+its `.info.toml` for `tap_api` or `tap_assistant_tool` in `implements`. A
+plugin whose manifest still lists a removed tap fails to load with an unknown
+tap error.
+
+### Plugin authors: `visible-items`, and a series and a book that follow access
+
+**Who this affects:** plugin authors who list items with `query-raw`, and sites
+running `trovato_series` or `trovato_book`.
+
+**What changed:** a new `item-api` host call, `visible-items`
+(`host::visible_items(ids, operation)` in the SDK), returns the ids of a list
+the current viewer may perform an operation on, in the order given. It is
+additive; no existing call changed. `trovato_series` and `trovato_book` now
+filter what they list through it, so a part of a series or a page of a book the
+viewer may not open (private group, unpublished, Internal stage) is no longer
+linked, titled or counted for them. Both plugins declare `item-api` in their
+manifests now.
+
+**Do:** a plugin of your own that renders titles, links or counts of items it
+found with `query-raw` should pass the ids through `host::visible_items(&ids,
+"view")` first; see [plugin-capabilities.md](docs/plugin-capabilities.md#raw_sql).
+Nothing is needed for an operator.
+
 ## v0.106.0 — 2026-12-06
 
 ### A plugin's plain `Grant` no longer opens an unpublished item (behavior change)
@@ -3222,116 +3335,3 @@ The plugin creates its identity link table when enabled. Each provider starts
 disabled and email linking requires an explicit trust setting. Client secrets
 are resolved from the server environment. Set `COOKIE_SAME_SITE=lax` for the
 return from the provider. See [External login](docs/external-login.md).
-
-## `DATA_DIR`
-
-**Who this affects:** only a site that sets the new `DATA_DIR`. Nothing moves
-without it: with `DATA_DIR` unset, uploads and the search index stay where
-they are today. A site that sets it must move its existing `uploads` and
-`static/pagefind` directories under `$DATA_DIR` first (as `uploads` and
-`pagefind`), or set `UPLOADS_DIR` and `PAGEFIND_OUTPUT_DIR` to the old places.
-See [read only root](docs/deployment/read-only-root.md).
-
-## The unversioned `/api/...` paths are gone, and the stage routes call tools
-
-**Who this affects:** any client that still calls a kernel JSON route at its
-old unversioned path (`/api/items`, `/api/item/{id}`, `/api/comment/{id}`,
-`/api/category`, `/api/tag`, `/api/tokens`, `/api/batch`, `/api/search`,
-`/api/query/{id}`, `/api/block-editor/...`, `/api/ai/assist`,
-`/api/openapi.json` and the rest of the deprecated aliases), and any client of
-the stage routes under `/api/v1/stages`.
-
-**What changed:**
-
-- Every deprecated alias answered `Deprecation: true` since the `/api/v1`
-  prefix arrived. They now answer 404. Use the same path under `/api/v1`.
-- `GET /api/v1/stages`, `GET /api/v1/stages/{id}/review`,
-  `POST /api/v1/stages/{id}/publish` and `POST /api/v1/stages/{id}/discard` are
-  adapters over the tools `stage_list`, `stage_review`, `stage_publish` and
-  `stage_discard`. The paths are unchanged; the answers differ:
-  - the list is `{data, total, page, per_page}`, not a bare array;
-  - a stale publish is `409` with `{error: "conflict", message, detail}`, the
-    fresh review under `detail` (it was `{error: "stale_review", message,
-    review}`);
-  - a refused request (a bad entity key) is `422` with the field error shape
-    (it was `400`);
-  - `preview` in a discard body must be `true` or `false`; any other value is
-    `400` and nothing is discarded;
-  - `discard` with `preview: true` answers the tool's description
-    (`{summary, details}`), not the bare preview;
-  - a publish or discard by an API token that does not hold the `apply` grant
-    is stored as a proposal and answers `202`; a browser session and a token
-    with `apply` still run it directly.
-- `/api/v1/openapi.json` now takes the request and response schemas of a route
-  that is an adapter from the tool registry (`x-tool`, `x-effect`).
-
-**To find out before upgrading** whether a client is affected, look in the web
-server's access log for `/api/` paths that do not start with `/api/v1/`; the
-responses to them already carry the `Deprecation` header.
-
-## A plugin exposes an operation as a tool, and `tap_api` is gone
-
-**Who this affects:** every plugin that implements `tap_api` or
-`tap_assistant_tool`, uses `MenuRoute::api`, or builds an `AssistantTool`, and
-every client of a plugin's JSON route. A site that runs only the plugins in this
-repository needs nothing: they are migrated.
-
-**What changed, and the replacement for each:**
-
-- The tap `tap_api` is removed from the SDK, the WIT and the dispatcher. A
-  page for a browser (HTML, a form, a redirect, a download) is a plugin page
-  route: declare it with `MenuRoute::route(method, path, callback)` (what
-  `MenuRoute::api` was, with `handler_type = "route"`) and answer it in the new
-  tap `tap_page`, whose input and output are the unchanged `ApiRequest` and
-  `ApiResponse`. List `tap_page` in `[taps] implements` instead of `tap_api`.
-- A route that served JSON is a tool. Declare it in the new tap `tap_tools`
-  (`ToolDeclaration`) and answer it in the new tap `tap_tool` (`ToolRequest`,
-  `ToolResponse`). It is then on `GET /api/v1/tools`, `POST /api/v1/tools/{name}`,
-  MCP and the AI Assistant, through one invoker. Its old path is gone; the
-  tool name is `<plugin>_<action>`.
-- A menu entry with `handler_type = "api"` is dropped at startup, with the
-  reason shown on `/admin/plugins` (the site still boots). Use
-  `handler_type = "route"` for a page, a tool for JSON.
-- `tap_assistant_tool` is removed, with the types `AssistantTool`,
-  `AssistantToolKind`, `AssistantToolMode`, `AssistantToolCall`,
-  `AssistantToolResult` and `AssistantRisk`, and `RegisteredScope::tool` and
-  `write_tool_count`. `AssistantScope::tools` is now a list of registered tool
-  names (`AssistantScope::tool(name)` and `tools([...])` take names); a scope
-  naming an unknown tool is dropped at boot with a reason. Declare each tool in
-  `tap_tools`, with its effect (`read`, `write` or `destructive`) in place of
-  the old kind and risk: a write becomes a proposal on the Assistant as before,
-  and a `destructive` tool is high risk on the card.
-- `AssistantRegistry::from_tap_results` and `register` take a second argument,
-  the check that a tool name is registered, for a plugin workspace that
-  validates its own scopes.
-- Over the JSON API a plugin's write is now a tool call: a person in a browser
-  session or a token holding the `apply` grant runs it directly; any other
-  caller gets a proposal (`202`). The legacy `error` key the old plugin routes
-  added to their error bodies is not on the tools surface.
-- The plugin API version is unchanged (`0.107`, not yet released); a plugin
-  built for `0.107` before this change must be rebuilt.
-
-**To find out before upgrading** whether a plugin is affected, search its source
-for `tap_api`, `tap_assistant_tool`, `MenuRoute::api` and `AssistantTool`, and
-its `.info.toml` for `tap_api` or `tap_assistant_tool` in `implements`. A
-plugin whose manifest still lists a removed tap fails to load with an unknown
-tap error.
-
-## Plugin authors: `visible-items`, and a series and a book that follow access
-
-**Who this affects:** plugin authors who list items with `query-raw`, and sites
-running `trovato_series` or `trovato_book`.
-
-**What changed:** a new `item-api` host call, `visible-items`
-(`host::visible_items(ids, operation)` in the SDK), returns the ids of a list
-the current viewer may perform an operation on, in the order given. It is
-additive; no existing call changed. `trovato_series` and `trovato_book` now
-filter what they list through it, so a part of a series or a page of a book the
-viewer may not open (private group, unpublished, Internal stage) is no longer
-linked, titled or counted for them. Both plugins declare `item-api` in their
-manifests now.
-
-**Do:** a plugin of your own that renders titles, links or counts of items it
-found with `query-raw` should pass the ids through `host::visible_items(&ids,
-"view")` first; see [plugin-capabilities.md](docs/plugin-capabilities.md#raw_sql).
-Nothing is needed for an operator.

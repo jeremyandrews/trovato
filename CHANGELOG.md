@@ -11,9 +11,10 @@ the kernel refuses a manifest that names a tap it does not know. A plugin that
 uses anything added in this release, such as the `tap_page`, `tap_tools`,
 `tap_tool`, `tap_field_kinds`, `tap_field_validate`, `tap_field_render` and
 `tap_vote` taps, the `message`, `geo` and `doc-convert` interfaces,
-`search-items` in `item-api`, `send-to-address` in `mail`, `push-to` in `queue`,
-or the `site_tables` and `mail_addresses` manifest keys, declares `"0.107"`,
-which a 0.106 kernel refuses cleanly instead of failing to link.
+`search-items` and `visible-items` in `item-api`, `send-to-address` in `mail`,
+`push-to` in `queue`, or the `site_tables` and `mail_addresses` manifest keys,
+declares `"0.107"`, which a 0.106 kernel refuses cleanly instead of failing to
+link.
 
 Those two removals break the rule that the plugin contract only grows before
 1.0. A plugin now offers an operation to machines in one way, as a tool it
@@ -1491,6 +1492,14 @@ TLS connections.
 fix runs for its before and after numbers, two builds each in its own
 target directory, warm and cold, anonymous and signed in, in the order
 before, after, before. `benchmarks/results/TP6/` holds the first runs.
+
+Plugin item listings go through the access rule. A new `item-api` host call,
+`visible-items` (`host::visible_items` in the SDK), answers which of a list of
+item ids the current viewer may open, in one batched check. The series
+navigation and the book outline, tree and page counts use it, so a part or page
+in a private group, unpublished or on an Internal stage is no longer titled,
+linked or counted for a viewer who may not open it. Plugin authors who list
+items with `query-raw` should do the same.
 
 ## v0.106.0 — 2026-12-06
 
