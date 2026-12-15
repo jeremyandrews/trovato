@@ -243,8 +243,19 @@ impl RoleService {
 
     /// Create a new role. The role and `role.created` commit together.
     pub async fn create(&self, name: &str) -> Result<Role> {
+        self.create_with(None, name).await
+    }
+
+    /// Create a role, with the machine name given or one derived from the
+    /// label, and record it once.
+    async fn create_with(&self, machine_name: Option<&str>, label: &str) -> Result<Role> {
         let mut tx = self.inner.pool.begin().await?;
-        let role = Role::create(&mut *tx, name).await?;
+        let role = match machine_name {
+            Some(machine_name) => {
+                Role::create_with_machine_name(&mut *tx, machine_name, label).await?
+            }
+            None => Role::create(&mut *tx, label).await?,
+        };
         self.inner
             .audit
             .security_in(
@@ -253,7 +264,7 @@ impl RoleService {
             )
             .await?;
         tx.commit().await?;
-        info!(role_id = %role.id, name = %role.name, "role created");
+        info!(role_id = %role.id, machine_name = %role.machine_name, name = %role.name, "role created");
         self.record_role("create", role.id, &role.name).await;
         Ok(role)
     }
@@ -261,19 +272,7 @@ impl RoleService {
     /// Create a role with the machine name given. The role and `role.created`
     /// commit together.
     pub async fn create_with_machine_name(&self, machine_name: &str, label: &str) -> Result<Role> {
-        let mut tx = self.inner.pool.begin().await?;
-        let role = Role::create_with_machine_name(&mut *tx, machine_name, label).await?;
-        self.inner
-            .audit
-            .security_in(
-                &mut tx,
-                role_event(SecurityEventKind::RoleCreated, role.id, &role.name),
-            )
-            .await?;
-        tx.commit().await?;
-        info!(role_id = %role.id, machine_name = %role.machine_name, "role created");
-        self.record_role("create", role.id, &role.name).await;
-        Ok(role)
+        self.create_with(Some(machine_name), label).await
     }
 
     /// Change a role's label. The machine name stays, so nothing that refers

@@ -267,8 +267,8 @@ value:
 
 and the same three lines for OpenAI, then a `plugin_defaults` line that caps
 Ritrovo's translation drafts at 20,000 tokens a day. The grid has one column,
-**authenticated** (the role's label, which you may rename; the limit is kept
-under its machine name). It is the role every signed-in member holds without
+**authenticated user** (the role's label, which you may rename; the limit is kept
+under its machine name, `authenticated`, the key in the lines above). It is the role every signed-in member holds without
 being given it, so the 20,000 covers everyone who signs in, and an editor or
 publisher gets the higher line. A
 member gets the highest limit among their roles. The administrator is a flag on

@@ -73,7 +73,7 @@ username-taken path):
 ```
 for i in 1 2 3 4 5; do
   time ( printf '<password>\n' | ./target/release/trovato user create measure_user_$i \
-           --mail measure_user_$i@example.com --role authenticated )
+           --mail measure_user_$i@example.com --role 'authenticated user' )
 done
 ```
 
@@ -95,7 +95,7 @@ comments — zero plugin hits). The create path dispatches exactly one tap,
 ## Measured phase breakdown
 
 Wall times for the five runs (with a password and one role,
-`--role authenticated`): **3.260s, 3.390s, 3.456s, 3.469s, 3.572s** —
+`--role 'authenticated user'`; since roles have machine names the same call is `--role authenticated`): **3.260s, 3.390s, 3.456s, 3.469s, 3.572s** —
 median **3.456s** (run 2). Its phase breakdown:
 
 | Phase | Time | What it covers |

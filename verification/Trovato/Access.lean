@@ -22,9 +22,9 @@ def ACCESS_CONTENT : String := "access content"
 /-- `VIEW_OWN_UNPUBLISHED`. -/
 def VIEW_OWN_UNPUBLISHED : String := "view own unpublished content"
 /-- `ANONYMOUS_ROLE`: the site role every anonymous visitor holds. -/
-def ANONYMOUS_ROLE : String := "anonymous user"
+def ANONYMOUS_ROLE : String := "anonymous"
 /-- `AUTHENTICATED_ROLE`: the site role every signed in user holds. -/
-def AUTHENTICATED_ROLE : String := "authenticated user"
+def AUTHENTICATED_ROLE : String := "authenticated"
 
 /-! ## Facts (`AccessFacts` and the types it holds)
 
@@ -194,7 +194,7 @@ def normalize_operation : String → Option String
 def implied_site_role (viewer : ViewerFacts) : String :=
   if viewer.authenticated then AUTHENTICATED_ROLE else ANONYMOUS_ROLE
 
-/-- `holds_site_role`. A viewer who is not signed in holds `anonymous user`
+/-- `holds_site_role`. A viewer who is not signed in holds `anonymous`
 and nothing else, whatever roles their facts list. -/
 def holds_site_role (viewer : ViewerFacts) (name : String) : Bool :=
   name == implied_site_role viewer || (viewer.authenticated && viewer.site_roles.contains name)
@@ -210,7 +210,7 @@ def mapped_has (t : GroupTypeFacts) (viewer : ViewerFacts) (scope : RoleScope)
     r.scope == scope && r.site_roles.any (holds_site_role viewer) && role_grants r permission
 
 /-- `anonymous_floor_has` (B485a): the type is not private and an outsider
-role mapped from `anonymous user` grants the permission. Every viewer holds
+role mapped from `anonymous` grants the permission. Every viewer holds
 it, whatever their standing. -/
 def anonymous_floor_has (t : GroupTypeFacts) (permission : String) : Bool :=
   !t.«private» &&

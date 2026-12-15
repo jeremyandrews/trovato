@@ -21,7 +21,7 @@ use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
 /// The version of the migration under test.
-const MINE: i64 = 20261231003101;
+const MINE: i64 = 20261231003201;
 const BLOG: &str = "11111111-0000-7000-8000-0000000000b1";
 const ACCOUNT: &str = "0193a5a0-0001-7000-8000-000000000001";
 
@@ -75,7 +75,8 @@ async fn existing_roles_get_machine_names_and_references_follow() {
 }
 
 async fn permissions(pool: &PgPool) -> BTreeSet<(String, String)> {
-    // What each account holds: its roles' grants, and the built in roles'.
+    // What each account holds, off a blog and on one: its roles' grants, and the
+    // built in authenticated role's (on a blog, only its network only ones).
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT u.name, rp.permission FROM users u \
            JOIN user_roles ur ON ur.user_id = u.id \
@@ -85,9 +86,14 @@ async fn permissions(pool: &PgPool) -> BTreeSet<(String, String)> {
           WHERE rp.role_id = '00000000-0000-0000-0000-000000000002' \
             AND u.id <> '00000000-0000-0000-0000-000000000000' \
          UNION \
-         SELECT u.name || '@blog', rp.permission FROM user_tenant_role utr \
-           JOIN users u ON u.id = utr.user_id \
-           JOIN role_permissions rp ON rp.role_id = utr.role_id",
+         SELECT u.name || '@blog', rp.permission FROM users u \
+           JOIN user_roles ur ON ur.user_id = u.id \
+           JOIN role_permissions rp ON rp.role_id = ur.role_id \
+         UNION \
+         SELECT u.name || '@blog', rp.permission FROM users u, role_permissions rp \
+          WHERE rp.role_id = '00000000-0000-0000-0000-000000000002' \
+            AND NOT blog_implicit_role_may_hold(rp.permission) \
+            AND u.id <> '00000000-0000-0000-0000-000000000000'",
     )
     .fetch_all(pool)
     .await
@@ -117,7 +123,10 @@ async fn run(database: &str) {
          ('22222222-0000-0000-0000-000000000003', 'authenticated', now()), \
          ('22222222-0000-0000-0000-000000000004', 'Authenticated User', now()), \
          ('22222222-0000-0000-0000-000000000005', 'Anonymous', now()), \
-         ('22222222-0000-0000-0000-000000000006', 'authenticated-user', now())"
+         ('22222222-0000-0000-0000-000000000006', 'authenticated-user', now()), \
+         ('22222222-0000-0000-0000-000000000007', 'authenticated  user', now()), \
+         ('22222222-0000-0000-0000-000000000008', 'authenticated.user', now()), \
+         ('22222222-0000-0000-0000-000000000009', 'anonymous', now())"
             .to_string(),
         "INSERT INTO role_permissions (role_id, permission) VALUES \
          ('22222222-0000-0000-0000-000000000001', 'edit any content'), \
@@ -126,23 +135,31 @@ async fn run(database: &str) {
          ('22222222-0000-0000-0000-000000000004', 'administer site'), \
          ('00000000-0000-0000-0000-000000000001', 'bg96 anonymous only'), \
          ('22222222-0000-0000-0000-000000000005', 'bg96 anonymous only'), \
-         ('22222222-0000-0000-0000-000000000006', 'access content')"
+         ('22222222-0000-0000-0000-000000000006', 'access content'), \
+         ('22222222-0000-0000-0000-000000000007', 'access content'), \
+         ('22222222-0000-0000-0000-000000000008', 'access content'), \
+         ('22222222-0000-0000-0000-000000000009', 'bg96 extra')"
             .to_string(),
         format!(
             "INSERT INTO users (id, name, pass, mail, tenant_id) VALUES \
              ('33333333-0000-0000-0000-000000000001', 'alice', 'x', 'a@x.test', '{ACCOUNT}'), \
-             ('33333333-0000-0000-0000-000000000002', 'bob', 'x', 'b@x.test', '{ACCOUNT}')"
+             ('33333333-0000-0000-0000-000000000002', 'bob', 'x', 'b@x.test', '{ACCOUNT}'), \
+             ('33333333-0000-0000-0000-000000000003', 'carol', 'x', 'c@x.test', '{BLOG}')"
         ),
         "INSERT INTO user_roles (user_id, role_id) VALUES \
          ('33333333-0000-0000-0000-000000000001', '22222222-0000-0000-0000-000000000001'), \
-         ('33333333-0000-0000-0000-000000000001', '22222222-0000-0000-0000-000000000003'), \
          ('33333333-0000-0000-0000-000000000002', '22222222-0000-0000-0000-000000000004'), \
          ('33333333-0000-0000-0000-000000000002', '22222222-0000-0000-0000-000000000005'), \
-         ('33333333-0000-0000-0000-000000000001', '22222222-0000-0000-0000-000000000006')"
+         ('33333333-0000-0000-0000-000000000001', '22222222-0000-0000-0000-000000000008')"
+            .to_string(),
+        "INSERT INTO site_config (key, value) VALUES \
+         ('rate_limit.api.content_editor', '7'), \
+         ('rate_limit.api.authenticated_user', '9')"
             .to_string(),
         "INSERT INTO group_type (machine_name, label, config, created, changed) VALUES \
          ('club', 'Club', '{\"roles\":[{\"name\":\"member\",\"label\":\"M\",\"scope\":\"insider\",\
-          \"site_roles\":[\"authenticated user\",\"authenticated-user\",\"Content Editor\"]}]}', 0, 0)"
+          \"site_roles\":[\"authenticated user\",\"authenticated-user\",\"Content Editor\"]}]}', 0, 0), \
+         ('solo', 'Solo', '{\"roles\":[{\"name\":\"only\",\"label\":\"O\",\"scope\":\"insider\",\"site_roles\":[\"authenticated  user\"]},{\"name\":\"anon\",\"label\":\"A\",\"scope\":\"outsider\",\"site_roles\":[\"anonymous\"]}]}', 0, 0)"
             .to_string(),
         "INSERT INTO site_config (key, value) VALUES \
          ('upload_limits', '{\"default\":5,\"roles\":{\"Content Editor\":80,\"authenticated user\":20}}'), \
@@ -195,6 +212,45 @@ async fn run(database: &str) {
     // A role that would hand its signed in holders the anonymous role's grants
     // (or take theirs) is kept, under a suffixed name.
     assert_eq!(machine("Anonymous"), "anonymous_2");
+    // A role a group role is mapped from alone, and one assigned on a blog, are
+    // kept: merging them would widen who a mapping matches, or drop a grant its holders have on a blog.
+    assert_eq!(machine("authenticated  user"), "authenticated_user_2");
+    assert_eq!(machine("authenticated.user"), "authenticated_user_3");
+    assert_eq!(machine("anonymous"), "anonymous_3");
+    let solo: serde_json::Value =
+        sqlx::query_scalar("SELECT config -> 'roles' FROM group_type WHERE machine_name = 'solo'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        solo[0]["site_roles"],
+        serde_json::json!(["authenticated_user_2"])
+    );
+    assert_eq!(
+        solo[1]["site_roles"],
+        serde_json::json!(["anonymous_3"]),
+        "a role labelled anonymous keeps its own audience, not the public's"
+    );
+    let rates: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT key, value FROM site_config WHERE key LIKE 'rate\\_limit.%' ORDER BY key",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let rate = |key: &str| rates.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    assert_eq!(
+        rate("rate_limit.api.content_editor"),
+        Some(serde_json::json!(7))
+    );
+    assert_eq!(
+        rate("rate_limit.api.content_editor_2"),
+        Some(serde_json::json!(7)),
+        "both roles an old key matched keep its count"
+    );
+    assert_eq!(
+        rate("rate_limit.api.authenticated"),
+        Some(serde_json::json!(9))
+    );
     let blog: Vec<String> = sqlx::query_scalar(
         "SELECT machine_name FROM roles WHERE tenant_id = $1 ORDER BY machine_name",
     )

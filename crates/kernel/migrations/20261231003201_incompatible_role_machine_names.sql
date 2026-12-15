@@ -85,6 +85,32 @@ BEGIN
             RAISE NOTICE 'role % not merged: it holds grants the built in roles lack', dup.name;
             CONTINUE;
         END IF;
+        -- Nor is a role that someone holds: on a blog an assigned role grants
+        -- all it holds, while the built in authenticated role grants there only
+        -- what no blog role may hold, the rest being the blog's own to give
+        -- or withdraw.
+        IF EXISTS (SELECT 1 FROM user_roles ur WHERE ur.role_id = dup.id)
+           AND EXISTS (SELECT 1 FROM role_permissions p
+                       WHERE p.role_id = dup.id AND blog_implicit_role_may_hold(p.permission)) THEN
+            RAISE NOTICE 'role % not merged: it is held, and holds grants a blog may have removed from its own authenticated role', dup.name;
+            CONTINUE;
+        END IF;
+        -- Nor is a role that a group role is mapped from alone: the mapping
+        -- would then match every signed in or anonymous account, not the
+        -- role's holders. A mapping that already names the built in role
+        -- loses nothing.
+        IF EXISTS (SELECT 1 FROM group_type gt,
+                          jsonb_array_elements(CASE WHEN jsonb_typeof(gt.config -> 'roles') = 'array'
+                                                    THEN gt.config -> 'roles' ELSE '[]'::jsonb END) AS gr
+                   WHERE jsonb_typeof(gr -> 'site_roles') = 'array'
+                     AND (gr -> 'site_roles') ? dup.name
+                     AND NOT ((gr -> 'site_roles') ?| ARRAY[
+                              CASE WHEN target = '00000000-0000-0000-0000-000000000001'::uuid
+                                   THEN 'anonymous' ELSE 'authenticated' END,
+                              (SELECT name FROM roles WHERE id = target)])) THEN
+            RAISE NOTICE 'role % not merged: a group role is mapped from it alone', dup.name;
+            CONTINUE;
+        END IF;
         INSERT INTO role_merged (label, machine)
             VALUES (dup.name, CASE WHEN dup.slug LIKE 'anonymous%' THEN 'anonymous' ELSE 'authenticated' END)
             ON CONFLICT DO NOTHING;
@@ -142,13 +168,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS roles_blog_machine_name
 -- `role_ref_machine`: the machine name of the role `ref` names for `t`, the
 -- blog's own role of that label first, then the network's, else `ref` itself
 -- (a name that is not a role, or already a machine name).
-CREATE FUNCTION role_ref_machine(t UUID, ref TEXT) RETURNS TEXT
+CREATE FUNCTION role_ref_machine(t UUID, ref TEXT, pseudo BOOLEAN) RETURNS TEXT
 LANGUAGE sql STABLE AS $$
     SELECT COALESCE(
-        -- The built in machine names mean the built in roles. The AI budget
-        -- page's invented "authenticated" entry is one: it must stay on the
-        -- real role even when a network role is labelled "authenticated".
-        CASE WHEN ref IN ('anonymous', 'authenticated') THEN ref END,
+        -- The AI budget page's invented "authenticated" entry (`pseudo`) means
+        -- the real built in role even when a retained network role is labelled
+        -- "authenticated"; any other reference to that label means the retained
+        -- role, which has its own suffixed machine name.
+        CASE WHEN pseudo AND ref IN ('anonymous', 'authenticated') THEN ref END,
         (SELECT machine_name FROM roles WHERE tenant_id = t AND local_name = ref),
         (SELECT machine_name FROM roles WHERE tenant_id IS NULL AND name = ref),
         (SELECT machine_name FROM roles WHERE tenant_id IS NULL AND machine_name = ref),
@@ -164,7 +191,7 @@ LANGUAGE sql STABLE AS $$
         ELSE COALESCE((
             SELECT jsonb_agg(to_jsonb(m) ORDER BY first) FROM (
                 SELECT m, min(ord) AS first FROM (
-                    SELECT role_ref_machine(t, e.value) AS m, e.ord
+                    SELECT role_ref_machine(t, e.value, false) AS m, e.ord
                     FROM jsonb_array_elements_text(arr) WITH ORDINALITY AS e(value, ord)
                 ) mapped GROUP BY m ORDER BY first
             ) deduped), '[]'::jsonb) END
@@ -195,7 +222,7 @@ BEGIN
         RETURN obj;
     END IF;
     FOR k, v IN SELECT * FROM jsonb_each(obj) LOOP
-        nk := role_ref_machine(t, k);
+        nk := role_ref_machine(t, k, zero_unlimited);
         IF result ? nk THEN
             v := role_ref_merge(result -> nk, v, zero_unlimited);
         END IF;
@@ -228,12 +255,15 @@ UPDATE site_config sc SET value = jsonb_set(sc.value, '{defaults}', (
     FROM jsonb_each(sc.value -> 'defaults') AS p))
 WHERE key = 'ai_token_budgets' AND jsonb_typeof(value -> 'defaults') = 'object';
 
--- Rate limits: `rate_limit.<bucket>.<role key>` is one entry per role.
+-- Rate limits: `rate_limit.<bucket>.<role key>` is one entry per role. The
+-- old key was the label folded to lower case with runs of other characters as
+-- one underscore, in full, so a long label keeps its whole key and two labels
+-- ("Content Editor", "content-editor") can share one; every role the old key
+-- matched gets its own entry under its machine name.
 DO $$
 DECLARE
     e RECORD;
-    new_key TEXT;
-    new_role TEXT;
+    r RECORD;
 BEGIN
     FOR e IN
         SELECT tenant_id, key, value,
@@ -241,25 +271,36 @@ BEGIN
         FROM site_config
         WHERE key LIKE 'rate\_limit.%.%' AND split_part(key, '.', 4) = ''
     LOOP
-        new_role := (SELECT COALESCE(
-            (SELECT machine_name FROM roles
-              WHERE tenant_id = e.tenant_id AND role_machine_name_slug(local_name) = e.role
-              ORDER BY created, id LIMIT 1),
-            (SELECT machine_name FROM roles
-              WHERE tenant_id IS NULL AND role_machine_name_slug(name) = e.role
-              ORDER BY created, id LIMIT 1),
-            e.role));
-        new_key := 'rate_limit.' || e.bucket || '.' || new_role;
-        IF new_key <> e.key THEN
-            INSERT INTO site_config (tenant_id, key, value)
-                VALUES (e.tenant_id, new_key, e.value)
-                ON CONFLICT (tenant_id, key) DO UPDATE
-                SET value = CASE WHEN jsonb_typeof(site_config.value) = 'number'
-                                      AND jsonb_typeof(EXCLUDED.value) = 'number'
-                                      AND (EXCLUDED.value #>> '{}')::numeric
-                                          > (site_config.value #>> '{}')::numeric
-                                 THEN EXCLUDED.value ELSE site_config.value END;
-            DELETE FROM site_config WHERE tenant_id = e.tenant_id AND key = e.key;
+        FOR r IN
+            SELECT machine_name FROM roles
+            WHERE (tenant_id IS NOT DISTINCT FROM e.tenant_id
+                   AND trim(BOTH '_' FROM regexp_replace(
+                           lower(COALESCE(local_name, name)), '[^a-z0-9]+', '_', 'g')) = e.role)
+               OR (e.tenant_id IS NOT NULL AND tenant_id IS NULL
+                   AND trim(BOTH '_' FROM regexp_replace(
+                           lower(name), '[^a-z0-9]+', '_', 'g')) = e.role
+                   AND NOT EXISTS (SELECT 1 FROM roles b
+                                   WHERE b.tenant_id = e.tenant_id
+                                     AND trim(BOTH '_' FROM regexp_replace(
+                                           lower(COALESCE(b.local_name, b.name)),
+                                           '[^a-z0-9]+', '_', 'g')) = e.role))
+        LOOP
+            IF r.machine_name <> e.role THEN
+                INSERT INTO site_config (tenant_id, key, value)
+                    VALUES (e.tenant_id, 'rate_limit.' || e.bucket || '.' || r.machine_name, e.value)
+                    ON CONFLICT (tenant_id, key) DO UPDATE
+                    SET value = CASE WHEN jsonb_typeof(site_config.value) = 'number'
+                                          AND jsonb_typeof(EXCLUDED.value) = 'number'
+                                          AND (EXCLUDED.value #>> '{}')::numeric
+                                              > (site_config.value #>> '{}')::numeric
+                                     THEN EXCLUDED.value ELSE site_config.value END;
+            END IF;
+        END LOOP;
+        -- The old key is dropped unless it is itself a machine name.
+        IF NOT EXISTS (SELECT 1 FROM roles
+                       WHERE machine_name = e.role
+                         AND (tenant_id IS NOT DISTINCT FROM e.tenant_id OR tenant_id IS NULL)) THEN
+            DELETE FROM site_config WHERE tenant_id IS NOT DISTINCT FROM e.tenant_id AND key = e.key;
         END IF;
     END LOOP;
 END $$;
@@ -272,7 +313,7 @@ WHERE jsonb_typeof(visibility -> 'roles') = 'array';
 DROP FUNCTION role_ref_rekey(UUID, JSONB, BOOLEAN);
 DROP FUNCTION role_ref_merge(JSONB, JSONB, BOOLEAN);
 DROP FUNCTION role_ref_array(UUID, JSONB);
-DROP FUNCTION role_ref_machine(UUID, TEXT);
+DROP FUNCTION role_ref_machine(UUID, TEXT, BOOLEAN);
 
 -- 5. A role inserted from now on, by any code (the previous release writes no
 -- machine name), gets one derived from its label, unique in its scope.

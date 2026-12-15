@@ -81,7 +81,7 @@ rows with `tenant_id IS NULL`.
 
 ## Migration
 
-`20261231003101_incompatible_role_machine_names.sql` adds `machine_name`,
+`20261231003201_incompatible_role_machine_names.sql` adds `machine_name`,
 derives one for every role from its current label (lowercase, every run of
 other characters one underscore, a numeric suffix when two collide, the older
 role keeping the plain name), keeps the current name as the label, and
@@ -95,11 +95,18 @@ the built in role does not already grant, and, for the anonymous role, nothing
 the authenticated role lacks (its holders are signed in, so they keep what it
 gave through the authenticated role). Members are not copied: every signed in
 account already holds the authenticated role, and the anonymous role's grants
-are never a signed in account's. Otherwise merging would give or take
+are never a signed in account's. It is also kept when someone holds it and it grants anything a blog may
+withdraw from its own authenticated role (on a blog an assigned role grants all
+it holds, the built in one only the network only grants), or when a group role
+is mapped from it alone (the mapping would then match every signed in or
+anonymous account). Otherwise merging would give or take
 permissions, so the role stays a role of its own under a suffixed machine name
 and the migration says so in a notice. A stored reference to a merged role's
 label is rewritten to the built in machine name, and a stored `authenticated`
-key (the budget page's old pseudo role) always means the built in role.
+key in the AI budgets (the budget page's old pseudo role) always means the built
+in role; in every other reference the label `authenticated` means the role that
+bears it. A per role rate limit saved under an old key goes to every role that
+key named, whole label included.
 
 A role inserted without a machine name (a plugin migration, or the previous
 release during a rolling start) gets one from a trigger: its label slugged,

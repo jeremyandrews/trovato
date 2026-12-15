@@ -1897,7 +1897,8 @@ fn role_form(
 }
 
 /// The add or edit role page (`editing` the role edited), its form showing
-/// `name` and `errors`. The edit page lists the role's permissions under it.
+/// `name` and `errors`. The edit page lists the role's permissions under it. On the edit
+/// page `machine_name` is the stored one, never what was posted.
 async fn render_role_form(
     state: &AppState,
     session: &Session,
@@ -1907,18 +1908,6 @@ async fn render_role_form(
     machine_name: &str,
     errors: &[ValidationError],
 ) -> Response {
-    // The edit page shows the stored machine name, whatever was posted.
-    let stored = match editing {
-        Some(id) => state
-            .roles()
-            .find_by_id(id)
-            .await
-            .ok()
-            .flatten()
-            .map(|role| role.machine_name),
-        None => None,
-    };
-    let machine_name = stored.as_deref().unwrap_or(machine_name);
     // The edit form's two sentences about the fixed machine name.
     let shown = words(
         state,
@@ -2153,8 +2142,20 @@ async fn edit_role_submit(
     let form_state = match checked {
         Ok(form_state) => form_state,
         Err(Ok(errors)) => {
-            return render_role_form(&state, &session, &user, Some(role_id), &name, "", &errors)
-                .await;
+            let machine_name = existing_role
+                .as_ref()
+                .map(|role| role.machine_name.as_str())
+                .unwrap_or_default();
+            return render_role_form(
+                &state,
+                &session,
+                &user,
+                Some(role_id),
+                &name,
+                machine_name,
+                &errors,
+            )
+            .await;
         }
         Err(Err(response)) => return response,
     };

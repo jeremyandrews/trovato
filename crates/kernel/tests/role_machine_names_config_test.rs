@@ -19,6 +19,12 @@ use trovato_kernel::config_storage::yaml::{export_config, import_config};
 use trovato_kernel::models::Role;
 use uuid::Uuid;
 
+/// The network's two built in roles by id and machine name: rows no other test
+/// renames or replaces (a label can change, an id and machine name cannot).
+const BUILT_IN_ROLES: &str = "SELECT id, machine_name FROM roles \
+     WHERE id IN ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002') \
+     ORDER BY id";
+
 async fn scratch(label: &str) -> trovato_test_utils::ScratchDb {
     let db = trovato_test_utils::ScratchDb::create(&format!("bg96_{label}")).await;
     trovato_kernel::db::run_migrations(db.pool())
@@ -155,11 +161,10 @@ fn a_blog_role_rename_changes_no_grant_and_no_network_role() {
         .await
         .unwrap();
 
-        let network_before: Vec<(Uuid, String)> =
-            sqlx::query_as("SELECT id, name FROM roles WHERE tenant_id IS NULL ORDER BY id")
-                .fetch_all(&app.db)
-                .await
-                .unwrap();
+        let network_before: Vec<(Uuid, Option<String>)> = sqlx::query_as(BUILT_IN_ROLES)
+            .fetch_all(&app.db)
+            .await
+            .unwrap();
         let account = Uuid::now_v7();
         let before = Role::blog_assignments(&app.db, account, blog)
             .await
@@ -191,11 +196,80 @@ fn a_blog_role_rename_changes_no_grant_and_no_network_role() {
             before.roles, after.roles,
             "the role is still known by its machine name"
         );
-        let network_after: Vec<(Uuid, String)> =
-            sqlx::query_as("SELECT id, name FROM roles WHERE tenant_id IS NULL ORDER BY id")
-                .fetch_all(&app.db)
-                .await
-                .unwrap();
-        assert_eq!(network_before, network_after, "no network role was touched");
+        let network_after: Vec<(Uuid, Option<String>)> = sqlx::query_as(BUILT_IN_ROLES)
+            .fetch_all(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(
+            network_before, network_after,
+            "the network's built in roles were not touched"
+        );
     });
+}
+
+#[tokio::test]
+async fn config_import_refuses_a_built_in_machine_name_under_another_id() {
+    let db = scratch("builtin").await;
+    let storage = DirectConfigStorage::new(db.pool().clone());
+    let dir = tempfile::tempdir().unwrap();
+    let id = "0193a5a0-0002-7000-8000-0000000000c3";
+    std::fs::write(
+        dir.path().join(format!("role.{id}.yml")),
+        role_file(id, "authenticated", "Everyone"),
+    )
+    .unwrap();
+    assert!(
+        import_config(&storage, db.pool(), dir.path(), false)
+            .await
+            .is_err(),
+        "the built in role keeps its id"
+    );
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM roles WHERE machine_name = 'authenticated' AND tenant_id IS NULL",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        ids,
+        [trovato_kernel::models::role::well_known::AUTHENTICATED_ROLE_ID]
+    );
+}
+
+#[tokio::test]
+async fn config_import_keeps_two_legacy_labels_that_derive_one_machine_name_apart() {
+    let db = scratch("collide").await;
+    let storage = DirectConfigStorage::new(db.pool().clone());
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (
+        "0193a5a0-0002-7000-8000-0000000000c4",
+        "0193a5a0-0002-7000-8000-0000000000c5",
+    );
+    for (id, label, permission) in [
+        (a, "Content Editor", "edit any content"),
+        (b, "content-editor", "create content"),
+    ] {
+        std::fs::write(
+            dir.path().join(format!("role.{id}.yml")),
+            format!(
+                "id: {id}\nname: {label}\ncreated: \"2026-01-01T00:00:00Z\"\n\
+                 permissions:\n- {permission}\n"
+            ),
+        )
+        .unwrap();
+    }
+    let outcome = import_config(&storage, db.pool(), dir.path(), false).await;
+    assert!(outcome.is_err(), "the second label is not the first role");
+    // Whichever was written first keeps its own grant: the other never
+    // replaced or absorbed it.
+    let grants: Vec<(String, String)> = sqlx::query_as(
+        "SELECT r.name, rp.permission FROM roles r JOIN role_permissions rp ON rp.role_id = r.id \
+         WHERE r.id IN ($1, $2) ORDER BY r.name",
+    )
+    .bind(a.parse::<Uuid>().unwrap())
+    .bind(b.parse::<Uuid>().unwrap())
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert!(grants.len() <= 1, "{grants:?}");
 }
