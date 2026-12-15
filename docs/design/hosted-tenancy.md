@@ -831,7 +831,8 @@ The move is the operator's, run from the CLI on both installs. The commands
    checks counts and checksums against the manifest, and leaves it disabled.
    A failure leaves the target as it was.
 5. `trovato site enable <site>` on the target; point the domains' DNS (or
-   the ingress) at the target; the custom domains' certificates are issued
+   the ingress) at the target (at fleet scale the router's map instead, with
+   no DNS change: [fleet.md](fleet.md), decision 2); the custom domains' certificates are issued
    there on demand as for any new domain.
 6. `trovato site moved <site>` on the source: every request on its domains
    answers `503` "this site is moving" until DNS has turned over.
@@ -1018,7 +1019,10 @@ refuses. S31 is last.
 
 **What else this touches.** BG69 (site as the word for a hosted site everywhere) runs
 after these parts or renames every prompt still unrun when it lands. BG64
-(capacity load test) waits on S31 and BG66b. BG63 (a site on its own
+(capacity load test) waits on S31 and BG66b. Moving sites between many
+installs at scale (the registry, routing, placement, rebalancing and fleet
+upgrades) is [fleet.md](fleet.md), whose parts F13 to F15 and F20 wait on
+S28 to S31. BG63 (a site on its own
 database) stays after 1.0; the export and import here are the step it
 would reuse.
 
