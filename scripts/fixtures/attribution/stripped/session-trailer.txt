@@ -1,0 +1,3 @@
+[B1] Fix the cache key
+
+The key left out the tenant.

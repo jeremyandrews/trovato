@@ -1,0 +1,6 @@
+[B5] Add the Italian translation
+
+Co-authored-by: Maria Rossi <maria@example.org>
+Signed-off-by: Jeremy Example <jeremy@example.com>
+Reviewed-by: Claudette Smith <claudette@example.net>
+Co-authored-by: Claudette Smith <claudette@example.net>

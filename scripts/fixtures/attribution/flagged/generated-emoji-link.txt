@@ -1,0 +1,9 @@
+## Summary
+
+- Tidies the docs.
+
+## Test plan
+
+- [x] Read them.
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)

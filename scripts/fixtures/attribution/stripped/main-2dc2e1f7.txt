@@ -1,0 +1,12 @@
+[BG85c] AWS: a hosted network's image carries the external catalogue (#663)
+
+* [BG85c] AWS: a hosted network's image carries the external catalogue
+
+WIP, not for merge yet: the pinned trovato_site does not load on 0.107
+(it declares tap_api, renamed tap_page by B419e).
+
+* [BG85c] AWS: README and load-network name the network image build
+
+Step 4 of A hosted network builds the image with build-network-image.sh
+instead of copying the kernel image, which lacks the catalogue's plugins;
+section 4 says a network deploys that image for each release.

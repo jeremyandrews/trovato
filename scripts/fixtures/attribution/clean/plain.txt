@@ -1,0 +1,3 @@
+[B2] Fix the pager
+
+The last page lost a row when the count was a multiple of the size.
