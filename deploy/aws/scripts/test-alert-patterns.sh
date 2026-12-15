@@ -168,7 +168,7 @@ render() { # render <rule name> <event-file>
     jq -r --slurpfile e "$2" --arg r "$1" '
       .[$r] as $t | if $t == null then "NO INPUT TRANSFORMER" else
       ($t.input_paths | to_entries
-        | map({key, value: ($e[0] | getpath(.value | ltrimstr("$.") | split(".")) // "" | tostring)}) | from_entries) as $v
+        | map(. as $kv | {key, value: ($e[0] | getpath($kv.value | ltrimstr("$.") | split(".")) | if . == null then "" else tostring end)}) | from_entries) as $v
       | $t.input_template | split("\n")
       | map(ltrimstr("\"") | rtrimstr("\"") | gsub("\\\\\""; "\"")
             | reduce ($v | to_entries[]) as $kv (.; gsub("<" + $kv.key + ">"; $kv.value)))
@@ -176,7 +176,8 @@ render() { # render <rule name> <event-file>
 }
 check_text() { # check_text <name> <rule> <event> <expected text>
     local got
-    got=$(render "$2" "$WORK/$3.json")
+    # An empty value leaves a trailing space; the expected text has none.
+    got=$(render "$2" "$WORK/$3.json" | sed 's/ *$//')
     if [ "$got" = "$4" ] && ! printf '%s' "$got" | grep -qE '[{}<>]|"detail"|null'; then echo "ok   $1"
     else echo "FAIL $1: want"; printf '%s\n' "$4"; echo "got"; printf '%s\n' "$got"; FAILS=$((FAILS + 1)); fi
 }
@@ -189,7 +190,7 @@ else echo "FAIL $BARE target(s) have no input transformer"; FAILS=$((FAILS + 1))
 for n in plan root loginfail; do
     jq '. + {account: "953326304502", region: "us-east-1", time: "2026-12-15T14:08:01Z"}' "$WORK/$n.json" >"$WORK/$n.t" && mv "$WORK/$n.t" "$WORK/$n.json"
 done
-jq '.detail += {eventID: "bbbbbbbb-0000-0000-0000-000000000002", sourceIPAddress: "45.141.229.84", additionalEventData: {MFAUsed: "Yes"}, responseElements: {ConsoleLogin: "Success"}}' \
+jq '.detail.userIdentity.arn = "arn:aws:iam::953326304502:root" | .detail += {eventID: "bbbbbbbb-0000-0000-0000-000000000002", sourceIPAddress: "45.141.229.84", additionalEventData: {MFAUsed: "Yes"}, responseElements: {ConsoleLogin: "Success"}}' \
     "$WORK/root.json" >"$WORK/root.t" && mv "$WORK/root.t" "$WORK/root.json"
 jq -n '{source: "aws.iam", "detail-type": "AWS API Call via CloudTrail", account: "998249988223", region: "us-east-1", time: "2026-12-15T14:10:00Z",
   detail: {eventSource: "iam.amazonaws.com", eventName: "AttachRolePolicy", readOnly: false, eventID: "cccccccc-0000-0000-0000-000000000003",
