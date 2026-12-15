@@ -1,0 +1,4 @@
+Speed up the gather query
+
+AI: Claude Code
+Model: Claude Opus 5 (1M context)

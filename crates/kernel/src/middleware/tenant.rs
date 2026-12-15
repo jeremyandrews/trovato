@@ -331,6 +331,30 @@ pub async fn resolve_tenant(
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
+    // A request for a former address of the site: sent on to the same page on
+    // `SITE_URL`, before any host lookup, in every resolution mode.
+    if let Some(location) = alias_redirect(
+        &state.runtime().site_url_aliases,
+        &state.runtime().site_url,
+        request.method(),
+        request
+            .headers()
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok()),
+        request
+            .extensions()
+            .get::<crate::middleware::RequestedPathAndQuery>()
+            .map_or_else(
+                || request.uri().path_and_query().map_or("/", |p| p.as_str()),
+                |r| r.0.as_str(),
+            ),
+    ) {
+        return (
+            StatusCode::MOVED_PERMANENTLY,
+            [(header::LOCATION, location)],
+        )
+            .into_response();
+    }
     let tenant_context = match state.runtime().tenant_resolution {
         TenantResolution::Header => resolve_from_header(&request),
         TenantResolution::Default => TenantContext::default_tenant(),
@@ -686,5 +710,117 @@ mod tests {
         let directory = TenantDirectory::default();
         assert!(directory.is_empty());
         assert!(directory.lookup("a.example.com").is_none());
+    }
+}
+
+/// Whether `path` is answered normally on a `SITE_URL_ALIASES` host: the
+/// health probes (load balancers probe by any host), the ACME HTTP-01
+/// challenge, and the WebAuthn related origins document (B391).
+fn alias_exempt(path: &str) -> bool {
+    crate::routes::health::is_probe_path(path)
+        || path.starts_with("/.well-known/acme-challenge/")
+        || path == crate::routes::webauthn::WELL_KNOWN_PATH
+}
+
+/// The `Location` a request to a `SITE_URL_ALIASES` host is redirected to
+/// (`301`), or `None` when it is not for an alias, is exempt, or no aliases
+/// are set. `host` is the raw `Host` header; port and case are ignored. The
+/// path and query are kept; the origin is `site_url`'s.
+pub(crate) fn alias_redirect(
+    aliases: &[String],
+    site_url: &str,
+    method: &axum::http::Method,
+    host: Option<&str>,
+    path_and_query: &str,
+) -> Option<String> {
+    if aliases.is_empty() || matches!(*method, axum::http::Method::CONNECT) {
+        return None;
+    }
+    let host = normalize_host(host?)?;
+    if !aliases.contains(&host)
+        || alias_exempt(path_and_query.split(['?', '#']).next().unwrap_or_default())
+    {
+        return None;
+    }
+    let origin = url::Url::parse(site_url.trim())
+        .ok()?
+        .origin()
+        .ascii_serialization();
+    Some(format!("{origin}{path_and_query}"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // tests
+mod alias_tests {
+    use super::alias_redirect;
+    use axum::http::Method;
+
+    fn run(host: Option<&str>, uri: &str) -> Option<String> {
+        alias_redirect(
+            &["old.example.test".to_string()],
+            "https://new.example.test",
+            &Method::GET,
+            host,
+            uri,
+        )
+    }
+
+    #[test]
+    fn alias_keeps_path_and_query() {
+        assert_eq!(
+            run(Some("Old.Example.Test:8443"), "/a/b?x=1&y=2").as_deref(),
+            Some("https://new.example.test/a/b?x=1&y=2")
+        );
+        assert_eq!(
+            run(Some("old.example.test"), "/").as_deref(),
+            Some("https://new.example.test/")
+        );
+    }
+
+    #[test]
+    fn only_the_origin_of_site_url_is_used() {
+        let go = |site: &str| {
+            alias_redirect(
+                &["old.example.test".to_string()],
+                site,
+                &Method::GET,
+                Some("old.example.test"),
+                "/news?x=1",
+            )
+        };
+        assert_eq!(
+            go("https://new.example.test/admin").as_deref(),
+            Some("https://new.example.test/news?x=1")
+        );
+        assert_eq!(
+            go("https://new.example.test:8443/").as_deref(),
+            Some("https://new.example.test:8443/news?x=1")
+        );
+    }
+
+    #[test]
+    fn other_hosts_and_exempt_paths_are_not_redirected() {
+        assert_eq!(run(Some("new.example.test"), "/a"), None);
+        assert_eq!(run(Some("elsewhere.test"), "/a"), None);
+        assert_eq!(run(None, "/a"), None);
+        for path in [
+            "/health",
+            "/health/live",
+            "/health/ready",
+            "/.well-known/webauthn",
+            "/.well-known/acme-challenge/tok",
+        ] {
+            assert_eq!(run(Some("old.example.test"), path), None, "{path}");
+        }
+        assert_eq!(
+            alias_redirect(
+                &[],
+                "https://new.example.test",
+                &Method::GET,
+                Some("old.example.test"),
+                "/a"
+            ),
+            None
+        );
     }
 }

@@ -1,0 +1,46 @@
+# What counts as tool attribution in a commit, a pull request title or body,
+# or a commit's author or committer (BG108). Read by
+# scripts/attribution-check.sh, which the commit-msg hook in .githooks/ and
+# the Attribution workflow both run; scripts/attribution-check-test.sh holds
+# the cases, in scripts/fixtures/attribution/.
+#
+# One pattern per line, `<kind> <extended regular expression>`, matched case
+# insensitively by `grep -iE` in the C locale. Blank lines and lines starting
+# with `#` are ignored.
+#
+#   line   a line of a commit message, title or body
+#   name   the whole author or committer name
+#   email  the author or committer address
+#
+# Scope is attribution only. The vendor's and its models' names are ordinary
+# words in this repository (it has an AI provider for them), so no pattern
+# matches the bare word: each keys on a trailer, the vendor's addresses, its
+# session links, or the "generated with" footer.
+
+# Session trailers, in any case.
+line ^[[:space:]>*+-]*claude-session[[:space:]]*:
+# The vendor's no-reply address, wherever it appears.
+line noreply@anthropic\.com
+# A link to a cloud session.
+line claude\.ai/code
+# The footer, with or without the emoji and the Markdown link.
+line generated[[:space:]]+(with|by|using)[^[:alnum:]]*claude
+# Any trailer whose key names an author, assistant or tool (Co-authored-by,
+# Assisted-by, Generated-by, Signed-off-by, AI-Tool, Written-by, ...) and
+# whose value names the tool or the vendor as a word, its address included:
+# not `AnthropicProvider`, `claude_model` or `Claudette`.
+line ^[[:space:]>*+-]*([a-z0-9]+-)*(author|authored|co-author|assist|assisted|assistant|generated|written|created|made|tool|agent|by)(-[a-z0-9]+)*[[:space:]]*:.*(^|[^[:alnum:]_])(claude|anthropic)([^[:alnum:]_]|$)
+# `AI:`, `Model:` or `LLM:` whose whole value is the tool or a model of it
+# (`AI: Claude Code`, `Model: Claude Opus 5 (1M context)`). Only the whole
+# value: a subject such as `AI: the Anthropic provider retries` is prose.
+line ^[[:space:]>*+-]*(ai|model|llm)[[:space:]]*:[[:space:]]*(claude|anthropic)([[:space:]_.-]*(code|opus|sonnet|haiku|fable|instant|[0-9][0-9.]*|\([^)]*\)|<[^>]*>))*[[:space:]]*$
+
+# The tool as a git identity: the name alone, perhaps with a bot suffix. A
+# person whose name merely starts with it is not matched.
+name ^claude([[:space:]_-]*(code|bot|ai|agent|assistant))?([[:space:]]*\[bot\])?$
+# Or a model of it, with any version and context note: `Claude Opus 5 (1M
+# context)`, `Claude Sonnet 4`, `Claude 3.5 Sonnet`.
+name ^claude[[:space:]_-]+(opus|sonnet|haiku|fable|instant|[0-9])([^[:alpha:]].*)?$
+# The vendor's addresses, and a GitHub App identity for the tool.
+email (@|\.)anthropic\.com$
+email ^[0-9]+\+claude(-code)?(\[bot\])?@users\.noreply\.github\.com$

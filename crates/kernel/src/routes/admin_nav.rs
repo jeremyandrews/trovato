@@ -362,6 +362,8 @@ const COMMENTS: &str = "trovato_comments";
 const CATEGORIES: &str = "trovato_categories";
 /// The redirects plugin, as [`COMMENTS`].
 const REDIRECTS: &str = "trovato_redirects";
+/// The webhooks plugin, as [`COMMENTS`].
+const WEBHOOKS: &str = "trovato_webhooks";
 /// The audit log plugin, as [`COMMENTS`].
 const AUDIT_LOG: &str = "trovato_audit_log";
 
@@ -884,6 +886,23 @@ pub const LINKS: &[Link] = &[
             "/admin/config/redirects",
             Permission("view redirects"),
             "Old addresses that send visitors on to where the page lives now.",
+        )
+    },
+    Link {
+        plugin: Some(WEBHOOKS),
+        synonyms: &[
+            "callbacks",
+            "notifications",
+            "events",
+            "integration",
+            "signature",
+        ],
+        ..page(
+            Configuration,
+            "Webhooks",
+            "/admin/config/webhooks",
+            Permission("administer webhooks"),
+            "Addresses that are sent a signed message when content, comments or users change.",
         )
     },
     Link {

@@ -859,3 +859,18 @@ Before a domain move: how many passkeys would stop working under the given
 accounts, by username, would have no password and no usable passkey. Read only;
 exit code 1 when that list is not empty. See
 [changing the domain](operations/changing-domain.md).
+
+It also prints whether the old host is in `SITE_URL_ALIASES` and the stored link
+counts a rewrite would change.
+
+## `trovato domain rewrite-links`
+
+```sh
+trovato domain rewrite-links --from <old origin> --to <new origin> [--apply]
+```
+
+After a domain move: counts, per table and column, the stored rows that hold a
+link to the old origin (either scheme, host boundary respected) with up to 10
+examples. Without `--apply` nothing changes. `--apply` rewrites them in one
+transaction, item fields as a new revision logged `Domain move: <old> to <new>`,
+and drops the affected caches. See [changing the domain](operations/changing-domain.md).

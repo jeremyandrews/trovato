@@ -28,7 +28,9 @@ use trovato_kernel::tools::surface_allowlist::ROUTES_ALLOWED;
 // item domain moved; they are two new pending entries, not growth from items.
 // 140: B358 adds `plugin_admin::plugin_settings_submit`, the plugin settings screen save, beside
 // `plugin_admin::toggle_plugin` on the same screen family; one new pending entry.
-const PENDING_MAX: usize = 140;
+// 146: B93b adds the six webhook admin writes (add, edit, delete, rotate, test event, redeliver),
+// new pending entries beside the redirect admin forms they are modelled on.
+const PENDING_MAX: usize = 146;
 
 /// The domain order the prompts that follow take (also written in
 /// `docs/design/tools-coverage.md`).
@@ -441,6 +443,7 @@ fn domain_of(path: &str) -> usize {
         ("/admin/config/aliases", CAT),
         ("/admin/config/redirects", CAT),
         ("/admin/config/pathauto", CAT),
+        ("/admin/config/webhooks", CONFIG),
         ("{base}", CAT),
         ("/admin/structure/tiles", CONFIG),
         ("/admin/structure/stages", CONFIG),

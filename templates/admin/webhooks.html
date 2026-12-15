@@ -1,0 +1,52 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+
+{% block page_actions %}{{ list::add_link(url="/admin/config/webhooks/add", label=t(s="Add endpoint")) }}{% endblock page_actions %}
+
+{% block content %}
+{% if new_secret %}
+<div class="admin-card" role="status">
+    <h2>{{ t(s="Secret for {name}", name=new_secret.name) }}</h2>
+    <p>{{ t(s="Copy this secret now. It is shown only once and cannot be shown again. The receiver uses it to check each signature. To get a new one, rotate the secret.") }}</p>
+    <p><code id="new-webhook-secret">{{ new_secret.secret }}</code></p>
+</div>
+{% endif %}
+{% if webhooks %}
+{{ actions_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+<div class="table-scroll" role="region" aria-labelledby="webhooks-caption" tabindex="0">
+    <table class="table">
+        <caption id="webhooks-caption">{{ t(s="Webhook endpoints") }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Name") }}</th>
+                <th scope="col">{{ t(s="URL") }}</th>
+                <th scope="col">{{ t(s="Events") }}</th>
+                <th scope="col">{{ t(s="Active") }}</th>
+                <th scope="col">{{ t(s="Last delivery") }}</th>
+                <th scope="col">{{ t(s="Operations") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for hook in webhooks %}
+            <tr>
+                <th scope="row"><span id="row-{{ hook.id }}">{{ hook.name }}</span></th>
+                <td><code>{{ hook.url }}</code></td>
+                <td>{% for event in hook.events %}<code>{{ event }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</td>
+                <td>{% if hook.active %}{{ t(s="Yes") }}{% else %}{{ t(s="No") }}{% endif %}</td>
+                <td>{% if hook.last_status %}{{ list::status(label=hook.last_status, kind=hook.last_kind) }}{% else %}{{ t(s="None yet") }}{% endif %}</td>
+                <td class="operations">
+                    {{ list::row_action(href="/admin/config/webhooks/" ~ hook.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ hook.id, row_id="row-" ~ hook.id) }}
+                    {{ list::row_action(href="/admin/config/webhooks/" ~ hook.id ~ "/deliveries", text=t(s="Deliveries", ctx="row action"), id="act-log-" ~ hook.id, row_id="row-" ~ hook.id) }}
+                    {{ list::row_button(form=actions_form_id, formaction="/admin/config/webhooks/" ~ hook.id ~ "/test", text=t(s="Send test event", ctx="row action"), id="act-test-" ~ hook.id, row_id="row-" ~ hook.id) }}
+                    {{ list::row_button(form=actions_form_id, formaction="/admin/config/webhooks/" ~ hook.id ~ "/rotate", text=t(s="Rotate secret", ctx="row action"), id="act-rotate-" ~ hook.id, row_id="row-" ~ hook.id) }}
+                    {{ list::delete_link(href="/admin/config/webhooks/" ~ hook.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ hook.id, row_id="row-" ~ hook.id) }}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% else %}
+{{ list::empty(message=t(s="No webhook endpoints yet."), add_url="/admin/config/webhooks/add", add_label=t(s="Add an endpoint")) }}
+{% endif %}
+{% endblock content %}

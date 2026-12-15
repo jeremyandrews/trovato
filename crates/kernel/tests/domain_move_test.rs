@@ -1,0 +1,338 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! B392: the old domain answers `301` to the new one (`SITE_URL_ALIASES`), and
+//! `trovato domain rewrite-links` moves stored links.
+//!
+//! Requires Postgres + Redis.
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use common::TestApp;
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::services::domain_rewrite;
+use uuid::Uuid;
+
+const NEW: &str = "https://new.example.test";
+
+async fn moved_app(aliases: &[&str]) -> TestApp {
+    TestApp::with_config(|c| {
+        c.site_url = NEW.to_string();
+        c.runtime.site_url = NEW.to_string();
+        c.runtime.site_url_aliases = aliases.iter().map(|a| (*a).to_string()).collect();
+    })
+    .await
+}
+
+async fn get(app: &TestApp, host: &str, uri: &str) -> axum::response::Response {
+    app.request(
+        Request::get(uri)
+            .header(header::HOST, host)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+#[test]
+fn alias_host_gets_a_301_keeping_path_and_query() {
+    common::run_test(async {
+        let app = moved_app(&["old.example.test"]).await;
+        let response = get(&app, "Old.Example.Test:8443", "/blog/post?page=2&x=a%20b").await;
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "https://new.example.test/blog/post?page=2&x=a%20b"
+        );
+        let root = get(&app, "old.example.test", "/").await;
+        assert_eq!(root.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            root.headers()[header::LOCATION],
+            "https://new.example.test/"
+        );
+    });
+}
+
+#[test]
+fn exempt_paths_are_answered_on_the_alias() {
+    common::run_test(async {
+        let app = TestApp::with_config(|c| {
+            c.site_url = NEW.to_string();
+            c.runtime.site_url = NEW.to_string();
+            c.runtime.site_url_aliases = vec!["old.example.test".to_string()];
+            c.webauthn_related_origins = vec![NEW.to_string()];
+        })
+        .await;
+        for path in [
+            "/health",
+            "/health/live",
+            "/.well-known/webauthn",
+            "/.well-known/acme-challenge/token123",
+        ] {
+            let response = get(&app, "old.example.test", path).await;
+            assert_ne!(response.status(), StatusCode::MOVED_PERMANENTLY, "{path}");
+            assert!(!response.headers().contains_key(header::LOCATION), "{path}");
+        }
+        assert_eq!(
+            get(&app, "old.example.test", "/health/live").await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            get(&app, "old.example.test", "/.well-known/webauthn")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    });
+}
+
+#[test]
+fn no_aliases_means_no_redirect_and_other_hosts_are_untouched() {
+    common::run_test(async {
+        let none = moved_app(&[]).await;
+        let response = get(&none, "old.example.test", "/health").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_ne!(
+            get(&none, "old.example.test", "/some/page").await.status(),
+            StatusCode::MOVED_PERMANENTLY
+        );
+        let some = moved_app(&["old.example.test"]).await;
+        for host in ["new.example.test", "192.168.1.9:3000", "elsewhere.test"] {
+            assert_ne!(
+                get(&some, host, "/some/page").await.status(),
+                StatusCode::MOVED_PERMANENTLY,
+                "{host}"
+            );
+        }
+    });
+}
+
+#[test]
+fn rewrite_links_dry_run_then_apply_then_idempotent() {
+    common::run_test(async {
+        let app = common::shared_app().await;
+        app.ensure_conference_type().await;
+        let tag = Uuid::now_v7().simple().to_string();
+        let old_host = format!("old-{tag}.example");
+        let from = format!("https://{old_host}");
+        let to_owned = format!("https://new-{tag}.example.test");
+        let to = to_owned.as_str();
+        let name = common::username("b392");
+        app.create_test_user(&name, "pw-b392-Pass1!", &format!("{name}@example.test"))
+            .await;
+        let author = common::user_id_of(app, &name).await;
+        let db = app.db.clone();
+
+        let item = Uuid::now_v7();
+        let revision = Uuid::now_v7();
+        let comment = Uuid::now_v7();
+        let menu = Uuid::now_v7();
+        let tile = Uuid::now_v7();
+        let config_key = format!("b392_{tag}");
+        let cleanup_db = db.clone();
+        let cleanup_key = config_key.clone();
+        common::defer_cleanup(move || async move {
+            for (sql, id) in [
+                ("DELETE FROM comment WHERE id=$1", comment),
+                ("DELETE FROM menu_link WHERE id=$1", menu),
+                ("DELETE FROM tile WHERE id=$1", tile),
+                ("DELETE FROM item WHERE id=$1", item),
+            ] {
+                let _ = sqlx::query(sql).bind(id).execute(&cleanup_db).await;
+            }
+            let _ = sqlx::query("DELETE FROM site_config WHERE key=$1")
+                .bind(cleanup_key)
+                .execute(&cleanup_db)
+                .await;
+        });
+        let body = format!(
+            r#"{{"body":{{"value":"<a href=\"http://{old_host}/a\">a</a> <a href=\"{from}/b?x=1\">b</a> <a href=\"{from}.org/c\">other</a> <a href=\"{from}-shop.test/d\">shop</a>"}}}}"#
+        );
+        sqlx::query("INSERT INTO item (id,type,title,author_id,status,created,changed,fields) VALUES ($1,'conference','B392 item',$2,1,1,1,$3::jsonb)")
+            .bind(item).bind(author).bind(&body).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO item_revision (id,item_id,author_id,title,status,fields,created,log) VALUES ($1,$2,$3,'B392 item',1,$4::jsonb,1,'first')")
+            .bind(revision).bind(item).bind(author).bind(&body).execute(&db).await.unwrap();
+        sqlx::query("UPDATE item SET current_revision_id=$1 WHERE id=$2")
+            .bind(revision)
+            .bind(item)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO comment(id,item_id,author_id,body,status,created,changed) VALUES ($1,$2,$3,$4,1,1,1)")
+            .bind(comment).bind(item).bind(author)
+            .bind(format!("see {from}/x and HTTP://{} done", old_host.to_uppercase()))
+            .execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO menu_link (id,menu_name,path,title,weight,hidden,plugin,stage_id,created,changed) VALUES ($1,'b392',$2,'B392',0,false,'core',$3,0,0)")
+            .bind(menu).bind(format!("{from}/menu")).bind(LIVE_STAGE_ID).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO tile (id,machine_name,label,config,stage_id) VALUES ($1,$2,'B392','{}',$3)")
+            .bind(tile).bind(format!("b392_{tag}")).bind(LIVE_STAGE_ID).execute(&db).await.unwrap();
+        sqlx::query("UPDATE tile SET config = jsonb_build_object('html', $2::text) WHERE id=$1")
+            .bind(tile)
+            .bind(format!("<a href=\"{from}/t\">t</a>"))
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO site_config (key,value) VALUES ($1, to_jsonb($2::text))")
+            .bind(&config_key)
+            .bind(format!("{from}/"))
+            .execute(&db)
+            .await
+            .unwrap();
+
+        // Dry run: counts, examples, nothing changed.
+        let dry = domain_rewrite::run(&db, &from, to, false).await.unwrap();
+        assert!(!dry.applied);
+        let rows = |r: &domain_rewrite::RewriteReport, t: &str| {
+            r.targets
+                .iter()
+                .find(|x| x.table == t)
+                .map_or(0, |x| x.rows)
+        };
+        for table in ["item", "comment", "menu_link", "tile", "site_config"] {
+            assert_eq!(rows(&dry, table), 1, "{table}");
+        }
+        assert!(
+            dry.targets
+                .iter()
+                .find(|t| t.table == "item")
+                .unwrap()
+                .examples
+                .iter()
+                .any(|e| e.contains(&old_host))
+        );
+        let revisions = || {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM item_revision WHERE item_id=$1")
+                .bind(item)
+                .fetch_one(&db)
+        };
+        assert_eq!(revisions().await.unwrap(), 1);
+        let stored: String = sqlx::query_scalar("SELECT fields::text FROM item WHERE id=$1")
+            .bind(item)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert!(stored.contains(&format!("https://{old_host}/b")));
+
+        // Apply.
+        let applied = domain_rewrite::run(&db, &from, to, true).await.unwrap();
+        assert!(applied.applied);
+        let fields: String = sqlx::query_scalar("SELECT fields::text FROM item WHERE id=$1")
+            .bind(item)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert!(fields.contains(&format!("{to}/a")), "{fields}");
+        assert!(fields.contains(&format!("{to}/b?x=1")), "{fields}");
+        assert!(
+            fields.contains(&format!("{from}.org/c")),
+            "boundary: {fields}"
+        );
+        assert!(
+            fields.contains(&format!("{from}-shop.test/d")),
+            "boundary: {fields}"
+        );
+        assert!(!fields.contains(&format!("http://{old_host}/")), "{fields}");
+        assert_eq!(revisions().await.unwrap(), 2);
+        let (log, current_fields): (String, String) = sqlx::query_as(
+            "SELECT r.log, r.fields::text FROM item i JOIN item_revision r ON r.id = i.current_revision_id WHERE i.id=$1",
+        ).bind(item).fetch_one(&db).await.unwrap();
+        assert_eq!(log, format!("Domain move: {from} to {to}"));
+        assert_eq!(current_fields, fields);
+        let comment_body: String = sqlx::query_scalar("SELECT body FROM comment WHERE id=$1")
+            .bind(comment)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(comment_body, format!("see {to}/x and {to} done"));
+        let path: String = sqlx::query_scalar("SELECT path FROM menu_link WHERE id=$1")
+            .bind(menu)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(path, format!("{to}/menu"));
+        let tile_cfg: String = sqlx::query_scalar("SELECT config::text FROM tile WHERE id=$1")
+            .bind(tile)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert!(tile_cfg.contains(&format!("{to}/t")), "{tile_cfg}");
+        let site: String =
+            sqlx::query_scalar("SELECT value #>> '{}' FROM site_config WHERE key=$1")
+                .bind(&config_key)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(site, format!("{to}/"));
+
+        // A second run finds nothing and adds no revision.
+        let again = domain_rewrite::run(&db, &from, to, true).await.unwrap();
+        assert_eq!(again.total_rows(), 0, "{}", again.render());
+        assert_eq!(revisions().await.unwrap(), 2);
+    });
+}
+
+#[test]
+fn boundary_userinfo_scheme_and_default_port_cases() {
+    common::run_test(async {
+        let app = common::shared_app().await;
+        app.ensure_conference_type().await;
+        let tag = Uuid::now_v7().simple().to_string();
+        let old = format!("old-{tag}.example");
+        let to = format!("https://new-{tag}.example.test");
+        let name = common::username("b392b");
+        app.create_test_user(&name, "pw-b392-Pass1!", &format!("{name}@example.test"))
+            .await;
+        let author = common::user_id_of(app, &name).await;
+        let db = app.db.clone();
+        let item = Uuid::now_v7();
+        let comment = Uuid::now_v7();
+        let (cleanup_db, c) = (db.clone(), comment);
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM comment WHERE id=$1")
+                .bind(c)
+                .execute(&cleanup_db)
+                .await;
+            let _ = sqlx::query("DELETE FROM item WHERE id=$1")
+                .bind(item)
+                .execute(&cleanup_db)
+                .await;
+        });
+        sqlx::query("INSERT INTO item (id,type,title,author_id,status,created,changed,fields) VALUES ($1,'conference','B392 b',$2,1,1,1,'{}'::jsonb)")
+            .bind(item).bind(author).execute(&db).await.unwrap();
+        let body = format!(
+            "a https://{old}:443/p b http://{old}:80/q c https://{old}:8443/no d https://{old}@other.test/no e custom-https://{old}/no f https://{old}/yes"
+        );
+        sqlx::query("INSERT INTO comment(id,item_id,author_id,body,status,created,changed) VALUES ($1,$2,$3,$4,1,1,1)")
+            .bind(comment).bind(item).bind(author).bind(&body)
+            .execute(&db).await.unwrap();
+
+        domain_rewrite::run(&db, &format!("https://{old}"), &to, true)
+            .await
+            .unwrap();
+        let got: String = sqlx::query_scalar("SELECT body FROM comment WHERE id=$1")
+            .bind(comment)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            format!(
+                "a {to}/p b {to}/q c https://{old}:8443/no d https://{old}@other.test/no e custom-https://{old}/no f {to}/yes"
+            )
+        );
+
+        // A move of the scheme alone is rewritten once, then is a no-op.
+        let http = format!("http://{old}");
+        sqlx::query("UPDATE comment SET body=$2 WHERE id=$1")
+            .bind(comment)
+            .bind(format!("x {http}/a y https://{old}/keep"))
+            .execute(&db)
+            .await
+            .unwrap();
+        let https = format!("https://{old}");
+        let first = domain_rewrite::run(&db, &http, &https, true).await.unwrap();
+        assert_eq!(first.total_rows(), 1, "{}", first.render());
+        let again = domain_rewrite::run(&db, &http, &https, true).await.unwrap();
+        assert_eq!(again.total_rows(), 0, "{}", again.render());
+    });
+}

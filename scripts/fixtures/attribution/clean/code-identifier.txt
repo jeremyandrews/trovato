@@ -1,0 +1,7 @@
+[B4] Rename AnthropicProvider::stream to stream_messages
+
+`AnthropicProvider` and `ClaudeModel` keep their names; the
+anthropic_api_key setting is unchanged.
+
+Fixes: AnthropicProvider drops the last delta
+Refs: #123 (claude_model default)

@@ -23,6 +23,7 @@ pub mod crypto_keys;
 pub mod data_export;
 pub mod doc_convert;
 pub mod domain_check;
+pub mod domain_rewrite;
 pub mod email;
 pub mod email_templates;
 pub mod geo;

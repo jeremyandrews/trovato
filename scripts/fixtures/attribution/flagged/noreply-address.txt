@@ -1,0 +1,3 @@
+Tidy the docs
+
+Thanks to noreply@anthropic.com for nothing in particular.
