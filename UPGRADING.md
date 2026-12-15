@@ -107,8 +107,8 @@ Three migrations in this release cannot be undone by going back to the
 
 - `20261231003100_incompatible_site_replaces_blog` renames tables the
   previous release reads. A 0.106.0 binary refuses to start on the upgraded
-  database. Stop every server before you migrate. See "Site replaces blog"
-  below.
+  database. Stop every server before you migrate. See the note below on
+  the renamed commands, paths, permissions and tables.
 - `20261231000100_incompatible_groups_per_tenant` changes the key the
   previous release's group type save names. A 0.106.0 binary refuses to
   start on it. See "Groups are per site: planned downtime" below.
