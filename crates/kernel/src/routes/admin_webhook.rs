@@ -313,14 +313,7 @@ fn url_problem(state: &AppState, url: &str) -> Option<&'static str> {
 // Data
 // =============================================================================
 
-struct Stored {
-    name: String,
-    url: String,
-    events: Vec<String>,
-    active: bool,
-}
-
-async fn load(state: &AppState, id: Uuid) -> Result<Stored, Response> {
+async fn load(state: &AppState, id: Uuid) -> Result<WebhookValues, Response> {
     let row = sqlx::query("SELECT name, url, events, active FROM webhook WHERE id = $1")
         .bind(id)
         .fetch_optional(state.db())
@@ -331,7 +324,7 @@ async fn load(state: &AppState, id: Uuid) -> Result<Stored, Response> {
         })?
         .ok_or_else(render_not_found)?;
     let events: Value = row.get("events");
-    Ok(Stored {
+    Ok(WebhookValues {
         name: row.get("name"),
         url: row.get("url"),
         events: events
@@ -544,13 +537,7 @@ async fn edit_form(
         Ok(stored) => stored,
         Err(response) => return response,
     };
-    let values = WebhookValues {
-        name: stored.name,
-        url: stored.url,
-        events: stored.events,
-        active: stored.active,
-    };
-    render_webhook_form(&state, &session, &user, Some(id), &values, &[]).await
+    render_webhook_form(&state, &session, &user, Some(id), &stored, &[]).await
 }
 
 /// POST /admin/config/webhooks/{id}/edit
@@ -767,7 +754,7 @@ async fn deliveries(
         Ok(stored) => stored,
         Err(response) => return response,
     };
-    let query = super::admin_list::ListQuery::from_params(&params);
+    let mut query = super::admin_list::ListQuery::from_params(&params);
     let owner = id.to_string();
     let total: i64 =
         match sqlx::query_scalar("SELECT COUNT(*) FROM webhook_delivery WHERE webhook_id = $1")
@@ -778,6 +765,9 @@ async fn deliveries(
             Ok(total) => total,
             Err(e) => return failed("count the deliveries", &e),
         };
+    // A page past the last (history was purged since the link was made) shows the last.
+    let per_page = super::admin_list::PER_PAGE;
+    query.page = query.page.min(((total + per_page - 1) / per_page).max(1));
     let rows = match sqlx::query(
         "SELECT id, event, status, status_code, attempts, duration_ms, created, \
                 LEFT(COALESCE(response, ''), $4) AS response \
@@ -845,8 +835,14 @@ async fn redeliver(
     let Ok(delivery) = Uuid::parse_str(&delivery) else {
         return render_not_found();
     };
-    if let Err(response) = load(&state, id).await {
-        return response;
+    match load(&state, id).await {
+        Ok(stored) if stored.active => {}
+        Ok(_) => {
+            return render_error(
+                "This endpoint is not active, so a redelivery would be skipped. Make it active first.",
+            );
+        }
+        Err(response) => return response,
     }
     let row = match sqlx::query(
         "SELECT event, payload FROM webhook_delivery WHERE id = $1 AND webhook_id = $2",

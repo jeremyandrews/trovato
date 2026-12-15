@@ -67,13 +67,25 @@ received, before you parse the JSON. Compare in constant time, and refuse a
 timestamp more than a few minutes (five is usual) from your own clock, so a
 captured message cannot be replayed later.
 
-In a shell, with the body in `body.json`, the timestamp in `$TS` and the secret
-in `$SECRET`:
+In a shell, with the exact body saved unchanged in `body.json`, the timestamp
+in `$TS`, the secret in `$SECRET` and the `X-Trovato-Signature` value in
+`$SIG`:
 
 ```sh
-printf '%s.%s' "$TS" "$(cat body.json)" \
-  | openssl dgst -sha256 -hmac "$SECRET" -hex | sed 's/^.* /sha256=/'
+expected=$({ printf '%s.' "$TS"; cat body.json; } \
+  | openssl dgst -sha256 -hmac "$SECRET" -hex | sed 's/^.* /sha256=/')
+fresh=$(( $(date +%s) - TS ))
+h() { printf '%s' "$1" | openssl dgst -sha256 -hmac blind -hex; }
+if [ "${fresh#-}" -le 300 ] && [ "$(h "$SIG")" = "$(h "$expected")" ]; then
+  echo valid
+else
+  echo invalid
+fi
 ```
+
+The body is read from the file, so a trailing newline in it is kept. A shell
+has no constant time comparison, so the script compares keyed hashes of the two
+values, which gives the attacker nothing to time.
 
 In Python:
 

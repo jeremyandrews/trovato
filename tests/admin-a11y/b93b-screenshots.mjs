@@ -104,6 +104,14 @@ async function main() {
   await press(page, page.getByRole('link', { name: /^Edit/ }).first());
   await shot(page, '06-edit-form');
   await axe(page, 'edit form');
+
+  // The secrets shown above are real: delete every endpoint this run made, which ends them.
+  for (const name of ['Search indexer', 'Flaky mirror']) {
+    await page.goto(`${BASE}/admin/config/webhooks`);
+    const row = page.locator('tr', { hasText: name }).first();
+    await press(page, row.getByRole('link', { name: /^Delete/ }));
+    await press(page, page.getByRole('button', { name: 'Delete' }));
+  }
   await browser.close();
 }
 

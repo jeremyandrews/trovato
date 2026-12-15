@@ -708,3 +708,152 @@ fn delete_asks_first_and_removes_the_endpoint_and_its_deliveries() {
         assert_eq!(left, 0, "its deliveries went with it");
     });
 }
+
+/// Every write route of the pages, for an endpoint and one of its deliveries.
+fn write_paths(id: Uuid, delivery: &str) -> Vec<String> {
+    vec![
+        format!("{BASE}/add"),
+        format!("{BASE}/{id}/edit"),
+        format!("{BASE}/{id}/delete"),
+        format!("{BASE}/{id}/rotate"),
+        format!("{BASE}/{id}/test"),
+        format!("{BASE}/{id}/deliveries/{delivery}/redeliver"),
+    ]
+}
+
+/// (a) Each of the six writes answers 404 with the plugin disabled, 403 without the
+/// permission, and refuses an administrator's post with no CSRF token; none changes state.
+#[test]
+fn every_write_is_gated_by_plugin_permission_and_csrf() {
+    run_test(async {
+        let fixture = turn().await;
+        let admin = admin_cookies(fixture).await;
+        let (_, plain) = user_holding(&fixture.app, "b93b-plain", &["access content"]).await;
+        let id = endpoint(fixture, "gated-secret", true).await;
+        let old = delivery(fixture, id, "failed").await;
+        let paths = write_paths(id, &old);
+
+        let unchanged = |label: &'static str| async move {
+            let (stored, secret, active): (String, String, bool) =
+                sqlx::query_as("SELECT name, secret, active FROM webhook WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&fixture.app.db)
+                    .await
+                    .unwrap_or_else(|_| panic!("{label}: the endpoint is gone"));
+            assert_eq!(stored, "b93b seeded", "{label}");
+            assert_eq!(secret, "gated-secret", "{label}");
+            assert!(active, "{label}");
+            assert!(
+                queued(fixture).await.is_empty(),
+                "{label}: a job was queued"
+            );
+        };
+
+        for path in &paths {
+            let (status, ..) = post(&fixture.app, path, &plain, String::new()).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{path} without the permission"
+            );
+            let (status, ..) = post(&fixture.app, path, &admin, String::new()).await;
+            assert!(
+                !status.is_success() && !status.is_redirection(),
+                "{path} with no CSRF token: {status}"
+            );
+        }
+        unchanged("refused posts").await;
+
+        fixture.app.state.set_plugin_enabled(PLUGIN, false);
+        for path in &paths {
+            let (status, ..) = post(&fixture.app, path, &admin, String::new()).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{path} with the plugin disabled"
+            );
+        }
+        fixture.app.state.set_plugin_enabled(PLUGIN, true);
+        unchanged("disabled posts").await;
+    });
+}
+
+/// Redelivering to an endpoint that is not active is refused, as a test event is.
+#[test]
+fn redeliver_to_an_inactive_endpoint_is_refused() {
+    run_test(async {
+        let fixture = turn().await;
+        let admin = admin_cookies(fixture).await;
+        let id = endpoint(fixture, "inactive-secret", false).await;
+        let old = delivery(fixture, id, "failed").await;
+
+        let (_, log) = get(&fixture.app, &format!("{BASE}/{id}/deliveries"), &admin).await;
+        let body = common::form_fields(&log, ACTIONS);
+        let (status, ..) = post(
+            &fixture.app,
+            &format!("{BASE}/{id}/deliveries/{old}/redeliver"),
+            &admin,
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(queued(fixture).await.is_empty(), "nothing queued");
+    });
+}
+
+/// A log page past the last shows the last page, not an empty history.
+#[test]
+fn a_log_page_past_the_end_shows_the_last_page() {
+    run_test(async {
+        let fixture = turn().await;
+        let admin = admin_cookies(fixture).await;
+        let id = endpoint(fixture, "paged-secret", true).await;
+        delivery(fixture, id, "sent").await;
+
+        let (status, log) = get(
+            &fixture.app,
+            &format!("{BASE}/{id}/deliveries?page=2"),
+            &admin,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            log.contains("ok from receiver"),
+            "the existing row is shown"
+        );
+    });
+}
+
+/// The events the form offers are the events the plugin's write taps send.
+#[test]
+fn the_form_offers_exactly_the_events_the_plugin_sends() {
+    run_test(async {
+        let fixture = turn().await;
+        let admin = admin_cookies(fixture).await;
+        let source = std::fs::read_to_string(
+            common::project_root().join("plugins/trovato_webhooks/src/lib.rs"),
+        )
+        .expect("plugin source");
+        let mut sent: Vec<String> = Vec::new();
+        for call in ["item_event(\"", "entity_event(\""] {
+            for part in source.split(call).skip(1) {
+                let name = part.split('"').next().unwrap().to_string();
+                if !sent.contains(&name) {
+                    sent.push(name);
+                }
+            }
+        }
+        sent.sort();
+        assert_eq!(sent.len(), 9, "the plugin's events: {sent:?}");
+
+        let (_, page) = get(&fixture.app, &format!("{BASE}/add"), &admin).await;
+        for event in &sent {
+            assert!(
+                page.contains(&format!("value=\"{event}\"")),
+                "the form offers {event}"
+            );
+        }
+        let offered = page.matches("name=\"events").count();
+        assert_eq!(offered, sent.len(), "no event the plugin does not send");
+    });
+}
