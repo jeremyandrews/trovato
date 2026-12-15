@@ -40,7 +40,7 @@ const TARGETS: &[Target] = &[
         column: "body",
         optional: false,
         count: "SELECT COUNT(*) FROM comment WHERE body ~* $1",
-        examples: "SELECT substring(body FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM comment WHERE body ~* $1 ORDER BY id LIMIT 10",
+        examples: "SELECT substring(body FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM comment WHERE body ~* $1 ORDER BY id LIMIT $2",
         update: "UPDATE comment SET body = regexp_replace(body, $1, $2, 'gi') WHERE body ~* $1",
     },
     Target {
@@ -48,7 +48,7 @@ const TARGETS: &[Target] = &[
         column: "path",
         optional: false,
         count: "SELECT COUNT(*) FROM menu_link WHERE path ~* $1",
-        examples: "SELECT substring(path FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM menu_link WHERE path ~* $1 ORDER BY id LIMIT 10",
+        examples: "SELECT substring(path FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM menu_link WHERE path ~* $1 ORDER BY id LIMIT $2",
         update: "UPDATE menu_link SET path = regexp_replace(path, $1, $2, 'gi') WHERE path ~* $1",
     },
     Target {
@@ -56,7 +56,7 @@ const TARGETS: &[Target] = &[
         column: "config",
         optional: false,
         count: "SELECT COUNT(*) FROM tile WHERE config::text ~* $1",
-        examples: "SELECT substring(config::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM tile WHERE config::text ~* $1 ORDER BY id LIMIT 10",
+        examples: "SELECT substring(config::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM tile WHERE config::text ~* $1 ORDER BY id LIMIT $2",
         update: "UPDATE tile SET config = regexp_replace(config::text, $1, $2, 'gi')::jsonb WHERE config::text ~* $1",
     },
     Target {
@@ -64,7 +64,7 @@ const TARGETS: &[Target] = &[
         column: "value",
         optional: false,
         count: "SELECT COUNT(*) FROM site_config WHERE value::text ~* $1",
-        examples: "SELECT substring(value::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM site_config WHERE value::text ~* $1 ORDER BY key LIMIT 10",
+        examples: "SELECT substring(value::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM site_config WHERE value::text ~* $1 ORDER BY key LIMIT $2",
         update: "UPDATE site_config SET value = regexp_replace(value::text, $1, $2, 'gi')::jsonb WHERE value::text ~* $1",
     },
     Target {
@@ -72,15 +72,16 @@ const TARGETS: &[Target] = &[
         column: "destination",
         optional: true,
         count: "SELECT COUNT(*) FROM redirect WHERE destination ~* $1",
-        examples: "SELECT substring(destination FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM redirect WHERE destination ~* $1 ORDER BY id LIMIT 10",
+        examples: "SELECT substring(destination FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM redirect WHERE destination ~* $1 ORDER BY id LIMIT $2",
         update: "UPDATE redirect SET destination = regexp_replace(destination, $1, $2, 'gi') WHERE destination ~* $1",
     },
 ];
 
 /// Items are rewritten as a new revision, so they have their own queries.
 const ITEM_COUNT: &str = "SELECT COUNT(*) FROM item WHERE fields::text ~* $1";
-const ITEM_EXAMPLES: &str = "SELECT substring(fields::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM item WHERE fields::text ~* $1 ORDER BY id LIMIT 10";
-const ITEM_IDS: &str = "SELECT id FROM item WHERE fields::text ~* $1 ORDER BY id";
+const ITEM_EXAMPLES: &str = "SELECT substring(fields::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM item WHERE fields::text ~* $1 ORDER BY id LIMIT $2";
+/// Locked, so no editor commits between an item's revision and its update.
+const ITEM_IDS: &str = "SELECT id FROM item WHERE fields::text ~* $1 ORDER BY id FOR UPDATE";
 const ITEM_REVISION: &str = "INSERT INTO item_revision \
      (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days) \
      SELECT $3, i.id, COALESCE(r.author_id, i.author_id), i.title, i.status, \
@@ -130,7 +131,7 @@ impl RewriteReport {
         for t in &self.targets {
             out.push_str(&format!("{}.{}: {} rows\n", t.table, t.column, t.rows));
             for e in &t.examples {
-                out.push_str(&format!("    ...{}...\n", e.replace('\n', " ")));
+                out.push_str(&format!("    ...{}...\n", printable(e)));
             }
         }
         if self.applied {
@@ -143,6 +144,14 @@ impl RewriteReport {
         }
         out
     }
+}
+
+/// A stored snippet as safe to print: every control character (a carriage
+/// return, an escape sequence) becomes a space.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// An origin as `scheme://host[:port]`, no path.
@@ -176,21 +185,43 @@ fn regex_escape(text: &str) -> String {
     out
 }
 
-/// The Postgres pattern for the old origin: either scheme, the host, and a
+/// The Postgres pattern for the old origin: not inside another scheme, either
+/// scheme (just its own when only the scheme changes), the host, its default
+/// port when it names none, and a
 /// host boundary (no more host characters, no `.label`, no port unless the
-/// origin names one).
-pub fn pattern_for(from: &str) -> Result<String> {
-    let origin = parse_origin(from)?;
-    let rest = origin
-        .split_once("://")
-        .map(|(_, r)| r)
-        .context("origin has no scheme")?;
-    let boundary = if rest.contains(':') {
-        "(?![A-Za-z0-9_-]|\\.[A-Za-z0-9-])"
+/// origin names one, no `@` after it).
+pub fn pattern_for(from: &str, to: &str) -> Result<String> {
+    let (from_scheme, from_rest) = split_origin(&parse_origin(from)?)?;
+    let (_, to_rest) = split_origin(&parse_origin(to)?)?;
+    // The same host on both sides is a change of scheme alone; matching the
+    // target's own scheme too would rewrite its links again on every run.
+    let schemes = if from_rest == to_rest {
+        from_scheme
     } else {
-        "(?![A-Za-z0-9_-]|\\.[A-Za-z0-9-]|:[0-9])"
+        "https?".to_string()
     };
-    Ok(format!("https?://{}{}", regex_escape(rest), boundary))
+    // An origin without a port also names the scheme's default port.
+    let port = if from_rest.contains(':') {
+        ""
+    } else {
+        "(:(80|443))?"
+    };
+    let boundary = if from_rest.contains(':') {
+        "(?![A-Za-z0-9_@-]|\\.[A-Za-z0-9-])"
+    } else {
+        "(?![A-Za-z0-9_@-]|\\.[A-Za-z0-9-]|:[0-9])"
+    };
+    Ok(format!(
+        "(?<![A-Za-z0-9+.-]){schemes}://{}{port}{boundary}",
+        regex_escape(&from_rest)
+    ))
+}
+
+fn split_origin(origin: &str) -> Result<(String, String)> {
+    origin
+        .split_once("://")
+        .map(|(s, r)| (s.to_string(), r.to_string()))
+        .context("origin has no scheme")
 }
 
 /// The replacement text for `to`, escaped for `regexp_replace`.
@@ -201,6 +232,24 @@ fn replacement_for(to: &str) -> Result<String> {
 /// The log message of an item's revision.
 pub fn log_message(from: &str, to: &str) -> String {
     format!("Domain move: {from} to {to}")
+}
+
+/// Up to [`MAX_EXAMPLES`] snippets; none to fetch when nothing matched.
+async fn fetch_examples(
+    tx: &mut sqlx::PgConnection,
+    sql: &'static str,
+    pattern: &str,
+    rows: i64,
+) -> Result<Vec<String>> {
+    if rows == 0 {
+        return Ok(Vec::new());
+    }
+    let found: Vec<Option<String>> = sqlx::query_scalar(sql)
+        .bind(pattern)
+        .bind(i64::try_from(MAX_EXAMPLES).unwrap_or(10))
+        .fetch_all(tx)
+        .await?;
+    Ok(found.into_iter().flatten().collect())
 }
 
 /// Count, and with `apply` rewrite, the links to `from` stored in content.
@@ -216,7 +265,7 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
     if from.eq_ignore_ascii_case(&to) {
         bail!("--from and --to are the same origin; nothing to rewrite");
     }
-    let pattern = pattern_for(&from)?;
+    let pattern = pattern_for(&from, &to)?;
     let replacement = replacement_for(&to)?;
 
     let mut tx = pool.begin().await.context("failed to start the rewrite")?;
@@ -232,15 +281,12 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
         .bind(&pattern)
         .fetch_one(&mut *tx)
         .await?;
-    let examples: Vec<Option<String>> = sqlx::query_scalar(ITEM_EXAMPLES)
-        .bind(&pattern)
-        .fetch_all(&mut *tx)
-        .await?;
+    let examples = fetch_examples(&mut tx, ITEM_EXAMPLES, &pattern, rows).await?;
     targets.push(TargetReport {
         table: "item",
         column: "fields (new revision)",
         rows: usize::try_from(rows).unwrap_or(0),
-        examples: examples.into_iter().flatten().collect(),
+        examples,
     });
 
     for t in TARGETS {
@@ -258,15 +304,12 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
             .fetch_one(&mut *tx)
             .await
             .with_context(|| format!("failed to count {}.{}", t.table, t.column))?;
-        let examples: Vec<Option<String>> = sqlx::query_scalar(t.examples)
-            .bind(&pattern)
-            .fetch_all(&mut *tx)
-            .await?;
+        let examples = fetch_examples(&mut tx, t.examples, &pattern, rows).await?;
         targets.push(TargetReport {
             table: t.table,
             column: t.column,
             rows: usize::try_from(rows).unwrap_or(0),
-            examples: examples.into_iter().flatten().take(MAX_EXAMPLES).collect(),
+            examples,
         });
     }
 
@@ -350,10 +393,21 @@ mod tests {
 
     #[test]
     fn pattern_names_both_schemes_and_a_boundary() {
-        let p = pattern_for("https://old.example").unwrap();
-        assert!(p.starts_with("https?://old\\.example"), "{p}");
+        let p = pattern_for("https://old.example", "https://new.example").unwrap();
+        assert!(p.contains("https?://old\\.example"), "{p}");
         assert!(p.contains(":[0-9]"), "{p}");
-        let with_port = pattern_for("https://old.example:8443").unwrap();
+        let with_port = pattern_for("https://old.example:8443", "https://new.example").unwrap();
         assert!(!with_port.contains(":[0-9]"), "{with_port}");
+    }
+
+    #[test]
+    fn a_scheme_only_move_matches_just_the_old_scheme() {
+        let p = pattern_for("http://old.example", "https://old.example").unwrap();
+        assert!(p.contains("http://old") && !p.contains("https?"), "{p}");
+    }
+
+    #[test]
+    fn snippets_print_without_control_characters() {
+        assert_eq!(printable("a\r\x1b[31m\nb"), "a  [31m b");
     }
 }

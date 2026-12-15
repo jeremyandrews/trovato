@@ -129,6 +129,22 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
         let menu = Uuid::now_v7();
         let tile = Uuid::now_v7();
         let config_key = format!("b392_{tag}");
+        let cleanup_db = db.clone();
+        let cleanup_key = config_key.clone();
+        common::defer_cleanup(move || async move {
+            for (sql, id) in [
+                ("DELETE FROM comment WHERE id=$1", comment),
+                ("DELETE FROM menu_link WHERE id=$1", menu),
+                ("DELETE FROM tile WHERE id=$1", tile),
+                ("DELETE FROM item WHERE id=$1", item),
+            ] {
+                let _ = sqlx::query(sql).bind(id).execute(&cleanup_db).await;
+            }
+            let _ = sqlx::query("DELETE FROM site_config WHERE key=$1")
+                .bind(cleanup_key)
+                .execute(&cleanup_db)
+                .await;
+        });
         let body = format!(
             r#"{{"body":{{"value":"<a href=\"http://{old_host}/a\">a</a> <a href=\"{from}/b?x=1\">b</a> <a href=\"{from}.org/c\">other</a> <a href=\"{from}-shop.test/d\">shop</a>"}}}}"#
         );
@@ -162,23 +178,6 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
             .execute(&db)
             .await
             .unwrap();
-
-        let cleanup_db = db.clone();
-        let cleanup_key = config_key.clone();
-        common::defer_cleanup(move || async move {
-            for (sql, id) in [
-                ("DELETE FROM comment WHERE id=$1", comment),
-                ("DELETE FROM menu_link WHERE id=$1", menu),
-                ("DELETE FROM tile WHERE id=$1", tile),
-                ("DELETE FROM item WHERE id=$1", item),
-            ] {
-                let _ = sqlx::query(sql).bind(id).execute(&cleanup_db).await;
-            }
-            let _ = sqlx::query("DELETE FROM site_config WHERE key=$1")
-                .bind(cleanup_key)
-                .execute(&cleanup_db)
-                .await;
-        });
 
         // Dry run: counts, examples, nothing changed.
         let dry = domain_rewrite::run(&db, &from, to, false).await.unwrap();
@@ -269,5 +268,71 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
         let again = domain_rewrite::run(&db, &from, to, true).await.unwrap();
         assert_eq!(again.total_rows(), 0, "{}", again.render());
         assert_eq!(revisions().await.unwrap(), 2);
+    });
+}
+
+#[test]
+fn boundary_userinfo_scheme_and_default_port_cases() {
+    common::run_test(async {
+        let app = common::shared_app().await;
+        app.ensure_conference_type().await;
+        let tag = Uuid::now_v7().simple().to_string();
+        let old = format!("old-{tag}.example");
+        let to = format!("https://new-{tag}.example.test");
+        let name = common::username("b392b");
+        app.create_test_user(&name, "pw-b392-Pass1!", &format!("{name}@example.test"))
+            .await;
+        let author = common::user_id_of(app, &name).await;
+        let db = app.db.clone();
+        let item = Uuid::now_v7();
+        let comment = Uuid::now_v7();
+        let (cleanup_db, c) = (db.clone(), comment);
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM comment WHERE id=$1")
+                .bind(c)
+                .execute(&cleanup_db)
+                .await;
+            let _ = sqlx::query("DELETE FROM item WHERE id=$1")
+                .bind(item)
+                .execute(&cleanup_db)
+                .await;
+        });
+        sqlx::query("INSERT INTO item (id,type,title,author_id,status,created,changed,fields) VALUES ($1,'conference','B392 b',$2,1,1,1,'{}'::jsonb)")
+            .bind(item).bind(author).execute(&db).await.unwrap();
+        let body = format!(
+            "a https://{old}:443/p b http://{old}:80/q c https://{old}:8443/no d https://{old}@other.test/no e custom-https://{old}/no f https://{old}/yes"
+        );
+        sqlx::query("INSERT INTO comment(id,item_id,author_id,body,status,created,changed) VALUES ($1,$2,$3,$4,1,1,1)")
+            .bind(comment).bind(item).bind(author).bind(&body)
+            .execute(&db).await.unwrap();
+
+        domain_rewrite::run(&db, &format!("https://{old}"), &to, true)
+            .await
+            .unwrap();
+        let got: String = sqlx::query_scalar("SELECT body FROM comment WHERE id=$1")
+            .bind(comment)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            format!(
+                "a {to}/p b {to}/q c https://{old}:8443/no d https://{old}@other.test/no e custom-https://{old}/no f {to}/yes"
+            )
+        );
+
+        // A move of the scheme alone is rewritten once, then is a no-op.
+        let http = format!("http://{old}");
+        sqlx::query("UPDATE comment SET body=$2 WHERE id=$1")
+            .bind(comment)
+            .bind(format!("x {http}/a y https://{old}/keep"))
+            .execute(&db)
+            .await
+            .unwrap();
+        let https = format!("https://{old}");
+        let first = domain_rewrite::run(&db, &http, &https, true).await.unwrap();
+        assert_eq!(first.total_rows(), 1, "{}", first.render());
+        let again = domain_rewrite::run(&db, &http, &https, true).await.unwrap();
+        assert_eq!(again.total_rows(), 0, "{}", again.render());
     });
 }

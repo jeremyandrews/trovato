@@ -927,15 +927,13 @@ pub(crate) fn resolve_cron_key(raw: Option<String>) -> Option<String> {
     raw.filter(|key| !key.is_empty() && key != RETIRED_CRON_KEY)
 }
 
-/// Resolve `COOKIE_SECURE`, refusing a combination that cannot be right.
-///
 /// Parse `SITE_URL_ALIASES`: comma separated host names, lower cased, port and
 /// trailing dot stripped. A scheme, a path or an alias equal to the `SITE_URL`
 /// host is a hard error naming the variable: the last would redirect forever.
 pub(crate) fn parse_site_url_aliases(raw: &str, site_url: &str) -> Result<Vec<String>> {
     let site_host = url::Url::parse(site_url)
         .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+        .and_then(|u| u.host_str().and_then(crate::models::tenant::normalize_host));
     let mut out: Vec<String> = Vec::new();
     for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
         if entry.contains("://") || entry.contains('/') {
@@ -957,6 +955,8 @@ pub(crate) fn parse_site_url_aliases(raw: &str, site_url: &str) -> Result<Vec<St
     Ok(out)
 }
 
+/// Resolve `COOKIE_SECURE`, refusing a combination that cannot be right.
+///
 /// `never` with an `https://` `SITE_URL` is refused: that site is served over
 /// HTTPS, so dropping `Secure` only lets the session cookie leak over any plain
 /// HTTP request to the same host. `never` with `COOKIE_SAME_SITE=none` is
@@ -2159,6 +2159,13 @@ mod config_tests {
 
     #[test]
     fn site_url_alias_equal_to_the_site_host_fails_startup() {
+        let err = config_from(&[
+            ("DATABASE_URL", "postgres://localhost/x"),
+            ("SITE_URL", "https://new.example.test."),
+            ("SITE_URL_ALIASES", "new.example.test"),
+        ])
+        .expect_err("a trailing dot must not hide a looping alias");
+        assert!(err.to_string().contains("SITE_URL_ALIASES"), "{err}");
         let err = config_from(&[
             ("DATABASE_URL", "postgres://localhost/x"),
             ("SITE_URL", "https://new.example.test"),

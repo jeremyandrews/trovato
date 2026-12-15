@@ -4396,6 +4396,7 @@ async fn run_rewrite_links(from: &str, to: &str, apply: bool) -> Result<()> {
             )
             .await
         );
+        purge_edge_from_cli(&config).await?;
     }
     Ok(())
 }
@@ -4422,9 +4423,21 @@ async fn print_alias_state(config: &Config, new_site_url: &str, pool: &sqlx::PgP
                 config.site_url_aliases.join(", ")
             }
         );
-        println!(
-            "Old origin to rewrite: use `trovato domain rewrite-links --from <old origin> --to <new origin>`."
-        );
+        // After the move the old origins are the aliases.
+        let scheme = url::Url::parse(new_site_url)
+            .map(|u| u.scheme().to_string())
+            .unwrap_or_else(|_| "https".to_string());
+        let Ok(to) = services::domain_rewrite::parse_origin(new_site_url) else {
+            return;
+        };
+        for alias in &config.site_url_aliases {
+            match services::domain_rewrite::run(pool, &format!("{scheme}://{alias}"), &to, false)
+                .await
+            {
+                Ok(report) => print!("{}", report.render()),
+                Err(e) => println!("Stored link survey for {alias} failed: {e:#}"),
+            }
+        }
         return;
     }
     if config.site_url_aliases.contains(&old_host) {

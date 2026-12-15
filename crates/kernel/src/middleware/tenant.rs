@@ -296,7 +296,13 @@ pub async fn resolve_tenant(
             .headers()
             .get(header::HOST)
             .and_then(|h| h.to_str().ok()),
-        request.uri(),
+        request
+            .extensions()
+            .get::<crate::middleware::RequestedPathAndQuery>()
+            .map_or_else(
+                || request.uri().path_and_query().map_or("/", |p| p.as_str()),
+                |r| r.0.as_str(),
+            ),
     ) {
         return (
             StatusCode::MOVED_PERMANENTLY,
@@ -680,25 +686,29 @@ pub(crate) fn alias_redirect(
     site_url: &str,
     method: &axum::http::Method,
     host: Option<&str>,
-    uri: &axum::http::Uri,
+    path_and_query: &str,
 ) -> Option<String> {
     if aliases.is_empty() || matches!(*method, axum::http::Method::CONNECT) {
         return None;
     }
     let host = normalize_host(host?)?;
-    if !aliases.contains(&host) || alias_exempt(uri.path()) {
+    if !aliases.contains(&host)
+        || alias_exempt(path_and_query.split(['?', '#']).next().unwrap_or_default())
+    {
         return None;
     }
-    let origin = site_url.trim_end_matches('/');
-    let path = uri.path_and_query().map_or("/", |p| p.as_str());
-    Some(format!("{origin}{path}"))
+    let origin = url::Url::parse(site_url.trim())
+        .ok()?
+        .origin()
+        .ascii_serialization();
+    Some(format!("{origin}{path_and_query}"))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // tests
 mod alias_tests {
     use super::alias_redirect;
-    use axum::http::{Method, Uri};
+    use axum::http::Method;
 
     fn run(host: Option<&str>, uri: &str) -> Option<String> {
         alias_redirect(
@@ -706,7 +716,7 @@ mod alias_tests {
             "https://new.example.test",
             &Method::GET,
             host,
-            &uri.parse::<Uri>().unwrap(),
+            uri,
         )
     }
 
@@ -719,6 +729,27 @@ mod alias_tests {
         assert_eq!(
             run(Some("old.example.test"), "/").as_deref(),
             Some("https://new.example.test/")
+        );
+    }
+
+    #[test]
+    fn only_the_origin_of_site_url_is_used() {
+        let go = |site: &str| {
+            alias_redirect(
+                &["old.example.test".to_string()],
+                site,
+                &Method::GET,
+                Some("old.example.test"),
+                "/news?x=1",
+            )
+        };
+        assert_eq!(
+            go("https://new.example.test/admin").as_deref(),
+            Some("https://new.example.test/news?x=1")
+        );
+        assert_eq!(
+            go("https://new.example.test:8443/").as_deref(),
+            Some("https://new.example.test:8443/news?x=1")
         );
     }
 
@@ -742,7 +773,7 @@ mod alias_tests {
                 "https://new.example.test",
                 &Method::GET,
                 Some("old.example.test"),
-                &"/a".parse::<Uri>().unwrap()
+                "/a"
             ),
             None
         );

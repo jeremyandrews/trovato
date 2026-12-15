@@ -139,6 +139,17 @@ where the host ends: `https://old.example.org` does not match
 `https://old.example.org:8443` (give `--from https://old.example.org:8443` to
 move that origin). Dry run is the default: it prints, per table and column, how
 many rows hold the old origin and up to 10 examples, and changes nothing.
+The old host's default port (`:443` or `:80`) is rewritten with it. A link whose
+host is really something else (`https://old.example.org@other.test/`) or that
+sits inside another scheme (`custom-https://old.example.org/`) is left alone.
+A move of the scheme alone (`http://old.example.org` to
+`https://old.example.org`) rewrites only the old scheme, so a second run finds
+nothing. The text is rewritten as stored, so a JSON object key that is itself a
+link to the old origin is renamed too; two menu links in one menu that differ
+only by `http://` or `https://` become equal and make the apply fail, rolling
+everything back: remove one first. Examples show stored text (control
+characters blanked), so read a dry run's output with care when links carry
+tokens.
 `--apply` rewrites in one transaction (all or nothing), then drops the running
 servers' caches of items, menus, gathers, redirects and site settings, and the
 stored pages.

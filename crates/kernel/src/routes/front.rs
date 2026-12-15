@@ -321,6 +321,14 @@ async fn dispatch(state: &AppState, app: &Router, request: Request) -> Response 
     parts.extensions.insert(crate::middleware::RequestedPath(
         parts.uri.path().to_string(),
     ));
+    parts
+        .extensions
+        .insert(crate::middleware::RequestedPathAndQuery(
+            parts
+                .uri
+                .path_and_query()
+                .map_or_else(|| "/".to_string(), |p| p.as_str().to_string()),
+        ));
     parts.uri = uri;
 
     let response = FRONT_PAGE
