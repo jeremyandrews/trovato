@@ -64,6 +64,8 @@ fn location_checked(html: &str) -> bool {
 #[test]
 fn the_page_saves_and_shows_the_metadata_choice() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("file_metadata_policy");
+        TURN.hold().await;
         let app = shared_app().await;
         for key in KEYS {
             let previous = SiteConfig::get(&app.db, key).await.unwrap();

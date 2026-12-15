@@ -238,6 +238,8 @@ async fn item_on(app: &TestApp, tenant: Uuid, title: &str) -> Uuid {
 #[test]
 fn each_site_serves_its_own_llms_txt() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("llms_txt");
+        TURN.hold().await;
         let app = app();
         let (host_one, one, _) = seed_site(app, "b598-one").await;
         let (host_two, two, _) = seed_site(app, "b598-two").await;
@@ -265,6 +267,8 @@ fn each_site_serves_its_own_llms_txt() {
 #[test]
 fn llms_txt_unset_is_a_404_and_a_site_never_reads_the_networks() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("llms_txt");
+        TURN.hold().await;
         let app = app();
         let (host, tenant, _) = seed_site(app, "b598-unset").await;
         // The network's own text, put back as found.
@@ -310,6 +314,8 @@ fn llms_txt_unset_is_a_404_and_a_site_never_reads_the_networks() {
 #[test]
 fn llms_txt_round_trips_through_site_config() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("llms_txt");
+        TURN.hold().await;
         let app = app();
         let (host, tenant, name) = seed_site(app, "b598-cfg").await;
         let text = format!("# Config {}\n- [Home](/)\n", suffix());

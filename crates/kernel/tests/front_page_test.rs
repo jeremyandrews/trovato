@@ -698,6 +698,8 @@ fn the_admin_form_saves_only_a_path_that_resolves() {
 #[test]
 fn the_admin_form_saves_keeps_and_clears_the_llms_txt_text() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("llms_txt");
+        TURN.hold().await;
         let app = shared_app().await;
         FRONT_PAGE.hold().await;
         clear_front_page(app).await;
