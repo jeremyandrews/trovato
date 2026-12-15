@@ -2,5 +2,13 @@
 # Git pre-commit hook — runs quick checks (fmt + clippy) before each commit.
 # Install: git config core.hooksPath .githooks
 # Skip once: git commit --no-verify
+#
+# Not in a Claude Code cloud session (CLAUDE_CODE_REMOTE=true), unless
+# TROVATO_PRE_COMMIT=1: those sessions set core.hooksPath themselves for the
+# commit-msg hook (.claude/settings.json), and a full clippy on every commit
+# of a fresh cloud container is not what turning that hook on should cost.
+if [ "${CLAUDE_CODE_REMOTE:-}" = true ] && [ "${TROVATO_PRE_COMMIT:-}" != 1 ]; then
+    exit 0
+fi
 
 exec ./scripts/pre-commit-check.sh --quick

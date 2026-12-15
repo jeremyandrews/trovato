@@ -1,0 +1,6 @@
+[BG85d] AWS: DKIM records name SES's regional zone (#664)
+
+The dkim_records output pointed each token at dkim.amazonses.com. SES in
+eu-south-1 publishes the keys under dkim.eu-south-1.amazonses.com (the
+identity's SigningHostedZone), so trovato.site's records resolved to
+nothing and its DKIM stayed PENDING.

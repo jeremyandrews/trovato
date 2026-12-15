@@ -117,6 +117,7 @@ jobs:
           /bin/bash ./scripts/ci-scripts-test.sh
           /bin/bash ./scripts/ci-time-budgets-test.sh
           /bin/bash ./scripts/ci-flake-hunt-test.sh
+          /bin/bash ./scripts/attribution-check-test.sh
 
   tla:
     if: github.event_name != 'schedule'
@@ -455,6 +456,7 @@ jobs:
           ./scripts/ci-scripts-test.sh
           ./scripts/ci-time-budgets-test.sh
           ./scripts/ci-flake-hunt-test.sh
+          ./scripts/attribution-check-test.sh
 
       # Every bundled font carries an allowed licence, its checksums and a row
       # in static/fonts/LICENCES.md (docs/design/themes.md, part (e)).

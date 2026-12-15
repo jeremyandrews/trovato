@@ -1,0 +1,3 @@
+AI: the Anthropic provider retries on overload
+
+Tool: claude_model picks the default model.

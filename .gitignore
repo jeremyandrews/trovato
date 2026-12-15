@@ -19,8 +19,11 @@
 # Local coding-agent configuration and worktrees (per developer, never shared).
 # The shared agent guide is tracked (B438): AGENTS.md, CLAUDE.md, which only
 # imports it, and the skills under .agents/skills/. Personal instructions go
-# in CLAUDE.local.md.
-.claude/
+# in CLAUDE.local.md. The one tracked file under .claude/ is settings.json,
+# which turns tool attribution off and the commit-msg hook on (BG108);
+# personal settings go in .claude/settings.local.json.
+.claude/*
+!.claude/settings.json
 .agents/*
 !.agents/skills/
 .codex/

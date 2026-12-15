@@ -1,0 +1,5 @@
+[B1] Fix the cache key
+
+The key left out the tenant.
+
+Claude-Session: https://claude.ai/code/session_01AbCdEfGhIjKlMnOpQrStUv

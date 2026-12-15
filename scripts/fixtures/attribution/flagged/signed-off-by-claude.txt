@@ -1,0 +1,4 @@
+Speed up the gather query
+
+Signed-off-by: Jane Doe <jane@example.com>
+Signed-off-by: Claude <claude@example.com>
