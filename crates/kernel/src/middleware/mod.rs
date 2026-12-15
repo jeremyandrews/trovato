@@ -34,7 +34,7 @@ pub use language::{LanguageSource, ResolvedLanguageSource, negotiate_language};
 pub use maintenance::check_maintenance;
 pub use not_found_log::record_not_found;
 pub use page_cache::page_cache_lookup;
-pub use path_alias::{path_alias_fallback, resolve_path_alias};
+pub use path_alias::{EXACT_ALIAS_CAPACITY, path_alias_fallback, resolve_path_alias};
 pub use query_profiler::{ServerTimingDetail, track_request_timing};
 pub use rate_limit::{
     BUCKETS, ClientIp, DEFAULT_STATIC_PREFIXES, RateLimitCaller, RateLimitConfig, RateLimiter,

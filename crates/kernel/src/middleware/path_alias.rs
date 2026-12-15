@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use crate::cache::site_share::SiteShareCache;
 use axum::{
     body::Body,
     extract::State,
@@ -18,7 +19,6 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use moka::sync::Cache;
 use tower_sessions::Session;
 
 use uuid::Uuid;
@@ -230,10 +230,17 @@ async fn lookup_alias(
 /// server next polls the cache generations ([`clear_exact_alias_cache`]).
 const EXACT_ALIAS_TTL: Duration = Duration::from_secs(300);
 
-/// A key of [`EXACT_ALIASES`]: the request's site (`None` outside a `host`
-/// scope), the path, the session stage, the preferred
-/// language and the other language an alias may be in.
-type ExactAliasKey = (Option<Uuid>, String, Uuid, String, String);
+/// A key of [`EXACT_ALIASES`] within the request's site (`None` outside a
+/// `host` scope, the cache's own first key part): the path, the session
+/// stage, the preferred language and the other language an alias may be in.
+type ExactAliasKey = (String, Uuid, String, String);
+
+/// How many answers [`EXACT_ALIASES`] keeps, every site's together. Each site
+/// of a `host` install holds at most a share of it
+/// ([`crate::cache::site_share`], BG66a), so one site asking for many
+/// distinct paths under a gather route never pushes another site's answers
+/// out; a single site, and the network host, may use all of it.
+pub const EXACT_ALIAS_CAPACITY: u64 = 10_000;
 
 /// The two candidates stay separate so the viewer's stage access can be
 /// checked after a single cache read.
@@ -243,12 +250,8 @@ struct ExactAliases {
     live: Option<AliasMatch>,
 }
 
-static EXACT_ALIASES: LazyLock<Cache<ExactAliasKey, ExactAliases>> = LazyLock::new(|| {
-    Cache::builder()
-        .max_capacity(10_000)
-        .time_to_live(EXACT_ALIAS_TTL)
-        .build()
-});
+static EXACT_ALIASES: LazyLock<SiteShareCache<ExactAliasKey, ExactAliases>> =
+    LazyLock::new(|| SiteShareCache::new(EXACT_ALIAS_CAPACITY, EXACT_ALIAS_TTL));
 
 /// Moves on every clear of [`EXACT_ALIASES`]. A lookup notes it before
 /// reading `url_alias` and drops what it stored if it moved meanwhile, so a
@@ -273,14 +276,14 @@ async fn cached_exact_alias(
     language: &str,
     default_language: &str,
 ) -> ExactAliases {
+    let site = crate::tenant_scope::tenant();
     let key = (
-        crate::tenant_scope::tenant(),
         path.to_string(),
         stage_id,
         language.to_string(),
         default_language.to_string(),
     );
-    if let Some(cached) = EXACT_ALIASES.get(&key) {
+    if let Some(cached) = EXACT_ALIASES.get(site, &key) {
         return cached;
     }
     let generation = EXACT_ALIAS_GENERATION.load(Ordering::Acquire);
@@ -306,9 +309,9 @@ async fn cached_exact_alias(
         live: candidate(live, LIVE_STAGE_ID),
     };
     if cacheable {
-        EXACT_ALIASES.insert(key.clone(), found.clone());
+        EXACT_ALIASES.insert(site, key.clone(), found.clone());
         if EXACT_ALIAS_GENERATION.load(Ordering::Acquire) != generation {
-            EXACT_ALIASES.invalidate(&key);
+            EXACT_ALIASES.invalidate(site, &key);
         }
     }
     found
@@ -716,13 +719,15 @@ mod tests {
         let found = cached_exact_alias(&pool, "/b415-unreachable", stage, "it", "en").await;
         assert!(found.staged.is_none() && found.live.is_none());
         let key = (
-            None,
             "/b415-unreachable".to_string(),
             stage,
             "it".to_string(),
             "en".to_string(),
         );
-        assert!(EXACT_ALIASES.get(&key).is_none(), "a failure is not kept");
+        assert!(
+            EXACT_ALIASES.get(None, &key).is_none(),
+            "a failure is not kept"
+        );
     }
 
     #[test]
