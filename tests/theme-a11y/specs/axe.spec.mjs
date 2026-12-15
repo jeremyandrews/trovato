@@ -6,45 +6,26 @@
 import { expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { join } from 'node:path';
-import { open, pages, palettes, record, results, test, theme, useSettings } from './demo.mjs';
+import { eachView, record, results, theme } from './demo.mjs';
 
 const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
 const SHOTS = ['front', 'thread'];
 
-for (const palette of palettes) {
-  test.describe(palette, () => {
-    test.beforeAll(async () => {
-      await useSettings({ palette });
-    });
-
-    for (const scheme of ['light', 'dark']) {
-      for (const width of [390, 1440]) {
-        for (const [name, address, shows] of pages) {
-          test(`${name}, ${scheme}, ${width}`, async ({ page }) => {
-            await page.emulateMedia({ colorScheme: scheme });
-            await page.setViewportSize({ width, height: 900 });
-            await open(page, address, shows);
-            const axe = await new AxeBuilder({ page }).withTags(TAGS).analyze();
-            record('axe.jsonl', {
-              palette,
-              scheme,
-              width,
-              page: name,
-              violations: axe.violations.length,
-              incomplete: axe.incomplete.map((r) => r.id),
-            });
-            if (SHOTS.includes(name)) {
-              await page.screenshot({
-                path: join(results, 'screenshots', `${theme}-${palette}-${scheme}-${width}-${name}.png`),
-                fullPage: true,
-              });
-            }
-            expect(
-              axe.violations.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.target.join(' ')) })),
-            ).toEqual([]);
-          });
-        }
-      }
-    }
-  });
+// The violations axe finds on the opened page, its incomplete results kept
+// in axe.jsonl beside `view`.
+export async function axeViolations(page, view) {
+  const axe = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+  record('axe.jsonl', { ...view, violations: axe.violations.length, incomplete: axe.incomplete.map((r) => r.id) });
+  return axe.violations.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.target.join(' ')) }));
 }
+
+eachView(async (page, view) => {
+  const violations = await axeViolations(page, view);
+  if (SHOTS.includes(view.page)) {
+    await page.screenshot({
+      path: join(results, 'screenshots', `${theme}-${view.palette}-${view.scheme}-${view.width}-${view.page}.png`),
+      fullPage: true,
+    });
+  }
+  expect(violations).toEqual([]);
+}, 'axe');

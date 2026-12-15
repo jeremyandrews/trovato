@@ -108,6 +108,40 @@ export const test = base.extend({
   },
 });
 
+// `check(page, view)` on each page of `list`, opened in every palette,
+// light and dark, at each size, with `settings` beside the palette. Each
+// result goes to checks.jsonl for the job summary.
+export const jobSizes = [390, 1440].map((width) => ({ width, height: 900 }));
+export function eachView(check, name, { settings = {}, sizes = jobSizes, list = pages } = {}) {
+  for (const palette of palettes) {
+    test.describe(`${name}, ${palette}`, () => {
+      test.beforeAll(async () => {
+        await useSettings({ palette, ...settings });
+      });
+
+      for (const scheme of ['light', 'dark']) {
+        for (const size of sizes) {
+          for (const [page, address, shows] of list) {
+            const view = { check: name, palette, scheme, width: size.width, page };
+            test(`${page}, ${scheme}, ${size.width}`, async ({ page: tab }) => {
+              await tab.emulateMedia({ colorScheme: scheme });
+              await tab.setViewportSize(size);
+              await open(tab, address, shows);
+              let passed = false;
+              try {
+                await check(tab, view);
+                passed = true;
+              } finally {
+                record('checks.jsonl', { ...view, passed });
+              }
+            });
+          }
+        }
+      }
+    });
+  }
+}
+
 export async function open(page, address, shows) {
   const response = await page.goto(address);
   expect(response?.status(), address).toBe(200);
