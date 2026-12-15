@@ -4,6 +4,16 @@ Every command reads the same settings as the server (environment, or `.env` in
 the working directory); `DATABASE_URL` is always required. `trovato --help`
 and `trovato <command> --help` print the same, from the binary.
 
+## Who a command acts as
+
+A command that writes content or checks access acts as a named account, never
+as a special id. By default it is the `system` service account, which holds
+only what the `system` role grants (see [admin permissions](admin-permissions.md)).
+`--as <user>` on any command runs it as that person instead, with exactly the
+access their roles grant (an administrator keeps the administrator's). A
+blocked account or a service account cannot be named. Configuration import and
+the content importer author the items they write as the account they run as.
+
 | Command | What it does |
 |---|---|
 | `trovato` / `trovato serve` | Start the HTTP server. |

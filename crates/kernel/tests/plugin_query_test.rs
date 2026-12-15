@@ -510,7 +510,14 @@ fn a_background_call_needs_item_background_for_content_only() {
         .await;
         assert_eq!(answer.code, host_errors::ERR_ITEM_BACKGROUND_DENIED);
 
-        let answer = probe(app, &wat, common::system_context(&app.db).await, policy(&[]), true).await;
+        let answer = probe(
+            app,
+            &wat,
+            common::system_context(&app.db).await,
+            policy(&[]),
+            true,
+        )
+        .await;
         assert!(answer.code > 0, "with item_background: {}", answer.code);
 
         let item = seed(app, SITE, 1, 1_007, LIVE_STAGE_ID, json!({})).await;

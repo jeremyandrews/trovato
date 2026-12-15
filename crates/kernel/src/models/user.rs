@@ -804,7 +804,7 @@ impl User {
             .fetch_one(&mut **tx)
             .await
             .context("failed to read the account's tenant")?;
-        let deleted = Self::service_account_id(&mut **tx, tenant, ServiceKind::Deleted).await?;
+        let deleted = Self::service_account_id(tx, tenant, ServiceKind::Deleted).await?;
         // Authored content: reattributed, because it is part of the site's record.
         for (table, column) in [
             ("item", "author_id"),

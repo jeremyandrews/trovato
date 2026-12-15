@@ -534,7 +534,7 @@ pub(crate) async fn erase(
         .fetch_one(&mut **tx)
         .await?;
     let deleted = crate::models::user::User::service_account_id(
-        &mut **tx,
+        tx,
         tenant,
         crate::models::user::ServiceKind::Deleted,
     )

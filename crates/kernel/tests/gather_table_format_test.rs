@@ -27,7 +27,6 @@ use trovato_kernel::gather::{
 };
 use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
 /// Query ids are per test rather than per file: both cases register a query
