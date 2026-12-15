@@ -115,7 +115,8 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
         let tag = Uuid::now_v7().simple().to_string();
         let old_host = format!("old-{tag}.example");
         let from = format!("https://{old_host}");
-        let to = "https://new.example.test";
+        let to_owned = format!("https://new-{tag}.example.test");
+        let to = to_owned.as_str();
         let name = common::username("b392");
         app.create_test_user(&name, "pw-b392-Pass1!", &format!("{name}@example.test"))
             .await;
@@ -221,11 +222,8 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
             .fetch_one(&db)
             .await
             .unwrap();
-        assert!(fields.contains("https://new.example.test/a"), "{fields}");
-        assert!(
-            fields.contains("https://new.example.test/b?x=1"),
-            "{fields}"
-        );
+        assert!(fields.contains(&format!("{to}/a")), "{fields}");
+        assert!(fields.contains(&format!("{to}/b?x=1")), "{fields}");
         assert!(
             fields.contains(&format!("{from}.org/c")),
             "boundary: {fields}"
@@ -246,32 +244,26 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
             .fetch_one(&db)
             .await
             .unwrap();
-        assert_eq!(
-            comment_body,
-            "see https://new.example.test/x and https://new.example.test done"
-        );
+        assert_eq!(comment_body, format!("see {to}/x and {to} done"));
         let path: String = sqlx::query_scalar("SELECT path FROM menu_link WHERE id=$1")
             .bind(menu)
             .fetch_one(&db)
             .await
             .unwrap();
-        assert_eq!(path, "https://new.example.test/menu");
+        assert_eq!(path, format!("{to}/menu"));
         let tile_cfg: String = sqlx::query_scalar("SELECT config::text FROM tile WHERE id=$1")
             .bind(tile)
             .fetch_one(&db)
             .await
             .unwrap();
-        assert!(
-            tile_cfg.contains("https://new.example.test/t"),
-            "{tile_cfg}"
-        );
+        assert!(tile_cfg.contains(&format!("{to}/t")), "{tile_cfg}");
         let site: String =
             sqlx::query_scalar("SELECT value #>> '{}' FROM site_config WHERE key=$1")
                 .bind(&config_key)
                 .fetch_one(&db)
                 .await
                 .unwrap();
-        assert_eq!(site, "https://new.example.test/");
+        assert_eq!(site, format!("{to}/"));
 
         // A second run finds nothing and adds no revision.
         let again = domain_rewrite::run(&db, &from, to, true).await.unwrap();
