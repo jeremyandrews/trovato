@@ -61,6 +61,14 @@ interface item-api {
     /// Added by B257.
     search-items: func(query-json: string) -> result<string, string>;
 
+    /// Which of the items `ids-json` (a JSON array of item ids, at most
+    /// 1,000, else -68) the user the plugin acts for may perform `operation`
+    /// on, as a JSON array of ids in the order given, decided by the kernel's
+    /// item access check with one batched read. Unknown and repeated ids are
+    /// dropped. Kernel authority (`item_background`) returns every id that
+    /// exists. For a plugin that lists items with `query-raw`. Added by B435.
+    visible-items: func(ids-json: string, operation: string) -> result<string, string>;
+
     /// The translations of up to 100 items (`item-ids-json`, a JSON array of
     /// ids) the user may view, as a JSON array of `{item_id, language, title,
     /// fields, created, changed}`, by item in the order asked and then by

@@ -2307,6 +2307,16 @@ pub fn ai_request(_request: &crate::types::AiRequest) -> Result<crate::types::Ai
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "trovato:kernel/item-api")]
 unsafe extern "C" {
+    #[link_name = "visible-items"]
+    fn __item_visible(
+        ids_ptr: i32,
+        ids_len: i32,
+        op_ptr: i32,
+        op_len: i32,
+        out_ptr: i32,
+        out_max_len: i32,
+    ) -> i32;
+
     #[link_name = "list-translations"]
     fn __item_list_translations(ids_ptr: i32, ids_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
 
@@ -2383,6 +2393,38 @@ pub fn delete_translation(item_id: &str, language: &str) -> Result<bool, i32> {
     } else {
         Ok(result == 1)
     }
+}
+
+/// Which of `ids` the user the plugin is acting for may perform `operation`
+/// (`"view"`, `"edit"`, `"delete"`) on, in the order given, decided by the
+/// kernel's item access check in one batched read. Ids naming no item are
+/// dropped. Use it on the ids a `query_raw` listing found, before showing
+/// a title, a link or a count. At most 1,000 ids per call. From cron or a
+/// queue worker, `item_background` returns every id that exists.
+///
+/// # Errors
+///
+/// A host error code; see [`crate::host_errors`], "Item API". More than 1,000
+/// ids is [`crate::host_errors::ERR_ITEM_VISIBLE_IDS_TOO_MANY`].
+#[cfg(target_arch = "wasm32")]
+pub fn visible_items(ids: &[String], operation: &str) -> Result<Vec<String>, i32> {
+    let json = serde_json::to_string(ids).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    item_call(|out, max| unsafe {
+        __item_visible(
+            json.as_ptr() as i32,
+            json.len() as i32,
+            operation.as_ptr() as i32,
+            operation.len() as i32,
+            out,
+            max,
+        )
+    })
+}
+
+/// Filter item ids by access (stub for native testing, returns the input).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn visible_items(ids: &[String], _operation: &str) -> Result<Vec<String>, i32> {
+    Ok(ids.to_vec())
 }
 
 /// List translations (stub for native testing, always empty).

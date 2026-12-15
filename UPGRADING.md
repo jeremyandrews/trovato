@@ -3230,3 +3230,22 @@ for `tap_api`, `tap_assistant_tool`, `MenuRoute::api` and `AssistantTool`, and
 its `.info.toml` for `tap_api` or `tap_assistant_tool` in `implements`. A
 plugin whose manifest still lists a removed tap fails to load with an unknown
 tap error.
+
+## Plugin authors: `visible-items`, and a series and a book that follow access
+
+**Who this affects:** plugin authors who list items with `query-raw`, and sites
+running `trovato_series` or `trovato_book`.
+
+**What changed:** a new `item-api` host call, `visible-items`
+(`host::visible_items(ids, operation)` in the SDK), returns the ids of a list
+the current viewer may perform an operation on, in the order given. It is
+additive; no existing call changed. `trovato_series` and `trovato_book` now
+filter what they list through it, so a part of a series or a page of a book the
+viewer may not open (private group, unpublished, Internal stage) is no longer
+linked, titled or counted for them. Both plugins declare `item-api` in their
+manifests now.
+
+**Do:** a plugin of your own that renders titles, links or counts of items it
+found with `query-raw` should pass the ids through `host::visible_items(&ids,
+"view")` first; see [plugin-capabilities.md](docs/plugin-capabilities.md#raw_sql).
+Nothing is needed for an operator.

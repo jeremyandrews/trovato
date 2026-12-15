@@ -450,6 +450,7 @@ grants (`ROLE_GRANTS`) step 6 reads; the group predicate
 | `/api/v1/items/autocomplete` | `ItemService::title_prefix_candidates` | over approximation of the published items (group predicate), then `check_access` |
 | Front page | `Item::list_promoted` | over approximation (published, promoted, Live), then `check_access` |
 | Plugin `query-items` | `Item::list_filtered_on_stages` | over approximation (requested stages), then `check_access` for a user |
+| Series and book listings (plugins) | `trovato_series` `tap_item_view`, `trovato_book` `load_book`, `load_books`: plugin `query-raw` | over approximation (type, status, a JSON field, a plugin table), then `visible-items`, which decides each id with `ItemService::access_batch` |
 | Dashboard "your content" panel | `routes::admin_dashboard::your_content` | not a visibility predicate: the viewer's own items (`author_id`), each checked for `edit` then `view` before it is linked; its two counts are of the viewer's own items |
 
 Administration listings (`/admin/content`, moderation, reports) are gated by
