@@ -607,7 +607,7 @@ pub fn default_files(root: &Path) -> Vec<PathBuf> {
 /// Writes the findings to `out` and errors to `err`; returns the exit code:
 /// 0 clean, 1 a finding or an unreadable file's text, 2 a file missing.
 pub fn run(
-    args: &[String],
+    args: &[std::ffi::OsString],
     root: &Path,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
@@ -624,23 +624,23 @@ pub fn run(
     let mut seen = HashSet::new();
     for f in &files {
         if !f.is_file() {
-            writeln!(err, "cannot read {}", f.display())?;
+            writeln!(err, "cannot read {}", crate::paths::display(f))?;
             return Ok(2);
         }
         let rel = f.strip_prefix(root).unwrap_or(f);
         let text = match std::fs::read(f).map(String::from_utf8) {
             Ok(Ok(text)) => text,
             Ok(Err(e)) => {
-                writeln!(err, "{}: not UTF-8: {e}", f.display())?;
+                writeln!(err, "{}: not UTF-8: {e}", crate::paths::display(f))?;
                 return Ok(1);
             }
             Err(e) => {
-                writeln!(err, "{}: {e}", f.display())?;
+                writeln!(err, "{}: {e}", crate::paths::display(f))?;
                 return Ok(1);
             }
         };
         let name = f.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let report = check_text(&text, name, &rel.display().to_string());
+        let report = check_text(&text, name, &crate::paths::display(rel));
         problems.extend(report.problems);
         seen.extend(report.seen);
     }

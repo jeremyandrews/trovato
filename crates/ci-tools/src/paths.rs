@@ -69,6 +69,21 @@ pub fn walk(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// `str(path)` as Python prints it: bytes that are not UTF-8 appear as the
+/// surrogate escapes Python decodes them to, written `\udcXX` as its error
+/// handler on stderr writes them.
+pub fn display(p: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::new();
+    for chunk in p.as_os_str().as_bytes().utf8_chunks() {
+        out.push_str(chunk.valid());
+        for b in chunk.invalid() {
+            out.push_str(&format!("\\udc{b:02x}"));
+        }
+    }
+    out
+}
+
 /// `(Path.stem, Path.suffix)` of a file name.
 pub fn stem_suffix(name: &str) -> (&str, &str) {
     match name.rfind('.') {
@@ -86,6 +101,13 @@ mod tests {
         assert_eq!(stem_suffix("a-test.sh"), ("a-test", ".sh"));
         assert_eq!(stem_suffix(".sh"), (".sh", ""));
         assert_eq!(stem_suffix("a.b.py"), ("a.b", ".py"));
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_is_shown_as_python_shows_it() {
+        use std::os::unix::ffi::OsStrExt;
+        let p = Path::new(std::ffi::OsStr::from_bytes(b"/a/bad\xff.yml"));
+        assert_eq!(display(p), "/a/bad\\udcff.yml");
     }
 
     #[test]

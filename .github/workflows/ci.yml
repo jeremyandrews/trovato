@@ -99,9 +99,11 @@ jobs:
     if: github.event_name != 'schedule'
     name: Scripts under macOS bash 3.2
     runs-on: macos-latest
-    # BUDGET: expected time plus half, to catch a hang. Expected 2 minutes:
-    # 63 s on its first run, and macOS runners vary.
-    timeout-minutes: 3
+    # BUDGET: expected time plus half, to catch a hang. Expected 2.5 minutes:
+    # 63 s on its first run, 110 to 134 s on main by B575u, and up to 163 s
+    # since ci-scripts-test.sh builds the image guard (crates/ci-tools) on a
+    # runner with no toolchain cached; macOS runners vary.
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v5
       - name: Every shell script parses and works under /bin/bash
@@ -445,7 +447,8 @@ jobs:
       - uses: actions/checkout@v5
 
       # The scripts that time the tests and hold them to the budget, tested
-      # on their own before anything builds: a parser that stopped matching
+      # on their own before the main build (they build only the small image
+      # guard binary, crates/ci-tools): a parser that stopped matching
       # would otherwise pass every test it no longer saw.
       - name: Test the timing scripts
         run: |

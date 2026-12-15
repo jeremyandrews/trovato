@@ -10,6 +10,12 @@
 //! which every character the two engines disagree on is replaced by one Rust
 //! classifies the way Python classifies the original. Patterns run on the scan
 //! copy; what a finding quotes is cut from the original at the same offsets.
+//!
+//! One limit: the character tables are those of the `regex` crate's Unicode
+//! version, where Python's are its interpreter's (15.0 on CI's 3.12, 17 on
+//! 3.15). A letter added to Unicode after 15.0, next to Docker Hub text, can
+//! be read differently; the Python script itself already answered
+//! differently from one Python version to the next there.
 
 use std::ops::Range;
 use std::sync::LazyLock;

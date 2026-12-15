@@ -36,7 +36,7 @@ fn a_missing_file_fails() {
     let missing = Path::new(env!("CARGO_MANIFEST_DIR")).join("no-such-file.yml");
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run(
-        &[missing.display().to_string()],
+        &[missing.into_os_string()],
         &repo_root(),
         &mut out,
         &mut err,
