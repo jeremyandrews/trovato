@@ -27,6 +27,7 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato site member add <machine_name> <username_or_email> --role <role>...` / `member list <machine_name>` | Add an account to a site holding one or more of its roles (the same answer whether or not the account exists); list the site's members. |
 | `trovato site role add <machine_name> <role> [--permission <p>]...` | Add a role of the site's own, or permissions to one; a network only permission is refused. |
 | `trovato site disable <machine_name>` / `enable <machine_name>` | Disable a site (503 "not available" to all but its members) or enable it again, live. |
+| `trovato site limits <machine_name> [--requests <n>] [--writes <n>] [--clear]` | Show a site's request and write budgets a minute, set either (the other kept), or give it the install defaults again, live. |
 | `trovato mail limits [<site>] [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]` | List the sites, or show or set one site's own sending limits. |
 | `trovato mail suppress <address> [--detail <note>]` / `suppressed <address>` / `unsuppress <address>` | Stop all mail to an address from every site, say whether it is stopped, or allow it again. |
 | `trovato queue-runner enable [--poll-interval-secs <n>]` / `disable` / `show` | Turn the resident queue runner on or off, as **Reports > Cron** does. |
@@ -275,6 +276,24 @@ name that is not one of the site's domains ("That domain is not one of this
 site's domains."), and, for `remove`, the primary ("The primary domain
 cannot be removed. Make another domain primary first."). To retire a site's
 address, make another domain primary, then remove the old one.
+
+## `trovato site limits`
+
+```
+trovato site limits <machine_name>
+trovato site limits <machine_name> [--requests <n>] [--writes <n>]
+trovato site limits <machine_name> --clear
+```
+
+A site's own budget in `host` mode: the requests a minute its host answers
+(static files aside) and the writes a minute among them, counted across every
+server. Without options it prints the site's budgets; `--requests` and
+`--writes` set the one given and keep the other; `--clear` gives the site the
+install wide defaults again (30,000 requests and 1,200 writes a minute, or
+`TROVATO_RATE_LIMIT_SITE` and `TROVATO_RATE_LIMIT_SITE_WRITES`). A budget of
+0 is refused. A site over its budget answers `429` with `Retry-After` on its
+own host only. The change reaches every server within a second. See
+[hosted tenancy](deployment/hosted-tenancy.md#a-request-budget-per-site).
 
 ## `trovato site member`, `role`, `disable` and `enable`
 

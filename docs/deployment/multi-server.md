@@ -160,7 +160,9 @@ too, so a Redis that loses its data logs everyone out.
 
 Rate limits are counted in Redis: logins, the API, chat, the assistant, and
 each AI provider's requests per minute. A limit applies to the site, not to
-each server.
+each server. In `host` mode each site's own request and write budget is
+counted there too, under `rate:site:<site id>` and `rate:site_writes:<site
+id>`, each expiring with its minute.
 
 ## What stays per server, on purpose
 

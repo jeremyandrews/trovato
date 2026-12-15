@@ -203,9 +203,9 @@ pub struct RateLimitConfig {
     /// own count, set by the operator with `trovato site limits`, replaces this
     /// default ([`SiteRateLimits`]); per-role counts do not apply.
     ///
-    /// The default, 30,000 a minute (500 a second), is about five times the
-    /// page views a minute of a site on a news aggregator's front page; a
-    /// busy real site never meets it, a flood does.
+    /// The default, 30,000 a minute (500 a second), is five times an
+    /// estimated peak of a site at the top of a large news aggregator, 100
+    /// page views a second: a busy real site never meets it, a flood does.
     pub site: (u32, Duration),
 
     /// The writes (any method but `GET`, `HEAD` and `OPTIONS`) a site's own
