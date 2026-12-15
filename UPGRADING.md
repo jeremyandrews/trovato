@@ -105,9 +105,10 @@ applied, so `trovato migrate` finds nothing to do.
 Three migrations in this release cannot be undone by going back to the
 0.106.0 image. Plan the upgrade as one way:
 
-- `20261231003100_incompatible_site_replaces_blog` renames tables the
-  previous release reads. A 0.106.0 binary refuses to start on the upgraded
-  database. Stop every server before you migrate. See the note below on
+- `20261231003100_incompatible_site_replaces_blog` renames tables,
+  permissions and policy values, and is marked incompatible, so a 0.106.0
+  binary refuses to start on the upgraded database. Stop every server
+  before you migrate. See the note below on
   the renamed commands, paths, permissions and tables.
 - `20261231000100_incompatible_groups_per_tenant` changes the key the
   previous release's group type save names. A 0.106.0 binary refuses to
@@ -137,9 +138,12 @@ kept and are not dropped. The per type "embed when saved" setting and the
 `/admin/embed/status` and `/admin/embed/backfill` endpoints are gone; the
 plugin's screen under Search settings replaces them.
 
-**What to do.** Enable the plugin with the upgrade, from `/admin/plugins` or
-with `trovato plugin enable trovato_semantic` (servers apply it on restart).
-It copies the embed status once into its own `item_embed_state` table, and
+**What to do.** Turn the plugin on with the upgrade, from `/admin/plugins`
+once a server of this release is running, or before that with
+`trovato plugin install trovato_semantic`, which records it as installed and
+enabled whether or not a server has seen it yet (servers apply it on
+restart). `trovato plugin enable` refuses a plugin that is not installed, and
+this one is new, so it is not. It copies the embed status once into its own `item_embed_state` table, and
 every item now embeds from its queue.
 
 ### `filtered_html` keeps code highlighting markup
@@ -169,9 +173,34 @@ nothing else. It is pruned after `ERASURE_LEDGER_RETENTION_DAYS`, 400 by
 default.
 
 **What to do.** Keep `ERASURE_LEDGER_RETENTION_DAYS` longer than the age of
-your oldest backup, and run `trovato user replay-erasures` right after any
-restore. See
+your oldest backup. The ledger lives in the database, so a restored backup
+brings back its own copy, which lacks every account deleted since. Before
+restoring over a live database, save its `erased_account` table with your
+database's dump tool and load it back after the restore. Keep a separate,
+frequent dump of that table too, for a restore after the live database is
+lost. Then run `trovato user replay-erasures`. See
 [docs/deployment/data-retention.md](docs/deployment/data-retention.md).
+
+### Timers set before the upgrade stay network timers (hosted installs)
+
+**Who is affected:** installs in `host` tenancy mode whose plugins set
+timers from a site's host, such as `trovato_scheduled_publishing`. A single
+site and `header` mode are unchanged.
+
+**What changed.** The migration `20261231002400_background_fairness` adds
+`scheduled_timer.tenant_id`, the site that set a timer. It does not fill it
+in, so every timer stored before the upgrade belongs to the network. A plugin
+on a site now reads, replaces and cancels only its own site's timers. It
+cannot see or cancel a timer it set before the upgrade, and setting one of
+the same name is refused, because timer names stay unique per plugin until a
+later release. The old timer still fires, on the network's scope.
+`trovato_scheduled_publishing` logs that it could not set the timer, and its
+cron sweep applies the date instead, at the next cron run rather than to the
+second.
+
+**What to do.** Nothing is lost. To let a site's plugin set its own timers
+again, cancel the old ones on `/admin/reports/timers` once their work is no
+longer needed, or let them fire and finish.
 
 ### The comment template aliases are not removed yet
 
@@ -224,9 +253,8 @@ the old names:
   manifest still naming `blog_tables` is refused at load with the new name.
 
 **The upgrade needs downtime.** The migration
-(`20261231003100_incompatible_site_replaces_blog`) renames tables the
-previous release reads, so the previous release refuses to start against
-the upgraded database. Stop every server, run `trovato migrate` with the new
+(`20261231003100_incompatible_site_replaces_blog`) is marked incompatible,
+so the previous release refuses to start against the upgraded database. Stop every server, run `trovato migrate` with the new
 binary, then start the new release.
 
 **Check before upgrading:**

@@ -6,10 +6,12 @@
 #   sed 's/0.107.0/0.107.1/g' migrate-job.yaml | kubectl apply -f -
 #   kubectl wait --for=condition=complete --timeout=15m job/trovato-migrate-0.107.1
 #
-# Safe to run while the previous release is serving: every migration keeps the
-# previous release working (UPGRADING.md, "Expand, then contract"). Safe to run
-# twice, or from two places at once: the command takes one advisory lock and a
-# second run finds nothing to do.
+# Safe to run while the previous release is serving, because every migration
+# keeps the previous release working (UPGRADING.md, "Expand, then contract"),
+# except a release with a migration named `_incompatible_`: then stop every
+# server first, as that release's UPGRADING.md entry says. 0.107.0 has two.
+# Safe to run twice, or from two places at once: the command takes one
+# advisory lock and a second run finds nothing to do.
 apiVersion: batch/v1
 kind: Job
 metadata:
