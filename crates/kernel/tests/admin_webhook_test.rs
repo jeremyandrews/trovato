@@ -140,8 +140,8 @@ async fn clean_queue(pool: &PgPool) {
 /// The fixture, the plugin enabled, and this test's turn.
 async fn turn() -> &'static Fixture {
     let fixture = fixture();
-    common::ensure_plugin_tables(&fixture.app, PLUGIN);
     hold_until_cleanup(TURN.lock().await);
+    common::ensure_plugin_tables(&fixture.app, PLUGIN);
     fixture.app.state.set_plugin_enabled(PLUGIN, true);
     clean_queue(&fixture.app.db).await;
     defer_cleanup({
@@ -209,7 +209,10 @@ async fn endpoint(fixture: &Fixture, secret: &str, active: bool) -> Uuid {
          VALUES ($1, 'b93b seeded', $2, $3, $4, $5)",
     )
     .bind(id)
-    .bind(format!("http://127.0.0.1:{}/hook/{id}", fixture.receiver.port))
+    .bind(format!(
+        "http://127.0.0.1:{}/hook/{id}",
+        fixture.receiver.port
+    ))
     .bind(json!(["item.insert"]))
     .bind(secret)
     .bind(active)
@@ -261,10 +264,7 @@ async fn delivery(fixture: &Fixture, endpoint: Uuid, status: &str) -> String {
 }
 
 /// The endpoint row named `name`: its id, URL, events, secret and active flag.
-async fn row_named(
-    fixture: &Fixture,
-    name: &str,
-) -> Option<(Uuid, String, Value, String, bool)> {
+async fn row_named(fixture: &Fixture, name: &str) -> Option<(Uuid, String, Value, String, bool)> {
     let row = sqlx::query("SELECT id, url, events, secret, active FROM webhook WHERE name = $1")
         .bind(name)
         .fetch_optional(&fixture.app.db)
@@ -379,20 +379,35 @@ fn the_pages_open_for_an_administrator_and_for_nobody_else() {
         for path in &paths {
             let (status, html) = get(&fixture.app, path, &admin).await;
             assert_eq!(status, StatusCode::OK, "{path} for an administrator");
-            assert!(!html.contains("seeded-secret"), "{path} never shows a secret");
+            assert!(
+                !html.contains("seeded-secret"),
+                "{path} never shows a secret"
+            );
             let (status, _) = get(&fixture.app, path, "").await;
             assert_ne!(status, StatusCode::OK, "{path} for a visitor");
             let (status, _) = get(&fixture.app, path, &plain).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{path} without the permission");
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{path} without the permission"
+            );
         }
 
         fixture.app.state.set_plugin_enabled(PLUGIN, false);
         for path in &paths {
             let (status, _) = get(&fixture.app, path, &admin).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{path} with the plugin disabled");
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{path} with the plugin disabled"
+            );
         }
         let (status, ..) = post(&fixture.app, &format!("{BASE}/add"), &admin, String::new()).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "a post with the plugin disabled");
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "a post with the plugin disabled"
+        );
     });
 }
 
@@ -465,9 +480,15 @@ fn a_url_the_plugin_could_not_reach_is_refused() {
             );
             let (status, _, html) = submit_add(fixture, &admin, &fields).await;
             assert_eq!(status, StatusCode::OK, "{bad} shows the form again");
-            assert!(html.contains("aria-invalid=\"true\""), "{bad} marks the field");
+            assert!(
+                html.contains("aria-invalid=\"true\""),
+                "{bad} marks the field"
+            );
             assert!(html.contains("URL"), "{bad} says what is wrong");
-            assert!(row_named(fixture, &name).await.is_none(), "{bad} stored nothing");
+            assert!(
+                row_named(fixture, &name).await.is_none(),
+                "{bad} stored nothing"
+            );
         }
 
         let fields = format!(
@@ -479,7 +500,10 @@ fn a_url_the_plugin_could_not_reach_is_refused() {
         let fields = add_fields(fixture, &format!("{name}-b"), &["item.insert"]);
         forget_named(fixture, &format!("{name}-b"));
         let (status, ..) = submit_add(fixture, &admin, &fields).await;
-        assert!(status.is_redirection(), "an allowed http destination: {status}");
+        assert!(
+            status.is_redirection(),
+            "an allowed http destination: {status}"
+        );
     });
 }
 
@@ -626,8 +650,8 @@ fn redeliver_queues_the_stored_payload_under_a_new_delivery_id() {
 
         // A delivery of another endpoint is not this endpoint's to redeliver.
         let other = endpoint(fixture, "other", true).await;
-        let (_, log) = get(&fixture.app, &format!("{BASE}/{other}/deliveries"), &admin).await;
-        let body = common::form_fields(&log, ACTIONS);
+        let (_, list) = get(&fixture.app, BASE, &admin).await;
+        let body = common::form_fields(&list, ACTIONS);
         let (status, ..) = post(
             &fixture.app,
             &format!("{BASE}/{other}/deliveries/{old}/redeliver"),
@@ -651,22 +675,27 @@ fn delete_asks_first_and_removes_the_endpoint_and_its_deliveries() {
 
         let (status, page) = get(&fixture.app, &format!("{BASE}/{id}/delete"), &admin).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(common::form_in(&page, DELETE_FORM).is_some(), "a confirmation form");
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM webhook WHERE id = $1)")
-            .bind(id)
-            .fetch_one(&fixture.app.db)
-            .await
-            .unwrap();
+        assert!(
+            common::form_in(&page, DELETE_FORM).is_some(),
+            "a confirmation form"
+        );
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM webhook WHERE id = $1)")
+                .bind(id)
+                .fetch_one(&fixture.app.db)
+                .await
+                .unwrap();
         assert!(exists, "asking deletes nothing");
 
         let body = common::form_fields(&page, DELETE_FORM);
         let (status, ..) = post(&fixture.app, &format!("{BASE}/{id}/delete"), &admin, body).await;
         assert!(status.is_redirection(), "deleted: {status}");
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM webhook WHERE id = $1)")
-            .bind(id)
-            .fetch_one(&fixture.app.db)
-            .await
-            .unwrap();
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM webhook WHERE id = $1)")
+                .bind(id)
+                .fetch_one(&fixture.app.db)
+                .await
+                .unwrap();
         assert!(!exists);
         let left: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM webhook_delivery WHERE webhook_id = $1")
