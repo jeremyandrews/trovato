@@ -684,6 +684,12 @@ fn a_gather_save_rebuilds_only_its_own_sites_router() {
 // (e) The two site flood measurement
 // =============================================================================
 
+/// The 90th percentile of `samples`.
+fn p90(samples: &mut [Duration]) -> Duration {
+    samples.sort();
+    samples[samples.len() * 9 / 10]
+}
+
 /// The median of `samples`.
 fn median(samples: &mut [Duration]) -> Duration {
     samples.sort();
@@ -692,11 +698,25 @@ fn median(samples: &mut [Duration]) -> Duration {
 
 /// Site B's ordinary load against a redirect cache: a sliding working set of
 /// 40 paths, 8 replaced each round, every path read 5 times while it is in
-/// the set. Its hit rate over `rounds` rounds.
-async fn quiet_load(cache: &RedirectCache, b: Uuid, rounds: usize, start: usize) -> f64 {
+/// the set. Its hit rate over `rounds` rounds. With `flood`, site A asks
+/// for 1,000 distinct paths of its own before each of B's rounds, 20,000 over
+/// the 20 rounds: the flood and B's load interleaved, the same on every run.
+async fn quiet_load(
+    cache: &RedirectCache,
+    b: Uuid,
+    rounds: usize,
+    start: usize,
+    flood: Option<Uuid>,
+) -> f64 {
     let loads = AtomicUsize::new(0);
+    let flood_loads = AtomicUsize::new(0);
     let mut lookups = 0usize;
     for round in 0..rounds {
+        if let Some(a) = flood {
+            for n in round * 1_000..(round + 1) * 1_000 {
+                redirect_lookup(cache, a, &format!("/a/flood-{n}"), &flood_loads).await;
+            }
+        }
         let first = (start + round) * 8;
         for path in first..first + 40 {
             redirect_lookup(cache, b, &format!("/b/page-{path}"), &loads).await;
@@ -741,25 +761,16 @@ fn a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency() {
                 alone_latency.push(started.elapsed());
             }
         }
+        let alone_p90 = p90(&mut alone_latency);
         let alone_latency = median(&mut alone_latency);
 
         // B's cache hit rate, alone.
-        let cache = Arc::new(RedirectCache::new());
-        quiet_load(&cache, b, 5, 0).await;
-        let alone_hits = quiet_load(&cache, b, 20, 5).await;
+        let cache = RedirectCache::new();
+        quiet_load(&cache, b, 5, 0, None).await;
+        let alone_hits = quiet_load(&cache, b, 20, 5, None).await;
 
         // The flood on site A, beside B's load.
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flood_cache = Arc::clone(&cache);
-        let paths = tokio::spawn(async move {
-            let ignored = AtomicUsize::new(0);
-            for n in 0..20_000 {
-                redirect_lookup(&flood_cache, a, &format!("/a/flood-{n}"), &ignored).await;
-                if n % 500 == 0 {
-                    tokio::task::yield_now().await;
-                }
-            }
-        });
         let requests_done = Arc::new(AtomicU64::new(0));
         let mut requesters = Vec::new();
         for lane in 0..4 {
@@ -802,7 +813,8 @@ fn a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency() {
             }
         });
 
-        let beside_hits = quiet_load(&cache, b, 20, 25).await;
+        let beside_started = Instant::now();
+        let beside_hits = quiet_load(&cache, b, 20, 25, Some(a)).await;
         let mut beside_latency = Vec::new();
         for _ in 0..3 {
             for n in 0..20 {
@@ -811,8 +823,9 @@ fn a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency() {
                 beside_latency.push(started.elapsed());
             }
         }
+        let beside_p90 = p90(&mut beside_latency);
         let beside_latency = median(&mut beside_latency);
-        paths.await.expect("the path flood");
+        let beside_took = beside_started.elapsed();
         stop.store(true, Ordering::Relaxed);
         for requester in requesters {
             requester.await.expect("a flood requester");
@@ -821,8 +834,9 @@ fn a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency() {
 
         eprintln!(
             "BG66a two site measurement: quiet site hit rate alone {alone_hits:.3}, beside the \
-             flood {beside_hits:.3}; median latency alone {alone_latency:?}, beside the flood \
-             {beside_latency:?}; flood: 20000 distinct cached paths, {} requests, {} gather saves",
+             flood {beside_hits:.3}; median latency alone {alone_latency:?} (p90 {alone_p90:?}), \
+             beside the flood {beside_latency:?} (p90 {beside_p90:?}); flood over \
+             {beside_took:?}: 20000 distinct cached paths, {} requests, {} gather saves",
             requests_done.load(Ordering::Relaxed),
             saves_done.load(Ordering::Relaxed),
         );
