@@ -43,7 +43,7 @@ pub use rate_limit::{
     role_config_key, role_env_key, role_key,
 };
 pub use redirect::check_redirect;
-pub use requested_path::RequestedPath;
+pub use requested_path::{RequestedPath, RequestedPathAndQuery};
 pub use required_action::{
     SESSION_PASSWORD_CHANGE_REQUIRED, enforce_required_actions, password_change_required,
 };
