@@ -44,7 +44,8 @@ CROSS JOIN (VALUES
     ('use editorial transition archive'),
     ('use editorial transition archived_draft'),
     ('use editorial transition archived_published'),
-    ('use filtered_html')
+    ('use filtered_html'),
+    ('access files')
 ) AS p (permission)
 WHERE r.name = 'system' AND r.tenant_id IS NULL
 ON CONFLICT DO NOTHING;

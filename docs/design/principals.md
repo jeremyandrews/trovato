@@ -43,7 +43,7 @@ What the `system` role grants by default is what background work does today:
 `create any content`, `edit any content`, `delete any content`,
 `bypass group access`, `publish content`, `administer content`,
 `view revisions`, `delete revisions`, `view latest version`,
-`set item retention`, `set item comment status`, `use page builder` and the
+`set item retention`, `set item comment status`, `use page builder`, `use filtered_html`, `access files` (background jobs attach files other people uploaded) and the
 five seeded editorial transitions. A job that needs more gets it from the
 role, visibly.
 
