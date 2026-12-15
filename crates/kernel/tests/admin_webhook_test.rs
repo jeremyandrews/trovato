@@ -22,7 +22,7 @@ use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, Request, StatusCode};
-use common::{TestApp, defer_cleanup, hold_until_cleanup, run_test, user_holding};
+use common::{TestApp, defer_cleanup, run_test, user_holding};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -78,7 +78,7 @@ struct Fixture {
 }
 
 static FIXTURE: OnceLock<Fixture> = OnceLock::new();
-static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static TURN: common::SiteLock = common::SiteLock::new("plugin:trovato_webhooks");
 
 fn fixture() -> &'static Fixture {
     FIXTURE.get_or_init(|| {
@@ -140,9 +140,7 @@ async fn clean_queue(pool: &PgPool) {
 /// The fixture, the plugin enabled, and this test's turn.
 async fn turn() -> &'static Fixture {
     let fixture = fixture();
-    hold_until_cleanup(TURN.lock().await);
-    // The plugin's queue is shared by every process and test file that drains it.
-    common::hold_across_processes(&fixture.app.db, "trovato_webhooks_queue").await;
+    TURN.hold().await;
     common::ensure_plugin_tables(&fixture.app, PLUGIN);
     fixture.app.state.set_plugin_enabled(PLUGIN, true);
     clean_queue(&fixture.app.db).await;
