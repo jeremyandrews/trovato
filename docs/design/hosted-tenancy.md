@@ -3009,10 +3009,70 @@ blog or the network holds under `--blog`, which holds against two imports
 running at once, not only the import's own check. A network only file is
 skipped unread, so a malformed one stops nothing.
 
-**Left for later (BG43b).** Loading one config directory into two blogs as
-two copies, with ids remapped; until then the second import is refused on
-the first one's ids. A plugin enabled for a blog only (not on the network)
+**Left for later.** A plugin enabled for a blog only (not on the network)
 has its config table read by an export only when the network enables it.
+
+## What BG43b built: one config directory into several blogs
+
+Re-verified against `main` (`d8310ca7`) first. BG43a was on `main` and
+remapped nothing: every id another blog held was refused. Items, aliases,
+menu links, tiles, files and tags have globally unique UUID keys (`item.id`
+is global, part 4), so two blogs cannot hold one directory's ids. The
+references to those ids are not columns of their own: an alias source and a
+menu link path are `/item/<uuid>`, the front page is the same text in a
+variable, and item fields, tile and gather settings and plugin rows hold
+ids as JSON strings.
+
+**The rule.** Under `--blog`, `remap_ids` (`config_storage/yaml.rs`) runs
+once, after the files are read and before they are checked against what the
+blogs hold. For each of `item`, `url_alias`, `file`, `menu_link`, `tag` and
+`tile` it asks `blog::holders` which ids of the set another blog holds. Those,
+and the ids the blog already holds a copy of (the other blog may have
+dropped the original since), get a new id: a UUIDv5 of the target blog's id
+and the old id, so a rerun gives the same copy. An id that is free or already the blog's
+keeps its id, so a blog's own export imports back unchanged and the first
+import of a directory keeps the source's ids. An id the network holds is
+decided as in BG43a (inherited, or refused). A translation is keyed by its
+item's id and follows it. Item types and text formats are keyed by a name that is
+already per blog, so they are never remapped.
+
+**The reference kinds**, each rewritten by `rewrite_ids` from the one table:
+
+| Where | How it is written |
+|---|---|
+| the entity's own id | `id`, `item_id` of a translation |
+| alias source, menu link path | `/item/<uuid>` text |
+| menu link parent, tag parents | `parent_id`, `parents` |
+| `site_front_page` and any variable | a string value |
+| item and translation fields (item, file and tag references, links, bodies) | any string value, whole or inside a path or HTML |
+| tile `config` and `visibility` | any string value |
+| gather `definition` and `display` | any string value |
+| plugin config rows | any string value |
+
+A UUID anywhere inside a string, in its hyphenated or 32 digit form, is
+replaced when the table has it, wherever the string is (a URL or quoted text
+included). An object
+key that names a remapped id is refused with the file named and nothing
+written, as is a gather that no longer parses after the rewrite. A `/item/<id>` path (an alias source, a menu link path, a variable) that names
+an item another blog holds and the set does not carry is refused with the file
+named and nothing written. Other references to an id outside the set (a
+field value) are left as written: the import cannot know which copy was
+meant.
+
+**Reported.** The summary and `--dry-run` print `remapped <type> ids: <n>`
+for each type, even when the rerun then changes nothing.
+
+**Not remapped.** A category's machine name, a tile's machine name and a
+gather's `query_id` are names, not ids, and no blog may hold another blog's:
+a directory that holds them still stops the second import, naming the file.
+A directory meant for several blogs puts its tags under the network's
+categories or leaves those three out. A tag with a `slug` under one category
+loads into one blog only, because the slug index is unique per category across
+blogs. A plugin table row with a UUID key (a redirect) is not remapped and
+still stops the second import. The content importer (`trovato
+import`) is unchanged and keeps refusing another blog's ids
+(`refuse_other_site`); the extractor already namespaces its ids with
+`--site-key`.
 
 ## What BG52a built: a blog's own name, slogan, front page and plugin settings
 

@@ -5434,6 +5434,7 @@ fn a_gather_row_inserted_after_boot_is_routed_by_the_next_reload() {
 #[test]
 fn a_colliding_blog_gather_never_stops_any_other_route() {
     run_test(async {
+        let _turn = cache_turn_read().await;
         let app = site_app();
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -11187,6 +11188,8 @@ fn placeholder_b() -> BlogB {
 #[test]
 fn every_route_has_an_isolation_row_or_is_network_wide() {
     run_test(async {
+        // Alone: another test's gather registers routes while the list is read.
+        let _turn = cache_turn_write().await;
         let app = host_app();
         let (routes, mut problems) = registered_routes(app).await;
         assert!(
@@ -12692,8 +12695,9 @@ fn a_blog_import_skips_what_only_the_network_holds() {
     });
 }
 
-/// Under `--blog`, a file whose id or key another blog or the network holds
-/// is refused: the import fails naming it, and nothing at all is written.
+/// Under `--blog`, a file whose key another blog or the network holds is
+/// refused: the import fails naming it, and nothing at all is written. (A
+/// UUID another blog holds is remapped instead: the BG43b rows below.)
 #[test]
 fn a_blog_import_refuses_an_id_another_blog_or_the_network_holds() {
     run_test(async {
@@ -12724,14 +12728,16 @@ fn a_blog_import_refuses_an_id_another_blog_or_the_network_holds() {
             .iter()
             .filter(|r| !r.file.starts_with("item_type.") && !r.file.starts_with("text_format."))
             .filter(|r| !r.file.starts_with("variable."))
+            // Keyed by a UUID another blog holds: remapped, not refused.
+            .filter(|r| !["item.", "url_alias.", "menu_link."].iter().any(|p| r.file.starts_with(p)))
             .map(|r| {
-                let mut content = r.content.clone();
-                // Of a type A sees, so only the id stops it.
-                if r.file.starts_with("item.") {
-                    content["type"] = json!(ITEM_TYPE);
-                    content["fields"] = json!({});
-                }
-                (r.file.clone(), content, HELD)
+                // A tag's id is remapped, and its category is B's, so A has none.
+                let refusal = match r.file.split('.').next() {
+                    Some("tile") => "tile machine name",
+                    Some("tag") => "not found in import set or database",
+                    _ => HELD,
+                };
+                (r.file.clone(), r.content.clone(), refusal)
             })
             .collect();
         taken.push((
@@ -13147,5 +13153,696 @@ fn a_write_on_one_blog_leaves_another_blogs_cached_item_in_place() {
             "bg62 blog b item",
             "B is still served from its cache"
         );
+    });
+}
+
+/// A starter site's config directory for BG43b: an item with an alias, a
+/// menu link with a child, a front page variable, a reference to another item,
+/// a file and a reference to it, and a two level tag tree. Nothing is named
+/// but by UUID, so the same directory loads into every blog.
+struct StarterSet {
+    dir: tempfile::TempDir,
+    /// Ends every name this set owns, so a cleanup removes only its own rows.
+    suffix: String,
+    item: Uuid,
+}
+
+fn starter_set(app: &TestApp) -> StarterSet {
+    let m = short_suffix();
+    let type_name = format!("bg43b_type_{m}");
+    let ids: Vec<Uuid> = (0..9).map(|_| Uuid::now_v7()).collect();
+    let [
+        item,
+        other,
+        alias,
+        link,
+        child,
+        file,
+        tag,
+        child_tag,
+        other_alias,
+    ] = ids[..]
+    else {
+        unreachable!("nine ids")
+    };
+    let at = 1_767_225_600;
+    let rows = [
+        (
+            format!("item_type.{type_name}.yml"),
+            json!({"type": type_name, "label": "BG43b type", "description": null,
+            "has_title": true, "title_label": null, "plugin": "core",
+            "settings": {"fields": [
+                {"field_name": "field_next", "field_type": {"RecordReference": type_name},
+                 "label": "Next"},
+                {"field_name": "field_file", "field_type": "File", "label": "File"},
+                {"field_name": "field_tags", "field_type": {"CategoryReference": "topics"},
+                 "label": "Tags"},
+            ]}}),
+        ),
+        (
+            format!("item.{item}.yml"),
+            json!({"id": item, "type": type_name, "title": format!("BG43b item {m}"),
+                "language": "en", "status": 1, "promote": false, "sticky": false,
+                "created": at, "changed": at,
+                "fields": {"field_next": {"target_id": other}, "field_file": file.to_string(),
+                           "field_tags": [child_tag.to_string()]}}),
+        ),
+        (
+            format!("item.{other}.yml"),
+            json!({"id": other, "type": type_name, "title": format!("BG43b other {m}"),
+                "language": "en", "status": 1, "promote": false, "sticky": false,
+                "created": at, "changed": at, "fields": {}}),
+        ),
+        (
+            format!("url_alias.{alias}.yml"),
+            json!({"id": alias, "source": format!("/item/{item}"), "alias": format!("/bg43b-{m}"),
+                "language": "en", "stage_id": LIVE_STAGE_ID, "created": at, "changed": at}),
+        ),
+        (
+            format!("url_alias.{other_alias}.yml"),
+            json!({"id": other_alias, "source": format!("/item/{other}"),
+                "alias": format!("/bg43b-other-{m}"), "language": "en",
+                "stage_id": LIVE_STAGE_ID, "created": at, "changed": at}),
+        ),
+        (
+            format!("menu_link.{link}.yml"),
+            json!({"id": link, "menu_name": "main", "path": format!("/item/{item}"),
+                "title": format!("BG43b link {m}"), "weight": 0, "hidden": false, "plugin": "core",
+                "stage_id": LIVE_STAGE_ID, "created": at, "changed": at}),
+        ),
+        (
+            format!("menu_link.{child}.yml"),
+            json!({"id": child, "menu_name": "main", "path": format!("/item/{other}"),
+                "title": format!("BG43b child {m}"), "parent_id": link, "weight": 0, "hidden": false,
+                "plugin": "core", "stage_id": LIVE_STAGE_ID, "created": at, "changed": at}),
+        ),
+        (
+            "variable.site_front_page.yml".to_string(),
+            json!({"key": "site_front_page", "value": format!("/item/{item}")}),
+        ),
+        (
+            format!("file.{file}.yml"),
+            json!({"id": file, "filename": format!("bg43b-{m}.txt"), "filemime": "text/plain",
+                "path": format!("files/bg43b-{m}.txt")}),
+        ),
+        (
+            format!("tag.{tag}.yml"),
+            json!({"id": tag, "category_id": "topics", "label": format!("BG43b parent {m}"),
+                "description": null, "slug": null, "weight": 0, "created": at, "changed": at}),
+        ),
+        (
+            format!("tag.{child_tag}.yml"),
+            json!({"id": child_tag, "category_id": "topics", "label": format!("BG43b child tag {m}"),
+                "description": null, "slug": null, "weight": 0, "created": at, "changed": at,
+                "parents": [tag]}),
+        ),
+    ];
+    let dir = tempfile::tempdir().expect("config dir");
+    std::fs::create_dir(dir.path().join("files")).expect("files dir");
+    std::fs::write(
+        dir.path().join(format!("files/bg43b-{m}.txt")),
+        b"BG43b file",
+    )
+    .expect("file bytes");
+    for (name, content) in rows {
+        std::fs::write(dir.path().join(name), content.to_string()).expect("config file");
+    }
+    // The blogs' own cleanup removes their rows; the types are the blogs' too.
+    // Registered after the blogs, so it runs first: the blogs' own cleanup
+    // cannot drop a type while its items remain, nor an item before its
+    // revisions.
+    let (db, type_name, state) = (app.db.clone(), type_name.clone(), app.state.clone());
+    let file_name = format!("bg43b-{m}.txt");
+    defer_cleanup(move || async move {
+        drop_items_of_type(&db, &type_name).await;
+        // The import stored the file's bytes; the rows go with the blogs.
+        let uris: Vec<String> =
+            sqlx::query_scalar("SELECT uri FROM file_managed WHERE filename = $1")
+                .bind(&file_name)
+                .fetch_all(&db)
+                .await
+                .unwrap_or_default();
+        for uri in uris {
+            let _ = state.files().storage().delete(&uri).await;
+        }
+    });
+    StarterSet {
+        dir,
+        suffix: m,
+        item,
+    }
+}
+
+/// Every item of `type_name`, with its revisions.
+async fn drop_items_of_type(db: &sqlx::PgPool, type_name: &str) {
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE type = $1")
+        .bind(type_name)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+    for sql in [
+        "DELETE FROM item WHERE id = ANY($1)",
+        "DELETE FROM item_revision WHERE item_id = ANY($1)",
+    ] {
+        let _ = sqlx::query(sql).bind(&ids).execute(db).await;
+    }
+}
+
+/// `import_into` with the file service, which a set holding a file needs.
+async fn import_starter(
+    app: &TestApp,
+    tenant: Uuid,
+    dir: &std::path::Path,
+    dry_run: bool,
+) -> anyhow::Result<config_yaml::ConfigOpResult> {
+    let scope = tenant_scope::of_blog(&app.db, &machine_name_of(app, tenant).await)
+        .await
+        .expect("the blog's scope");
+    let storage = config_storage(app).with_files(app.state.files().clone());
+    tenant_scope::scope(
+        scope,
+        config_yaml::import_config(&storage, &app.db, dir, dry_run),
+    )
+    .await
+}
+
+/// Every id the blog holds, per table of the starter set.
+async fn starter_ids(app: &TestApp, tenant: Uuid) -> Vec<(&'static str, Vec<Uuid>)> {
+    let mut held = Vec::new();
+    for (table, sql) in [
+        (
+            "item",
+            "SELECT id FROM item WHERE tenant_id = $1 AND type LIKE 'bg43b_type_%'",
+        ),
+        (
+            "url_alias",
+            "SELECT id FROM url_alias WHERE tenant_id = $1 AND alias LIKE '/bg43b-%'",
+        ),
+        (
+            "menu_link",
+            "SELECT id FROM menu_link WHERE tenant_id = $1 AND title LIKE 'BG43b %'",
+        ),
+        (
+            "file_managed",
+            "SELECT id FROM file_managed WHERE tenant_id = $1 AND filename LIKE 'bg43b-%'",
+        ),
+        (
+            "category_tag",
+            "SELECT id FROM category_tag WHERE tenant_id = $1 AND label LIKE 'BG43b %'",
+        ),
+    ] {
+        let mut ids: Vec<Uuid> = sqlx::query_scalar(sql)
+            .bind(tenant)
+            .fetch_all(&app.db)
+            .await
+            .expect("ids");
+        ids.sort();
+        held.push((table, ids));
+    }
+    held
+}
+
+/// Every reference inside blog `tenant`'s copy that names a row, and the
+/// blog that holds the row it names: all must be `tenant`.
+async fn starter_reference_holders(app: &TestApp, tenant: Uuid) -> Vec<String> {
+    let problems = std::sync::Mutex::new(Vec::<String>::new());
+    let held_by = |sql: &'static str, id: String| {
+        let db = app.db.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<Uuid>>(sql)
+                .bind(id)
+                .fetch_optional(&db)
+                .await
+                .expect("holder")
+                .flatten()
+        }
+    };
+    let check = |what: String, holder: Option<Uuid>| {
+        if holder != Some(tenant) {
+            problems
+                .lock()
+                .expect("problems")
+                .push(format!("{what}: held by {holder:?}, expected {tenant}"));
+        }
+    };
+    let strip = |s: &str| s.trim_start_matches("/item/").to_string();
+    let sources: Vec<String> = sqlx::query_scalar(
+        "SELECT source FROM url_alias WHERE tenant_id = $1 AND alias LIKE '/bg43b-%'",
+    )
+    .bind(tenant)
+    .fetch_all(&app.db)
+    .await
+    .expect("alias sources");
+    if sources.len() != 2 {
+        problems
+            .lock()
+            .expect("problems")
+            .push(format!("expected 2 alias sources, found {}", sources.len()));
+    }
+    for source in sources {
+        let holder = held_by(
+            "SELECT tenant_id FROM item WHERE id::text = $1",
+            strip(&source),
+        )
+        .await;
+        check(format!("alias source {source}"), holder);
+    }
+    let paths: Vec<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT path, parent_id FROM menu_link WHERE tenant_id = $1 AND title LIKE 'BG43b %'",
+    )
+    .bind(tenant)
+    .fetch_all(&app.db)
+    .await
+    .expect("menu links");
+    if paths.len() != 2 || paths.iter().filter(|(_, p)| p.is_some()).count() != 1 {
+        problems.lock().expect("problems").push(format!(
+            "expected 2 menu links, one with a parent: {paths:?}"
+        ));
+    }
+    for (path, parent) in paths {
+        let holder = held_by(
+            "SELECT tenant_id FROM item WHERE id::text = $1",
+            strip(&path),
+        )
+        .await;
+        check(format!("menu link path {path}"), holder);
+        if let Some(parent) = parent {
+            let holder = held_by(
+                "SELECT tenant_id FROM menu_link WHERE id::text = $1",
+                parent.to_string(),
+            )
+            .await;
+            check(format!("menu link parent {parent}"), holder);
+        }
+    }
+    let front: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT value FROM site_config WHERE tenant_id = $1 AND key = 'site_front_page'",
+    )
+    .bind(tenant)
+    .fetch_optional(&app.db)
+    .await
+    .expect("front page");
+    let front = front
+        .and_then(|v| v.as_str().map(strip))
+        .unwrap_or_default();
+    check(
+        format!("front page {front}"),
+        held_by("SELECT tenant_id FROM item WHERE id::text = $1", front).await,
+    );
+    let fields: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT fields FROM item WHERE tenant_id = $1 AND type LIKE 'bg43b_type_%' AND fields ? 'field_file'",
+    )
+    .bind(tenant)
+    .fetch_all(&app.db)
+    .await
+    .expect("item fields");
+    if fields.len() != 1 {
+        problems.lock().expect("problems").push(format!(
+            "expected 1 item with references, found {}",
+            fields.len()
+        ));
+    }
+    for fields in fields {
+        let next = fields["field_next"]["target_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        check(
+            format!("item reference {next}"),
+            held_by("SELECT tenant_id FROM item WHERE id::text = $1", next).await,
+        );
+        let file = fields["field_file"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        check(
+            format!("file reference {file}"),
+            held_by(
+                "SELECT tenant_id FROM file_managed WHERE id::text = $1",
+                file,
+            )
+            .await,
+        );
+        for tag in fields["field_tags"].as_array().into_iter().flatten() {
+            let tag = tag.as_str().unwrap_or_default().to_string();
+            check(
+                format!("tag reference {tag}"),
+                held_by(
+                    "SELECT tenant_id FROM category_tag WHERE id::text = $1",
+                    tag,
+                )
+                .await,
+            );
+        }
+    }
+    let parents: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT h.parent_id FROM category_tag_hierarchy h JOIN category_tag t ON t.id = h.tag_id \
+         WHERE t.tenant_id = $1 AND t.label LIKE 'BG43b %' AND h.parent_id IS NOT NULL",
+    )
+    .bind(tenant)
+    .fetch_all(&app.db)
+    .await
+    .expect("tag parents");
+    if parents.len() != 1 {
+        problems
+            .lock()
+            .expect("problems")
+            .push(format!("expected 1 tag parent, found {}", parents.len()));
+    }
+    for parent in parents {
+        let holder = held_by(
+            "SELECT tenant_id FROM category_tag WHERE id::text = $1",
+            parent.to_string(),
+        )
+        .await;
+        check(format!("tag parent {parent}"), holder);
+    }
+    problems.into_inner().expect("problems")
+}
+
+/// One starter directory imported into blog A, then blog B, gives two copies:
+/// no id in common, and every reference inside each copy names that copy's
+/// own rows. The second import prints what it remapped.
+#[test]
+fn one_config_directory_loads_into_two_blogs_as_independent_copies() {
+    run_test(async {
+        let app = host_app();
+        let _turn = cache_turn_read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43b-a", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg43b-b", admin).await;
+        let set = starter_set(app);
+
+        let first = import_starter(app, tenant_a, set.dir.path(), false)
+            .await
+            .expect("import into A");
+        let second = import_starter(app, tenant_b, set.dir.path(), false)
+            .await
+            .expect("import into B");
+
+        let (a, b) = (
+            starter_ids(app, tenant_a).await,
+            starter_ids(app, tenant_b).await,
+        );
+        let mut failures = Vec::new();
+        for ((table, ids_a), (_, ids_b)) in a.iter().zip(&b) {
+            if ids_a.is_empty() || ids_a.len() != ids_b.len() {
+                failures.push(format!("{table}: A holds {ids_a:?}, B holds {ids_b:?}"));
+            }
+            if ids_a.iter().any(|id| ids_b.contains(id)) {
+                failures.push(format!("{table}: A and B share an id"));
+            }
+        }
+        failures.extend(starter_reference_holders(app, tenant_a).await);
+        failures.extend(starter_reference_holders(app, tenant_b).await);
+        if !first.remapped.is_empty() {
+            failures.push(format!("the first import remapped {:?}", first.remapped));
+        }
+        let expected: std::collections::BTreeMap<String, usize> = [
+            ("item", 2),
+            ("url_alias", 2),
+            ("menu_link", 2),
+            ("file", 1),
+            ("tag", 2),
+        ]
+        .into_iter()
+        .map(|(t, n)| (t.to_string(), n))
+        .collect();
+        if second.remapped != expected {
+            failures.push(format!("the second import remapped {:?}", second.remapped));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+/// A dry run into the second blog names the same remaps and writes nothing.
+#[test]
+fn a_dry_run_into_a_second_blog_reports_the_remaps_and_writes_nothing() {
+    run_test(async {
+        let app = host_app();
+        let _turn = cache_turn_read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43b-da", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg43b-db", admin).await;
+        let set = starter_set(app);
+        import_starter(app, tenant_a, set.dir.path(), false)
+            .await
+            .expect("import into A");
+        let before = blog_checksums(app, tenant_b).await;
+
+        let dry = import_starter(app, tenant_b, set.dir.path(), true)
+            .await
+            .expect("dry run into B");
+
+        assert_eq!(dry.remapped.get("item"), Some(&2), "{:?}", dry.remapped);
+        assert_eq!(
+            blog_checksums(app, tenant_b).await,
+            before,
+            "the dry run wrote"
+        );
+    });
+}
+
+/// Editing or deleting a row of A's copy leaves B's copy as it was.
+#[test]
+fn editing_or_deleting_one_copy_leaves_the_other_untouched() {
+    run_test(async {
+        let app = host_app();
+        let _turn = cache_turn_read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43b-ea", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg43b-eb", admin).await;
+        let set = starter_set(app);
+        import_starter(app, tenant_a, set.dir.path(), false)
+            .await
+            .expect("import into A");
+        import_starter(app, tenant_b, set.dir.path(), false)
+            .await
+            .expect("import into B");
+        let before = blog_checksums(app, tenant_b).await;
+
+        // A's item changes, then goes, with its alias and menu links.
+        for sql in [
+            "UPDATE item SET title = 'edited on A' WHERE id = $1",
+            "DELETE FROM url_alias WHERE tenant_id = $2 AND source = '/item/' || $1::text",
+            "DELETE FROM menu_link WHERE tenant_id = $2 AND parent_id IS NOT NULL",
+            "DELETE FROM menu_link WHERE tenant_id = $2",
+            "DELETE FROM item_revision WHERE item_id = $1",
+            "DELETE FROM item WHERE id = $1",
+        ] {
+            let mut query = sqlx::query(sql).bind(set.item);
+            if sql.contains("$2") {
+                query = query.bind(tenant_a);
+            }
+            query.execute(&app.db).await.expect("change A");
+        }
+
+        let mut failures = Vec::new();
+        if blog_checksums(app, tenant_b).await != before {
+            failures.push("B's copy changed".to_string());
+        }
+        failures.extend(starter_reference_holders(app, tenant_b).await);
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+/// A second import of the directory into either blog changes nothing.
+#[test]
+fn importing_the_directory_again_into_either_blog_changes_nothing() {
+    run_test(async {
+        let app = host_app();
+        let _turn = cache_turn_read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43b-ra", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg43b-rb", admin).await;
+        let set = starter_set(app);
+        for tenant in [tenant_a, tenant_b] {
+            import_starter(app, tenant, set.dir.path(), false)
+                .await
+                .expect("first import");
+        }
+        let mut failures = Vec::new();
+        for tenant in [tenant_a, tenant_b] {
+            let again = import_starter(app, tenant, set.dir.path(), false)
+                .await
+                .expect("second import");
+            if again.total() != 0 || again.unchanged == 0 {
+                failures.push(format!("{tenant}: {again:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+/// B's export imports back into B unchanged, and into a third blog C as a
+/// copy of its own, remapped again, every reference inside C.
+#[test]
+fn an_export_of_a_copy_reimports_unchanged_and_loads_into_a_third_blog() {
+    run_test(async {
+        let app = host_app();
+        let _turn = cache_turn_read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43b-xa", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg43b-xb", admin).await;
+        let (_, tenant_c) = seed_blog(app, "bg43b-xc", admin).await;
+        let set = starter_set(app);
+        for tenant in [tenant_a, tenant_b] {
+            import_starter(app, tenant, set.dir.path(), false)
+                .await
+                .expect("import");
+        }
+        let storage = config_storage(app).with_files(app.state.files().clone());
+        let scope = tenant_scope::of_blog(&app.db, &machine_name_of(app, tenant_b).await)
+            .await
+            .expect("B's scope");
+        let out = tempfile::tempdir().expect("export dir");
+        tenant_scope::scope(
+            scope,
+            config_yaml::export_config(&storage, &app.db, out.path(), false),
+        )
+        .await
+        .expect("export B");
+
+        let back = import_starter(app, tenant_b, out.path(), false)
+            .await
+            .expect("import into B");
+        let into_c = import_starter(app, tenant_c, out.path(), false)
+            .await
+            .expect("import into C");
+
+        let mut failures = Vec::new();
+        if back.total() != 0 || !back.remapped.is_empty() {
+            failures.push(format!("B's own export changed B: {back:?}"));
+        }
+        if into_c.remapped.get("item") != Some(&2) {
+            failures.push(format!("C's import remapped {:?}", into_c.remapped));
+        }
+        let ids = |held: Vec<(&'static str, Vec<Uuid>)>| -> Vec<Uuid> {
+            held.into_iter().flat_map(|(_, ids)| ids).collect()
+        };
+        let (b, c) = (
+            ids(starter_ids(app, tenant_b).await),
+            ids(starter_ids(app, tenant_c).await),
+        );
+        if c.is_empty() || c.iter().any(|id| b.contains(id)) {
+            failures.push("C shares an id with B".to_string());
+        }
+        failures.extend(starter_reference_holders(app, tenant_c).await);
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}
+
+/// Without `--blog` an import keeps every id and remaps nothing.
+#[test]
+fn an_import_with_no_blog_keeps_every_id() {
+    run_test(async {
+        let app = host_app();
+        let _turn = cache_turn_read().await;
+        let set = starter_set(app);
+        // The network's own front page is not this test's to change.
+        std::fs::remove_file(set.dir.path().join("variable.site_front_page.yml"))
+            .expect("drop the variable");
+        let db = app.db.clone();
+        let (item, suffix) = (set.item, set.suffix.clone());
+        defer_cleanup(move || async move {
+            drop_items_of_type(&db, &format!("bg43b_type_{suffix}")).await;
+            for sql in [
+                "DELETE FROM url_alias WHERE alias LIKE '/bg43b-%' || $1",
+                "DELETE FROM menu_link WHERE title LIKE 'BG43b %' || $1 AND parent_id IS NOT NULL",
+                "DELETE FROM menu_link WHERE title LIKE 'BG43b %' || $1",
+                "DELETE FROM file_reference WHERE file_id IN (SELECT id FROM file_managed WHERE filename = 'bg43b-' || $1 || '.txt')",
+                "DELETE FROM file_managed WHERE filename = 'bg43b-' || $1 || '.txt'",
+                "DELETE FROM item_type WHERE type = 'bg43b_type_' || $1",
+                "DELETE FROM category_tag WHERE label LIKE 'BG43b %' || $1",
+            ] {
+                let _ = sqlx::query(sql).bind(&suffix).execute(&db).await;
+            }
+        });
+
+        let storage = config_storage(app).with_files(app.state.files().clone());
+        let result = config_yaml::import_config(&storage, &app.db, set.dir.path(), false)
+            .await
+            .expect("import with no blog");
+
+        let stored: Option<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE id = $1")
+            .bind(item)
+            .fetch_optional(&app.db)
+            .await
+            .expect("item");
+        assert!(
+            stored == Some(item) && result.remapped.is_empty(),
+            "{result:?}"
+        );
+    });
+}
+
+/// B keeps its own copy under its own ids when A drops the original rows: a
+/// rerun into B finds its rows and changes nothing.
+#[test]
+fn a_rerun_into_a_copy_still_finds_its_rows_after_the_other_blog_drops_the_originals() {
+    run_test(async {
+        let app = host_app();
+        let _turn = cache_turn_read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43b-fa", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg43b-fb", admin).await;
+        let set = starter_set(app);
+        for tenant in [tenant_a, tenant_b] {
+            import_starter(app, tenant, set.dir.path(), false)
+                .await
+                .expect("import");
+        }
+        let before = starter_ids(app, tenant_b).await;
+        for sql in [
+            "DELETE FROM url_alias WHERE tenant_id = $1",
+            "DELETE FROM menu_link WHERE tenant_id = $1 AND parent_id IS NOT NULL",
+            "DELETE FROM menu_link WHERE tenant_id = $1",
+            "DELETE FROM item_revision WHERE tenant_id = $1",
+            "DELETE FROM item WHERE tenant_id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant_a)
+                .execute(&app.db)
+                .await
+                .expect("drop A's rows");
+        }
+
+        let again = import_starter(app, tenant_b, set.dir.path(), false)
+            .await
+            .expect("rerun into B");
+
+        assert!(
+            again.total() == 0 && starter_ids(app, tenant_b).await == before,
+            "{again:?}"
+        );
+    });
+}
+
+/// A front page naming another blog's item, with no file for that item in the
+/// directory, is refused and nothing is written.
+#[test]
+fn a_path_naming_another_blogs_item_the_files_do_not_carry_is_refused() {
+    run_test(async {
+        let app = host_app();
+        let _turn = cache_turn_read().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg43b-na", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg43b-nb", admin).await;
+        let set = starter_set(app);
+        import_starter(app, tenant_a, set.dir.path(), false)
+            .await
+            .expect("import into A");
+
+        let only_front_page = tempfile::tempdir().expect("config dir");
+        std::fs::write(
+            only_front_page.path().join("variable.site_front_page.yml"),
+            json!({"key": "site_front_page", "value": format!("/item/{}", set.item)}).to_string(),
+        )
+        .expect("config file");
+        let before = blog_checksums(app, tenant_b).await;
+        let outcome = import_starter(app, tenant_b, only_front_page.path(), false).await;
+        let error = format!("{:#}", outcome.expect_err("the import is refused"));
+        assert!(error.contains("variable.site_front_page.yml"), "{error}");
+        assert_eq!(blog_checksums(app, tenant_b).await, before, "it wrote");
     });
 }
