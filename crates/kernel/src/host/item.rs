@@ -592,6 +592,86 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
         )
         .into_anyhow()?;
 
+    // visible-items(ids_json, operation, out) -> i32 (bytes written or error)  (B435)
+    //
+    // Which of the given item ids the user the plugin acts for may perform
+    // `operation` on, decided by `ItemService::access_batch` (one batched
+    // fact read, never a query per id), in the order given. Unknown ids are
+    // dropped, as are repeated ones. Kernel authority returns every id that
+    // exists.
+    linker
+        .func_wrap_async_traced(
+            "trovato:kernel/item-api",
+            "visible-items",
+            |mut caller: wasmtime::Caller<'_, PluginState>,
+             (ids_ptr, ids_len, op_ptr, op_len, out_ptr, out_max_len): (
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+            )| {
+                Box::new(async move {
+                    let Some(wasmtime::Extern::Memory(memory)) = caller.get_export("memory") else {
+                        return host_errors::ERR_MEMORY_MISSING;
+                    };
+                    let Ok(ids_json) = read_string_from_memory(&memory, &caller, ids_ptr, ids_len)
+                    else {
+                        return host_errors::ERR_PARAM1_READ;
+                    };
+                    let Ok(operation) = read_string_from_memory(&memory, &caller, op_ptr, op_len)
+                    else {
+                        return host_errors::ERR_PARAM2_OR_OUTPUT;
+                    };
+                    let Ok(ids) = serde_json::from_str::<Vec<Uuid>>(&ids_json) else {
+                        return host_errors::ERR_PARAM_DESERIALIZE;
+                    };
+                    if ids.len() > MAX_VISIBLE_ITEMS {
+                        return host_errors::ERR_ITEM_VISIBLE_IDS_TOO_MANY;
+                    }
+                    if reentry::inside_access_decision() {
+                        return host_errors::ERR_ITEM_ACCESS_DENIED;
+                    }
+                    let user = match acting_for(caller.data()) {
+                        Acting::BackgroundDenied => return host_errors::ERR_ITEM_BACKGROUND_DENIED,
+                        Acting::Kernel => UserContext::background(),
+                        Acting::As(user) => *user,
+                    };
+                    let items = match service_of(caller.data(), "visible-items") {
+                        Ok(items) => items,
+                        Err(code) => return code,
+                    };
+                    let loaded = match items.load_many(&ids).await {
+                        Ok(loaded) => loaded,
+                        Err(e) => {
+                            warn!(error = %e, "visible-items failed to load");
+                            return host_errors::ERR_SQL_FAILED;
+                        }
+                    };
+                    let allowed = items.access_batch(&loaded, &operation, &user).await;
+                    let visible: Vec<String> = loaded
+                        .iter()
+                        .zip(allowed)
+                        .filter(|(_, ok)| *ok)
+                        .map(|(item, _)| item.id.to_string())
+                        .collect();
+                    match serde_json::to_string(&visible) {
+                        Ok(json) => write_string_to_memory(
+                            &memory,
+                            &mut caller,
+                            out_ptr,
+                            out_max_len,
+                            &json,
+                        )
+                        .unwrap_or(host_errors::ERR_PARAM2_OR_OUTPUT),
+                        Err(_) => host_errors::ERR_SERIALIZE_FAILED,
+                    }
+                })
+            },
+        )
+        .into_anyhow()?;
+
     // search-items(query_json, out) -> i32 (bytes written or error)  (B257)
     //
     // The site search, run for the user the plugin acts for: the same
@@ -739,6 +819,9 @@ struct SearchItemsInput {
 }
 /// Most item ids one `list-translations` call takes.
 pub const MAX_TRANSLATION_ITEMS: usize = 100;
+
+/// Most item ids one `visible-items` call takes.
+pub const MAX_VISIBLE_ITEMS: usize = 1_000;
 
 /// `save-translation`'s input.
 #[derive(serde::Deserialize)]

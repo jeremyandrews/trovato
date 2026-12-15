@@ -27,7 +27,7 @@ files = [
 # interfaces named here (plus baseline WASI). Derived from the compiled .wasm
 # import section.
 [capabilities]
-host_interfaces = ["db", "logging"]
+host_interfaces = ["db", "item-api", "logging"]
 # Reads and writes `book_page`, and reads `item` to resolve titles and to check
 # that a page it is asked to place actually exists.
 db_tables = ["book_page", "item"]
