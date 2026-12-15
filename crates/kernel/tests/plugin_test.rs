@@ -1141,6 +1141,7 @@ fn dependency_resolution_no_deps() {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            bulk_actions: Vec::new(),
             access: Default::default(),
         },
     );
@@ -1160,6 +1161,7 @@ fn dependency_resolution_no_deps() {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            bulk_actions: Vec::new(),
             access: Default::default(),
         },
     );
@@ -1190,6 +1192,7 @@ fn dependency_resolution_with_deps() {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            bulk_actions: Vec::new(),
             access: Default::default(),
         },
     );
@@ -1209,6 +1212,7 @@ fn dependency_resolution_with_deps() {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            bulk_actions: Vec::new(),
             access: Default::default(),
         },
     );
@@ -1243,6 +1247,7 @@ fn dependency_resolution_circular() {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            bulk_actions: Vec::new(),
             access: Default::default(),
         },
     );
@@ -1262,6 +1267,7 @@ fn dependency_resolution_circular() {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            bulk_actions: Vec::new(),
             access: Default::default(),
         },
     );
@@ -1369,6 +1375,7 @@ fn db_probe_state(plugin: &str) -> PluginState {
         slots: Default::default(),
         config: Default::default(),
         vocabulary_owners: Vec::new(),
+        bulk_actions: Vec::new(),
         access: Default::default(),
     };
     let policy = DbPolicy::derive(&info, &dir);
@@ -1521,6 +1528,7 @@ async fn raw_probe_state(plugin: &str) -> PluginState {
         slots: Default::default(),
         config: Default::default(),
         vocabulary_owners: Vec::new(),
+        bulk_actions: Vec::new(),
         access: Default::default(),
     };
     let policy = DbPolicy::derive(&info, Path::new("/nonexistent"));

@@ -1506,7 +1506,17 @@ impl AppState {
             items.clone(),
             permissions.clone(),
             db.clone(),
-            Arc::new(crate::batch::BulkActionRegistry::kernel_actions()),
+            Arc::new(
+                crate::batch::BulkActionRegistry::kernel_actions().with_plugins(
+                    enabled_plugins.clone(),
+                    plugin_runtime
+                        .plugins()
+                        .iter()
+                        .map(|(name, plugin)| (name.as_str(), plugin.info.bulk_actions.as_slice())),
+                ),
+            ),
+            tap_dispatcher.clone(),
+            tap_services.clone(),
         ));
         cron.set_batch_executor(batch_executor.clone());
 

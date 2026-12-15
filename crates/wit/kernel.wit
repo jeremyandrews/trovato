@@ -1063,6 +1063,12 @@ world plugin {
     // the answer is not read.
     export tap-vote: func(event-json: string) -> string;
 
+    // One chunk of a bulk action this plugin declares in [[bulk_actions]] (B81c). Input:
+    // {action, item_ids}: the action's name within the plugin and up to 100 ids of items the
+    // submitting user may edit, which the kernel has already checked. The tap runs as that user,
+    // so any item-api call is judged as them. Output: {succeeded, failed}.
+    export tap-bulk-action: func(input-json: string) -> string;
+
     // AI governance (dispatch pending) — `tap-ai-request` decides allow/modify/
     // deny for an outbound AI request (AiRequestContext in, AiRequestDecision
     // out); `tap-chat-actions` returns the plugin's chat action definitions.

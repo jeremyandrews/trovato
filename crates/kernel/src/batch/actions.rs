@@ -5,15 +5,21 @@
 //! name it does not hold, and the executor looks every batch's `operation_type`
 //! up in it. The permission sets an action needs live here and nowhere else.
 //!
-//! Plugin declared actions (B81c) join through [`BulkActionRegistry::push`] with
-//! a new [`BulkOp`] variant that dispatches a tap; nothing else about the
-//! registry changes.
+//! A plugin's `[[bulk_actions]]` join as `<plugin>.<name>` ([`BulkOp::Plugin`]).
+//! They are loaded with the plugins at startup and listed only while the plugin
+//! is enabled in the scope asking, so disabling a plugin removes its actions
+//! from the select and from `/api/v1/batch`, and a batch of one fails.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use parking_lot::RwLock;
 use uuid::Uuid;
 
 use crate::content::{ADMINISTER_CONTENT, PUBLISH_CONTENT};
 use crate::i18n::UiMessage;
 use crate::models::UpdateItem;
+use crate::plugin::BulkActionDecl;
 use crate::tap::UserContext;
 
 /// The permissions that admit someone to edit content, their own at least.
@@ -42,6 +48,8 @@ pub enum BulkOp {
     MoveToStage,
     /// Delete.
     Delete,
+    /// Run the declaring plugin's `tap_bulk_action`, once per chunk.
+    Plugin,
 }
 
 /// One bulk action: its name, its label, who may run it and what it does.
@@ -52,9 +60,12 @@ pub struct BulkAction {
     /// The select's option, an English source the form templates translate.
     pub label: String,
     /// Sets of permissions: the user must hold one of every set.
-    permissions: Vec<&'static [&'static str]>,
+    permissions: Vec<Vec<String>>,
     /// What it does to each item.
     op: BulkOp,
+    /// The plugin that declared it, and that the tap goes to; `None` for the
+    /// kernel's own.
+    plugin: Option<String>,
 }
 
 /// What a batch of a bulk action works on, read from its `params`.
@@ -73,6 +84,26 @@ impl BulkAction {
         self.permissions
             .iter()
             .all(|set| set.iter().any(|permission| user.can(permission)))
+    }
+
+    /// An action a plugin declared: registered as `<plugin>.<name>`, and run
+    /// by that plugin's tap. Each permission it names is a set of its own, so
+    /// the user must hold them all.
+    pub fn from_declaration(plugin: &str, decl: &BulkActionDecl) -> Self {
+        Self {
+            name: format!("{plugin}.{}", decl.name),
+            label: decl.label.clone(),
+            permissions: decl.permissions.iter().map(|p| vec![p.clone()]).collect(),
+            op: BulkOp::Plugin,
+            plugin: Some(plugin.to_string()),
+        }
+    }
+
+    /// The plugin whose tap runs the action, and the name it knows it by:
+    /// `None` for a kernel action.
+    pub fn plugin_tap(&self) -> Option<(&str, &str)> {
+        let plugin = self.plugin.as_deref()?;
+        Some((plugin, self.name.strip_prefix(plugin)?.strip_prefix('.')?))
     }
 
     /// Whether the action needs a target stage.
@@ -135,7 +166,7 @@ impl BulkAction {
                 update.stage_id = stage;
                 update.log = Some("Bulk move to stage".to_string());
             }
-            BulkOp::Delete => return None,
+            BulkOp::Delete | BulkOp::Plugin => return None,
         }
         Some(update)
     }
@@ -146,6 +177,7 @@ impl BulkAction {
     pub fn message(&self, succeeded: u32, failed: u32) -> UiMessage {
         let (one, many) = match (self.op, self.name.as_str()) {
             (BulkOp::Delete, _) => ("{count} item deleted.", "{count} items deleted."),
+            (BulkOp::Plugin, _) => ("{count} item processed.", "{count} items processed."),
             (BulkOp::MoveToStage, _) => ("{count} item moved.", "{count} items moved."),
             (BulkOp::SetStatus(1), _) => ("{count} item published.", "{count} items published."),
             (BulkOp::SetStatus(_), _) => {
@@ -181,6 +213,9 @@ impl BulkAction {
 /// Every bulk action the site can run, in the order the select lists them.
 #[derive(Debug, Clone)]
 pub struct BulkActionRegistry {
+    /// The plugins enabled network wide, shared with `AppState`. `None` for a
+    /// registry of kernel actions alone.
+    enabled: Option<Arc<RwLock<HashSet<String>>>>,
     actions: Vec<BulkAction>,
 }
 
@@ -191,10 +226,15 @@ impl BulkActionRegistry {
             |name: &str, label: &str, permissions: Vec<&'static [&'static str]>, op| BulkAction {
                 name: name.to_string(),
                 label: label.to_string(),
-                permissions,
+                permissions: permissions
+                    .into_iter()
+                    .map(|set| set.iter().map(|p| (*p).to_string()).collect())
+                    .collect(),
                 op,
+                plugin: None,
             };
         Self {
+            enabled: None,
             actions: vec![
                 kernel(
                     "publish",
@@ -245,10 +285,32 @@ impl BulkActionRegistry {
         }
     }
 
-    /// Add an action. The seam plugin declared actions use; a name already
-    /// held is refused so one can never shadow another.
-    pub fn push(&mut self, action: BulkAction) -> bool {
-        if self.get(&action.name).is_some() {
+    /// Add the actions the loaded plugins declare, each listed while its
+    /// plugin is in `enabled` (and active in the scope asking). A name
+    /// already held is skipped so one can never shadow another.
+    pub fn with_plugins<'a>(
+        mut self,
+        enabled: Arc<RwLock<HashSet<String>>>,
+        plugins: impl IntoIterator<Item = (&'a str, &'a [BulkActionDecl])>,
+    ) -> Self {
+        self.enabled = Some(enabled);
+        // The plugins are a map: list their actions in one order, by plugin.
+        let mut plugins: Vec<_> = plugins.into_iter().collect();
+        plugins.sort_by_key(|(plugin, _)| *plugin);
+        for (plugin, decls) in plugins {
+            for decl in decls {
+                if !self.push(BulkAction::from_declaration(plugin, decl)) {
+                    tracing::warn!(plugin, action = %decl.name, "bulk action name already taken");
+                }
+            }
+        }
+        self
+    }
+
+    /// Add an action; a name already held is refused so one can never shadow
+    /// another.
+    fn push(&mut self, action: BulkAction) -> bool {
+        if self.actions.iter().any(|a| a.name == action.name) {
             return false;
         }
         self.actions.push(action);
@@ -257,12 +319,28 @@ impl BulkActionRegistry {
 
     /// The action called `name`.
     pub fn get(&self, name: &str) -> Option<&BulkAction> {
-        self.actions.iter().find(|a| a.name == name)
+        self.actions
+            .iter()
+            .find(|a| a.name == name)
+            .filter(|a| self.is_live(a))
+    }
+
+    /// Whether the action's plugin, if it has one, is enabled where we are.
+    fn is_live(&self, action: &BulkAction) -> bool {
+        let Some(plugin) = action.plugin.as_deref() else {
+            return true;
+        };
+        self.enabled
+            .as_ref()
+            .is_some_and(|enabled| enabled.read().contains(plugin))
+            && crate::plugin::site_plugins::active_here(plugin)
     }
 
     /// The actions `user` may run, in select order.
     pub fn offered<'a>(&'a self, user: &'a UserContext) -> impl Iterator<Item = &'a BulkAction> {
-        self.actions.iter().filter(|a| a.permits(user))
+        self.actions
+            .iter()
+            .filter(|a| self.is_live(a) && a.permits(user))
     }
 }
 
@@ -331,6 +409,33 @@ mod tests {
                 .parse_params(&serde_json::json!({ "item_ids": [] }))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_plugin_action_needs_every_permission_it_names_and_its_plugin_on() {
+        let enabled = Arc::new(RwLock::new(HashSet::from(["pl".to_string()])));
+        let decls = vec![BulkActionDecl {
+            name: "archive".to_string(),
+            label: "Archive selected".to_string(),
+            permissions: vec![
+                "edit any content".to_string(),
+                "archive content".to_string(),
+            ],
+        }];
+        let registry = BulkActionRegistry::kernel_actions()
+            .with_plugins(enabled.clone(), [("pl", decls.as_slice())]);
+        let action = registry.get("pl.archive").unwrap();
+        assert_eq!(action.plugin_tap(), Some(("pl", "archive")));
+        let both = user(&["edit any content", "archive content"]);
+        assert!(action.permits(&both));
+        assert!(!action.permits(&user(&["archive content"])));
+        assert!(!action.permits(&user(&["edit any content"])));
+        assert!(registry.offered(&both).any(|a| a.name == "pl.archive"));
+
+        enabled.write().clear();
+        assert!(registry.get("pl.archive").is_none());
+        assert!(registry.offered(&both).all(|a| a.name != "pl.archive"));
+        assert!(registry.get("publish").is_some());
     }
 
     #[test]

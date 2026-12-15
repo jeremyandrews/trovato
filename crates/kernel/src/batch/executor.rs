@@ -13,6 +13,15 @@
 //! user, never as the background principal, so a selection of items they may
 //! not edit counts those items as failed and touches nothing.
 //!
+//! A plugin action (`<plugin>.<name>`) is one chunk, one tap: the chunk's items
+//! are read with one set query, each is checked for `edit` as the submitting
+//! user through `check_access`, and the ids that pass go to the declaring
+//! plugin's `tap_bulk_action` in one call that runs as that user. Items that
+//! were not found or not editable are counted failed and never reach the tap.
+//! A statement for a run is then per chunk one user load, the permission
+//! reads and one set query, plus whatever the plugin's own `item-api` calls
+//! cost per item; the executor itself reads nothing per item.
+//!
 //! Queries for a run of `N` items in `c = ceil(N / 100)` chunks: per chunk one
 //! user load and the permission reads (a constant), and per item exactly the
 //! statements one `ItemService::update` or `delete` runs. Nothing is read per
@@ -30,7 +39,7 @@ use super::types::{BatchOperation, BatchStatus, CreateBatch};
 use crate::content::ItemService;
 use crate::models::User;
 use crate::permissions::PermissionService;
-use crate::tap::UserContext;
+use crate::tap::{RequestServices, RequestState, TapDispatcher, UserContext};
 
 /// How many items one chunk works on.
 pub const CHUNK: usize = 100;
@@ -87,6 +96,8 @@ pub struct BatchExecutor {
     permissions: PermissionService,
     pool: PgPool,
     registry: Arc<BulkActionRegistry>,
+    dispatcher: Arc<TapDispatcher>,
+    services: RequestServices,
 }
 
 impl BatchExecutor {
@@ -97,6 +108,8 @@ impl BatchExecutor {
         permissions: PermissionService,
         pool: PgPool,
         registry: Arc<BulkActionRegistry>,
+        dispatcher: Arc<TapDispatcher>,
+        services: RequestServices,
     ) -> Self {
         Self {
             batch,
@@ -104,6 +117,8 @@ impl BatchExecutor {
             permissions,
             pool,
             registry,
+            dispatcher,
+            services,
         }
     }
 
@@ -256,11 +271,22 @@ impl BatchExecutor {
             .min(total);
         let chunk = &params.item_ids[done..(done + CHUNK).min(total)];
         let mut tally = Tally::of(operation.result.as_ref());
-        for item_id in chunk {
-            if self.apply(action, *item_id, params.stage, &submitter).await {
-                tally.succeeded += 1;
-            } else {
-                tally.failed += 1;
+        match action.plugin_tap() {
+            Some((plugin, name)) => {
+                let (ok, bad) = self
+                    .run_plugin_chunk(plugin, name, chunk, &submitter)
+                    .await?;
+                tally.succeeded += ok;
+                tally.failed += bad;
+            }
+            None => {
+                for item_id in chunk {
+                    if self.apply(action, *item_id, params.stage, &submitter).await {
+                        tally.succeeded += 1;
+                    } else {
+                        tally.failed += 1;
+                    }
+                }
             }
         }
         tally.chunks += 1;
@@ -301,6 +327,52 @@ impl BatchExecutor {
         Ok(Step::Done)
     }
 
+    /// Run one chunk of a plugin action: the items `user` may edit go to the
+    /// plugin's `tap_bulk_action` in one call, the rest are failures. Returns
+    /// `(succeeded, failed)`; what the tap does not report as done is failed.
+    async fn run_plugin_chunk(
+        &self,
+        plugin: &str,
+        action: &str,
+        chunk: &[Uuid],
+        user: &UserContext,
+    ) -> Result<(u32, u32)> {
+        let items = self
+            .items
+            .load_many(chunk)
+            .await
+            .context("load the chunk")?;
+        let mut editable: Vec<Uuid> = Vec::with_capacity(items.len());
+        for item in &items {
+            if self
+                .items
+                .check_access(item, "edit", user)
+                .await
+                .unwrap_or(false)
+            {
+                editable.push(item.id);
+            }
+        }
+        let mut succeeded = 0;
+        if !editable.is_empty() {
+            let input = serde_json::json!({ "action": action, "item_ids": editable });
+            // The tap runs as the submitting user, so its item-api calls are
+            // judged as them and as no one else.
+            let state = RequestState::new(user.clone(), self.services.clone());
+            let result = self
+                .dispatcher
+                .dispatch_to_plugin("tap_bulk_action", &input.to_string(), plugin, state)
+                .await;
+            match result {
+                Some(result) => succeeded = succeeded_in(&result.output).min(editable.len()),
+                None => tracing::warn!(plugin, action, "tap_bulk_action did not run"),
+            }
+        }
+        let succeeded = u32::try_from(succeeded).unwrap_or(u32::MAX);
+        let failed = u32::try_from(chunk.len()).unwrap_or(u32::MAX) - succeeded;
+        Ok((succeeded, failed))
+    }
+
     /// Change one item as `user`. Whether it worked: an item that does not
     /// exist, that the user may not change or whose save errs is a failure.
     async fn apply(
@@ -326,6 +398,22 @@ impl BatchExecutor {
             }
         }
     }
+}
+
+/// The `succeeded` count in what a `tap_bulk_action` returned, 0 when it did
+/// not answer `{ "succeeded": n, "failed": n }`.
+fn succeeded_in(output: &str) -> usize {
+    let value: serde_json::Value = serde_json::from_str(output).unwrap_or_default();
+    // A tap that returns a string of JSON is read as the JSON.
+    let value = match value {
+        serde_json::Value::String(inner) => serde_json::from_str(&inner).unwrap_or_default(),
+        other => other,
+    };
+    value
+        .get("succeeded")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0)
 }
 
 /// The scope a batch was submitted in, `None` for a submission outside any.

@@ -109,6 +109,37 @@ pub struct PluginInfo {
     /// metadata (added by B411). See [`AccessDecl`].
     #[serde(default)]
     pub access: AccessDecl,
+
+    /// The bulk actions this plugin adds to the content list (added by B81c).
+    /// See [`BulkActionDecl`].
+    #[serde(default)]
+    pub bulk_actions: Vec<BulkActionDecl>,
+}
+
+/// One `[[bulk_actions]]` entry of a manifest: an action the content list's
+/// select offers and `/api/v1/batch` runs, executed by the plugin's
+/// `tap_bulk_action` (added by B81c).
+///
+/// ```toml
+/// [[bulk_actions]]
+/// name = "archive"            # registered as "<plugin>.archive"
+/// label = "Archive selected"
+/// permissions = ["edit any content", "archive content"]
+/// ```
+///
+/// The user must hold every permission listed, or be a site administrator.
+/// At least one is required (deny by default). The kernel gives the tap one
+/// chunk of item ids the user may edit and nothing else. Additive: a manifest
+/// without the table declares no actions, as before.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct BulkActionDecl {
+    /// The action's name within the plugin: lowercase letters, digits and
+    /// underscores. The kernel registers it as `<plugin>.<name>`.
+    pub name: String,
+    /// The select's option, an English source.
+    pub label: String,
+    /// The permissions the user must all hold. Never empty.
+    pub permissions: Vec<String>,
 }
 
 /// The `[access]` table of a plugin manifest: the item fields the plugin's
@@ -642,6 +673,8 @@ pub const KNOWN_TAPS: &[&str] = &[
     "tap_group_relationship",
     // A vote was cast, changed or retracted (B294a). A notification.
     "tap_vote",
+    // One chunk of a bulk action the plugin declares in `[[bulk_actions]]` (B81c).
+    "tap_bulk_action",
 ];
 
 /// Host interface names a plugin may declare under `[capabilities].host_interfaces`.
@@ -985,6 +1018,48 @@ impl PluginInfo {
                         path.display()
                     );
                 }
+            }
+        }
+
+        // Bulk actions (B81c): a name, a label and, deny by default, at least
+        // one permission each.
+        let mut seen_actions: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for action in &self.bulk_actions {
+            let name_ok = !action.name.is_empty()
+                && action.name.len() <= 64
+                && action
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            if !name_ok {
+                anyhow::bail!(
+                    "plugin info at {} declares bulk action '{}': the name must be lowercase letters, digits and underscores",
+                    path.display(),
+                    action.name
+                );
+            }
+            if action.label.trim().is_empty() {
+                anyhow::bail!(
+                    "plugin info at {} declares bulk action '{}' without a label",
+                    path.display(),
+                    action.name
+                );
+            }
+            if action.permissions.is_empty()
+                || action.permissions.iter().any(|p| p.trim().is_empty())
+            {
+                anyhow::bail!(
+                    "plugin info at {} declares bulk action '{}' without a permission: an action must name at least one",
+                    path.display(),
+                    action.name
+                );
+            }
+            if !seen_actions.insert(action.name.as_str()) {
+                anyhow::bail!(
+                    "plugin info at {} declares bulk action '{}' twice",
+                    path.display(),
+                    action.name
+                );
             }
         }
 
@@ -1810,6 +1885,7 @@ api_version = "1.2.3"
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            bulk_actions: Vec::new(),
             access: Default::default(),
         }
     }
