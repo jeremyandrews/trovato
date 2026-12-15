@@ -378,10 +378,10 @@ a router there maps the host name to its install.**
 - A second region: every router holds the whole fleet's map, entries naming
   `(region, install)`. A request for a site in another region is forwarded to
   that region's front door. Cloudflare's wildcard and fallback origin then
-  point at a Cloudflare load balancer with both front doors as a failover
-  pool, so either region's routers can take all traffic and forward it.
+  point at a Cloudflare load balancer (price unverified, checked in part
+  F23) with both front doors as a failover pool, so either region's routers can take all traffic and forward it.
 
-**The three options the prompt names, compared at 100,000 sites plus 10,000
+**Three alternatives and the choice, compared at 100,000 sites plus 10,000
 custom domains:**
 
 Traffic assumption for the per request lines: 30,000 edge requests per site a
@@ -395,6 +395,7 @@ it).
 | Cost a month at 100,000 sites and 10,000 custom domains | Enterprise contract (price unverified) | about $11,000 in hostnames ($0.10 each after 100; monthly unverified), and over the cap | Workers $5 plus $0.30 per million requests after 10 million (https://developers.cloudflare.com/workers/platform/pricing/): about $900; KV reads $0.50 per million after 10 million (https://developers.cloudflare.com/kv/platform/pricing/): about $1,500; plus $990 in custom hostnames: **about $3,400** | **about $990** in custom hostnames; the router runs on nodes already paid for (decision 8) |
 | API calls | 100,000 creates, one per move; at 1,200 per 5 minutes (https://developers.cloudflare.com/fundamentals/api/reference/limits/) a full rebuild takes 7 hours | the same, plus one per move | one KV write per move (1 write a second per key, https://developers.cloudflare.com/kv/platform/limits/) | one per custom domain added or removed; none per move |
 | A move goes live | a record change, seconds at the edge (unverified) | an origin change, unverified | up to 60 seconds or more (KV is eventually consistent, https://developers.cloudflare.com/kv/concepts/how-kv-works/) | under 30 seconds (publish, a 10 second poll, a load) |
+| The install sees the site's `Host` | yes | yes for a custom domain's own name; SNI rewrite for a custom origin is Enterprise only (https://developers.cloudflare.com/cloudflare-for-platforms/cloudflare-for-saas/plans/) | only within our zone: `cf.resolveOverride` keeps the `Host` while choosing the origin only when both names are in the zone (https://developers.cloudflare.com/workers/runtime-apis/request/); for a custom domain the install would have to trust a forwarded host header, which `TenantResolution::Host` refuses by design (`crates/kernel/src/middleware/tenant.rs`) | yes: the router forwards the `Host` unchanged |
 | In the serving path | Cloudflare only | Cloudflare only | a Worker on every request, cache hits included, and KV | the router on cache misses and writes only |
 | Control side down | records keep serving | hostnames keep serving | the Worker keeps the last values it cached; a cold edge location reads KV, which must be up | the routers keep the last map in memory |
 | Second region | a record per host names its region | an origin per hostname names its region | the map names the region | every router holds the whole map and forwards across regions |
@@ -404,8 +405,10 @@ a non-Enterprise plan, costs nothing per request, keeps a site's routing
 change inside our own map, and needs no DNS or Cloudflare call on a move.
 What it adds is one thing we run in the serving path, the router, which is
 why it has three replicas, no dependency on the registry, and its own page.
-Option C is the named fallback if the router proves hard to run: the same
-map, published to KV instead of S3, at about $2,400 a month more.
+Option C is the named fallback if the router proves hard to run, for
+subdomains at least: the same map, published to KV instead of S3, at about
+$2,400 a month more, with the custom domain problem in its `Host` row still
+to solve.
 
 **What serves while the control side is down.** Registry down: routers keep
 the last map; nothing changes. S3 down: routers keep the map in memory; a
@@ -429,8 +432,7 @@ router appends `X-Forwarded-For`, so per IP rate limits keep the reader's
 address.
 
 **If this is wrong.** If HAProxy cannot load a 110,000 line map quickly
-enough (to be measured in the router part; HAProxy map files are hash
-lookups, the load time is the question), the map is split per region and
+enough, or looks it up too slowly (both unverified, measured in part F7), the map is split per region and
 the cross region entries become one line per region. If Cloudflare's origin
 TLS for custom hostnames does not verify against the front door's
 certificate (unverified: SNI on the fallback origin connection is to be
