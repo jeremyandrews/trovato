@@ -6382,9 +6382,9 @@ fn group_type_named(name: &str, visibility: GroupVisibility) -> GroupType {
         role(
             "visitor",
             RoleScope::Outsider,
-            &["anonymous user", "authenticated user"],
+            &["anonymous", "authenticated"],
         ),
-        role("member", RoleScope::Insider, &["authenticated user"]),
+        role("member", RoleScope::Insider, &["authenticated"]),
     ];
     t
 }
@@ -6653,7 +6653,7 @@ fn a_network_wide_gather_never_lists_a_sites_own_group_content() {
             serde_json::from_value(json!({ "items_per_page": 50 })).expect("display");
         let viewer = plain_user(app).await;
         let outsider = UserContext::authenticated(viewer.id, vec!["access content".into()])
-            .with_roles(vec!["authenticated user".into()]);
+            .with_roles(vec!["authenticated".into()]);
         let ctx = trovato_kernel::gather::QueryContext {
             current_user_id: Some(outsider.id),
             viewer: Some(outsider.clone()),
@@ -6734,7 +6734,7 @@ fn two_sites_owning_a_group_type_of_one_name_each_follow_their_own() {
 
         let viewer = plain_user(app).await;
         let outsider = UserContext::authenticated(viewer.id, vec!["access content".into()])
-            .with_roles(vec!["authenticated user".into()]);
+            .with_roles(vec!["authenticated".into()]);
         let decide = |tenant: Uuid, id: Uuid| {
             let outsider = outsider.clone();
             async move {
@@ -7009,7 +7009,7 @@ fn a_group_never_holds_another_sites_item_and_its_rows_stay_on_its_site() {
         // The member's grants, filled on A first: B never answers from A's
         // entry, and B's are computed from B's groups alone.
         let member = UserContext::authenticated(reader.id, vec!["access content".into()])
-            .with_roles(vec!["authenticated user".into()]);
+            .with_roles(vec!["authenticated".into()]);
         let rules = app.state.items().group_rules();
         let grants = |tenant: Uuid| {
             let (member, name) = (member.clone(), name.clone());
