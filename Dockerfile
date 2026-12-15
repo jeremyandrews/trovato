@@ -115,6 +115,7 @@ RUN for wasm in /tmp/wasm/*.wasm; do \
 
 COPY templates/ templates/
 COPY static/ static/
+COPY themes/ themes/
 
 EXPOSE 3000
 

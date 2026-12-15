@@ -6,7 +6,7 @@ mod password_prompt;
 
 use trovato_kernel::{
     cache, config_storage, content, db, form, generate, i18n, import, metrics, migrate, models,
-    plugin, routes, services, session, system_log, tap, telemetry, tenant_scope,
+    plugin, routes, services, session, system_log, tap, telemetry, tenant_scope, theme,
 };
 
 use std::net::SocketAddr;
@@ -301,10 +301,32 @@ enum Commands {
         #[command(subcommand)]
         action: BlogAction,
     },
+    /// Blog themes.
+    Theme {
+        #[command(subcommand)]
+        action: ThemeAction,
+    },
     /// Document commands: no database, Redis or config needed.
     Doc {
         #[command(subcommand)]
         action: DocAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ThemeAction {
+    /// Set the theme of the blog answering at a host, and its settings,
+    /// checked as a save from the appearance screen is, as a network
+    /// administrator. Live without a restart.
+    Set {
+        /// A host name the blog answers at.
+        host: String,
+        /// The theme's machine name.
+        machine_name: String,
+        /// A JSON file of settings for that theme (`docs/design/themes.md`,
+        /// "Settings schema"); left out, the blog keeps any it saved.
+        #[arg(long)]
+        settings: Option<std::path::PathBuf>,
     },
 }
 
@@ -1112,6 +1134,7 @@ async fn main() -> Result<()> {
         Some(Commands::Doc { action }) => std::process::exit(run_doc_command(&action)),
         Some(Commands::Files { action }) => run_files_command(action).await,
         Some(Commands::Blog { action }) => run_blog_command(action).await,
+        Some(Commands::Theme { action }) => run_theme_command(action).await,
     };
     // The spans still waiting in the export batch are sent before the
     // process ends, for at most a few seconds: a collector that is down must
@@ -1200,6 +1223,35 @@ async fn run_demo_command(demo: generate::demo::Demo, admin_password: &str) -> R
     );
     trovato_kernel::cron::request_search_index_rebuild(state.db()).await;
     println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
+    Ok(())
+}
+
+/// `trovato theme`: blog themes (`theme::choice::set_for_host`).
+async fn run_theme_command(action: ThemeAction) -> Result<()> {
+    let ThemeAction::Set {
+        host,
+        machine_name,
+        settings,
+    } = action;
+    let settings = settings
+        .map(|path| -> Result<serde_json::Value> {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            serde_json::from_str(&text).with_context(|| format!("{} is not JSON", path.display()))
+        })
+        .transpose()?;
+    let config = Config::from_env().context("failed to load configuration")?;
+    // The themes discovered and loaded as a server has them, without the
+    // writes a starting server makes: a command that exits must not claim a
+    // pending plugin installation it would leave unrun.
+    let state = AppState::for_inspection(&config)
+        .await
+        .context("failed to initialize application state")?;
+    theme::choice::set_for_host(state.db(), state.theme(), &host, &machine_name, settings).await?;
+    println!("The blog at {host} now uses {machine_name}.");
+    // `write` bumped the generation already; this clear also waits the four
+    // reads every server makes, so the command returns once they serve it.
+    println!("{}", bump_from_cli(&config, &[CacheKind::Themes]).await);
     Ok(())
 }
 
@@ -1733,7 +1785,11 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
             .context("failed to bind to address")?,
     };
 
-    info!(%addr, "Server listening");
+    // The address the socket really holds: the port a `PORT=0` server was
+    // given, which a supervisor or a test reads here instead of choosing a
+    // port beforehand and hoping it stays free until the bind.
+    let bound = listener.local_addr().unwrap_or(addr);
+    info!(%addr, %bound, "Server listening");
 
     // Shutdown (`docs/design/upgrades-and-probes.md` §6). At the signal,
     // readiness turns false and the queue runner stops taking work; on SIGTERM
@@ -3933,6 +3989,9 @@ fn print_config_summary(
         if count > 0 {
             println!("  {label}: {count}");
         }
+    }
+    for (entity_type, count) in &result.remapped {
+        println!("  remapped {entity_type} ids: {count}");
     }
     if !warnings.is_empty() {
         println!("{} warning(s):", warnings.len());

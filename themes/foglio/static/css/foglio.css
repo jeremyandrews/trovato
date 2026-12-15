@@ -1,0 +1,387 @@
+/* Foglio: a single sheet. One column of words at the blog's measure,
+   headings and body in the blog's faces (the system serif by default),
+   meta in the system sans. Nothing decorative: no rules, cards, shadows,
+   gradients or rounded boxes. Colours are the palette's, from the blog's
+   sheet; sizes are rem or em; layout uses logical properties. */
+
+:root {
+    --foglio-meta: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --foglio-gap: calc(1.5rem * var(--space-scale));
+    --shadow-xs: none;
+    --shadow-sm: none;
+    --shadow: none;
+    --shadow-lg: none;
+    --shadow-table: none;
+    --shadow-glow: none;
+    --radius: 0.25rem;
+    --radius-lg: 0.25rem;
+    --radius-xl: 0.25rem;
+    --radius-2xl: 0.25rem;
+    --gradient-hero: none;
+}
+
+body {
+    font-family: var(--font-body);
+    font-size: calc(1.125rem * var(--text-scale));
+    line-height: var(--leading);
+    color: var(--text);
+    background: var(--page);
+    overflow-wrap: break-word;
+}
+
+h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-heading);
+    line-height: 1.2;
+    font-weight: 700;
+    letter-spacing: normal;
+}
+
+h1 { font-size: clamp(1.75rem, 1.4rem + 1.5vw, 2.5rem); }
+h2 { font-size: 1.375em; }
+h3 { font-size: 1.15em; }
+h4, h5, h6 { font-size: 1em; }
+
+a {
+    color: var(--accent);
+    text-decoration-line: underline;
+    text-decoration-thickness: from-font;
+    text-underline-offset: 0.15em;
+}
+
+.container {
+    box-sizing: content-box;
+    max-inline-size: var(--measure);
+    padding-inline: 1.25rem;
+}
+
+/* Header and footer: the meta face, smaller, inside containers measured in
+   the body's own `ch`, so they line up with the text. */
+.header {
+    padding-block: var(--foglio-gap);
+}
+
+.site-branding,
+.site-nav,
+.site-footer,
+.scheme-choice {
+    font-family: var(--foglio-meta);
+    font-size: 0.875rem;
+}
+
+.site-header .container {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.5rem;
+    align-items: baseline;
+    justify-content: space-between;
+}
+
+.site-branding__name {
+    color: var(--text);
+    font-weight: 600;
+    text-decoration: none;
+}
+
+.site-nav ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 1.25rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.site-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 1.25rem;
+}
+
+.site-nav__link {
+    display: inline-block;
+    min-block-size: 1.5rem;
+    color: var(--text-muted);
+}
+
+.site-nav__link[aria-current="page"] {
+    color: var(--text);
+    text-decoration: none;
+}
+
+.site-nav__toggle {
+    min-block-size: 1.5rem;
+    padding: 0.125rem 0.5rem;
+    font: inherit;
+    color: var(--text);
+    background: none;
+    border: 0.0625rem solid var(--control-border);
+    border-radius: var(--radius);
+}
+
+.breadcrumb {
+    margin-block-end: var(--foglio-gap);
+    font-family: var(--foglio-meta);
+    font-size: 0.875rem;
+    color: var(--text-muted);
+}
+
+.breadcrumb__separator {
+    padding-inline: 0.25rem;
+}
+
+/* The front page: the blog's name, then every title under its year. */
+.front-hero h1 {
+    margin-block: 0 0.25em;
+}
+
+.front-hero p {
+    margin-block: 0;
+    color: var(--text-muted);
+}
+
+.post-list__group-label {
+    margin-block: calc(2 * var(--foglio-gap)) 0.5rem;
+    font-family: var(--foglio-meta);
+    font-size: 1rem;
+    font-weight: 600;
+    font-variant-numeric: lining-nums tabular-nums;
+    letter-spacing: 0.08em;
+    color: var(--text);
+}
+
+.post-list--titles .lens--compact {
+    margin-block: 0.375rem;
+}
+
+.post-list--titles .lens--compact a {
+    color: var(--text);
+    text-decoration-line: none;
+}
+
+.post-list--titles .lens--compact a:hover,
+.post-list--titles .lens--compact a:focus-visible {
+    color: var(--accent);
+    text-decoration-line: underline;
+}
+
+.post-list--full > * + * {
+    margin-block-start: calc(2 * var(--foglio-gap));
+}
+
+/* A post: title, date, words. The type label is the kernel's, not the
+   writer's, and says nothing to a reader. */
+.item__title {
+    margin-block-end: 0.25em;
+    font-size: clamp(1.75rem, 1.4rem + 1.5vw, 2.5rem);
+}
+
+.item__meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 0.75em;
+    margin-block-end: var(--foglio-gap);
+    font-family: var(--foglio-meta);
+    font-size: 0.875rem;
+    color: var(--text-muted);
+}
+
+.item__type {
+    display: none;
+}
+
+.item__content {
+    line-height: var(--leading);
+}
+
+.item__content p,
+.item__content ul,
+.item__content ol,
+.item__content blockquote,
+.item__content pre,
+.item__content figure {
+    margin-block: 0 1em;
+}
+
+.item__content h2,
+.item__content h3,
+.item__content h4 {
+    margin-block: 1.5em 0.5em;
+}
+
+figure {
+    margin-inline: 0;
+}
+
+img {
+    max-inline-size: 100%;
+    block-size: auto;
+}
+
+/* The lead photo's box is drawn before the file arrives, so the text under
+   it never moves: the kernel stores no width or height for a file. */
+.field--look-image img {
+    inline-size: 100%;
+    aspect-ratio: 3 / 2;
+    object-fit: cover;
+}
+
+figcaption {
+    margin-block-start: 0.5rem;
+    font-family: var(--foglio-meta);
+    font-size: 0.875rem;
+    color: var(--text-muted);
+}
+
+blockquote {
+    margin-inline: 1.5em 0;
+    font-style: italic;
+    color: var(--text-muted);
+}
+
+blockquote blockquote {
+    margin-inline-start: 1em;
+}
+
+code, kbd, samp, pre {
+    font-family: var(--font-code);
+    font-size: 0.875em;
+}
+
+/* Code wraps rather than scrolls: a scrolling block is a region a keyboard
+   cannot reach, and on a phone it is most of the line. */
+pre {
+    padding: 0.75em 1em;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    background: var(--surface-code);
+    line-height: 1.5;
+}
+
+table {
+    border-collapse: collapse;
+}
+
+th, td {
+    padding: 0.25em 0.75em;
+    text-align: start;
+}
+
+/* Comments: a thread of words, nested by indent, each under its heading. */
+.comments {
+    margin-block-start: calc(2 * var(--foglio-gap));
+    padding-block-start: 0;
+    border: 0;
+}
+
+.comments__title {
+    font-size: 1.375em;
+    font-weight: 700;
+    letter-spacing: normal;
+}
+
+.comment {
+    margin-block: 0 var(--foglio-gap);
+    padding: 0;
+    background: none;
+    border: 0;
+}
+
+.comment__heading {
+    margin-block-end: 0.25rem;
+    font-family: var(--foglio-meta);
+    font-size: 0.875rem;
+    gap: 0 0.75rem;
+}
+
+.comment__author {
+    font-size: inherit;
+    color: var(--text);
+}
+
+.comment__date {
+    font-size: inherit;
+    color: var(--text-muted);
+}
+
+.comment__in-reply-to {
+    font-family: var(--foglio-meta);
+    font-size: 0.875rem;
+    color: var(--text-muted);
+}
+
+.comments__login-prompt {
+    padding: 0;
+    text-align: start;
+    color: var(--text-muted);
+    background: none;
+    border: 0;
+}
+
+.comment__subject {
+    font-family: var(--font-heading);
+    font-size: 1.0625rem;
+    color: var(--text);
+}
+
+.comment__body {
+    color: var(--text);
+    line-height: var(--leading);
+}
+
+.comment__links {
+    font-family: var(--foglio-meta);
+    font-size: 0.875rem;
+}
+
+/* Forms keep their kernel layout without the card around them. */
+/* forms.css draws a submit button's label white, which a dark palette's
+   light accent cannot carry; it is linked after this sheet. */
+button.form-submit {
+    color: var(--on-primary);
+}
+
+.login-card {
+    background: none;
+    border: 0;
+}
+
+.login-card__header {
+    background: none;
+    padding-inline: 0;
+    text-align: start;
+}
+
+.login-form {
+    padding-inline: 0;
+}
+
+.footer {
+    margin-block-start: calc(3 * var(--foglio-gap));
+    padding-block: var(--foglio-gap);
+    color: var(--text-muted);
+}
+
+.footer > * {
+    box-sizing: content-box;
+    max-inline-size: var(--measure);
+    margin-inline: auto;
+    padding-inline: 1.25rem;
+}
+
+.scheme-choice {
+    margin-block-start: 1rem;
+    border: 0;
+}
+
+.scheme-choice legend {
+    padding: 0;
+    font-weight: 600;
+}
+
+.scheme-choice label {
+    display: inline-flex;
+    gap: 0.25rem;
+    align-items: center;
+    min-block-size: 1.5rem;
+    margin-inline-end: 1rem;
+}
