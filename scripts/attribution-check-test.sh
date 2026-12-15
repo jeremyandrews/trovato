@@ -197,6 +197,25 @@ for f in "$FIX"/clean/*.txt; do
   expect "hook: the commit from clean/$n is unchanged" 0 diff -u "$f" "$WORK/logged"
 done
 
+# ── .claude/settings.json ───────────────────────────────────────────────────
+
+S="$ROOT/.claude/settings.json"
+expect "settings: the deprecated co-author switch is off" 0 test "$(jq -c '.includeCoAuthoredBy' "$S")" = false
+expect "settings: commit attribution is empty" 0 test "$(jq -c '.attribution.commit' "$S")" = '""'
+expect "settings: pull request attribution is empty" 0 test "$(jq -c '.attribution.pr' "$S")" = '""'
+expect "settings: the session link is off" 0 test "$(jq -c '.attribution.sessionUrl' "$S")" = false
+START=$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$S")
+expect "settings: one SessionStart command, for every start" 0 test "$(jq -c '[.hooks.SessionStart[] | .hooks[]] | length' "$S"):$(jq -c '.hooks.SessionStart[0].matcher // ""' "$S")" = '1:""'
+
+P="$WORK/project"
+git init -q -b main "$P"
+expect "session start: sets core.hooksPath where none is set" 0 env CLAUDE_PROJECT_DIR="$P" sh -c "$START"
+expect "session start: to .githooks" 0 test "$(git -C "$P" config --get core.hooksPath)" = .githooks
+expect "session start: runs again without harm" 0 env CLAUDE_PROJECT_DIR="$P" sh -c "$START"
+git -C "$P" config core.hooksPath /somewhere/else
+expect "session start: leaves a hooks path someone else set" 0 env CLAUDE_PROJECT_DIR="$P" sh -c "$START"
+expect "session start: untouched" 0 test "$(git -C "$P" config --get core.hooksPath)" = /somewhere/else
+
 echo
 if [ "$FAILS" -gt 0 ]; then
   echo "$FAILS attribution check test(s) failed"

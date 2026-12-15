@@ -1,0 +1,19 @@
+#!/bin/sh
+# Git commit-msg hook: deletes lines that credit an AI tool (session
+# trailers, the vendor's co-author and assistant trailers and addresses, its
+# session links, the generated-with footer) from the message before the
+# commit is written, and says which. The patterns are in
+# .config/attribution-patterns.txt; scripts/attribution-check.sh does the
+# work, the same script the Attribution check runs in CI.
+# Install: git config core.hooksPath .githooks
+# (Claude Code sessions in this repository run that line at start, from
+# .claude/settings.json.)
+check="$(dirname "$0")/../scripts/attribution-check.sh"
+if [ ! -x "$check" ]; then
+    echo "commit-msg: $check is missing; cannot strip attribution" >&2
+    exit 1
+fi
+"$check" check-text "commit-msg: removed" "$1" >&2
+status=$?
+[ "$status" -le 1 ] || exit "$status"
+exec "$check" strip "$1"
