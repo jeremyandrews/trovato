@@ -235,7 +235,7 @@ const EXACT_ALIAS_TTL: Duration = Duration::from_secs(300);
 /// stage, the preferred language and the other language an alias may be in.
 type ExactAliasKey = (String, Uuid, String, String);
 
-/// How many answers [`EXACT_ALIASES`] keeps, every site's together. Each site
+/// How many answers the exact alias cache keeps, every site's together. Each site
 /// of a `host` install holds at most a share of it
 /// ([`crate::cache::site_share`], BG66a), so one site asking for many
 /// distinct paths under a gather route never pushes another site's answers
