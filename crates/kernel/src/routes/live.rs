@@ -25,6 +25,13 @@
 //! every other site, and the network host, share one router of the shared
 //! gathers. Outside a `host` scope (a single site) one router serves every
 //! gather, as the startup router did.
+//!
+//! A rebuild builds only what changed (BG66a): a change to one site's own
+//! gathers rebuilds that site's router and no other, so a site saving its
+//! gathers in a loop pays for its own router only. A change to anything every
+//! router holds (a shared gather, a plugin's routes, a vocabulary owner)
+//! rebuilds them all, as does every change outside `host` mode, where there is
+//! one router. [`RouteBuildCounts`] counts each router built.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -61,13 +68,67 @@ impl RouteSet {
     }
 }
 
+/// How many times each live router was built (BG66a): every router at once,
+/// and each site's own. For the tests that hold a gather save to its own
+/// site's router, and for diagnostics.
+#[derive(Debug, Default)]
+pub struct RouteBuildCounts {
+    counts: parking_lot::Mutex<RouteBuildSnapshot>,
+}
+
+/// The counts of [`RouteBuildCounts`] at one moment, read whole so a full
+/// rebuild is never seen half counted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouteBuildSnapshot {
+    /// Builds of every router at once: at startup, on a change to what every
+    /// router holds, and on every change outside `host` mode.
+    pub full: u64,
+    /// Builds of each site's own router, by site, the full builds included.
+    pub sites: HashMap<Uuid, u64>,
+}
+
+impl RouteBuildSnapshot {
+    /// How many times `site`'s own router was built.
+    pub fn site(&self, site: Uuid) -> u64 {
+        self.sites.get(&site).copied().unwrap_or(0)
+    }
+}
+
+impl RouteBuildCounts {
+    /// The counts now.
+    pub fn snapshot(&self) -> RouteBuildSnapshot {
+        self.counts.lock().clone()
+    }
+
+    /// Count one build: of every router when `full`, and of each of `sites`.
+    fn record(&self, full: bool, sites: impl IntoIterator<Item = Uuid>) {
+        let mut counts = self.counts.lock();
+        if full {
+            counts.full += 1;
+        }
+        for site in sites {
+            *counts.sites.entry(site).or_insert(0) += 1;
+        }
+    }
+}
+
+/// What the current set was built from: a fingerprint of what every router
+/// holds, and one of each site's own gathers. Equal prints build equal
+/// routers; a print that differs only in some sites' own gathers rebuilds
+/// only those sites' routers (in `host` mode).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Prints {
+    shared: u64,
+    sites: BTreeMap<Uuid, u64>,
+}
+
 /// The routes built from the gather registry and the plugins' declarations,
 /// rebuilt and swapped while the server runs. See the module docs.
 pub struct LiveRoutes {
     current: parking_lot::RwLock<RouteSet>,
-    /// The fingerprint of what the current set was built from, held while
+    /// The fingerprints of what the current set was built from, held while
     /// a rebuild runs so two rebuilds never interleave.
-    built_from: parking_lot::Mutex<u64>,
+    built_from: parking_lot::Mutex<Prints>,
     /// The kernel's own routes, with the state applied: where an alias is
     /// forwarded first.
     kernel: Router,
@@ -96,6 +157,9 @@ impl LiveRoutes {
         gather_routes: bool,
     ) -> anyhow::Result<Arc<Self>> {
         let (set, fingerprint) = build_set(state, &kernel, gather_routes)?;
+        state
+            .live_route_builds()
+            .record(true, set.sites.keys().copied());
         let live = Arc::new(Self {
             current: parking_lot::RwLock::new(set),
             built_from: parking_lot::Mutex::new(fingerprint),
@@ -117,13 +181,31 @@ impl LiveRoutes {
     /// last build, and swap them in. A request in flight keeps the router it
     /// read; the next one reads the new set. A rebuild that fails keeps the
     /// current set.
+    ///
+    /// In `host` mode, when only some sites' own gathers changed, only those
+    /// sites' routers are built (BG66a); anything else builds every router.
     pub fn rebuild(&self) {
         let mut built_from = self.built_from.lock();
-        if fingerprint(&self.state) == *built_from {
+        let prints = fingerprints(&self.state);
+        if prints == *built_from {
+            return;
+        }
+        if is_host_mode(&self.state) && prints.shared == built_from.shared {
+            match self.rebuild_sites(&built_from, &prints) {
+                Ok(()) => *built_from = prints,
+                Err(e) => tracing::error!(
+                    error = %e,
+                    "could not rebuild a site's gather, feed and plugin routes; \
+                     serving the previous ones"
+                ),
+            }
             return;
         }
         match build_set(&self.state, &self.kernel, self.gather_routes) {
             Ok((set, fingerprint)) => {
+                self.state
+                    .live_route_builds()
+                    .record(true, set.sites.keys().copied());
                 // The old set is dropped after the write lock is released.
                 let old = std::mem::replace(&mut *self.current.write(), set);
                 drop(old);
@@ -138,6 +220,71 @@ impl LiveRoutes {
                 );
             }
         }
+    }
+
+    /// Build the routers of the sites whose own gathers changed between
+    /// `built` and `prints`, keep every other router as it is, and drop the
+    /// routers of sites that own no gather any more. What every router holds
+    /// is unchanged, so the shared router, the other sites' routers and the
+    /// network wide plugin route skips stand.
+    fn rebuild_sites(&self, built: &Prints, prints: &Prints) -> anyhow::Result<()> {
+        let state = &self.state;
+        let menus: Vec<_> = state.menu_registry().all().cloned().collect();
+        let audiences = Audiences::of(state.gather());
+        let probe = super::plugin_api::KernelProbe::new(&self.kernel);
+        let build = |queries: &[GatherQuery]| {
+            build_router(
+                state,
+                &self.kernel,
+                &probe,
+                self.gather_routes,
+                queries,
+                &menus,
+            )
+        };
+        let mut skips = (*state.plugin_route_skips()).clone();
+        let mut sites = self.current.read().sites.clone();
+        let mut rebuilt = Vec::new();
+        for tenant in built.sites.keys().filter(|t| !prints.sites.contains_key(t)) {
+            sites.remove(tenant);
+            skips.sites.remove(tenant);
+        }
+        for (tenant, print) in &prints.sites {
+            if built.sites.get(tenant) == Some(print) {
+                continue;
+            }
+            // A site whose every gather claims a shared path has none left
+            // to route: it is served the shared router.
+            let Some(own) = audiences.owned.get(tenant) else {
+                sites.remove(tenant);
+                skips.sites.remove(tenant);
+                continue;
+            };
+            let audience = format!("site {tenant}");
+            let (router, site_skips) =
+                build_tolerant(&build, &audiences.shared, own.clone(), &audience)?;
+            let own_skips: Vec<_> = site_skips
+                .into_iter()
+                .filter(|route| !skips.shared.contains(route))
+                .collect();
+            if own_skips.is_empty() {
+                skips.sites.remove(tenant);
+            } else {
+                skips.sites.insert(*tenant, own_skips);
+            }
+            sites.insert(*tenant, router);
+            rebuilt.push(*tenant);
+        }
+        state.set_feeds(FeedAudiences::of(&audiences, true));
+        state.set_plugin_route_skips(skips);
+        state
+            .live_route_builds()
+            .record(false, rebuilt.iter().copied());
+        // The old routers are dropped after the write lock is released.
+        let old = std::mem::replace(&mut self.current.write().sites, sites);
+        drop(old);
+        tracing::debug!(sites = ?rebuilt, "rebuilt sites' own gather routes");
+        Ok(())
     }
 
     /// The router for `tenant` (`None` outside a `host` scope): a reference
@@ -158,22 +305,40 @@ pub async fn dispatch(live: Arc<LiveRoutes>, request: Request<Body>) -> Response
         .unwrap_or_else(|err| match err {})
 }
 
-/// A hash of everything the live routes are built from: each gather with its
-/// owner, the plugins' menu entries and the vocabulary owners. Equal
-/// fingerprints build equal routers, so the periodic reload rebuilds nothing
-/// when nothing changed.
-fn fingerprint(state: &AppState) -> u64 {
-    let mut queries: Vec<(String, Option<Uuid>, String)> = state
-        .gather()
-        .all_queries_with_owners()
+/// Hashes of everything the live routes are built from: the shared gathers,
+/// the plugins' menu entries and the vocabulary owners, which every router
+/// holds; and each site's own gathers, apart. Equal fingerprints build equal
+/// routers, so the periodic reload rebuilds nothing when nothing changed.
+fn fingerprints(state: &AppState) -> Prints {
+    let mut queries: Vec<(String, String)> = Vec::new();
+    let mut owned: BTreeMap<Uuid, Vec<(String, String)>> = BTreeMap::new();
+    for (query, owner) in state.gather().all_queries_with_owners() {
+        let json = serde_json::to_value(&query)
+            .map(|value| canonical(value).to_string())
+            .unwrap_or_default();
+        match owner {
+            None => queries.push((query.query_id, json)),
+            Some(site) => owned.entry(site).or_default().push((query.query_id, json)),
+        }
+    }
+    let sites = owned
         .into_iter()
-        .map(|(query, owner)| {
-            let json = serde_json::to_value(&query)
-                .map(|value| canonical(value).to_string())
-                .unwrap_or_default();
-            (query.query_id, owner, json)
+        .map(|(site, mut queries)| {
+            queries.sort();
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            queries.hash(&mut hasher);
+            (site, hasher.finish())
         })
         .collect();
+    Prints {
+        shared: shared_fingerprint(state, queries),
+        sites,
+    }
+}
+
+/// The hash of the shared gathers `queries`, the plugins' menu entries and
+/// the vocabulary owners: what every router holds.
+fn shared_fingerprint(state: &AppState, mut queries: Vec<(String, String)>) -> u64 {
     queries.sort();
     let mut menus: Vec<String> = state
         .menu_registry()
@@ -380,8 +545,8 @@ fn build_set(
     state: &AppState,
     kernel: &Router,
     gather_routes: bool,
-) -> anyhow::Result<(RouteSet, u64)> {
-    let fingerprint = fingerprint(state);
+) -> anyhow::Result<(RouteSet, Prints)> {
+    let fingerprint = fingerprints(state);
     let menus: Vec<_> = state.menu_registry().all().cloned().collect();
     let audiences = Audiences::of(state.gather());
     // In `host` mode every request is scoped, so the router of every gather
