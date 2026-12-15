@@ -2413,6 +2413,12 @@ let affected = host::execute_raw(
 )?;
 ```
 
+A plugin that lists items it found with `query_raw` must filter them before it
+shows a title, a link or a count: pass the ids to
+`host::visible_items(&ids, "view")`, which returns the ones the current viewer
+may open, in the order given (at most 1,000 ids per call; declare `item-api`).
+`trovato_series` and `trovato_book` are the examples.
+
 **On a site's own host, your statement is scoped to the site.** A hosted install
 serves many sites by host name. When a request arrives on a site's own host, the
 kernel parses each raw statement and adds the site's predicate to every table

@@ -72,10 +72,34 @@ pub fn tap_item_view(item: Item) -> String {
         }
     };
 
-    let siblings: Vec<SeriesSibling> = match serde_json::from_str(&siblings_json) {
+    let found: Vec<SeriesSibling> = match serde_json::from_str(&siblings_json) {
         Ok(s) => s,
         Err(_) => return String::new(),
     };
+
+    // The query over-approximates (it cannot see stage, group or access), so
+    // the viewer's own access decides which parts they may be shown, before
+    // anything is counted or linked.
+    let ids: Vec<String> = found.iter().map(|s| s.id.clone()).collect();
+    // The host call takes at most 1,000 ids, so a long series is asked in slices.
+    let mut visible: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for slice in ids.chunks(1_000) {
+        match host::visible_items(slice, "view") {
+            Ok(v) => visible.extend(v),
+            Err(code) => {
+                host::log(
+                    "warn",
+                    "trovato_series",
+                    &format!("Series access filter failed with code {code}"),
+                );
+                return String::new();
+            }
+        }
+    }
+    let siblings: Vec<SeriesSibling> = found
+        .into_iter()
+        .filter(|s| visible.contains(&s.id))
+        .collect();
 
     // Need at least 2 items to show series navigation
     if siblings.len() < 2 {

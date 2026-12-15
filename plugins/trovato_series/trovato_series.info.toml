@@ -17,7 +17,7 @@ weight = 0
 # the host interfaces named here (plus baseline WASI). Derived from the
 # compiled .wasm import section.
 [capabilities]
-host_interfaces = ["db", "logging"]
+host_interfaces = ["db", "item-api", "logging"]
 # Uses the raw-SQL host functions (query-raw/execute-raw). WASM-2 field
 # (declared now, enforced later); inert under WASM-1.
 raw_sql = true
