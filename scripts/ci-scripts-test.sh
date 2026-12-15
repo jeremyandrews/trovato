@@ -2319,7 +2319,13 @@ if [ "$(cat "$reply")" = FAIL ]; then
 fi
 jq -r "$filter" < "$reply"
 FAKE
-printf '#!/bin/sh\nexit 0\n' > "$WORK/wait/bin/sleep"
+# Returns at once; a wait that never ends fails after 300 polls instead.
+cat > "$WORK/wait/bin/sleep" <<'FAKE'
+#!/usr/bin/env bash
+n=$(($(cat "$WAIT_FAKE/sleep.calls" 2> /dev/null || echo 0) + 1))
+echo "$n" > "$WAIT_FAKE/sleep.calls"
+[ "$n" -le 300 ]
+FAKE
 chmod +x "$WORK/wait/bin/gh" "$WORK/wait/bin/sleep"
 
 NONE='{"total_count":0,"artifacts":[]}'
@@ -2331,6 +2337,7 @@ COUNTED='{"total_count":1,"artifacts":[]}'
 # Listed but not finished: expired is set and expires_at not yet.
 UNFINISHED='{"total_count":1,"artifacts":[{"id":5,"name":"prebuilt-tests","expired":true,"created_at":"2026-12-14T16:16:45Z","updated_at":"2026-12-14T16:16:45Z","expires_at":null}]}'
 RUNNING='{"jobs":[{"name":"Build tests","conclusion":null}]}'
+SUCCEEDED='{"jobs":[{"name":"Build tests","conclusion":"success"}]}'
 FAILED='{"jobs":[{"name":"Build tests","conclusion":"failure"}]}'
 
 # wait_scenario <name>: a fresh directory of replies; Build tests running.
@@ -2395,6 +2402,17 @@ echo "$FAILED" > "$WAIT_DIR/jobs"
 expect "wait: Build tests ending in failure fails the wait" 1 wait_prebuilt 7 1
 says "wait: and names Build tests' conclusion" "::error::Build tests ended failure in run 7"
 if [ "$(calls artifacts)" -le 3 ]; then pass "wait: at its first job list check"; else fail "wait: at its first job list check ($(calls artifacts) artifact polls)"; fi
+
+wait_scenario removed
+echo "$SUCCEEDED" > "$WAIT_DIR/jobs"
+expect "wait: Build tests succeeded and no artifact listed a check later fails" 1 wait_prebuilt 7 1
+says "wait: and says to re-run all jobs" "::error::Build tests succeeded in run 7 but its prebuilt-tests artifact is not listed a minute later"
+if [ "$(calls artifacts)" = 6 ]; then pass "wait: at its second job list check"; else fail "wait: at its second job list check ($(calls artifacts) artifact polls)"; fi
+
+wait_scenario listing-lags
+echo "$SUCCEEDED" > "$WAIT_DIR/jobs"
+echo "$READY" > "$WAIT_DIR/artifacts.4"
+expect "wait: Build tests succeeded and its artifact listed a poll later ends the wait" 0 wait_prebuilt 7 1
 
 wait_scenario sha-no-run
 echo '{"workflow_runs":[]}' > "$WAIT_DIR/runs"
