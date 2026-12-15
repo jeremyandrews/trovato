@@ -46,9 +46,9 @@ const FIXTURES: [&str; 2] = [PLUGIN_A, PLUGIN_B];
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
-/// Taken by every test for its whole length: they share the fixtures'
-/// catalogue rows.
-static PLUGIN_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Taken by every test for its whole length, in every process on the
+/// database: they share the fixtures' catalogue rows.
+static PLUGIN_TURN: common::SiteLock = common::SiteLock::new("plugin:test_route_share_a");
 
 /// A directory under the system temp directory, removed on drop.
 struct TempDir(PathBuf);
@@ -98,29 +98,38 @@ fn app() -> &'static TestApp {
                 let plugins = fixture_plugins("bg53-app");
                 let url = database_url();
                 common::ensure_database_migrated(&url).await;
-                let pool = sqlx::PgPool::connect(&url).await.expect("connect");
-                for plugin in FIXTURES {
-                    trovato_kernel::plugin::status::install_plugin(&pool, plugin, "1.0.0")
-                        .await
-                        .expect("enable the fixture");
-                }
-                let dir = plugins.0.clone();
-                // Built on its own task, so a build that panics is caught
-                // and the rows above are still removed.
-                let built = tokio::spawn(TestApp::with_config(move |config| {
-                    config.plugins_dirs = vec![dir];
-                    config.database_max_connections = 8;
-                    config.runtime.tenant_resolution = TenantResolution::Host;
-                    config.runtime.network_host = Some(NETWORK_HOST.to_string());
-                    config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
-                }))
-                .await;
-                sqlx::query("DELETE FROM plugin_status WHERE name = ANY($1)")
-                    .bind(FIXTURES)
-                    .execute(&pool)
-                    .await
-                    .expect("remove the fixture statuses");
-                pool.close().await;
+                // The rows below are the ones every test's turn owns: the
+                // build takes the same turn, across processes, so another
+                // process's build never removes them in the middle of a test.
+                // Every test builds the app before it takes its own turn.
+                let built = PLUGIN_TURN
+                    .hold_while(async {
+                        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+                        for plugin in FIXTURES {
+                            trovato_kernel::plugin::status::install_plugin(&pool, plugin, "1.0.0")
+                                .await
+                                .expect("enable the fixture");
+                        }
+                        let dir = plugins.0.clone();
+                        // Built on its own task, so a build that panics is caught
+                        // and the rows above are still removed.
+                        let built = tokio::spawn(TestApp::with_config(move |config| {
+                            config.plugins_dirs = vec![dir];
+                            config.database_max_connections = 8;
+                            config.runtime.tenant_resolution = TenantResolution::Host;
+                            config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                            config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                        }))
+                        .await;
+                        sqlx::query("DELETE FROM plugin_status WHERE name = ANY($1)")
+                            .bind(FIXTURES)
+                            .execute(&pool)
+                            .await
+                            .expect("remove the fixture statuses");
+                        pool.close().await;
+                        built
+                    })
+                    .await;
                 match built {
                     Ok(app) => app,
                     Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
@@ -384,7 +393,7 @@ async fn enabled_now(app: &TestApp, plugin: &str, tenant: Uuid) -> bool {
 fn each_site_is_served_by_the_plugin_it_runs() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        PLUGIN_TURN.hold().await;
         catalogue(app).await;
         let owner = account(app, "owner", false).await;
         let (one, _, host_one) = seed_site(app, "bg53-one", owner.id).await;
@@ -443,7 +452,7 @@ fn each_site_is_served_by_the_plugin_it_runs() {
 fn both_plugins_on_one_site_the_first_serves() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        PLUGIN_TURN.hold().await;
         catalogue(app).await;
         let owner = account(app, "owner", false).await;
         let (both, _, host_both) = seed_site(app, "bg53-both", owner.id).await;
@@ -479,7 +488,7 @@ fn both_plugins_on_one_site_the_first_serves() {
 fn concurrent_enables_of_one_shape_admit_one() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        PLUGIN_TURN.hold().await;
         catalogue(app).await;
         let owner = account(app, "owner", false).await;
         let (site, tenant, _) = seed_site(app, "bg53-race", owner.id).await;
@@ -528,7 +537,7 @@ fn concurrent_enables_of_one_shape_admit_one() {
 fn a_second_plugin_of_one_shape_on_a_site_is_refused() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        PLUGIN_TURN.hold().await;
         catalogue(app).await;
         let owner = account(app, "owner", false).await;
         let (one, tenant, _) = seed_site(app, "bg53-refuse", owner.id).await;
@@ -625,7 +634,7 @@ fn a_second_plugin_of_one_shape_on_a_site_is_refused() {
 fn a_plugin_route_on_a_kernel_path_is_skipped() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        PLUGIN_TURN.hold().await;
         catalogue(app).await;
 
         let (status, body) = get_on(app, NETWORK_HOST, "", "/user/login").await;

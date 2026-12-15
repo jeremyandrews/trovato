@@ -22,8 +22,8 @@ const DAY: i64 = 86_400;
 
 /// `enforce_retention` deletes every expired row in the shared database, so two
 /// tests that run it must not overlap: one would delete what the other is
-/// about to assert on.
-static ENFORCE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// about to assert on. Held in every process on the database.
+static ENFORCE: common::SiteLock = common::SiteLock::new("retention");
 
 async fn body_text(response: axum::response::Response) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
@@ -133,7 +133,7 @@ async fn exists(app: &TestApp, id: Uuid) -> bool {
 #[test]
 fn an_expired_item_is_deleted_with_its_alias_and_search_entry_and_others_stay() {
     run_test(async {
-        common::hold_until_cleanup(ENFORCE.lock().await);
+        ENFORCE.hold().await;
         let app = shared_app().await;
         let (author, _) = account(app, "retexpire").await;
         let now = chrono::Utc::now().timestamp();
@@ -215,7 +215,7 @@ fn an_expired_item_is_deleted_with_its_alias_and_search_entry_and_others_stay() 
 #[test]
 fn a_revision_past_its_window_goes_but_the_current_revision_never_does() {
     run_test(async {
-        common::hold_until_cleanup(ENFORCE.lock().await);
+        ENFORCE.hold().await;
         let app = shared_app().await;
         let (author, _) = account(app, "retrev").await;
         let now = chrono::Utc::now().timestamp();
@@ -687,7 +687,7 @@ fn the_ledger_prunes_after_its_window() {
 #[test]
 fn the_expiry_is_read_again_and_a_failed_id_is_left_out_of_the_next_batch() {
     run_test(async {
-        common::hold_until_cleanup(ENFORCE.lock().await);
+        ENFORCE.hold().await;
         let app = shared_app().await;
         let (author, _) = account(app, "retrecheck").await;
         let now = chrono::Utc::now().timestamp();

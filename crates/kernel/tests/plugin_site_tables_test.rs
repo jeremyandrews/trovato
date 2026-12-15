@@ -73,8 +73,11 @@ fn host_app() -> &'static TestApp {
 }
 
 /// Serializes the tests that write or move network rows of `bg54_note`: the
-/// backfill moves every network row, so another test's must not be there.
-static NETWORK_ROWS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// backfill moves every network row, so another test's must not be there,
+/// in this process or another on the database. The `trovato_book` backfill
+/// test also replaces the book's site policy, so the book's outline test
+/// holds it shared.
+static NETWORK_ROWS: common::SiteLock = common::SiteLock::new("plugin:test_site_tables");
 
 fn plugin_dir(plugin: &str) -> PathBuf {
     common::project_root().join("plugins").join(plugin)
@@ -1089,7 +1092,15 @@ async fn book_rows(app: &TestApp, book: Uuid) -> Vec<(Uuid, Option<Uuid>, Uuid)>
 #[test]
 fn books_outline_write_works_on_a_site_host_and_touches_only_that_site() {
     run_test(async {
+        // The book must run on its sites: the backfill test assigns it to one
+        // site of its own under this lock, in any process on the database.
+        NETWORK_ROWS.hold_shared().await;
         let app = host_app();
+        // Another process's change reaches this one's snapshot on a cache
+        // generation bump, a moment later; read what is stored now.
+        trovato_kernel::plugin::site_plugins::reload(&app.db)
+            .await
+            .expect("reload the site plugins");
         let (a, b, author) = two_sites(app).await;
         let root = item_on(app, a.id, "bg54a book root", author).await;
         let child = item_on(app, a.id, "bg54a book page", author).await;
@@ -1148,7 +1159,7 @@ fn books_outline_write_works_on_a_site_host_and_touches_only_that_site() {
 fn on_a_single_site_every_call_behaves_as_before() {
     run_test(async {
         let app = host_app();
-        let _turn = NETWORK_ROWS.lock().await;
+        NETWORK_ROWS.hold().await;
         let run = run_marker(app);
         let site = Calls {
             app,
@@ -1330,8 +1341,7 @@ async fn set_policy_of(app: &TestApp, plugin: &str, policy: &str, sites: &[Uuid]
 fn the_backfill_moves_only_network_rows_onto_the_one_assigned_site() {
     run_test(async {
         let app = host_app();
-        let turn = NETWORK_ROWS.lock().await;
-        common::hold_until_cleanup(turn);
+        NETWORK_ROWS.hold().await;
         let (a, b, _) = two_sites(app).await;
         let run = run_marker(app);
         for sql in [
@@ -1557,8 +1567,7 @@ fn a_query_over_a_declared_table_lists_only_the_sites_rows_on_its_host() {
     run_test(async {
         let app = host_app();
         // The backfill moves the network's rows; this one is counted below.
-        let turn = NETWORK_ROWS.lock().await;
-        common::hold_until_cleanup(turn);
+        NETWORK_ROWS.hold().await;
         let (a, b, _) = two_sites(app).await;
         let run = run_marker(app);
         for (slug, tenant) in [("net", DEFAULT_TENANT_ID), ("a", a.id), ("b", b.id)] {
@@ -1722,8 +1731,7 @@ fn a_unique_key_that_only_includes_tenant_id_is_widened() {
 fn the_backfill_counts_only_rows_that_land_on_the_site() {
     run_test(async {
         let app = host_app();
-        let turn = NETWORK_ROWS.lock().await;
-        common::hold_until_cleanup(turn);
+        NETWORK_ROWS.hold().await;
         let (a, _, author) = two_sites(app).await;
         let title = format!("bg54a network page {}", Uuid::now_v7().simple());
         let item = item_on(app, DEFAULT_TENANT_ID, &title, author).await;

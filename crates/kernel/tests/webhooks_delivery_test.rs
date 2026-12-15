@@ -24,7 +24,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri};
-use common::{TestApp, defer_cleanup, hold_until_cleanup, run_test};
+use common::{TestApp, defer_cleanup, run_test};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -108,8 +108,9 @@ struct Fixture {
 
 static FIXTURE: OnceLock<Fixture> = OnceLock::new();
 
-/// One turn at the plugin's queue and the receiver.
-static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// One turn at the plugin's queue and the receiver, in every process on the
+/// database.
+static TURN: common::SiteLock = common::SiteLock::new("plugin:trovato_webhooks");
 
 fn fixture() -> &'static Fixture {
     FIXTURE.get_or_init(|| {
@@ -168,7 +169,7 @@ async fn build_app() -> TestApp {
 async fn turn() -> &'static Fixture {
     let fixture = fixture();
     common::ensure_plugin_tables(&fixture.app, PLUGIN);
-    hold_until_cleanup(TURN.lock().await);
+    TURN.hold().await;
     clean_queue(&fixture.app.db).await;
     defer_cleanup({
         let pool = fixture.app.db.clone();

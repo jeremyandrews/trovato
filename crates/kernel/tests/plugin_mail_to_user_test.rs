@@ -36,14 +36,20 @@ struct Fixture {
 static CAPABLE: OnceLock<Fixture> = OnceLock::new();
 static WITHOUT_CAPABILITY: OnceLock<Fixture> = OnceLock::new();
 
-/// Serializes the tests that spend or reset the shared mail buckets.
 /// Held while a fixture app is built, which reads the plugin's status from the
 /// database: the last test, which leaves the plugin disabled, takes it too, so it
-/// cannot disable the plugin between a build's install and its load.
+/// cannot disable the plugin between a build's install and its load. The
+/// in-process half; [`BUILD_TURN`] is the half other processes wait on.
 static BUILD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-static BUCKET_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+/// The advisory lock name for the fixture's `plugin_status` row, held with
+/// [`BUILD_LOCK`].
+static BUILD_TURN: common::SiteLock = common::SiteLock::new("plugin:test_members:status");
+
+/// Serializes the tests that spend or reset the shared mail buckets, in every
+/// process on the database; `plugin_mail_to_address_test` spends the same
+/// plugin's buckets and takes it too.
+static BUCKET_LOCK: common::SiteLock = common::SiteLock::new("plugin:test_members");
 
 async fn install_fixture() {
     trovato_test_utils::env::load_dotenv();
@@ -65,23 +71,27 @@ fn build(extra_dir: Option<std::path::PathBuf>) -> Fixture {
     std::thread::spawn(move || {
         handle.block_on(async move {
             let _building = BUILD_LOCK.lock().await;
-            install_fixture().await;
-            let sink = SmtpSink::start().await;
-            let port = sink.port;
-            let app = TestApp::with_config(move |config| {
-                if std::env::var_os("PLUGINS_DIR").is_none() {
-                    config.plugins_dirs = vec![common::project_root().join("plugins")];
-                }
-                if let Some(dir) = extra_dir {
-                    config.plugins_dirs.push(dir);
-                }
-                config.smtp_host = Some("127.0.0.1".to_string());
-                config.smtp_port = port;
-                config.smtp_encryption = "none".to_string();
-                config.smtp_from_email = SITE_FROM.to_string();
-            })
-            .await;
-            Fixture { sink, app }
+            BUILD_TURN
+                .hold_while(async move {
+                    install_fixture().await;
+                    let sink = SmtpSink::start().await;
+                    let port = sink.port;
+                    let app = TestApp::with_config(move |config| {
+                        if std::env::var_os("PLUGINS_DIR").is_none() {
+                            config.plugins_dirs = vec![common::project_root().join("plugins")];
+                        }
+                        if let Some(dir) = extra_dir {
+                            config.plugins_dirs.push(dir);
+                        }
+                        config.smtp_host = Some("127.0.0.1".to_string());
+                        config.smtp_port = port;
+                        config.smtp_encryption = "none".to_string();
+                        config.smtp_from_email = SITE_FROM.to_string();
+                    })
+                    .await;
+                    Fixture { sink, app }
+                })
+                .await
         })
     })
     .join()
@@ -251,7 +261,7 @@ fn a_member_is_mailed_with_an_unsubscribe_link_and_headers() {
     common::run_test(async {
         let fixture = capable();
         let app = &fixture.app;
-        common::hold_until_cleanup(BUCKET_LOCK.lock().await);
+        BUCKET_LOCK.hold().await;
         let (user, address) = member(app, "bl94-send").await;
         reset_buckets(app, user).await;
         let subject = subject("MemberNotice");
@@ -301,7 +311,7 @@ fn without_the_capability_the_send_is_denied() {
         // Held although this test queues nothing: its call still drains what
         // this plugin queued, and must not send another test's row to this
         // fixture's sink.
-        common::hold_until_cleanup(BUCKET_LOCK.lock().await);
+        BUCKET_LOCK.hold().await;
         let (user, _) = member(app, "bl94-denied").await;
         let subject = subject("Denied");
 
@@ -319,7 +329,7 @@ fn an_unknown_blocked_or_addressless_user_is_unavailable() {
     common::run_test(async {
         let fixture = capable();
         let app = &fixture.app;
-        common::hold_until_cleanup(BUCKET_LOCK.lock().await);
+        BUCKET_LOCK.hold().await;
         let (blocked, _) = member(app, "bl94-blocked").await;
         sqlx::query("UPDATE users SET status = 0 WHERE id = $1")
             .bind(blocked)
@@ -361,7 +371,7 @@ fn a_malformed_message_is_refused_as_send_to_site_contacts_refuses_it() {
     common::run_test(async {
         let fixture = capable();
         let app = &fixture.app;
-        common::hold_until_cleanup(BUCKET_LOCK.lock().await);
+        BUCKET_LOCK.hold().await;
         let (user, _) = member(app, "bl94-invalid").await;
         reset_buckets(app, user).await;
 
@@ -413,7 +423,7 @@ fn the_per_recipient_and_per_plugin_buckets_refuse_past_their_limits() {
     common::run_test(async {
         let fixture = capable();
         let app = &fixture.app;
-        common::hold_until_cleanup(BUCKET_LOCK.lock().await);
+        BUCKET_LOCK.hold().await;
         let limiter = app.state.rate_limiter();
         let (user, _) = member(app, "bl94-bucket").await;
         reset_buckets(app, user).await;
@@ -459,7 +469,7 @@ fn the_unsubscribe_link_confirms_on_get_and_opts_out_on_post() {
     common::run_test(async {
         let fixture = capable();
         let app = &fixture.app;
-        common::hold_until_cleanup(BUCKET_LOCK.lock().await);
+        BUCKET_LOCK.hold().await;
         let (user, _) = member(app, "bl94-unsub").await;
         reset_buckets(app, user).await;
         let first = subject("BeforeOptOut");
@@ -562,7 +572,7 @@ fn the_profile_page_lists_opt_outs_and_resubscribes() {
     common::run_test(async {
         let fixture = capable();
         let app = &fixture.app;
-        common::hold_until_cleanup(BUCKET_LOCK.lock().await);
+        BUCKET_LOCK.hold().await;
         let name = common::username("bl94-profile");
         let mail = format!("{name}@member.bl94.example.test");
         let cookies = app
@@ -658,7 +668,7 @@ fn deleting_the_user_deletes_their_rows() {
     common::run_test(async {
         let fixture = capable();
         let app = &fixture.app;
-        common::hold_until_cleanup(BUCKET_LOCK.lock().await);
+        BUCKET_LOCK.hold().await;
         let (user, _) = member(app, "bl94-delete").await;
         reset_buckets(app, user).await;
         let (json, _) = mail_user(app, &user.to_string(), &subject("Delete"), "body").await;
@@ -690,10 +700,14 @@ fn zz_leaves_the_fixture_plugin_disabled() {
     common::run_test(async {
         let app = &capable().app;
         let _building = BUILD_LOCK.lock().await;
-        sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
-            .bind(PLUGIN)
-            .execute(&app.db)
-            .await
-            .ok();
+        BUILD_TURN
+            .hold_while(async {
+                sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
+                    .bind(PLUGIN)
+                    .execute(&app.db)
+                    .await
+                    .ok();
+            })
+            .await;
     });
 }

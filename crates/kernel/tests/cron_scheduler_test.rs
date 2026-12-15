@@ -20,12 +20,13 @@
 //! The scheduler's own runs are counted by
 //! `CronService::scheduled_runs_completed`, which a foreign run can delay but
 //! never inflate. The tests in this file share the `cron_interval_secs` row,
-//! so they run one at a time: a mutex under libtest, the `cron-scheduler`
-//! test group in `.config/nextest.toml` under nextest.
+//! so they run one at a time: a [`common::SiteLock`] under libtest, across
+//! processes too, and the `cron-scheduler` test group in
+//! `.config/nextest.toml` under nextest.
 
 mod common;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -39,12 +40,15 @@ use trovato_kernel::models::SiteConfig;
 /// Mirrors the private `CRON_LOCK_KEY` in `crates/kernel/src/cron/mod.rs`.
 const CRON_LOCK_KEY: &str = "cron:lock";
 
-/// One test at a time under libtest: they share one `site_config` row.
-static SERIAL: Mutex<()> = Mutex::new(());
+/// One test at a time, in every process on the database: they share one
+/// `site_config` row, and `cron_stuck_task_test` deletes the cron lock.
+static SERIAL: common::SiteLock = common::SiteLock::new("cron");
 
 fn serial<F: std::future::Future<Output = ()> + Send>(body: F) {
-    let _guard = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    common::run_test(body);
+    common::run_test(async {
+        SERIAL.hold().await;
+        body.await;
+    });
 }
 
 async fn redis_conn() -> redis::aio::MultiplexedConnection {

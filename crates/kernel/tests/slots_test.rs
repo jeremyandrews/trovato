@@ -18,13 +18,14 @@ use trovato_kernel::state::AppState;
 
 const POSTMARK: &str = "trovato_mail_postmark";
 
-/// Tests that flip the plugin's stored status take turns.
-static STATUS_TURN: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
-    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
+/// Tests that flip the plugin's stored status take turns, in every process on
+/// the database; `mail_slot_test`, which sets the plugin's settings, takes the
+/// same turn.
+static STATUS_TURN: common::SiteLock = common::SiteLock::new("plugin:trovato_mail_postmark");
 
 /// Take the turn, and keep it until this test's cleanups have run.
 async fn take_turn() {
-    common::hold_until_cleanup(STATUS_TURN.clone().lock_owned().await);
+    STATUS_TURN.hold().await;
 }
 
 fn choice(value: &'static str) -> SlotChoices {

@@ -126,11 +126,38 @@ impl SiteLock {
         self.take(guard, Held::Shared).await;
     }
 
+    /// Hold the lock alone while `body` runs, and release it when `body`
+    /// returns: for code that is not a [`crate::run_test`] body, whose
+    /// cleanups never run (a test on a runtime of its own, a thread that
+    /// builds an app). Inside a test that already holds the lock alone, just
+    /// runs `body`.
+    ///
+    /// # Panics
+    ///
+    /// As [`SiteLock::hold`].
+    pub async fn hold_while<T>(&'static self, body: impl std::future::Future<Output = T>) -> T {
+        match self.held() {
+            Some(Held::Exclusive) => return body.await,
+            Some(Held::Shared) => panic!(
+                "SiteLock {:?}: this test holds it shared and asked for it alone; take it alone first",
+                self.name
+            ),
+            None => {}
+        }
+        let guard = self.local.write().await;
+        let conn = self.acquire(Held::Exclusive).await;
+        let out = body.await;
+        release(self.name, Held::Exclusive, conn).await;
+        drop(guard);
+        out
+    }
+
     fn held(&self) -> Option<Held> {
         HELD.with(|held| held.borrow().get(self.name).copied())
     }
 
-    async fn take(&'static self, guard: LocalGuard, how: Held) {
+    /// Connect and take the advisory lock, waiting on an idle connection.
+    async fn acquire(&self, how: Held) -> PgConnection {
         let url = trovato_test_utils::env::database_url();
         // Migrate before taking or waiting: the first process on a fresh
         // database migrates while the second may already wait here.
@@ -159,19 +186,29 @@ impl SiteLock {
             }
             tokio::time::sleep(ASK_AGAIN_AFTER).await;
         }
+        conn
+    }
+
+    async fn take(&'static self, guard: LocalGuard, how: Held) {
+        let conn = self.acquire(how).await;
         HELD.with(|held| held.borrow_mut().insert(self.name, how));
         let name = self.name;
         crate::defer_cleanup(move || async move {
-            // Closing the session would release the lock too; unlocking first
-            // hands it on without waiting for the server to see the close.
-            let unlock = match how {
-                Held::Exclusive => "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
-                Held::Shared => "SELECT pg_advisory_unlock_shared(hashtextextended($1, 0))",
-            };
-            let _ = sqlx::query(unlock).bind(name).execute(&mut conn).await;
-            let _ = conn.close().await;
+            release(name, how, conn).await;
             HELD.with(|held| held.borrow_mut().remove(name));
             drop(guard);
         });
     }
+}
+
+/// Give the advisory lock back and close its connection. Closing the session
+/// would release the lock too; unlocking first hands it on without waiting
+/// for the server to see the close.
+async fn release(name: &'static str, how: Held, mut conn: PgConnection) {
+    let unlock = match how {
+        Held::Exclusive => "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
+        Held::Shared => "SELECT pg_advisory_unlock_shared(hashtextextended($1, 0))",
+    };
+    let _ = sqlx::query(unlock).bind(name).execute(&mut conn).await;
+    let _ = conn.close().await;
 }
