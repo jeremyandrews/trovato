@@ -231,7 +231,7 @@ documentation or the default theme uses.
 | Claro (an admin theme) | `header`, `pre_content`, `breadcrumb`, `highlighted`, `help`, `content`, `page_top`, `page_bottom`, `sidebar_first` | `breadcrumb`; `pre_content` is `content_top`; `highlighted` and `help` are the page's status messages, which Trovato draws from `messages`, not from a region |
 | WordPress block themes | Template parts `header` and `footer`; a theme may add its own parts; classic themes register widget areas (a `sidebar`, `footer-1` to `footer-4`) | `header`, `footer`, a sidebar, footer rows |
 | Ghost | No regions; fixed header and footer navigation, an announcement bar, a secondary navigation | `top_bar` (the announcement bar) |
-| Squarespace 7.1 | Announcement bar, header, footer, a blog sidebar, a footer with several blocks | `top_bar`, `header`, `footer`, a sidebar |
+| Squarespace 7.1 | Announcement bar, header, footer, a sidebar for posts, a footer with several blocks | `top_bar`, `header`, `footer`, a sidebar |
 
 Every system has a header, a footer and one sidebar; the ones with a front
 page feature have a `hero`; other systems let a theme add more.
