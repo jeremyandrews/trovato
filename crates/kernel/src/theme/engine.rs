@@ -1164,22 +1164,34 @@ impl ThemeEngine {
         );
     }
 
-    /// Register `site_stylesheet()` on `tera`: the URL of the per site sheet
-    /// of the site the current render is for (`/_theme/{sha256}.css`, themes
-    /// part (c)), read from the theme map, so no row is read. Empty outside
-    /// a site's render scope (a render with no site, an `/admin` page),
-    /// which links no per site sheet.
+    /// Register `site_stylesheet()` and `theme_body_classes()` on `tera`,
+    /// each read from the theme map for the site the current render is for,
+    /// so no row is read, and empty outside a site's render scope (a render
+    /// with no site, an `/admin` page). `site_stylesheet()`: the URL of the
+    /// site's sheet (`/_theme/{sha256}.css`, themes part (c)).
+    /// `theme_body_classes()`: the classes of its structural options
+    /// ([`super::settings::ThemeSettings::body_classes`]).
     fn register_site_stylesheet(tera: &mut Tera, map: SharedMap) {
+        fn site_value(
+            map: &SharedMap,
+            value: fn(&super::choice::SiteTheme) -> String,
+        ) -> tera::Result<tera::Value> {
+            Ok(tera::Value::String(match current_render_scope() {
+                Some(scope) if !scope.admin => value(read_map(map).site(scope.tenant)),
+                _ => String::new(),
+            }))
+        }
+        let sheet_map = map.clone();
         tera.register_function(
             "site_stylesheet",
             move |_: &std::collections::HashMap<String, tera::Value>| {
-                let url = match current_render_scope() {
-                    Some(scope) if !scope.admin => {
-                        site_sheet_url(read_map(&map).site(scope.tenant))
-                    }
-                    _ => String::new(),
-                };
-                Ok(tera::Value::String(url))
+                site_value(&sheet_map, site_sheet_url)
+            },
+        );
+        tera.register_function(
+            "theme_body_classes",
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                site_value(&map, |entry| entry.body_class.clone())
             },
         );
     }
@@ -1618,6 +1630,16 @@ impl ThemeEngine {
                 self.theme_defaults(&admin)
             }
             Some(scope) => self.map().site(scope.tenant).settings.clone(),
+        }
+    }
+
+    /// How many promoted items the default front page lists for this
+    /// request: the site's theme decides ([`super::choice::SiteTheme`]),
+    /// from the map, with no query; the kernel's ten outside a site.
+    pub fn current_front_page_listing(&self) -> i64 {
+        match current_render_scope() {
+            Some(scope) if !scope.admin => self.map().site(scope.tenant).front_page_listing,
+            _ => super::settings::DEFAULT_FRONT_PAGE_LISTING,
         }
     }
 

@@ -8,8 +8,8 @@
 //! is: entries in order, a later entry's theme replacing an earlier one of the
 //! same name. A theme directory holds
 //!
-//! - `theme.toml`: `name`, `description`, and optionally `screenshot`, a file
-//!   in the theme directory;
+//! - `theme.toml`: `name`, `description`, and optionally `screenshot` and
+//!   `screenshot_dark`, files in the theme directory;
 //! - `templates/`: templates laid over the stock theme's, so a template the
 //!   theme does not provide falls back to the stock one;
 //! - `static/`: files served at `/static/themes/<machine name>/…`.
@@ -58,6 +58,8 @@ pub struct ThemeInfo {
     pub description: String,
     /// The screenshot's file name within the theme directory, if it has one.
     pub screenshot: Option<String>,
+    /// The dark mode screenshot's file name, the same way (`screenshot_dark`).
+    pub screenshot_dark: Option<String>,
     /// The theme directory; `None` for the stock theme.
     #[serde(skip)]
     pub dir: Option<PathBuf>,
@@ -93,6 +95,7 @@ impl ThemeInfo {
                           back to for a template it does not provide."
                 .to_string(),
             screenshot: None,
+            screenshot_dark: None,
             dir: None,
             for_line: String::new(),
             base: STOCK.to_string(),
@@ -142,11 +145,17 @@ impl ThemeInfo {
     /// The screenshot's path on disk, if it has one that stays inside the
     /// theme directory.
     pub fn screenshot_path(&self) -> Option<PathBuf> {
+        self.theme_file(self.screenshot.as_deref())
+    }
+
+    /// The dark mode screenshot's path, as [`Self::screenshot_path`].
+    pub fn screenshot_dark_path(&self) -> Option<PathBuf> {
+        self.theme_file(self.screenshot_dark.as_deref())
+    }
+
+    fn theme_file(&self, file: Option<&str>) -> Option<PathBuf> {
         let dir = self.dir.as_ref()?;
-        let file = self.screenshot.as_ref()?;
-        if !is_safe_relative(file) {
-            return None;
-        }
+        let file = file.filter(|f| is_safe_relative(f))?;
         Some(dir.join(file))
     }
 }
@@ -162,6 +171,8 @@ struct Manifest {
     description: String,
     #[serde(default)]
     screenshot: Option<String>,
+    #[serde(default)]
+    screenshot_dark: Option<String>,
     #[serde(default, rename = "for")]
     for_line: String,
     #[serde(default)]
@@ -174,6 +185,8 @@ struct Manifest {
     font_budget_reason: String,
     #[serde(default)]
     font_code: Option<super::settings::FontId>,
+    #[serde(default)]
+    titles_per_page: Option<u32>,
     #[serde(default)]
     options: super::settings::ManifestOptions,
     #[serde(default)]
@@ -200,6 +213,7 @@ impl Manifest {
             font_budget_kb: self.font_budget_kb,
             font_budget_reason: self.font_budget_reason.clone(),
             font_code: self.font_code,
+            titles_per_page: self.titles_per_page,
             tokens: self.tokens.clone(),
         })
     }
@@ -285,6 +299,10 @@ pub fn discover_with_refusals(
                 },
                 description: manifest.description.clone(),
                 screenshot: manifest.screenshot.clone().filter(|s| is_safe_relative(s)),
+                screenshot_dark: manifest
+                    .screenshot_dark
+                    .clone()
+                    .filter(|s| is_safe_relative(s)),
                 dir: Some(dir),
                 for_line: manifest.for_line.clone(),
                 base: manifest.base.clone().unwrap_or_else(|| STOCK.to_string()),
@@ -791,5 +809,54 @@ post_list = "cards"
         assert!(!is_safe_relative("../x"));
         assert!(!is_safe_relative("/etc/passwd"));
         assert!(!is_safe_relative("a/../../b"));
+    }
+
+    /// Every theme under `themes/` loads: discovery refuses a palette that
+    /// breaks a part (d) rule, so none refused means every palette passes.
+    /// Each font it offers fits its budget as the body face, and each
+    /// screenshot it names is there.
+    #[test]
+    fn the_shipped_themes_load_whole() {
+        use crate::theme::settings::{FontId, font_kb};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes");
+        let (themes, refused) = discover_with_refusals(&[root]);
+        assert!(refused.is_empty(), "{refused:?}");
+        let foglio = themes
+            .iter()
+            .find(|t| t.machine_name == "foglio")
+            .expect("themes/foglio");
+        let palettes: Vec<&str> = foglio
+            .schema
+            .palettes
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(palettes, ["bianco", "seppia", "inchiostro"]);
+        assert_eq!(foglio.schema.titles_per_page, Some(30));
+        let d = &foglio.schema.defaults;
+        assert_eq!(
+            font_kb(d.font_heading, d.font_body, None),
+            0,
+            "Foglio loads no web font by default"
+        );
+
+        for theme in &themes[1..] {
+            let schema = &theme.schema;
+            for &font in &schema.options.fonts {
+                let kb = font_kb(FontId::SystemSans, font, schema.font_code);
+                assert!(
+                    kb <= schema.font_budget_kb,
+                    "{}: {} as the body face loads {kb} KB, over {}",
+                    theme.machine_name,
+                    font.as_str(),
+                    schema.font_budget_kb
+                );
+            }
+            for shot in [theme.screenshot_path(), theme.screenshot_dark_path()] {
+                let shot =
+                    shot.unwrap_or_else(|| panic!("{} names both screenshots", theme.machine_name));
+                assert!(shot.is_file(), "{}", shot.display());
+            }
+        }
     }
 }

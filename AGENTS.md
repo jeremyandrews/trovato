@@ -139,6 +139,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `trovato serve`
   - `trovato site`: `create`, `disable`, `domain`, `enable`, `member`, `plugin`, `role`
   - `trovato stage`: `discard`, `list`, `publish`, `publishes`, `review`
+  - `trovato theme`: `set`
   - `trovato user`: `create`, `replay-erasures`, `reset-password`, `role-add`, `role-remove`, `roles`
 - Host interfaces a manifest may list in `host_interfaces`, with their functions, from `crates/wit/kernel.wit`:
   - `ai-api`: `ai-request`

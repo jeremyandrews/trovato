@@ -74,6 +74,13 @@ fn app() -> &'static TestApp {
 /// generation bump land while the lock is still held.
 async fn take_turn(app: &'static TestApp) {
     common::hold_until_cleanup(THEMES.lock().await);
+    // The theme keys are shared with the other theme test binary and with a
+    // second copy of this one (the flake gate runs two at once).
+    common::hold_across_processes(&app.db, "theme_test:site_config_theme_keys").await;
+    // The last holder may have been another process, whose cleanup deletes
+    // rows without telling this one: start from what is stored, not from a
+    // map this process rebuilt while that turn ran.
+    registry::load_active(&app.db, app.state.theme()).await;
     defer_cleanup(move || async move {
         let _ = sqlx::query(
             "DELETE FROM site_config WHERE (tenant_id = $1 AND (key = ANY($2) \
@@ -949,4 +956,71 @@ fn the_theme_prefix_is_reserved() {
     assert!(is_reserved_path("/_theme"));
     assert!(is_reserved_path(&format!("/_theme/{}.css", "a".repeat(64))));
     assert!(!is_reserved_path("/_themes"));
+}
+
+/// `trovato theme set` refuses what a save refuses, in the save's own words,
+/// and then stores nothing; what it sets, the site's pages draw, with the
+/// theme's structural options as classes on `<body>`.
+#[test]
+fn the_theme_command_refuses_and_sets_as_a_save_does() {
+    use serde_json::json;
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let engine = app.state.theme();
+        let (host, site) = seed_site(app, "bg27fb-cmd").await;
+        let set = |theme: &'static str, settings: Option<serde_json::Value>| {
+            choice::set_for_host(&app.db, engine, &host, theme, settings)
+        };
+        choice::write(
+            &app.db,
+            engine,
+            DEFAULT_TENANT_ID,
+            Writer::NetworkAdmin,
+            "themes_offered",
+            json!(["mast"]),
+        )
+        .await
+        .unwrap();
+
+        let invalid = json!({ "post_list": "titles" });
+        let cases = [
+            ("keel", None, "theme_default", json!("keel")),
+            (
+                "mast",
+                Some(invalid.clone()),
+                "theme_settings.mast",
+                invalid,
+            ),
+        ];
+        for (theme, settings, key, value) in cases {
+            let saved = choice::write(&app.db, engine, site, Writer::NetworkAdmin, key, value)
+                .await
+                .unwrap_err();
+            let refused = set(theme, settings).await.unwrap_err();
+            assert!(matches!(refused, WriteError::Refused(_)), "{refused}");
+            assert_eq!(refused.to_string(), saved.to_string());
+        }
+        assert_eq!(engine.site_theme(site).theme, "stock", "nothing stored");
+        let e = choice::set_for_host(&app.db, engine, "nowhere.invalid", "mast", None)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("nowhere.invalid"), "{e}");
+
+        assert_eq!(
+            set("mast", Some(json!({ "post_list": "full" })))
+                .await
+                .unwrap(),
+            site
+        );
+        assert_eq!(engine.site_theme(site).theme, "mast");
+        let page = get(app, &host, "/user/login", None).await;
+        assert!(
+            page.body.contains("<body class=\"theme-list--full\">"),
+            "{}",
+            page.body
+        );
+        let stock = get(app, NETWORK_HOST, "/user/login", None).await;
+        assert!(stock.body.contains("<body>\n"), "stock: {}", stock.body);
+    });
 }

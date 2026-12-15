@@ -7,7 +7,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { createHash } from 'node:crypto';
 
 const port = process.env.DEMO_PORT || '3000';
-const url = (site, path = '/') => `http://${blog}.demo.test:${port}${path}`;
+const url = (site, path = '/') => `http://${site}.demo.test:${port}${path}`;
 
 // The demo's ids: the first 16 bytes of SHA-256 over the row's key
 // (crates/kernel/src/generate/demo.rs).
