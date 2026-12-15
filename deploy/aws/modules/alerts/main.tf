@@ -130,7 +130,7 @@ locals {
         scope       = "any"
         all_events  = true
         kind        = "signin"
-        description = "The root user signed in to the console"
+        description = "A root user sign-in attempt to the console (success or failure)"
         pattern = jsonencode({
           detail-type = ["AWS Console Sign In via CloudTrail"]
           detail      = { userIdentity = { type = ["Root"] } }
@@ -163,7 +163,7 @@ locals {
       smtp-key-used-on-an-api = {
         scope       = "any"
         all_events  = true
-        kind        = "api"
+        kind        = "smtp"
         description = "The SES SMTP user's key was used against an AWS API"
         pattern = jsonencode({
           detail-type = ["AWS API Call via CloudTrail", "AWS Console Sign In via CloudTrail"]
@@ -294,13 +294,38 @@ locals {
         local.cloudtrail_link,
       ]
     }
+    # The SMTP user's rule sees API calls and console sign-ins; a path an event
+    # does not carry is empty, so one template reads both.
+    smtp = {
+      paths = merge(local.cloudtrail_paths, {
+        read_only = "$.detail.readOnly"
+        result    = "$.detail.responseElements.ConsoleLogin"
+        mfa       = "$.detail.userIdentity.sessionContext.attributes.mfaAuthenticated"
+        mfa_login = "$.detail.additionalEventData.MFAUsed"
+      })
+      lines = [
+        "<event_source> <event_name> by <identity_type> <who> in <account>, <region>.",
+        "rule: @RULE@",
+        "account: <account>",
+        "region: <region>",
+        "who: <who>",
+        "event: <event_source> <event_name>",
+        "read only: <read_only>",
+        "sign-in result: <result>",
+        "source IP: <source_ip>",
+        "MFA: <mfa><mfa_login>",
+        "time (UTC): <time>",
+        "event id: <event_id>",
+        local.cloudtrail_link,
+      ]
+    }
     signin = {
       paths = merge(local.cloudtrail_paths, {
         result = "$.detail.responseElements.ConsoleLogin"
         mfa    = "$.detail.additionalEventData.MFAUsed"
       })
       lines = [
-        "Root user sign-in to the Trovato console, account <account>.",
+        "Root user sign-in attempt to the Trovato console, result <result>, account <account>.",
         "rule: @RULE@",
         "result: <result>",
         "account: <account>",

@@ -202,12 +202,13 @@ trail keeps every call. (Before, every call root made was a page, and the
 console's own background reads made about thirty in a minute.)
 
 Every alert, page and morning, is plain text: one sentence first, then
-labelled lines, then a link to the full event in CloudTrail event history,
+labelled lines, then a link to the full event (CloudTrail event history, or
+the finding in GuardDuty),
 never the event's JSON. A root sign-in arrives as:
 
 ```text
-Root user sign-in to the Trovato console, account 953326304502.
-rule: The root user signed in to the console
+Root user sign-in attempt to the Trovato console, result Success, account 953326304502.
+rule: A root user sign-in attempt to the console (success or failure)
 result: Success
 account: 953326304502
 region: us-east-1
@@ -226,7 +227,8 @@ mails every such alert from SNS with the subject "AWS Notification Message";
 
 This change reaches an account only with a `tofu apply` in every env that uses
 the alerts module: management first, then log-archive, then each install and
-scratch (the commands are in the steps above).
+scratch (the `tofu apply` commands: management above, log-archive and the
+installs in the steps below).
 
 ### Step 5. Admin sessions, the state grant, and no more bootstrap user
 

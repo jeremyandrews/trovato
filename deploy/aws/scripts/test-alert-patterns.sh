@@ -62,15 +62,15 @@ TF
 cp "$ROOT/deploy/aws/envs/management/.terraform.lock.hcl" "$WORK/root/"
 "$TOFU" -chdir="$WORK/root" init -backend=false -input=false -lockfile=readonly >/dev/null
 "$TOFU" -chdir="$WORK/root" plan -input=false -out="$WORK/plan" >/dev/null
-"$TOFU" -chdir="$WORK/root" show -json "$WORK/plan" |
-    jq '[.resource_changes[] | select(.type == "aws_cloudwatch_event_rule")
-         | {key: .change.after.name, value: (.change.after.event_pattern | fromjson)}] | from_entries' >"$WORK/rules.json"
-"$TOFU" -chdir="$WORK/root" show -json "$WORK/plan" |
-    jq '[.resource_changes[] | select(.type == "aws_cloudwatch_event_rule")
-         | {key: .change.after.name, value: .change.after.state}] | from_entries' >"$WORK/states.json"
-"$TOFU" -chdir="$WORK/root" show -json "$WORK/plan" |
-    jq '[.resource_changes[] | select(.type == "aws_cloudwatch_event_target")
-         | {key: .change.after.rule, value: (.change.after.input_transformer[0] // null)}] | from_entries' >"$WORK/targets.json"
+"$TOFU" -chdir="$WORK/root" show -json "$WORK/plan" >"$WORK/plan.json"
+jq '[.resource_changes[] | select(.type == "aws_cloudwatch_event_rule")
+     | {key: .change.after.name, value: (.change.after.event_pattern | fromjson)}] | from_entries' "$WORK/plan.json" >"$WORK/rules.json"
+jq '[.resource_changes[] | select(.type == "aws_cloudwatch_event_rule")
+     | {key: .change.after.name, value: .change.after.state}] | from_entries' "$WORK/plan.json" >"$WORK/states.json"
+jq '[.resource_changes[] | select(.type == "aws_cloudwatch_event_rule")
+     | {key: .change.after.name, value: .change.after.description}] | from_entries' "$WORK/plan.json" >"$WORK/descriptions.json"
+jq '[.resource_changes[] | select(.type == "aws_cloudwatch_event_target")
+     | {key: .change.after.rule, value: (.change.after.input_transformer[0] // null)}] | from_entries' "$WORK/plan.json" >"$WORK/targets.json"
 
 # rules <event-file> <prefix>: the rules (names) whose pattern matches. A
 # matcher error fails the script; only "no rule matched" is an empty answer.
@@ -104,8 +104,8 @@ rules() {
 # The extra detail is a jq object (readOnly, sessionCredentialFromConsole, ...), merged recursively into detail.
 event() {
     jq -n --arg s "$2" --arg dt "$3" --arg es "$4" --arg en "$5" --arg ty "$6" --arg arn "$7" --arg rn "${8:-}" \
-      '{source: $s, "detail-type": $dt, detail: ({eventSource: $es, eventName: $en, userIdentity: {type: $ty, arn: $arn}}
-        + (if $rn == "" then {} else {requestParameters: {name: $rn}} end) * '"${9:-$EMPTY}"')}' >"$WORK/$1.json"
+      '{source: $s, "detail-type": $dt, detail: (({eventSource: $es, eventName: $en, userIdentity: {type: $ty, arn: $arn}}
+         + (if $rn == "" then {} else {requestParameters: {name: $rn}} end)) * '"${9:-$EMPTY}"')}' >"$WORK/$1.json"
 }
 
 check() { # check <name> <event> <prefix> <want: expected rule list, space separated, may be empty>
@@ -147,6 +147,8 @@ event plan aws.freetier "$API" freetier.amazonaws.com GetAccountPlanState Root "
     '{readOnly: true, sessionCredentialFromConsole: "true", eventID: "aaaaaaaa-0000-0000-0000-000000000001", sourceIPAddress: "bcm-recommended-actions.amazonaws.com", userIdentity: {type: "Root", arn: "arn:aws:iam::953326304502:root", invokedBy: "bcm-recommended-actions.amazonaws.com", sessionContext: {attributes: {mfaAuthenticated: "true"}}}}'
 event loginfail aws.signin "AWS Console Sign In via CloudTrail" signin.amazonaws.com ConsoleLogin Root "$ROOT_ARN" "" \
     '{responseElements: {ConsoleLogin: "Failure"}}'
+event loginok aws.signin "AWS Console Sign In via CloudTrail" signin.amazonaws.com ConsoleLogin Root "$ROOT_ARN" "" '{responseElements: {ConsoleLogin: "Success"}}'
+event smtplogin aws.signin "AWS Console Sign In via CloudTrail" signin.amazonaws.com ConsoleLogin IAMUser "arn:aws:iam::$ACCT:user/smtp" "" '{userIdentity: {userName: "trovato-ses-smtp"}, responseElements: {ConsoleLogin: "Failure"}, additionalEventData: {MFAUsed: "No"}, eventID: "dddddddd-0000-0000-0000-000000000004", sourceIPAddress: "203.0.113.9"}'
 event rootwrite aws.s3 "$API" s3.amazonaws.com PutBucketPolicy Root "$ROOT_ARN" "" '{readOnly: false, sessionCredentialFromConsole: "true"}'
 event rootkeywrite aws.s3 "$API" s3.amazonaws.com PutBucketPolicy Root "$ROOT_ARN" "" '{readOnly: false}'
 event rootread aws.s3 "$API" s3.amazonaws.com ListBuckets Root "$ROOT_ARN" "" '{readOnly: true}'
@@ -154,6 +156,7 @@ event rootreadconsole aws.s3 "$API" s3.amazonaws.com ListBuckets Root "$ROOT_ARN
 
 check "a) the 14:08 GetAccountPlanState from a root console session matches no rule" plan "" ""
 check "b) a root sign-in matches root-sign-in only" root "" "g-page-root-sign-in r-page-root-sign-in"
+check "b) a successful root sign-in (responseElements Success) matches root-sign-in only" loginok "" "g-page-root-sign-in r-page-root-sign-in"
 check "b) a failed root sign-in matches root-sign-in only" loginfail "" "g-page-root-sign-in r-page-root-sign-in"
 check "c) a root write from a console session matches root-change among the root rules" rootwrite "-root-" "g-page-root-change r-page-root-change"
 check "c) a root write with no console session matches root-change among the root rules" rootkeywrite "-root-" "g-page-root-change r-page-root-change"
@@ -187,7 +190,7 @@ if [ "$BARE" = 0 ]; then echo "ok   every target has an input transformer"
 else echo "FAIL $BARE target(s) have no input transformer"; FAILS=$((FAILS + 1)); fi
 
 # Top level fields the sample events share.
-for n in plan root loginfail; do
+for n in plan root loginfail smtplogin; do
     jq '. + {account: "953326304502", region: "us-east-1", time: "2026-12-15T14:08:01Z"}' "$WORK/$n.json" >"$WORK/$n.t" && mv "$WORK/$n.t" "$WORK/$n.json"
 done
 jq '.detail.userIdentity.arn = "arn:aws:iam::953326304502:root" | .detail += {eventID: "bbbbbbbb-0000-0000-0000-000000000002", sourceIPAddress: "45.141.229.84", additionalEventData: {MFAUsed: "Yes"}, responseElements: {ConsoleLogin: "Success"}}' \
@@ -210,8 +213,8 @@ MFA: true
 time (UTC): 2026-12-15T14:08:01Z
 event id: aaaaaaaa-0000-0000-0000-000000000001
 https://us-east-1.console.aws.amazon.com/cloudtrailv2/home?region=us-east-1#/events/aaaaaaaa-0000-0000-0000-000000000001"
-check_text "template) a root ConsoleLogin through the sign-in template" g-page-root-sign-in root "Root user sign-in to the Trovato console, account 953326304502.
-rule: The root user signed in to the console
+check_text "template) a root ConsoleLogin through the sign-in template" g-page-root-sign-in root "Root user sign-in attempt to the Trovato console, result Success, account 953326304502.
+rule: A root user sign-in attempt to the console (success or failure)
 result: Success
 account: 953326304502
 region: us-east-1
@@ -244,6 +247,49 @@ MFA:
 time (UTC): 2026-12-15T14:10:00Z
 event id: cccccccc-0000-0000-0000-000000000003
 https://us-east-1.console.aws.amazon.com/cloudtrailv2/home?region=us-east-1#/events/cccccccc-0000-0000-0000-000000000003"
+check_text "template) a failed root sign-in does not say root signed in" g-page-root-sign-in loginfail "Root user sign-in attempt to the Trovato console, result Failure, account 953326304502.
+rule: A root user sign-in attempt to the console (success or failure)
+result: Failure
+account: 953326304502
+region: us-east-1
+who: arn:aws:iam::953326304502:root
+event: signin.amazonaws.com ConsoleLogin
+source IP:
+MFA:
+time (UTC): 2026-12-15T14:08:01Z
+event id:
+https://us-east-1.console.aws.amazon.com/cloudtrailv2/home?region=us-east-1#/events/"
+check_text "template) the SMTP user's console sign-in keeps its result and MFA" g-page-smtp-key-used-on-an-api smtplogin "signin.amazonaws.com ConsoleLogin by IAMUser arn:aws:iam::998249988223:user/smtp in 953326304502, us-east-1.
+rule: The SES SMTP user's key was used against an AWS API
+account: 953326304502
+region: us-east-1
+who: arn:aws:iam::998249988223:user/smtp
+event: signin.amazonaws.com ConsoleLogin
+read only:
+sign-in result: Failure
+source IP: 203.0.113.9
+MFA: No
+time (UTC): 2026-12-15T14:08:01Z
+event id: dddddddd-0000-0000-0000-000000000004
+https://us-east-1.console.aws.amazon.com/cloudtrailv2/home?region=us-east-1#/events/dddddddd-0000-0000-0000-000000000004"
+
+# Every target, page and morning, global and regional: its template is the one
+# its rule's event kind needs and it names its own rule's description. The kind
+# follows from the rule's pattern; the template is told apart by a line only it has.
+BADT=$(jq -r --slurpfile r "$WORK/rules.json" --slurpfile d "$WORK/descriptions.json" '
+  to_entries[] | .key as $k | .value.input_template as $t | $r[0][$k] as $p | $d[0][$k] as $desc
+  | (if ($p.source // []) == ["aws.guardduty"] then "guardduty"
+     elif ($p."detail-type" // []) == ["AWS Console Sign In via CloudTrail"] then "signin"
+     elif ($p."detail-type" // []) | length == 2 then "smtp"
+     else "api" end) as $kind
+  | ({guardduty: "finding id: ", signin: "result: <result>", smtp: "sign-in result: ", api: "read only: <read_only>"}[$kind]) as $sig
+  | select(($t | contains("rule: " + $desc)) and ($t | contains($sig)) and
+      (($kind == "guardduty") == ($t | contains("GuardDuty finding"))) and
+      (($kind == "signin") == ($t | contains("sign-in attempt"))) and
+      (($kind != "guardduty") == ($t | contains("cloudtrailv2/home"))) | not)
+  | $k + " (" + $kind + ")"' "$WORK/targets.json")
+if [ -z "$BADT" ]; then echo "ok   every target carries its own kind's template and its rule's description"
+else echo "FAIL targets with the wrong template:"; printf '%s\n' "$BADT"; FAILS=$((FAILS + 1)); fi
 
 [ "$FAILS" -eq 0 ] || { echo "$FAILS alert pattern check(s) failed"; exit 1; }
 echo "all alert pattern checks passed"
