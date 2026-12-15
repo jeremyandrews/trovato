@@ -1537,6 +1537,8 @@ An undeclared `plugin.{plugin}.{key}` is unchanged: it is the plugin's own
 runtime state, and still has no screen, by the same decision that already
 ruled out a generic `site_config` editor.
 
+On AWS a hosted network's image carries the external plugin catalogue: `deploy/aws/scripts/build-network-image.sh` builds `deploy/hosted/catalogue.toml` (trovato.rs's `trovato_site`) onto the kernel image at `/app/plugins-extra`, on `PLUGINS_DIR`, and pushes it for both architectures, so a network's sites get their own item types and templates where a copied kernel image had none.
+
 ## v0.106.0 — 2026-12-06
 
 Trovato is at 0.106.0 and the plugin API is `(0, 106)`. A plugin that declares
