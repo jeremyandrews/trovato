@@ -26,7 +26,9 @@ run from Italy by one operator, with Cloudflare in front (BG9 page cache, BG17
 custom domains). Readers are served from Cloudflare's cache, so the app can
 restart without readers noticing; writes and the admin need the app. Later work
 adds more regions, one install per region, with sites moved between them by
-export and import, so nothing here assumes one region forever.
+export and import, so nothing here assumes one region forever. The fleet layer
+for many installs and regions (registry, routing, moves, upgrades) is
+[fleet.md](fleet.md).
 
 The owner also holds `trovato.blog` and may add it later as a second base domain; nothing in 1.0 uses it.
 
@@ -139,7 +141,8 @@ file, its own cluster, database, Redis and buckets, in its own AWS account under
 the same organization so a mistake in one region cannot reach the other. A site
 lives in exactly one region; Cloudflare (BG17 custom domains) points each site's
 host names at its region's origin. Moving a site is export from one install and
-import into another (later work). Nothing in Trovato or the modules names
+import into another (later work, designed in [fleet.md](fleet.md):
+a router maps each host to its install, so a move changes no DNS). Nothing in Trovato or the modules names
 `eu-south-1`: the region, the copy region and every size are variables.
 
 ### 2. Compute: EKS with Auto Mode
@@ -1277,7 +1280,7 @@ argument is worth rechecking then.
 - **The AWS accounts, purchases and the first apply**: Jeremy's, with the
   README (part 2).
 - **A second region**: designed for (decision 1), not built.
-- **Moving sites between regions**: later work.
+- **Moving sites between regions**: later work, designed in [fleet.md](fleet.md).
 - **The Pagefind index in the file store**: a follow-up; launch uses EFS.
 - **Signed URLs**: rejected (decision 5).
 - **An SES API mail transport**: later work; until then the SES SMTP key is
