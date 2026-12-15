@@ -1,0 +1,13 @@
+[package]
+name = "trovato-ci-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Repository checks run by CI and the local gate; never shipped"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+regex.workspace = true

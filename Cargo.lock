@@ -7160,6 +7160,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "trovato-ci-tools"
+version = "0.107.0"
+dependencies = [
+ "regex",
+]
+
+[[package]]
 name = "trovato-doc-convert"
 version = "0.107.0"
 dependencies = [

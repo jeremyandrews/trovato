@@ -67,16 +67,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # No workflow or CI script pulls an image from Docker Hub when a mirror
-      # of it exists: an anonymous Docker Hub pull fails the job whenever
-      # Docker Hub's token service has a bad minute (B575g). Here because this
-      # job is the cheapest; scripts/ci-scripts-test.sh tests the check.
-      - name: No Docker Hub images
-        run: ./scripts/ci-check-image-registries.py
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt
+      # No workflow or CI script pulls an image from Docker Hub when a mirror
+      # of it exists: an anonymous Docker Hub pull fails the job whenever
+      # Docker Hub's token service has a bad minute (B575g). Here because this
+      # job is the cheapest; crates/ci-tools holds the check and its tests,
+      # and scripts/ci-scripts-test.sh runs its cases through the binary.
+      - name: No Docker Hub images
+        run: cargo run --locked --quiet -p trovato-ci-tools --bin ci-check-image-registries
+      # No new Python: new code is Rust, whose compiler checks it before it
+      # runs (B575u). The files from before the rule are on the
+      # check's allowlist, each with its reason.
+      - name: No new Python files
+        run: cargo run --locked --quiet -p trovato-ci-tools --bin ci-check-no-new-python
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -93,9 +99,11 @@ jobs:
     if: github.event_name != 'schedule'
     name: Scripts under macOS bash 3.2
     runs-on: macos-latest
-    # BUDGET: expected time plus half, to catch a hang. Expected 2 minutes:
-    # 63 s on its first run, and macOS runners vary.
-    timeout-minutes: 3
+    # BUDGET: expected time plus half, to catch a hang. Expected 2.5 minutes:
+    # 63 s on its first run, 110 to 134 s on main by B575u, and up to 163 s
+    # since ci-scripts-test.sh builds the image guard (crates/ci-tools) on a
+    # runner with no toolchain cached; macOS runners vary.
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v5
       - name: Every shell script parses and works under /bin/bash
@@ -439,7 +447,8 @@ jobs:
       - uses: actions/checkout@v5
 
       # The scripts that time the tests and hold them to the budget, tested
-      # on their own before anything builds: a parser that stopped matching
+      # on their own before the main build (they build only the small image
+      # guard binary, crates/ci-tools): a parser that stopped matching
       # would otherwise pass every test it no longer saw.
       - name: Test the timing scripts
         run: |
@@ -1892,7 +1901,7 @@ jobs:
             echo $? > "$RUNNER_TEMP/cluster-test-build.rc"' > "$RUNNER_TEMP/cluster-test-build.log" 2>&1 &
       # The builder's own image, named so the registry guard sees it: the
       # action's default, and on Docker Hub alone (allowlisted in
-      # scripts/ci-check-image-registries.py).
+      # crates/ci-tools/src/image_registries.rs).
       - uses: docker/setup-buildx-action@v3
         with:
           driver-opts: image=moby/buildkit:buildx-stable-1

@@ -4,6 +4,7 @@ members = [
     "crates/kernel",
     "crates/doc-convert",
     "crates/money",
+    "crates/ci-tools",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",
     "crates/test-utils",
