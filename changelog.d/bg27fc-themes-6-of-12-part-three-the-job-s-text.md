@@ -17,6 +17,6 @@ ring is 3px (stock keeps its own 2px), since 2px round a rounded button
 fell short, and Tab leaves room for the whole ring on screen. A disabled
 control shows a dashed inner outline. Under forced colours every button
 keeps an edge. Asked for reduced motion, the kernel's transitions and
-animations stop. The login page's "Forgot password?" link and Foglio's blog
+animations stop. The login page's "Forgot password?" link and Foglio's site
 name are 24px targets. The theme demo's deep thread post now has a link in
 its text.

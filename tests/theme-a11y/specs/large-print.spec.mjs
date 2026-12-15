@@ -1,4 +1,4 @@
-// Large print, 200% text: the blog's largest text size (1.25) and browser
+// Large print, 200% text: the site's largest text size (1.25) and browser
 // zoom 160% on a 1280 by 800 window, a viewport of 800 by 500 CSS pixels at
 // 1.6 device pixels each. The page still reflows and keeps text spacing.
 import { keepsTextSpacing, reflows } from './checks.mjs';

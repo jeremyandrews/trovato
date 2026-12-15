@@ -3191,7 +3191,7 @@ named, so for every theme):
 | Reduced motion | the kernel's 0.15s and 0.2s transitions on comments, fields and buttons ran regardless | a `prefers-reduced-motion: reduce` block holds every transition and animation to 0.01s and turns off smooth scrolling |
 | Focus | a 2px ring at 2px offset round a rounded button changes fewer pixels than the button's own 2px perimeter (490 of 508 on "Sign in") | the kernel ring is 3px; stock's own sheet keeps its 2px, so stock looks the same |
 | Focus | Tab scrolls a control just into view, so the ring below it was off screen | `scroll-margin-block: 1rem` on `:focus-visible` |
-| Focus | Foglio's blog name 17px tall, the login page's "Forgot password?" 17px | both `inline-block` at least 1.5rem tall (`foglio.css`, and `base.css` for the login link) |
+| Focus | Foglio's site name 17px tall, the login page's "Forgot password?" 17px | both `inline-block` at least 1.5rem tall (`foglio.css`, and `base.css` for the login link) |
 | Focus, on CI only | with Linux's system serif an inline link is 20px tall, so Foglio's title links, the comment login prompt and the search filter's checkbox label were small targets | in `foglio.css`, a link or label on a line of its own is `inline-block` at least 1.5rem tall |
 | Forced colours | the submit buttons and the search "Apply" button have no border, so with their fill gone they were bare text | under `forced-colors: active` every button has a 1px `ButtonText` border |
 | Colour not alone | every field and button disabled looked the same but for its colour | a disabled control (not a native checkbox or radio) has a 1px dashed outline inside its edge |
@@ -3204,7 +3204,7 @@ form messages passed as they were.
 8.7 of them), the browser checks 10 of them for 690 tests, against the 30
 minute limit; on a Mac Studio the browser checks take 8.7 minutes. A failing
 test costs more than a passing one (Playwright starts a new worker, which
-sets the blogs' settings again), so a run with many failures can pass the
+sets the sites' settings again), so a run with many failures can pass the
 limit; the first CI run here, with 96, did.
 
 ## Part (m), first third: what this run built
