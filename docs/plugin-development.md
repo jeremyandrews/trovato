@@ -164,6 +164,8 @@ host_interfaces = ["logging"]  # Absent table: no host interface at all
 | `[capabilities]` | No | What the plugin may reach: host interfaces, tables, `raw_sql` and the background grants. Absent means nothing. See [plugin-capabilities.md](plugin-capabilities.md) |
 | `[config].tables` | No | The plugin's own tables that hold site configuration, carried by `config export` and `config import` (API 0.105). See [Configuration Tables](#configuration-tables) |
 | `[config].secret_columns` | No | Per config table, the columns that hold a secret, a password, a token, a key or a hash of one; never exported (API 0.105). See [Secret Columns](#secret-columns) |
+| `[config.settings.<key>]` | No | One setting an operator sets on this plugin's own admin screen, declared through the shared settings schema and stored under `plugin.{plugin}.{key}` (API 0.107). See [Settings](#settings) |
+| `[[config.settings_constraints]]`, `[config].settings_summary` | No | Rules between the declared settings, and the sentence shown above Save. See [Settings](#settings) |
 
 ### Configuration Tables
 
@@ -216,6 +218,86 @@ A column whose name says it is a credential (`secret`, `password`, `api_key`,
 `access_token`, ...) is treated as secret even if you forget to name it, and
 export warns. Name it anyway: the declaration is the contract, the name check
 is the backstop.
+
+### Settings
+
+A setting an operator sets rather than a developer, such as an API key or a
+threshold, is stored by `host::variables_get` and `host::variables_set` under
+`plugin.{your plugin}.{key}` in `site_config`. Declare it under
+`[config.settings.<key>]` and it gets a screen,
+`/admin/plugins/{your plugin}/settings`, with no other code. The declaration is
+read by the kernel's shared settings schema, the one the page builder and the
+display layer use, so a setting here means what the same kind means there:
+
+```toml
+[config]
+settings_summary = "What this changes: where purge requests go."
+
+[config.settings.turnstile_secret_key]
+label = "Turnstile secret key"
+type = "secret"
+help = "The secret from the Cloudflare Turnstile dashboard."
+
+[config.settings.timeout]
+label = "Timeout"
+type = "duration"
+max = 30000
+advanced = true
+```
+
+The screen lists the settings in the order you write them. The kinds a plugin
+setting may use are:
+
+| `type` | Keys it takes | Stored as |
+|--------|---------------|-----------|
+| `text` | `max_length` (default 255, or 8192 with `multiline`), `min_length`, `multiline` | A string |
+| `integer` | `min`, `max`, `step` | A whole number |
+| `number` | `min`, `max`, `integer` | A number |
+| `boolean` | none | `true` or `false` |
+| `select` | `options`, each `{ value, label }` | The chosen value |
+| `url` | none | A relative URL, or an `http`, `https`, `mailto` or `tel` URL |
+| `duration` | `min`, `max`, in milliseconds | Milliseconds; the screen shows seconds |
+| `email` | none | One email address |
+| `secret` | `max_length` (default 512) | A string, never shown |
+
+Every setting also takes `label` (required), `help`, `default` and `required`,
+and two keys only plugin settings have:
+
+- `advanced = true` moves the setting into one closed group called "Advanced
+  settings" after the others.
+- `section = "Name"` draws settings that share a name in one group with that
+  name as its legend, placed where the section first appears.
+
+A plugin may declare at most 12 settings that are not `advanced`. Rules between
+settings go in `[[config.settings_constraints]]` tables, each one of the schema's
+existing rules: `requires`, `forces`, `excludes`, `min_le_max` and
+`requires_one_of`. A broken rule is reported against the setting it constrains.
+`[config] settings_summary` is one sentence shown above Save; it must start
+with "What this changes:".
+
+The parser refuses any other kind (an image or a reference, for example), an
+unknown key, a key the kind does not use, a name outside `[a-z0-9_]`, a name
+whose stored key `plugin.{your plugin}.{key}` is over 64 bytes, `min` greater
+than `max`, a default outside its kind, a `default` on a `secret`, and a plugin
+with more than 12 plain settings, naming the plugin and the setting.
+
+The screen renders only what you declared, and reads and writes only
+`plugin.{your plugin}.{key}` for those keys in one query: a posted key the
+manifest does not name is refused and nothing is saved. A `secret` setting is
+treated by `config export` and `config import` exactly as a manifest table's
+`secret_columns` entry is: never exported in the clear. The screen never
+renders its stored value, only "Set" or "Not set". Leaving its field blank on
+save keeps the stored value; a "Clear" checkbox removes it. A boolean you
+declare is stored the first time the screen is saved, so a plugin reading it
+with `variables_get` sees the value the screen showed, not its own fallback. A
+value your plugin stored itself with `variables_set` (always a string) is read
+by the screen as the boolean or number it holds.
+
+A `plugin.{your plugin}.{key}` your code reads or writes with no
+`[config.settings]` entry for it is your own runtime state, such as a timer's
+last fired time, and gets no screen: that is by design, the same reason there
+is no generic `site_config` editor (see `KNOWN-ISSUES.md`). Declare a setting
+only for a value an operator is meant to change.
 
 ### SQL Migrations
 

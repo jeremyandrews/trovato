@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::validate::is_safe_url;
 use super::*;
+use crate::content::submission::PostedForm;
 use crate::theme::tokens::{ManifestTokens, ThemeTokens};
 
 /// A schema with a setting of every kind, `responsive` of three kinds, and
@@ -917,6 +918,10 @@ fn in_domain(kind: &FieldKind, v: &Value, ctx: &ValidationContext<'_>) -> bool {
             v.is_u64() && v.as_u64().is_some_and(|n| n >= *min && n <= *max)
         }
         FieldKind::HeadingLevel => v.as_u64().is_some_and(|l| (2..=6).contains(&l)),
+        FieldKind::Email => v.as_str().is_some_and(validate::is_one_email),
+        FieldKind::Secret { max_length } => v
+            .as_str()
+            .is_some_and(|s| s.chars().count() <= *max_length && !s.chars().any(char::is_control)),
         FieldKind::Url => v.as_str().is_some_and(is_safe_url),
         FieldKind::Image { alt_max_length } => v.as_object().is_some_and(|o| {
             o.keys()
@@ -1653,6 +1658,8 @@ fn a_schema_built_in_code_gets_the_reader_s_structural_checks() {
         default: None,
         hidden: false,
         deprecated: None,
+        advanced: false,
+        section: None,
         kind: FieldKind::Integer {
             min: None,
             max: None,
@@ -1776,6 +1783,266 @@ fn a_post_naming_an_input_the_form_lacks_is_refused() {
         ("op".into(), "Save".into()),
     ]);
     assert!(form::values_from_post(&schema, &posted, &Map::new(), &ctx).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Plugin settings: the plugin surface, `email`, `secret`, `advanced`, `section`
+// ---------------------------------------------------------------------------
+
+/// A schema read as a plugin manifest's `[config.settings]` would be.
+fn plugin_schema(text: &str) -> Result<SettingsSchema, String> {
+    let raw: RawSettingsSchema = toml::from_str(text).map_err(|e| e.to_string())?;
+    let settings = kind::check_fields(raw.settings, &[], 0, Surface::PluginSettings)
+        .map_err(|e| format!("{e:#}"))?;
+    SettingsSchema::new(settings, raw.constraints).map_err(|e| e.to_string())
+}
+
+#[test]
+fn every_kind_a_plugin_may_use_parses_on_the_plugin_surface() {
+    let schema = plugin_schema(
+        r#"
+[[settings]]
+name = "title"
+type = "text"
+max_length = 20
+min_length = 2
+multiline = true
+[[settings]]
+name = "count"
+type = "integer"
+min = 1
+max = 9
+[[settings]]
+name = "ratio"
+type = "number"
+[[settings]]
+name = "on"
+type = "boolean"
+[[settings]]
+name = "mode"
+type = "select"
+options = [{ value = "a" }, { value = "b" }]
+[[settings]]
+name = "home"
+type = "url"
+[[settings]]
+name = "wait"
+type = "duration"
+max = 5000
+[[settings]]
+name = "contact"
+type = "email"
+[[settings]]
+name = "token"
+type = "secret"
+"#,
+    )
+    .unwrap();
+    let kinds: Vec<&str> = schema
+        .settings()
+        .iter()
+        .map(|s| s.kind.type_name())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "text", "integer", "number", "boolean", "select", "url", "duration", "email", "secret"
+        ]
+    );
+    assert!(matches!(
+        schema.setting("token").unwrap().kind,
+        FieldKind::Secret { max_length: 512 }
+    ));
+}
+
+#[test]
+fn other_kinds_and_the_plugin_only_keys_are_refused_where_they_do_not_belong() {
+    for kind in ["image", "link", "reference", "list", "rich_text", "spacing"] {
+        let body = match kind {
+            "reference" => "target = \"item\"\n",
+            "list" => "fields = [{ name = \"a\", type = \"text\" }]\n",
+            _ => "",
+        };
+        let err = plugin_schema(&format!(
+            "[[settings]]\nname = \"x\"\ntype = \"{kind}\"\n{body}"
+        ))
+        .unwrap_err();
+        assert!(err.contains("'x'") && err.contains(kind), "{kind}: {err}");
+    }
+    // `email`, `secret`, `advanced` and `section` are not offered elsewhere.
+    for text in [
+        "[[settings]]\nname = \"x\"\ntype = \"email\"\n",
+        "[[settings]]\nname = \"x\"\ntype = \"secret\"\n",
+        "[[settings]]\nname = \"x\"\ntype = \"text\"\nadvanced = true\n",
+        "[[settings]]\nname = \"x\"\ntype = \"text\"\nsection = \"S\"\n",
+    ] {
+        assert!(SettingsSchema::parse(text).is_err(), "{text}");
+        let raw: RawSettingsSchema = toml::from_str(text).unwrap();
+        assert!(
+            kind::check_fields(raw.settings, &[], 0, Surface::PageBuilder).is_err(),
+            "{text}"
+        );
+    }
+    // A secret never ships a default.
+    assert!(
+        plugin_schema("[[settings]]\nname = \"x\"\ntype = \"secret\"\ndefault = \"s\"\n").is_err()
+    );
+}
+
+#[test]
+fn email_and_secret_are_checked() {
+    let schema = plugin_schema(
+        "[[settings]]\nname = \"to\"\ntype = \"email\"\n\
+         [[settings]]\nname = \"token\"\ntype = \"secret\"\nmax_length = 8\n",
+    )
+    .unwrap();
+    let ctx = ValidationContext::default();
+    assert!(
+        schema
+            .validate(
+                &json!({ "to": "ops@example.com", "token": "12345678" }),
+                &ctx
+            )
+            .is_ok()
+    );
+    for given in [
+        json!({ "to": "not an address" }),
+        json!({ "to": "a@example.com, b@example.com" }),
+        json!({ "to": 5 }),
+        json!({ "token": "123456789" }),
+        json!({ "token": "a\nb" }),
+        json!({ "token": 7 }),
+    ] {
+        let errors = schema.validate(&given, &ctx).unwrap_err();
+        assert_eq!(errors.len(), 1, "{given}: {errors:?}");
+    }
+    // A refusal never repeats the secret.
+    let errors = schema
+        .validate(&json!({ "token": "123456789-secret" }), &ctx)
+        .unwrap_err();
+    assert!(!errors[0].to_string().contains("123456789-secret"));
+}
+
+#[test]
+fn a_secret_renders_no_value_and_an_empty_submission_keeps_it() {
+    let engine = engine();
+    let schema = plugin_schema(
+        "[[settings]]\nname = \"name\"\ntype = \"text\"\n\
+         [[settings]]\nname = \"token\"\ntype = \"secret\"\n",
+    )
+    .unwrap();
+    let ctx = ValidationContext::default();
+    let current = obj(json!({ "name": "n", "token": "hunter2-hunter2" }));
+    let (html, outcome, _) =
+        form::render_and_submit(&engine, &schema, &current, &ctx, &[]).unwrap();
+    assert!(!html.contains("hunter2"), "the secret is never in the HTML");
+    assert!(html.contains(r#"<p class="description">Set</p>"#), "{html}");
+    // Empty: kept.
+    assert_eq!(outcome.unwrap(), current);
+    // Typed: replaced. Cleared: removed.
+    let (_, typed, _) = form::render_and_submit(
+        &engine,
+        &schema,
+        &current,
+        &ctx,
+        &[("token", Some("new-one"))],
+    )
+    .unwrap();
+    assert_eq!(typed.unwrap()["token"], json!("new-one"));
+    let (_, cleared, _) = form::render_and_submit(
+        &engine,
+        &schema,
+        &current,
+        &ctx,
+        &[("token.clear", Some("1"))],
+    )
+    .unwrap();
+    assert!(!cleared.unwrap().contains_key("token"));
+    // Nothing stored: says so.
+    let (html, _, _) = form::render_and_submit(&engine, &schema, &Map::new(), &ctx, &[]).unwrap();
+    assert!(html.contains(r#"<p class="description">Not set</p>"#));
+    // A redisplay after a refusal never echoes what was typed.
+    let posted = PostedForm(vec![
+        ("name".into(), "x".repeat(300)),
+        ("token".into(), "typed-secret-value".into()),
+    ]);
+    let shown = form::posted_values(&schema, &posted, &current);
+    let html = engine
+        .render_form(&form::build_form(&schema, &shown, &ctx, "f", "/a"))
+        .unwrap();
+    assert!(!html.contains("typed-secret-value") && !html.contains("hunter2"));
+}
+
+#[test]
+fn advanced_settings_share_one_details_after_the_rest_and_sections_group() {
+    let engine = engine();
+    let schema = plugin_schema(
+        "[[settings]]\nname = \"a\"\ntype = \"text\"\nsection = \"Alpha\"\n\
+         [[settings]]\nname = \"hidden_away\"\ntype = \"text\"\nadvanced = true\n\
+         [[settings]]\nname = \"b\"\ntype = \"text\"\nsection = \"Beta\"\n\
+         [[settings]]\nname = \"c\"\ntype = \"text\"\nsection = \"Alpha\"\n\
+         [[settings]]\nname = \"plain\"\ntype = \"text\"\n\
+         [[settings]]\nname = \"also_away\"\ntype = \"boolean\"\nadvanced = true\n",
+    )
+    .unwrap();
+    let ctx = ValidationContext::default();
+    let html = engine
+        .render_form(&form::build_form(&schema, &Map::new(), &ctx, "f", "/a"))
+        .unwrap();
+    assert_eq!(html.matches("<details").count(), 1, "{html}");
+    assert!(html.contains("Advanced settings"));
+    let at = |needle: &str| {
+        html.find(needle)
+            .unwrap_or_else(|| panic!("{needle} in {html}"))
+    };
+    let details = at("<details");
+    // Everything not advanced comes before the group; both advanced inside.
+    for name in ["name=\"a\"", "name=\"b\"", "name=\"c\"", "name=\"plain\""] {
+        assert!(at(name) < details, "{name}");
+    }
+    for name in ["name=\"hidden_away\"", "name=\"also_away\""] {
+        assert!(at(name) > details, "{name}");
+    }
+    // Sections in first appearance order, a and c together.
+    assert!(at("Alpha") < at("Beta"));
+    assert!(at("name=\"a\"") < at("name=\"c\"") && at("name=\"c\"") < at("name=\"b\""));
+    assert_eq!(html.matches("<legend").count(), 2);
+}
+
+#[test]
+fn a_plugin_constraint_failure_is_reported_against_its_setting() {
+    let schema = plugin_schema(
+        "[[settings]]\nname = \"low\"\ntype = \"integer\"\n\
+         [[settings]]\nname = \"high\"\ntype = \"integer\"\n\
+         [[constraints]]\nrule = \"min_le_max\"\nmin = \"low\"\nmax = \"high\"\n",
+    )
+    .unwrap();
+    let errors = schema
+        .validate(
+            &json!({ "low": 5, "high": 2 }),
+            &ValidationContext::default(),
+        )
+        .unwrap_err();
+    assert_eq!(errors.len(), 1);
+    assert!(["low", "high"].contains(&errors[0].setting()), "{errors:?}");
+}
+
+#[test]
+fn a_posted_name_the_plugin_did_not_declare_is_refused() {
+    let schema = plugin_schema("[[settings]]\nname = \"a\"\ntype = \"text\"\n").unwrap();
+    let posted = PostedForm(vec![
+        ("a".into(), "ok".into()),
+        ("plugin.demo.other".into(), "sneaky".into()),
+        ("b".into(), "sneaky".into()),
+    ]);
+    let errors =
+        form::values_from_post(&schema, &posted, &Map::new(), &ValidationContext::default())
+            .unwrap_err();
+    let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
+    assert!(
+        paths.contains(&"plugin.demo.other") && paths.contains(&"b"),
+        "{paths:?}"
+    );
 }
 
 #[test]
