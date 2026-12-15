@@ -10,7 +10,7 @@
 //! The shipped item template reads it as `{% if author %}by {{ author.name }}{% endif %}`.
 //!
 //! A deleted account's content is reattributed to the `deleted user` service
-//! account, a real row named `deleted user` — so this never produces an empty
+//! account, a real row named `deleted user`, so this never produces an empty
 //! name or a 500, and the account itself never gets a profile link,
 //! permission or not.
 //!
