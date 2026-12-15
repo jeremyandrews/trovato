@@ -9,8 +9,10 @@
 //! runtime state ([`super::RUNTIME_STATE_KEYS`]) are neither exported nor
 //! imported.
 //!
-//! No secret is ever exported: a plugin table's secret columns and the
-//! [`super::SECRET_VARIABLE_KEYS`] variables are written as
+//! No secret is ever exported: a plugin table's secret columns, the
+//! [`super::SECRET_VARIABLE_KEYS`] variables, and a `plugin.{plugin}.{setting}`
+//! variable a plugin manifest declares `secret` under `[config.settings]`
+//! (see [`super::is_secret_variable_key`]) are written as
 //! `env:TROVATO_SECRET_...` references, and import resolves them (see
 //! [`import_config_with_env`] and [`super::plugin_config`]).
 //!
@@ -47,7 +49,7 @@ use uuid::Uuid;
 use super::plugin_config::{self, PluginRow};
 use super::{
     ConfigEntity, ConfigItem, ConfigStorage, RUNTIME_STATE_KEYS, SECRET_VARIABLE_COLUMN,
-    SECRET_VARIABLE_KEYS, SearchFieldConfig, entity_types,
+    SearchFieldConfig, entity_types, is_secret_variable_key,
 };
 use crate::file::{DEFAULT_UPLOAD_MAX_FILE_SIZE, FileService, format_size};
 use crate::gather::types::GatherQuery;
@@ -706,7 +708,7 @@ fn redact_for_export(
     warnings: &mut Vec<String>,
 ) -> bool {
     match entity {
-        ConfigEntity::Variable { key, value } if SECRET_VARIABLE_KEYS.contains(&key.as_str()) => {
+        ConfigEntity::Variable { key, value } if is_secret_variable_key(storage, key) => {
             if plugin_config::is_empty_secret(Some(value)) {
                 return false;
             }
@@ -792,7 +794,7 @@ async fn export_file_bytes(
 /// Import is idempotent — `ConfigStorage::save()` performs upsert, so
 /// re-running import on a partially-imported database converges correctly.
 ///
-/// A secret (a plugin table's secret column, a [`SECRET_VARIABLE_KEYS`]
+/// A secret (a plugin table's secret column, a [`super::SECRET_VARIABLE_KEYS`]
 /// variable) is resolved in phase 2 from the process environment: see
 /// [`import_config_with_env`].
 pub async fn import_config(
@@ -1322,9 +1324,11 @@ async fn narrow_to_site(
         let mut kept = Vec::new();
         for mut pe in std::mem::take(entities) {
             let reason = type_reason.map(str::to_string).or(match &pe.entity {
-                ConfigEntity::Variable { key, .. } => {
-                    super::site::variable_not_per_site(key, &runs)
-                }
+                ConfigEntity::Variable { key, .. } => super::site::variable_not_per_site(
+                    key,
+                    &runs,
+                    super::is_secret_variable_key(storage, key),
+                ),
                 _ => None,
             });
             if let Some(reason) = reason {
@@ -1575,7 +1579,11 @@ async fn site_rows(
                 let ConfigEntity::Variable { key, .. } = entity else {
                     return true;
                 };
-                let reason = super::site::variable_not_per_site(key, &runs);
+                let reason = super::site::variable_not_per_site(
+                    key,
+                    &runs,
+                    super::is_secret_variable_key(storage, key),
+                );
                 if let Some(reason) = &reason
                     && !RUNTIME_STATE_KEYS.contains(&key.as_str())
                 {
@@ -2263,9 +2271,7 @@ async fn resolve_secrets(
                 });
             };
             match &mut pe.entity {
-                ConfigEntity::Variable { key, value }
-                    if SECRET_VARIABLE_KEYS.contains(&key.as_str()) =>
-                {
+                ConfigEntity::Variable { key, value } if is_secret_variable_key(storage, key) => {
                     let expected = plugin_config::secret_env_name(
                         entity_types::VARIABLE,
                         key,
