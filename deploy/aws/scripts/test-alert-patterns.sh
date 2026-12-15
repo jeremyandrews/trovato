@@ -2,8 +2,12 @@
 #
 # Matches sample CloudTrail events against the event patterns that
 # modules/alerts renders (BG71), with EventBridge's matching rules for the
-# forms the module uses: literals, `wildcard`, and `anything-but` over
-# `wildcard`. The module is planned in a scratch root against a mocked
+# forms the module uses: literals, `wildcard`, `exists` and `anything-but` over
+# `wildcard`. A rule in the default state (ENABLED) is not shown a read-only
+# call, as in AWS, so the matcher skips such a rule for a `readOnly` event.
+# The input transformers of the targets (BG107) are rendered the way
+# EventBridge does, over sample events, and compared to the expected text.
+# The module is planned in a scratch root against a mocked
 # provider (fake keys, no validation, no account lookup): nothing is created
 # and no AWS call is made. A global and a regional instance are both planned.
 #
@@ -15,6 +19,7 @@ TOFU="${TOFU:-tofu}"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 ACCT=998249988223
+EMPTY="{}"
 FAILS=0
 
 mkdir "$WORK/root"
@@ -60,12 +65,18 @@ cp "$ROOT/deploy/aws/envs/management/.terraform.lock.hcl" "$WORK/root/"
 "$TOFU" -chdir="$WORK/root" show -json "$WORK/plan" |
     jq '[.resource_changes[] | select(.type == "aws_cloudwatch_event_rule")
          | {key: .change.after.name, value: (.change.after.event_pattern | fromjson)}] | from_entries' >"$WORK/rules.json"
+"$TOFU" -chdir="$WORK/root" show -json "$WORK/plan" |
+    jq '[.resource_changes[] | select(.type == "aws_cloudwatch_event_rule")
+         | {key: .change.after.name, value: .change.after.state}] | from_entries' >"$WORK/states.json"
+"$TOFU" -chdir="$WORK/root" show -json "$WORK/plan" |
+    jq '[.resource_changes[] | select(.type == "aws_cloudwatch_event_target")
+         | {key: .change.after.rule, value: (.change.after.input_transformer[0] // null)}] | from_entries' >"$WORK/targets.json"
 
 # rules <event-file> <prefix>: the rules (names) whose pattern matches. A
 # matcher error fails the script; only "no rule matched" is an empty answer.
 rules() {
     local out
-    out=$(jq -r --slurpfile e "$1" '
+    out=$(jq -r --slurpfile e "$1" --slurpfile st "$WORK/states.json" '
       def leaf($x; $v):
         if ($x | type) == "object" then
           if $x | has("wildcard") then
@@ -77,19 +88,24 @@ rules() {
         else $x == $v end;
       def m($p; $e):
         if ($p | type) == "object" then
-          ($e | type) == "object" and ($p | to_entries | all(. as $kv | ($e | has($kv.key)) and m($kv.value; $e[$kv.key])))
+          ($e | type) == "object" and ($p | to_entries | all(. as $kv |
+            if ($kv.value | type) == "array" and ($kv.value | length) == 1 and ($kv.value[0] | type) == "object" and ($kv.value[0] | has("exists"))
+            then ($e | has($kv.key)) == $kv.value[0].exists
+            else ($e | has($kv.key)) and m($kv.value; $e[$kv.key]) end))
         else
           ($e | type) as $t | (if $t == "array" then $e[] else $e end) as $v | any($p[]; leaf(.; $v))
         end;
-      to_entries[] | select(m(.value; $e[0])) | .key' "$WORK/rules.json") || return 2
+      to_entries[] | select(($st[0][.key] == "ENABLED" and $e[0].detail.readOnly == true) | not)
+      | select(m(.value; $e[0])) | .key' "$WORK/rules.json") || return 2
     printf '%s\n' "$out" | grep -e "$2" || [ $? -eq 1 ]
 }
 
-# event <name> <source> <detail-type> <eventSource> <eventName> <identity-type> <arn> [<requestParameters name>]
+# event <name> <source> <detail-type> <eventSource> <eventName> <identity-type> <arn> [<requestParameters name>] [<extra detail, JSON>]
+# The extra detail is a jq object (readOnly, sessionCredentialFromConsole, ...), merged recursively into detail.
 event() {
     jq -n --arg s "$2" --arg dt "$3" --arg es "$4" --arg en "$5" --arg ty "$6" --arg arn "$7" --arg rn "${8:-}" \
       '{source: $s, "detail-type": $dt, detail: ({eventSource: $es, eventName: $en, userIdentity: {type: $ty, arn: $arn}}
-        + (if $rn == "" then {} else {requestParameters: {name: $rn}} end))}' >"$WORK/$1.json"
+        + (if $rn == "" then {} else {requestParameters: {name: $rn}} end) * '"${9:-$EMPTY}"')}' >"$WORK/$1.json"
 }
 
 check() { # check <name> <event> <prefix> <want: expected rule list, space separated, may be empty>
@@ -117,13 +133,116 @@ check "b) ...matching alerting-by-operator" sso "-morning-" "g-morning-alerting-
 check "c) an IAM user's PutRule pages alerting-by-other" user "-page-" "g-page-alerting-by-other r-page-alerting-by-other"
 check "c) a non-service role's PutRule pages alerting-by-other" role "-page-" "g-page-alerting-by-other r-page-alerting-by-other"
 check "c) ...and is no morning item" role "-morning-" ""
-check "d) a root sign-in pages root-activity" root "-page-" "g-page-root-activity r-page-root-activity"
-check "d) root through a service role's name still pages root-activity" rootsvc "-page-" "g-page-root-activity r-page-root-activity"
+check "d) a root sign-in pages root-sign-in" root "-page-" "g-page-root-sign-in r-page-root-sign-in"
+check "d) root through a service role's name still pages root-change" rootsvc "-page-" "g-page-root-change r-page-root-change"
 check "e) StopLogging by a service role pages trail-stopped" stop "-page-" "r-page-trail-stopped"
 check "f) the service role event matches no morning rule" eks "-morning-" ""
 check "f) a service role's IAM change matches no rule" iamsvc "-" ""
 check "b) AWSServiceRoleForSSO provisioning stays a morning item" ssoprov "-morning-" "g-morning-iam-by-operator"
 check "b) ...and pages nobody" ssoprov "-page-" ""
+
+# BG107: root pages on what matters, once per console visit.
+ROOT_ARN="arn:aws:iam::953326304502:root"
+event plan aws.freetier "$API" freetier.amazonaws.com GetAccountPlanState Root "$ROOT_ARN" "" \
+    '{readOnly: true, sessionCredentialFromConsole: "true", eventID: "aaaaaaaa-0000-0000-0000-000000000001", sourceIPAddress: "bcm-recommended-actions.amazonaws.com", userIdentity: {type: "Root", arn: "arn:aws:iam::953326304502:root", invokedBy: "bcm-recommended-actions.amazonaws.com", sessionContext: {attributes: {mfaAuthenticated: "true"}}}}'
+event loginfail aws.signin "AWS Console Sign In via CloudTrail" signin.amazonaws.com ConsoleLogin Root "$ROOT_ARN" "" \
+    '{responseElements: {ConsoleLogin: "Failure"}}'
+event rootwrite aws.s3 "$API" s3.amazonaws.com PutBucketPolicy Root "$ROOT_ARN" "" '{readOnly: false, sessionCredentialFromConsole: "true"}'
+event rootkeywrite aws.s3 "$API" s3.amazonaws.com PutBucketPolicy Root "$ROOT_ARN" "" '{readOnly: false}'
+event rootread aws.s3 "$API" s3.amazonaws.com ListBuckets Root "$ROOT_ARN" "" '{readOnly: true}'
+event rootreadconsole aws.s3 "$API" s3.amazonaws.com ListBuckets Root "$ROOT_ARN" "" '{readOnly: true, sessionCredentialFromConsole: "true"}'
+
+check "a) the 14:08 GetAccountPlanState from a root console session matches no rule" plan "" ""
+check "b) a root sign-in matches root-sign-in only" root "" "g-page-root-sign-in r-page-root-sign-in"
+check "b) a failed root sign-in matches root-sign-in only" loginfail "" "g-page-root-sign-in r-page-root-sign-in"
+check "c) a root write from a console session matches root-change among the root rules" rootwrite "-root-" "g-page-root-change r-page-root-change"
+check "c) a root write with no console session matches root-change among the root rules" rootkeywrite "-root-" "g-page-root-change r-page-root-change"
+check "d) a root read with no console session matches root-read-outside-console" rootread "" "g-page-root-read-outside-console r-page-root-read-outside-console"
+check "d) a root read from a console session matches nothing" rootreadconsole "" ""
+
+# The templates: a sample event through the rendered input_transformer, the way
+# EventBridge does (a path absent from the event leaves its variable empty),
+# compared to the expected text. Each line of the template is in double quotes;
+# a rendered message has no JSON, no `null` and no placeholder left.
+render() { # render <rule name> <event-file>
+    jq -r --slurpfile e "$2" --arg r "$1" '
+      .[$r] as $t | if $t == null then "NO INPUT TRANSFORMER" else
+      ($t.input_paths | to_entries
+        | map({key, value: ($e[0] | getpath(.value | ltrimstr("$.") | split(".")) // "" | tostring)}) | from_entries) as $v
+      | $t.input_template | split("\n")
+      | map(ltrimstr("\"") | rtrimstr("\"") | gsub("\\\\\""; "\"")
+            | reduce ($v | to_entries[]) as $kv (.; gsub("<" + $kv.key + ">"; $kv.value)))
+      | join("\n") end' "$WORK/targets.json"
+}
+check_text() { # check_text <name> <rule> <event> <expected text>
+    local got
+    got=$(render "$2" "$WORK/$3.json")
+    if [ "$got" = "$4" ] && ! printf '%s' "$got" | grep -qE '[{}<>]|"detail"|null'; then echo "ok   $1"
+    else echo "FAIL $1: want"; printf '%s\n' "$4"; echo "got"; printf '%s\n' "$got"; FAILS=$((FAILS + 1)); fi
+}
+
+BARE=$(jq '[to_entries[] | select(.value == null)] | length' "$WORK/targets.json")
+if [ "$BARE" = 0 ]; then echo "ok   every target has an input transformer"
+else echo "FAIL $BARE target(s) have no input transformer"; FAILS=$((FAILS + 1)); fi
+
+# Top level fields the sample events share.
+for n in plan root loginfail; do
+    jq '. + {account: "953326304502", region: "us-east-1", time: "2026-12-15T14:08:01Z"}' "$WORK/$n.json" >"$WORK/$n.t" && mv "$WORK/$n.t" "$WORK/$n.json"
+done
+jq '.detail += {eventID: "bbbbbbbb-0000-0000-0000-000000000002", sourceIPAddress: "45.141.229.84", additionalEventData: {MFAUsed: "Yes"}, responseElements: {ConsoleLogin: "Success"}}' \
+    "$WORK/root.json" >"$WORK/root.t" && mv "$WORK/root.t" "$WORK/root.json"
+jq -n '{source: "aws.iam", "detail-type": "AWS API Call via CloudTrail", account: "998249988223", region: "us-east-1", time: "2026-12-15T14:10:00Z",
+  detail: {eventSource: "iam.amazonaws.com", eventName: "AttachRolePolicy", readOnly: false, eventID: "cccccccc-0000-0000-0000-000000000003",
+    userIdentity: {type: "AssumedRole", arn: "arn:aws:sts::998249988223:assumed-role/CiRole/run"}}}' >"$WORK/bare.json"
+jq -n '{source: "aws.guardduty", "detail-type": "GuardDuty Finding", account: "998249988223", region: "eu-south-1", time: "2026-12-15T15:00:00Z",
+  detail: {id: "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0", title: "Unusual console sign-in", severity: 8, type: "UnauthorizedAccess:IAMUser/ConsoleLoginSuccess.B"}}' >"$WORK/finding.json"
+
+check_text "template) the 14:08 root read through the CloudTrail template" g-page-root-read-outside-console plan "freetier.amazonaws.com GetAccountPlanState by Root arn:aws:iam::953326304502:root in 953326304502, us-east-1.
+rule: The root user read through an API outside a console session
+account: 953326304502
+region: us-east-1
+who: arn:aws:iam::953326304502:root
+event: freetier.amazonaws.com GetAccountPlanState
+read only: true
+source IP: bcm-recommended-actions.amazonaws.com
+MFA: true
+time (UTC): 2026-12-15T14:08:01Z
+event id: aaaaaaaa-0000-0000-0000-000000000001
+https://us-east-1.console.aws.amazon.com/cloudtrailv2/home?region=us-east-1#/events/aaaaaaaa-0000-0000-0000-000000000001"
+check_text "template) a root ConsoleLogin through the sign-in template" g-page-root-sign-in root "Root user sign-in to the Trovato console, account 953326304502.
+rule: The root user signed in to the console
+result: Success
+account: 953326304502
+region: us-east-1
+who: arn:aws:iam::953326304502:root
+event: signin.amazonaws.com ConsoleLogin
+source IP: 45.141.229.84
+MFA: Yes
+time (UTC): 2026-12-15T14:08:01Z
+event id: bbbbbbbb-0000-0000-0000-000000000002
+https://us-east-1.console.aws.amazon.com/cloudtrailv2/home?region=us-east-1#/events/bbbbbbbb-0000-0000-0000-000000000002"
+check_text "template) a GuardDuty finding" g-page-guardduty-high finding "GuardDuty finding, severity 8: Unusual console sign-in
+rule: GuardDuty finding of high or critical severity
+title: Unusual console sign-in
+severity: 8
+type: UnauthorizedAccess:IAMUser/ConsoleLoginSuccess.B
+account: 998249988223
+region: eu-south-1
+finding id: f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0
+time (UTC): 2026-12-15T15:00:00Z
+https://eu-south-1.console.aws.amazon.com/guardduty/home?region=eu-south-1#/findings?macros=current&fId=f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0"
+check_text "template) an event with no source IP and no MFA" g-page-iam-by-other bare "iam.amazonaws.com AttachRolePolicy by AssumedRole arn:aws:sts::998249988223:assumed-role/CiRole/run in 998249988223, us-east-1.
+rule: IAM changed by a principal that is neither an operator nor an AWS service linked role
+account: 998249988223
+region: us-east-1
+who: arn:aws:sts::998249988223:assumed-role/CiRole/run
+event: iam.amazonaws.com AttachRolePolicy
+read only: false
+source IP:
+MFA:
+time (UTC): 2026-12-15T14:10:00Z
+event id: cccccccc-0000-0000-0000-000000000003
+https://us-east-1.console.aws.amazon.com/cloudtrailv2/home?region=us-east-1#/events/cccccccc-0000-0000-0000-000000000003"
 
 [ "$FAILS" -eq 0 ] || { echo "$FAILS alert pattern check(s) failed"; exit 1; }
 echo "all alert pattern checks passed"
