@@ -33,8 +33,9 @@ fn broken_themes_dir() -> std::path::PathBuf {
     common::project_root().join("crates/kernel/tests/fixtures/broken_themes")
 }
 
-/// Theme settings are site-wide, so the tests that change them take turns.
-static THEMES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Theme settings are site-wide, so the tests that change them take turns, in
+/// every process on the database.
+static THEMES: common::SiteLock = common::SiteLock::new("theme");
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
@@ -324,7 +325,7 @@ fn the_appearance_screen_refuses_anonymous_and_plain_users() {
 fn switching_the_default_theme_applies_without_a_restart() {
     run_test(async {
         let app = themed_app();
-        common::hold_until_cleanup(THEMES.lock().await);
+        THEMES.hold().await;
         restore_stock_on_exit(app);
         let (_, cookies) = user_holding(app, "b108atheme", &["administer themes"]).await;
 
@@ -455,7 +456,7 @@ fn a_reload_racing_a_save_never_undoes_it() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::sync::Semaphore;
         let app = themed_app();
-        common::hold_until_cleanup(THEMES.lock().await);
+        THEMES.hold().await;
         restore_stock_on_exit(app);
         let lakeside = ActiveThemes {
             default: "lakeside".into(),
@@ -535,7 +536,7 @@ fn a_reload_racing_a_save_never_undoes_it() {
 fn a_theme_save_stores_both_keys_together() {
     run_test(async {
         let app = themed_app();
-        common::hold_until_cleanup(THEMES.lock().await);
+        THEMES.hold().await;
         restore_stock_on_exit(app);
         let before = ActiveThemes {
             default: "stock".into(),
@@ -609,7 +610,7 @@ fn a_theme_save_stores_both_keys_together() {
 fn the_stored_theme_is_read_at_start_and_a_missing_one_is_stock() {
     run_test(async {
         let app = themed_app();
-        common::hold_until_cleanup(THEMES.lock().await);
+        THEMES.hold().await;
         restore_stock_on_exit(app);
         SiteConfig::set(&app.db, DEFAULT_THEME_KEY, serde_json::json!("lakeside"))
             .await
@@ -634,7 +635,7 @@ fn the_stored_theme_is_read_at_start_and_a_missing_one_is_stock() {
 fn a_theme_that_does_not_parse_cannot_be_activated() {
     run_test(async {
         let app = themed_app();
-        common::hold_until_cleanup(THEMES.lock().await);
+        THEMES.hold().await;
         restore_stock_on_exit(app);
         let (_, cookies) = user_holding(app, "b138cracked", &["administer themes"]).await;
 

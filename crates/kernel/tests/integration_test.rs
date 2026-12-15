@@ -21,7 +21,6 @@ use axum::http::{Request, StatusCode};
 use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, RwLock};
 
 mod common;
 use common::{TestApp, extract_cookies, run_test, shared_app};
@@ -30,38 +29,41 @@ use common::{TestApp, extract_cookies, run_test, shared_app};
 // Serialization locks for tests that mutate shared global state.
 //
 // Tests that write to the same DB key / in-memory flag must hold the
-// corresponding lock so they don't race with each other.
+// corresponding lock so they don't race with each other. Each is a
+// `common::SiteLock`: it holds across every process on the database (two
+// copies of this binary, the flake gate's two lanes), and a lock named for
+// the same state in another file is the same lock.
 // ---------------------------------------------------------------------------
 
 /// Tests that disable registration take a write lock; tests that
 /// enable registration take a read lock so they can run concurrently.
-static REGISTRATION_LOCK: RwLock<()> = RwLock::const_new(());
+static REGISTRATION_LOCK: common::SiteLock = common::SiteLock::new("user_registration");
 
 /// Tests that overwrite `pathauto_patterns` in `site_config`.
-static PATHAUTO_LOCK: Mutex<()> = Mutex::const_new(());
+static PATHAUTO_LOCK: common::SiteLock = common::SiteLock::new("pathauto_patterns");
 
 /// Tests that toggle plugin enabled/disabled state take a write lock;
 /// tests that just need a plugin enabled take a read lock.
-static PLUGIN_STATE_LOCK: RwLock<()> = RwLock::const_new(());
+static PLUGIN_STATE_LOCK: common::SiteLock = common::SiteLock::new("integration_plugin_state");
 
 /// Tests that toggle the `installed` flag in `site_config`.
-static INSTALLER_LOCK: Mutex<()> = Mutex::const_new(());
+static INSTALLER_LOCK: common::SiteLock = common::SiteLock::new("installed");
 
 /// Tests that modify search field configs on the shared `page` content type.
-static SEARCH_CONFIG_LOCK: Mutex<()> = Mutex::const_new(());
+static SEARCH_CONFIG_LOCK: common::SiteLock = common::SiteLock::new("page_search_config");
 
 /// Tests that modify AI budget configuration in `site_config`.
-static AI_BUDGET_LOCK: Mutex<()> = Mutex::const_new(());
+static AI_BUDGET_LOCK: common::SiteLock = common::SiteLock::new("ai_settings");
 
 /// Tests that modify AI permissions / roles for permission-gated routes.
-static AI_PERMISSION_LOCK: Mutex<()> = Mutex::const_new(());
+static AI_PERMISSION_LOCK: common::SiteLock = common::SiteLock::new("ai_settings");
 
 /// Tests that modify AI chat configuration in `site_config`.
-static AI_CHAT_LOCK: Mutex<()> = Mutex::const_new(());
+static AI_CHAT_LOCK: common::SiteLock = common::SiteLock::new("ai_settings");
 
 /// Tests that run cron, which drains `plugin_queue`, and tests that count the
 /// queue's rows by status and need no drain to move them in between.
-static CRON_RUN_LOCK: Mutex<()> = Mutex::const_new(());
+static CRON_RUN_LOCK: common::SiteLock = common::SiteLock::new("cron_run");
 
 // =============================================================================
 // Health Check Tests
@@ -865,7 +867,7 @@ fn e2e_cron_invalid_key_rejected() {
 #[test]
 fn e2e_cron_valid_key_runs() {
     run_test(async {
-        let _cron = CRON_RUN_LOCK.lock().await;
+        CRON_RUN_LOCK.hold().await;
         let app = shared_app().await;
 
         // The test app has an explicit key (there is no default)
@@ -923,7 +925,7 @@ fn e2e_cron_status_requires_admin() {
 fn e2e_cron_status_reports_plugin_queue_and_mail_outbox_counts() {
     run_test(async {
         // A cron run in between would claim and dead-letter jobs of its own.
-        let _cron = CRON_RUN_LOCK.lock().await;
+        CRON_RUN_LOCK.hold().await;
         let app = shared_app().await;
         let cookies = app
             .create_and_login_admin("admin_cron_status", "password123", "cron_status@test.com")
@@ -2365,7 +2367,7 @@ fn e2e_admin_content_filter_by_type() {
 #[test]
 fn e2e_admin_list_categories() {
     run_test(async {
-        common::hold_until_cleanup(PLUGIN_STATE_LOCK.read().await);
+        PLUGIN_STATE_LOCK.hold_shared().await;
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_categories").await;
 
@@ -2403,7 +2405,7 @@ fn e2e_admin_list_categories() {
 #[test]
 fn e2e_admin_create_category() {
     run_test(async {
-        common::hold_until_cleanup(PLUGIN_STATE_LOCK.read().await);
+        PLUGIN_STATE_LOCK.hold_shared().await;
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_categories").await;
 
@@ -2475,7 +2477,7 @@ fn e2e_admin_create_category() {
 #[test]
 fn e2e_admin_delete_category() {
     run_test(async {
-        common::hold_until_cleanup(PLUGIN_STATE_LOCK.read().await);
+        PLUGIN_STATE_LOCK.hold_shared().await;
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_categories").await;
 
@@ -2548,7 +2550,7 @@ fn e2e_admin_delete_category() {
 #[test]
 fn e2e_admin_list_tags() {
     run_test(async {
-        common::hold_until_cleanup(PLUGIN_STATE_LOCK.read().await);
+        PLUGIN_STATE_LOCK.hold_shared().await;
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_categories").await;
 
@@ -2598,7 +2600,7 @@ fn e2e_admin_list_tags() {
 #[test]
 fn e2e_admin_create_tag() {
     run_test(async {
-        common::hold_until_cleanup(PLUGIN_STATE_LOCK.read().await);
+        PLUGIN_STATE_LOCK.hold_shared().await;
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_categories").await;
 
@@ -2678,7 +2680,7 @@ fn e2e_admin_create_tag() {
 #[test]
 fn e2e_admin_delete_tag() {
     run_test(async {
-        common::hold_until_cleanup(PLUGIN_STATE_LOCK.read().await);
+        PLUGIN_STATE_LOCK.hold_shared().await;
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_categories").await;
 
@@ -2803,7 +2805,7 @@ async fn admin_post(app: &TestApp, cookies: &str, uri: &str, body: String) -> (S
 #[test]
 fn b83c_the_category_and_tag_forms_go_through_the_pipeline() {
     run_test(async {
-        common::hold_until_cleanup(PLUGIN_STATE_LOCK.read().await);
+        PLUGIN_STATE_LOCK.hold_shared().await;
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_categories").await;
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
@@ -3189,7 +3191,7 @@ fn e2e_admin_files_filter_by_status() {
 #[test]
 fn e2e_admin_search_config_page() {
     run_test(async {
-        common::hold_until_cleanup(SEARCH_CONFIG_LOCK.lock().await);
+        SEARCH_CONFIG_LOCK.hold().await;
         let app = shared_app().await;
 
         let cookies = app
@@ -3231,7 +3233,7 @@ fn e2e_admin_search_config_page() {
 #[test]
 fn e2e_admin_add_search_config() {
     run_test(async {
-        common::hold_until_cleanup(SEARCH_CONFIG_LOCK.lock().await);
+        SEARCH_CONFIG_LOCK.hold().await;
         let app = shared_app().await;
 
         // Use the existing 'page' content type
@@ -3385,7 +3387,7 @@ fn e2e_admin_add_search_config() {
 #[test]
 fn e2e_admin_remove_search_config() {
     run_test(async {
-        common::hold_until_cleanup(SEARCH_CONFIG_LOCK.lock().await);
+        SEARCH_CONFIG_LOCK.hold().await;
         let app = shared_app().await;
 
         // Use the existing 'page' content type which has a 'body' field
@@ -3457,7 +3459,7 @@ fn e2e_admin_remove_search_config() {
 #[test]
 fn e2e_admin_reindex_content_type() {
     run_test(async {
-        common::hold_until_cleanup(SEARCH_CONFIG_LOCK.lock().await);
+        SEARCH_CONFIG_LOCK.hold().await;
         let app = shared_app().await;
 
         let cookies = app
@@ -3965,7 +3967,7 @@ fn e2e_batch_delete_nonexistent_returns_404() {
 #[test]
 fn e2e_api_category_create_anonymous_rejected() {
     run_test(async {
-        common::hold_until_cleanup(PLUGIN_STATE_LOCK.read().await);
+        PLUGIN_STATE_LOCK.hold_shared().await;
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_categories").await;
 
@@ -4001,7 +4003,7 @@ fn e2e_api_category_create_anonymous_rejected() {
 #[test]
 fn e2e_api_category_create_missing_csrf_rejected() {
     run_test(async {
-        common::hold_until_cleanup(PLUGIN_STATE_LOCK.read().await);
+        PLUGIN_STATE_LOCK.hold_shared().await;
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_categories").await;
 
@@ -4036,7 +4038,7 @@ fn e2e_api_category_create_missing_csrf_rejected() {
 #[test]
 fn e2e_api_category_create_and_delete_authorized() {
     run_test(async {
-        common::hold_until_cleanup(PLUGIN_STATE_LOCK.read().await);
+        PLUGIN_STATE_LOCK.hold_shared().await;
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_categories").await;
 
@@ -4362,17 +4364,26 @@ fn e2e_api_comment_crud() {
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_comments").await;
 
-        // Create a user and login
+        // Create a user and login: a name of this run's own, so a second copy of
+        // this binary on the database never signs in, grants or deletes it.
+        let name = common::username("comment_user");
         let cookies = app
-            .create_and_login_user("comment_user", "password123", "comment@test.com")
+            .create_and_login_user(&name, "password123", &format!("{name}@test.com"))
             .await;
 
         // Get user ID for author
-        let user_id: uuid::Uuid =
-            sqlx::query_scalar("SELECT id FROM users WHERE name = 'comment_user' LIMIT 1")
-                .fetch_one(&app.db)
-                .await
-                .expect("User should exist");
+        let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+            .bind(&name)
+            .fetch_one(&app.db)
+            .await
+            .expect("User should exist");
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(user_id)
+                .execute(&db)
+                .await;
+        });
 
         // Grant comment permissions via role
         let comment_role_id: uuid::Uuid = sqlx::query_scalar(
@@ -4380,7 +4391,9 @@ fn e2e_api_comment_crud() {
              ON CONFLICT (name) DO UPDATE SET name = $2 RETURNING id",
         )
         .bind(uuid::Uuid::now_v7())
-        .bind("comment_test_role")
+        // Its own role: the cleanup below deletes it, which must not take the
+        // permissions from another copy of this test mid-run.
+        .bind(common::owned_name("comment_test_role"))
         .fetch_one(&app.db)
         .await
         .expect("create comment role");
@@ -4414,7 +4427,11 @@ fn e2e_api_comment_crud() {
         app.state.permissions().invalidate_all();
 
         // Ensure content type exists
-        let type_name = format!("commenttest_{}", &uuid::Uuid::now_v7().to_string()[..8]);
+        // The UUID's random tail: its first digits are a timestamp both copies share.
+        let type_name = format!(
+            "commenttest_{}",
+            &uuid::Uuid::now_v7().simple().to_string()[20..]
+        );
         app.cleanup_content_type_on_exit(&type_name);
         sqlx::query(
             "INSERT INTO item_type (type, label, description, plugin, settings)
@@ -4954,7 +4971,7 @@ fn e2e_admin_comment_moderation() {
 #[test]
 fn e2e_installer_redirects_when_installed() {
     run_test(async {
-        common::hold_until_cleanup(INSTALLER_LOCK.lock().await);
+        INSTALLER_LOCK.hold().await;
         let app = shared_app().await;
 
         // Ensure site is marked as installed
@@ -5009,7 +5026,7 @@ fn e2e_installer_shows_welcome_page() {
 #[test]
 fn e2e_installer_admin_form_accessible() {
     run_test(async {
-        common::hold_until_cleanup(INSTALLER_LOCK.lock().await);
+        INSTALLER_LOCK.hold().await;
         let app = shared_app().await;
 
         // Mark as NOT installed
@@ -5140,7 +5157,7 @@ fn e2e_admin_plugin_list_shows_plugins() {
 #[test]
 fn e2e_admin_plugin_toggle() {
     run_test(async {
-        common::hold_until_cleanup(PLUGIN_STATE_LOCK.write().await);
+        PLUGIN_STATE_LOCK.hold().await;
         let app = shared_app().await;
         // Ensure the redirects plugin is installed so the toggle form appears
         app.ensure_plugin_enabled("trovato_redirects").await;
@@ -5235,7 +5252,7 @@ fn e2e_admin_plugin_toggle() {
 #[test]
 fn e2e_toggle_gated_plugin_waits_for_restart() {
     run_test(async {
-        common::hold_until_cleanup(PLUGIN_STATE_LOCK.write().await);
+        PLUGIN_STATE_LOCK.hold().await;
         let app = shared_app().await;
         // Ensure categories is installed in DB and enabled in-memory
         app.ensure_plugin_enabled("trovato_categories").await;
@@ -5336,7 +5353,7 @@ fn e2e_toggle_gated_plugin_waits_for_restart() {
 #[test]
 fn e2e_runtime_plugin_gate_returns_404_when_disabled() {
     run_test(async {
-        common::hold_until_cleanup(PLUGIN_STATE_LOCK.write().await);
+        PLUGIN_STATE_LOCK.hold().await;
         let app = shared_app().await;
 
         // Ensure the categories plugin is enabled in memory for this test.
@@ -5398,7 +5415,7 @@ fn e2e_runtime_plugin_gate_returns_404_when_disabled() {
 #[test]
 fn registration_form_returns_403_when_disabled() {
     run_test(async {
-        common::hold_until_cleanup(REGISTRATION_LOCK.write().await);
+        REGISTRATION_LOCK.hold().await;
         let app = shared_app().await;
 
         // Ensure registration is disabled (default)
@@ -5421,7 +5438,7 @@ fn registration_form_returns_403_when_disabled() {
 #[test]
 fn registration_form_renders_when_enabled() {
     run_test(async {
-        common::hold_until_cleanup(REGISTRATION_LOCK.read().await);
+        REGISTRATION_LOCK.hold_shared().await;
         let app = shared_app().await;
 
         // Enable registration
@@ -5450,7 +5467,7 @@ fn registration_form_renders_when_enabled() {
 #[test]
 fn json_registration_creates_inactive_user() {
     run_test(async {
-        common::hold_until_cleanup(REGISTRATION_LOCK.read().await);
+        REGISTRATION_LOCK.hold_shared().await;
         // Mail goes to a loopback sink: the verification token is minted by
         // the mail worker when it sends the message queued with the account
         // (BG18), so the token is checked after delivery.
@@ -5563,7 +5580,7 @@ fn json_registration_creates_inactive_user() {
 #[test]
 fn json_registration_validates_password_mismatch() {
     run_test(async {
-        common::hold_until_cleanup(REGISTRATION_LOCK.read().await);
+        REGISTRATION_LOCK.hold_shared().await;
         let app = shared_app().await;
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
         let username = format!("regval_{}", &unique_id[..12]);
@@ -5613,7 +5630,7 @@ fn json_registration_validates_password_mismatch() {
 #[test]
 fn json_registration_validates_missing_fields() {
     run_test(async {
-        common::hold_until_cleanup(REGISTRATION_LOCK.read().await);
+        REGISTRATION_LOCK.hold_shared().await;
         let app = shared_app().await;
 
         // Enable registration
@@ -5665,7 +5682,7 @@ fn json_registration_validates_missing_fields() {
 #[test]
 fn json_registration_returns_404_when_disabled() {
     run_test(async {
-        common::hold_until_cleanup(REGISTRATION_LOCK.write().await);
+        REGISTRATION_LOCK.hold().await;
         let app = shared_app().await;
 
         // Ensure registration is disabled
@@ -5746,6 +5763,13 @@ fn email_verification_activates_user() {
         let response = app
             .request(
                 Request::get(format!("/user/verify/{plain_token}"))
+                    // An address of its own: `/user/verify` is limited to 10 a
+                    // minute per address, which two copies of this file run
+                    // back to back fill from the shared 127.0.0.1.
+                    .header(
+                        "x-forwarded-for",
+                        common::test_ip_for(&common::owned_name("verify")),
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5797,6 +5821,11 @@ fn email_verification_rejects_invalid_token() {
         let response = app
             .request(
                 Request::get("/user/verify/invalid_token_that_does_not_exist")
+                    // An address of its own, as in email_verification_activates_user.
+                    .header(
+                        "x-forwarded-for",
+                        common::test_ip_for(&common::owned_name("verify")),
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -6100,7 +6129,7 @@ fn profile_update_changes_display_name() {
 #[test]
 fn pathauto_generates_alias_on_item_create() {
     run_test(async {
-        common::hold_until_cleanup(PATHAUTO_LOCK.lock().await);
+        PATHAUTO_LOCK.hold().await;
         let app = shared_app().await;
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
         let type_name = format!("pa_{}", &unique_id[..8]);
@@ -6215,7 +6244,7 @@ fn pathauto_generates_alias_on_item_create() {
 #[test]
 fn pathauto_skips_when_alias_exists() {
     run_test(async {
-        common::hold_until_cleanup(PATHAUTO_LOCK.lock().await);
+        PATHAUTO_LOCK.hold().await;
         let app = shared_app().await;
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
         let type_name = format!("pa2_{}", &unique_id[..8]);
@@ -7522,7 +7551,7 @@ fn e2e_conference_delete_shows_flash_message() {
 fn e2e_search_filters_by_stage_live() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SEARCH_CONFIG_LOCK.lock().await);
+        SEARCH_CONFIG_LOCK.hold().await;
 
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
         let search_term = format!("stagelive_{}", &unique_id[..12]);
@@ -7632,7 +7661,7 @@ fn e2e_search_filters_by_stage_live() {
 fn e2e_search_includes_active_stage() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SEARCH_CONFIG_LOCK.lock().await);
+        SEARCH_CONFIG_LOCK.hold().await;
 
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
         let search_term = format!("stageact_{}", &unique_id[..12]);
@@ -7740,7 +7769,7 @@ fn e2e_search_includes_active_stage() {
 fn e2e_search_snippet_includes_body() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(SEARCH_CONFIG_LOCK.lock().await);
+        SEARCH_CONFIG_LOCK.hold().await;
 
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
         let search_term = format!("bodysnip{}", &unique_id[..12]);
@@ -7854,7 +7883,7 @@ fn defer_ai_config_cleanup(app: &common::TestApp, provider: Option<&str>) {
 #[test]
 fn e2e_admin_ai_budgets_page_loads() {
     run_test(async {
-        common::hold_until_cleanup(AI_BUDGET_LOCK.lock().await);
+        AI_BUDGET_LOCK.hold().await;
         let app = shared_app().await;
 
         let cookies = app
@@ -7916,7 +7945,7 @@ fn e2e_admin_ai_budgets_requires_admin() {
 #[test]
 fn e2e_admin_ai_budgets_save_config() {
     run_test(async {
-        common::hold_until_cleanup(AI_BUDGET_LOCK.lock().await);
+        AI_BUDGET_LOCK.hold().await;
         let app = shared_app().await;
         defer_ai_config_cleanup(app, None);
 
@@ -7977,7 +8006,7 @@ fn e2e_admin_ai_budgets_save_config() {
 #[test]
 fn e2e_admin_ai_budgets_user_page_loads() {
     run_test(async {
-        common::hold_until_cleanup(AI_BUDGET_LOCK.lock().await);
+        AI_BUDGET_LOCK.hold().await;
         let app = shared_app().await;
 
         let cookies = app
@@ -8044,7 +8073,7 @@ fn e2e_admin_ai_budgets_user_invalid_id() {
 #[test]
 fn e2e_ai_budget_service_record_and_query() {
     run_test(async {
-        common::hold_until_cleanup(AI_BUDGET_LOCK.lock().await);
+        AI_BUDGET_LOCK.hold().await;
         let app = shared_app().await;
         defer_ai_config_cleanup(app, Some("test-provider-budget"));
 
@@ -8100,7 +8129,7 @@ fn e2e_ai_budget_service_record_and_query() {
 #[test]
 fn e2e_ai_cost_estimate_reflects_pricing_config() {
     run_test(async {
-        common::hold_until_cleanup(AI_BUDGET_LOCK.lock().await);
+        AI_BUDGET_LOCK.hold().await;
         let app = shared_app().await;
         defer_ai_config_cleanup(app, None);
         let budget_svc = app.state.ai_budgets();
@@ -8168,7 +8197,7 @@ fn e2e_ai_budget_sidebar_link() {
 #[test]
 fn e2e_ai_budget_enforcement_deny() {
     run_test(async {
-        common::hold_until_cleanup(AI_BUDGET_LOCK.lock().await);
+        AI_BUDGET_LOCK.hold().await;
         let app = shared_app().await;
 
         let budget_svc = app.state.ai_budgets();
@@ -8306,7 +8335,7 @@ fn e2e_ai_budget_enforcement_deny() {
 #[test]
 fn e2e_ai_plugin_background_budget_enforcement_deny() {
     run_test(async {
-        common::hold_until_cleanup(AI_BUDGET_LOCK.lock().await);
+        AI_BUDGET_LOCK.hold().await;
         let app = shared_app().await;
         defer_ai_config_cleanup(app, Some("test-provider-plugin-budget"));
 
@@ -8411,7 +8440,7 @@ fn e2e_ai_plugin_background_budget_enforcement_deny() {
 #[test]
 fn e2e_ai_timeout_config_read_and_resolution() {
     run_test(async {
-        common::hold_until_cleanup(AI_BUDGET_LOCK.lock().await);
+        AI_BUDGET_LOCK.hold().await;
         let app = shared_app().await;
         defer_ai_config_cleanup(app, None);
         let ai = app.state.ai_providers();
@@ -8468,7 +8497,7 @@ fn e2e_ai_timeout_config_read_and_resolution() {
 #[test]
 fn e2e_ai_cost_accounting_and_currency_budget() {
     run_test(async {
-        common::hold_until_cleanup(AI_BUDGET_LOCK.lock().await);
+        AI_BUDGET_LOCK.hold().await;
         let app = shared_app().await;
         defer_ai_config_cleanup(app, Some("test-provider-cost"));
         let budget_svc = app.state.ai_budgets();
@@ -8596,7 +8625,7 @@ fn e2e_ai_cost_accounting_and_currency_budget() {
 #[test]
 fn e2e_ai_permission_configure_ai_grants_provider_access() {
     run_test(async {
-        common::hold_until_cleanup(AI_PERMISSION_LOCK.lock().await);
+        AI_PERMISSION_LOCK.hold().await;
         let app = shared_app().await;
 
         // Create a role with "configure ai" permission
@@ -8678,7 +8707,7 @@ fn e2e_ai_permission_configure_ai_grants_provider_access() {
 #[test]
 fn e2e_ai_permission_no_configure_ai_gets_403() {
     run_test(async {
-        common::hold_until_cleanup(AI_PERMISSION_LOCK.lock().await);
+        AI_PERMISSION_LOCK.hold().await;
         let app = shared_app().await;
 
         // Create a non-admin user with NO special roles
@@ -8710,7 +8739,7 @@ fn e2e_ai_permission_no_configure_ai_gets_403() {
 #[test]
 fn e2e_ai_permission_view_usage_grants_budget_access() {
     run_test(async {
-        common::hold_until_cleanup(AI_PERMISSION_LOCK.lock().await);
+        AI_PERMISSION_LOCK.hold().await;
         let app = shared_app().await;
 
         // Create a role with "view ai usage" permission
@@ -8856,7 +8885,7 @@ fn e2e_ai_permission_admin_implicitly_has_all() {
 #[test]
 fn e2e_ai_permission_view_usage_cannot_post_budget_config() {
     run_test(async {
-        common::hold_until_cleanup(AI_PERMISSION_LOCK.lock().await);
+        AI_PERMISSION_LOCK.hold().await;
         let app = shared_app().await;
 
         // Create a role with only "view ai usage" permission
@@ -8969,7 +8998,7 @@ fn e2e_ai_chat_unauthenticated_returns_error() {
 #[test]
 fn e2e_ai_chat_missing_permission_returns_403() {
     run_test(async {
-        common::hold_until_cleanup(AI_PERMISSION_LOCK.lock().await);
+        AI_PERMISSION_LOCK.hold().await;
         let app = shared_app().await;
 
         // Create a regular user (no special permissions)
@@ -9006,7 +9035,7 @@ fn e2e_ai_chat_missing_permission_returns_403() {
 #[test]
 fn e2e_ai_chat_admin_gets_sse_or_502() {
     run_test(async {
-        common::hold_until_cleanup(AI_CHAT_LOCK.lock().await);
+        AI_CHAT_LOCK.hold().await;
         let app = shared_app().await;
 
         let cookies = app
@@ -9085,7 +9114,7 @@ fn e2e_ai_chat_empty_message_returns_400() {
 #[test]
 fn e2e_ai_chat_admin_config_page() {
     run_test(async {
-        common::hold_until_cleanup(AI_CHAT_LOCK.lock().await);
+        AI_CHAT_LOCK.hold().await;
         let app = shared_app().await;
 
         let cookies = app
@@ -9122,7 +9151,7 @@ fn e2e_ai_chat_admin_config_page() {
 #[test]
 fn e2e_ai_chat_admin_save_config() {
     run_test(async {
-        common::hold_until_cleanup(AI_CHAT_LOCK.lock().await);
+        AI_CHAT_LOCK.hold().await;
         let app = shared_app().await;
 
         let cookies = app
@@ -9179,7 +9208,7 @@ fn e2e_ai_chat_admin_save_config() {
 #[test]
 fn e2e_ai_chat_admin_blank_temperature_saves_unset() {
     run_test(async {
-        common::hold_until_cleanup(AI_CHAT_LOCK.lock().await);
+        AI_CHAT_LOCK.hold().await;
         let app = shared_app().await;
 
         let cookies = app
@@ -9231,7 +9260,7 @@ fn e2e_ai_chat_admin_blank_temperature_saves_unset() {
 #[test]
 fn e2e_ai_chat_rate_limit_returns_429() {
     run_test(async {
-        common::hold_until_cleanup(AI_CHAT_LOCK.lock().await);
+        AI_CHAT_LOCK.hold().await;
         let app = shared_app().await;
 
         // Clear any leftover rate limit state from prior tests.
@@ -9334,7 +9363,7 @@ async fn b83c_post(app: &TestApp, cookies: &str, path: &str, body: String) -> (S
 #[test]
 fn b83c_the_ai_provider_forms_are_pipeline_forms() {
     run_test(async {
-        common::hold_until_cleanup(AI_CHAT_LOCK.lock().await);
+        AI_CHAT_LOCK.hold().await;
         let app = shared_app().await;
         let cookies = app
             .create_and_login_admin("b83c_ai_prov", "password123!", "b83c_ai_prov@test.com")
@@ -9478,7 +9507,7 @@ fn b83c_the_ai_provider_forms_are_pipeline_forms() {
 #[test]
 fn b83c_the_ai_budget_forms_are_pipeline_forms() {
     run_test(async {
-        common::hold_until_cleanup(AI_BUDGET_LOCK.lock().await);
+        AI_BUDGET_LOCK.hold().await;
         let app = shared_app().await;
         defer_ai_config_cleanup(app, None);
         let cookies = app
@@ -9536,7 +9565,7 @@ fn b83c_the_ai_budget_forms_are_pipeline_forms() {
 #[test]
 fn b83c_the_ai_chat_form_is_a_pipeline_form() {
     run_test(async {
-        common::hold_until_cleanup(AI_CHAT_LOCK.lock().await);
+        AI_CHAT_LOCK.hold().await;
         let app = shared_app().await;
         let cookies = app
             .create_and_login_admin("b83c_ai_chat", "password123!", "b83c_ai_chat@test.com")

@@ -21,8 +21,10 @@ use trovato_kernel::models::{
     PasswordPolicy, PasswordPolicyInput, RegistrationMode, SiteConfig, password_policy,
 };
 
-/// Serializes every test in this file against the site-wide policy settings.
-static POLICY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Serializes every test in this file against the site-wide policy settings,
+/// in every process on the database. Named for the registration mode, which
+/// other files change too; the policy is this file's alone.
+static POLICY: common::SiteLock = common::SiteLock::new("user_registration");
 
 /// Every site setting a test in this file may change: the policy, and the
 /// registration mode the registration tests open.
@@ -51,7 +53,7 @@ fn default_policy() -> PasswordPolicyInput {
 /// it was when the test ends (by a deferred cleanup that runs before the lock
 /// is released).
 async fn begin(app: &'static TestApp) {
-    common::hold_until_cleanup(POLICY.lock().await);
+    POLICY.hold().await;
     let mut saved = Vec::new();
     for key in TOUCHED_KEYS {
         let value = SiteConfig::get(&app.db, key)

@@ -13,7 +13,10 @@
 //! A [`SiteLock`] takes the in-process lock first, so the tests of one
 //! process queue without a database connection each, and then a PostgreSQL
 //! advisory lock under its name, on a connection of its own, which every
-//! process on the database shares. Both are held until the running test's
+//! process on the database shares. It waits for the advisory lock by asking
+//! again every few milliseconds on an idle connection rather than blocking
+//! in a statement, so a waiter never holds the snapshot a concurrent index
+//! build waits for. Both are held until the running test's
 //! cleanups have run, as [`crate::hold_until_cleanup`] holds a guard, so the
 //! cleanup that puts the state back runs inside the turn.
 //!
@@ -27,6 +30,10 @@ use std::collections::HashMap;
 
 use sqlx::{Connection, PgConnection};
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// How long a waiting [`SiteLock`] leaves its connection idle before it asks
+/// for the advisory lock again (see `SiteLock::take`).
+const ASK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// How the running test holds a [`SiteLock`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -124,18 +131,34 @@ impl SiteLock {
     }
 
     async fn take(&'static self, guard: LocalGuard, how: Held) {
-        let mut conn = PgConnection::connect(&trovato_test_utils::env::database_url())
+        let url = trovato_test_utils::env::database_url();
+        // Migrate before taking or waiting: the first process on a fresh
+        // database migrates while the second may already wait here.
+        crate::ensure_database_migrated(&url).await;
+        let mut conn = PgConnection::connect(&url)
             .await
             .unwrap_or_else(|e| panic!("SiteLock {:?}: connect: {e}", self.name));
-        let lock = match how {
-            Held::Exclusive => "SELECT pg_advisory_lock(hashtextextended($1, 0))",
-            Held::Shared => "SELECT pg_advisory_lock_shared(hashtextextended($1, 0))",
+        // Wait by asking, not by blocking in `pg_advisory_lock`. A backend
+        // blocked in a statement holds a snapshot, and `CREATE INDEX
+        // CONCURRENTLY` (a migration, a field index the kernel builds) waits
+        // for every snapshot to end: a holder building one would wait for the
+        // waiter, which waits for the holder. Between two asks this
+        // connection is idle, in no transaction, and nothing waits on it.
+        let try_lock = match how {
+            Held::Exclusive => "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+            Held::Shared => "SELECT pg_try_advisory_lock_shared(hashtextextended($1, 0))",
         };
-        sqlx::query(lock)
-            .bind(self.name)
-            .execute(&mut conn)
-            .await
-            .unwrap_or_else(|e| panic!("SiteLock {:?}: lock: {e}", self.name));
+        loop {
+            let got: bool = sqlx::query_scalar(try_lock)
+                .bind(self.name)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap_or_else(|e| panic!("SiteLock {:?}: lock: {e}", self.name));
+            if got {
+                break;
+            }
+            tokio::time::sleep(ASK_AGAIN_AFTER).await;
+        }
         HELD.with(|held| held.borrow_mut().insert(self.name, how));
         let name = self.name;
         crate::defer_cleanup(move || async move {
