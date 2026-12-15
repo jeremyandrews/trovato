@@ -146,8 +146,8 @@ struct ItemServiceInner {
     dispatcher: Arc<TapDispatcher>,
     /// Services template for tap dispatch — cloned per invocation.
     tap_services: RequestServices,
-    /// Keyed by id alone and shared by every blog, so each entry carries the
-    /// blog its item belongs to and every read checks it (hosted tenancy
+    /// Keyed by id alone and shared by every site, so each entry carries the
+    /// site its item belongs to and every read checks it (hosted tenancy
     /// part 2).
     cache: Cache<Uuid, (Arc<Item>, Uuid)>,
     /// Cached field access decisions keyed by "perm_hash:item_type:field_name:operation".
@@ -685,7 +685,7 @@ struct ManagedFileRefs {
     filemime: String,
     filesize: i64,
     alt_text: Option<String>,
-    /// The blog the file belongs to: a file of another blog is never served,
+    /// The site the file belongs to: a file of another site is never served,
     /// listed or attached, and answers as a missing file does.
     tenant_id: Uuid,
     item_ids: Vec<Uuid>,
@@ -795,7 +795,7 @@ impl ItemService {
                 cache: Cache::builder()
                     .max_capacity(MAX_CAPACITY)
                     .time_to_live(ttl)
-                    // One blog's entries are dropped by `clear_local_tenant`.
+                    // One site's entries are dropped by `clear_local_tenant`.
                     .support_invalidation_closures()
                     .build(),
                 field_access_cache,
@@ -1519,10 +1519,10 @@ impl ItemService {
         // second connection from the pool could wait on a saturated one.
         let known: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM item_type WHERE type = $1) \
-                 OR EXISTS(SELECT 1 FROM blog_item_type WHERE type = $1 AND tenant_id = $2)",
+                 OR EXISTS(SELECT 1 FROM site_item_type WHERE type = $1 AND tenant_id = $2)",
         )
         .bind(to)
-        .bind(crate::tenant_scope::blog_host_tenant())
+        .bind(crate::tenant_scope::site_host_tenant())
         .fetch_one(&mut **tx)
         .await
         .context("failed to check item type existence")?;
@@ -1796,11 +1796,11 @@ impl ItemService {
 
     /// The cached copy of item `id`, counted as an item cache hit or miss.
     ///
-    /// The cache is keyed by id alone and shared by every blog, so a cached
-    /// item of another blog than the request's is no item at all here, as
+    /// The cache is keyed by id alone and shared by every site, so a cached
+    /// item of another site than the request's is no item at all here, as
     /// [`Item::find_by_id`] has it (hosted tenancy part 2).
     ///
-    /// `None` is a miss; `Some(None)` is a hit on another blog's item, which
+    /// `None` is a miss; `Some(None)` is a hit on another site's item, which
     /// is settled here without a database read, so asking again and again
     /// for a known foreign id costs no more than a hit.
     fn cached_item(&self, id: Uuid) -> Option<Option<Item>> {
@@ -1820,7 +1820,7 @@ impl ItemService {
             return Ok(cached);
         }
 
-        // Load from database, with its blog, which the cache keeps.
+        // Load from database, with its site, which the cache keeps.
         let Some((item, tenant)) = Item::find_by_id_with_tenant(&self.inner.pool, id).await? else {
             return Ok(None);
         };
@@ -1828,7 +1828,7 @@ impl ItemService {
             .cache
             .insert(id, (Arc::new(item.clone()), tenant));
         if !crate::tenant_scope::admits(tenant) {
-            // Another blog's item does not exist in this request's blog.
+            // Another site's item does not exist in this request's site.
             return Ok(None);
         }
         crate::edge_cache::tags::record_item(id);
@@ -1840,7 +1840,7 @@ impl ItemService {
     /// once: [`Self::load`] for a batch. The ones in the item cache cost no
     /// query and the rest load in one, which fills the cache, so a page
     /// pointing at many items pays one statement cold and none warm, however
-    /// many it points at. An id naming no item, or another blog's item, is
+    /// many it points at. An id naming no item, or another site's item, is
     /// left out. Access is the caller's to decide.
     pub async fn load_many(&self, ids: &[Uuid]) -> Result<Vec<Item>> {
         let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
@@ -1971,7 +1971,7 @@ impl ItemService {
     async fn load_with_overlay_row(&self, id: Uuid, stage_ids: &[Uuid]) -> Result<Option<Item>> {
         // Check cache first (cache is stage-agnostic — items have single stage_id)
         match self.cached_item(id) {
-            // Another blog's item: nothing to read.
+            // Another site's item: nothing to read.
             Some(None) => return Ok(None),
             // Verify the item's stage is in our overlay list
             Some(Some(item)) if stage_ids.contains(&item.stage_id) => {
@@ -1987,7 +1987,7 @@ impl ItemService {
         };
 
         // Only return if the item is in one of the visible stages, and of
-        // this request's blog.
+        // this request's site.
         if stage_ids.contains(&item.stage_id) {
             self.inner
                 .cache
@@ -3031,7 +3031,7 @@ impl ItemService {
             // A group item takes its memberships with it (the delete
             // trigger): the grants computed with its type are dropped
             // (B298b).
-            // Whatever blog the delete runs on (the CLI, the network host):
+            // Whatever site the delete runs on (the CLI, the network host):
             // every owner's type of that name, read from this server's copy.
             // Only the owners of a type of that name are retired.
             if let Ok(owners) = self.inner.groups.owners_of(&item.item_type).await {
@@ -3115,9 +3115,9 @@ impl ItemService {
         {
             return Ok(());
         }
-        // A file of another blog is a file that does not exist here: it is
+        // A file of another site is a file that does not exist here: it is
         // neither refused nor attached (`sync_item_file_references` skips it),
-        // so a write answers the same whichever blog owns the file.
+        // so a write answers the same whichever site owns the file.
         let files: Vec<ManagedFileRefs> = self
             .managed_file_refs(&refs.uris, &refs.ids)
             .await?
@@ -3166,7 +3166,7 @@ impl ItemService {
         files: &[ManagedFileRefs],
         viewer: &UserContext,
     ) -> Result<std::collections::HashSet<Uuid>> {
-        // A file of another blog is never servable, to anyone.
+        // A file of another site is never servable, to anyone.
         let files: Vec<&ManagedFileRefs> = files
             .iter()
             .filter(|f| crate::tenant_scope::admits(f.tenant_id))
@@ -4226,7 +4226,7 @@ impl ItemService {
     ) -> (Option<Uuid>, String) {
         let perm_hash = Self::perm_hash(user);
         let authenticated = u8::from(user.authenticated);
-        // Per blog: a plugin's field rules may read its per blog variables
+        // Per site: a plugin's field rules may read its per site variables
         // (hosted tenancy part 4).
         (
             crate::tenant_scope::tenant(),
@@ -4457,14 +4457,14 @@ impl ItemService {
         }
 
         // Split into cache hits (resolved now) and misses (need a dispatch).
-        // Read before the dispatch, the epoch of the plugins each blog runs
-        // (`plugin::blog_plugins`, hosted tenancy part 10) leads the block
-        // part of every key: a decision made by the plugins a blog ran before
+        // Read before the dispatch, the epoch of the plugins each site runs
+        // (`plugin::site_plugins`, hosted tenancy part 10) leads the block
+        // part of every key: a decision made by the plugins a site ran before
         // a switch is never read after it, even one cached while the switch
         // was being applied.
         let block_digest = format!(
             "{}:{}",
-            crate::plugin::blog_plugins::epoch(),
+            crate::plugin::site_plugins::epoch(),
             Self::block_digest(item)
         );
         let mut missing: Vec<String> = Vec::new();
@@ -4959,11 +4959,11 @@ impl ItemService {
                         continue;
                     }
                 }
-                // In the item's own blog, so what the delete takes with it
-                // (menu links by path) stays that blog's.
-                let blog = Some(tenant).filter(|t| *t != crate::models::tenant::DEFAULT_TENANT_ID);
+                // In the item's own site, so what the delete takes with it
+                // (menu links by path) stays that site's.
+                let site = Some(tenant).filter(|t| *t != crate::models::tenant::DEFAULT_TENANT_ID);
                 let deleted =
-                    crate::tenant_scope::for_job(blog, self.delete(id, &background)).await;
+                    crate::tenant_scope::for_job(site, self.delete(id, &background)).await;
                 match deleted {
                     Ok(true) => outcome.items += 1,
                     Ok(false) => failed.push(id),
@@ -5699,13 +5699,13 @@ impl ItemService {
     }
 
     /// Invalidate a cached item, here and on every other server (which clear
-    /// that blog's items, or every blog's when the blog is not known). Call it
+    /// that site's items, or every site's when the site is not known). Call it
     /// after the write commits.
     pub fn invalidate(&self, id: Uuid) {
-        // The blog the item belongs to: the cached entry's, else the blog the
-        // write ran in. Outside a blog's request (a command, a job with no
-        // blog) on a server that does not hold the item it cannot be told,
-        // and every blog's entries go, as before.
+        // The site the item belongs to: the cached entry's, else the site the
+        // write ran in. Outside a site's request (a command, a job with no
+        // site) on a server that does not hold the item it cannot be told,
+        // and every site's entries go, as before.
         let tenant = self
             .inner
             .cache
@@ -5735,7 +5735,7 @@ impl ItemService {
         self.inner.cache.invalidate_all();
     }
 
-    /// Clear this server's cached items of one blog, and no other blog's:
+    /// Clear this server's cached items of one site, and no other site's:
     /// what another server's [`bump_tenant`] does here.
     pub fn clear_local_tenant(&self, tenant: Uuid) {
         // Infallible: the cache is built with invalidation closures.

@@ -300,7 +300,7 @@ impl UserService {
             .metrics
             .cache_lookup(CacheName::User, self.inner.cache.get(&id))
         {
-            // One cache serves every tenant: an account of another blog is
+            // One cache serves every tenant: an account of another site is
             // nobody here, whatever cookie brought the session.
             return Ok(user.in_scope().then_some(user));
         }

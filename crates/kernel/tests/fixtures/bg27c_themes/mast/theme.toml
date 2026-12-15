@@ -1,6 +1,6 @@
 name = "Mast"
 description = "BG27c fixture: a theme with its own stylesheet and no templates, so it renders the stock base.html."
-for = "Tests of per blog stylesheet linking"
+for = "Tests of per site stylesheet linking"
 
 [options]
 fonts = ["literata", "public-sans"]

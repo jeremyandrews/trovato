@@ -14,13 +14,13 @@
 //! ([`super::sentiment`]). Never an IP address, account, session, user agent,
 //! referrer or a time finer than the day, in a table or in a log line.
 //!
-//! Every count belongs to a blog (hosted tenancy part 6): the blog of the
+//! Every count belongs to a site (hosted tenancy part 6): the site of the
 //! request that searched, [`crate::tenant_scope::write_tenant`], which is the
 //! default tenant on a single site install and outside any request. Rows are
-//! keyed `(tenant_id, day, query)` and `(tenant_id, day)`, so one blog's
+//! keyed `(tenant_id, day, query)` and `(tenant_id, day)`, so one site's
 //! report never counts another's searches.
 //!
-//! Bounded: at most [`MAX_KEYS_PER_WINDOW`] distinct (blog, day, query) keys wait
+//! Bounded: at most [`MAX_KEYS_PER_WINDOW`] distinct (site, day, query) keys wait
 //! between flushes; past that, new queries are dropped and the number dropped is
 //! logged at the next flush. A flush that fails is logged and its batch
 //! dropped, so memory never grows with an unreachable database. A crash loses at
@@ -40,7 +40,7 @@ use super::{SearchSettings, normalize_query};
 /// How often the background task flushes.
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Most distinct (blog, day, query) keys held between two flushes.
+/// Most distinct (site, day, query) keys held between two flushes.
 pub const MAX_KEYS_PER_WINDOW: usize = 10_000;
 
 /// Longest stored query, in characters.
@@ -145,7 +145,7 @@ impl SearchAnalytics {
     }
 
     /// Count one search for `query` that found `result_count` results, on the
-    /// current request's blog.
+    /// current request's site.
     ///
     /// Synchronous and non blocking: a short lock on the in memory map and
     /// nothing else. Does nothing when analytics is off or the query normalizes
@@ -171,7 +171,7 @@ impl SearchAnalytics {
         }
     }
 
-    /// Add one to a per day counter of the current request's blog. Synchronous and non blocking, like
+    /// Add one to a per day counter of the current request's site. Synchronous and non blocking, like
     /// [`record`](Self::record), and likewise a no-op with analytics off.
     pub fn count(&self, settings: &SearchSettings, counter: Counter) {
         if !settings.analytics_enabled {
@@ -268,11 +268,11 @@ fn today() -> NaiveDate {
     chrono::Utc::now().date_naive()
 }
 
-/// Write `batch`, adding to the rows already there. The counts of a blog
+/// Write `batch`, adding to the rows already there. The counts of a site
 /// deleted since they were recorded are left out rather than failing the
-/// whole batch on the foreign key, which would drop every other blog's. The
-/// batch's blogs are locked against deletion (`FOR KEY SHARE`) in the same
-/// statement, so a blog deleted while the flush runs is either seen as gone
+/// whole batch on the foreign key, which would drop every other site's. The
+/// batch's sites are locked against deletion (`FOR KEY SHARE`) in the same
+/// statement, so a site deleted while the flush runs is either seen as gone
 /// or waits for the flush; it never fails it.
 async fn write_batch(pool: &PgPool, batch: Pending) -> Result<()> {
     if !batch.queries.is_empty() {
@@ -413,15 +413,15 @@ mod tests {
         );
     }
 
-    /// A search on a blog is counted on that blog (hosted tenancy part 6):
-    /// the same query on two blogs is two keys, never one.
+    /// A search on a site is counted on that site (hosted tenancy part 6):
+    /// the same query on two sites is two keys, never one.
     #[tokio::test]
-    async fn each_blog_counts_its_own_searches() {
+    async fn each_site_counts_its_own_searches() {
         let a = aggregator();
         let on = SearchSettings::default();
-        let blog = Uuid::now_v7();
+        let site = Uuid::now_v7();
         let scope = crate::tenant_scope::Scope {
-            tenant: blog,
+            tenant: site,
             network_host: false,
         };
         crate::tenant_scope::scope(scope, async {
@@ -433,14 +433,14 @@ mod tests {
         let default = crate::models::tenant::DEFAULT_TENANT_ID;
         let pending = a.lock_pending();
         assert_eq!(
-            pending.queries[&(blog, today(), "shared".to_string())],
+            pending.queries[&(site, today(), "shared".to_string())],
             (1, 1)
         );
         assert_eq!(
             pending.queries[&(default, today(), "shared".to_string())],
             (1, 0)
         );
-        assert_eq!(pending.days[&(blog, today())], [0, 0, 0, 0, 1]);
+        assert_eq!(pending.days[&(site, today())], [0, 0, 0, 0, 1]);
         assert!(!pending.days.contains_key(&(default, today())));
     }
 

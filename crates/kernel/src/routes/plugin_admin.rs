@@ -62,7 +62,7 @@ struct DroppedDeclaration {
 /// What a toggle submission asks: the plugin and `enable` or `disable`.
 ///
 /// A listing button posts its action as its name and the plugin as its
-/// value (`enable=blog`); `plugin_name` and `action` say the same in two
+/// value (`enable=site`); `plugin_name` and `action` say the same in two
 /// fields.
 fn toggle_request(posted: &PostedForm) -> (String, String) {
     if let (Some(name), Some(action)) = (posted.get("plugin_name"), posted.get("action")) {

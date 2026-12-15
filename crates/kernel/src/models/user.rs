@@ -44,7 +44,7 @@ pub struct User {
     pub language: Option<String>,
     pub data: serde_json::Value,
 
-    /// The tenant the account belongs to: a blog, or the default tenant (the
+    /// The tenant the account belongs to: a site, or the default tenant (the
     /// network itself). An account signs in on its own tenant's host only.
     #[serde(default = "default_tenant_id")]
     pub tenant_id: Uuid,

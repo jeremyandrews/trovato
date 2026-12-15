@@ -27,7 +27,7 @@ BEFORE="$(cd ../before && pwd)"
 AFTER="$(pwd)"
 ```
 
-`scripts/ci-build-plugins.sh` builds the plugins (the blog and search ones
+`scripts/ci-build-plugins.sh` builds the plugins (the trovato_blog and search ones
 among them) the way CI does and copies each into `plugins/`, where the
 server's default `PLUGINS_DIR` finds it.
 

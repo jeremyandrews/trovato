@@ -378,7 +378,7 @@ along `base`. The gap token names are fixed for every theme, so a default
 that names one is valid in every theme; `static/css/base.css` defines
 `--gap-none` to `--gap-xl` as the stock widths times `--space-scale`. A
 theme's own `[gap_scale]` widths are read and checked but not yet written
-into the per blog sheet (`theme::tokens::gap_custom_properties` is ready for
+into the per site sheet (`theme::tokens::gap_custom_properties` is ready for
 it); until a later run compiles them, a theme that changes a width sets the
 custom property in its own stylesheet.
 

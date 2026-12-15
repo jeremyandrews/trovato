@@ -1,16 +1,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Every account belongs to one tenant (BG56).
 //!
-//! In `host` mode an account belongs to one blog, or to the network. It signs
+//! In `host` mode an account belongs to one site, or to the network. It signs
 //! in on its own host only, its name and address are unique within the tenant,
-//! `trovato import --blog` loads a blog's accounts with its content, and the
-//! database refuses a network role on a blog account, a blog role or an
+//! `trovato import --site` loads a site's accounts with its content, and the
+//! database refuses a network role on a site account, a site role or an
 //! authored item across tenants. A single site install is unchanged.
 //!
 //! The migration is held by `account_tenant_migration_test.rs`.
 //!
 //! Requires Postgres + Redis. Builds its own `host` mode app, once for every
-//! test here, and removes every blog and account it makes.
+//! test here, and removes every site and account it makes.
 
 mod common;
 
@@ -22,7 +22,7 @@ use trovato_kernel::import::{ImportReport, import_with};
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::User;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
-use trovato_kernel::services::{blog_roles, tenant_service};
+use trovato_kernel::services::{site_roles, tenant_service};
 use trovato_kernel::tenant_scope::{self, Scope};
 use uuid::Uuid;
 
@@ -59,8 +59,8 @@ fn scope_of(tenant: Uuid) -> Scope {
     }
 }
 
-/// A blog with its own domain, owned by a new account `owner` (`mail`).
-struct Blog {
+/// A site with its own domain, owned by a new account `owner` (`mail`).
+struct Site {
     host: String,
     tenant: Uuid,
     machine: String,
@@ -78,12 +78,12 @@ async fn wait_for_route(app: &TestApp, hostname: &str, tenant: Uuid) {
     }
 }
 
-/// A blog made through the production service, removed with its accounts and
+/// A site made through the production service, removed with its accounts and
 /// rows when the test ends.
-async fn seed_blog(app: &TestApp, label: &str, owner: &str, mail: &str) -> Blog {
+async fn seed_site(app: &TestApp, label: &str, owner: &str, mail: &str) -> Site {
     let suffix = &Uuid::now_v7().simple().to_string()[16..];
     let machine = format!("{label}-{suffix}");
-    let created = tenant_service::create_blog_with_new_owner(
+    let created = tenant_service::create_site_with_new_owner(
         &app.db,
         label,
         &machine,
@@ -94,7 +94,7 @@ async fn seed_blog(app: &TestApp, label: &str, owner: &str, mail: &str) -> Blog 
         None,
     )
     .await
-    .expect("create blog");
+    .expect("create site");
     let tenant = created.tenant.id;
     let db = app.db.clone();
     defer_cleanup(move || async move {
@@ -117,7 +117,7 @@ async fn seed_blog(app: &TestApp, label: &str, owner: &str, mail: &str) -> Blog 
     });
     let host = created.primary_domain.expect("a primary domain");
     wait_for_route(app, &host, tenant).await;
-    Blog {
+    Site {
         host,
         tenant,
         machine,
@@ -125,9 +125,9 @@ async fn seed_blog(app: &TestApp, label: &str, owner: &str, mail: &str) -> Blog 
     }
 }
 
-/// Give the blog's account `name` the password [`PASSWORD`].
-async fn set_password(app: &TestApp, blog: &Blog, name: &str) {
-    let user = tenant_scope::scope(scope_of(blog.tenant), User::find_by_name(&app.db, name))
+/// Give the site's account `name` the password [`PASSWORD`].
+async fn set_password(app: &TestApp, site: &Site, name: &str) {
+    let user = tenant_scope::scope(scope_of(site.tenant), User::find_by_name(&app.db, name))
         .await
         .expect("look up the account")
         .expect("the account exists");
@@ -216,8 +216,8 @@ fn user_line(id: Uuid, name: &str, mail: &str) -> serde_json::Value {
     json!({ "type": "user", "id": id, "name": name, "mail": mail, "created": Y2014 })
 }
 
-/// Two blogs each have an `alice` with one address: two accounts. Each signs
-/// in on her own host only, and her session on the other blog's host and on
+/// Two sites each have an `alice` with one address: two accounts. Each signs
+/// in on her own host only, and her session on the other site's host and on
 /// the network host is a signed out one.
 #[test]
 fn the_same_name_and_address_are_two_accounts_that_sign_in_on_their_own_host() {
@@ -227,8 +227,8 @@ fn the_same_name_and_address_are_two_accounts_that_sign_in_on_their_own_host() {
             "alice-{}@{BASE_DOMAIN}",
             &Uuid::now_v7().simple().to_string()[20..]
         );
-        let one = seed_blog(app, "bg56a", "alice", &mail).await;
-        let two = seed_blog(app, "bg56b", "alice", &mail).await;
+        let one = seed_site(app, "bg56a", "alice", &mail).await;
+        let two = seed_site(app, "bg56b", "alice", &mail).await;
         assert_ne!(one.owner, two.owner);
         set_password(app, &one, "alice").await;
         set_password(app, &two, "alice").await;
@@ -244,11 +244,11 @@ fn the_same_name_and_address_are_two_accounts_that_sign_in_on_their_own_host() {
 
         assert!(
             !signed_in_on(app, &two.host, &on_one).await,
-            "blog one's session is signed out on blog two"
+            "site one's session is signed out on site two"
         );
         assert!(
             !signed_in_on(app, NETWORK_HOST, &on_one).await,
-            "blog one's session is signed out on the network host"
+            "site one's session is signed out on the network host"
         );
         assert!(!signed_in_on(app, &one.host, &on_two).await);
 
@@ -267,18 +267,18 @@ fn lookups_read_only_the_scopes_accounts() {
             "bob-{}@{BASE_DOMAIN}",
             &Uuid::now_v7().simple().to_string()[20..]
         );
-        let one = seed_blog(app, "bg56c", "bob", &mail).await;
-        let two = seed_blog(app, "bg56d", "bob", &mail).await;
+        let one = seed_site(app, "bg56c", "bob", &mail).await;
+        let two = seed_site(app, "bg56d", "bob", &mail).await;
 
-        for (blog, other) in [(&one, &two), (&two, &one)] {
-            tenant_scope::scope(scope_of(blog.tenant), async {
+        for (site, other) in [(&one, &two), (&two, &one)] {
+            tenant_scope::scope(scope_of(site.tenant), async {
                 let by_name = User::find_by_name(&app.db, "BOB").await.unwrap().unwrap();
-                assert_eq!(by_name.id, blog.owner);
+                assert_eq!(by_name.id, site.owner);
                 let by_mail = User::find_by_mail(&app.db, &mail.to_uppercase())
                     .await
                     .unwrap()
                     .unwrap();
-                assert_eq!(by_mail.id, blog.owner);
+                assert_eq!(by_mail.id, site.owner);
                 assert!(
                     User::find_by_id(&app.db, other.owner)
                         .await
@@ -296,7 +296,7 @@ fn lookups_read_only_the_scopes_accounts() {
                 assert!(
                     app.state
                         .users()
-                        .find_by_id(blog.owner)
+                        .find_by_id(site.owner)
                         .await
                         .unwrap()
                         .is_some()
@@ -310,17 +310,17 @@ fn lookups_read_only_the_scopes_accounts() {
                 );
 
                 // What a plugin's account reads answer here.
-                let ids = json!([other.owner.to_string(), blog.owner.to_string()]).to_string();
+                let ids = json!([other.owner.to_string(), site.owner.to_string()]).to_string();
                 let loaded = trovato_kernel::host::user::load_users_json(&app.db, &ids)
                     .await
                     .unwrap();
                 let loaded: Vec<serde_json::Value> = serde_json::from_str(&loaded).unwrap();
-                assert_eq!(loaded.len(), 1, "another blog's account is not found");
-                assert_eq!(loaded[0]["id"], json!(blog.owner.to_string()));
+                assert_eq!(loaded.len(), 1, "another site's account is not found");
+                assert_eq!(loaded[0]["id"], json!(site.owner.to_string()));
                 let named = trovato_kernel::host::user::find_user_by_name_json(&app.db, "bob")
                     .await
                     .unwrap();
-                assert!(named.contains(&blog.owner.to_string()), "{named}");
+                assert!(named.contains(&site.owner.to_string()), "{named}");
             })
             .await;
         }
@@ -343,14 +343,14 @@ fn lookups_read_only_the_scopes_accounts() {
     });
 }
 
-/// `trovato blog member add one bob` finds blog one's `bob` only.
+/// `trovato site member add one bob` finds site one's `bob` only.
 #[test]
-fn member_add_finds_the_blogs_own_accounts_only() {
+fn member_add_finds_the_sites_own_accounts_only() {
     run_test(async {
         let app = host_app();
-        let one = seed_blog(app, "bg56e", "ownerone", "").await;
-        let two = seed_blog(app, "bg56f", "ownertwo", "").await;
-        // `bob` exists on blog two only.
+        let one = seed_site(app, "bg56e", "ownerone", "").await;
+        let two = seed_site(app, "bg56f", "ownertwo", "").await;
+        // `bob` exists on site two only.
         tenant_scope::scope(scope_of(two.tenant), async {
             trovato_kernel::models::User::create(
                 &app.db,
@@ -366,15 +366,15 @@ fn member_add_finds_the_blogs_own_accounts_only() {
             .unwrap()
         })
         .await;
-        blog_roles::add_member(&app.db, &one.machine, "bob", &["author"])
+        site_roles::add_member(&app.db, &one.machine, "bob", &["author"])
             .await
             .expect("an unknown name is the same answer as a known one");
-        let members = blog_roles::list_members(&app.db, one.tenant).await.unwrap();
+        let members = site_roles::list_members(&app.db, one.tenant).await.unwrap();
         assert!(
             members.iter().all(|m| m.name != "bob"),
-            "blog two's bob is not blog one's member"
+            "site two's bob is not site one's member"
         );
-        // And a blog's own account is found.
+        // And a site's own account is found.
         tenant_scope::scope(scope_of(one.tenant), async {
             trovato_kernel::models::User::create(
                 &app.db,
@@ -390,23 +390,23 @@ fn member_add_finds_the_blogs_own_accounts_only() {
             .unwrap()
         })
         .await;
-        blog_roles::add_member(&app.db, &one.machine, "bob", &["author"])
+        site_roles::add_member(&app.db, &one.machine, "bob", &["author"])
             .await
             .unwrap();
-        let members = blog_roles::list_members(&app.db, one.tenant).await.unwrap();
+        let members = site_roles::list_members(&app.db, one.tenant).await.unwrap();
         assert!(members.iter().any(|m| m.name == "bob"));
     });
 }
 
-/// `trovato import --blog one`: users, an item and a comment authored by them
-/// in one run; a rerun changes nothing; an id another blog holds fails naming
-/// it, and nothing lands on the default tenant or on blog two.
+/// `trovato import --site one`: users, an item and a comment authored by them
+/// in one run; a rerun changes nothing; an id another site holds fails naming
+/// it, and nothing lands on the default tenant or on site two.
 #[test]
-fn import_loads_a_blogs_accounts_with_its_content() {
+fn import_loads_a_sites_accounts_with_its_content() {
     run_test(async {
         let app = host_app();
-        let one = seed_blog(app, "bg56g", "ownerone", "").await;
-        let two = seed_blog(app, "bg56h", "ownertwo", "").await;
+        let one = seed_site(app, "bg56g", "ownerone", "").await;
+        let two = seed_site(app, "bg56h", "ownertwo", "").await;
 
         let (carol, dave, item, comment) = (
             Uuid::now_v7(),
@@ -456,7 +456,7 @@ fn import_loads_a_blogs_accounts_with_its_content() {
         .fetch_one(&app.db)
         .await
         .unwrap();
-        assert_eq!(members, 2, "an account of a blog is a member of it");
+        assert_eq!(members, 2, "an account of a site is a member of it");
 
         let again = import_for(app, one.tenant, &file).await.expect("rerun");
         assert_eq!(again.changes(), 0, "a rerun is no changes");
@@ -468,11 +468,11 @@ fn import_loads_a_blogs_accounts_with_its_content() {
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
-        assert_eq!(strays, 0, "no account landed on the network or on blog two");
+        assert_eq!(strays, 0, "no account landed on the network or on site two");
 
-        // Blog two holds `carol`'s id: the run for blog two refuses it...
+        // Site two holds `carol`'s id: the run for site two refuses it...
         let refused = import_for(app, two.tenant, &[user_line(carol, "carol", "")]).await;
-        let message = format!("{:#}", refused.expect_err("another blog's id is refused"));
+        let message = format!("{:#}", refused.expect_err("another site's id is refused"));
         assert!(
             message.contains(&one.machine),
             "names the holder: {message}"
@@ -482,7 +482,7 @@ fn import_loads_a_blogs_accounts_with_its_content() {
         let refused = import_for(app, two.tenant, &[delete]).await;
         assert!(
             refused.is_err(),
-            "a delete of another blog's account is refused"
+            "a delete of another site's account is refused"
         );
 
         // A user record on the network host's run is the network's own.
@@ -509,16 +509,16 @@ fn import_loads_a_blogs_accounts_with_its_content() {
 
 /// The database refuses what the triggers name: an item or comment authored
 /// by another tenant's account (from the model and from raw SQL), a network
-/// role on a blog account, and a blog role or membership on another tenant's
+/// role on a site account, and a site role or membership on another tenant's
 /// account. The anonymous account stays allowed.
 #[test]
 fn the_database_refuses_an_account_across_tenants() {
     run_test(async {
         let app = host_app();
-        let one = seed_blog(app, "bg56i", "ownerone", "").await;
-        let two = seed_blog(app, "bg56j", "ownertwo", "").await;
+        let one = seed_site(app, "bg56i", "ownerone", "").await;
+        let two = seed_site(app, "bg56j", "ownertwo", "").await;
 
-        // An item on blog one by blog two's account: raw SQL.
+        // An item on site one by site two's account: raw SQL.
         let raw = sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, tenant_id) \
              VALUES ($1, 'page', 'x', $2, 1, 0, 0, $3)",
@@ -555,7 +555,7 @@ fn the_database_refuses_an_account_across_tenants() {
         .await;
         assert!(model.is_err(), "the model refuses it too");
 
-        // The anonymous author is every tenant's, and the blog's own is fine.
+        // The anonymous author is every tenant's, and the site's own is fine.
         for author in [Uuid::nil(), one.owner] {
             let id = Uuid::now_v7();
             sqlx::query(
@@ -570,7 +570,7 @@ fn the_database_refuses_an_account_across_tenants() {
             .expect("an allowed author");
         }
 
-        // A network role on a blog account.
+        // A network role on a site account.
         let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id IS NULL LIMIT 1")
             .fetch_one(&app.db)
             .await
@@ -580,11 +580,11 @@ fn the_database_refuses_an_account_across_tenants() {
             .bind(role)
             .execute(&app.db)
             .await;
-        assert!(assigned.is_err(), "a blog account holds no network role");
+        assert!(assigned.is_err(), "a site account holds no network role");
 
-        // A blog role on a network account, and a membership of another tenant.
+        // A site role on a network account, and a membership of another tenant.
         let net = network_account(app, "bg56net", false).await;
-        let blog_role: Uuid =
+        let site_role: Uuid =
             sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 LIMIT 1")
                 .bind(one.tenant)
                 .fetch_one(&app.db)
@@ -595,43 +595,43 @@ fn the_database_refuses_an_account_across_tenants() {
             .bind(one.tenant)
             .execute(&app.db)
             .await;
-        assert!(member.is_err(), "a network account is no member of a blog");
+        assert!(member.is_err(), "a network account is no member of a site");
         let assigned = sqlx::query(
             "INSERT INTO user_tenant_role (user_id, tenant_id, role_id) VALUES ($1, $2, $3)",
         )
         .bind(net.id)
         .bind(one.tenant)
-        .bind(blog_role)
+        .bind(site_role)
         .execute(&app.db)
         .await;
-        assert!(assigned.is_err(), "a blog role on a network account");
+        assert!(assigned.is_err(), "a site role on a network account");
         let member = sqlx::query("INSERT INTO user_tenant (user_id, tenant_id) VALUES ($1, $2)")
             .bind(two.owner)
             .bind(one.tenant)
             .execute(&app.db)
             .await;
-        assert!(member.is_err(), "another blog's account is no member");
+        assert!(member.is_err(), "another site's account is no member");
     });
 }
 
-/// `trovato blog create three --owner carol --owner-mail ...` makes `carol`
-/// on blog three, with no password; `reset-password --blog three` sets one,
+/// `trovato site create three --owner carol --owner-mail ...` makes `carol`
+/// on site three, with no password; `reset-password --site three` sets one,
 /// and she signs in on three only.
 #[test]
-fn a_blog_is_created_with_its_owner_on_it() {
+fn a_site_is_created_with_its_owner_on_it() {
     run_test(async {
         let app = host_app();
-        let three = seed_blog(app, "bg56k", "carol", "carol@bg56-three.invalid").await;
+        let three = seed_site(app, "bg56k", "carol", "carol@bg56-three.invalid").await;
         let carol =
             tenant_scope::scope(scope_of(three.tenant), User::find_by_name(&app.db, "carol"))
                 .await
                 .unwrap()
-                .expect("carol is an account of the blog");
+                .expect("carol is an account of the site");
         assert_eq!(carol.tenant_id, three.tenant);
         assert_eq!(carol.mail, "carol@bg56-three.invalid");
         assert!(carol.pass.is_empty(), "no password is set");
         assert!(login(app, &three.host, "carol").await.is_err());
-        let owners = blog_roles::list_members(&app.db, three.tenant)
+        let owners = site_roles::list_members(&app.db, three.tenant)
             .await
             .unwrap();
         assert!(
@@ -640,7 +640,7 @@ fn a_blog_is_created_with_its_owner_on_it() {
                 .any(|m| m.name == "carol" && m.roles == vec!["owner".to_string()])
         );
 
-        // What `user reset-password --blog three carol` does.
+        // What `user reset-password --site three carol` does.
         set_password(app, &three, "carol").await;
         let cookies = login(app, &three.host, "carol")
             .await
@@ -650,13 +650,13 @@ fn a_blog_is_created_with_its_owner_on_it() {
     });
 }
 
-/// An operator on the network host is not signed in on a blog's host, and a
-/// blog account is not on the network's.
+/// An operator on the network host is not signed in on a site's host, and a
+/// site account is not on the network's.
 #[test]
 fn operators_stay_on_the_network() {
     run_test(async {
         let app = host_app();
-        let one = seed_blog(app, "bg56l", "ownerone", "").await;
+        let one = seed_site(app, "bg56l", "ownerone", "").await;
         let admin = network_account(app, "bg56adm", true).await;
         let cookies = login(app, NETWORK_HOST, &admin.name)
             .await
@@ -664,14 +664,14 @@ fn operators_stay_on_the_network() {
         assert!(signed_in_on(app, NETWORK_HOST, &cookies).await);
         assert!(
             !signed_in_on(app, &one.host, &cookies).await,
-            "signed out on a blog"
+            "signed out on a site"
         );
         assert!(login(app, &one.host, &admin.name).await.is_err());
     });
 }
 
 /// A reset or verification token names an account of one tenant and is good
-/// on that tenant's host only: on another blog's host, or the network's, it
+/// on that tenant's host only: on another site's host, or the network's, it
 /// is not found and stays unspent.
 #[test]
 fn a_token_is_redeemed_on_its_own_tenants_host_only() {
@@ -679,8 +679,8 @@ fn a_token_is_redeemed_on_its_own_tenants_host_only() {
         use trovato_kernel::models::email_verification::PURPOSE_REGISTRATION;
         use trovato_kernel::models::{EmailVerificationToken, PasswordResetToken};
         let app = host_app();
-        let one = seed_blog(app, "bg56t", "tokenone", "").await;
-        let two = seed_blog(app, "bg56u", "tokentwo", "").await;
+        let one = seed_site(app, "bg56t", "tokenone", "").await;
+        let two = seed_site(app, "bg56u", "tokentwo", "").await;
 
         let (_, reset) = PasswordResetToken::create(&app.db, one.owner)
             .await

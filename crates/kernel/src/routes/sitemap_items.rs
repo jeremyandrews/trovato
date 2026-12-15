@@ -13,7 +13,7 @@
 //! [`OVERFLOW_REBUILD_AFTER_SECS`], so a busy site does not walk its index for
 //! every row it publishes.
 //!
-//! The walk applies the blog, the stage, `status` and the type exclusions,
+//! The walk applies the site, the stage, `status` and the type exclusions,
 //! which the index carries. The group rules, the per item exclusion and the
 //! anonymous access pass act on the rows of one chunk, which may therefore
 //! hold fewer than [`SITEMAP_CHUNK`] entries; a chunk never borrows from the
@@ -45,8 +45,8 @@ pub const SITEMAP_CHECK_CHUNK: usize = 1_000;
 /// How long a boundary list is kept before the next request rebuilds it.
 const BOUNDARY_LIFETIME_SECS: u64 = 3600;
 
-/// How long a list of no chunks is kept: short, so a blog's first items are
-/// listed soon, but long enough that a blog with nothing to list (or only
+/// How long a list of no chunks is kept: short, so a site's first items are
+/// listed soon, but long enough that a site with nothing to list (or only
 /// excluded types) does not walk its index on every request.
 const EMPTY_BOUNDARY_LIFETIME_SECS: u64 = 60;
 
@@ -120,7 +120,7 @@ impl Exclusions {
     }
 }
 
-/// The blog's published Live rows the walk and the chunks both read, with the
+/// The site's published Live rows the walk and the chunks both read, with the
 /// type exclusions, selecting `columns`.
 fn candidates(exclusions: &Exclusions) -> SelectStatement {
     let col = |name: &str| Expr::col(Alias::new(name));
@@ -380,10 +380,10 @@ struct TranslationRow {
 }
 
 /// The item the front page setting names, from `/item/<uuid>` or an alias of
-/// it on this blog, `None` when the front page is anything else or unset.
+/// it on this site, `None` when the front page is anything else or unset.
 async fn front_page_item(state: &AppState) -> Option<Uuid> {
-    let blog = crate::tenant_scope::blog_host_tenant();
-    let path = state.front_page().path(state.db(), blog).await?;
+    let site = crate::tenant_scope::site_host_tenant();
+    let path = state.front_page().path(state.db(), site).await?;
     // A configured path may carry a query string or a fragment, which the
     // front page keeps for the request and the lookup must not see.
     let path = path.trim();
@@ -426,9 +426,9 @@ pub async fn chunk_xml(state: &AppState, n: usize, size: usize) -> Response {
     };
 
     // The aliases and translations of this chunk's items alone, so a request
-    // reads a chunk's worth however large the site. The blog's own aliases
-    // only (hosted tenancy part 5): another blog's alias of the same path
-    // must not name this blog's page.
+    // reads a chunk's worth however large the site. The site's own aliases
+    // only (hosted tenancy part 5): another site's alias of the same path
+    // must not name this site's page.
     let sources: Vec<String> = items.iter().map(|(id, _)| format!("/item/{id}")).collect();
     let aliases: HashMap<String, String> = match sqlx::query_as::<_, AliasRow>(
         sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
@@ -469,7 +469,7 @@ pub async fn chunk_xml(state: &AppState, n: usize, size: usize) -> Response {
         }
     }
 
-    // The blog's own address (hosted tenancy part 5), `SITE_URL` on a single
+    // The site's own address (hosted tenancy part 5), `SITE_URL` on a single
     // site; never the request's `Host`.
     let base_url = state.base_url();
     let base_url = base_url.as_ref();

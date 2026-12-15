@@ -158,7 +158,7 @@ scrape_configs:
       type: Bearer
       credentials_file: /etc/prometheus/trovato-metrics-token
     static_configs:
-      - targets: ["blog-1.internal:3000"]
+      - targets: ["site-1.internal:3000"]
 ```
 
 Before this, `/metrics` answered anyone who could reach the server. A

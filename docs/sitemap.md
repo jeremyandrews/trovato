@@ -20,9 +20,9 @@ A plugin may not claim any of these paths, nor `/robots.txt` or `/llms.txt`.
 
 `/llms.txt` serves the text of the `llms_txt` site setting as
 `text/plain; charset=utf-8`, beside `/robots.txt`. Write it in the admin at
-`/admin/config/site` (network site) or load it with `trovato config import`,
-which on a hosted install takes `--blog <machine_name>` for a blog's own text.
-With no text set the answer is 404. A blog never serves the network's text.
+`/admin/config/site` (main site) or load it with `trovato config import`,
+which on a hosted install takes `--site <machine_name>` for a site's own text.
+With no text set the answer is 404. A hosted site never serves the main site's text.
 
 ## Item chunks
 
@@ -72,7 +72,7 @@ that the page needs a `noindex` meta tag.
 
 `/sitemap-pages.xml` lists each gather on this site whose `canonical_url` has
 no `{argument}` segment, which the anonymous visitor may run and which a URL
-alias on the blog sends to the gather: a `canonical_url` alone does not serve
+alias on the site sends to the gather: a `canonical_url` alone does not serve
 the page. A gather that
 needs a permission the anonymous role lacks is not listed. Entries carry no
 `<lastmod>`. Gathers with arguments, such as `/topics/{slug}`, are not listed.

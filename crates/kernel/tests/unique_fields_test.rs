@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Unique fields (BG11 part 4a): a field marked `unique` never holds the same
-//! value twice within one type on one blog, decided by the database for every
+//! value twice within one type on one site, decided by the database for every
 //! writer.
 //!
-//! The claims live in `item_unique`, one row per (blog, type, field, value
+//! The claims live in `item_unique`, one row per (site, type, field, value
 //! key), written in each item write's own transaction. These tests write
 //! through every path that writes items (`ItemService` creates, updates and
 //! stage saves, stage publish and discard, `trovato import`, config import of
@@ -11,7 +11,7 @@
 //! with SQL, so they compile on a tree that has no claims at all.
 //!
 //! Every type here is named `bg11u_…`; each test removes its items, types,
-//! stages and blogs when it ends, and the claims go with the items.
+//! stages and sites when it ends, and the claims go with the items.
 
 mod common;
 
@@ -58,7 +58,7 @@ fn unique_fields() -> Value {
     ])
 }
 
-/// Remove every item of `item_type` (on every blog), with what points at
+/// Remove every item of `item_type` (on every site), with what points at
 /// them, when the test ends: registered after the type's own cleanup, so it
 /// runs first.
 fn forget_items_of(app: &TestApp, item_type: &str) {
@@ -175,13 +175,13 @@ async fn items_of(app: &TestApp, item_type: &str) -> i64 {
         .unwrap()
 }
 
-/// A blog of its own, removed when the test ends (after the items on it,
+/// A site of its own, removed when the test ends (after the items on it,
 /// whose cleanup is registered later and so runs first).
-async fn blog(app: &TestApp, label: &str) -> Uuid {
+async fn site(app: &TestApp, label: &str) -> Uuid {
     let machine = format!("bg11u-{label}-{}", &suffix()[8..]);
     let tenant = trovato_kernel::models::tenant::Tenant::create(&app.db, &machine, &machine)
         .await
-        .expect("create a blog")
+        .expect("create a site")
         .id;
     let pool = app.db.clone();
     defer_cleanup(move || async move {
@@ -198,7 +198,7 @@ async fn blog(app: &TestApp, label: &str) -> Uuid {
 }
 
 /// `future` run as a request on `tenant`'s own host.
-async fn on_blog<F: std::future::Future>(tenant: Uuid, future: F) -> F::Output {
+async fn on_site<F: std::future::Future>(tenant: Uuid, future: F) -> F::Output {
     tenant_scope::scope(
         Scope {
             tenant,
@@ -238,7 +238,7 @@ fn email(tag: &str, marker: &str) -> String {
 // The guarantee, and its scope
 // =============================================================================
 
-/// Two creates of one `email` value racing on one blog: the database decides,
+/// Two creates of one `email` value racing on one site: the database decides,
 /// so exactly one item is stored and the other write is refused with the
 /// `unique` error naming the field.
 #[test]
@@ -275,33 +275,33 @@ fn two_concurrent_creates_of_one_email_give_one_item_and_one_unique_error() {
     });
 }
 
-/// The scope is one type on one blog: the same value saves on a second blog
+/// The scope is one type on one site: the same value saves on a second site
 /// and in a second type.
 #[test]
-fn the_same_value_saves_on_two_blogs_and_on_two_types() {
+fn the_same_value_saves_on_two_sites_and_on_two_types() {
     run_test(async {
         let app = shared_app().await;
-        let first = blog(app, "one").await;
-        let second = blog(app, "two").await;
-        let t = content_type(app, "blogs", unique_fields()).await;
+        let first = site(app, "one").await;
+        let second = site(app, "two").await;
+        let t = content_type(app, "sites", unique_fields()).await;
         let other = content_type(app, "other", unique_fields()).await;
         let value = email("shared", &suffix());
         let fields = json!({ "field_email": value });
 
-        on_blog(first, create(app, &t, fields.clone()))
+        on_site(first, create(app, &t, fields.clone()))
             .await
-            .expect("the first blog saves");
-        on_blog(second, create(app, &t, fields.clone()))
+            .expect("the first site saves");
+        on_site(second, create(app, &t, fields.clone()))
             .await
-            .expect("the second blog saves the same value");
-        let again = on_blog(first, create(app, &t, fields.clone()))
+            .expect("the second site saves the same value");
+        let again = on_site(first, create(app, &t, fields.clone()))
             .await
-            .expect_err("the first blog refuses it a second time");
+            .expect_err("the first site refuses it a second time");
         assert_eq!(refusals(&again), unique_on("field_email"));
 
-        on_blog(first, create(app, &other, fields.clone()))
+        on_site(first, create(app, &other, fields.clone()))
             .await
-            .expect("another type on the first blog saves it");
+            .expect("another type on the first site saves it");
 
         let tenants: Vec<Uuid> = sqlx::query_scalar(
             "SELECT tenant_id FROM item_unique WHERE item_type = $1 ORDER BY tenant_id",
@@ -312,7 +312,7 @@ fn the_same_value_saves_on_two_blogs_and_on_two_types() {
         .unwrap();
         let mut expected = vec![first, second];
         expected.sort();
-        assert_eq!(tenants, expected, "one claim per blog");
+        assert_eq!(tenants, expected, "one claim per site");
     });
 }
 

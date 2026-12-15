@@ -657,7 +657,7 @@ fn a_failed_startup_leaves_tap_install_pending() {
     });
 }
 
-/// A command that sets a blog's theme makes none of the writes a starting
+/// A command that sets a site's theme makes none of the writes a starting
 /// server makes for itself.
 ///
 /// It loads the plugins and themes as a server does, then exits. Started as
@@ -673,7 +673,7 @@ fn the_theme_command_makes_no_starting_servers_writes() {
     run_test(async {
         let (pool, lock) = locked().await;
 
-        // A blog to set, with an owner of its own, both removed at the end.
+        // A site to set, with an owner of its own, both removed at the end.
         let suffix = &Uuid::now_v7().simple().to_string()[16..];
         let owner = Uuid::now_v7();
         sqlx::query(
@@ -686,7 +686,7 @@ fn the_theme_command_makes_no_starting_servers_writes() {
         .execute(&pool)
         .await
         .expect("an owner");
-        let created = trovato_kernel::services::tenant_service::create_blog(
+        let created = trovato_kernel::services::tenant_service::create_site(
             &pool,
             "Theme command",
             &format!("u40-cli-{suffix}"),
@@ -696,7 +696,7 @@ fn the_theme_command_makes_no_starting_servers_writes() {
             None,
         )
         .await
-        .expect("a blog");
+        .expect("a site");
         let tenant = created.tenant.id;
         let host = created.primary_domain.expect("a primary domain");
         common::defer_cleanup(move || async move {
@@ -704,7 +704,7 @@ fn the_theme_command_makes_no_starting_servers_writes() {
             // the fixture, before this runs.
             let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
             let db = PgPool::connect(&url).await.expect("a pool for the cleanup");
-            // The blog's own rows, its roles among them, then the blog.
+            // The site's own rows, its roles among them, then the site.
             for statement in [
                 "DELETE FROM plugin_tenant WHERE tenant_id = $1",
                 "DELETE FROM user_tenant_role WHERE tenant_id = $1",
@@ -777,7 +777,7 @@ fn the_theme_command_makes_no_starting_servers_writes() {
         .bind(tenant)
         .fetch_optional(&pool)
         .await
-        .expect("read the blog's theme");
+        .expect("read the site's theme");
 
         restore_status(&pool, NAME, saved).await;
         unlock(pool, lock).await;

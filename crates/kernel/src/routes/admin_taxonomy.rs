@@ -1408,7 +1408,7 @@ pub(crate) async fn term_edit_submit(
     if category.hierarchy > 0 {
         match state.categories().set_parents(tag_id, &parent_ids).await {
             Ok(true) => {}
-            Ok(false) => tracing::warn!(%tag_id, "tag parents not set: not this blog's tag"),
+            Ok(false) => tracing::warn!(%tag_id, "tag parents not set: not this site's tag"),
             Err(e) => tracing::error!(error = %e, "failed to update tag parents"),
         }
     }

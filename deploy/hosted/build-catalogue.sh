@@ -12,7 +12,7 @@
 # same rule as the kernel's: same major, minor no newer), or its manifest does
 # not say `default_enabled = false`: serve installs a newly found plugin that
 # is enabled by default before any policy is set, so it would run on every
-# blog. A plugin's directory in <out_dir> is replaced only once its
+# site. A plugin's directory in <out_dir> is replaced only once its
 # replacement is complete.
 #
 #   deploy/hosted/build-catalogue.sh <out_dir>
@@ -90,7 +90,7 @@ while read -r name git rev package; do
         die "$name: api_version $api does not load on kernel API $TROVATO_API_VERSION (same major, minor no newer)"
     fi
     [ "$(manifest_value default_enabled "$manifest")" = false ] ||
-        die "$name: the manifest must say default_enabled = false, or serve would enable it on every blog before its policy is set"
+        die "$name: the manifest must say default_enabled = false, or serve would enable it on every site before its policy is set"
 
     (cd "$src" && "$CARGO" build --release --target wasm32-wasip1 --target-dir "$src/target" -p "$package")
 

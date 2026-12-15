@@ -97,12 +97,12 @@ in the generations, and is bounded by the cache's time limit.
   restart empty or from an old snapshot, fail over to a replica lagging up to
   L bumps, fail back to an earlier primary, or lose the hash. Its invariant
   `BoundedStaleness` is the guarantee above, timed from the write that made a
-  cached value stale. A cell is one kind's cache for one blog; the cells in
+  cached value stale. A cell is one kind's cache for one site; the cells in
   `Scoped` are bumped through the stream, a log whose length a server
   remembers, the others by counters. `CacheGenerations.cfg` (two servers, one
   cell bumped through the stream, lag two; 25 million states, about six
   minutes) is the design the code implements and passes. Bounded to one cell:
-  a second cell (two blogs) did not finish in ten minutes on eight cores, and
+  a second cell (two sites) did not finish in ten minutes on eight cores, and
   a cell does not read another's entries in this model. The counters of the
   whole kind bumps are unchanged by BG62 and keep the Redis tests below; the `CacheGenerations_*.cfg`
   files are the design before B405 and each design missing one of its parts,
@@ -117,22 +117,22 @@ in the generations, and is bounded by the cache's time limit.
   `a_watcher_that_starts_while_redis_is_unreachable_clears_on_its_first_read`,
   `a_write_between_the_baseline_and_the_first_poll_is_cleared`,
   `a_clear_that_did_not_take_is_tried_again_without_a_new_bump`, and for the
-  stream `a_bump_for_one_blog_reaches_every_server_as_that_blog_only`,
-  `a_bump_for_one_blog_that_fails_is_owed_and_arrives` and
-  `an_unreadable_per_blog_bump_clears_every_kind`. At the layer of the defect,
-  `a_write_on_one_blog_leaves_another_blogs_cached_item_in_place` in
+  stream `a_bump_for_one_site_reaches_every_server_as_that_site_only`,
+  `a_bump_for_one_site_that_fails_is_owed_and_arrives` and
+  `an_unreadable_per_site_bump_clears_every_kind`. At the layer of the defect,
+  `a_write_on_one_site_leaves_another_sites_cached_item_in_place` in
   `tenant_isolation_test.rs` (written without a database to run it on; see
   "What was not measured").
   `crates/kernel/tests/edge_cache_test.rs` does the same for the drain:
   `a_purge_the_plugin_failed_is_sent_again_by_the_next_drain` and
   `a_drain_whose_caller_stops_waiting_still_dispatches_what_it_took`.
 
-## Invalidation per blog
+## Invalidation per site
 
-On a hosted install one server holds the caches of every blog, keyed
-`(blog, key)` or with the blog stored in the entry. Until BG62 a write
-invalidated by *kind* for the whole install, so a write on one blog emptied
-every blog's entries of that kind.
+On a hosted install one server holds the caches of every site, keyed
+`(site, key)` or with the site stored in the entry. Until BG62 a write
+invalidated by *kind* for the whole install, so a write on one site emptied
+every site's entries of that kind.
 
 ### Root cause
 
@@ -146,31 +146,31 @@ Two paths, and the second does the damage:
 2. The **bump** that follows is a counter for the whole kind, and every
    server's watcher answers a changed counter by clearing the whole kind,
    *the writing server's included* ("a bump clears the whole kind, including
-   on the server that wrote"). So a write on blog A, one item id, ends with
-   every blog's item cache empty on every server within one poll.
+   on the server that wrote"). So a write on site A, one item id, ends with
+   every site's item cache empty on every server within one poll.
 
 That is the measured figure the hosted tenancy design recorded (part 11,
-`measure_a_thousand_blogs`): a read only pass over 1,000 blogs hits the item
+`measure_a_thousand_sites`): a read only pass over 1,000 sites hits the item
 cache every time, and with one write in ten reads the hit rate falls to about
-1% (0.2% to 1.1% over five runs). The rejected alternative there, a per blog
+1% (0.2% to 1.1% over five runs). The rejected alternative there, a per site
 generation behind a lock on every read, was argued and not measured; the cost
 it feared is not needed, as below.
 
 ### The mechanism
 
-A write that belongs to one blog calls `bump_tenant(kind, blog)`. It adds an
-entry `(kind, blog)` to the Redis stream `cache:gen:scoped` (`XADD ... MINID ~
+A write that belongs to one site calls `bump_tenant(kind, site)`. It adds an
+entry `(kind, site)` to the Redis stream `cache:gen:scoped` (`XADD ... MINID ~
 <ten minutes ago>`), and does **not** touch the counter. Each poll already
 reads the hash in one transaction; it now also reads the stream from the id it
 last saw (`XRANGE <id> + COUNT n`, plus `XREVRANGE + - COUNT 1` for the newest
 entry), and the watcher calls the cache's clear with
-`Invalidation::Tenant(kind, blog)` for each distinct entry. The cache drops
-that blog's entries (`invalidate_entries_if` on the entry's blog) and nothing
-else. A write that is not one blog's (a counter bump, `bump`) still clears the
-whole kind, as do operator actions on the network host, a catalogue or
+`Invalidation::Tenant(kind, site)` for each distinct entry. The cache drops
+that site's entries (`invalidate_entries_if` on the entry's site) and nothing
+else. A write that is not one site's (a counter bump, `bump`) still clears the
+whole kind, as do operator actions on the main site, a catalogue or
 template change, and anything not yet converted below.
 
-Nothing is read on the hot path: the entries already carry their blog, so a
+Nothing is read on the hot path: the entries already carry their site, so a
 read does the lookup it did before. What changed is the clear, which is
 off the read path.
 
@@ -198,7 +198,7 @@ Every guarantee above holds for the stream the way it holds for the counters:
 - **Many entries.** One poll takes at most 2,000 entries and reads on at once
   if there are more, so a burst does not wait a tick per batch.
 
-A poll's cost follows the write rate, not the number of blogs: the hash holds
+A poll's cost follows the write rate, not the number of sites: the hash holds
 one field per kind (19), and the stream is read from an id.
 
 ### Choosing it: what was measured
@@ -206,14 +206,14 @@ one field per kind (19), and the stream is read from an id.
 Redis commands against a local Redis 7, on a busy shared machine, so read the
 ratios, not the microseconds:
 
-| Candidate | Read path | Poll, 1,000 blogs | Poll, 10,000 blogs |
+| Candidate | Read path | Poll, 1,000 sites | Poll, 10,000 sites |
 |---|---|---|---|
-| Counter per `(kind, blog)` in the hash `cache:gen` | one in process map lookup per read, beside the entry | `HGETALL` of 1,000 fields: 0.56 ms avg, 14.8 KB | 4.6 ms avg, 168 KB |
-| **Stream of `(kind, blog)` bumps** (chosen) | none: the entry carries its blog | `XRANGE` of 50 entries: 0.25 ms avg; with nothing new, 0.12 ms | the same: it does not depend on the number of blogs |
-| Entry stamped with its blog's generation | one sharded map read per cache read | as the counters, or as the stream if the generations arrive by it | |
-| `invalidate_entries_if` by blog, driven by the stream | none | as the stream | |
+| Counter per `(kind, site)` in the hash `cache:gen` | one in process map lookup per read, beside the entry | `HGETALL` of 1,000 fields: 0.56 ms avg, 14.8 KB | 4.6 ms avg, 168 KB |
+| **Stream of `(kind, site)` bumps** (chosen) | none: the entry carries its site | `XRANGE` of 50 entries: 0.25 ms avg; with nothing new, 0.12 ms | the same: it does not depend on the number of sites |
+| Entry stamped with its site's generation | one sharded map read per cache read | as the counters, or as the stream if the generations arrive by it | |
+| `invalidate_entries_if` by site, driven by the stream | none | as the stream | |
 
-The counters grow the poll with the number of blogs (the 10,000 field
+The counters grow the poll with the number of sites (the 10,000 field
 `HGETALL` the design ruled out). Stamping every entry with a generation puts a
 map read on every cache hit; its read cost was not timed here, because the
 stream plus `invalidate_entries_if` removes the need. The read path timings,
@@ -223,51 +223,51 @@ and the effect of building the item and permission caches with
 
 ### What is converted
 
-`CacheKind::Items` (`ItemService::invalidate`, when the item's blog is known:
-the cached entry's blog, else the request's) and `CacheKind::Permissions`
-(`blog_roles`: `add_role`, `remove_permissions`, `add_member`,
+`CacheKind::Items` (`ItemService::invalidate`, when the item's site is known:
+the cached entry's site, else the request's) and `CacheKind::Permissions`
+(`site_roles`: `add_role`, `remove_permissions`, `add_member`,
 `remove_member`). A write on a server that neither holds the item nor runs in
-a blog's request, a command or a job with no blog, still bumps the whole kind.
+a site's request, a command or a job with no site, still bumps the whole kind.
 
 Later parts, each a conversion of one kind and its writers, none changing the
 mechanism:
 
-1. **Gather.** `GatherService::refresh_local` reloads every blog's query
-   definitions from Postgres; the per blog version reloads one blog's. Its
-   `distinct_values_cache` is keyed by query and needs the blog in the key.
+1. **Gather.** `GatherService::refresh_local` reloads every site's query
+   definitions from Postgres; the per site version reloads one site's. Its
+   `distinct_values_cache` is keyed by query and needs the site in the key.
 2. **Categories, Menus, Redirects, FieldAccess, SiteConfig, Lenses,
-   GroupTypes, BlogPlugins, Themes, TextFormats, Locale, Languages, Users.**
-   Each cache needs the blog in its key or entries, then its writers pass the
-   blog.
+   GroupTypes, SitePlugins, Themes, TextFormats, Locale, Languages, Users.**
+   Each cache needs the site in its key or entries, then its writers pass the
+   site.
 3. **`PermissionService::invalidate_user`** drops a user's entries on every
-   blog (a role change on the network): left whole, since a user's roles span
-   blogs.
+   site (a role change on the network): left whole, since a user's roles span
+   sites.
 4. **Writes through a plugin's `db` host functions** (`clear_then_bump`, by
-   table name) cannot name a blog and clear the whole kind.
+   table name) cannot name a site and clear the whole kind.
 5. **`stage` and `search` item bumps** (stage moves, search reindex) clear the
    whole item kind.
 
 ### Groups
 
-A group is a room inside a blog: grouped content, memberships and group
-types belong to the blog. With per blog invalidation alone a write in one
-group of a blog drops that blog's cached items, so a blog with many groups
+A group is a room inside a site: grouped content, memberships and group
+types belong to the site. With per site invalidation alone a write in one
+group of a site drops that site's cached items, so a site with many groups
 sees the neighbour problem again at the group level. Per group invalidation
 would need an item's group at invalidation time (a join, or the group stored in
 the entry) and a second dimension on the stream entry. It was **planned, not
 built**: it needs the item cache's entry to carry its groups, which changes
 every insert site, and a hot path cost this change must not take without a
-number. The recommendation is to build it only if the one blog, 100 groups
+number. The recommendation is to build it only if the one site, 100 groups
 measurement (item hit rate with writes spread over the groups) shows a hit rate
-well below the per blog one; the numbers were not taken here (no database), so
+well below the per site one; the numbers were not taken here (no database), so
 this stays a numbered later part: **Part G1**, add the group to the stream
-entry and the entry's key, clear by `(blog, group)`.
+entry and the entry's key, clear by `(site, group)`.
 
 ### Shared caps
 
-`RedirectCache` holds 10,000 entries for the whole install; one blog's churn
-evicts another's. Its fix is a per blog share or weighted eviction, and the
-measurement is one blog redirecting hard while another's hit rate is read.
+`RedirectCache` holds 10,000 entries for the whole install; one site's churn
+evicts another's. Its fix is a per site share or weighted eviction, and the
+measurement is one site redirecting hard while another's hit rate is read.
 **Part C1**, not done here. The same applies to every cache with one install
 wide `MAX_CAPACITY` (items, permissions, field access, categories): their
 neighbour effect is capacity, not invalidation, and is measured the same way.
@@ -275,9 +275,9 @@ neighbour effect is capacity, not invalidation, and is measured the same way.
 ### What was not measured
 
 This change was built where no Postgres was available. The generation tests
-that need only Redis ran (`cache_test`: the three `per_blog` and `one_blog`
+that need only Redis ran (`cache_test`: the three `per_site` and `one_site`
 tests, and the existing ones for owed bumps, baseline, reset and epoch). The
-benchmark (`measure_a_thousand_blogs`, before and after), the single site
+benchmark (`measure_a_thousand_sites`, before and after), the single site
 bench (`scripts/bench.sh`), the groups hit rate and the shared cap numbers
 were not run, and so are not in this page.
 
@@ -296,11 +296,11 @@ reset. An unread stream key and a trimmed prefix both show this way.
 
 Limits that keep the work bounded:
 
-- **Pending predicates.** A blog's clear leaves a predicate in the cache that
+- **Pending predicates.** A site's clear leaves a predicate in the cache that
   each read passes until the cache sweeps it. A poll that names more than 32
-  blogs of one kind clears the whole kind instead (`SCOPED_COLLAPSE`), which
+  sites of one kind clears the whole kind instead (`SCOPED_COLLAPSE`), which
   leaves none. The cost of a hit with a few pending predicates was not timed.
-- **Owed bumps.** After an outage a poll sends at most 500 owed per blog
+- **Owed bumps.** After an outage a poll sends at most 500 owed per site
   bumps; more are sent as whole kind bumps, so the recovery transaction stays
   small.
 - **A Redis that refuses the stream commands** (an ACL). The poll drops the
@@ -308,7 +308,7 @@ Limits that keep the work bounded:
   bumps the kind whole, so every server still clears on the counter.
 
 During a rolling upgrade a server that predates this change reads only the
-hash and does not see a per blog bump, so it serves an item or a blog's
+hash and does not see a per site bump, so it serves an item or a site's
 permission entry until its time to live runs out. The Items and Permissions
 caches bound that by their expiry; a rollout that cannot accept it bumps the
 affected kinds whole once the last old server is gone.

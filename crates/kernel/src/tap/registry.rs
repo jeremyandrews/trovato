@@ -68,10 +68,10 @@ impl TapRegistry {
     /// Get handlers for a tap, in weight order: those of the plugins active
     /// in the current scope.
     ///
-    /// On a blog's own host (`host` mode, a request there or a job enqueued
-    /// from it) a plugin the blog does not run has no handler, as if it were
-    /// absent (`plugin::blog_plugins`, hosted tenancy part 10), and on the
-    /// network host likewise one the network's own blog does not run (BG52b);
+    /// On a site's own host (`host` mode, a request there or a job enqueued
+    /// from it) a plugin the site does not run has no handler, as if it were
+    /// absent (`plugin::site_plugins`, hosted tenancy part 10), and on the
+    /// network host likewise one the network's own site does not run (BG52b);
     /// outside a `host` mode request every loaded plugin's handler is here,
     /// borrowed as it always was.
     ///
@@ -81,7 +81,7 @@ impl TapRegistry {
         if all.is_empty() {
             return Cow::Borrowed(all);
         }
-        let Some(here) = crate::plugin::blog_plugins::here() else {
+        let Some(here) = crate::plugin::site_plugins::here() else {
             return Cow::Borrowed(all);
         };
         let active = |h: &&TapHandler| here.runs(&h.plugin.info.name);
@@ -101,10 +101,10 @@ impl TapRegistry {
     }
 
     /// Check if any plugin active in the current scope implements a tap.
-    /// Reads the blog's plugins once and copies no handler.
+    /// Reads the site's plugins once and copies no handler.
     pub fn has_tap(&self, tap_name: &str) -> bool {
         let all = self.all_handlers(tap_name);
-        match crate::plugin::blog_plugins::here() {
+        match crate::plugin::site_plugins::here() {
             None => !all.is_empty(),
             Some(here) => all.iter().any(|h| here.runs(&h.plugin.info.name)),
         }
@@ -119,7 +119,7 @@ impl TapRegistry {
     /// current scope.
     pub fn handler_count(&self, tap_name: &str) -> usize {
         let all = self.all_handlers(tap_name);
-        match crate::plugin::blog_plugins::here() {
+        match crate::plugin::site_plugins::here() {
             None => all.len(),
             Some(here) => all
                 .iter()
@@ -212,6 +212,6 @@ mod tests {
 
         assert!(names.contains(&"tap_item_info"));
         assert!(names.contains(&"tap_item_access"));
-        assert_eq!(names.len(), 4); // blog implements 4 taps
+        assert_eq!(names.len(), 4); // site implements 4 taps
     }
 }

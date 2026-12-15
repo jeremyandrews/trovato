@@ -357,8 +357,8 @@ impl Comment {
             .status
             .unwrap_or_else(|| CommentStatus::Published.as_i16());
 
-        // The comment takes its item's blog, and only an item the request's
-        // blog can see takes one: on another blog's item nothing is written.
+        // The comment takes its item's site, and only an item the request's
+        // site can see takes one: on another site's item nothing is written.
         let comment = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             "INSERT INTO comment (id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tenant_id) \
              SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, tenant_id FROM item WHERE id = $2{} \
@@ -387,7 +387,7 @@ impl Comment {
         executor: E,
         id: Uuid,
     ) -> Result<Option<Self>> {
-        // Another blog's comment does not exist in this request's blog.
+        // Another site's comment does not exist in this request's site.
         let comment = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             "SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth FROM comment WHERE id = $1{}",
             crate::tenant_scope::sql_filter("tenant_id")

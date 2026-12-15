@@ -23,11 +23,11 @@ use crate::services::email::Attachment;
 pub struct OutgoingMail {
     /// `Message-ID` without angle brackets, stable across retries.
     pub message_id: String,
-    /// Display name for `From`, the blog's name.
+    /// Display name for `From`, the site's name.
     pub from_name: Option<String>,
     /// `From` address, the network's sending address.
     pub from_address: String,
-    /// `Reply-To`, the blog's own address when it has one.
+    /// `Reply-To`, the site's own address when it has one.
     pub reply_to: Option<String>,
     /// The one recipient.
     pub to: String,
@@ -336,7 +336,7 @@ mod tests {
     fn mail() -> OutgoingMail {
         OutgoingMail {
             message_id: "outbox-7@example.test".to_string(),
-            from_name: Some("Blog \"One\", with <brackets>".to_string()),
+            from_name: Some("Site \"One\", with <brackets>".to_string()),
             from_address: "noreply@example.test".to_string(),
             reply_to: Some("owner@example.test".to_string()),
             to: "reader@example.test".to_string(),
@@ -372,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blog_name_with_quotes_and_brackets_stays_one_display_name() {
+    fn a_site_name_with_quotes_and_brackets_stays_one_display_name() {
         let text = formatted(&mail());
         let from = text.lines().find(|l| l.starts_with("From: ")).unwrap();
         assert!(from.ends_with("<noreply@example.test>"), "{from}");

@@ -162,8 +162,8 @@ interface db {
     /// the plugin's own allowlist (-16 otherwise) and carry the columns
     /// `item_id`, `model`, `embedding` and `tenant_id`, which are
     /// the only ones read. Every value is a bound parameter. The kernel scopes
-    /// the search to the request's blog; `network_wide` spans every blog on the
-    /// network host, for the `trovato_semantic` plugin only. On a blog host any
+    /// the search to the request's site; `network_wide` spans every site on the
+    /// network host, for the `trovato_semantic` plugin only. On a site host any
     /// other plugin that declares the table is refused (-16). A bad request is
     /// -14. Added by B359d: a new function,
     /// no signature changed.
@@ -172,9 +172,9 @@ interface db {
     /// Store one embedding in a table the plugin owns. `request-json` is
     /// `{"table", "item_id", "field_name", "model", "vector": [f32]}`; the row
     /// replaces the one of the same item, field and model, and takes the
-    /// item's blog, read from the item row. The answer is a JSON array of the
+    /// item's site, read from the item row. The answer is a JSON array of the
     /// rows written (`{item_id}`), empty when the item does not exist on the
-    /// request's blog. The table must be in the plugin's own allowlist (-16
+    /// request's site. The table must be in the plugin's own allowlist (-16
     /// otherwise), and only the `trovato_semantic` plugin may call this (-16
     /// for any other). A bad request is -14. Added by B359e: a new function,
     /// no signature changed.

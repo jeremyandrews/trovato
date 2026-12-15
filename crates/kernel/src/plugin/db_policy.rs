@@ -188,10 +188,10 @@ const PROTECTED_TABLES: &[&str] = &[
     "plugin_migration",
     "plugin_permission",
     "plugin_status",
-    // Which plugins each blog runs, and how each is offered to blogs (hosted
-    // tenancy part 10): the operator's and the blog owner's to change, never
+    // Which plugins each site runs, and how each is offered to sites (hosted
+    // tenancy part 10): the operator's and the site owner's to change, never
     // a plugin's.
-    "plugin_blog_policy",
+    "plugin_site_policy",
     "plugin_tenant",
     "recovery_codes",
     "recovery_email_challenges",
@@ -206,7 +206,7 @@ const PROTECTED_TABLES: &[&str] = &[
     "user_roles",
     "user_mail_preference",
     "user_tenant",
-    // Who holds which role on which blog (hosted tenancy part 8): a write
+    // Who holds which role on which site (hosted tenancy part 8): a write
     // here is a grant.
     "user_tenant_role",
     "user_recovery_codes",
@@ -264,8 +264,8 @@ pub struct DbPolicy {
     /// Whether the plugin declared `raw_sql = true` (gates `query-raw` /
     /// `execute-raw`).
     raw_sql: bool,
-    /// The tables the plugin declares per blog (`blog_tables`, BG54a).
-    blog_tables: HashSet<String>,
+    /// The tables the plugin declares per site (`site_tables`, BG54a).
+    site_tables: HashSet<String>,
 }
 
 impl DbPolicy {
@@ -284,13 +284,13 @@ impl DbPolicy {
             plugin: plugin.into(),
             tables: tables.into_iter().collect(),
             raw_sql,
-            blog_tables: HashSet::new(),
+            site_tables: HashSet::new(),
         }
     }
 
-    /// Whether the plugin declares `table` per blog (`blog_tables`).
-    pub fn declares_blog_table(&self, table: &str) -> bool {
-        self.blog_tables.contains(table)
+    /// Whether the plugin declares `table` per site (`site_tables`).
+    pub fn declares_site_table(&self, table: &str) -> bool {
+        self.site_tables.contains(table)
     }
 
     /// Derive the effective policy from a plugin's manifest and migration SQL.
@@ -343,15 +343,15 @@ impl DbPolicy {
 
         let mut policy = Self::from_parts(info.name.clone(), tables, raw_sql);
         if let Some(caps) = &info.capabilities {
-            policy.blog_tables = caps
-                .blog_tables
+            policy.site_tables = caps
+                .site_tables
                 .iter()
                 .map(|table| table.to_ascii_lowercase())
                 .collect();
             // Every plugin's declarations are every plugin's rule: a table
-            // one plugin declares per blog is scoped whichever plugin
-            // reaches it, and refused to raw SQL on a blog host.
-            crate::tenant_scope::declare_plugin_blog_tables(&caps.blog_tables);
+            // one plugin declares per site is scoped whichever plugin
+            // reaches it, and refused to raw SQL on a site host.
+            crate::tenant_scope::declare_plugin_site_tables(&caps.site_tables);
         }
         policy
     }
@@ -501,7 +501,7 @@ mod tests {
                 mail_users: false,
                 mail_addresses: false,
                 http_max_transfer: None,
-                blog_tables: Vec::new(),
+                site_tables: Vec::new(),
                 public_functions: vec![],
             }),
             record_types: vec![],
@@ -655,7 +655,7 @@ mod tests {
                 mail_users: false,
                 mail_addresses: false,
                 http_max_transfer: None,
-                blog_tables: Vec::new(),
+                site_tables: Vec::new(),
                 public_functions: vec![],
             }),
             record_types: vec![],

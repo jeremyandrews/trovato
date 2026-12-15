@@ -413,8 +413,8 @@ children to its own parent, so a staged menu link with a child that is not on
 the stage (on Live, or another stage) is refused rather than changing that
 child.
 
-**A blog's host.** Review, publish and discard are refused on a blog's own
-host in `host` mode, as every stage write is: a stage holds every blog's
+**A site's host.** Review, publish and discard are refused on a site's own
+host in `host` mode, as every stage write is: a stage holds every site's
 content.
 
 **Has changes.** A stage has changes when it holds anything a publish would
@@ -645,7 +645,7 @@ by the admin form macros in a partial (`admin/stage-review-entries.html`)
 that the review form carries as one markup element, since their names come
 from the conflicts' keys. Compare (`StageService::compare`) finds the
 entry by key and reads what its `CompareSpec` names (an alias's Live side
-is the Live alias of the same path, language and blog,
+is the Live alias of the same path, language and site,
 `ReviewDetails::live_alias_sources`); discard (`discard_entry`, which the
 `stage_discard` tool calls) and its preview ask `groups::owner_of`, one rule:
 the first kind registered that claims the key. The kernel's four kinds are

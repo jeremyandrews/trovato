@@ -71,7 +71,7 @@ lived local database and on `main` (each rerun alone): `LengthLimitError` in
 `form_pipeline_test`, `permission_grid_save_test` and `roles_admin_test`;
 `PoolTimedOut` and the migration lock in `plugin_write_seam_test`,
 `redirect_query_match_test`, `redirect_under_user_test` and
-`webhooks_delivery_test`; `tenant_isolation_test`'s blog redirect leak. The
+`webhooks_delivery_test`; `tenant_isolation_test`'s site redirect leak. The
 run overlapped the hunt, whose generated `ci_shard_bundle_1` target it also
 built and ran, which accounts for that target's failures.
 

@@ -288,19 +288,19 @@ impl MessageTransport for Scripted {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// A blog of its own for one test, removed afterwards with its messages.
-async fn blog(pool: &PgPool) -> Uuid {
+/// A site of its own for one test, removed afterwards with its messages.
+async fn site(pool: &PgPool) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query("INSERT INTO tenant (id, name, machine_name, data) VALUES ($1, $2, $3, '{}')")
         .bind(id)
-        .bind(format!("B318 blog {}", id.simple()))
+        .bind(format!("B318 site {}", id.simple()))
         .bind(format!("b318_{}", id.simple()))
         .execute(pool)
         .await
-        .expect("create a test blog");
+        .expect("create a test site");
     let pool = pool.clone();
     defer_cleanup(move || async move {
-        // The outbox rows go with the blog (`ON DELETE CASCADE`).
+        // The outbox rows go with the site (`ON DELETE CASCADE`).
         sqlx::query("DELETE FROM tenant WHERE id = $1")
             .bind(id)
             .execute(&pool)
@@ -377,7 +377,7 @@ async fn count(pool: &PgPool, tenant: Uuid) -> i64 {
 fn the_built_in_provider_refuses_every_send_and_queues_nothing() {
     run_test(async {
         let app = shared_app().await;
-        let tenant = blog(&app.db).await;
+        let tenant = site(&app.db).await;
         // `builtin` alone is no transport at all.
         let svc = service(&app.db, None, config(200, 5));
         let e = svc
@@ -416,7 +416,7 @@ fn the_twilio_plugin_meets_the_message_send_contract() {
         let app = shared_app().await;
         let db = &app.db;
         let mock = twilio_backend(db).await;
-        let tenant = blog(db).await;
+        let tenant = site(db).await;
         let svc = service(db, Some(twilio_transport(db)), config(200, 50));
         let worker = MessageWorker::new(&svc, DrainScope::Tenant(tenant));
         let name = "Twilio plugin";
@@ -504,7 +504,7 @@ fn the_operator_sender_id_reaches_the_provider_and_the_row() {
         let app = shared_app().await;
         let db = &app.db;
         let mock = twilio_backend(db).await;
-        let tenant = blog(db).await;
+        let tenant = site(db).await;
         let mut cfg = config(200, 50);
         cfg.sender = Some("+15005550001".to_string());
         let svc = service(db, Some(twilio_transport(db)), cfg);
@@ -533,7 +533,7 @@ fn a_temporary_refusal_falls_over_to_the_next_provider() {
         let db = &app.db;
         let mock = twilio_backend(db).await;
         mock.answer_with(503, r#"{"code":20500,"message":"down"}"#);
-        let tenant = blog(db).await;
+        let tenant = site(db).await;
         let second = Scripted::accepting("plugin:second");
         let chain = ChainMessageTransport::new(vec![
             twilio_transport(db) as Arc<dyn MessageTransport>,
@@ -572,7 +572,7 @@ fn an_ambiguous_failure_is_retried_from_the_top_and_never_falls_over() {
         };
         trovato_kernel::host::allow_loopback_http_for_tests(&dead);
         set_variable(db, "api_url", &dead).await;
-        let tenant = blog(db).await;
+        let tenant = site(db).await;
         let second = Scripted::accepting("plugin:second");
         let chain = ChainMessageTransport::new(vec![
             twilio_transport(db) as Arc<dyn MessageTransport>,
@@ -596,7 +596,7 @@ fn an_ambiguous_chain_row_resumes_from_the_first_provider_when_due_again() {
     run_test(async {
         let app = shared_app().await;
         let db = &app.db;
-        let tenant = blog(db).await;
+        let tenant = site(db).await;
         let first = Scripted::new("plugin:first", Err(TransportError::temporary("unsure")));
         let second = Scripted::accepting("plugin:second");
         let chain = ChainMessageTransport::new(vec![
@@ -631,7 +631,7 @@ fn a_gateway_timeout_may_have_reached_twilio_so_it_never_falls_over() {
         let db = &app.db;
         let mock = twilio_backend(db).await;
         mock.answer_with(504, "");
-        let tenant = blog(db).await;
+        let tenant = site(db).await;
         let second = Scripted::accepting("plugin:second");
         let chain = ChainMessageTransport::new(vec![
             twilio_transport(db) as Arc<dyn MessageTransport>,
@@ -653,7 +653,7 @@ fn a_permanent_refusal_stops_the_chain() {
         let db = &app.db;
         let mock = twilio_backend(db).await;
         mock.answer_with(400, r#"{"code":21610,"message":"unsubscribed"}"#);
-        let tenant = blog(db).await;
+        let tenant = site(db).await;
         let second = Scripted::accepting("plugin:second");
         let chain = ChainMessageTransport::new(vec![
             twilio_transport(db) as Arc<dyn MessageTransport>,
@@ -673,7 +673,7 @@ fn the_message_id_is_stable_across_retries() {
     run_test(async {
         let app = shared_app().await;
         let db = &app.db;
-        let tenant = blog(db).await;
+        let tenant = site(db).await;
         let flaky = Scripted::new("plugin:flaky", Err(TransportError::temporary("later")));
         let svc = service(
             db,
@@ -706,7 +706,7 @@ fn a_recipient_that_does_not_normalise_to_e164_is_refused_before_queueing() {
     run_test(async {
         let app = shared_app().await;
         let db = &app.db;
-        let tenant = blog(db).await;
+        let tenant = site(db).await;
         let svc = service(db, Some(Scripted::accepting("p")), config(200, 50));
         for bad in [
             "",
@@ -738,7 +738,7 @@ fn a_body_must_be_text_of_at_most_1600_characters() {
     run_test(async {
         let app = shared_app().await;
         let db = &app.db;
-        let tenant = blog(db).await;
+        let tenant = site(db).await;
         let svc = service(db, Some(Scripted::accepting("p")), config(200, 50));
         for bad in [String::new(), "   ".to_string(), "x".repeat(1601)] {
             let e = svc.queue(tenant, &number(), &bad, "cli").await.unwrap_err();
@@ -761,8 +761,8 @@ fn the_daily_cap_holds_and_is_enforced_before_queueing() {
     run_test(async {
         let app = shared_app().await;
         let db = &app.db;
-        let tenant = blog(db).await;
-        let other = blog(db).await;
+        let tenant = site(db).await;
+        let other = site(db).await;
         let svc = service(db, Some(Scripted::accepting("p")), config(3, 50));
         for _ in 0..3 {
             svc.queue(tenant, &number(), "ok", "cli").await.unwrap();
@@ -774,7 +774,7 @@ fn the_daily_cap_holds_and_is_enforced_before_queueing() {
         assert!(matches!(e, MessageError::DailyLimit(3)), "{e:?}");
         assert!(e.to_string().contains('3'), "{e}");
         assert_eq!(count(db, tenant).await, 3, "nothing past the cap is queued");
-        // Per site: another blog is not held back.
+        // Per site: another site is not held back.
         svc.queue(other, &number(), "fine", "cli").await.unwrap();
     });
 }
@@ -784,7 +784,7 @@ fn the_daily_cap_holds_under_concurrent_sends() {
     run_test(async {
         let app = shared_app().await;
         let db = &app.db;
-        let tenant = blog(db).await;
+        let tenant = site(db).await;
         let svc = service(db, Some(Scripted::accepting("p")), config(4, 50));
         let mut tasks = Vec::new();
         for _ in 0..16 {
@@ -810,7 +810,7 @@ fn the_per_recipient_hourly_cap_holds() {
     run_test(async {
         let app = shared_app().await;
         let db = &app.db;
-        let tenant = blog(db).await;
+        let tenant = site(db).await;
         let svc = service(db, Some(Scripted::accepting("p")), config(200, 2));
         let to = number();
         svc.queue(tenant, &to, "1", "cli").await.unwrap();

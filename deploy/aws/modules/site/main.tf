@@ -1,5 +1,5 @@
 # One Trovato site on the platform (ruling 3: the first is trovato.rs, the
-# hosted blog network is another): its own file bucket and Frankfurt replica,
+# hosted network is another): its own file bucket and Frankfurt replica,
 # its own pod role, secrets, image repository, Pagefind directory and
 # certificate. Its namespace, database and roles are made by
 # deploy/aws/scripts/add-site.sh (README, Adding a site).

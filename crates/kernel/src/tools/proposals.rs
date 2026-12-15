@@ -133,9 +133,9 @@ macro_rules! select_proposal {
     };
 }
 
-/// `sql` with the current request's blog filter on `p.tenant_id` where the
+/// `sql` with the current request's site filter on `p.tenant_id` where the
 /// marker `/*TENANT*/` stands (hosted tenancy part 6): a proposal is read,
-/// listed and decided on the blog it was made on only. Nothing outside a
+/// listed and decided on the site it was made on only. Nothing outside a
 /// `host` scope, so a single site's statements are unchanged.
 fn scoped(sql: &str) -> String {
     sql.replace(
@@ -277,7 +277,7 @@ pub async fn create(pool: &PgPool, new: NewProposal<'_>) -> Result<Receipt> {
     })
 }
 
-/// One proposal by id, if it was made on the current request's blog.
+/// One proposal by id, if it was made on the current request's site.
 pub async fn find(pool: &PgPool, id: Uuid) -> Result<Option<Proposal>> {
     sqlx::query_as::<_, Proposal>(AssertSqlSafe(scoped(select_proposal!(
         "WHERE p.id = $1/*TENANT*/"

@@ -33,25 +33,25 @@ use super::helpers::{
 /// The permission every route here takes.
 pub const PERMISSION: &str = "administer text formats";
 
-/// The permission that administers formats on a blog's own host: the blog's
+/// The permission that administers formats on a site's own host: the site's
 /// own formats only, never the network's.
-const BLOG_PERMISSION: &str = "administer blog text formats";
+const SITE_PERMISSION: &str = "administer site text formats";
 
-/// Require `PERMISSION` on the network host and a single site, and on a blog's
-/// own host `BLOG_PERMISSION`, which opens the blog's own formats alone: a
-/// format named in the path that is not the blog's own (a network format, or
-/// another blog's) answers as a missing one.
+/// Require `PERMISSION` on the network host and a single site, and on a site's
+/// own host `SITE_PERMISSION`, which opens the site's own formats alone: a
+/// format named in the path that is not the site's own (a network format, or
+/// another site's) answers as a missing one.
 async fn require_format_admin(
     state: &AppState,
     session: &Session,
     format: Option<&str>,
 ) -> Result<User, Response> {
-    let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+    let Some(site) = crate::tenant_scope::site_host_tenant() else {
         return require_permission(state, session, PERMISSION).await;
     };
-    let user = require_permission(state, session, BLOG_PERMISSION).await?;
+    let user = require_permission(state, session, SITE_PERMISSION).await?;
     if let Some(format) = format
-        && !text_format::blog_owns(blog, format)
+        && !text_format::site_owns(site, format)
     {
         return Err(render_not_found());
     }
@@ -488,7 +488,7 @@ async fn render_format_form(
     let permission =
         text_format::permission_for(&values.format).unwrap_or_else(|| "use new format".to_string());
     let roles = role_grants(state, &permission).await.unwrap_or_default();
-    let roles_editable = crate::tenant_scope::blog_host_tenant().is_none()
+    let roles_editable = crate::tenant_scope::site_host_tenant().is_none()
         && (editing.is_none() || may_grant(state, user, &permission).await);
     let viewer = super::helpers::user_context_for(state, user).await;
     let text = super::admin_nav::AdminText::for_page(state, &viewer, &action).await;
@@ -645,10 +645,10 @@ async fn save(
 
     // Who may use it: the `use <format>` grant on each role, within what the
     // editor holds.
-    // Not on a blog's host: the roles listed here are the network's, and a
-    // blog's own format is granted to the blog's own roles
-    // (`trovato blog role add`), never to a network role.
-    if crate::tenant_scope::blog_host_tenant().is_none()
+    // Not on a site's host: the roles listed here are the network's, and a
+    // site's own format is granted to the site's own roles
+    // (`trovato site role add`), never to a network role.
+    if crate::tenant_scope::site_host_tenant().is_none()
         && let Some(permission) = format.permission()
         && may_grant(&state, &user, &permission).await
     {

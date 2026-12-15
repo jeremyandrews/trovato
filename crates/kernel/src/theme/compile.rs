@@ -1,8 +1,8 @@
-//! The per blog stylesheet compiler (themes parts (c) and (d),
+//! The per site stylesheet compiler (themes parts (c) and (d),
 //! `docs/design/themes.md`, "Compilation (part (c))" and "Light and dark
 //! (part (d))").
 //!
-//! A blog's validated [`ThemeSettings`] and its theme's resolved [`Palette`]
+//! A site's validated [`ThemeSettings`] and its theme's resolved [`Palette`]
 //! compile, on save, to a small sheet of custom properties served at
 //! `/_theme/{sha256}.css`. Every value in it goes through a typed function
 //! of this module, built from an enum or a number: [`TextSize::css`],
@@ -303,8 +303,8 @@ const COMPONENT_ALIASES: &[(&str, &str)] = &[
 /// What a palette sheet is compiled from besides the settings: the palette
 /// the settings chose and the owner's accent adjusted to it in each mode.
 /// The adjustment is most of the cost of a compile, so the theme map works
-/// it out once per blog (`BlogTheme::palette`) and every compile of that
-/// blog's sheet reuses it.
+/// it out once per site (`SiteTheme::palette`) and every compile of that
+/// site's sheet reuses it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SheetPalette {
     pub palette: Palette,
@@ -407,7 +407,7 @@ impl Colours {
         }
     }
 
-    /// The owner's fixed mode, `None` when the blog follows the device.
+    /// The owner's fixed mode, `None` when the site follows the device.
     fn fixed(&self) -> Option<Mode> {
         match self.scheme {
             Scheme::Device => None,
@@ -528,7 +528,7 @@ fn write_rule(css: &mut String, indent: &str, selector: &str, declarations: &[De
     css.push_str("}\n");
 }
 
-/// Compile `settings` to the blog's stylesheet, with `palette` their
+/// Compile `settings` to the site's stylesheet, with `palette` their
 /// [`SheetPalette`] (`None` for a theme without palettes). A pure function
 /// of the typed values: the same input always gives the same bytes.
 pub fn compile(
@@ -1594,7 +1594,7 @@ mod tests {
     /// Each owner scheme against each reader choice (none stored, light,
     /// dark, device) on a light and on a dark device: the page colour and
     /// the `color-scheme` the root resolves to. "Device" follows the device
-    /// even on a blog fixed to the other mode, and with none stored the
+    /// even on a site fixed to the other mode, and with none stored the
     /// page follows the owner.
     #[test]
     fn the_owner_scheme_and_the_reader_choice_resolve_as_designed() {

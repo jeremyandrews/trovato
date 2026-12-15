@@ -110,7 +110,7 @@ The client starts that command as its STDIO server.
   token is checked again on every request, so a revoked token fails the next
   call, even inside an open session.
 - An `Origin` header naming a host that is not the site's (`SITE_URL`'s host or
-  a hosted blog's address): `403`. Clients that are not browsers send no
+  a hosted site's address): `403`. Clients that are not browsers send no
   `Origin` and pass.
 - `404` when the site setting `mcp_enabled` is `false` (it is on when unset),
   or the AI switch has `external_agents` off, which answers with the switch's

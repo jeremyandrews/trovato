@@ -489,8 +489,8 @@ impl SearchVisibility {
     /// no plugin changed an answer.
     ///
     /// In a `host` mode scope the whole of it is limited to the request's
-    /// blog (hosted tenancy part 6), granted rows included, so neither the
-    /// count nor the page reaches another blog's item. Outside a scope (a
+    /// site (hosted tenancy part 6), granted rows included, so neither the
+    /// count nor the page reaches another site's item. Outside a scope (a
     /// single site) the statement is unchanged.
     fn predicate_with(
         &self,
@@ -507,7 +507,7 @@ impl SearchVisibility {
                  OR item.id = ANY(${granted}::uuid[])"
             )
         };
-        // The blog first, then the rest: group rules only narrow what the
+        // The site first, then the rest: group rules only narrow what the
         // tenant filter admits (hosted tenancy part 7).
         match crate::tenant_scope::sql_condition("item.tenant_id") {
             Some(tenant) => format!("{tenant} AND ({predicate})"),
@@ -1279,7 +1279,7 @@ impl SearchService {
     }
 
     /// Reindex all items of a specific type, as [`Self::reindex_item`] does one.
-    /// On a blog host only that blog's items: another blog may own a type of
+    /// On a site host only that site's items: another site may own a type of
     /// the same name.
     pub async fn reindex_bundle(&self, bundle: &str) -> Result<u64> {
         let result = sqlx::query(
@@ -1291,7 +1291,7 @@ impl SearchService {
             "#,
         )
         .bind(bundle)
-        .bind(crate::tenant_scope::blog_host_tenant())
+        .bind(crate::tenant_scope::site_host_tenant())
         .execute(&self.pool)
         .await
         .context("failed to reindex bundle")?;
@@ -1389,11 +1389,11 @@ mod tests {
         );
     }
 
-    /// In a blog's scope (hosted tenancy part 6) the whole predicate, the
-    /// rows a plugin granted included, is limited to the blog; outside one it
+    /// In a site's scope (hosted tenancy part 6) the whole predicate, the
+    /// rows a plugin granted included, is limited to the site; outside one it
     /// is exactly the predicate.
     #[tokio::test]
-    async fn in_a_blog_scope_the_whole_predicate_is_limited_to_the_blog() {
+    async fn in_a_site_scope_the_whole_predicate_is_limited_to_the_site() {
         let v = SearchVisibility::public(vec![Uuid::nil()]);
         let correction = PluginCorrection {
             granted: vec![Uuid::nil()],

@@ -40,7 +40,7 @@ fn for_share(lock: bool) -> &'static str {
 }
 
 /// `sql` with its `/*REVISION*/` marker made a condition that the settings
-/// revision is the current blog's (hosted tenancy part 4), or nothing
+/// revision is the current site's (hosted tenancy part 4), or nothing
 /// outside a `host` mode request, so a single site runs the same statement
 /// it always ran. `revision` is how the statement reaches the revision: the
 /// tenant column of a revision it already joins (`Joined("r.tenant_id")`),
@@ -698,7 +698,7 @@ async fn execute_batch(
         }
         PublishStep::DeleteMenuLink { .. } => {
             for id in &ids {
-                crate::models::MenuLink::delete_any_blog_in(tx, *id).await?;
+                crate::models::MenuLink::delete_any_site_in(tx, *id).await?;
             }
             clear_records(tx, source, "menu_link", &ids).await?;
         }

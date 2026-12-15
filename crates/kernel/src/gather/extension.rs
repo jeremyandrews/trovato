@@ -327,7 +327,7 @@ impl GatherExtensionRegistry {
     /// Look up a filter extension, returning the handler and its config.
     ///
     /// An extension a plugin declared is found only where the plugin runs:
-    /// on a blog that does not run it (hosted tenancy part 10) it is absent,
+    /// on a site that does not run it (hosted tenancy part 10) it is absent,
     /// whichever gather names it, and a gather that does matches nothing.
     pub fn get_filter(&self, name: &str) -> Option<(&dyn FilterHandler, &serde_json::Value)> {
         let reg = self
@@ -370,7 +370,7 @@ impl GatherExtensionRegistry {
 /// Whether an extension declared by `plugin` (`None`: the kernel's) is
 /// available in the current scope.
 fn declared_here(plugin: Option<&str>) -> bool {
-    plugin.is_none_or(crate::plugin::blog_plugins::active_here)
+    plugin.is_none_or(crate::plugin::site_plugins::active_here)
 }
 
 #[cfg(test)]
@@ -447,13 +447,13 @@ mod tests {
         assert!(registry.has_filter("category_tag"));
     }
 
-    /// A filter a plugin declared is absent on a blog that does not run the
+    /// A filter a plugin declared is absent on a site that does not run the
     /// plugin (hosted tenancy part 10), whichever gather names it; on the
-    /// blog that runs it, and outside a blog, it is there. The kernel's own
+    /// site that runs it, and outside a site, it is there. The kernel's own
     /// built-in stays everywhere.
     #[tokio::test]
-    async fn a_plugins_filter_is_absent_on_a_blog_that_does_not_run_it() {
-        use crate::plugin::blog_plugins::{self, BlogPolicy};
+    async fn a_plugins_filter_is_absent_on_a_site_that_does_not_run_it() {
+        use crate::plugin::site_plugins::{self, SitePolicy};
         let mut registry = GatherExtensionRegistry::new();
         let decl = GatherExtensionDeclaration {
             filters: vec![FilterExtension {
@@ -467,16 +467,16 @@ mod tests {
         let warnings = registry.apply_declarations(vec![("bg4m_unit_filter".to_string(), decl)]);
         assert!(warnings.is_empty(), "{warnings:?}");
         let (a, b) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
-        blog_plugins::set_for_tests(
-            &[("bg4m_unit_filter", BlogPolicy::BlogChoice)],
+        site_plugins::set_for_tests(
+            &[("bg4m_unit_filter", SitePolicy::SiteChoice)],
             &[(a, "bg4m_unit_filter")],
         );
         let registry = std::sync::Arc::new(registry);
-        let on = |blog: uuid::Uuid| {
+        let on = |site: uuid::Uuid| {
             let registry = registry.clone();
             crate::tenant_scope::scope(
                 crate::tenant_scope::Scope {
-                    tenant: blog,
+                    tenant: site,
                     network_host: false,
                 },
                 async move {
@@ -492,16 +492,16 @@ mod tests {
         assert_eq!(
             on(a).await,
             (true, true, true, true),
-            "the blog that runs it"
+            "the site that runs it"
         );
         assert_eq!(
             on(b).await,
             (false, false, false, true),
-            "a blog that does not"
+            "a site that does not"
         );
         assert!(
             registry.get_filter("bg4m_unit_tag").is_some(),
-            "outside a blog"
+            "outside a site"
         );
     }
 

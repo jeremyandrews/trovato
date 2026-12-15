@@ -3,10 +3,10 @@
 //! Content types define the structure of items (fields, settings, etc.).
 //!
 //! Two tables hold them (hosted tenancy part 9): `item_type`, the network's
-//! types, which every blog sees, and `blog_item_type`, the types one blog owns.
-//! Every function here resolves against the current request's blog
-//! ([`crate::tenant_scope::blog_host_tenant`]): on a blog's own host a read
-//! answers the blog's own types and the network's, a write touches the blog's
+//! types, which every site sees, and `site_item_type`, the types one site owns.
+//! Every function here resolves against the current request's site
+//! ([`crate::tenant_scope::site_host_tenant`]): on a site's own host a read
+//! answers the site's own types and the network's, a write touches the site's
 //! own types only; anywhere else (the network host, a single site, a job with
 //! no scope) it is the network's table alone, exactly as before.
 
@@ -42,17 +42,17 @@ pub struct ItemType {
     pub settings: serde_json::Value,
 }
 
-/// A blog's own type, with its blog.
+/// A site's own type, with its site.
 #[derive(Debug, Clone, sqlx::FromRow)]
-pub struct BlogItemType {
-    /// The blog that owns the type.
+pub struct SiteItemType {
+    /// The site that owns the type.
     pub tenant_id: Uuid,
     /// The type itself.
     #[sqlx(flatten)]
     pub item_type: ItemType,
 }
 
-/// A type a blog's host sees, with whether the blog owns it.
+/// A type a site's host sees, with whether the site owns it.
 #[derive(sqlx::FromRow)]
 struct VisibleItemType {
     own: bool,
@@ -75,23 +75,23 @@ pub struct CreateItemType {
 /// The columns every network read returns.
 const NETWORK_COLS: &str = "type AS type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings";
 
-/// The columns every blog read and write returns.
-pub(crate) const BLOG_COLS: &str = "type AS type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings";
+/// The columns every site read and write returns.
+pub(crate) const SITE_COLS: &str = "type AS type_name, label, description, has_title, title_label, plugin, COALESCE(settings, '{}'::jsonb) AS settings";
 
-/// The blog's own type first, else the network's, in one statement. The
-/// column lists are [`BLOG_COLS`] and [`NETWORK_COLS`] written out, so the
+/// The site's own type first, else the network's, in one statement. The
+/// column lists are [`SITE_COLS`] and [`NETWORK_COLS`] written out, so the
 /// statement is one literal.
 const FIND_VISIBLE_SQL: &str = "SELECT * FROM (\
      SELECT TRUE AS own, type AS type_name, label, description, has_title, title_label, plugin, \
      COALESCE(settings, '{}'::jsonb) AS settings \
-     FROM blog_item_type WHERE tenant_id = $1 AND type = $2 \
+     FROM site_item_type WHERE tenant_id = $1 AND type = $2 \
      UNION ALL SELECT FALSE AS own, type AS type_name, label, description, has_title, title_label, plugin, \
      COALESCE(settings, '{}'::jsonb) AS settings \
      FROM item_type WHERE type = $2\
      ) visible ORDER BY own DESC LIMIT 1";
 
 impl ItemType {
-    /// Find a content type by machine name: the request's blog's own, else the
+    /// Find a content type by machine name: the request's site's own, else the
     /// network's.
     pub async fn find_by_type(pool: &PgPool, type_name: &str) -> Result<Option<Self>> {
         Ok(Self::find_visible(pool, type_name)
@@ -99,29 +99,29 @@ impl ItemType {
             .map(|(_owner, row)| row))
     }
 
-    /// [`Self::find_by_type`], with the blog that owns the type found (`None`
+    /// [`Self::find_by_type`], with the site that owns the type found (`None`
     /// for a network type).
     pub async fn find_visible(
         pool: &PgPool,
         type_name: &str,
     ) -> Result<Option<(Option<Uuid>, Self)>> {
-        let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+        let Some(site) = crate::tenant_scope::site_host_tenant() else {
             return Ok(Self::find_network(pool, type_name)
                 .await?
                 .map(|row| (None, row)));
         };
-        // One statement on a blog's host as on a single site (hosted tenancy
-        // part 11): the blog's own type first, else the network's.
+        // One statement on a site's host as on a single site (hosted tenancy
+        // part 11): the site's own type first, else the network's.
         let row = sqlx::query_as::<_, VisibleItemType>(FIND_VISIBLE_SQL)
-            .bind(blog)
+            .bind(site)
             .bind(type_name)
             .fetch_optional(pool)
             .await
             .context("failed to fetch item type")?;
-        Ok(row.map(|row| (row.own.then_some(blog), row.item_type)))
+        Ok(row.map(|row| (row.own.then_some(site), row.item_type)))
     }
 
-    /// The network type with this machine name, whatever the request's blog.
+    /// The network type with this machine name, whatever the request's site.
     pub async fn find_network(pool: &PgPool, type_name: &str) -> Result<Option<Self>> {
         let sql = format!("SELECT {NETWORK_COLS} FROM item_type WHERE type = $1");
         sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
@@ -131,36 +131,36 @@ impl ItemType {
             .context("failed to fetch item type")
     }
 
-    /// `blog`'s own type with this machine name.
-    pub async fn find_own(pool: &PgPool, blog: Uuid, type_name: &str) -> Result<Option<Self>> {
+    /// `site`'s own type with this machine name.
+    pub async fn find_own(pool: &PgPool, site: Uuid, type_name: &str) -> Result<Option<Self>> {
         let sql =
-            format!("SELECT {BLOG_COLS} FROM blog_item_type WHERE tenant_id = $1 AND type = $2");
+            format!("SELECT {SITE_COLS} FROM site_item_type WHERE tenant_id = $1 AND type = $2");
         sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
-            .bind(blog)
+            .bind(site)
             .bind(type_name)
             .fetch_optional(pool)
             .await
-            .context("failed to fetch blog item type")
+            .context("failed to fetch site item type")
     }
 
     /// List all content types the request sees: the network's, and on a
-    /// blog's own host that blog's own.
+    /// site's own host that site's own.
     ///
     /// `settings` has no `NOT NULL`, and one NULL (a hand edit) would fail the
     /// whole list, so every reload of the content type registry, which is then
     /// the only thing that drops a type deleted elsewhere (B332). The kernel
     /// never writes NULL; read one as the empty object.
     pub async fn list(pool: &PgPool) -> Result<Vec<Self>> {
-        let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+        let Some(site) = crate::tenant_scope::site_host_tenant() else {
             return Self::list_network(pool).await;
         };
         let sql = format!(
             "SELECT {NETWORK_COLS} FROM item_type \
-             UNION ALL SELECT {BLOG_COLS} FROM blog_item_type WHERE tenant_id = $1 \
+             UNION ALL SELECT {SITE_COLS} FROM site_item_type WHERE tenant_id = $1 \
              ORDER BY label"
         );
         sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
-            .bind(blog)
+            .bind(site)
             .fetch_all(pool)
             .await
             .context("failed to list item types")
@@ -175,13 +175,13 @@ impl ItemType {
             .context("failed to list item types")
     }
 
-    /// Every type of every blog, with its owner, for the registry's reload.
-    pub async fn list_blog_owned(pool: &PgPool) -> Result<Vec<BlogItemType>> {
-        let sql = format!("SELECT tenant_id, {BLOG_COLS} FROM blog_item_type");
-        sqlx::query_as::<_, BlogItemType>(AssertSqlSafe(sql))
+    /// Every type of every site, with its owner, for the registry's reload.
+    pub async fn list_site_owned(pool: &PgPool) -> Result<Vec<SiteItemType>> {
+        let sql = format!("SELECT tenant_id, {SITE_COLS} FROM site_item_type");
+        sqlx::query_as::<_, SiteItemType>(AssertSqlSafe(sql))
             .fetch_all(pool)
             .await
-            .context("failed to list blog item types")
+            .context("failed to list site item types")
     }
 
     /// List the network's content types by plugin.
@@ -194,12 +194,12 @@ impl ItemType {
             .context("failed to list item types by plugin")
     }
 
-    /// Create a new content type, the request's blog's own on a blog's host.
+    /// Create a new content type, the request's site's own on a site's host.
     pub async fn create(pool: &PgPool, input: CreateItemType) -> Result<Self> {
-        let sql = match crate::tenant_scope::blog_host_tenant() {
+        let sql = match crate::tenant_scope::site_host_tenant() {
             Some(_) => format!(
-                "INSERT INTO blog_item_type (type, label, description, has_title, title_label, plugin, settings, tenant_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {BLOG_COLS}"
+                "INSERT INTO site_item_type (type, label, description, has_title, title_label, plugin, settings, tenant_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {SITE_COLS}"
             ),
             None => format!(
                 "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
@@ -209,7 +209,7 @@ impl ItemType {
         Self::bind_input(
             sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql)),
             input,
-            crate::tenant_scope::blog_host_tenant(),
+            crate::tenant_scope::site_host_tenant(),
         )
         .fetch_one(pool)
         .await
@@ -224,7 +224,7 @@ impl ItemType {
             <sqlx::Postgres as sqlx::Database>::Arguments,
         >,
         input: CreateItemType,
-        blog: Option<Uuid>,
+        site: Option<Uuid>,
     ) -> sqlx::query::QueryAs<
         'q,
         sqlx::Postgres,
@@ -239,8 +239,8 @@ impl ItemType {
             .bind(input.title_label)
             .bind(input.plugin)
             .bind(input.settings.unwrap_or(serde_json::json!({})));
-        match blog {
-            Some(blog) => query.bind(blog),
+        match site {
+            Some(site) => query.bind(site),
             None => query,
         }
     }
@@ -249,15 +249,15 @@ impl ItemType {
     ///
     /// `None` means the name was taken and nothing was written. The database
     /// decides, not a cache, so a row another process wrote is refused too. On
-    /// a blog's host a name the network holds, or the blog itself, is taken.
+    /// a site's host a name the network holds, or the site itself, is taken.
     pub async fn insert_if_absent(pool: &PgPool, input: CreateItemType) -> Result<Option<Self>> {
-        let blog = crate::tenant_scope::blog_host_tenant();
-        let sql = match blog {
+        let site = crate::tenant_scope::site_host_tenant();
+        let sql = match site {
             Some(_) => format!(
-                "INSERT INTO blog_item_type (type, label, description, has_title, title_label, plugin, settings, tenant_id) \
+                "INSERT INTO site_item_type (type, label, description, has_title, title_label, plugin, settings, tenant_id) \
                  SELECT $1, $2, $3, $4, $5, $6, $7, $8 \
                  WHERE NOT EXISTS (SELECT 1 FROM item_type WHERE type = $1) \
-                 ON CONFLICT (tenant_id, type) DO NOTHING RETURNING {BLOG_COLS}"
+                 ON CONFLICT (tenant_id, type) DO NOTHING RETURNING {SITE_COLS}"
             ),
             None => format!(
                 "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
@@ -265,20 +265,20 @@ impl ItemType {
                  ON CONFLICT (type) DO NOTHING RETURNING {NETWORK_COLS}"
             ),
         };
-        let taken_by_blog = blog.is_none();
+        let taken_by_site = site.is_none();
         let inserted = Self::bind_input(
             sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql)),
             input,
-            blog,
+            site,
         )
         .fetch_optional(pool)
         .await;
         match inserted {
             Ok(row) => Ok(row),
-            // A network name a blog already owns is taken, as a blog's own
-            // name is on the blog (`blog_item_type_no_shadow`).
+            // A network name a site already owns is taken, as a site's own
+            // name is on the site (`site_item_type_no_shadow`).
             Err(sqlx::Error::Database(e))
-                if taken_by_blog && e.code().as_deref() == Some("23505") =>
+                if taken_by_site && e.code().as_deref() == Some("23505") =>
             {
                 Ok(None)
             }
@@ -293,19 +293,19 @@ impl ItemType {
     /// overwrite a definition: config import and
     /// [`ContentTypeRegistry::replace`](crate::content::ContentTypeRegistry::replace).
     /// Plugin registration does not: it keeps what an admin saved, through
-    /// [`Self::upsert_plugin_declared`]. On a blog's host it writes the blog's
+    /// [`Self::upsert_plugin_declared`]. On a site's host it writes the site's
     /// own type, and fails for a name the network holds.
     pub async fn upsert(pool: &PgPool, input: CreateItemType) -> Result<Self> {
-        let blog = crate::tenant_scope::blog_host_tenant();
-        let sql = match blog {
+        let site = crate::tenant_scope::site_host_tenant();
+        let sql = match site {
             Some(_) => format!(
-                "INSERT INTO blog_item_type (type, label, description, has_title, title_label, plugin, settings, tenant_id) \
+                "INSERT INTO site_item_type (type, label, description, has_title, title_label, plugin, settings, tenant_id) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
                  ON CONFLICT (tenant_id, type) DO UPDATE SET \
                     label = EXCLUDED.label, description = EXCLUDED.description, \
                     has_title = EXCLUDED.has_title, title_label = EXCLUDED.title_label, \
                     settings = EXCLUDED.settings \
-                 RETURNING {BLOG_COLS}"
+                 RETURNING {SITE_COLS}"
             ),
             None => format!(
                 "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
@@ -320,7 +320,7 @@ impl ItemType {
         Self::bind_input(
             sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql)),
             input,
-            blog,
+            site,
         )
         .fetch_one(pool)
         .await
@@ -371,13 +371,13 @@ impl ItemType {
         Ok(item_type)
     }
 
-    /// Delete a content type: the request's blog's own on a blog's host (never
+    /// Delete a content type: the request's site's own on a site's host (never
     /// a network type), the network's elsewhere.
     pub async fn delete(pool: &PgPool, type_name: &str) -> Result<bool> {
-        let result = match crate::tenant_scope::blog_host_tenant() {
-            Some(blog) => {
-                sqlx::query("DELETE FROM blog_item_type WHERE tenant_id = $1 AND type = $2")
-                    .bind(blog)
+        let result = match crate::tenant_scope::site_host_tenant() {
+            Some(site) => {
+                sqlx::query("DELETE FROM site_item_type WHERE tenant_id = $1 AND type = $2")
+                    .bind(site)
                     .bind(type_name)
                     .execute(pool)
                     .await
@@ -394,15 +394,15 @@ impl ItemType {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Check if a content type exists for the request: the blog's own or the
+    /// Check if a content type exists for the request: the site's own or the
     /// network's.
     pub async fn exists(pool: &PgPool, type_name: &str) -> Result<bool> {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM item_type WHERE type = $1) \
-             OR EXISTS(SELECT 1 FROM blog_item_type WHERE type = $1 AND tenant_id = $2)",
+             OR EXISTS(SELECT 1 FROM site_item_type WHERE type = $1 AND tenant_id = $2)",
         )
         .bind(type_name)
-        .bind(crate::tenant_scope::blog_host_tenant())
+        .bind(crate::tenant_scope::site_host_tenant())
         .fetch_one(pool)
         .await
         .context("failed to check item type existence")?;
@@ -424,7 +424,7 @@ mod tests {
         assert_eq!(
             FIND_VISIBLE_SQL,
             format!(
-                "SELECT * FROM (SELECT TRUE AS own, {BLOG_COLS} FROM blog_item_type \
+                "SELECT * FROM (SELECT TRUE AS own, {SITE_COLS} FROM site_item_type \
                  WHERE tenant_id = $1 AND type = $2 UNION ALL SELECT FALSE AS own, \
                  {NETWORK_COLS} FROM item_type WHERE type = $2) visible ORDER BY own DESC LIMIT 1"
             )

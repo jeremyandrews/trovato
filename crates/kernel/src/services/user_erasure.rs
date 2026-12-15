@@ -244,7 +244,7 @@ pub const REGISTRY: &[Entry] = &[
     Entry {
         column: "user_tenant_role.user_id",
         action: Action::Cascade,
-        reason: "A role held on a blog goes with the account's membership of the blog, \
+        reason: "A role held on a site goes with the account's membership of the site, \
                  which its foreign key owns.",
     },
     Entry {
@@ -405,7 +405,7 @@ pub async fn preview(pool: &sqlx::PgPool, id: uuid::Uuid) -> anyhow::Result<Impa
     impact(&mut conn, id).await
 }
 
-/// Count across the network because accounts are shared across blogs.
+/// Count across the network because accounts are shared across sites.
 pub async fn impact(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Result<Impact> {
     Ok(sqlx::query_as(
         "SELECT (SELECT count(*) FROM item WHERE author_id=$1) AS items,

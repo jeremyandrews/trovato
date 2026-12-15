@@ -623,16 +623,16 @@ fn explicit_fields_keep_the_title_and_the_mapped_route_with_the_language_prefix(
     });
 }
 
-/// A blog of the hosted network, removed with every row on it when the test
+/// A site of the hosted network, removed with every row on it when the test
 /// ends (registered before the rows, so it runs after their cleanups).
-async fn create_blog(pool: &sqlx::PgPool) -> Uuid {
+async fn create_site(pool: &sqlx::PgPool) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
         .bind(id)
         .bind(format!("b185_{}", id.simple()))
         .execute(pool)
         .await
-        .expect("create test blog");
+        .expect("create test site");
     let pool = pool.clone();
     defer_cleanup(move || async move {
         for sql in [
@@ -646,46 +646,46 @@ async fn create_blog(pool: &sqlx::PgPool) -> Uuid {
     id
 }
 
-async fn move_term_to(pool: &sqlx::PgPool, term: Uuid, blog: Uuid) {
+async fn move_term_to(pool: &sqlx::PgPool, term: Uuid, site: Uuid) {
     sqlx::query("UPDATE category_tag SET tenant_id = $2 WHERE id = $1")
         .bind(term)
-        .bind(blog)
+        .bind(site)
         .execute(pool)
         .await
-        .expect("move term to blog");
+        .expect("move term to site");
 }
 
 #[test]
-fn on_a_blog_host_a_term_gather_lists_that_blogs_terms_only() {
+fn on_a_site_host_a_term_gather_lists_that_sites_terms_only() {
     run_test(async {
         let pool = pool().await;
-        let blog_a = create_blog(&pool).await;
-        let blog_b = create_blog(&pool).await;
+        let site_a = create_site(&pool).await;
+        let site_b = create_site(&pool).await;
 
-        // A vocabulary of the network, which every blog shares, holding one
-        // term of each blog.
+        // A vocabulary of the network, which every site shares, holding one
+        // term of each site.
         let shared = fresh_category_id();
         create_category(&pool, &shared).await;
         let a_term = create_term(&pool, &shared, "A's own", 0).await;
-        move_term_to(&pool, a_term, blog_a).await;
+        move_term_to(&pool, a_term, site_a).await;
         let b_term = create_term(&pool, &shared, "B's own", 1).await;
-        move_term_to(&pool, b_term, blog_b).await;
+        move_term_to(&pool, b_term, site_b).await;
 
-        // A vocabulary of blog B alone.
+        // A vocabulary of site B alone.
         let private_b = fresh_category_id();
         create_category(&pool, &private_b).await;
         sqlx::query("UPDATE category SET tenant_id = $2 WHERE id = $1")
             .bind(&private_b)
-            .bind(blog_b)
+            .bind(site_b)
             .execute(&pool)
             .await
-            .expect("give the vocabulary to blog B");
+            .expect("give the vocabulary to site B");
         let b_private = create_term(&pool, &private_b, "B's private", 0).await;
-        move_term_to(&pool, b_private, blog_b).await;
+        move_term_to(&pool, b_private, site_b).await;
 
         let gather = wire(pool.clone());
         let on_a = trovato_kernel::tenant_scope::Scope {
-            tenant: blog_a,
+            tenant: site_a,
             network_host: false,
         };
         let (display, args) = run_args();
@@ -707,8 +707,8 @@ fn on_a_blog_host_a_term_gather_lists_that_blogs_terms_only() {
             .iter()
             .filter_map(|r| r.get("title").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(titles, vec!["A's own"], "blog A's terms only: {listed:?}");
-        assert_eq!(listed.total, 1, "the total counts blog A's terms only");
+        assert_eq!(titles, vec!["A's own"], "site A's terms only: {listed:?}");
+        assert_eq!(listed.total, 1, "the total counts site A's terms only");
 
         let foreign = trovato_kernel::tenant_scope::scope(
             on_a,

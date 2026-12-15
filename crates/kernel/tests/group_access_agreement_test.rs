@@ -1438,30 +1438,30 @@ mod every_listing_surface {
 }
 
 // ---------------------------------------------------------------------------
-// Hosted tenancy part 7 (BG4k): a host mode run over two blogs, added beside
+// Hosted tenancy part 7 (BG4k): a host mode run over two sites, added beside
 // the matrix above (which is unchanged), as the part's instructions ask.
 // ---------------------------------------------------------------------------
 
-/// `fut` run inside blog `tenant`'s request scope, boxed: the scoped futures
+/// `fut` run inside site `tenant`'s request scope, boxed: the scoped futures
 /// of a whole test would not fit on the test thread's stack.
 async fn on<F: std::future::Future>(tenant: Uuid, fut: F) -> F::Output {
-    trovato_kernel::tenant_scope::scope(on_blog(tenant), Box::pin(fut)).await
+    trovato_kernel::tenant_scope::scope(on_site(tenant), Box::pin(fut)).await
 }
 
-fn on_blog(tenant: Uuid) -> trovato_kernel::tenant_scope::Scope {
+fn on_site(tenant: Uuid) -> trovato_kernel::tenant_scope::Scope {
     trovato_kernel::tenant_scope::Scope {
         tenant,
         network_host: false,
     }
 }
 
-/// The item check and the predicate agree on blog A, every call made inside
+/// The item check and the predicate agree on site A, every call made inside
 /// A's request scope, while B owns a permissive public type of each of A's
 /// type names: A's rules follow A's types alone. On B every one of A's rows
 /// is absent from a real Gather query, and B's own grouped item is listed
 /// there and never on A.
 #[test]
-fn group_rule_check_and_predicate_agree_on_each_of_two_blogs() {
+fn group_rule_check_and_predicate_agree_on_each_of_two_sites() {
     run_test(Box::pin(async {
         let app = shared_app().await;
         let sfx = Uuid::now_v7().simple().to_string();
@@ -1470,30 +1470,30 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_blogs() {
         let doc = format!("bg4kdoc{sfx}");
         let priv_t = format!("bg4kpriv{sfx}");
         let pub_t = format!("bg4kpub{sfx}");
-        let (blog_a, blog_b) = (Uuid::now_v7(), Uuid::now_v7());
-        for id in [blog_a, blog_b] {
+        let (site_a, site_b) = (Uuid::now_v7(), Uuid::now_v7());
+        for id in [site_a, site_b] {
             sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
                 .bind(id)
                 .bind(format!("bg4k-{}", id.simple()))
                 .execute(&app.db)
                 .await
-                .expect("create a blog");
+                .expect("create a site");
         }
         {
             // Runs after every other cleanup (the users' included): the
-            // blogs' items, then the blogs, which take their group types and
+            // sites' items, then the sites, which take their group types and
             // relationships; then nothing the run made is left.
             let db = app.db.clone();
             let types = vec![doc.clone(), priv_t.clone(), pub_t.clone()];
             defer_cleanup(move || async move {
-                let blogs = vec![blog_a, blog_b];
+                let sites = vec![site_a, site_b];
                 for sql in [
                     "DELETE FROM item_revision WHERE tenant_id = ANY($1)",
                     "DELETE FROM item WHERE tenant_id = ANY($1)",
                     "DELETE FROM url_alias WHERE tenant_id = ANY($1)",
                     "DELETE FROM tenant WHERE id = ANY($1)",
                 ] {
-                    sqlx::query(sql).bind(&blogs).execute(&db).await.ok();
+                    sqlx::query(sql).bind(&sites).execute(&db).await.ok();
                 }
                 for t in &types {
                     ItemType::delete(&db, t).await.ok();
@@ -1506,11 +1506,11 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_blogs() {
                      + (SELECT COUNT(*) FROM tenant WHERE id = ANY($2))",
                 )
                 .bind(&types)
-                .bind(&blogs)
+                .bind(&sites)
                 .fetch_one(&db)
                 .await
                 .expect("count leftovers");
-                assert_eq!(left, 0, "the two blog run leaves nothing behind");
+                assert_eq!(left, 0, "the two site run leaves nothing behind");
             });
         }
         app.state
@@ -1576,12 +1576,12 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_blogs() {
         }
         let groups = app.state.groups();
         for t in [&a_priv, &a_pub] {
-            on(blog_a, groups.save_type(t))
+            on(site_a, groups.save_type(t))
                 .await
                 .expect("save A's type");
         }
         for t in &b_types {
-            on(blog_b, groups.save_type(t))
+            on(site_b, groups.save_type(t))
                 .await
                 .expect("save B's type of the same name");
         }
@@ -1593,15 +1593,15 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_blogs() {
         };
         let mut anonymous = UserContext::anonymous();
         anonymous.permissions = vec!["access content".to_string()];
-        // An account belongs to one blog: these are A's own.
+        // An account belongs to one site: these are A's own.
         let real_user_on = |tenant: Uuid| async move {
             let id = real_user(app).await;
             app.put_account_on_tenant(id, tenant).await;
             id
         };
-        let outsider = auth(real_user_on(blog_a).await);
-        let insider = auth(real_user_on(blog_a).await);
-        let pending = auth(real_user_on(blog_a).await);
+        let outsider = auth(real_user_on(site_a).await);
+        let insider = auth(real_user_on(site_a).await);
+        let pending = auth(real_user_on(site_a).await);
         let users: Vec<(&str, &UserContext)> = vec![
             ("anonymous", &anonymous),
             ("outsider", &outsider),
@@ -1610,51 +1610,51 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_blogs() {
         ];
 
         // A's groups and items.
-        let creator = UserContext::administrator(real_user_on(blog_a).await, vec![]);
-        let creator_b = UserContext::administrator(real_user_on(blog_b).await, vec![]);
+        let creator = UserContext::administrator(real_user_on(site_a).await, vec![]);
+        let creator_b = UserContext::administrator(real_user_on(site_b).await, vec![]);
         let t = |n: &str| format!("{marker} {n}");
         let gp = on(
-            blog_a,
+            site_a,
             groups.create_group(&priv_t, &t("private group"), 1, &creator),
         )
         .await
         .expect("A's private group")
         .id;
         let gq = on(
-            blog_a,
+            site_a,
             groups.create_group(&pub_t, &t("public group"), 1, &creator),
         )
         .await
         .expect("A's public group")
         .id;
         let nobody = Uuid::nil();
-        let i0 = on(blog_a, make_item(app, &doc, t("ungrouped"), nobody, 1)).await;
+        let i0 = on(site_a, make_item(app, &doc, t("ungrouped"), nobody, 1)).await;
         let i1 = on(
-            blog_a,
+            site_a,
             make_item(app, &doc, t("private content"), nobody, 1),
         )
         .await;
-        let i2 = on(blog_a, make_item(app, &doc, t("public content"), nobody, 1)).await;
+        let i2 = on(site_a, make_item(app, &doc, t("public content"), nobody, 1)).await;
         let i3 = on(
-            blog_a,
+            site_a,
             make_item(app, &doc, t("private by insider"), insider.id, 1),
         )
         .await;
         for (g, i) in [(gp, i1), (gq, i2), (gp, i3)] {
-            on(blog_a, groups.add_content(g, i))
+            on(site_a, groups.add_content(g, i))
                 .await
                 .expect("add content on A");
         }
         for g in [gp, gq] {
             on(
-                blog_a,
+                site_a,
                 groups.add_member(g, insider.id, MemberState::Active),
             )
             .await
             .expect("insider joins");
         }
         on(
-            blog_a,
+            site_a,
             groups.add_member(gp, pending.id, MemberState::Pending),
         )
         .await
@@ -1670,21 +1670,21 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_blogs() {
         let ids: Vec<Uuid> = items.iter().map(|(_, id)| *id).collect();
         // B's own group and item, for the listing on B.
         let gb = on(
-            blog_b,
+            site_b,
             groups.create_group(&priv_t, &t("B group"), 1, &creator_b),
         )
         .await
         .expect("B's group")
         .id;
-        let ib = on(blog_b, make_item(app, &doc, t("B content"), nobody, 1)).await;
-        on(blog_b, groups.add_content(gb, ib))
+        let ib = on(site_b, make_item(app, &doc, t("B content"), nobody, 1)).await;
+        on(site_b, groups.add_content(gb, ib))
             .await
             .expect("add content on B");
 
         // The matrix on A.
         let mut failures = Vec::new();
         let mut view: HashMap<(&str, Uuid), bool> = HashMap::new();
-        on(blog_a, async {
+        on(site_a, async {
             let mut loaded = HashMap::new();
             for id in &ids {
                 loaded.insert(*id, Item::find_by_id(&app.db, *id).await.unwrap().unwrap());
@@ -1745,7 +1745,7 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_blogs() {
         }
 
         // On B: none of A's rows, B's own item shown.
-        on(blog_b, async {
+        on(site_b, async {
             for id in &ids {
                 assert!(
                     Item::find_by_id(&app.db, *id).await.unwrap().is_none(),
@@ -1765,7 +1765,7 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_blogs() {
             }
         })
         .await;
-        let on_a = on(blog_a, gather_ids(app, &anonymous, &marker)).await;
+        let on_a = on(site_a, gather_ids(app, &anonymous, &marker)).await;
         assert!(
             !on_a.contains(&ib) && !on_a.contains(&gb),
             "A lists B's rows"

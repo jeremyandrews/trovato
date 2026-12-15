@@ -53,12 +53,12 @@
 //! admin screens. Placement, reparenting, reordering and removal happen there, with
 //! cycle rejection on save.
 //!
-//! # On a blog's own host
+//! # On a site's own host
 //!
 //! The tree reads join `item` for titles, and the host refuses raw SQL naming
-//! `item` on a blog's own host (hosted tenancy) until raw SQL is scoped by blog.
+//! `item` on a site's own host (hosted tenancy) until raw SQL is scoped by site.
 //! When it refuses one, the read is made again with the structured `select`, which
-//! the host filters by the request's blog: `book_page` by its rows, `item` for each
+//! the host filters by the request's site: `book_page` by its rows, `item` for each
 //! title. A single site, and the network host, run the joins as before.
 
 use std::collections::HashMap;
@@ -934,7 +934,7 @@ fn item_exists(item_id: &str) -> bool {
 const PAGE_COLUMNS: [&str; 4] = ["item_id", "book_id", "parent_item_id", "weight"];
 
 /// The rows of a raw read; `None` when the host refused it because it names a
-/// table that holds blog rows on a blog's own host, which a structured read
+/// table that holds site rows on a site's own host, which a structured read
 /// answers instead. Any other failure is logged and reads as no rows.
 fn raw_rows(sql: &str, params: &[serde_json::Value]) -> Option<Vec<serde_json::Value>> {
     match host::query_raw(sql, params) {
@@ -947,7 +947,7 @@ fn raw_rows(sql: &str, params: &[serde_json::Value]) -> Option<Vec<serde_json::V
     }
 }
 
-/// A structured read, which the host filters by blog on a blog's own host.
+/// A structured read, which the host filters by site on a site's own host.
 /// A failure is logged and reads as no rows.
 fn select(query: serde_json::Value) -> Vec<serde_json::Value> {
     host::db::select(&query).unwrap_or_else(|code| {

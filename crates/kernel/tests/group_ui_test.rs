@@ -497,31 +497,31 @@ fn the_directory_and_the_roles_screen_render() {
     });
 }
 
-/// The directory names the network's group types only: a type one blog owns
-/// is that blog's alone and never offered on the network's directory.
+/// The directory names the network's group types only: a type one site owns
+/// is that site's alone and never offered on the network's directory.
 #[test]
-fn the_directory_never_names_a_blogs_own_group_type() {
+fn the_directory_never_names_a_sites_own_group_type() {
     run_test(async {
-        let w = world("blogtype", JoinPolicy::Open, GroupVisibility::Public).await;
+        let w = world("sitetype", JoinPolicy::Open, GroupVisibility::Public).await;
         let (_, visitor_cookies, _) = w.user("visitor").await;
-        let blog = Uuid::now_v7();
+        let site = Uuid::now_v7();
         let own = format!("{}own", w.marker);
         let db = app().db.clone();
         sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
-            .bind(blog)
-            .bind(format!("b298ui-{}", blog.simple()))
+            .bind(site)
+            .bind(format!("b298ui-{}", site.simple()))
             .execute(&db)
             .await
-            .expect("create a blog");
-        // Deleting the blog deletes the type it owns.
+            .expect("create a site");
+        // Deleting the site deletes the type it owns.
         defer_cleanup(move || async move {
             let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
-                .bind(blog)
+                .bind(site)
                 .execute(&db)
                 .await;
         });
         let mut config =
-            serde_json::to_value(GroupType::new(&own, "Blog only", GroupVisibility::Public))
+            serde_json::to_value(GroupType::new(&own, "Site only", GroupVisibility::Public))
                 .expect("serialize a group type");
         if let Some(obj) = config.as_object_mut() {
             obj.remove("machine_name");
@@ -534,10 +534,10 @@ fn the_directory_never_names_a_blogs_own_group_type() {
         .bind(&own)
         .bind(format!("Label {own}"))
         .bind(&config)
-        .bind(blog)
+        .bind(site)
         .execute(&app().db)
         .await
-        .expect("a blog's own group type");
+        .expect("a site's own group type");
 
         let (status, html) = get(&visitor_cookies, "/groups").await;
         assert_eq!(status, StatusCode::OK);
@@ -547,7 +547,7 @@ fn the_directory_never_names_a_blogs_own_group_type() {
         );
         assert!(
             !html.contains(&own),
-            "the network's directory names a blog's own type: {html}"
+            "the network's directory names a site's own type: {html}"
         );
     });
 }

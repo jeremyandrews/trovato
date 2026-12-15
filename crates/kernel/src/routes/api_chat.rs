@@ -129,8 +129,8 @@ const CHAT_USAGE_SOURCE: &str = crate::services::ai_provider::KernelAiSource::Vi
 const CHAT_HISTORY_KEY: &str = "chat_history";
 
 /// The session key the chat history is kept under: [`CHAT_HISTORY_KEY`],
-/// with the blog appended in a `host` mode scope (hosted tenancy part 6), so
-/// a session that reaches two blogs never carries one blog's turns into the
+/// with the site appended in a `host` mode scope (hosted tenancy part 6), so
+/// a session that reaches two sites never carries one site's turns into the
 /// other's model request. Unchanged outside a scope.
 fn chat_history_key() -> String {
     match crate::tenant_scope::tenant() {
@@ -484,10 +484,10 @@ pub fn api() -> super::api::ApiRoutes {
 mod tests {
     use super::*;
 
-    /// A blog's chat history is kept apart from another blog's in one
+    /// A site's chat history is kept apart from another site's in one
     /// session; outside a scope the key is the one it always was.
     #[tokio::test]
-    async fn the_chat_history_key_names_the_blog() {
+    async fn the_chat_history_key_names_the_site() {
         assert_eq!(chat_history_key(), CHAT_HISTORY_KEY);
         let on = |tenant| {
             crate::tenant_scope::scope(

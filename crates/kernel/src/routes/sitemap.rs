@@ -245,15 +245,15 @@ async fn robots_txt(State(state): State<AppState>) -> Response {
 
 /// Serve the site's `/llms.txt`: the text of the `llms_txt` setting, as plain text.
 ///
-/// A blog answers its own text only, never the network's, the way a blog's
+/// A site answers its own text only, never the network's, the way a site's
 /// front page is its own. With no text, or an empty one, the answer is 404.
 async fn llms_txt(State(state): State<AppState>) -> Response {
-    let read = match crate::tenant_scope::blog_host_tenant() {
-        Some(blog) => {
+    let read = match crate::tenant_scope::site_host_tenant() {
+        Some(site) => {
             SiteConfig::get_own_for_tenant(
                 state.db(),
                 crate::models::site_config::LLMS_TXT_KEY,
-                blog,
+                site,
             )
             .await
         }
@@ -345,7 +345,7 @@ mod tests {
     #[test]
     fn the_base_url_never_doubles_the_slash() {
         // The base a single site's sitemap is rendered under
-        // (`AppState::base_url` outside a blog).
+        // (`AppState::base_url` outside a site).
         let base = |site_url| crate::tenant_scope::base_url_for(site_url, None);
         assert_eq!(base("https://example.com/sub/"), "https://example.com/sub");
         let entry = render_url_entry(&base("https://example.com/"), "/blog", "", &[]);

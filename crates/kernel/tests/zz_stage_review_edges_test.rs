@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! The edges of stage review, publish and discard: a Live edit racing a
-//! publish, a staged menu link edited after its review, a blog's host, a
+//! publish, a staged menu link edited after its review, a site's host, a
 //! staged menu link with a child on Live, a stage holding only an alias or a
 //! menu link, the record of a publish through `publish_with_resolution`, who
 //! a conflict names, the API's permission gate on its own, a publish record
@@ -648,7 +648,7 @@ fn a_stage_with_only_an_alias_or_a_menu_link_has_changes() {
 }
 
 // =============================================================================
-// Discard, and a blog's host
+// Discard, and a site's host
 // =============================================================================
 
 /// Discarding a staged menu link that a link on Live hangs under would
@@ -693,19 +693,19 @@ fn discarding_a_staged_menu_link_with_a_live_child_is_refused() {
     });
 }
 
-/// On a blog's own host, review, discard and its preview are refused, as a
-/// publish is: a stage holds every blog's content.
+/// On a site's own host, review, discard and its preview are refused, as a
+/// publish is: a stage holds every site's content.
 #[test]
-fn review_and_discard_are_refused_on_a_blogs_host() {
+fn review_and_discard_are_refused_on_a_sites_host() {
     run_test(async {
         let app = shared_app().await;
-        let seed = staged_revision(&app.db, "b429blog").await;
+        let seed = staged_revision(&app.db, "b429site").await;
         let key = format!("revision:{}", seed.live);
-        let on_blog = Scope {
+        let on_site = Scope {
             tenant: Uuid::now_v7(),
             network_host: false,
         };
-        let refusals = tenant_scope::scope(on_blog, async {
+        let refusals = tenant_scope::scope(on_site, async {
             let stages = app.stage();
             vec![
                 stages
@@ -721,7 +721,7 @@ fn review_and_discard_are_refused_on_a_blogs_host() {
             .iter()
             .zip(refusals)
         {
-            let err = err.unwrap_or_else(|| panic!("{what} is refused on a blog's host"));
+            let err = err.unwrap_or_else(|| panic!("{what} is refused on a site's host"));
             assert!(
                 matches!(
                     err.downcast_ref::<StageRequestError>(),

@@ -1,12 +1,12 @@
-//! Serving the per blog stylesheet (themes part (c), `docs/design/themes.md`,
-//! "Compilation (part (c))"): the hash a blog's pages link, the memory cache
+//! Serving the per site stylesheet (themes part (c), `docs/design/themes.md`,
+//! "Compilation (part (c))"): the hash a site's pages link, the memory cache
 //! the sheets are served from, and what `/_theme/{sha256}.css` answers.
 //!
-//! The blog comes from the request's host, never from the URL: the hash only
-//! says which bytes the page expected. A request for the blog's current hash
+//! The site comes from the request's host, never from the URL: the hash only
+//! says which bytes the page expected. A request for the site's current hash
 //! is answered `public, max-age=31536000, immutable` when this binary
-//! compiles those very bytes; anything else (another blog's hash, an old one,
-//! one this binary's compiler no longer produces) gets the blog's current
+//! compiles those very bytes; anything else (another site's hash, an old one,
+//! one this binary's compiler no longer produces) gets the site's current
 //! sheet with `private, max-age=300`, and nothing is stored under the
 //! requested hash.
 
@@ -32,7 +32,7 @@ pub const PRIVATE: &str = "private, max-age=300";
 /// expects once part (d) adds the palettes.
 pub const CACHE_CAPACITY: usize = 4096;
 
-/// The sheet a blog's pages link: the hash, and the settings revision it was
+/// The sheet a site's pages link: the hash, and the settings revision it was
 /// compiled from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SheetRef {
@@ -41,7 +41,7 @@ pub struct SheetRef {
     /// `settings_rev` of the stored `theme_css` row, 0 when there is none.
     pub settings_rev: i64,
     /// The stored row is missing or was written by another compiler while
-    /// the blog has saved settings, so the hash here is this binary's own
+    /// the site has saved settings, so the hash here is this binary's own
     /// compilation and the row is brought up to date on first serve.
     pub needs_store: bool,
 }
@@ -64,8 +64,8 @@ impl SheetRef {
 
 /// The memory cache of compiled sheets, keyed by `(tenant_id, sha256)`,
 /// least recently used first out. Bytes are only ever inserted under their
-/// own hash and their own blog, so an entry can never answer for another
-/// blog or other bytes. A settings save touches no entry: the new hash
+/// own hash and their own site, so an entry can never answer for another
+/// site or other bytes. A settings save touches no entry: the new hash
 /// simply misses once.
 #[derive(Debug, Default)]
 pub struct SheetCache {
@@ -151,7 +151,7 @@ pub struct Recompiled {
 /// What `/_theme/{sha256}.css` answers.
 #[derive(Debug, Clone)]
 pub struct Answer {
-    /// The blog's current sheet.
+    /// The site's current sheet.
     pub body: Bytes,
     /// `Cache-Control`: [`IMMUTABLE`] or [`PRIVATE`].
     pub cache_control: &'static str,
@@ -221,10 +221,10 @@ mod tests {
     #[test]
     fn the_current_hash_is_immutable_and_any_other_private() {
         let cache = SheetCache::default();
-        let blog = Uuid::now_v7();
+        let site = Uuid::now_v7();
         let s = settings(1.1);
         let entry = SheetRef::compiled(&s, None, None);
-        let a = answer(&cache, blog, "stock", &s, None, None, &entry, &entry.sha256);
+        let a = answer(&cache, site, "stock", &s, None, None, &entry, &entry.sha256);
         assert_eq!(a.cache_control, IMMUTABLE);
         assert!(a.store.is_none());
         assert_eq!(
@@ -232,16 +232,16 @@ mod tests {
             entry.sha256
         );
         // Cached now: the same answer.
-        let again = answer(&cache, blog, "stock", &s, None, None, &entry, &entry.sha256);
+        let again = answer(&cache, site, "stock", &s, None, None, &entry, &entry.sha256);
         assert_eq!(again.cache_control, IMMUTABLE);
         assert_eq!(again.body, a.body);
 
         let other = SheetRef::compiled(&settings(1.25), None, None).sha256;
-        let b = answer(&cache, blog, "stock", &s, None, None, &entry, &other);
+        let b = answer(&cache, site, "stock", &s, None, None, &entry, &other);
         assert_eq!(b.cache_control, PRIVATE);
-        assert_eq!(b.body, a.body, "the blog's own sheet, whatever was asked");
+        assert_eq!(b.body, a.body, "the site's own sheet, whatever was asked");
         assert!(
-            !cache.contains(blog, &other),
+            !cache.contains(site, &other),
             "nothing under the asked hash"
         );
     }
@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn a_linked_hash_these_settings_do_not_compile_to_is_never_immutable() {
         let cache = SheetCache::default();
-        let blog = Uuid::now_v7();
+        let site = Uuid::now_v7();
         let s = settings(1.05);
         let stale = SheetRef {
             sha256: "0".repeat(64),
@@ -259,7 +259,7 @@ mod tests {
         for _ in 0..2 {
             let a = answer(
                 &cache,
-                blog,
+                site,
                 "harbour",
                 &s,
                 None,
@@ -273,7 +273,7 @@ mod tests {
                 sheet_hash(std::str::from_utf8(&a.body).unwrap()),
                 SheetRef::compiled(&s, None, None).sha256
             );
-            assert!(!cache.contains(blog, &stale.sha256));
+            assert!(!cache.contains(site, &stale.sha256));
         }
     }
 
@@ -283,7 +283,7 @@ mod tests {
     #[test]
     fn an_out_of_date_row_is_stored_whether_the_sheet_is_cached_or_not() {
         let cache = SheetCache::default();
-        let blog = Uuid::now_v7();
+        let site = Uuid::now_v7();
         let s = settings(1.2);
         let entry = SheetRef {
             needs_store: true,
@@ -291,16 +291,16 @@ mod tests {
             ..SheetRef::compiled(&s, None, None)
         };
         let expected = Recompiled {
-            tenant: blog,
+            tenant: site,
             theme: "stock".into(),
             sha256: entry.sha256.clone(),
             settings_rev: 3,
         };
-        let cold = answer(&cache, blog, "stock", &s, None, None, &entry, &entry.sha256);
+        let cold = answer(&cache, site, "stock", &s, None, None, &entry, &entry.sha256);
         assert_eq!(cold.cache_control, IMMUTABLE);
         assert_eq!(cold.store.as_ref(), Some(&expected));
-        assert!(cache.contains(blog, &entry.sha256));
-        let warm = answer(&cache, blog, "stock", &s, None, None, &entry, &entry.sha256);
+        assert!(cache.contains(site, &entry.sha256));
+        let warm = answer(&cache, site, "stock", &s, None, None, &entry, &entry.sha256);
         assert_eq!(warm.cache_control, IMMUTABLE);
         assert_eq!(
             warm.store.as_ref(),
@@ -309,7 +309,7 @@ mod tests {
         );
         let other = answer(
             &cache,
-            blog,
+            site,
             "stock",
             &s,
             None,
@@ -325,7 +325,7 @@ mod tests {
         assert!(
             answer(
                 &cache,
-                blog,
+                site,
                 "stock",
                 &s,
                 None,
@@ -339,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_is_keyed_by_blog_and_bounded_least_recently_used() {
+    fn the_cache_is_keyed_by_site_and_bounded_least_recently_used() {
         let cache = SheetCache::default();
         let a = Uuid::now_v7();
         let b = Uuid::now_v7();
@@ -347,7 +347,7 @@ mod tests {
         let hash = |i: usize| sheet_hash(&format!("sheet {i}"));
         cache.insert(a, body(0));
         assert!(cache.contains(a, &hash(0)));
-        assert!(!cache.contains(b, &hash(0)), "another blog's key");
+        assert!(!cache.contains(b, &hash(0)), "another site's key");
         for i in 1..CACHE_CAPACITY {
             cache.insert(b, body(i));
         }
@@ -361,10 +361,10 @@ mod tests {
         assert!(cache.contains(b, &hash(2)));
     }
 
-    /// A save on one blog is a new hash for that blog: it misses once and is
-    /// cached under that blog, and every other blog's entry stays.
+    /// A save on one site is a new hash for that site: it misses once and is
+    /// cached under that site, and every other site's entry stays.
     #[test]
-    fn a_save_on_one_blog_leaves_every_other_blogs_entries() {
+    fn a_save_on_one_site_leaves_every_other_sites_entries() {
         let cache = SheetCache::default();
         let a = Uuid::now_v7();
         let b = Uuid::now_v7();

@@ -3,16 +3,16 @@
 
 use super::*;
 
-const BLOG: Uuid = Uuid::from_u128(0x0193_a5a0_0002_7000_8000_0000_0000_000b);
+const SITE: Uuid = Uuid::from_u128(0x0193_a5a0_0002_7000_8000_0000_0000_000b);
 
-/// The blog as the rewriter prints it.
+/// The site as the rewriter prints it.
 fn lit() -> String {
-    format!("'{BLOG}'::UUID")
+    format!("'{SITE}'::UUID")
 }
 
-/// `sql` scoped to [`BLOG`], as text.
+/// `sql` scoped to [`SITE`], as text.
 fn rw(sql: &str) -> String {
-    match scope(sql, BLOG) {
+    match scope(sql, SITE) {
         Ok(Scoped::Rewritten { sql, .. }) => sql,
         other => panic!("{sql}: expected a rewrite, got {other:?}"),
     }
@@ -20,14 +20,14 @@ fn rw(sql: &str) -> String {
 
 /// Why `sql` is refused.
 fn refused(sql: &str) -> ScopeRefusal {
-    match scope(sql, BLOG) {
+    match scope(sql, SITE) {
         Err(refusal) => refusal,
         other => panic!("{sql}: expected a refusal, got {other:?}"),
     }
 }
 
 #[test]
-fn a_plain_select_gains_its_blog() {
+fn a_plain_select_gains_its_site() {
     let l = lit();
     assert_eq!(
         rw("SELECT id FROM item"),
@@ -121,7 +121,7 @@ fn a_subquery_a_cte_a_union_and_an_exists_are_each_scoped() {
 }
 
 #[test]
-fn an_insert_stores_the_blog() {
+fn an_insert_stores_the_site() {
     let l = lit();
     assert_eq!(
         rw("INSERT INTO url_alias (source, alias) VALUES ($1, $2), ($3, $4)"),
@@ -129,7 +129,7 @@ fn an_insert_stores_the_blog() {
             "INSERT INTO url_alias (source, alias, tenant_id) VALUES ($1, $2, {l}), ($3, $4, {l})"
         )
     );
-    // What the plugin says about the blog is replaced.
+    // What the plugin says about the site is replaced.
     assert_eq!(
         rw("INSERT INTO url_alias (tenant_id, alias) VALUES ($1, $2)"),
         format!("INSERT INTO url_alias (tenant_id, alias) VALUES ({l}, $2)")
@@ -193,7 +193,7 @@ fn an_update_from_and_a_delete_using_scope_every_table() {
 }
 
 #[test]
-fn a_blog_tagged_table_reads_the_networks_rows_too_and_writes_only_its_own() {
+fn a_site_tagged_table_reads_the_networks_rows_too_and_writes_only_its_own() {
     let l = lit();
     assert_eq!(
         rw("SELECT * FROM group_type"),
@@ -208,15 +208,15 @@ fn a_blog_tagged_table_reads_the_networks_rows_too_and_writes_only_its_own() {
 }
 
 #[test]
-fn a_declared_table_is_scoped_like_a_per_blog_table() {
-    crate::tenant_scope::declare_plugin_blog_tables(["bg54b_unit_note"]);
+fn a_declared_table_is_scoped_like_a_per_site_table() {
+    crate::tenant_scope::declare_plugin_site_tables(["bg54b_unit_note"]);
     let l = lit();
     assert_eq!(
         rw("SELECT slug FROM bg54b_unit_note"),
         format!("SELECT slug FROM bg54b_unit_note WHERE bg54b_unit_note.tenant_id = {l}")
     );
     assert_eq!(
-        scope("SELECT 1 FROM not_scoped", BLOG),
+        scope("SELECT 1 FROM not_scoped", SITE),
         Ok(Scoped::Unchanged)
     );
 }
@@ -224,12 +224,12 @@ fn a_declared_table_is_scoped_like_a_per_blog_table() {
 #[test]
 fn a_write_to_a_trigger_stamped_table_is_reported() {
     let Ok(Scoped::Rewritten { stamped, .. }) =
-        scope("INSERT INTO book_page (item_id) VALUES ($1::uuid)", BLOG)
+        scope("INSERT INTO book_page (item_id) VALUES ($1::uuid)", SITE)
     else {
         panic!("expected a rewrite");
     };
     assert_eq!(stamped, vec!["book_page"]);
-    let Ok(Scoped::Rewritten { stamped, .. }) = scope("SELECT * FROM book_page", BLOG) else {
+    let Ok(Scoped::Rewritten { stamped, .. }) = scope("SELECT * FROM book_page", SITE) else {
         panic!("expected a rewrite");
     };
     assert!(stamped.is_empty(), "a read stamps nothing");
@@ -245,16 +245,16 @@ fn shapes_that_cannot_be_scoped_are_refused() {
         "SELECT * FROM ts_stat('SELECT to_tsvector(title) FROM item')",
         // A table used as a function.
         "SELECT * FROM item(1)",
-        // A FULL JOIN cannot keep its outer rows and hide another blog's.
+        // A FULL JOIN cannot keep its outer rows and hide another site's.
         "SELECT 1 FROM item a FULL JOIN other o ON o.item_id = a.id",
         // An outer join the predicate cannot ride in.
         "SELECT 1 FROM other o LEFT JOIN item i USING (id)",
-        // Inserts that cannot take the blog.
+        // Inserts that cannot take the site.
         "INSERT INTO url_alias VALUES ($1, $2)",
         "INSERT INTO url_alias (alias) DEFAULT VALUES",
         "INSERT INTO url_alias (alias) SELECT alias FROM url_alias UNION SELECT alias FROM url_alias",
         "INSERT INTO url_alias (alias) SELECT * FROM item",
-        // No blog column, or the network only; hidden functions; renamed columns.
+        // No site column, or the network only; hidden functions; renamed columns.
         "SELECT * FROM group_stats",
         "SELECT * FROM audit_log",
         "SELECT item_search_vector($1)",
@@ -265,7 +265,7 @@ fn shapes_that_cannot_be_scoped_are_refused() {
         "INSERT INTO item_unique (value) VALUES ($1)",
         "DELETE FROM item_reference",
     ] {
-        let reason = match scope(sql, BLOG) {
+        let reason = match scope(sql, SITE) {
             Err(reason) => reason,
             // `DEFAULT VALUES` with a column list does not parse; the guard
             // refuses it before the rewriter is asked.
@@ -300,7 +300,7 @@ fn a_statement_that_names_no_scoped_table_is_unchanged() {
         "SELECT count(*) AS queued FROM search_index_queue",
         "UPDATE series_entry SET title = $1",
     ] {
-        assert_eq!(scope(sql, BLOG), Ok(Scoped::Unchanged), "{sql}");
+        assert_eq!(scope(sql, SITE), Ok(Scoped::Unchanged), "{sql}");
     }
 }
 
@@ -319,7 +319,7 @@ fn the_in_tree_plugins_statements_scope_and_reparse() {
         if sql.trim().is_empty() {
             continue;
         }
-        match scope(&sql, BLOG) {
+        match scope(&sql, SITE) {
             Ok(Scoped::Rewritten { sql: out, .. }) => {
                 scoped += 1;
                 assert!(out.contains(&lit()), "{sql}\n=> {out}");
@@ -327,7 +327,7 @@ fn the_in_tree_plugins_statements_scope_and_reparse() {
                     .unwrap_or_else(|e| panic!("{out} does not parse: {e}"));
             }
             Ok(Scoped::Unchanged) => {}
-            // No blog column of its own: refused, by design.
+            // No site column of its own: refused, by design.
             Err(_) if sql.contains("group_stats") => {}
             Err(reason) => panic!("{sql}\nrefused: {reason}"),
         }

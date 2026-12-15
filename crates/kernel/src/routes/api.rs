@@ -349,7 +349,7 @@ async fn plugin_gate(
     if state.is_plugin_enabled(plugin) {
         next.run(req).await
     } else if state.is_network_enabled(plugin) {
-        // Enabled, but not run by this blog (hosted tenancy part 10): the
+        // Enabled, but not run by this site (hosted tenancy part 10): the
         // answer of a path nothing serves, naming no plugin.
         crate::routes::helpers::render_not_found()
     } else {

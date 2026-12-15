@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! One blog cannot starve another in the background (BG66b).
+//! One site cannot starve another in the background (BG66b).
 //!
-//! The two blog scenario of `common::background_flood`: blog A floods 50,000
+//! The two site scenario of `common::background_flood`: site A floods 50,000
 //! plugin queue rows, 5,000 timers, 2,000 account mails and 2,000 text
-//! messages, blog B queues one of each (and a password reset), and blog B's
+//! messages, site B queues one of each (and a password reset), and site B's
 //! must be claimed within a stated number of claims while A's backlog drains.
 //! Fairness is counted in claims, never in wall clock time.
 //!
@@ -14,7 +14,7 @@
 
 mod common;
 
-use common::background_flood::{self, Flood, Served, TwoBlogs};
+use common::background_flood::{self, Flood, Served, TwoSites};
 use common::{run_test, shared_app};
 use sqlx::{PgConnection, Row};
 use trovato_kernel::background_fair;
@@ -36,7 +36,7 @@ fn tenants(rows: &[sqlx::postgres::PgRow]) -> Vec<Option<Uuid>> {
         .collect()
 }
 
-async fn queue_claim(conn: &mut PgConnection, s: &TwoBlogs, limit: usize) -> Vec<Option<Uuid>> {
+async fn queue_claim(conn: &mut PgConnection, s: &TwoSites, limit: usize) -> Vec<Option<Uuid>> {
     let now = now();
     let rows = claim_queue_fair(conn, &s.plugin, s.queue, limit, now, now + 60)
         .await
@@ -49,7 +49,7 @@ async fn queue_claim(conn: &mut PgConnection, s: &TwoBlogs, limit: usize) -> Vec
     tenants(&rows)
 }
 
-async fn timer_claim(conn: &mut PgConnection, s: &TwoBlogs, limit: usize) -> Vec<Option<Uuid>> {
+async fn timer_claim(conn: &mut PgConnection, s: &TwoSites, limit: usize) -> Vec<Option<Uuid>> {
     let (ring, cap) = background_fair::shares(limit);
     let rows = sqlx::query(CLAIM_FAIR_SQL)
         .bind(format!("timers:{}", s.owner))
@@ -70,7 +70,7 @@ async fn timer_claim(conn: &mut PgConnection, s: &TwoBlogs, limit: usize) -> Vec
     tenants(&rows)
 }
 
-async fn mail_claim(conn: &mut PgConnection, s: &TwoBlogs, limit: usize) -> Vec<Option<Uuid>> {
+async fn mail_claim(conn: &mut PgConnection, s: &TwoSites, limit: usize) -> Vec<Option<Uuid>> {
     let (ring, cap) = background_fair::shares(limit);
     let rows = sqlx::query(MAIL_CLAIM_FAIR_SQL)
         .bind(format!("mail:{}", s.owner))
@@ -92,7 +92,7 @@ async fn mail_claim(conn: &mut PgConnection, s: &TwoBlogs, limit: usize) -> Vec<
     tenants(&rows)
 }
 
-async fn message_claim(conn: &mut PgConnection, s: &TwoBlogs, limit: usize) -> Vec<Option<Uuid>> {
+async fn message_claim(conn: &mut PgConnection, s: &TwoSites, limit: usize) -> Vec<Option<Uuid>> {
     let (ring, cap) = background_fair::shares(limit);
     let rows = sqlx::query(MESSAGE_CLAIM_FAIR_SQL)
         .bind(format!("message:{}", s.owner))
@@ -112,9 +112,9 @@ async fn message_claim(conn: &mut PgConnection, s: &TwoBlogs, limit: usize) -> V
     tenants(&rows)
 }
 
-/// How many blogs have ready rows in `table`: the most claims blog B can wait,
-/// when each claim visits one blog.
-async fn ready_blogs(conn: &mut PgConnection, ready_sql: &str) -> usize {
+/// How many sites have ready rows in `table`: the most claims site B can wait,
+/// when each claim visits one site.
+async fn ready_sites(conn: &mut PgConnection, ready_sql: &str) -> usize {
     let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM ({ready_sql}) r"
     )))
@@ -124,11 +124,11 @@ async fn ready_blogs(conn: &mut PgConnection, ready_sql: &str) -> usize {
     n as usize
 }
 
-/// (a) Blog B's queue row is claimed within as many claims as there are blogs
+/// (a) Site B's queue row is claimed within as many claims as there are sites
 /// with ready rows, while A has 50,000 ready rows in the same queue and A's
 /// backlog drains in those same claims.
 #[test]
-fn a_queued_job_of_blog_b_is_claimed_while_blog_a_floods_the_queue() {
+fn a_queued_job_of_site_b_is_claimed_while_site_a_floods_the_queue() {
     run_test(async {
         let app = shared_app().await;
         for limit in [1_usize, 4] {
@@ -144,7 +144,7 @@ fn a_queued_job_of_blog_b_is_claimed_while_blog_a_floods_the_queue() {
                 },
             )
             .await;
-            let blogs = ready_blogs(
+            let sites = ready_sites(
                 &mut tx,
                 &format!(
                     "SELECT DISTINCT tenant_id FROM plugin_queue WHERE plugin_name = '{}' AND status = 'ready'",
@@ -152,7 +152,7 @@ fn a_queued_job_of_blog_b_is_claimed_while_blog_a_floods_the_queue() {
                 ),
             )
             .await;
-            assert_eq!(blogs, 2);
+            assert_eq!(sites, 2);
             let mut served = Served::default();
             for n in 1..=MAX_CLAIMS {
                 let claimed = queue_claim(&mut tx, &s, limit).await;
@@ -161,17 +161,17 @@ fn a_queued_job_of_blog_b_is_claimed_while_blog_a_floods_the_queue() {
                 }
             }
             tx.rollback().await.unwrap();
-            let claims = served.claims_to_serve_b.expect("blog B was never served");
-            // One claim visits `ring` blogs, so with two blogs B waits at most
+            let claims = served.claims_to_serve_b.expect("site B was never served");
+            // One claim visits `ring` sites, so with two sites B waits at most
             // ceil(2 / ring) claims.
             let (ring, _) = background_fair::shares(limit);
             assert!(
                 claims <= 2usize.div_ceil(ring as usize),
-                "limit {limit}: blog B waited {claims} claims"
+                "limit {limit}: site B waited {claims} claims"
             );
-            assert!(served.a_rows >= 1, "blog A's backlog must drain too");
+            assert!(served.a_rows >= 1, "site A's backlog must drain too");
             eprintln!(
-                "queue limit {limit}: blog B served at claim {claims}, A took {}",
+                "queue limit {limit}: site B served at claim {claims}, A took {}",
                 served.a_rows
             );
         }
@@ -220,15 +220,15 @@ fn the_single_site_queue_claim_still_takes_the_oldest_first() {
         // 50,000 rows it is claim 12,501, which is what a flood cost B.
         assert_eq!(b_at, Some(11));
         assert_eq!(
-            background_fair::blog_cap(),
-            background_fair::DEFAULT_BLOG_CAP
+            background_fair::site_cap(),
+            background_fair::DEFAULT_SITE_CAP
         );
     });
 }
 
 /// (b) The same for timers.
 #[test]
-fn a_timer_of_blog_b_fires_while_blog_a_floods_the_timers() {
+fn a_timer_of_site_b_fires_while_site_a_floods_the_timers() {
     run_test(async {
         let app = shared_app().await;
         for limit in [1_usize, 4] {
@@ -263,7 +263,7 @@ fn a_timer_of_blog_b_fires_while_blog_a_floods_the_timers() {
             tx.rollback().await.unwrap();
             let claims = served
                 .claims_to_serve_b
-                .expect("blog B's timer never fired");
+                .expect("site B's timer never fired");
             let (ring, _) = background_fair::shares(limit);
             assert!(
                 claims <= 2usize.div_ceil(ring as usize),
@@ -271,7 +271,7 @@ fn a_timer_of_blog_b_fires_while_blog_a_floods_the_timers() {
             );
             assert!(served.a_rows >= 1);
             eprintln!(
-                "timers limit {limit}: blog B served at claim {claims}; before, {ahead} timers of A ahead = claim {}",
+                "timers limit {limit}: site B served at claim {claims}; before, {ahead} timers of A ahead = claim {}",
                 (ahead as usize).div_ceil(limit) + 1
             );
         }
@@ -303,16 +303,16 @@ fn the_single_site_timer_claim_still_takes_the_earliest_first() {
         assert_eq!(rows.len(), 4);
         assert!(
             tenants(&rows).iter().all(|t| *t == Some(s.a)),
-            "the oldest timers are blog A's"
+            "the oldest timers are site A's"
         );
     });
 }
 
-/// (c) Blog B's password reset leaves the outbox within as many claims as there
-/// are blogs with due mail, while A has 2,000 queued ahead of it. The same for
+/// (c) Site B's password reset leaves the outbox within as many claims as there
+/// are sites with due mail, while A has 2,000 queued ahead of it. The same for
 /// text messages.
 #[test]
-fn a_password_reset_of_blog_b_is_claimed_while_blog_a_floods_the_outbox() {
+fn a_password_reset_of_site_b_is_claimed_while_site_a_floods_the_outbox() {
     run_test(async {
         let app = shared_app().await;
         let mut tx = app.db.begin().await.unwrap();
@@ -327,13 +327,13 @@ fn a_password_reset_of_blog_b_is_claimed_while_blog_a_floods_the_outbox() {
             },
         )
         .await;
-        let mail_blogs = ready_blogs(
+        let mail_sites = ready_sites(
             &mut tx,
             "SELECT DISTINCT tenant_id FROM mail_outbox \
              WHERE status = 'queued' AND next_attempt_at <= now()",
         )
         .await;
-        let message_blogs = ready_blogs(
+        let message_sites = ready_sites(
             &mut tx,
             "SELECT DISTINCT tenant_id FROM message_outbox \
              WHERE status = 'queued' AND next_attempt_at <= now()",
@@ -341,14 +341,14 @@ fn a_password_reset_of_blog_b_is_claimed_while_blog_a_floods_the_outbox() {
         .await;
         let mut mail = Served::default();
         let mut message = Served::default();
-        // One blog a claim, as a transactional worker claims.
-        for n in 1..=MAX_CLAIMS.max(mail_blogs + 1) {
+        // One site a claim, as a transactional worker claims.
+        for n in 1..=MAX_CLAIMS.max(mail_sites + 1) {
             let claimed = mail_claim(&mut tx, &s, 1).await;
             if mail.record(n, &claimed, s.a, s.b) {
                 break;
             }
         }
-        for n in 1..=MAX_CLAIMS.max(message_blogs + 1) {
+        for n in 1..=MAX_CLAIMS.max(message_sites + 1) {
             let claimed = message_claim(&mut tx, &s, 1).await;
             if message.record(n, &claimed, s.a, s.b) {
                 break;
@@ -367,28 +367,28 @@ fn a_password_reset_of_blog_b_is_claimed_while_blog_a_floods_the_outbox() {
             .claims_to_serve_b
             .expect("the password reset was never claimed");
         assert!(
-            claims <= mail_blogs,
-            "{claims} claims for {mail_blogs} blogs"
+            claims <= mail_sites,
+            "{claims} claims for {mail_sites} sites"
         );
         assert_eq!(reset, 1);
         let claims_m = message
             .claims_to_serve_b
-            .expect("blog B's message never claimed");
+            .expect("site B's message never claimed");
         assert!(
-            claims_m <= message_blogs,
-            "{claims_m} claims for {message_blogs} blogs"
+            claims_m <= message_sites,
+            "{claims_m} claims for {message_sites} sites"
         );
         assert!(mail.a_rows >= 1 || claims == 1);
         eprintln!(
-            "mail: blog B served at claim {claims} of {mail_blogs} blogs; before, claim 2001. messages: {claims_m} of {message_blogs}"
+            "mail: site B served at claim {claims} of {mail_sites} sites; before, claim 2001. messages: {claims_m} of {message_sites}"
         );
     });
 }
 
-/// (d) Blog B's import starts while A has three imports queued ahead of it:
+/// (d) Site B's import starts while A has three imports queued ahead of it:
 /// A's first import finishes, and B goes before A's second.
 #[test]
-fn an_import_of_blog_b_starts_before_blog_as_second_import() {
+fn an_import_of_site_b_starts_before_site_as_second_import() {
     run_test(async {
         let app = shared_app().await;
         let mut tx = app.db.begin().await.unwrap();
@@ -423,7 +423,7 @@ fn an_import_of_blog_b_starts_before_blog_as_second_import() {
                 .unwrap()
                 .expect("a queued job");
             order.push(job.tenant_id);
-            // Finish it, as the server does, so the blog's next one may start.
+            // Finish it, as the server does, so the site's next one may start.
             sqlx::query(
                 "UPDATE import_job SET state = 'succeeded', finished = created WHERE id = $1",
             )
@@ -436,15 +436,15 @@ fn an_import_of_blog_b_starts_before_blog_as_second_import() {
         assert_eq!(
             order,
             vec![s.a, s.b, s.a, s.a],
-            "blog B takes its turn second"
+            "site B takes its turn second"
         );
     });
 }
 
-/// (e) With only blog A holding work it uses every slot of a claim of four;
-/// with blog B holding work too, A gets no more than the per blog cap.
+/// (e) With only site A holding work it uses every slot of a claim of four;
+/// with site B holding work too, A gets no more than the per site cap.
 #[test]
-fn one_blog_with_work_uses_every_slot_and_two_share_them() {
+fn one_site_with_work_uses_every_slot_and_two_share_them() {
     run_test(async {
         let app = shared_app().await;
         let mut tx = app.db.begin().await.unwrap();
@@ -459,7 +459,7 @@ fn one_blog_with_work_uses_every_slot_and_two_share_them() {
             },
         )
         .await;
-        // Take blog B's row away: only A has work.
+        // Take site B's row away: only A has work.
         sqlx::query("DELETE FROM plugin_queue WHERE plugin_name = $1 AND tenant_id = $2")
             .bind(&alone.plugin)
             .bind(alone.b)
@@ -467,7 +467,7 @@ fn one_blog_with_work_uses_every_slot_and_two_share_them() {
             .await
             .unwrap();
         let claimed = queue_claim(&mut tx, &alone, 4).await;
-        assert_eq!(claimed.len(), 4, "blog A alone uses every slot");
+        assert_eq!(claimed.len(), 4, "site A alone uses every slot");
         assert!(claimed.iter().all(|t| *t == Some(alone.a)));
 
         let shared = background_flood::seed(
@@ -489,7 +489,7 @@ fn one_blog_with_work_uses_every_slot_and_two_share_them() {
         .execute(&mut *tx)
         .await
         .unwrap();
-        // Blog B has four rows, so no slot goes unused.
+        // Site B has four rows, so no slot goes unused.
         sqlx::query(
             "INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at, priority, \
                max_attempts, next_attempt_at, status, attempts, locked_until, tenant_id) \
@@ -508,8 +508,8 @@ fn one_blog_with_work_uses_every_slot_and_two_share_them() {
         let of_a = claimed.iter().filter(|t| **t == Some(shared.a)).count();
         assert_eq!(claimed.len(), 4);
         assert!(
-            of_a <= background_fair::blog_cap(),
-            "blog A held {of_a} of 4 slots while blog B had work"
+            of_a <= background_fair::site_cap(),
+            "site A held {of_a} of 4 slots while site B had work"
         );
     });
 }
@@ -556,11 +556,11 @@ fn a_claim_of_n_takes_at_most_n_rows_on_a_near_empty_table() {
     });
 }
 
-/// The plan of each fair claim on 100,000 rows across 100 blogs: found by the
+/// The plan of each fair claim on 100,000 rows across 100 sites: found by the
 /// loose index scan, never by reading a table. Prints the plans, which the
 /// design records, and refuses a sequential scan of the claimed table.
 #[test]
-fn every_fair_claim_is_planned_on_its_index_across_a_hundred_blogs() {
+fn every_fair_claim_is_planned_on_its_index_across_a_hundred_sites() {
     run_test(async {
         let app = shared_app().await;
         let mut tx = app.db.begin().await.unwrap();
@@ -577,7 +577,7 @@ fn every_fair_claim_is_planned_on_its_index_across_a_hundred_blogs() {
                 .unwrap();
         }
         let owner = "bg66b-explain";
-        // 1,000 rows of every blog in each table.
+        // 1,000 rows of every site in each table.
         sqlx::query(
             "INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at, priority, \
                max_attempts, next_attempt_at, status, attempts, locked_until, tenant_id) \
@@ -709,15 +709,15 @@ fn every_fair_claim_is_planned_on_its_index_across_a_hundred_blogs() {
     });
 }
 
-/// Insert blogs (ordered by id) and `rows[i]` ready rows of one queue for
-/// blog `i`; returns the blog ids in order.
-async fn seed_blogs(conn: &mut PgConnection, plugin: &str, rows: &[i64]) -> Vec<Uuid> {
-    let mut blogs: Vec<Uuid> = rows.iter().map(|_| Uuid::now_v7()).collect();
-    blogs.sort();
-    for (blog, n) in blogs.iter().zip(rows) {
+/// Insert sites (ordered by id) and `rows[i]` ready rows of one queue for
+/// site `i`; returns the site ids in order.
+async fn seed_sites(conn: &mut PgConnection, plugin: &str, rows: &[i64]) -> Vec<Uuid> {
+    let mut sites: Vec<Uuid> = rows.iter().map(|_| Uuid::now_v7()).collect();
+    sites.sort();
+    for (site, n) in sites.iter().zip(rows) {
         sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
-            .bind(blog)
-            .bind(format!("bg66b-turn-{}", &blog.simple().to_string()[20..]))
+            .bind(site)
+            .bind(format!("bg66b-turn-{}", &site.simple().to_string()[20..]))
             .execute(&mut *conn)
             .await
             .unwrap();
@@ -729,25 +729,25 @@ async fn seed_blogs(conn: &mut PgConnection, plugin: &str, rows: &[i64]) -> Vec<
              FROM generate_series(1, $3::bigint) g",
         )
         .bind(plugin)
-        .bind(blog)
+        .bind(site)
         .bind(n)
         .execute(&mut *conn)
         .await
         .unwrap();
     }
-    blogs
+    sites
 }
 
-/// A claim's refill pass moves the turn to the last blog that gave rows, not
-/// to the last blog it visited: the blogs after it are next, none is passed
+/// A claim's refill pass moves the turn to the last site that gave rows, not
+/// to the last site it visited: the sites after it are next, none is passed
 /// over.
 #[test]
-fn the_turn_moves_past_only_the_blogs_that_were_served() {
+fn the_turn_moves_past_only_the_sites_that_were_served() {
     run_test(async {
         let app = shared_app().await;
         let mut tx = app.db.begin().await.unwrap();
         let plugin = format!("bg66b_turn_{}", &Uuid::now_v7().simple().to_string()[20..]);
-        let blogs = seed_blogs(&mut tx, &plugin, &[1, 1, 9, 9]).await;
+        let sites = seed_sites(&mut tx, &plugin, &[1, 1, 9, 9]).await;
         let now = now();
         let first = claim_queue_fair(&mut tx, &plugin, "work", 4, now, now + 60)
             .await
@@ -756,33 +756,33 @@ fn the_turn_moves_past_only_the_blogs_that_were_served() {
         let next = claim_queue_fair(&mut tx, &plugin, "work", 1, now, now + 60)
             .await
             .unwrap();
-        assert_eq!(tenants(&next), vec![Some(blogs[3])]);
+        assert_eq!(tenants(&next), vec![Some(sites[3])]);
         tx.rollback().await.unwrap();
     });
 }
 
-/// A width-two queue gives no blog both slots while another has ready rows.
+/// A width-two queue gives no site both slots while another has ready rows.
 #[test]
-fn a_width_two_claim_gives_two_blogs_one_slot_each() {
+fn a_width_two_claim_gives_two_sites_one_slot_each() {
     run_test(async {
         let app = shared_app().await;
         let mut tx = app.db.begin().await.unwrap();
         let plugin = format!("bg66b_wide_{}", &Uuid::now_v7().simple().to_string()[20..]);
-        let blogs = seed_blogs(&mut tx, &plugin, &[9, 9]).await;
+        let sites = seed_sites(&mut tx, &plugin, &[9, 9]).await;
         let now = now();
         let rows = claim_queue_fair(&mut tx, &plugin, "work", 2, now, now + 60)
             .await
             .unwrap();
         let mut got = tenants(&rows);
         got.sort();
-        assert_eq!(got, vec![Some(blogs[0]), Some(blogs[1])]);
+        assert_eq!(got, vec![Some(sites[0]), Some(sites[1])]);
         tx.rollback().await.unwrap();
     });
 }
 
-/// A plugin enabled on two blogs reads and cancels only its own blog's timer.
+/// A plugin enabled on two sites reads and cancels only its own site's timer.
 #[test]
-fn a_blogs_plugin_cannot_read_or_cancel_another_blogs_timer() {
+fn a_sites_plugin_cannot_read_or_cancel_another_sites_timer() {
     use trovato_kernel::host::timer::{cancel_for, get_for, set_for};
     use trovato_kernel::tenant_scope;
     run_test(async {
@@ -816,12 +816,12 @@ fn a_blogs_plugin_cannot_read_or_cancel_another_blogs_timer() {
                 .await
                 .unwrap()
                 .is_none(),
-            "blog B cannot read blog A's timer"
+            "site B cannot read site A's timer"
         );
         assert_eq!(
             tenant_scope::for_job(Some(b), cancel_for(&pool, &plugin, "mine")).await,
             0,
-            "blog B cannot cancel blog A's timer"
+            "site B cannot cancel site A's timer"
         );
         assert!(
             tenant_scope::for_job(Some(a), get_for(&pool, &plugin, "mine"))
@@ -837,7 +837,7 @@ fn a_blogs_plugin_cannot_read_or_cancel_another_blogs_timer() {
 }
 
 /// Outside `host` mode the import claim is the oldest queued job, whichever
-/// blog it belongs to.
+/// site it belongs to.
 #[test]
 fn outside_host_mode_imports_are_claimed_oldest_first() {
     run_test(async {

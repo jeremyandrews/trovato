@@ -77,7 +77,7 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
         serde_json::from_value(serde_json::Value::Object(r.0)).context("not a group type")?;
     let name = wanted.machine_name.clone();
 
-    // A type is the network's or one blog's, and a name belongs to one owner.
+    // A type is the network's or one site's, and a name belongs to one owner.
     let clash: Option<Option<Uuid>> = sqlx::query_scalar(
         "SELECT tenant_id FROM group_type WHERE machine_name = $1 \
          AND tenant_id IS DISTINCT FROM $2 LIMIT 1",
@@ -93,11 +93,11 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
             if holder.is_none() {
                 "a network"
             } else {
-                "a blog's"
+                "a site's"
             }
         );
     }
-    // A blog's type is checked against what the blog sees; a network type
+    // A site's type is checked against what the site sees; a network type
     // against every type.
     let others: Vec<String> = sqlx::query_scalar(
         "SELECT machine_name FROM group_type WHERE machine_name <> $1 \
@@ -278,7 +278,7 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
     })
 }
 
-/// The blog a run is scoped to, `None` for the network's own site: the owner of
+/// The site a run is scoped to, `None` for the network's own site: the owner of
 /// the group types it writes.
 fn owner_of(run: &Run<'_>) -> Option<Uuid> {
     (run.tenant != crate::models::tenant::DEFAULT_TENANT_ID).then_some(run.tenant)

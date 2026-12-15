@@ -62,15 +62,15 @@ async fn wait_for_route(app: &TestApp, hostname: &str, tenant: Option<uuid::Uuid
     }
 }
 
-/// Create a blog through the production service (the one `trovato blog
+/// Create a site through the production service (the one `trovato site
 /// create` calls), wait until the running directory routes its hostname to
-/// it, and return `(hostname, tenant id)`. The blog, its domains and its
+/// it, and return `(hostname, tenant id)`. The site, its domains and its
 /// owner are removed when the test ends.
-async fn seed_blog(app: &TestApp, label: &str) -> (String, uuid::Uuid) {
-    seed_blog_with(app, label, None).await
+async fn seed_site(app: &TestApp, label: &str) -> (String, uuid::Uuid) {
+    seed_site_with(app, label, None).await
 }
 
-async fn seed_blog_with(
+async fn seed_site_with(
     app: &TestApp,
     label: &str,
     custom_domain: Option<&str>,
@@ -89,7 +89,7 @@ async fn seed_blog_with(
         .fetch_one(&app.db)
         .await
         .expect("owner id");
-    let created = trovato_kernel::services::tenant_service::create_blog(
+    let created = trovato_kernel::services::tenant_service::create_site(
         &app.db,
         label,
         &machine_name,
@@ -99,7 +99,7 @@ async fn seed_blog_with(
         custom_domain,
     )
     .await
-    .expect("create blog");
+    .expect("create site");
     let tenant_id = created.tenant.id;
 
     // Cascades to the tenant_domain and user_tenant rows too.
@@ -170,10 +170,10 @@ fn the_configured_network_host_is_exempt_from_the_lookup() {
 }
 
 #[test]
-fn a_seeded_blog_hostname_resolves_and_reaches_the_route() {
+fn a_seeded_site_hostname_resolves_and_reaches_the_route() {
     run_test(async {
         let app = host_app();
-        let (hostname, _) = seed_blog(app, "resolves").await;
+        let (hostname, _) = seed_site(app, "resolves").await;
 
         assert_eq!(metrics_status(app, Some(&hostname)).await, StatusCode::OK);
 
@@ -194,7 +194,7 @@ fn a_seeded_blog_hostname_resolves_and_reaches_the_route() {
 fn removing_a_domain_and_bumping_the_generation_closes_it_again() {
     run_test(async {
         let app = host_app();
-        let (hostname, _) = seed_blog(app, "removed").await;
+        let (hostname, _) = seed_site(app, "removed").await;
         assert_eq!(metrics_status(app, Some(&hostname)).await, StatusCode::OK);
 
         sqlx::query("DELETE FROM tenant_domain WHERE hostname = $1")
@@ -214,24 +214,24 @@ fn removing_a_domain_and_bumping_the_generation_closes_it_again() {
     });
 }
 
-/// A blog's own setting that happens to start with `env:` is returned
-/// literally, never resolved against the process environment: a per-blog
-/// value is data an unprivileged blog owner typed in, not a network secret
+/// A site's own setting that happens to start with `env:` is returned
+/// literally, never resolved against the process environment: a per-site
+/// value is data an unprivileged site owner typed in, not a network secret
 /// reference, so `get_resolved_for_tenant` must not let it read anything
 /// `OPENAI_API_KEY`-shaped out of the host process (`SiteConfig::
 /// get_resolved_for_tenant`'s doc comment, BG4 part a).
 #[test]
-fn a_blogs_env_prefixed_setting_is_returned_literally() {
+fn a_sites_env_prefixed_setting_is_returned_literally() {
     run_test(async {
         let app = host_app();
-        let (_, tenant_id) = seed_blog(app, "env-setting").await;
+        let (_, tenant_id) = seed_site(app, "env-setting").await;
 
         const KEY: &str = "bg4-part-a-env-prefixed-test-key";
         let literal_value = serde_json::json!("env:BG4_PART_A_SHOULD_NOT_RESOLVE");
 
         SiteConfig::set_for_tenant(&app.db, KEY, literal_value.clone(), tenant_id)
             .await
-            .expect("set the blog's own setting");
+            .expect("set the site's own setting");
         let db = app.db.clone();
         defer_cleanup(move || async move {
             let _ = sqlx::query("DELETE FROM site_config WHERE tenant_id = $1 AND key = $2")
@@ -243,17 +243,17 @@ fn a_blogs_env_prefixed_setting_is_returned_literally() {
 
         let resolved = SiteConfig::get_resolved_for_tenant(&app.db, KEY, tenant_id)
             .await
-            .expect("resolve the blog's own setting")
+            .expect("resolve the site's own setting")
             .expect("the setting is present");
 
         assert_eq!(
             resolved, literal_value,
-            "a blog's own env:-prefixed value must come back unresolved"
+            "a site's own env:-prefixed value must come back unresolved"
         );
     });
 }
 
-/// A browser asking for a host no blog claims gets the same bare `404` as a
+/// A browser asking for a host no site claims gets the same bare `404` as a
 /// script: never the network site's themed error page, with its name, menus
 /// and the viewer's session, drawn on a hostname it does not own.
 #[test]
@@ -303,14 +303,14 @@ fn only_the_domain_check_path_is_exempt() {
 /// a reserved custom domain are refused before anything is written, whether
 /// or not `BASE_DOMAIN` is set.
 #[test]
-fn blog_creation_refuses_reserved_names() {
+fn site_creation_refuses_reserved_names() {
     run_test(async {
         let app = host_app();
         let owner = uuid::Uuid::nil();
-        use trovato_kernel::services::tenant_service::create_blog;
+        use trovato_kernel::services::tenant_service::create_site;
 
         // `_` cannot be in a public DNS label, so it cannot name a hostname.
-        let error = create_blog(
+        let error = create_site(
             &app.db,
             "U",
             "has_underscore",
@@ -320,15 +320,15 @@ fn blog_creation_refuses_reserved_names() {
             None,
         )
         .await
-        .expect_err("an underscore cannot be in the blog's hostname");
+        .expect_err("an underscore cannot be in the site's hostname");
         assert!(error.to_string().contains("may not contain `_`"), "{error}");
 
-        let error = create_blog(&app.db, "W", "www", owner, Some(BASE_DOMAIN), None, None)
+        let error = create_site(&app.db, "W", "www", owner, Some(BASE_DOMAIN), None, None)
             .await
             .expect_err("www is reserved");
         assert!(error.to_string().contains("reserved"), "{error}");
 
-        let error = create_blog(
+        let error = create_site(
             &app.db,
             "N",
             "network",
@@ -339,14 +339,17 @@ fn blog_creation_refuses_reserved_names() {
         )
         .await
         .expect_err("network.{base} is the network host here");
-        assert!(error.to_string().contains("network host"), "{error}");
+        assert!(
+            error.to_string().contains("main site's host name"),
+            "{error}"
+        );
 
         for (base, domain) in [
             (None, "localhost"),
             (None, NETWORK_HOST),
             (Some(BASE_DOMAIN), "admin"),
         ] {
-            let error = create_blog(
+            let error = create_site(
                 &app.db,
                 "C",
                 "bg4c-reserved-custom",
@@ -440,10 +443,10 @@ fn the_domain_check_answers_operators_only() {
     run_test(async {
         let app = host_app();
         let custom = format!(
-            "blog-{}.custom-domain-test.invalid",
+            "site-{}.custom-domain-test.invalid",
             &uuid::Uuid::now_v7().simple().to_string()[16..]
         );
-        let (primary, _) = seed_blog_with(app, "domain-check", Some(&custom)).await;
+        let (primary, _) = seed_site_with(app, "domain-check", Some(&custom)).await;
         let bearer = format!("Bearer {DOMAIN_CHECK_SECRET}");
         let remote = ("x-forwarded-for", "203.0.113.9");
 
@@ -481,7 +484,7 @@ fn the_domain_check_answers_operators_only() {
 fn the_directory_refreshes_without_a_bump() {
     run_test(async {
         let app = host_app();
-        let (_, tenant_id) = seed_blog(app, "refresh").await;
+        let (_, tenant_id) = seed_site(app, "refresh").await;
         let directory = std::sync::Arc::new(trovato_kernel::middleware::TenantDirectory::default());
         directory
             .clone()

@@ -288,7 +288,7 @@ fn read_redirect(posted: &PostedForm) -> (RedirectValues, Option<i16>, Vec<Valid
     (values, status_code, errors)
 }
 
-/// Whether `error` is the write refused because this blog already redirects
+/// Whether `error` is the write refused because this site already redirects
 /// the source in that language (the unique `(tenant_id, source, language)`).
 fn is_duplicate_source(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -299,7 +299,7 @@ fn is_duplicate_source(error: &anyhow::Error) -> bool {
     })
 }
 
-/// The form error for a source and language this blog already redirects.
+/// The form error for a source and language this site already redirects.
 fn duplicate_source_error() -> Vec<ValidationError> {
     vec![ValidationError::field(
         "source",
