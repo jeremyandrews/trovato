@@ -37,17 +37,22 @@ async fn get(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String) {
 }
 
 async fn admin(app: &TestApp, prefix: &str) -> String {
-    let name = common::username(prefix);
-    let prefix = prefix.to_string();
+    admin_named(app, &common::username(prefix)).await
+}
+
+/// An administrator signed in as `name`, removed by that exact name when the
+/// test ends: a pattern on the prefix would remove the other copy's too.
+async fn admin_named(app: &TestApp, name: &str) -> String {
     let pool = app.db.clone();
+    let owned = name.to_string();
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM users WHERE name LIKE $1")
-            .bind(format!("{prefix}-%"))
+        let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(owned)
             .execute(&pool)
             .await;
     });
     app.create_and_login_admin(
-        &name,
+        name,
         "correct-horse-battery-staple",
         &format!("{name}@test.local"),
     )
@@ -194,16 +199,13 @@ fn the_ai_provider_test_form_keeps_its_script_hook() {
 fn without_image_styles_an_image_shows_no_thumbnail() {
     run_test(async {
         let app = shared_app().await;
-        let cookies = admin(app, "b246nothumb").await;
+        let name = common::username("b246nothumb");
+        let cookies = admin_named(app, &name).await;
         // Another test binary may have left the plugin installed in the
         // database this app read: switch it off here, in memory, and back.
         let was_on = app.state.is_plugin_enabled("trovato_image_styles");
         app.state.set_plugin_enabled("trovato_image_styles", false);
-        let owner: Uuid =
-            sqlx::query_scalar("SELECT id FROM users WHERE name LIKE 'b246nothumb-%' LIMIT 1")
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let owner: Uuid = common::user_id_of(app, &name).await;
         let tag = Uuid::new_v4().simple().to_string();
         let id = Uuid::new_v4();
         sqlx::query(

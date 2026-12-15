@@ -464,6 +464,10 @@ fn creating_a_redirect_clears_the_matching_404_entry() {
     });
 }
 
+/// `clear_resolved` sweeps the whole log and counts what it removed, so the
+/// tests that call it, in either process, take turns.
+static SWEEP: common::SiteLock = common::SiteLock::new("not_found_log_sweep");
+
 /// `clear_resolved` removes an entry that a Live URL alias or an existing
 /// item's `/item/<uuid>` now answers for.
 #[test]
@@ -471,6 +475,7 @@ fn clear_resolved_removes_entries_a_live_alias_or_item_now_answers_for() {
     run_test(async {
         CLEAR_RESOLVED.hold().await;
         let app = shared_app().await;
+        SWEEP.hold().await;
 
         let alias_path = unique_path("b306aliasclear");
         forget(app, &alias_path, "en");
@@ -520,6 +525,7 @@ fn clear_resolved_removes_an_entry_an_existing_items_item_uuid_now_answers_for()
     run_test(async {
         CLEAR_RESOLVED.hold().await;
         let app = shared_app().await;
+        SWEEP.hold().await;
         let item_id = app
             .state
             .items()

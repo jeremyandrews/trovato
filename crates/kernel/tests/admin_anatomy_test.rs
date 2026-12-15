@@ -57,6 +57,7 @@ async fn post(
 
 async fn admin(app: &TestApp, prefix: &str) -> String {
     let name = common::username(prefix);
+    forget_on_exit(app, &name);
     app.create_and_login_admin(
         &name,
         "correct-horse-battery-staple",
@@ -65,15 +66,19 @@ async fn admin(app: &TestApp, prefix: &str) -> String {
     .await
 }
 
-/// Delete the users this test made (every name starting `{prefix}-`): a test
-/// run leaves nothing behind. Their roles go with the role tracker, their
-/// preferences and role assignments with the account.
-async fn forget(app: &TestApp, prefix: &str) {
-    sqlx::query("DELETE FROM users WHERE name LIKE $1")
-        .bind(format!("{prefix}-%"))
-        .execute(&app.db)
-        .await
-        .expect("delete this test's users");
+/// Delete the account `name` when the test ends, by that exact name: a pattern
+/// on the prefix would delete the other copy's administrator as well. Their
+/// roles go with the role tracker, their preferences and role assignments
+/// with the account.
+fn forget_on_exit(app: &TestApp, name: &str) {
+    let pool = app.db.clone();
+    let name = name.to_string();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(name)
+            .execute(&pool)
+            .await;
+    });
 }
 
 fn between<'a>(html: &'a str, open: &str, close: &str) -> &'a str {
@@ -201,7 +206,6 @@ fn every_kind_of_admin_page_has_the_shell_anatomy() {
             assert_eq!(status, StatusCode::OK, "{path}");
             assert_anatomy(path, &html);
         }
-        forget(app, "b199anat").await;
     });
 }
 
@@ -224,7 +228,6 @@ fn the_title_and_breadcrumb_name_the_page_then_its_group() {
         let title = between(&html, "<title>", "</title>");
         assert!(title.starts_with("People, "), "{title}");
         assert!(!title.starts_with("People, People"), "{title}");
-        forget(app, "b199title").await;
     });
 }
 
@@ -257,7 +260,6 @@ fn a_landing_page_lists_only_pages_the_viewer_may_open() {
         );
         let (status, _) = get(app, &editor, "/admin/plugins").await;
         assert_ne!(status, StatusCode::OK, "the page keeps its own gate");
-        forget(app, "b199land").await;
     });
 }
 
@@ -290,7 +292,6 @@ fn admin_search_finds_pages_and_never_shows_one_the_viewer_may_not_open() {
         // The query is printed escaped.
         let (_, html) = get(app, &cookies, "/admin/search?q=%3Cscript%3Ex").await;
         assert!(!html.contains("<script>x"));
-        forget(app, "b199srch").await;
     });
 }
 
@@ -349,7 +350,6 @@ fn preferences_set_the_theme_and_the_admin_language_and_direction() {
         assert_ne!(status, StatusCode::SEE_OTHER);
         let (_, html) = get(app, &cookies, "/admin").await;
         assert!(html.contains("data-theme=\"dark\""));
-        forget(app, "b199pref").await;
     });
 }
 
@@ -460,7 +460,6 @@ fn the_sidebar_opens_where_you_are_and_remembers_groups_opened_by_hand() {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        forget(app, "b245nav").await;
     });
 }
 
@@ -483,6 +482,7 @@ fn toggling_a_group_saves_only_that_group_for_any_stored_row() {
         let app = shared_app().await;
         let make = |_label: &'static str| async move {
             let name = common::username("b245tog");
+            forget_on_exit(app, &name);
             app.create_test_admin(
                 &name,
                 "correct-horse-battery-staple",
@@ -559,7 +559,6 @@ fn toggling_a_group_saves_only_that_group_for_any_stored_row() {
             Preferences::load(&app.db, fresh).await.expanded,
             vec!["reports".to_string()]
         );
-        forget(app, "b245tog").await;
     });
 }
 
@@ -571,6 +570,7 @@ fn saving_the_sidebar_state_and_the_theme_together_keeps_both() {
     run_test(async {
         let app = shared_app().await;
         let name = common::username("b199race");
+        forget_on_exit(app, &name);
         app.create_test_admin(
             &name,
             "correct-horse-battery-staple",
@@ -609,7 +609,6 @@ fn saving_the_sidebar_state_and_the_theme_together_keeps_both() {
                 "round {round}: the groups were lost"
             );
         }
-        forget(app, "b199race").await;
     });
 }
 
@@ -625,6 +624,5 @@ fn the_sidebar_marks_the_current_page() {
         assert!(nav.contains("href=\"/admin/people/roles\" aria-current=\"page\""));
         assert_eq!(nav.matches("aria-current=\"page\"").count(), 1);
         assert!(nav.contains("aria-expanded=\"true\" aria-controls=\"admin-nav-people\""));
-        forget(app, "b199cur").await;
     });
 }

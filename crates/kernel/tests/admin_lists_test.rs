@@ -161,17 +161,22 @@ async fn post(
 }
 
 async fn admin(app: &TestApp, prefix: &str) -> String {
-    let name = common::username(prefix);
-    let prefix = prefix.to_string();
+    admin_named(app, &common::username(prefix)).await
+}
+
+/// An administrator signed in as `name`, removed by that exact name when the
+/// test ends: a pattern on the prefix would remove the other copy's too.
+async fn admin_named(app: &TestApp, name: &str) -> String {
     let pool = app.db.clone();
+    let owned = name.to_string();
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM users WHERE name LIKE $1")
-            .bind(format!("{prefix}-%"))
+        let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(owned)
             .execute(&pool)
             .await;
     });
     app.create_and_login_admin(
-        &name,
+        name,
         "correct-horse-battery-staple",
         &format!("{name}@test.local"),
     )
