@@ -1539,6 +1539,12 @@ ruled out a generic `site_config` editor.
 
 On AWS a hosted network's image carries the external plugin catalogue: `deploy/aws/scripts/build-network-image.sh` builds `deploy/hosted/catalogue.toml` (trovato.rs's `trovato_site`) onto the kernel image at `/app/plugins-extra`, on `PLUGINS_DIR`, and pushes it for both architectures, so a network's sites get their own item types and templates where a copied kernel image had none.
 
+`docs/design/fleet.md` designs the fleet layer for 100,000 hosted sites across
+many installs: a registry outside every install, a router that moves a site
+without a DNS change, and the parts to build it. Nothing is built yet.
+
+On AWS the `dkim_records` output names SES's regional DKIM zone (`<token>.dkim.<region>.amazonses.com`), where the keys of an identity in eu-south-1 are published; the global name it gave left a domain's DKIM pending.
+
 ## v0.106.0 — 2026-12-06
 
 Trovato is at 0.106.0 and the plugin API is `(0, 106)`. A plugin that declares
