@@ -3,7 +3,7 @@
 //!
 //! A scratch database is migrated to the release before it and filled with
 //! roles whose labels collide once slugged, a role named like a built in one,
-//! a blog with its own roles, and every stored reference to a role by its
+//! a site with its own roles, and every stored reference to a role by its
 //! label. After the migration each role has a machine name, the duplicate
 //! built in role is merged, each reference names a machine name, and no
 //! account holds a permission it did not hold before.
@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 /// The version of the migration under test.
 const MINE: i64 = 20261231003201;
-const BLOG: &str = "11111111-0000-7000-8000-0000000000b1";
+const SITE: &str = "11111111-0000-7000-8000-0000000000b1";
 const ACCOUNT: &str = "0193a5a0-0001-7000-8000-000000000001";
 
 fn migrations_dir() -> PathBuf {
@@ -75,8 +75,8 @@ async fn existing_roles_get_machine_names_and_references_follow() {
 }
 
 async fn permissions(pool: &PgPool) -> BTreeSet<(String, String)> {
-    // What each account holds, off a blog and on one: its roles' grants, and the
-    // built in authenticated role's (on a blog, only its network only ones).
+    // What each account holds, off a site and on one: its roles' grants, and the
+    // built in authenticated role's (on a site, only its network only ones).
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT u.name, rp.permission FROM users u \
            JOIN user_roles ur ON ur.user_id = u.id \
@@ -86,13 +86,13 @@ async fn permissions(pool: &PgPool) -> BTreeSet<(String, String)> {
           WHERE rp.role_id = '00000000-0000-0000-0000-000000000002' \
             AND u.id <> '00000000-0000-0000-0000-000000000000' \
          UNION \
-         SELECT u.name || '@blog', rp.permission FROM users u \
+         SELECT u.name || '@site', rp.permission FROM users u \
            JOIN user_roles ur ON ur.user_id = u.id \
            JOIN role_permissions rp ON rp.role_id = ur.role_id \
          UNION \
-         SELECT u.name || '@blog', rp.permission FROM users u, role_permissions rp \
+         SELECT u.name || '@site', rp.permission FROM users u, role_permissions rp \
           WHERE rp.role_id = '00000000-0000-0000-0000-000000000002' \
-            AND NOT blog_implicit_role_may_hold(rp.permission) \
+            AND NOT site_implicit_role_may_hold(rp.permission) \
             AND u.id <> '00000000-0000-0000-0000-000000000000'",
     )
     .fetch_all(pool)
@@ -115,7 +115,7 @@ async fn run(database: &str) {
 
     for sql in [
         format!(
-            "INSERT INTO tenant (id, name, machine_name) VALUES ('{BLOG}', 'Blog', 'bg96_blog')"
+            "INSERT INTO tenant (id, name, machine_name) VALUES ('{SITE}', 'Site', 'bg96_site')"
         ),
         "INSERT INTO roles (id, name, created) VALUES \
          ('22222222-0000-0000-0000-000000000001', 'Content Editor', now() - interval '2 day'), \
@@ -144,7 +144,7 @@ async fn run(database: &str) {
             "INSERT INTO users (id, name, pass, mail, tenant_id) VALUES \
              ('33333333-0000-0000-0000-000000000001', 'alice', 'x', 'a@x.test', '{ACCOUNT}'), \
              ('33333333-0000-0000-0000-000000000002', 'bob', 'x', 'b@x.test', '{ACCOUNT}'), \
-             ('33333333-0000-0000-0000-000000000003', 'carol', 'x', 'c@x.test', '{BLOG}')"
+             ('33333333-0000-0000-0000-000000000003', 'carol', 'x', 'c@x.test', '{SITE}')"
         ),
         "INSERT INTO user_roles (user_id, role_id) VALUES \
          ('33333333-0000-0000-0000-000000000001', '22222222-0000-0000-0000-000000000001'), \
@@ -212,8 +212,8 @@ async fn run(database: &str) {
     // A role that would hand its signed in holders the anonymous role's grants
     // (or take theirs) is kept, under a suffixed name.
     assert_eq!(machine("Anonymous"), "anonymous_2");
-    // A role a group role is mapped from alone, and one assigned on a blog, are
-    // kept: merging them would widen who a mapping matches, or drop a grant its holders have on a blog.
+    // A role a group role is mapped from alone, and one assigned on a site, are
+    // kept: merging them would widen who a mapping matches, or drop a grant its holders have on a site.
     assert_eq!(machine("authenticated  user"), "authenticated_user_2");
     assert_eq!(machine("authenticated.user"), "authenticated_user_3");
     assert_eq!(machine("anonymous"), "anonymous_3");
@@ -251,14 +251,14 @@ async fn run(database: &str) {
         rate("rate_limit.api.authenticated"),
         Some(serde_json::json!(9))
     );
-    let blog: Vec<String> = sqlx::query_scalar(
+    let site: Vec<String> = sqlx::query_scalar(
         "SELECT machine_name FROM roles WHERE tenant_id = $1 ORDER BY machine_name",
     )
-    .bind(Uuid::parse_str(BLOG).unwrap())
+    .bind(Uuid::parse_str(SITE).unwrap())
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(blog, ["anonymous", "authenticated"]);
+    assert_eq!(site, ["anonymous", "authenticated"]);
 
     let site_roles: serde_json::Value =
         sqlx::query_scalar("SELECT config -> 'roles' -> 0 -> 'site_roles' FROM group_type")

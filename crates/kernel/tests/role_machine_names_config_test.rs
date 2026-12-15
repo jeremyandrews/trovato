@@ -1,12 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! BG96: roles in config files and on blogs.
+//! BG96: roles in config files and on sites.
 //!
 //! A role file carries the machine name and the label, an import never
-//! changes a stored role's machine name, and a rename of a blog's role label
-//! changes neither the blog's grants nor any network role.
+//! changes a stored role's machine name, and a rename of a site's role label
+//! changes neither the site's grants nor any network role.
 //!
-//! The config half runs against its own scratch database. The blog half
-//! uses the shared app and removes the blog it makes.
+//! The config half runs against its own scratch database. The site half
+//! uses the shared app and removes the site it makes.
 //!
 //! Requires Postgres + Redis.
 
@@ -130,13 +130,13 @@ async fn config_import_never_changes_a_machine_name() {
 }
 
 #[test]
-fn a_blog_role_rename_changes_no_grant_and_no_network_role() {
+fn a_site_role_rename_changes_no_grant_and_no_network_role() {
     run_test(async {
         let app = shared_app().await;
-        let blog = Uuid::now_v7();
-        let machine = format!("bg96_{}", blog.simple());
+        let site = Uuid::now_v7();
+        let machine = format!("bg96_{}", site.simple());
         sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $3)")
-            .bind(blog)
+            .bind(site)
             .bind(&machine)
             .bind(&machine)
             .execute(&app.db)
@@ -145,7 +145,7 @@ fn a_blog_role_rename_changes_no_grant_and_no_network_role() {
         let db = app.db.clone();
         defer_cleanup(move || async move {
             sqlx::query("DELETE FROM tenant WHERE id = $1")
-                .bind(blog)
+                .bind(site)
                 .execute(&db)
                 .await
                 .unwrap();
@@ -156,7 +156,7 @@ fn a_blog_role_rename_changes_no_grant_and_no_network_role() {
              WHERE tenant_id = $1 AND machine_name = 'authenticated' \
              ON CONFLICT DO NOTHING",
         )
-        .bind(blog)
+        .bind(site)
         .execute(&app.db)
         .await
         .unwrap();
@@ -166,7 +166,7 @@ fn a_blog_role_rename_changes_no_grant_and_no_network_role() {
             .await
             .unwrap();
         let account = Uuid::now_v7();
-        let before = Role::blog_assignments(&app.db, account, blog)
+        let before = Role::site_assignments(&app.db, account, site)
             .await
             .unwrap();
         assert!(before.permissions.contains(&"search content".to_string()));
@@ -180,17 +180,17 @@ fn a_blog_role_rename_changes_no_grant_and_no_network_role() {
             "UPDATE roles SET local_name = 'Everyone here' \
              WHERE tenant_id = $1 AND machine_name = 'authenticated'",
         )
-        .bind(blog)
+        .bind(site)
         .execute(&app.db)
         .await
         .unwrap();
 
-        let after = Role::blog_assignments(&app.db, account, blog)
+        let after = Role::site_assignments(&app.db, account, site)
             .await
             .unwrap();
         assert_eq!(
             before.permissions, after.permissions,
-            "the blog's grants hold"
+            "the site's grants hold"
         );
         assert_eq!(
             before.roles, after.roles,

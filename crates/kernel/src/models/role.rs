@@ -16,15 +16,20 @@ pub mod well_known {
     /// Authenticated user role (assigned to all logged-in users).
     pub const AUTHENTICATED_ROLE_ID: Uuid = Uuid::from_u128(2);
 
-    /// The anonymous role's name, as the migration seeds it.
-    pub const ANONYMOUS_ROLE_NAME: &str = "anonymous user";
+    /// The anonymous role's machine name: what kernel code, group role
+    /// mappings, limits and budgets refer to it by. It never changes, whatever
+    /// the role is called.
+    pub const ANONYMOUS_MACHINE_NAME: &str = "anonymous";
 
-    /// The authenticated role's name, as the migration seeds it.
-    pub const AUTHENTICATED_ROLE_NAME: &str = "authenticated user";
+    /// The authenticated role's machine name, as above.
+    pub const AUTHENTICATED_MACHINE_NAME: &str = "authenticated";
 
-    /// The `system` role the background service account holds, as the
-    /// migration seeds it.
-    pub const SYSTEM_ROLE_NAME: &str = "system";
+    /// The anonymous role's label as the migration seeds it, which an
+    /// administrator may change. Only ever shown, never matched.
+    pub const ANONYMOUS_ROLE_LABEL: &str = "anonymous user";
+
+    /// The authenticated role's label as the migration seeds it.
+    pub const AUTHENTICATED_ROLE_LABEL: &str = "authenticated user";
 }
 
 /// Permissions the kernel itself defines.
@@ -123,12 +128,6 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     "administer site item types",
     "administer site gathers",
     "administer site text formats",
-    // A site's own group types and their roles on the site's own host, the
-    // `trovato_groups` type screens (BG65): what a site's owner role holds.
-    // Each type it adds gets the site's own item type; a network group type
-    // stays `administer group types`. Granted by a migration to every site's
-    // owner, and by the site owner seeding.
-    "administer site group types",
     // Enable and disable, on the site, the catalogue plugins offered to sites
     // (hosted tenancy part 10, `plugin::site_plugins`). Never install,
     // upgrade or remove plugin code, which stays the operator's. Granted by
@@ -239,8 +238,8 @@ pub const NETWORK_ONLY_PERMISSIONS: &[&str] = &[
     "bypass maintenance mode",
     "administer content",
     "administer content types",
-    // The network's group types, which reach every site: a site's own types
-    // are `administer site group types` (BG65).
+    // Saving a group type creates its item type, which is the network's until
+    // item types are per site (BG4l).
     "administer group types",
     "administer gathers",
     "administer text formats",
@@ -286,50 +285,6 @@ pub const SITE_USABLE_FORMAT_PERMISSIONS: &[&str] = &[
     "use block editor",
     "use page builder",
 ];
-
-/// The site permission that administers a site's own group types on the
-/// site's own host (BG65), where [`ADMINISTER_GROUP_TYPES`] opens nothing.
-pub const ADMINISTER_SITE_GROUP_TYPES: &str = "administer site group types";
-
-/// The network permission that administers the network's group types, on
-/// the network host and on a single site. Network only: a network group
-/// type reaches every site.
-pub const ADMINISTER_GROUP_TYPES: &str = "administer group types";
-
-/// The network permissions whose work a site does on its own host under a
-/// site permission of its own: on a site's own host a gate naming the first
-/// is decided by the second ([`permission_here`]).
-pub const SITE_COUNTERPARTS: &[(&str, &str)] =
-    &[(ADMINISTER_GROUP_TYPES, ADMINISTER_SITE_GROUP_TYPES)];
-
-/// The permission that decides a gate naming `permission` in the current
-/// scope: on a site's own host, the site counterpart of a network
-/// permission in [`SITE_COUNTERPARTS`]; anywhere else (the network host, a
-/// single site, outside a request) `permission` itself. What a plugin's
-/// route and admin link declared as one permission mean on each kind of
-/// host: `trovato_groups` gates its type screens on `administer group
-/// types`, which a site's owner never holds, and on the site's host they
-/// open for `administer site group types`.
-pub fn permission_here(permission: &str) -> &str {
-    let on_site = crate::tenant_scope::site_host_tenant()
-        .is_some_and(|site| site != crate::models::tenant::DEFAULT_TENANT_ID);
-    if !on_site {
-        return permission;
-    }
-    SITE_COUNTERPARTS
-        .iter()
-        .find(|(network, _)| *network == permission)
-        .map_or(permission, |(_, site)| site)
-}
-
-/// Whether `user` holds `permission` as a gate naming it decides here: the
-/// one answer every gate a plugin declares gets (its routes, menu links and
-/// admin links) and that `current-user-has-permission` gives the plugin, so
-/// a plugin's own check never disagrees with the gate that admitted the
-/// request. [`permission_here`] chooses the permission; `can` decides it.
-pub fn holds_here(user: &crate::tap::UserContext, permission: &str) -> bool {
-    user.can(permission_here(permission))
-}
 
 /// The site permissions that had another name before a hosted site was called
 /// a site (migration `20261231003100`), by their current names. The old name
@@ -392,7 +347,7 @@ pub fn implicit_grant_holds_on_site(from_network: bool, tenant: Uuid, permission
 /// and the permissions they grant, network only permissions already removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SiteAssignments {
-    /// The names of the site's own roles the user holds there (`local_name`).
+    /// The machine names of the site's own roles the user holds there.
     pub roles: Vec<String>,
     /// What the roles grant on the site, never a network only permission.
     pub permissions: Vec<String>,
@@ -438,10 +393,58 @@ impl GrantDiff {
     }
 }
 
+/// The longest a machine name may be.
+pub const MACHINE_NAME_MAX: usize = 64;
+
+/// Whether `name` is a well formed role machine name: lowercase letters,
+/// digits and underscores, starting with a letter or digit, at most
+/// [`MACHINE_NAME_MAX`] long.
+pub fn is_valid_machine_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MACHINE_NAME_MAX
+        && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// A label as a machine name: lowercased, every run of other characters one
+/// underscore, none at either end. The database applies the same rule
+/// (`role_machine_name_slug`) to a role inserted without one, except for a
+/// label with no letter or digit: this returns an empty string, so the admin
+/// form and a config import ask for a name, while the database falls back to
+/// `role` for code that inserts a role directly.
+pub fn machine_name_from_label(label: &str) -> String {
+    let mut out = String::new();
+    for c in label.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    // Room for a numeric suffix within [`MACHINE_NAME_MAX`].
+    out.truncate(56);
+    out.trim_end_matches('_').to_string()
+}
+
 /// Role record.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Role {
     pub id: Uuid,
+    /// The role's machine name: lowercase letters, digits and underscores,
+    /// unique among the network's roles (and among a site's own), fixed once
+    /// the role exists. Every reference to a role (a group rule's site roles,
+    /// an upload limit, an AI budget, a rate limit, a config file) names it by
+    /// this and never by the label. A config file written before machine names
+    /// existed omits it, and one is derived from the label on import.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub machine_name: String,
+    /// The label: what a person reads, free to change. Stored in the `name`
+    /// column and written as `label` in a config file (`name` is read as an
+    /// alias, for files from before machine names).
+    #[serde(rename = "label", alias = "name")]
     pub name: String,
     /// Defaults to the time of deserialization, so a hand-written config file
     /// may omit it the way it may for every other config entity.
@@ -464,7 +467,7 @@ impl Role {
         id: Uuid,
     ) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
-            "SELECT id, name, created FROM roles WHERE id = $1 AND tenant_id IS NULL",
+            "SELECT id, machine_name, name, created FROM roles WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(id)
         .fetch_optional(pool)
@@ -474,10 +477,29 @@ impl Role {
         Ok(role)
     }
 
-    /// Find a network role by name (never a site's own role).
+    /// Find a network role by its machine name (never a site's own role).
+    pub async fn find_by_machine_name<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        machine_name: &str,
+    ) -> Result<Option<Self>> {
+        let role = sqlx::query_as::<_, Role>(
+            "SELECT id, machine_name, name, created FROM roles \
+             WHERE machine_name = $1 AND tenant_id IS NULL",
+        )
+        .bind(machine_name)
+        .fetch_optional(pool)
+        .await
+        .context("failed to fetch role by machine name")?;
+
+        Ok(role)
+    }
+
+    /// Find a network role by its label (never a site's own role). A label
+    /// is for people: it is how a duplicate label is refused, never how a
+    /// role is referred to.
     pub async fn find_by_name(pool: &PgPool, name: &str) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
-            "SELECT id, name, created FROM roles WHERE name = $1 AND tenant_id IS NULL",
+            "SELECT id, machine_name, name, created FROM roles WHERE name = $1 AND tenant_id IS NULL",
         )
         .bind(name)
         .fetch_optional(pool)
@@ -502,7 +524,9 @@ impl Role {
             .collect())
     }
 
-    /// Create a new role.
+    /// Create a role from its label; the database derives its machine name
+    /// from the label, made unique with a numeric suffix when the name is
+    /// taken. Use [`Self::create_with_machine_name`] to choose it.
     pub async fn create<'e, E: sqlx::PgExecutor<'e>>(pool: E, name: &str) -> Result<Self> {
         let id = Uuid::now_v7();
 
@@ -517,7 +541,35 @@ impl Role {
         Ok(role)
     }
 
-    /// Update a role's name.
+    /// Create a role with the machine name given, which must be well formed
+    /// ([`is_valid_machine_name`]) and unused among the network's roles. It
+    /// is the role's for good.
+    pub async fn create_with_machine_name<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        machine_name: &str,
+        label: &str,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            is_valid_machine_name(machine_name),
+            "a role's machine name is lowercase letters, digits and underscores"
+        );
+        let id = Uuid::now_v7();
+
+        let role = sqlx::query_as::<_, Role>(
+            "INSERT INTO roles (id, machine_name, name) VALUES ($1, $2, $3) RETURNING *",
+        )
+        .bind(id)
+        .bind(machine_name)
+        .bind(label)
+        .fetch_one(pool)
+        .await
+        .context("failed to create role")?;
+
+        Ok(role)
+    }
+
+    /// Change a role's label. Its machine name is not an argument and is not
+    /// written: nothing that refers to the role reads the label.
     pub async fn update<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
         id: Uuid,
@@ -731,15 +783,18 @@ impl Role {
         Ok(roles)
     }
 
-    /// The role names each of `user_ids` holds, `(user_id, name)` by name: one
-    /// query for a page of the people list.
+    /// The labels of the roles each of `user_ids` holds, `(user_id, label)` by
+    /// label, the two built in roles left out: one query for a page of the
+    /// people list.
     pub async fn names_for_users(pool: &PgPool, user_ids: &[Uuid]) -> Result<Vec<(Uuid, String)>> {
         sqlx::query_as::<_, (Uuid, String)>(
             "SELECT ur.user_id, r.name FROM user_roles ur \
              JOIN roles r ON r.id = ur.role_id \
-             WHERE ur.user_id = ANY($1) ORDER BY r.name",
+             WHERE ur.user_id = ANY($1) AND r.id NOT IN ($2, $3) ORDER BY r.name",
         )
         .bind(user_ids)
+        .bind(well_known::ANONYMOUS_ROLE_ID)
+        .bind(well_known::AUTHENTICATED_ROLE_ID)
         .fetch_all(pool)
         .await
         .context("failed to list the roles of a page of users")
@@ -794,7 +849,7 @@ impl Role {
     ) -> Result<SiteAssignments> {
         let rows = sqlx::query_as::<_, (String, Option<String>)>(
             r#"
-            SELECT COALESCE(r.local_name, r.name), rp.permission
+            SELECT r.machine_name, rp.permission
             FROM user_tenant_role utr
             JOIN user_tenant ut
               ON ut.user_id = utr.user_id AND ut.tenant_id = utr.tenant_id AND ut.is_active
@@ -802,15 +857,15 @@ impl Role {
             LEFT JOIN role_permissions rp ON rp.role_id = r.id
             WHERE utr.user_id = $1 AND utr.tenant_id = $2
             UNION ALL
-            SELECT r.local_name, rp.permission
+            SELECT r.machine_name, rp.permission
             FROM roles r
             LEFT JOIN role_permissions rp ON rp.role_id = r.id
-            WHERE r.tenant_id = $2 AND r.local_name = $3
+            WHERE r.tenant_id = $2 AND r.machine_name = $3
             "#,
         )
         .bind(user_id)
         .bind(tenant)
-        .bind(well_known::AUTHENTICATED_ROLE_NAME)
+        .bind(well_known::AUTHENTICATED_MACHINE_NAME)
         .fetch_all(pool)
         .await
         .context("failed to get the user's roles on the site")?;
@@ -842,11 +897,11 @@ impl Role {
         let rows = sqlx::query_as::<_, (bool, String)>(
             "SELECT r.tenant_id IS NULL, rp.permission FROM roles r \
              JOIN role_permissions rp ON rp.role_id = r.id \
-             WHERE r.id = $1 OR (r.tenant_id = $2 AND r.local_name = $3)",
+             WHERE r.id = $1 OR (r.tenant_id = $2 AND r.machine_name = $3)",
         )
         .bind(well_known::ANONYMOUS_ROLE_ID)
         .bind(tenant)
-        .bind(well_known::ANONYMOUS_ROLE_NAME)
+        .bind(well_known::ANONYMOUS_MACHINE_NAME)
         .fetch_all(pool)
         .await
         .context("failed to get the anonymous permissions on the site")?;
@@ -878,61 +933,5 @@ impl Role {
         .context("failed to get user permissions")?;
 
         Ok(permissions)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tenant_scope::{Scope, scope};
-
-    #[tokio::test]
-    async fn a_network_permission_with_a_site_counterpart_is_the_counterpart_on_a_site() {
-        let site = Scope {
-            tenant: uuid::Uuid::now_v7(),
-            network_host: false,
-        };
-        let network = Scope {
-            tenant: crate::models::tenant::DEFAULT_TENANT_ID,
-            network_host: true,
-        };
-        // Outside a request and on the network host, as declared.
-        assert_eq!(
-            permission_here(ADMINISTER_GROUP_TYPES),
-            ADMINISTER_GROUP_TYPES
-        );
-        let on_network = scope(network, async { permission_here(ADMINISTER_GROUP_TYPES) }).await;
-        assert_eq!(on_network, ADMINISTER_GROUP_TYPES);
-        // On a site's own host, the site's own permission; any other is as
-        // declared.
-        let (counterpart, other) = scope(site, async {
-            (
-                permission_here(ADMINISTER_GROUP_TYPES),
-                permission_here("administer site"),
-            )
-        })
-        .await;
-        assert_eq!(counterpart, ADMINISTER_SITE_GROUP_TYPES);
-        assert_eq!(other, "administer site");
-        // One decision for every gate and for the plugin's own question: a
-        // site's owner holding only the site permission passes a gate naming
-        // the network one on the site's host, and nowhere else.
-        let owner = crate::tap::UserContext::authenticated(
-            uuid::Uuid::now_v7(),
-            vec![ADMINISTER_SITE_GROUP_TYPES.to_string()],
-        );
-        assert!(!holds_here(&owner, ADMINISTER_GROUP_TYPES));
-        let owner_on_site = scope(site, async { holds_here(&owner, ADMINISTER_GROUP_TYPES) }).await;
-        assert!(owner_on_site);
-        let owner_on_network = scope(network, async {
-            holds_here(&owner, ADMINISTER_GROUP_TYPES)
-        })
-        .await;
-        assert!(!owner_on_network);
-        for (network, site) in SITE_COUNTERPARTS {
-            assert!(is_network_only(network), "{network} is network only");
-            assert!(!is_network_only(site), "{site} is a site's to hold");
-            assert!(KERNEL_PERMISSIONS.contains(site), "{site} is listed");
-        }
     }
 }

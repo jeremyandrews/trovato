@@ -467,8 +467,11 @@ impl RateLimitConfig {
                 continue;
             }
             let role = role_key(role);
-            if role.is_empty() {
-                warn!(source = %source, "rate limit override names no role, ignoring it");
+            if !crate::models::role::is_valid_machine_name(&role) {
+                warn!(
+                    source = %source,
+                    "rate limit override does not name a role by machine name, ignoring it"
+                );
                 continue;
             }
             match raw.trim().parse::<u32>() {

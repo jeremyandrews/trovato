@@ -3,7 +3,7 @@
 A role used to have one name, and that name did two jobs. It was what an
 administrator read on the roles screen, and it was the string that group rules,
 upload limits, AI token budgets, per role rate limits, tile visibility and a
-blog's implicit roles used to find the role. The edit form renamed any role,
+site's implicit roles used to find the role. The edit form renamed any role,
 the built in ones included, so renaming "authenticated user" quietly stopped
 every grant that named it, and nothing said so.
 
@@ -13,7 +13,7 @@ A role has two names.
 
 - The **machine name** is the identity. It is lowercase letters, digits and
   underscores, at most 64 long. It is unique among the network's roles, and
-  unique among each blog's own roles. It is set when the role is created and
+  unique among each site's own roles. It is set when the role is created and
   never changes: a trigger on `roles` refuses an update that changes it,
   whatever writes the row, so the form, the CLI, config import and a plugin's
   SQL all meet the same refusal.
@@ -42,7 +42,7 @@ Every one of these holds a machine name, never a label.
 | Rate limits by role | `rate_limit.<bucket>.<role>` and `TROVATO_RATE_LIMIT_<BUCKET>__<ROLE>` |
 | Tile visibility `roles` | `tile.visibility` |
 | The roles a request's user holds | `UserContext::roles`, so a plugin's `tap` input |
-| A blog's implicit roles | `models/role.rs` `blog_assignments` |
+| A site's implicit roles | `models/role.rs` `site_assignments` |
 | Config files | `role.<id>.yml` carries `machine_name` and `label` |
 | `trovato user role-add` and `roles` | the CLI takes and prints machine names |
 | `trovato import` user files | a user's `roles` are machine names |
@@ -69,14 +69,14 @@ fallback reads the same key. The migration merges a stored "authenticated user"
 entry and a stored "authenticated" entry into one, keeping the more generous
 limit (`0`, unlimited, wins).
 
-## Blogs
+## Sites
 
-A blog's roles have machine names unique within the blog. A blog's two
+A site's roles have machine names unique within the site. A site's two
 implicit roles use the same `anonymous` and `authenticated` machine names,
-scoped to the blog, found by machine name, so a blog renaming a label changes
-nothing a visitor or account holds. A blog role's storage key
-(`roles.name`, `<name>@<blog id>`) is unchanged and its label is `local_name`.
-Renaming a blog's label never touches a network role: `Role::update` writes only
+scoped to the site, found by machine name, so a site renaming a label changes
+nothing a visitor or account holds. A site role's storage key
+(`roles.name`, `<name>@<site id>`) is unchanged and its label is `local_name`.
+Renaming a site's label never touches a network role: `Role::update` writes only
 rows with `tenant_id IS NULL`.
 
 ## Migration
@@ -95,8 +95,8 @@ the built in role does not already grant, and, for the anonymous role, nothing
 the authenticated role lacks (its holders are signed in, so they keep what it
 gave through the authenticated role). Members are not copied: every signed in
 account already holds the authenticated role, and the anonymous role's grants
-are never a signed in account's. It is also kept when someone holds it and it grants anything a blog may
-withdraw from its own authenticated role (on a blog an assigned role grants all
+are never a signed in account's. It is also kept when someone holds it and it grants anything a site may
+withdraw from its own authenticated role (on a site an assigned role grants all
 it holds, the built in one only the network only grants), or when a group role
 is mapped from it alone (the mapping would then match every signed in or
 anonymous account). Otherwise merging would give or take
@@ -110,11 +110,11 @@ key named, whole label included.
 
 A role inserted without a machine name (a plugin migration, or the previous
 release during a rolling start) gets one from a trigger: its label slugged,
-with a numeric suffix when taken. The trigger also gives a blog's two seeded
+with a numeric suffix when taken. The trigger also gives a site's two seeded
 roles the built in machine names, whichever release's seeding function wrote
 them.
 
-Before and after, over seeded users and blogs, every account holds the same
+Before and after, over seeded users and sites, every account holds the same
 permissions, which `role_machine_names_migration_test` asserts.
 
 ## Not in this change

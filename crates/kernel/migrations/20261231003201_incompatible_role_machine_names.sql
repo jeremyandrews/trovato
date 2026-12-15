@@ -2,14 +2,14 @@
 --
 -- Until now a role's `name` was both: the edit form renamed it, and the group
 -- rules, upload limits, AI token budgets, rate limits, tile visibility and the
--- blogs' implicit roles all found the role by that very string. Renaming
+-- sites' implicit roles all found the role by that very string. Renaming
 -- "authenticated user" silently stopped every grant that named it.
 --
 -- `roles.machine_name` is the identity (lowercase letters, digits and
--- underscores; unique among the network's roles and among each blog's own;
+-- underscores; unique among the network's roles and among each site's own;
 -- immutable, which a trigger enforces whatever writes it). The existing `name`
 -- column stays and is the label of a network role, `local_name` the label of a
--- blog's role, so no column is dropped. The built in roles are `anonymous` and
+-- site's role, so no column is dropped. The built in roles are `anonymous` and
 -- `authenticated`.
 --
 -- Every stored reference to a role by its old name is rewritten to the
@@ -85,14 +85,14 @@ BEGIN
             RAISE NOTICE 'role % not merged: it holds grants the built in roles lack', dup.name;
             CONTINUE;
         END IF;
-        -- Nor is a role that someone holds: on a blog an assigned role grants
+        -- Nor is a role that someone holds: on a site an assigned role grants
         -- all it holds, while the built in authenticated role grants there only
-        -- what no blog role may hold, the rest being the blog's own to give
+        -- what no site role may hold, the rest being the site's own to give
         -- or withdraw.
         IF EXISTS (SELECT 1 FROM user_roles ur WHERE ur.role_id = dup.id)
            AND EXISTS (SELECT 1 FROM role_permissions p
-                       WHERE p.role_id = dup.id AND blog_implicit_role_may_hold(p.permission)) THEN
-            RAISE NOTICE 'role % not merged: it is held, and holds grants a blog may have removed from its own authenticated role', dup.name;
+                       WHERE p.role_id = dup.id AND site_implicit_role_may_hold(p.permission)) THEN
+            RAISE NOTICE 'role % not merged: it is held, and holds grants a site may have removed from its own authenticated role', dup.name;
             CONTINUE;
         END IF;
         -- Nor is a role that a group role is mapped from alone: the mapping
@@ -120,7 +120,7 @@ BEGIN
 END $$;
 
 -- 3. A machine name for every other role, from its label, made unique with a
--- numeric suffix in creation order. Network roles first, then each blog's.
+-- numeric suffix in creation order. Network roles first, then each site's.
 DO $$
 DECLARE
     r RECORD;
@@ -161,12 +161,12 @@ END $$;
 
 CREATE UNIQUE INDEX IF NOT EXISTS roles_network_machine_name
     ON roles (machine_name) WHERE tenant_id IS NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS roles_blog_machine_name
+CREATE UNIQUE INDEX IF NOT EXISTS roles_site_machine_name
     ON roles (tenant_id, machine_name) WHERE tenant_id IS NOT NULL;
 
 -- 4. Rewrite every stored reference from the label to the machine name.
 -- `role_ref_machine`: the machine name of the role `ref` names for `t`, the
--- blog's own role of that label first, then the network's, else `ref` itself
+-- site's own role of that label first, then the network's, else `ref` itself
 -- (a name that is not a role, or already a machine name).
 CREATE FUNCTION role_ref_machine(t UUID, ref TEXT, pseudo BOOLEAN) RETURNS TEXT
 LANGUAGE sql STABLE AS $$
@@ -327,8 +327,8 @@ BEGIN
     IF NEW.machine_name IS NOT NULL THEN
         RETURN NEW;
     END IF;
-    -- A blog's implicit roles are seeded by the function of the release that
-    -- inserted the blog, which may write no machine name: the two are known by
+    -- A site's implicit roles are seeded by the function of the release that
+    -- inserted the site, which may write no machine name: the two are known by
     -- the built in machine names.
     base := CASE WHEN NEW.tenant_id IS NOT NULL AND NEW.local_name = 'anonymous user'
                  THEN 'anonymous'
@@ -375,15 +375,15 @@ CREATE OR REPLACE TRIGGER roles_machine_name_immutable
     BEFORE UPDATE ON roles
     FOR EACH ROW EXECUTE FUNCTION roles_machine_name_immutable();
 
--- 6. A blog's implicit roles are found by machine name, so renaming their
--- label cannot lose them. The storage name (`anonymous user@<blog>`) stays.
-CREATE OR REPLACE FUNCTION seed_blog_implicit_roles(blog UUID) RETURNS VOID
+-- 6. A site's implicit roles are found by machine name, so renaming their
+-- label cannot lose them. The storage name (`anonymous user@<site>`) stays.
+CREATE OR REPLACE FUNCTION seed_site_implicit_roles(site UUID) RETURNS VOID
 LANGUAGE plpgsql AS $$
 DECLARE
     implicit RECORD;
-    blog_role UUID;
+    site_role UUID;
 BEGIN
-    IF blog = '0193a5a0-0001-7000-8000-000000000001' THEN
+    IF site = '0193a5a0-0001-7000-8000-000000000001' THEN
         RETURN;
     END IF;
     FOR implicit IN
@@ -393,20 +393,20 @@ BEGIN
         ) AS v (machine_name, local_name, network_role)
     LOOP
         INSERT INTO roles (id, name, tenant_id, local_name, machine_name)
-        VALUES (gen_random_uuid(), implicit.local_name || '@' || blog::text, blog,
+        VALUES (gen_random_uuid(), implicit.local_name || '@' || site::text, site,
                 implicit.local_name, implicit.machine_name)
         ON CONFLICT DO NOTHING;
-        SELECT id INTO blog_role FROM roles
-        WHERE tenant_id = blog AND machine_name = implicit.machine_name;
-        IF blog_role IS NULL THEN
-            RAISE EXCEPTION 'the role name %@% is taken by a network role', implicit.local_name, blog
+        SELECT id INTO site_role FROM roles
+        WHERE tenant_id = site AND machine_name = implicit.machine_name;
+        IF site_role IS NULL THEN
+            RAISE EXCEPTION 'the role name %@% is taken by a network role', implicit.local_name, site
                 USING ERRCODE = 'unique_violation';
         END IF;
         INSERT INTO role_permissions (role_id, permission)
-        SELECT blog_role, rp.permission
+        SELECT site_role, rp.permission
         FROM role_permissions rp
         WHERE rp.role_id = implicit.network_role
-          AND blog_implicit_role_may_hold(rp.permission)
+          AND site_implicit_role_may_hold(rp.permission)
         ON CONFLICT DO NOTHING;
     END LOOP;
 END;
