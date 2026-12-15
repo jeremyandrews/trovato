@@ -16,8 +16,9 @@
 #    sets one is printed at the end. The network's own administrator is made
 #    by `trovato install` (README, A hosted network), not by this script.
 #
-# Safe to run again. A plugin the image does not carry (trovato_site) is
-# reported at the end, not built: PLUGINS_DIR on AWS is the image's catalogue.
+# Safe to run again. A plugin the image does not carry is reported at the
+# end, not built: PLUGINS_DIR on AWS is what the image holds, and
+# build-network-image.sh is what puts the catalogue (trovato_site) in it.
 # Needs kubectl and a site that add-site.sh has deployed.
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
