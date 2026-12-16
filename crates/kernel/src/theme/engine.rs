@@ -801,8 +801,7 @@ struct SiteSheets {
     /// The site's compiled sheet, outside `/admin`.
     site: Option<String>,
     /// The owner's scheme, when that sheet has scheme blocks (its theme has
-    /// palettes, [`super::compile::SheetPalette::light_only`]): the page then
-    /// carries the reader's colour scheme control.
+    /// palettes): the page then carries the reader's colour scheme control.
     scheme: Option<&'static str>,
     /// The site's body face to preload (its roman file), when its theme is
     /// not stock and the face is a web font.
@@ -860,7 +859,7 @@ fn site_stylesheets(
         .map(|scope| map.site(scope.tenant));
     let site = entry.map(site_sheet_url);
     let scheme = entry
-        .filter(|entry| entry.palette.as_ref().is_some_and(|p| !p.light_only))
+        .filter(|entry| entry.palette.is_some())
         .map(|entry| entry.settings.scheme.as_str());
     let font_preload = entry
         .filter(|entry| entry.theme != super::registry::STOCK)

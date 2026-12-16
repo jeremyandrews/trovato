@@ -607,11 +607,23 @@ fn check_accent(value: &str) -> Result<Option<String>, SettingsError> {
 }
 
 /// `""` is off; otherwise exactly `page`, `text` and `accent`, each
-/// `#rrggbb`, lowercased. Whether the colours can be made readable is
-/// [`ThemeSettings::validate`]'s check, made on writes only.
-fn check_custom_palette(value: &Value) -> Result<Option<CustomPalette>, SettingsError> {
+/// `#rrggbb`, lowercased, on a theme with palettes. Whether the colours can
+/// be made readable is [`ThemeSettings::validate`]'s check, made on writes
+/// only.
+fn check_custom_palette(
+    schema: &ThemeSchema,
+    value: &Value,
+) -> Result<Option<CustomPalette>, SettingsError> {
     if value.as_str() == Some("") {
         return Ok(None);
+    }
+    // Such a theme (stock) draws fixed colours of its own, a white header
+    // and a dark footer, which no palette's tokens are checked against.
+    if schema.palettes.is_empty() {
+        return Err(SettingsError::field(
+            "custom_palette",
+            "This theme offers no palettes, so it takes no colours of your own.",
+        ));
     }
     let refused = || {
         SettingsError::field(
@@ -717,7 +729,7 @@ impl ThemeSettings {
             out.accent = check_accent(accent)?;
         }
         if let Some(own) = &input.custom_palette {
-            out.custom_palette = check_custom_palette(own)?;
+            out.custom_palette = check_custom_palette(schema, own)?;
         }
         if let Some(v) = input.font_heading {
             out.font_heading = check_font(schema, "font_heading", v)?;
@@ -942,6 +954,11 @@ impl ManifestSettings {
     /// are ids and unique, a budget within bounds and explained when over the
     /// default, a code face that is one.
     pub fn check(&self) -> Result<(), String> {
+        if self.defaults.custom_palette.is_some() {
+            return Err(
+                "[defaults] custom_palette is the owner's to set; a theme offers palettes".into(),
+            );
+        }
         for (name, list) in structural_lists(&self.options) {
             if list.is_empty() {
                 return Err(format!("[options] {name} lists no value"));
@@ -1595,11 +1612,22 @@ mod tests {
             (off.custom_palette, off.palette.as_deref()),
             (None, Some("burrasca"))
         );
-        // Every theme takes them, one without palettes too.
+        // Not a theme without palettes, whose own CSS draws fixed colours.
+        let e = ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": own }))
+            .unwrap_err();
+        assert_eq!(e.field.as_deref(), Some("custom_palette"));
         assert!(
-            ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": own }))
+            ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": "" }))
                 .is_ok()
         );
+        // Nor a theme's default: a theme offers palettes by name.
+        let defaults: SettingsInput =
+            serde_json::from_value(json!({ "custom_palette": own })).unwrap();
+        let manifest = ManifestSettings {
+            defaults,
+            ..Default::default()
+        };
+        assert!(manifest.check().unwrap_err().contains("custom_palette"));
 
         for bad in [
             json!("#fff8e7"),

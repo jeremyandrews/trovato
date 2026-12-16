@@ -321,7 +321,7 @@ only where a theme lists them.
 | `scheme` | token | `device` (default), `light`, `dark` | `data-scheme-default` on `<html>` and the stylesheet's scheme blocks |
 | `palette` | token | one of the theme's palette ids | the palette's light and dark token sets |
 | `accent` | token | `#rrggbb`, or empty for the palette's own | adjusted `--accent` and `--on-accent` per mode |
-| `custom_palette` | token | `{ "page", "text", "accent" }`, each `#rrggbb` for light mode, or empty for the chosen palette (see "An owner's own palette") | the derived light and dark token sets in place of the palette's |
+| `custom_palette` | token | `{ "page", "text", "accent" }`, each `#rrggbb` for light mode, or empty for the chosen palette; refused by a theme without palettes (see "An owner's own palette") | the derived light and dark token sets in place of the palette's |
 | `font_heading`, `font_body` | token | ids from the theme's `[options] fonts` list (always including `atkinson-hyperlegible-next`, `system-sans`, `system-serif`); a pair whose files exceed the theme's budget is refused on write | `--font-heading`, `--font-body` |
 | `text_size` | token | 1.00, 1.05, 1.10, 1.15, 1.20, 1.25 | `--text-scale` (multiplies the reader's default) |
 | `line_length` | token | `narrow` 45ch, `medium` 62ch (default), `wide` 75ch | `--measure` |
@@ -790,7 +790,7 @@ scheduled theme changes, settings import and export (BL candidates later).
 
 ### An owner's own palette
 
-Any theme takes an owner's own colours in place of its palettes: three
+Any theme with palettes takes an owner's own colours in place of them: three
 light mode colours, `page`, `text` and `accent`, each `#rrggbb`, stored as
 `custom_palette` (empty is off). The `palette` setting stays as it was, so
 turning them off returns to it, and `accent` still adjusts on top of the
@@ -798,11 +798,12 @@ derived accent exactly as on a theme palette. What is stored is the input;
 the palette is derived wherever it is needed (`theme/derive.rs`, pure
 functions), like the adjusted accent.
 
-A theme without palettes (stock) has one look, light, and its own CSS draws
-light parts whatever the mode (stock's frosted white header), so there the
-owner's colours compile for light mode only: the light tokens on `:root`
-with `color-scheme: light`, no scheme blocks and no reader control
-(`SheetPalette::light_only`). Every theme with palettes takes both modes.
+A theme without palettes (stock) refuses them, as it refuses `palette`:
+its own CSS draws fixed colours (a frosted white header, a dark footer, the
+hero gradients) that no palette's tokens are checked against, so the
+derived `--gray-400` came out at about 2.4:1 on stock's footer. A theme's
+`[defaults]` may not set `custom_palette` either: a theme offers palettes
+by name, and own colours are the owner's.
 
 **Derivation.** In OKLCH, from the light page `P`, text `T` and accent `A`:
 
@@ -3370,7 +3371,7 @@ role already writes every option in its settings and nothing was added for
 `custom_palette`; no owner facing route writes theme settings yet
 (`choice::write` takes the site explicitly); and `[options]` narrows lists
 only, with no boolean, so a child cannot turn `custom_palette` off and it is
-on for every theme.
+on for every theme with palettes.
 
 - **`custom_palette`** (`theme/settings.rs`): `CustomPalette { page, text,
   accent }`, `deny_unknown_fields`, each `#rrggbb` lowercased, `""` for off,
@@ -3385,10 +3386,10 @@ on for every theme.
   constants of one struct, the accent adjusted by `accent::adjust` and every
   rule checked by `Palette::check`.
 - **Compiling:** `SheetPalette::new` takes the derived palette when the
-  settings hold one that derives, else the chosen theme palette, so stock,
-  which has none, compiles a palette sheet only when its owner sets colours,
-  and then light mode only (`light_only`; dark mode under stock's own CSS
-  drew light text on its white header in the screenshots).
+  settings hold one that derives, else the chosen theme palette. Stock
+  refuses own colours: compiled light only, as first built here, they left
+  its dark footer's text at about 2.4:1 (found in review), and in dark mode
+  its frosted white header carried light text.
   `build_map_reusing` keys its shared palettes by theme, palette, accent
   and own colours, and keeps a site's derived palette across rebuilds while
   they are unchanged. With `custom_palette` unset every sheet is byte for
@@ -3415,10 +3416,10 @@ on for every theme.
   refused write, and off giving the very sheet it had
   (`tests/theme_choice_test.rs`).
 - **Screenshots** (`docs/images/bg87a/palettes.png`): the theme demo
-  seed with own colours written through `trovato theme set --settings`:
-  Foglio as given (`#fff8e7`, `#2b2118`, `#b5451b`) and adjusted (`#ffb3c6`
-  asked, `#ffd3dd` used, beside each other), stock with both, light and
-  dark at 1440 and 390. axe found no colour contrast failure on any of the
-  sixteen pages.
+  seed with own colours written through `trovato theme set --settings`,
+  on Foglio, the one shipped theme with palettes: three inputs as given and
+  one adjusted (`#ffb3c6` asked, `#ffd3dd` used, beside each other), light
+  and dark at 1440 and 390, the top of each front page (the full pages
+  were checked by eye and with axe).
 - **Not built here (BG87b):** the "Your own colours" control on the
   customise screen and its preview.

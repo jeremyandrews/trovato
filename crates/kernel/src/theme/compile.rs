@@ -310,10 +310,6 @@ const COMPONENT_ALIASES: &[(&str, &str)] = &[
 pub struct SheetPalette {
     pub palette: Palette,
     pub accent: AdjustedAccent,
-    /// Own colours on a theme without palettes, such as stock, whose one
-    /// look is light and whose own CSS draws light parts in any mode: the
-    /// sheet holds the light tokens only, with no scheme blocks.
-    pub light_only: bool,
 }
 
 impl SheetPalette {
@@ -333,16 +329,12 @@ impl SheetPalette {
                 })
                 .ok()
         });
-        let (palette, light_only) = match own {
-            Some(derived) => (derived.palette, schema.palettes.is_empty()),
-            None => (schema.palette(settings)?.clone(), false),
+        let palette = match own {
+            Some(derived) => derived.palette,
+            None => schema.palette(settings)?.clone(),
         };
         let accent = adjust(&palette, settings.accent.as_deref());
-        Some(Self {
-            palette,
-            accent,
-            light_only,
-        })
+        Some(Self { palette, accent })
     }
 }
 
@@ -398,7 +390,6 @@ impl ModeColours {
 /// The sheet's colours: the owner's scheme and each mode's colours.
 struct Colours {
     scheme: Scheme,
-    light_only: bool,
     light: ModeColours,
     dark: ModeColours,
 }
@@ -406,12 +397,7 @@ struct Colours {
 impl Colours {
     fn new(settings: &ThemeSettings, sheet: &SheetPalette) -> Self {
         Self {
-            scheme: if sheet.light_only {
-                Scheme::Light
-            } else {
-                settings.scheme
-            },
-            light_only: sheet.light_only,
+            scheme: settings.scheme,
             light: ModeColours::new(&sheet.palette, &sheet.accent, Mode::Light),
             dark: ModeColours::new(&sheet.palette, &sheet.accent, Mode::Dark),
         }
@@ -502,7 +488,7 @@ type SchemeBlock = (Option<&'static str>, &'static str, Vec<Declaration>);
 /// reader chose it, and both again for a reader who chose "Device", so that
 /// choice follows the device whatever the owner fixed.
 fn scheme_blocks(colours: Option<&Colours>) -> Vec<SchemeBlock> {
-    let Some(colours) = colours.filter(|c| !c.light_only) else {
+    let Some(colours) = colours else {
         return Vec::new();
     };
     match colours.fixed() {
@@ -886,7 +872,6 @@ mod tests {
         SheetPalette {
             palette: palette.clone(),
             accent: adjust(palette, settings.accent.as_deref()),
-            light_only: false,
         }
     }
 
@@ -1673,19 +1658,9 @@ mod tests {
         }
     }
 
-    /// The rules a sheet compiled with `palette` holds.
-    fn rule_count(palette: Option<&SheetPalette>) -> usize {
-        match palette {
-            Some(palette) if !palette.light_only => RULE_COUNT,
-            _ => 1,
-        }
-    }
-
     /// An owner's own colours replace the chosen palette's tokens in both
-    /// modes, every theme taking them; a theme without palettes, whose one
-    /// look is light, takes the light ones only. The sheet holds the derived
-    /// numbers and none of the owner's strings. Unset, the theme's palette
-    /// compiles as before.
+    /// modes; the sheet holds the derived numbers and none of the owner's
+    /// strings. Unset, the theme's palette compiles as before.
     #[test]
     fn own_colours_compile_in_both_modes_and_no_owner_string_reaches_the_sheet() {
         let own = CustomPalette {
@@ -1694,34 +1669,31 @@ mod tests {
             accent: "#b5451b".into(),
         };
         let derived = crate::theme::derive::derive(&own).unwrap().palette;
-        for (schema, light_only) in [(ThemeSchema::default(), true), (rich(), false)] {
-            let unset = schema.defaults.clone();
-            assert_eq!(
-                SheetPalette::new(&schema, &unset).map(|p| p.palette),
-                schema.palette(&unset).cloned(),
-                "unset: the theme's palette, or none"
-            );
-            let settings = ThemeSettings {
-                custom_palette: Some(own.clone()),
-                ..unset
-            };
-            let palette = SheetPalette::new(&schema, &settings).unwrap();
-            assert_eq!(
-                (&palette.palette, palette.light_only),
-                (&derived, light_only)
-            );
-            let css = compile(&settings, Some(&palette), None);
-            check_sheet(&css, rule_count(Some(&palette)));
-            for mode in Mode::ALL {
-                let props = resolve(&css, Some(mode.as_str()), mode);
-                let tokens = derived.tokens(if light_only { Mode::Light } else { mode });
-                assert_eq!(props["--page"], tokens.page.css(), "{}", mode.as_str());
-                assert_eq!(props["--text"], tokens.text.css(), "{}", mode.as_str());
-                assert_eq!(props["--accent"], tokens.accent.css(), "{}", mode.as_str());
-            }
-            for hex in [&own.page, &own.text, &own.accent] {
-                assert!(!css.contains(hex.as_str()), "{hex} reached the sheet");
-            }
+        let schema = rich();
+        let unset = schema.defaults.clone();
+        assert_eq!(
+            SheetPalette::new(&schema, &unset)
+                .map(|p| p.palette)
+                .as_ref(),
+            schema.palette(&unset)
+        );
+        let settings = ThemeSettings {
+            custom_palette: Some(own.clone()),
+            ..unset
+        };
+        let palette = SheetPalette::new(&schema, &settings).unwrap();
+        assert_eq!(palette.palette, derived);
+        let css = compile(&settings, Some(&palette), None);
+        check_sheet(&css, RULE_COUNT);
+        for mode in Mode::ALL {
+            let props = resolve(&css, Some(mode.as_str()), mode);
+            let tokens = derived.tokens(mode);
+            assert_eq!(props["--page"], tokens.page.css(), "{}", mode.as_str());
+            assert_eq!(props["--text"], tokens.text.css(), "{}", mode.as_str());
+            assert_eq!(props["--accent"], tokens.accent.css(), "{}", mode.as_str());
+        }
+        for hex in [&own.page, &own.text, &own.accent] {
+            assert!(!css.contains(hex.as_str()), "{hex} reached the sheet");
         }
     }
 
@@ -1930,7 +1902,7 @@ mod tests {
                 };
                 let palette = SheetPalette::new(&schema, &settings);
                 let css = compile(&settings, palette.as_ref(), None);
-                check_sheet(&css, rule_count(palette.as_ref()));
+                check_sheet(&css, if palette.is_some() { RULE_COUNT } else { 1 });
                 let (read, issues) = ThemeSettings::read(&schema, &settings.to_stored());
                 prop_assert!(issues.is_empty(), "{issues:?}");
                 prop_assert_eq!(&css, &compile(&read, SheetPalette::new(&schema, &read).as_ref(), None));

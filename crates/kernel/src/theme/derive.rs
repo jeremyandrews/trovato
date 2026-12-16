@@ -191,8 +191,10 @@ fn palette(page: Oklch, text: Oklch, accent: &str) -> Result<Palette, String> {
         (&mut palette.light, adjusted.light),
         (&mut palette.dark, adjusted.dark),
     ] {
-        if let Some(reason) = adjusted.fallback {
-            return Err(reason);
+        if adjusted.fallback.is_some() {
+            return Err(format!(
+                "No lightness of the accent {accent} keeps links readable on every surface."
+            ));
         }
         tokens.accent = adjusted.accent;
     }

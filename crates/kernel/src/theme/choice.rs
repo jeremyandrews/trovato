@@ -370,7 +370,7 @@ pub fn build_map_reusing(
                     })
                     .and_then(|before| before.palette.clone())
                     .filter(|before| {
-                        before.palette.id == derive::ID && settings.custom_palette.is_some()
+                        (settings.custom_palette.is_some() && before.palette.id == derive::ID)
                             || schema.palette(&settings) == Some(&before.palette)
                     })
                     .or_else(|| SheetPalette::new(schema, &settings).map(Arc::new))
