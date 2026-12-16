@@ -354,11 +354,19 @@ it is a real byte difference the gate exposes. Its own investigation.
 
 ## BG106b status
 
-Fixes for the fixed-name, unguarded-state, left-over-state, pattern-cleanup,
-pool, count, role-grid, rate-limit and timer classes are committed. The
-two-at-once, 20-run confirmation per class was not completed: the run that
-finished this work had no PostgreSQL available. The seven undiagnosed
-targets (`bulk_action_test`, `admin_timers_test`, `alias_resolution_test`,
-`category_reference_test`, `plugin_api_test`, `stage_admin_test`,
-`tools_forms_items_test`) received per-test unique names and locks but their
-causes are not confirmed by a run. `tokenizer_parity` stays out.
+Committed so far: unique names and named locks for many fixed-name and
+unguarded-state targets, cleanup of the accounts a few tests created
+(including `e2e_admin_list_users`, which now looks for its own account by
+name), and `SiteLock::hold_shared_while` recording its shared hold.
+
+Not fixed, still open: the role-grid readers (`permission_grid_save_test`,
+`roles_admin_test`, `moderation_workflows_test`) keep their response cap;
+the performance site's shared Redis database; `group_test`'s query-count
+collision; the `search_index_gates_test` private pools; and the process-local
+recovery, pathauto, page-cache and edge-cache locks, which need a
+cross-process lock. `bulk_action_test` and `alias_resolution_test` are
+undiagnosed and unchanged.
+
+No two-at-once, 20-run confirmation has been made for any class: the runs that
+did this work had no PostgreSQL. Rows above that say a class is fixed
+describe the intended fix, not a confirmed one. `tokenizer_parity` stays out.

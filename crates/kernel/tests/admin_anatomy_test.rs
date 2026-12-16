@@ -66,6 +66,20 @@ async fn admin(app: &TestApp, prefix: &str) -> String {
     .await
 }
 
+/// A non-administrator holding `permissions`, logged in; the account is
+/// deleted when the test ends, by its id.
+async fn editor(app: &TestApp, prefix: &str, permissions: &[&str]) -> String {
+    let (id, cookies) = user_holding(app, prefix, permissions).await;
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+    });
+    cookies
+}
+
 /// Delete the account `name` when the test ends, by that exact name: a pattern
 /// on the prefix would delete the other copy's administrator as well. Their
 /// roles go with the role tracker, their preferences and role assignments
@@ -243,7 +257,7 @@ fn a_landing_page_lists_only_pages_the_viewer_may_open() {
         assert!(html.contains("href=\"/admin/people\""));
         assert!(html.contains("href=\"/admin/people/roles\""));
 
-        let (_, editor) = user_holding(
+        let editor = editor(
             app,
             "b199land-ed",
             &["access administration pages", "edit any content"],
@@ -278,7 +292,7 @@ fn admin_search_finds_pages_and_never_shows_one_the_viewer_may_not_open() {
             "{results}"
         );
 
-        let (_, editor) = user_holding(
+        let editor = editor(
             app,
             "b199srch-ed",
             &["access administration pages", "edit any content"],

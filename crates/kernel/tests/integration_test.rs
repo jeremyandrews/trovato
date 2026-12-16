@@ -1442,14 +1442,26 @@ fn e2e_admin_list_users() {
     run_test(async {
         let app = shared_app().await;
 
-        // Login first
+        // Login first, as an account of this run's own, found by name so
+        // accounts other runs left behind cannot push it off the first page.
+        let name = common::username("admin_users_1");
+        let pool = app.db.clone();
+        let owned = name.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+                .bind(owned)
+                .execute(&pool)
+                .await;
+        });
         let cookies = app
-            .create_and_login_admin("admin_users_1", "password123", "users1@test.com")
+            .create_and_login_admin(&name, "password123", &format!("{name}@test.com"))
             .await;
 
         let response = app
             .request_with_cookies(
-                Request::get("/admin/people").body(Body::empty()).unwrap(),
+                Request::get(format!("/admin/people?q={name}"))
+                    .body(Body::empty())
+                    .unwrap(),
                 &cookies,
             )
             .await;
@@ -1470,7 +1482,7 @@ fn e2e_admin_list_users() {
             "Response should show users list"
         );
         assert!(
-            body.contains("admin_users_1"),
+            body.contains(&name),
             "Response should list the logged in user"
         );
     });

@@ -59,7 +59,11 @@ struct Recorded(&'static str);
 
 impl Recorded {
     fn new(name: &'static str) -> Self {
-        HELD.with(|held| held.borrow_mut().insert(name, Held::Exclusive));
+        Self::with(name, Held::Exclusive)
+    }
+
+    fn with(name: &'static str, how: Held) -> Self {
+        HELD.with(|held| held.borrow_mut().insert(name, how));
         Self(name)
     }
 }
@@ -194,7 +198,12 @@ impl SiteLock {
         }
         let guard = self.local.read().await;
         let conn = self.acquire(Held::Shared).await;
+        // Recorded as held shared while `body` runs, so a nested exclusive
+        // request is rejected instead of waiting on this turn's own guard;
+        // the record goes when `body` ends, even by a panic.
+        let recorded = Recorded::with(self.name, Held::Shared);
         let out = body.await;
+        drop(recorded);
         release(self.name, Held::Shared, conn).await;
         drop(guard);
         out
