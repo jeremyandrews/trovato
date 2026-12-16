@@ -14,7 +14,9 @@ use super::endpoint::{Endpoint, valid_path};
 
 /// A request a scheme accepted.
 pub struct Verified {
+    /// The id the event is stored under, once per endpoint.
     pub event_id: String,
+    /// What the scheme learned, stored on the event.
     pub detail: serde_json::Value,
 }
 
@@ -30,7 +32,9 @@ pub enum Refusal {
 /// Reads an environment variable; a parameter so tests need no process environment.
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
+/// One way of proving a request came from its provider.
 pub trait Scheme: Sync {
+    /// The name an endpoint gives as its `scheme`.
     fn name(&self) -> &'static str;
 
     /// Whether `options` are acceptable, checked when an endpoint is created.
@@ -55,12 +59,15 @@ pub trait Scheme: Sync {
 
 static SCHEMES: [&dyn Scheme; 2] = [&Unsigned, &HmacSha256Header];
 
+/// The scheme registered under `name`.
 pub fn lookup(name: &str) -> Option<&'static dyn Scheme> {
     SCHEMES.iter().copied().find(|s| s.name() == name)
 }
 
 const DEFAULT_QUEUED_CAP: i64 = 1_000;
 const MAX_EVENT_ID_LEN: usize = 255;
+/// Bounds the count a full queue costs per request.
+const MAX_QUEUED_CAP: i64 = 100_000;
 
 /// `none`: for senders that cannot sign and plugins that verify themselves.
 /// The event id is the SHA-256 hex of the raw body, never anything the sender
@@ -76,8 +83,14 @@ impl Scheme for Unsigned {
     fn validate_options(&self, options: &serde_json::Value) -> Result<(), String> {
         match options.get("queued_cap") {
             None => Ok(()),
-            Some(cap) if cap.as_i64().is_some_and(|n| n > 0) => Ok(()),
-            Some(_) => Err("queued_cap must be a positive integer".into()),
+            Some(cap)
+                if cap
+                    .as_i64()
+                    .is_some_and(|n| (1..=MAX_QUEUED_CAP).contains(&n)) =>
+            {
+                Ok(())
+            }
+            Some(_) => Err(format!("queued_cap must be between 1 and {MAX_QUEUED_CAP}")),
         }
     }
 
@@ -165,7 +178,7 @@ impl Scheme for HmacSha256Header {
             return Err(Refusal::Unavailable);
         };
         let Some(key) = env(key_env).filter(|key| !key.is_empty()) else {
-            tracing::error!(endpoint = %endpoint.id, key_env, "inbound signing key variable is not set or empty");
+            tracing::error!(key_env, "inbound signing key variable is not set or empty");
             return Err(Refusal::Unavailable);
         };
         let given = headers
@@ -192,18 +205,19 @@ impl Scheme for HmacSha256Header {
     }
 }
 
-/// The string or integer at dotted `path` in `value`, as text.
+/// The string or integer at dotted `path` in `value`, as text. A string holding NUL
+/// is no id: PostgreSQL text cannot store it.
 pub fn json_path(value: &serde_json::Value, path: &str) -> Option<String> {
     let found = path.split('.').try_fold(value, |v, key| v.get(key))?;
     match found {
-        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::String(s) if !s.contains('\0') => Some(s.clone()),
         serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => Some(n.to_string()),
         _ => None,
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // tests
 mod tests {
     use super::*;
     use crate::inbound::endpoint::Spec;

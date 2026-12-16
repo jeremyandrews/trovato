@@ -3,8 +3,11 @@
 A provider (Stripe, Mailgun, PayPal, a fediverse server) posts an event to
 `https://<host>/_in/<endpoint id>` with no session and no CSRF token. The kernel
 verifies it on the raw bytes, routes it to a tenant, and in one transaction
-stores it once and queues a job to the owning plugin on that tenant. No event is
-acknowledged without a job, and no duplicate runs twice.
+stores it once and queues a job to the owning plugin on that tenant. A routed
+event is never acknowledged without a job. A duplicate is not queued again
+while its job exists; once a job has run and been deleted, only part 2's `done`
+state stops a redelivery from queueing it again. An unrouted event is stored
+and acknowledged with no job.
 
 This is part 1 (B484a): the route, two schemes and routing. Part 2 (B484b) is
 what plugins and operators use on top of it.
@@ -29,9 +32,8 @@ CLI and plugin host calls are B484b's.
 2. The endpoint is loaded (404 when unknown or disabled).
 3. The scheme verifies the exact bytes and returns the event id and a detail
    document (400 when it refuses; 503 when the operator's key variable is unset).
-4. A `none` endpoint over its queued cap answers 429.
-5. The routing rules run on the verified body.
-6. One transaction inserts the event under `UNIQUE (endpoint_id, external_id)`
+4. The routing rules run on the verified body.
+5. One transaction inserts the event under `UNIQUE (endpoint_id, external_id)`
    and, for a routed event, the queue job (queue `inbound`, payload
    `{"event": <inbound_event.id>}`) on the resolved tenant, records the job id on
    the event, and commits. Nothing is written before verification passes.
@@ -50,8 +52,15 @@ still `queued` whose job is gone (`job_id` names no `plugin_queue` row) gets one
 new job in the same transaction. "Has a live job" is that `job_id` check; a
 dead lettered job stays in `plugin_queue` and so counts as live. Until B484b
 marks an event `done`, a job that ran and was deleted looks the same as a lost
-one, so a redelivery after success would queue it again. No plugin can read an
-event before B484b, so nothing runs it yet.
+one, so a redelivery after success would queue it again; the plugin that owns
+the endpoint must be idempotent on the event row id until then.
+
+A `none` endpoint over its queued cap answers 429 for a new event only: the
+cap is checked inside the transaction, after taking a lock on the endpoint row,
+so concurrent events cannot pass it, and a duplicate is still acknowledged and
+may get its missing job back. `queued_cap` is at most 100,000. Unrouted events
+are not counted; retention (B484b) bounds them, and until then the rate limit is
+the only bound on a flood of unrouted bodies.
 
 ## Schemes
 
@@ -109,7 +118,10 @@ that the event's Connect account belongs to that tenant.
 ## Layers `/_in/` skips
 
 Like `/_theme/`: redirects, the installation check, the required action gate,
-language prefixes and session tracking. It sets no cookie. Maintenance mode is
+language prefixes and session tracking. It sets no cookie. A configured site
+URL alias is not redirected (a redirect turns the `POST` into a `GET`), and a
+language prefixed address (`/it/_in/...`) answers 404, since the host and rate
+limit checks read the address as asked. Maintenance mode is
 not skipped: it answers 503, so the provider retries. The path is reserved, so
 no redirect or alias can claim it.
 
@@ -121,7 +133,7 @@ retention; an admin report; the CLI.
 
 ## What this part built
 
-Migration `20261231003200_inbound_events.sql` (`inbound_endpoint`,
+Migration `20261231003300_inbound_events.sql` (`inbound_endpoint`,
 `inbound_event`, `inbound_route`); `crates/kernel/src/inbound/` (`endpoint`,
 `scheme`, `route`, `intake`); `routes/inbound.rs`; `enqueue_for_tenant` beside
 `insert_job` in `host/queue.rs`, which `push` and `enqueue` do not use; the
