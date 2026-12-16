@@ -19,6 +19,9 @@ use uuid::Uuid;
 /// The probe type, removed with its items when the test ends. Each test owns
 /// its own, so one finishing never removes another's.
 async fn put_type(app: &TestApp, item_type: &'static str) {
+    // A fixed type name: two processes of the test take turns on it, or one
+    // removes it from under the other.
+    common::hold_across_processes(&app.db, item_type).await;
     app.cleanup_content_type_on_exit(item_type);
     let pool = app.db.clone();
     // Registered second so it runs first: the type cannot go while items of
