@@ -6,7 +6,7 @@
   before lenses, still takes precedence at each level of specificity.
 #}
     <header class="item__header">
-        <h1 class="item__title">{{ item.title }}</h1>
+        {% if not display.page_heading %}<h1 class="item__title">{{ item.title }}</h1>{% endif %}
         <div class="item__meta">
             <span class="item__type">{{ item.type }}</span>
             {% if item.created %}

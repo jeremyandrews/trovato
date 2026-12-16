@@ -162,6 +162,22 @@ pub fn check_value(
         }
         return;
     }
+    // A field declared decorative needs no alt text, whatever the value says.
+    if field.decorative
+        && matches!(field.kind, FieldKind::Image { .. })
+        && let Some(obj) = value.as_object()
+    {
+        let mut patched = obj.clone();
+        patched.insert("decorative".to_string(), Value::Bool(true));
+        return check_kind(
+            &field.kind,
+            field.required,
+            &Value::Object(patched),
+            path,
+            ctx,
+            out,
+        );
+    }
     check_kind(&field.kind, field.required, value, path, ctx, out);
 }
 

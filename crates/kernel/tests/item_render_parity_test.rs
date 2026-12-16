@@ -372,6 +372,9 @@ struct Probe {
 fn every_seeded_item_renders_as_its_snapshot() {
     run_test(async {
         let app = shared_app().await;
+        // Fixed item ids and type names: two processes of this test (the flake
+        // gate's two lanes) take turns, or one removes the other's rows.
+        common::hold_across_processes(&app.db, "item_render_parity_rows").await;
 
         // Files and media.
         let image_file = id(0x01);
@@ -742,6 +745,9 @@ fn every_seeded_item_renders_as_its_snapshot() {
 fn the_blog_item_template_renders_as_its_snapshot() {
     run_test(async {
         let app = shared_app().await;
+        // Fixed item ids and type names: two processes of this test (the flake
+        // gate's two lanes) take turns, or one removes the other's rows.
+        common::hold_across_processes(&app.db, "item_render_parity_rows").await;
         let theme = app.state.theme();
         let post = Uuid::parse_str("01947800-c000-7000-8000-0000000000b1").unwrap();
         // The item page's suggestions (`display::item_template_suggestions`):

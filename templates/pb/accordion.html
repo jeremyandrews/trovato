@@ -3,17 +3,17 @@
   {% if items %}
     {% for item in items %}
     <details class="pb-accordion__item"
-      {% if not allowMultiple %} name="accordion-group"{% endif %}
-      id="accordion-item-{{ loop.index }}">
+      {% if not allowMultiple %} name="accordion-{{ component_uid }}"{% endif %}
+      id="accordion-{{ component_uid }}-item-{{ loop.index }}">
       <summary class="pb-accordion__title"
-        id="accordion-summary-{{ loop.index }}"
-        {{- a11y::aria_controls(id="accordion-content-" ~ loop.index) }}>
+        id="accordion-{{ component_uid }}-summary-{{ loop.index }}"
+        {{- a11y::aria_controls(id="accordion-" ~ component_uid ~ "-content-" ~ loop.index) }}>
         {{ item.title }}
       </summary>
       <div class="pb-accordion__content"
-        id="accordion-content-{{ loop.index }}"
+        id="accordion-{{ component_uid }}-content-{{ loop.index }}"
         role="region"
-        aria-labelledby="accordion-summary-{{ loop.index }}">
+        aria-labelledby="accordion-{{ component_uid }}-summary-{{ loop.index }}">
         {{ item.content }}
       </div>
     </details>
@@ -22,7 +22,7 @@
     {% for zone_key, zone_children in zones %}
       {% if zone_key is starting_with("item-") %}
       <details class="pb-accordion__item"
-        {% if not allowMultiple %} name="accordion-group"{% endif %}>
+        {% if not allowMultiple %} name="accordion-{{ component_uid }}"{% endif %}>
         <div class="pb-accordion__content">
           {% for child_html in zone_children %}{{ child_html | safe }}{% endfor %}
         </div>

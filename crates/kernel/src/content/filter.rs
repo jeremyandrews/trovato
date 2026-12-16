@@ -809,8 +809,9 @@ pub enum Policy {
     /// `full_html`: [`TrustedHtmlFilter`]'s rich allowlist.
     TrustedHtml,
     /// A page builder component's rendered HTML: [`Policy::Basic`] with
-    /// `class`, the semantic tags components use, and a YouTube embed's
-    /// `iframe`. No `style`.
+    /// `class`, the semantic tags components use, a YouTube embed's
+    /// `iframe`, ids prefixed `pb-` with every reference to one rewritten to
+    /// match, and the ARIA state attributes. No `style`.
     PageBuilder,
     /// The `markdown` filter's output: [`Policy::Basic`] with a code block's
     /// language and token classes, table cell alignment classes,
@@ -922,9 +923,40 @@ static PAGE_BUILDER_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
         // A link field may open in a new tab; `_blank` is the one value
         // allowed, and the default rel="noopener noreferrer" goes with it.
         builder.add_tag_attribute_values("a", "target", ["_blank"]);
-        builder.add_generic_attributes(["aria-label", "role", "lang"]);
+        builder.add_generic_attributes(["aria-label", "role", "lang", "id"]);
+        builder.add_generic_attributes(DISPLAY_ARIA.iter().copied());
+        // Every `id` is prefixed (a component cannot avoid it), and whatever
+        // names one is too, so a control and its panel, or a link and its
+        // heading, still match after cleaning.
+        builder.id_prefix(Some(PAGE_BUILDER_ID_PREFIX));
+        builder.attribute_filter(|_element, attribute, value| match attribute {
+            "aria-controls" | "aria-labelledby" | "aria-describedby" => Some(
+                value
+                    .split_whitespace()
+                    .map(|id| prefixed_id(PAGE_BUILDER_ID_PREFIX, id))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .into(),
+            ),
+            "href" if value.len() > 1 && value.starts_with('#') => {
+                Some(format!("#{}", prefixed_id(PAGE_BUILDER_ID_PREFIX, &value[1..])).into())
+            }
+            _ => Some(value.into()),
+        });
         builder
     });
+
+/// The prefix [`Policy::PageBuilder`] gives every `id`.
+pub const PAGE_BUILDER_ID_PREFIX: &str = "pb-";
+
+/// `id` with `prefix`, once.
+fn prefixed_id(prefix: &str, id: &str) -> String {
+    if id.starts_with(prefix) {
+        id.to_string()
+    } else {
+        format!("{prefix}{id}")
+    }
+}
 
 /// The `rel` values [`Policy::Display`] keeps.
 pub(crate) const DISPLAY_REL_ALLOWED: &[&str] = &[
@@ -1085,11 +1117,7 @@ const DISPLAY_ID_PREFIX: &str = "display-";
 
 /// `id` as [`Policy::Display`] leaves it: prefixed, once.
 fn display_id(id: &str) -> String {
-    if id.starts_with(DISPLAY_ID_PREFIX) {
-        id.to_string()
-    } else {
-        format!("{DISPLAY_ID_PREFIX}{id}")
-    }
+    prefixed_id(DISPLAY_ID_PREFIX, id)
 }
 
 /// [`Policy::Markdown`].
@@ -2365,6 +2393,45 @@ mod policy_tests {
         for (caller, now) in callers {
             assert_eq!(now, recorded(caller), "{caller} keeps something different");
         }
+    }
+
+    /// **B539.** A page builder component's ids keep their meaning: every
+    /// `id` is prefixed, and the references to one are rewritten to match.
+    #[test]
+    fn page_builder_ids_are_prefixed_and_references_follow() {
+        let html = r##"<details id="item-1"><summary id="sum-1" aria-controls="panel-1" aria-expanded="false">Q</summary><div id="panel-1" role="region" aria-labelledby="sum-1" aria-describedby="sum-1 panel-1">A</div></details><nav><a href="#intro">Intro</a><a href="#pb-already">x</a><a href="#">top</a></nav><h2 id="intro">Intro</h2>"##;
+        let out = FilterPipeline::sanitize(Policy::PageBuilder, html);
+        assert!(out.contains(r#"id="pb-item-1""#), "{out}");
+        assert!(out.contains(r#"id="pb-sum-1""#), "{out}");
+        assert!(out.contains(r#"aria-controls="pb-panel-1""#), "{out}");
+        assert!(out.contains(r#"aria-expanded="false""#), "{out}");
+        assert!(out.contains(r#"id="pb-panel-1""#), "{out}");
+        assert!(out.contains(r#"aria-labelledby="pb-sum-1""#), "{out}");
+        assert!(
+            out.contains(r#"aria-describedby="pb-sum-1 pb-panel-1""#),
+            "{out}"
+        );
+        // A table of contents link resolves to a heading id in the same output.
+        assert!(out.contains(r##"href="#pb-intro""##), "{out}");
+        assert!(out.contains(r#"<h2 id="pb-intro">"#), "{out}");
+        assert!(out.contains(r##"href="#pb-already""##), "{out}");
+        assert!(out.contains(r##"href="#""##), "{out}");
+        // Sanitizing twice changes nothing.
+        assert_eq!(FilterPipeline::sanitize(Policy::PageBuilder, &out), out);
+    }
+
+    /// **B539.** The page builder policy still removes everything that runs
+    /// or styles, and a component cannot claim an id outside the prefix.
+    #[test]
+    fn page_builder_still_strips_scripts_styles_and_handlers() {
+        let html = r#"<div id="x" style="color:red" onclick="alert(1)" onfocus="a()"><script>alert(1)</script><a href="javascript:alert(1)" id="y">l</a><p style="x:y">t</p></div>"#;
+        let out = FilterPipeline::sanitize(Policy::PageBuilder, html);
+        for banned in ["<script", "style=", "onclick", "onfocus", "javascript:"] {
+            assert!(!out.contains(banned), "{banned} in {out}");
+        }
+        assert!(out.contains(r#"id="pb-x""#), "{out}");
+        assert!(!out.contains(r#" id="x""#), "{out}");
+        assert!(!out.contains(r#" id="y""#), "{out}");
     }
 
     /// The policies themselves: none keeps a script, a handler or a
