@@ -9,7 +9,7 @@ import { jobSizes, open, palettes, shoot, test, theme, url, useSettings, viewed 
 const password = process.env.THEME_A11Y_PASSWORD;
 const screens = [
   ['gallery', '/admin/appearance', '.theme-card'],
-  ['customise', `/admin/appearance/customise?theme=${theme}`, '#appearance-status'],
+  ['customise', `/admin/appearance/customise?theme=${theme}`, 'form.customise'],
 ];
 
 // Signed in from inside the page: only the browser resolves *.demo.test.
@@ -58,7 +58,7 @@ test.describe('owner screens', () => {
   test('the action bar stays in view while the page scrolls at 390', async ({ page }) => {
     await page.setViewportSize(jobSizes[0]);
     await signIn(page);
-    await open(page, url('family', screens[1][1]), '#appearance-status');
+    await open(page, url('family', screens[1][1]), 'form.customise');
     await page.mouse.wheel(0, 600);
     const bar = page.locator('.action-bar');
     await expect(bar).toBeInViewport({ ratio: 1 });
@@ -68,7 +68,7 @@ test.describe('owner screens', () => {
   test('by keyboard: change the palette, pick an accent that is adjusted, save, reset', async ({ page }) => {
     test.skip(palettes.length < 2, 'the theme has one palette');
     await signIn(page);
-    await open(page, url('family', screens[1][1]), '#appearance-status');
+    await open(page, url('family', screens[1][1]), 'form.customise');
     const status = page.locator('#appearance-status');
     await expect(status).toBeEmpty();
 

@@ -76,8 +76,7 @@ export async function reflows(page) {
   expect(outside, 'boxes past an edge').toEqual([]);
 }
 
-// WCAG 1.4.12, the values of the W3C's text spacing bookmarklet. Needs a
-// context with `bypassCSP`, since the sheet is inline.
+// WCAG 1.4.12, the values of the W3C's text spacing bookmarklet.
 const SPACING =
   '* { line-height: 1.5 !important; letter-spacing: 0.12em !important; word-spacing: 0.16em !important; }' +
   ' p { margin-bottom: 2em !important; }';
@@ -87,7 +86,12 @@ const SPACING =
 export async function keepsTextSpacing(page) {
   await helpers(page);
   const before = await page.evaluate(spacingFaults);
-  await page.addStyleTag({ content: SPACING });
+  // A constructed sheet, since an inline <style> is refused by the admin pages' policy.
+  await page.evaluate((css) => {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(css);
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  }, SPACING);
   const after = await page.evaluate(spacingFaults);
   const added = (kind) => {
     const seen = new Set(before[kind]);

@@ -2176,6 +2176,11 @@
         color: var(--text-muted);
     }
 
+    /* Tab scrolls a control no further than the edge; leave room for its ring. */
+    :root:has(.theme-card) {
+        scroll-padding-bottom: var(--space-6);
+    }
+
     /* The customise screen. */
     :root:has(.action-bar) {
         scroll-padding-bottom: 6rem;

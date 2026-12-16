@@ -348,7 +348,7 @@ struct Page {
     confirm: Option<String>,
 }
 
-/// GET `/admin/appearance/customise?theme=<machine name>`
+/// GET `/admin/appearance/customise?theme=<machine name>`, the current theme without one
 async fn customise(
     State(state): State<AppState>,
     session: Session,
@@ -359,8 +359,9 @@ async fn customise(
         Ok(who) => who,
         Err(refusal) => return refusal,
     };
-    let Some(theme) = available(&state, &who, page.theme.as_deref().unwrap_or_default()).await
-    else {
+    let current = state.theme().site_theme(who.tenant).theme.clone();
+    let wanted = page.theme.as_deref().unwrap_or(&current);
+    let Some(theme) = available(&state, &who, wanted).await else {
         return render_not_found();
     };
     let saved = saved_settings(&state, who.tenant, &theme).await;
