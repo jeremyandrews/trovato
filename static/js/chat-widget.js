@@ -61,12 +61,25 @@
       return div;
     }
 
+    // One question at a time: the server stores an answer when its stream
+    // ends, and a question sent before then would be answered without it and
+    // overwrite it in the session.
+    var button = form.querySelector('button[type="submit"]');
+    var busy = false;
+    function setBusy(on) {
+      busy = on;
+      input.disabled = on;
+      if (button) button.disabled = on;
+    }
+
     form.addEventListener('submit', async function (e) {
       e.preventDefault();
+      if (busy) return;
       var text = input.value.trim();
       if (!text) return;
       input.value = '';
       appendMsg('user', text);
+      setBusy(true);
 
       var assistantDiv = appendMsg('assistant', '');
       var assistantText = '';
@@ -110,6 +123,9 @@
       } catch (fetchErr) {
         assistantDiv.textContent = tr('Error: {message}', { message: fetchErr.message });
         assistantDiv.classList.add('chat-message--error');
+      } finally {
+        setBusy(false);
+        input.focus();
       }
     });
   }

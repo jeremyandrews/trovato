@@ -1333,6 +1333,24 @@ fn each_chat_answer_replies_only_to_the_question_just_asked() {
             let cookies = app
                 .create_and_login_admin(&name, "Password123!", &format!("{name}@test.local"))
                 .await;
+            // The user and the usage rows its chats recorded, which have no
+            // foreign key to go with it.
+            let db = app.db.clone();
+            let owned = name.clone();
+            common::defer_cleanup(move || async move {
+                sqlx::query(
+                    "DELETE FROM ai_usage_log WHERE user_id IN (SELECT id FROM users WHERE name = $1)",
+                )
+                .bind(&owned)
+                .execute(&db)
+                .await
+                .ok();
+                sqlx::query("DELETE FROM users WHERE name = $1")
+                    .bind(&owned)
+                    .execute(&db)
+                    .await
+                    .ok();
+            });
             let mut replies = Vec::new();
             for question in questions {
                 let token = csrf_token(app, &cookies).await;
