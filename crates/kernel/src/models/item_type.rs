@@ -123,7 +123,7 @@ pub(crate) const SITE_COLS: &str = "type AS type_name, label, description, has_t
 /// statement is one literal.
 const FIND_VISIBLE_SQL: &str = "SELECT * FROM (\
      SELECT TRUE AS own, type AS type_name, label, description, has_title, title_label, plugin, \
-     COALESCE(settings, '{}'::jsonb) AS settings \
+     COALESCE(settings, '{}'::jsonb) AS settings, 'content'::text AS kind \
      FROM site_item_type WHERE tenant_id = $1 AND type = $2 \
      UNION ALL SELECT FALSE AS own, type AS type_name, label, description, has_title, title_label, plugin, \
      COALESCE(settings, '{}'::jsonb) AS settings, kind \
