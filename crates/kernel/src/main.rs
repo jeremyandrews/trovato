@@ -379,6 +379,11 @@ enum SiteAction {
         #[command(subcommand)]
         action: SiteRoleAction,
     },
+    /// A site's items.
+    Item {
+        #[command(subcommand)]
+        action: SiteItemAction,
+    },
     /// A site's domains.
     Domain {
         #[command(subcommand)]
@@ -485,6 +490,57 @@ enum SiteRoleAction {
         /// A permission the role holds on the site; repeat for more.
         #[arg(long = "permission")]
         permissions: Vec<String>,
+    },
+    /// List the site's own roles and the permissions each holds, one grant
+    /// a line (`role<TAB>permission`; a role holding nothing is its name
+    /// alone), sorted.
+    List {
+        /// The site's machine name.
+        machine_name: String,
+        /// Only this role.
+        role: Option<String>,
+        /// Print a JSON array of `{"role", "permissions"}` instead.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take permissions from one of the site's roles, printing how many it
+    /// held; with no `--permission`, delete a role the site added. The roles
+    /// every site has (`owner`, `author`, `moderator`, `anonymous user`,
+    /// `authenticated user`) are never deleted.
+    Remove {
+        /// The site's machine name.
+        machine_name: String,
+        /// The role's name on the site.
+        role: String,
+        /// A permission to take from the role; repeat for more.
+        #[arg(long = "permission")]
+        permissions: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SiteItemAction {
+    /// List the site's items, read only: id, type, status, title, alias and
+    /// when each changed, by id, one page at a time. A full page ends with
+    /// the `--after` that reads the next one, on stderr.
+    List {
+        /// The site's machine name.
+        machine_name: String,
+        /// Start after this item id: the last id of the page before.
+        #[arg(long)]
+        after: Option<uuid::Uuid>,
+        /// Items on the page, 1 to 1000.
+        #[arg(long, default_value_t = services::site_items::DEFAULT_LIMIT)]
+        limit: i64,
+        /// Only items of this content type.
+        #[arg(long = "type")]
+        item_type: Option<String>,
+        /// Only items of this status: `published` (1) or `unpublished` (0).
+        #[arg(long)]
+        status: Option<String>,
+        /// Print a JSON array of items instead.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -2703,12 +2759,119 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 },
         } => {
             let permissions: Vec<&str> = permissions.iter().map(String::as_str).collect();
-            services::site_roles::add_role(&pool, &machine_name, &role, &permissions).await?;
+            let added =
+                services::site_roles::add_role_counted(&pool, &machine_name, &role, &permissions)
+                    .await?;
             println!("Role {role:?} on {machine_name} holds what it held and {permissions:?}.");
+            println!("grants added: {}", added.added);
             println!(
                 "{}",
                 bump_from_cli(&config, &[CacheKind::Permissions]).await
             );
+        }
+        SiteAction::Role {
+            action:
+                SiteRoleAction::List {
+                    machine_name,
+                    role,
+                    json,
+                },
+        } => {
+            let roles =
+                services::site_roles::list_role_grants(&pool, &machine_name, role.as_deref())
+                    .await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&roles).context("failed to write the roles")?
+                );
+            } else {
+                for role in roles {
+                    if role.permissions.is_empty() {
+                        println!("{}", role.role);
+                    }
+                    for permission in &role.permissions {
+                        println!("{}\t{permission}", role.role);
+                    }
+                }
+            }
+        }
+        SiteAction::Role {
+            action:
+                SiteRoleAction::Remove {
+                    machine_name,
+                    role,
+                    permissions,
+                },
+        } => {
+            if permissions.is_empty() {
+                services::site_roles::delete_role(&pool, &machine_name, &role).await?;
+                println!("Role {role:?} has been deleted from {machine_name}.");
+            } else {
+                let permissions: Vec<&str> = permissions.iter().map(String::as_str).collect();
+                let removed = services::site_roles::remove_permissions(
+                    &pool,
+                    &machine_name,
+                    &role,
+                    &permissions,
+                )
+                .await?;
+                println!("Role {role:?} on {machine_name} no longer holds {permissions:?}.");
+                println!("grants removed: {removed}");
+            }
+            println!(
+                "{}",
+                bump_from_cli(&config, &[CacheKind::Permissions]).await
+            );
+        }
+        SiteAction::Item {
+            action:
+                SiteItemAction::List {
+                    machine_name,
+                    after,
+                    limit,
+                    item_type,
+                    status,
+                    json,
+                },
+        } => {
+            let filter = services::site_items::ItemFilter {
+                item_type,
+                status: status
+                    .as_deref()
+                    .map(services::site_items::parse_status)
+                    .transpose()?,
+                after,
+                limit: Some(limit),
+            };
+            let items = services::site_items::list_items(&pool, &machine_name, &filter).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&items).context("failed to write the items")?
+                );
+            } else {
+                for item in &items {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}\t{}",
+                        item.id,
+                        item.item_type,
+                        if item.status == 1 {
+                            "published"
+                        } else {
+                            "unpublished"
+                        },
+                        item.title.replace(['\t', '\n'], " "),
+                        item.alias.as_deref().unwrap_or("-"),
+                        item.changed
+                    );
+                }
+            }
+            if i64::try_from(items.len()).is_ok_and(|n| n == limit)
+                && let Some(last) = items.last()
+            {
+                eprintln!("More may follow: --after {}", last.id);
+            }
         }
         SiteAction::Domain {
             action:

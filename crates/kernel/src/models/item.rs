@@ -1500,6 +1500,44 @@ impl Item {
         Ok(items)
     }
 
+    /// One keyset page of items, by id ascending: those after `after` (the
+    /// last id of the page before; `None` starts at the first), at most
+    /// `limit`, of `item_type` and `status` when given, on every stage.
+    ///
+    /// Read in the current scope as every other list here is, so inside a
+    /// site's scope it lists that site's items alone. Paging by id, not by an
+    /// offset, means an item written between two pages shifts nothing: no
+    /// item is listed twice and none is skipped.
+    pub async fn keyset_page(
+        pool: &PgPool,
+        item_type: Option<&str>,
+        status: Option<i16>,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<Self>> {
+        let (conditions, n) =
+            filter_conditions(item_type.is_some(), status.is_some(), false, false, None);
+        let sql = format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
+             promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
+             FROM item WHERE (${n}::uuid IS NULL OR id > ${n}){conditions} ORDER BY id LIMIT ${}",
+            n + 1
+        );
+        let mut query = sqlx::query_as::<_, Item>(AssertSqlSafe(sql));
+        if let Some(t) = item_type {
+            query = query.bind(t);
+        }
+        if let Some(s) = status {
+            query = query.bind(s);
+        }
+        query
+            .bind(after)
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+            .context("failed to list a page of items")
+    }
+
     /// List items with optional filters, on every stage.
     ///
     /// Newest change first, ties broken by id so a page is stable.
