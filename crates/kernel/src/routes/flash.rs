@@ -176,7 +176,7 @@ tokio::task_local! {
 
 /// Run `f`, a request, with its session (if it has one) where
 /// `take_for_request` finds it, and `target`, its path and query when it is
-/// a GET, where [`request_target`] does.
+/// a GET, where `request_target` does.
 pub async fn scope_request<F: std::future::Future>(
     session: Option<Session>,
     target: Option<String>,
