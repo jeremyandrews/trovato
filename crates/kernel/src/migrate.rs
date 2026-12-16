@@ -39,6 +39,17 @@ const LOCK_POLL: Duration = Duration::from_millis(250);
 /// Plugins by name, with their manifest and directory.
 pub type PluginSet = HashMap<String, (PluginInfo, PathBuf)>;
 
+/// How a migration waits for a table lock and tries again.
+#[derive(Debug, Clone, Copy)]
+pub struct Policy {
+    /// Longest one statement waits for a table lock.
+    pub lock_timeout: Duration,
+    /// Tries before the run fails.
+    pub attempts: u32,
+    /// First backoff between tries.
+    pub backoff: Duration,
+}
+
 /// The migration lock, held on a dedicated connection.
 ///
 /// Dropping it without [`release`](Self::release) closes the connection, and
@@ -104,6 +115,11 @@ impl MigrationLock {
     pub async fn set_lock_timeout(&mut self, timeout: Duration) -> Result<()> {
         self.lock_timeout = Some(timeout);
         self.apply_lock_timeout(Some(timeout)).await
+    }
+
+    /// Stub: only the timeout is applied.
+    pub async fn set_policy(&mut self, policy: Policy) -> Result<()> {
+        self.set_lock_timeout(policy.lock_timeout).await
     }
 
     /// Put the session's `lock_timeout` to `timeout`, or back to its default.
