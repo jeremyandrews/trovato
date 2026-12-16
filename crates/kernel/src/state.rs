@@ -128,6 +128,9 @@ struct AppStateInner {
     /// (`routes::live`): network wide, and per site that owns gathers.
     plugin_route_skips: parking_lot::RwLock<Arc<crate::routes::live::PluginRouteSkips>>,
 
+    /// How many times each live router was built (`routes::live`, BG66a).
+    live_route_builds: Arc<crate::routes::live::RouteBuildCounts>,
+
     /// Assistant scope registry, built once at boot from `tap_assistant_scopes`.
     assistant_scopes: Arc<AssistantRegistry>,
 
@@ -1869,6 +1872,7 @@ impl AppState {
                 menu_registry,
                 openapi,
                 plugin_route_skips: parking_lot::RwLock::new(Arc::default()),
+                live_route_builds: Arc::default(),
                 plugin_permissions,
                 plugin_admin_nav,
                 assistant_scopes,
@@ -2344,6 +2348,12 @@ impl AppState {
         Arc::clone(&self.inner.openapi.read())
     }
 
+    /// How many times each live router was built: every router at once, and
+    /// each site's own (`routes::live`, BG66a).
+    pub fn live_route_builds(&self) -> &Arc<crate::routes::live::RouteBuildCounts> {
+        &self.inner.live_route_builds
+    }
+
     /// The plugin routes the live routes skipped at their last build.
     pub fn plugin_route_skips(&self) -> Arc<crate::routes::live::PluginRouteSkips> {
         Arc::clone(&self.inner.plugin_route_skips.read())
@@ -2451,6 +2461,12 @@ impl AppState {
             .feeds
             .read()
             .for_tenant(crate::tenant_scope::tenant())
+    }
+
+    /// The feeds advertised per audience, every one: what a rebuild of some
+    /// sites' routers keeps of the others' (`routes::live`).
+    pub(crate) fn feed_audiences(&self) -> Arc<crate::routes::live::FeedAudiences> {
+        Arc::clone(&self.inner.feeds.read())
     }
 
     /// Replace the feeds advertised per audience, when the live routes are

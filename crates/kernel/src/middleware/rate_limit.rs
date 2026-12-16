@@ -192,6 +192,32 @@ pub struct RateLimitConfig {
     /// burst of bounces would pass the `forms` bucket in seconds.
     pub mail_webhook: (u32, Duration),
 
+    /// Every request a site's own host answers, per site, in `host` mode
+    /// (BG66a): the budget that keeps one site's flood from degrading the
+    /// others on the shared servers.
+    ///
+    /// Not a path bucket: [`check_rate_limit`] counts it beside the per-IP
+    /// bucket, in the same Redis call, for every request a site's host answers
+    /// except a static asset (a file on disk, bounded per IP by `static`) and a
+    /// probe. The network host and a single site have no site budget. A site's
+    /// own count, set by the operator with `trovato site limits`, replaces this
+    /// default ([`SiteRateLimits`]); per-role counts do not apply.
+    ///
+    /// The default, 30,000 a minute (500 a second), is five times an
+    /// estimated peak of a site at the top of a large news aggregator, 100
+    /// page views a second: a busy real site never meets it, a flood does.
+    pub site: (u32, Duration),
+
+    /// The writes (any method but `GET`, `HEAD` and `OPTIONS`) a site's own
+    /// host answers, per site: stricter than [`Self::site`], because a write
+    /// costs the shared database more than a read. Counted only once the
+    /// request is inside [`Self::site`].
+    ///
+    /// The default, 1,200 a minute (20 a second, sustained), is far above
+    /// what a busy real site's comments, sign ins, form posts and search
+    /// beacons add up to.
+    pub site_writes: (u32, Duration),
+
     /// Per-role counts: bucket name, then [`role_key`], then the count.
     ///
     /// A bucket's count above is its default; an entry here replaces it for the
@@ -212,6 +238,49 @@ pub enum RateLimitCaller<'a> {
     /// An authenticated user holding these roles (by name): the most generous of
     /// their roles' counts.
     User(&'a [String]),
+}
+
+/// A site's own request and write budgets, each a count a minute (BG66a),
+/// as the operator set them with `trovato site limits`. `None` is the install
+/// wide default, [`RateLimitConfig::site`] or [`RateLimitConfig::site_writes`].
+///
+/// Stored in the site's `tenant.data` under [`SiteRateLimits::DATA_KEY`] and
+/// loaded with the tenant directory
+/// ([`TenantDirectory::rate_limits_of`](crate::middleware::TenantDirectory::rate_limits_of)),
+/// so a request reads it from memory, never from the database.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SiteRateLimits {
+    /// Requests a minute; `None` for the install wide default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<u32>,
+    /// Writes a minute; `None` for the install wide default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<u32>,
+}
+
+impl SiteRateLimits {
+    /// The key of `tenant.data` the budgets are stored under.
+    pub const DATA_KEY: &'static str = "rate_limit";
+
+    /// Whether both budgets are the install wide default.
+    pub fn is_default(&self) -> bool {
+        self.requests.is_none() && self.writes.is_none()
+    }
+}
+
+/// The site budget one request is counted in: the site, the counts that
+/// apply to it, and whether the request is a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SiteBudget {
+    /// The site whose host answers the request.
+    pub site: uuid::Uuid,
+    /// Its requests a minute.
+    pub requests: u32,
+    /// Its writes a minute.
+    pub writes: u32,
+    /// Whether the request is a write (any method but `GET`, `HEAD` and
+    /// `OPTIONS`), counted in the writes budget as well.
+    pub is_write: bool,
 }
 
 /// The key a role is configured under: its name, lower-cased, with every run of
@@ -251,7 +320,7 @@ pub fn role_config_key(bucket: &str, role: &str) -> String {
 /// The one list: [`RateLimitConfig::bucket`] and its private `bucket_mut` twin
 /// resolve each of these to a field, and `every_bucket_resolves_to_a_field` fails
 /// if a name here has no field behind it.
-pub const BUCKETS: [&str; 26] = [
+pub const BUCKETS: [&str; 28] = [
     "login",
     "forms",
     "api",
@@ -278,6 +347,8 @@ pub const BUCKETS: [&str; 26] = [
     "mail_addresses",
     "mail_address",
     "mail_webhook",
+    "site",
+    "site_writes",
 ];
 
 /// Path prefixes served as static assets.
@@ -328,6 +399,8 @@ impl Default for RateLimitConfig {
             mail_addresses: (200, Duration::from_secs(3600)), // 200 per hour, per plugin
             mail_address: (5, Duration::from_secs(3600)), // 5 per hour, per plugin and address
             mail_webhook: (600, Duration::from_secs(60)), // 600 per minute
+            site: (30_000, Duration::from_secs(60)),      // 30,000 per minute, per site
+            site_writes: (1_200, Duration::from_secs(60)), // 1,200 per minute, per site
             by_role: BTreeMap::new(),
         }
     }
@@ -363,6 +436,8 @@ impl RateLimitConfig {
             "mail_addresses" => self.mail_addresses,
             "mail_address" => self.mail_address,
             "mail_webhook" => self.mail_webhook,
+            "site" => self.site,
+            "site_writes" => self.site_writes,
             _ => return None,
         })
     }
@@ -396,6 +471,8 @@ impl RateLimitConfig {
             "mail_addresses" => &mut self.mail_addresses,
             "mail_address" => &mut self.mail_address,
             "mail_webhook" => &mut self.mail_webhook,
+            "site" => &mut self.site,
+            "site_writes" => &mut self.site_writes,
             _ => return None,
         })
     }
@@ -492,6 +569,21 @@ impl RateLimitConfig {
                     "rate limit override is not a positive integer, ignoring it"
                 ),
             }
+        }
+    }
+
+    /// The budget a request on `site`'s own host is counted in: the site's own
+    /// counts where the operator set them, the install wide defaults
+    /// otherwise.
+    pub fn site_budget(&self, site: uuid::Uuid, own: SiteRateLimits, is_write: bool) -> SiteBudget {
+        SiteBudget {
+            site,
+            // A stored count of 0 (only a hand edit can store one) would
+            // refuse every request, the operator's own included: the default
+            // stands instead.
+            requests: own.requests.filter(|n| *n >= 1).unwrap_or(self.site.0),
+            writes: own.writes.filter(|n| *n >= 1).unwrap_or(self.site_writes.0),
+            is_write,
         }
     }
 
@@ -651,6 +743,75 @@ impl RateLimiter {
         self.check_at(category, identifier, limit).await
     }
 
+    /// [`RateLimiter::check_as`], and when `site` is given, the site's budget
+    /// as well, in the same Redis call: one round trip whether or not a site
+    /// budget applies (BG66a).
+    ///
+    /// The per-IP or per-user bucket is counted first. A request it refuses is
+    /// not counted against the site, so one address already over its own
+    /// limit cannot spend its site's budget for every other visitor. A request
+    /// inside the site's request budget that is a write is then counted in the
+    /// writes budget too. The refusal's `Retry-After` is the window of the
+    /// bucket that refused. A counter that cannot be read allows the request,
+    /// as every request bucket does.
+    pub async fn check_as_on_site(
+        &self,
+        category: &str,
+        identifier: &str,
+        caller: RateLimitCaller<'_>,
+        site: Option<SiteBudget>,
+    ) -> Result<(), u64> {
+        let Some(site) = site else {
+            return self.check_as(category, identifier, caller).await;
+        };
+        let limit = self.config.count_for(category, caller);
+        let (_, window) = self.get_limit(category);
+        let (_, site_window) = self.config.site;
+        let (_, writes_window) = self.config.site_writes;
+        let keys = [
+            format!("rate:{category}:{identifier}"),
+            format!("rate:site:{}", site.site),
+            format!("rate:site_writes:{}", site.site),
+        ];
+        let refused = async {
+            let mut conn = self.redis.bounded_connection().await?;
+            SITE_BUDGET_SCRIPT
+                .key(&keys[0])
+                .key(&keys[1])
+                .key(&keys[2])
+                .arg(window.as_secs() as i64)
+                .arg(i64::from(limit))
+                .arg(site_window.as_secs() as i64)
+                .arg(i64::from(site.requests))
+                .arg(writes_window.as_secs() as i64)
+                .arg(i64::from(site.writes))
+                .arg(i64::from(site.is_write))
+                .invoke_async::<i64>(&mut conn)
+                .await
+        }
+        .await;
+        match refused {
+            Ok(0) => Ok(()),
+            Ok(1) => Err(window.as_secs()),
+            Ok(by) => {
+                debug!(
+                    site = %site.site,
+                    bucket = if by == 2 { "site" } else { "site_writes" },
+                    "site budget exceeded"
+                );
+                Err(if by == 2 {
+                    site_window.as_secs()
+                } else {
+                    writes_window.as_secs()
+                })
+            }
+            Err(e) => {
+                warn!(error = %e, "rate limit check failed, allowing request");
+                Ok(())
+            }
+        }
+    }
+
     /// Check a request against a limit and window the caller supplies, for a
     /// count that is site configuration rather than a bucket (the AI chat and
     /// assistant hourly limits, a provider's requests per minute). Counted in
@@ -770,6 +931,30 @@ impl RateLimiter {
         Ok(())
     }
 }
+
+/// The per-IP (or per-user) bucket and a site's budgets in one atomic call:
+/// `KEYS` are the client's bucket, the site's requests and the site's writes;
+/// `ARGV` each one's window and count in turn, then `1` for a write. Returns
+/// `0` when the request is admitted, else which bucket refused it: `1` the
+/// client's, `2` the site's requests, `3` the site's writes. Each counter is
+/// given its window when it is first counted, as [`RateLimiter::increment`]
+/// does, so none can outlive it.
+static SITE_BUDGET_SCRIPT: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
+    redis::Script::new(
+        r"local n = redis.call('INCR', KEYS[1])
+          if n == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+          if n > tonumber(ARGV[2]) then return 1 end
+          local s = redis.call('INCR', KEYS[2])
+          if s == 1 then redis.call('EXPIRE', KEYS[2], ARGV[3]) end
+          if s > tonumber(ARGV[4]) then return 2 end
+          if ARGV[7] == '1' then
+            local w = redis.call('INCR', KEYS[3])
+            if w == 1 then redis.call('EXPIRE', KEYS[3], ARGV[5]) end
+            if w > tonumber(ARGV[6]) then return 3 end
+          end
+          return 0",
+    )
+});
 
 /// Categorize a request path for rate limiting, using the default static
 /// prefixes.
@@ -994,19 +1179,23 @@ pub async fn check_rate_limit(
         .get::<tower_sessions::Session>()
         .cloned();
     let credentialed = bearer || session_user(session).await.is_some();
+    // The site budget (BG66a), counted in the same Redis call as the per-IP
+    // bucket: `None` outside a site's own host.
+    let site = site_budget_of(&state, request.method(), category);
     let checked = if credentialed {
         state
             .rate_limiter()
-            .check_as(
+            .check_as_on_site(
                 category,
                 &format!("credential:{client_id}"),
                 RateLimitCaller::PresentsCredential,
+                site,
             )
             .await
     } else {
         state
             .rate_limiter()
-            .check_as(category, &client_id, RateLimitCaller::Anonymous)
+            .check_as_on_site(category, &client_id, RateLimitCaller::Anonymous, site)
             .await
     };
 
@@ -1016,6 +1205,39 @@ pub async fn check_rate_limit(
             crate::routes::api_search::rate_limited_response(request, retry_after).await
         }
     }
+}
+
+/// The site budget a request in `category` is counted in: on a site's own
+/// host in `host` mode, for every request but a static asset. `None` on the
+/// network host, for the default tenant (a domain of the network's own site),
+/// for a single site and in `header` mode, which keep exactly the buckets they
+/// had. Reads the request's scope and the in-memory tenant directory, nothing
+/// else.
+fn site_budget_of(
+    state: &AppState,
+    method: &axum::http::Method,
+    category: &str,
+) -> Option<SiteBudget> {
+    if category == "static"
+        || state.runtime().tenant_resolution != crate::middleware::TenantResolution::Host
+    {
+        return None;
+    }
+    let scope = crate::tenant_scope::current()?;
+    if scope.network_host || scope.tenant == crate::models::tenant::DEFAULT_TENANT_ID {
+        return None;
+    }
+    let is_write = !matches!(
+        *method,
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    let own = state.tenant_domains().rate_limits_of(scope.tenant);
+    Some(
+        state
+            .rate_limiter()
+            .config()
+            .site_budget(scope.tenant, own, is_write),
+    )
 }
 
 /// Whether a request carries an `Authorization: Bearer` header, valid or not.
