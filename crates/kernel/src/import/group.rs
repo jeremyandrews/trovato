@@ -63,7 +63,9 @@ fn type_keys() -> BTreeSet<String> {
 
 /// Import one `grouptype` record: create the type or change it to what the
 /// record says. Its item type must exist already (a `trovato config import`
-/// of the site's content types, or the admin screen, creates it).
+/// of the site's content types, or the admin screen, creates it): imported
+/// into a site, one of the site's own content types or one of the
+/// network's; with no site, one of the network's.
 pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> Result<Outcome> {
     let owner = owner_of(run);
     let allowed = type_keys();
@@ -111,13 +113,18 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
     wanted
         .validate(&others.iter().cloned().collect())
         .map_err(|e| anyhow::anyhow!("group type '{name}': {e}"))?;
-    if sqlx::query_scalar::<_, i32>("SELECT 1 FROM item_type WHERE type = $1")
-        .bind(&name)
-        .fetch_optional(&mut *run.tx)
-        .await
-        .context("failed to look up the item type")?
-        .is_none()
-    {
+    // Into a site, its own content types (`site_item_type`) first, then the
+    // network's, which every site sees; with no site, the network's alone.
+    let has_item_type: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM site_item_type WHERE tenant_id = $2 AND type = $1) \
+         OR EXISTS(SELECT 1 FROM item_type WHERE type = $1)",
+    )
+    .bind(&name)
+    .bind(owner)
+    .fetch_one(&mut *run.tx)
+    .await
+    .context("failed to look up the item type")?;
+    if !has_item_type {
         anyhow::bail!(
             "group type '{name}' needs an item type of the same name, which the site does not \
              have; import the site's content types first"
