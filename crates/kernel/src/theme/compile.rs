@@ -305,11 +305,15 @@ const COMPONENT_ALIASES: &[(&str, &str)] = &[
 /// the settings chose and the owner's accent adjusted to it in each mode.
 /// The adjustment is most of the cost of a compile, so the theme map works
 /// it out once per site (`SiteTheme::palette`) and every compile of that
-/// site's sheet reuses it.
+/// site's sheet reuses it. The code colours' lightness and chroma, a search
+/// of their own, are found once here too, so a rebuild that reuses the
+/// value repeats neither.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SheetPalette {
     pub palette: Palette,
     pub accent: AdjustedAccent,
+    /// `--code-l` and `--code-c` in light and in dark mode.
+    code: [(f64, f64); 2],
 }
 
 impl SheetPalette {
@@ -334,7 +338,26 @@ impl SheetPalette {
             None => schema.palette(settings)?.clone(),
         };
         let accent = adjust(&palette, settings.accent.as_deref());
-        Some(Self { palette, accent })
+        Some(Self::of(palette, accent))
+    }
+
+    /// `palette` with `accent`, its code colours found for both modes.
+    fn of(palette: Palette, accent: AdjustedAccent) -> Self {
+        // The search reads only the surfaces and the text, which the
+        // adjusted accent leaves as the palette has them.
+        let code = [Mode::Light, Mode::Dark].map(|m| palette.tokens(m).code_lightness_chroma());
+        Self {
+            palette,
+            accent,
+            code,
+        }
+    }
+
+    fn code(&self, mode: Mode) -> (f64, f64) {
+        match mode {
+            Mode::Light => self.code[0],
+            Mode::Dark => self.code[1],
+        }
     }
 }
 
@@ -342,19 +365,18 @@ impl SheetPalette {
 /// what is drawn on the accent and on `--error`.
 struct ModeColours {
     tokens: Tokens,
-    /// `--code-l` and `--code-c`, searched for once here, since a sheet
-    /// with a fixed scheme writes the same mode twice.
+    /// `--code-l` and `--code-c`, as [`SheetPalette`] found them.
     code: (f64, f64),
     on_accent: OnAccent,
     on_danger: OnAccent,
 }
 
 impl ModeColours {
-    fn new(palette: &Palette, adjusted: &AdjustedAccent, mode: Mode) -> Self {
-        let adjusted = adjusted.mode(mode);
+    fn new(sheet: &SheetPalette, mode: Mode) -> Self {
+        let adjusted = sheet.accent.mode(mode);
         let tokens = Tokens {
             accent: adjusted.accent,
-            ..palette.tokens(mode).clone()
+            ..sheet.palette.tokens(mode).clone()
         };
         let on_error = |c: Oklch| contrast(c.to_linear(), tokens.error.to_linear());
         let on_danger = if on_error(tokens.text) >= on_error(tokens.page) {
@@ -363,7 +385,7 @@ impl ModeColours {
             OnAccent::Page
         };
         Self {
-            code: tokens.code_lightness_chroma(),
+            code: sheet.code(mode),
             tokens,
             on_accent: adjusted.on_accent,
             on_danger,
@@ -398,8 +420,8 @@ impl Colours {
     fn new(settings: &ThemeSettings, sheet: &SheetPalette) -> Self {
         Self {
             scheme: settings.scheme,
-            light: ModeColours::new(&sheet.palette, &sheet.accent, Mode::Light),
-            dark: ModeColours::new(&sheet.palette, &sheet.accent, Mode::Dark),
+            light: ModeColours::new(sheet, Mode::Light),
+            dark: ModeColours::new(sheet, Mode::Dark),
         }
     }
 
@@ -869,10 +891,7 @@ mod tests {
 
     /// `palette` with the accent of `settings` adjusted to it.
     fn sheet_palette(palette: &Palette, settings: &ThemeSettings) -> SheetPalette {
-        SheetPalette {
-            palette: palette.clone(),
-            accent: adjust(palette, settings.accent.as_deref()),
-        }
+        SheetPalette::of(palette.clone(), adjust(palette, settings.accent.as_deref()))
     }
 
     /// The sheet of `palette` with the owner's `scheme` and `accent`.
@@ -1655,6 +1674,36 @@ mod tests {
             assert_eq!(props["--on-accent"], want.on_accent.css());
             assert_eq!(props["--primary"], "var(--accent)");
             assert_eq!(props["--on-primary"], "var(--on-accent)");
+        }
+    }
+
+    /// A compile reads the code colours the sheet palette found and searches
+    /// for none of its own, so a rebuild that reuses a site's sheet palette
+    /// repeats no search however many distinct palettes the sites hold.
+    #[test]
+    fn a_compile_reads_the_code_colours_its_sheet_palette_found() {
+        let palette = &fixtures()[0];
+        let settings = ThemeSettings {
+            scheme: Scheme::Device,
+            palette: Some(palette.id.clone()),
+            ..ThemeSettings::kernel_defaults()
+        };
+        let mut sheet = sheet_palette(palette, &settings);
+        for mode in Mode::ALL {
+            assert_eq!(
+                sheet.code(mode),
+                palette.tokens(mode).code_lightness_chroma()
+            );
+        }
+        sheet.code = [(0.123, 0.0123), (0.877, 0.0877)];
+        let css = compile(&settings, Some(&sheet), None);
+        for (mode, (l, c)) in [
+            (Mode::Light, (0.123, 0.0123)),
+            (Mode::Dark, (0.877, 0.0877)),
+        ] {
+            let props = resolve(&css, Some(mode.as_str()), mode);
+            assert_eq!(props["--code-l"], l.to_string(), "{mode:?}");
+            assert_eq!(props["--code-c"], c.to_string(), "{mode:?}");
         }
     }
 
