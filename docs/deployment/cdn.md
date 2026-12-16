@@ -340,3 +340,34 @@ vocabulary above is the whole purge surface. A multilingual site's
 unprefixed pages stay uncacheable; turning off `Accept-Language`
 negotiation so they could be is a later change. See `docs/BACKLOG.md`
 BL-153 for what is still open.
+
+### Static files: validators, lifetimes and gzip (B286)
+
+A `/static/` response for a file that exists carries an `ETag` (a hash of the
+file's bytes) and a `Last-Modified` (the file's modification time, left out if
+the file system does not give one), and a request whose `If-None-Match` names
+the `ETag` gets a `304` with no body.
+
+| Files | `Cache-Control` |
+| --- | --- |
+| Pagefind's content addressed files (`index/*.pf_index`, `fragment/*.pf_fragment`, `filter/*.pf_filter`, `pagefind.<hash>.pf_meta`) | `public, max-age=86400, immutable` |
+| Pagefind's fixed name files (`pagefind.js`, `wasm.<lang>.pagefind`, `pagefind-entry.json`, the UI files) | `no-cache`: revalidated on every use, now a `304` rather than a full download |
+| Every other static file | `public, max-age=86400` |
+
+The lifetime stays one day so removed content does not outlive it in caches.
+
+Text, JavaScript, CSS, JSON and SVG of 32 bytes or more are gzip compressed
+when the browser sends `Accept-Encoding: gzip`, on `/static/` only, with
+`Vary: Accept-Encoding`. Pagefind's index files and WASM are gzip inside
+already and are never compressed again. The `ETag` is strong, except on a
+response that may go out gzipped (an eligible type, 32 bytes or more, and a
+request that accepts gzip): there it is weak (`W/"..."`), on the `200` and on
+the `304` alike, because the tag hashes the file and not the encoded body.
+`If-None-Match` is compared weakly, so revalidation still gets its `304`.
+
+A reverse proxy that already compresses can stay in front as is: a response
+that already has a `Content-Encoding` is left alone. To have the proxy do the
+compressing instead, make it send no `Accept-Encoding` to the kernel for
+`/static/` (nginx: `proxy_set_header Accept-Encoding "";` in that location,
+with `gzip on;` for the browser side). The kernel has no switch to turn its
+own compression off.

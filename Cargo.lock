@@ -7221,6 +7221,7 @@ dependencies = [
  "deunicode",
  "dotenvy",
  "feed-rs",
+ "flate2",
  "fred",
  "futures-core",
  "hex",
