@@ -152,6 +152,10 @@ pub struct RenderedPage {
     /// The page's root values as templates receive them, `page_root`: see
     /// [`page_root_values`].
     pub root: serde_json::Map<String, serde_json::Value>,
+    /// The HTML holds the page's level 1 heading (a component declared
+    /// `page_heading` at `headingLevel` 1), so the `full` lens leaves out
+    /// its own title heading.
+    pub has_page_heading: bool,
 }
 
 /// A reference a page's components hold, to be resolved before rendering.
@@ -274,11 +278,15 @@ fn validate_accessibility(
     let image_props = ["backgroundImage", "imageUrl", "image_url"];
     let alt_props = ["imageAlt", "image_alt", "alt"];
 
+    // A prop its component declares decorative is no image needing alt text.
+    let declared_decorative =
+        |p: &str| def.is_some_and(|d| d.field(p).is_some_and(|f| f.decorative));
     let has_image = image_props.iter().any(|p| {
-        props
-            .get(p)
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.is_empty())
+        !declared_decorative(p)
+            && props
+                .get(p)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
     });
 
     if has_image {
@@ -312,12 +320,18 @@ fn validate_accessibility(
         ));
     }
 
-    // Rule 2: headingLevel must be 2-6 (page template owns H1)
+    // Rule 2: headingLevel must be 2-6; only a component declared
+    // `page_heading` may be level 1, the page's one heading.
+    let lowest = if def.is_some_and(|d| d.page_heading) {
+        1
+    } else {
+        2
+    };
     if let Some(level) = props.get("headingLevel").and_then(|v| v.as_u64())
-        && !(2..=6).contains(&level)
+        && !(lowest..=6).contains(&level)
     {
         return Err(format!(
-            "component '{component_type}' has headingLevel={level} — must be 2-6"
+            "component '{component_type}' has headingLevel={level} — must be {lowest}-6"
         ));
     }
 
@@ -355,6 +369,9 @@ fn image_without_alt(
         };
         match &field.kind {
             FieldKind::Image { .. } => {
+                if field.decorative {
+                    continue;
+                }
                 let src = value.get("src").and_then(|v| v.as_str()).unwrap_or("");
                 let alt = value.get("alt").and_then(|v| v.as_str()).unwrap_or("");
                 let decorative = value
@@ -431,6 +448,8 @@ fn render_page(
         references,
         may_edit,
         zone_slots,
+        heading_claimed: std::cell::Cell::new(false),
+        drawn: std::cell::Cell::new(0),
     };
     let root = page_root_values(page.root.as_ref(), registry, references);
     let mut stylesheets = vec![STANDARD_STYLESHEET.to_string()];
@@ -451,11 +470,13 @@ fn render_page(
         stylesheets.clear();
     }
 
+    let has_page_heading = html_has_h1(&rendered);
     Ok(RenderedPage {
         html: rendered,
         stylesheets,
         scripts: Vec::new(),
         root,
+        has_page_heading,
     })
 }
 
@@ -564,6 +585,12 @@ pub fn rewrite_markdown_headings(text: &str, min_level: usize) -> String {
         .into_owned()
 }
 
+/// Whether sanitized `html` holds an `<h1>` element.
+fn html_has_h1(html: &str) -> bool {
+    html.match_indices("<h1")
+        .any(|(i, _)| matches!(html.as_bytes().get(i + 3), Some(b'>' | b' ' | b'/' | b'\n')))
+}
+
 /// One page's rendering inputs.
 struct Renderer<'a> {
     tera: &'a tera::Tera,
@@ -575,6 +602,10 @@ struct Renderer<'a> {
     /// Draw a top level component's zones as empty slots for the editor's
     /// canvas ([`render_puck_preview`]).
     zone_slots: bool,
+    /// A component holding the page's one level 1 heading has been drawn.
+    heading_claimed: std::cell::Cell<bool>,
+    /// How many components have been drawn: each one's `component_uid`.
+    drawn: std::cell::Cell<usize>,
 }
 
 impl Renderer<'_> {
@@ -635,8 +666,28 @@ impl Renderer<'_> {
             }
         }
 
+        // The page's one level 1 heading: a second claimant is refused here as
+        // `ComponentRegistry::validate_page` refuses it on save.
+        let holds_heading = def.page_heading
+            && component.props.get("headingLevel").and_then(|l| l.as_u64()) == Some(1);
+        if holds_heading {
+            if self.heading_claimed.get() {
+                tracing::error!(
+                    component_type = %component.component_type,
+                    item_id = ?rendering_item(),
+                    "the page already has a level 1 heading, skipping component"
+                );
+                return Ok(self.placeholder(def));
+            }
+            self.heading_claimed.set(true);
+        }
+
         // Build the Tera context from the declared fields
         let mut context = tera::Context::new();
+        // Distinct per component on the page, for ids a template builds.
+        let uid = self.drawn.get() + 1;
+        self.drawn.set(uid);
+        context.insert("component_uid", &uid);
         if let Some(obj) =
             normalize_props(&def.fields, &component.props, self.references).as_object()
         {
@@ -690,6 +741,9 @@ impl Renderer<'_> {
                     error = %format!("{:#}", anyhow::Error::from(e)),
                     "page builder component failed to render, skipping"
                 );
+                if holds_heading {
+                    self.heading_claimed.set(false);
+                }
                 stylesheets.truncate(sheets_before);
                 return Ok(self.placeholder(def));
             }
@@ -789,10 +843,11 @@ fn normalize_props(
                 if src.is_empty() || !is_safe_url(src) {
                     None
                 } else {
-                    let decorative = value
-                        .get("decorative")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                    let decorative = field.decorative
+                        || value
+                            .get("decorative")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
                     let alt = if decorative {
                         ""
                     } else {

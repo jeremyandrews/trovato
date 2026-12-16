@@ -4,16 +4,16 @@
     {% for item in items %}
     <details class="pb-accordion__item"
       {% if not allowMultiple %} name="accordion-group"{% endif %}
-      id="accordion-item-{{ loop.index }}">
+      id="accordion-{{ component_uid }}-item-{{ loop.index }}">
       <summary class="pb-accordion__title"
-        id="accordion-summary-{{ loop.index }}"
-        {{- a11y::aria_controls(id="accordion-content-" ~ loop.index) }}>
+        id="accordion-{{ component_uid }}-summary-{{ loop.index }}"
+        {{- a11y::aria_controls(id="accordion-" ~ component_uid ~ "-content-" ~ loop.index) }}>
         {{ item.title }}
       </summary>
       <div class="pb-accordion__content"
-        id="accordion-content-{{ loop.index }}"
+        id="accordion-{{ component_uid }}-content-{{ loop.index }}"
         role="region"
-        aria-labelledby="accordion-summary-{{ loop.index }}">
+        aria-labelledby="accordion-{{ component_uid }}-summary-{{ loop.index }}">
         {{ item.content }}
       </div>
     </details>

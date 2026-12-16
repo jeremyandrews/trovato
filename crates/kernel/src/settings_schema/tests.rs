@@ -1660,6 +1660,7 @@ fn a_schema_built_in_code_gets_the_reader_s_structural_checks() {
         deprecated: None,
         advanced: false,
         section: None,
+        decorative: false,
         kind: FieldKind::Integer {
             min: None,
             max: None,
