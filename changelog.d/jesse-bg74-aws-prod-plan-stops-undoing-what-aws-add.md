@@ -1,1 +1,0 @@
-The AWS prod plan no longer undoes what AWS adds itself: the default routes are their own resources (the next apply imports them), GuardDuty runtime monitoring declares its EC2 and Fargate settings, and `rds.force_ssl` declares its apply method.

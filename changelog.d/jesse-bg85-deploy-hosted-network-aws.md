@@ -1,1 +1,0 @@
-AWS production runs the hosted network (trovato.site, trovato.rs as its first blog), and the AWS site template sets `COOKIE_SECURE` to `always`, the value the kernel accepts, where `true` stopped every server from starting.

@@ -1,1 +1,0 @@
-A `user` record in `trovato import` may carry a Drupal password hash (`$2y$`, `$S$`, `$P$`, `$H$` or a `U$` form); the account signs in with its old password and the first sign in replaces the hash with Argon2id.
