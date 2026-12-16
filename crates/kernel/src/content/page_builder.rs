@@ -695,6 +695,11 @@ impl Renderer<'_> {
                 context.insert(key, value);
             }
         }
+        // The heading level field normalizes to 2 through 6; the page heading
+        // component's level 1 is the one value outside it (claimed above).
+        if holds_heading {
+            context.insert("headingLevel", &1);
+        }
         context.insert("variant_classes", &variant_classes(def, &component.props));
 
         // The sheets linked before the children's: a parent that cannot be
@@ -1242,6 +1247,106 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    fn render_json(page: serde_json::Value, may_edit: bool) -> RenderedPage {
+        let registry = ComponentRegistry::new();
+        let page: PuckPage = serde_json::from_value(page).unwrap();
+        render_puck_page(
+            &page,
+            engine().tera(),
+            &registry,
+            &ResolvedReferences::default(),
+            may_edit,
+        )
+        .unwrap()
+    }
+
+    /// **B539.** A Hero at level 1 is the page heading, once.
+    #[test]
+    fn a_hero_at_level_one_is_the_page_heading() {
+        let page = json!({ "content": [
+            { "type": "Hero", "props": { "title": "Welcome", "headingLevel": 1 } },
+            { "type": "TextBlock", "props": { "content": "Body" } }
+        ] });
+        let rendered = render_json(page, false);
+        assert!(rendered.has_page_heading);
+        assert_eq!(rendered.html.matches("<h1").count(), 1, "{}", rendered.html);
+
+        let page = json!({ "content": [ { "type": "Hero", "props": { "title": "Welcome" } } ] });
+        let rendered = render_json(page, false);
+        assert!(!rendered.has_page_heading);
+        assert!(!rendered.html.contains("<h1"));
+    }
+
+    /// **B539.** What `validate_page` refuses on save is refused at render
+    /// too: a second level 1 component gives the placeholder, not a second h1.
+    #[test]
+    fn a_second_page_heading_is_not_drawn() {
+        let page = json!({ "content": [
+            { "type": "Hero", "props": { "title": "First", "headingLevel": 1 } },
+            { "type": "Hero", "props": { "title": "Second", "headingLevel": 1 } }
+        ] });
+        let rendered = render_json(page.clone(), false);
+        assert_eq!(rendered.html.matches("<h1").count(), 1, "{}", rendered.html);
+        assert!(!rendered.html.contains("Second"));
+        let rendered = render_json(page, true);
+        assert_eq!(rendered.html.matches("<h1").count(), 1);
+        assert!(
+            rendered.html.contains("pb-render-error"),
+            "{}",
+            rendered.html
+        );
+    }
+
+    /// **B539.** An accordion keeps its ids and ARIA, distinct per accordion.
+    #[test]
+    fn accordions_keep_prefixed_ids_and_references() {
+        let accordion = json!({ "type": "Accordion", "props": { "items": [
+            { "title": "One", "content": "A" }, { "title": "Two", "content": "B" }
+        ] } });
+        let rendered = render_json(json!({ "content": [accordion.clone(), accordion] }), false);
+        let html = &rendered.html;
+        for uid in ["1", "2"] {
+            let panel = format!("pb-accordion-{uid}-content-1");
+            assert!(html.contains(&format!(r#"id="{panel}""#)), "{html}");
+            assert!(
+                html.contains(&format!(r#"aria-controls="{panel}""#)),
+                "{html}"
+            );
+            assert!(
+                html.contains(&format!(
+                    r#"aria-labelledby="pb-accordion-{uid}-summary-1""#
+                )),
+                "{html}"
+            );
+        }
+        assert_eq!(html.matches(r#"id="pb-accordion-1-content-1""#).count(), 1);
+    }
+
+    /// **B539.** The Quote's avatar is decorative: it renders `alt=""`.
+    #[test]
+    fn a_quote_avatar_renders_with_empty_alt() {
+        let page = json!({ "content": [ { "type": "BlockquoteExtended", "props": {
+            "text": "Yes.", "attribution": "Ada", "imageUrl": "/files/ada.jpg"
+        } } ] });
+        let rendered = render_json(page, false);
+        assert!(
+            rendered
+                .html
+                .contains(r#"<img src="/files/ada.jpg" alt="""#),
+            "{}",
+            rendered.html
+        );
+    }
+
+    #[test]
+    fn accessibility_allows_h1_only_for_a_page_heading_component() {
+        let registry = ComponentRegistry::new();
+        let hero = registry.get("Hero");
+        assert!(validate_accessibility("Hero", &json!({ "headingLevel": 1 }), hero).is_ok());
+        let cta = registry.get("Cta");
+        assert!(validate_accessibility("Cta", &json!({ "headingLevel": 1 }), cta).is_err());
+    }
+
     // --- Heading hierarchy tests ---
 
     #[test]
@@ -1350,6 +1455,16 @@ mod tests {
             false,
         )
         .unwrap();
+        if std::env::var_os("TROVATO_UPDATE_FIXTURES").is_some() {
+            std::fs::write(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/page_builder/standard-page-pre-registry.html"
+                ),
+                &rendered.html,
+            )
+            .unwrap();
+        }
         assert_eq!(rendered.html, fixture("standard-page-pre-registry.html"));
         assert_eq!(rendered.stylesheets, vec![STANDARD_STYLESHEET]);
         // Its root is the title alone, and templates receive just that.

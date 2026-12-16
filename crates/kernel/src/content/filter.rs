@@ -2395,6 +2395,45 @@ mod policy_tests {
         }
     }
 
+    /// **B539.** A page builder component's ids keep their meaning: every
+    /// `id` is prefixed, and the references to one are rewritten to match.
+    #[test]
+    fn page_builder_ids_are_prefixed_and_references_follow() {
+        let html = r##"<details id="item-1"><summary id="sum-1" aria-controls="panel-1" aria-expanded="false">Q</summary><div id="panel-1" role="region" aria-labelledby="sum-1" aria-describedby="sum-1 panel-1">A</div></details><nav><a href="#intro">Intro</a><a href="#pb-already">x</a><a href="#">top</a></nav><h2 id="intro">Intro</h2>"##;
+        let out = FilterPipeline::sanitize(Policy::PageBuilder, html);
+        assert!(out.contains(r#"id="pb-item-1""#), "{out}");
+        assert!(out.contains(r#"id="pb-sum-1""#), "{out}");
+        assert!(out.contains(r#"aria-controls="pb-panel-1""#), "{out}");
+        assert!(out.contains(r#"aria-expanded="false""#), "{out}");
+        assert!(out.contains(r#"id="pb-panel-1""#), "{out}");
+        assert!(out.contains(r#"aria-labelledby="pb-sum-1""#), "{out}");
+        assert!(
+            out.contains(r#"aria-describedby="pb-sum-1 pb-panel-1""#),
+            "{out}"
+        );
+        // A table of contents link resolves to a heading id in the same output.
+        assert!(out.contains(r##"href="#pb-intro""##), "{out}");
+        assert!(out.contains(r#"<h2 id="pb-intro">"#), "{out}");
+        assert!(out.contains(r##"href="#pb-already""##), "{out}");
+        assert!(out.contains(r##"href="#""##), "{out}");
+        // Sanitizing twice changes nothing.
+        assert_eq!(FilterPipeline::sanitize(Policy::PageBuilder, &out), out);
+    }
+
+    /// **B539.** The page builder policy still removes everything that runs
+    /// or styles, and a component cannot claim an id outside the prefix.
+    #[test]
+    fn page_builder_still_strips_scripts_styles_and_handlers() {
+        let html = r#"<div id="x" style="color:red" onclick="alert(1)" onfocus="a()"><script>alert(1)</script><a href="javascript:alert(1)" id="y">l</a><p style="x:y">t</p></div>"#;
+        let out = FilterPipeline::sanitize(Policy::PageBuilder, html);
+        for banned in ["<script", "style=", "onclick", "onfocus", "javascript:"] {
+            assert!(!out.contains(banned), "{banned} in {out}");
+        }
+        assert!(out.contains(r#"id="pb-x""#), "{out}");
+        assert!(!out.contains(r#" id="x""#), "{out}");
+        assert!(!out.contains(r#" id="y""#), "{out}");
+    }
+
     /// The policies themselves: none keeps a script, a handler or a
     /// `javascript:` link.
     #[test]

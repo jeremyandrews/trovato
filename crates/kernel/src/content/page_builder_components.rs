@@ -680,12 +680,110 @@ mod tests {
     #[test]
     fn validate_page_catches_h1_heading() {
         let registry = ComponentRegistry::new();
-        let page = json!({ "content": [ { "type": "Hero", "props": { "headingLevel": 1 } } ] });
+        let page = json!({ "content": [ { "type": "Cta", "props": { "headingLevel": 1 } } ] });
         let errors = registry.validate_page(&page);
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].field, "headingLevel");
     }
 
+    #[test]
+    fn a_hero_may_be_the_page_heading() {
+        let registry = ComponentRegistry::new();
+        let page = json!({ "content": [ { "type": "Hero", "props": { "headingLevel": 1 } } ] });
+        assert!(registry.validate_page(&page).is_empty());
+        // Level 0 is still no level.
+        let page = json!({ "content": [ { "type": "Hero", "props": { "headingLevel": 0 } } ] });
+        assert!(!registry.validate_page(&page).is_empty());
+    }
+
+    #[test]
+    fn a_second_page_heading_is_refused_with_a_field_error() {
+        let registry = ComponentRegistry::new();
+        let page = json!({ "content": [
+            { "type": "Hero", "props": { "headingLevel": 1 } },
+            { "type": "Hero", "props": { "headingLevel": 2 } },
+            { "type": "Hero", "props": { "headingLevel": 1 } }
+        ] });
+        let errors = registry.validate_page(&page);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].location, "content[2]");
+        assert_eq!(errors[0].field, "headingLevel");
+        assert!(errors[0].message.contains("level 1"), "{errors:?}");
+    }
+
+    #[test]
+    fn a_page_heading_in_a_zone_counts_too() {
+        let registry = ComponentRegistry::new();
+        let page = json!({ "content": [
+            { "type": "Hero", "props": { "headingLevel": 1 } },
+            { "type": "Columns", "props": {}, "zones": {
+                "zone-0": [ { "type": "Hero", "props": { "headingLevel": 1 } } ] } }
+        ] });
+        let errors = registry.validate_page(&page);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].location.contains("zones"), "{errors:?}");
+    }
+
+    #[test]
+    fn a_quote_with_an_avatar_and_no_alt_saves() {
+        let registry = ComponentRegistry::new();
+        let page = json!({ "content": [ { "type": "BlockquoteExtended", "props": {
+            "text": "Fine.", "attribution": "Ada", "imageUrl": "/files/ada.jpg"
+        } } ] });
+        assert!(registry.validate_page(&page).is_empty());
+    }
+
+    const GALLERY: &str = r#"
+type = "Gallery"
+label = "Gallery"
+category = "content"
+[[fields]]
+name = "slides"
+type = "list"
+[[fields.fields]]
+name = "photo"
+type = "image"
+[[fields.fields]]
+name = "flourish"
+type = "image"
+decorative = true
+"#;
+
+    #[test]
+    fn a_declared_image_in_a_list_needs_alt_unless_declared_decorative() {
+        let dir = plugin_dir("gallery", &[("components/gallery.component.toml", GALLERY)]);
+        let registry = ComponentRegistry::load(&[PluginComponentSource {
+            name: "site".into(),
+            dir: dir.clone(),
+        }])
+        .unwrap();
+        let page = |slide: serde_json::Value| json!({ "content": [ { "type": "Gallery", "props": { "slides": [slide] } } ] });
+        let errors = registry.validate_page(&page(json!({ "photo": { "src": "/a.jpg" } })));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].field, "slides[0].photo.alt");
+        // The same image with alt text, or marked decorative in the value.
+        assert!(
+            registry
+                .validate_page(&page(
+                    json!({ "photo": { "src": "/a.jpg", "alt": "A lake" } })
+                ))
+                .is_empty()
+        );
+        assert!(
+            registry
+                .validate_page(&page(
+                    json!({ "photo": { "src": "/a.jpg", "decorative": true } })
+                ))
+                .is_empty()
+        );
+        // A field declared decorative needs neither.
+        assert!(
+            registry
+                .validate_page(&page(json!({ "flourish": { "src": "/a.jpg" } })))
+                .is_empty()
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
     #[test]
     fn validate_page_catches_missing_alt() {
         let registry = ComponentRegistry::new();

@@ -1269,7 +1269,7 @@ fn a_batched_preview_answers_each_component_in_order() {
             &cookies,
             json!({ "components": [
                 { "type": "Hero", "props": { "title": "Fine" } },
-                { "type": "Hero", "props": { "title": "Bad", "headingLevel": 1 } }
+                { "type": "Cta", "props": { "title": "Bad", "headingLevel": 1 } }
             ] }),
         )
         .await;

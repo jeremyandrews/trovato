@@ -448,6 +448,47 @@ mod tests {
         assert!(format!("{err:#}").contains("colour"), "{err:#}");
     }
 
+    /// **B478o.** A refused file's message lists the keys a component file
+    /// may use, not the display layer's `step`, `types` and `of`.
+    #[test]
+    fn an_unknown_field_key_lists_only_page_builder_keys() {
+        let err = parse(
+            "type = \"A\"\nlabel = \"A\"\ncategory = \"c\"\n[[fields]]\nname = \"a\"\ntype = \"text\"\ncolour = \"red\"\n",
+        )
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("unknown field `colour`"), "{message}");
+        assert!(message.contains("expected one of"), "{message}");
+        assert!(message.contains("`max_length`"), "{message}");
+        assert!(message.contains("`decorative`"), "{message}");
+        for display_only in ["`step`", "`types`", "`of`"] {
+            assert!(!message.contains(display_only), "{display_only}: {message}");
+        }
+        // The same for a page root file.
+        let err = parse_root(
+            "[[fields]]\nname = \"a\"\ntype = \"text\"\ncolour = \"red\"\n",
+            ComponentSource::Kernel,
+        )
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("expected one of"), "{message}");
+        assert!(!message.contains("`step`"), "{message}");
+    }
+
+    #[test]
+    fn page_heading_and_decorative_are_declared_in_the_file() {
+        let def = parse(
+            "type = \"A\"\nlabel = \"A\"\ncategory = \"c\"\npage_heading = true\n[[fields]]\nname = \"u\"\ntype = \"url\"\ndecorative = true\n",
+        )
+        .unwrap();
+        assert!(def.page_heading);
+        assert!(def.field("u").unwrap().decorative);
+        let err = parse(
+            "type = \"A\"\nlabel = \"A\"\ncategory = \"c\"\n[[fields]]\nname = \"t\"\ntype = \"text\"\ndecorative = true\n",
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("does not apply"), "{err:#}");
+    }
     #[test]
     fn a_key_of_another_type_is_refused() {
         let err = parse(
