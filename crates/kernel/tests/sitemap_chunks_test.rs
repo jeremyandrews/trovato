@@ -86,6 +86,11 @@ async fn on<F: std::future::Future>(tenant: Uuid, fut: F) -> F::Output {
 /// chunks the same way.
 static EXCLUSIONS: common::SiteLock = common::SiteLock::new("sitemap_exclusions");
 
+/// A type name no other test or copy uses: the prefix and 12 random hex digits.
+fn own(prefix: &str) -> String {
+    format!("{prefix}_{}", &Uuid::now_v7().simple().to_string()[20..])
+}
+
 /// A type of this test's own, removed when it ends.
 async fn item_type(app: &TestApp, name: &str, settings: serde_json::Value) {
     app.cleanup_content_type_on_exit(name);
@@ -208,10 +213,11 @@ async fn eight_items(app: &TestApp, tenant: Uuid, item_type: &str) -> Vec<Uuid> 
 #[test]
 fn the_index_lists_one_chunk_per_chunk_size_items_with_the_newest_change() {
     run_test(async {
+        let b501_index = own("b501_index");
         let app = shared_app().await;
         let tenant = site(app).await;
-        item_type(app, "b501_index", serde_json::json!({ "fields": [] })).await;
-        eight_items(app, tenant, "b501_index").await;
+        item_type(app, &b501_index, serde_json::json!({ "fields": [] })).await;
+        eight_items(app, tenant, &b501_index).await;
 
         let response = on(tenant, index_xml(&app.state, 3)).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -247,10 +253,11 @@ fn the_index_lists_one_chunk_per_chunk_size_items_with_the_newest_change() {
 #[test]
 fn the_chunks_together_list_each_item_once_newest_change_first() {
     run_test(async {
+        let b501_once = own("b501_once");
         let app = shared_app().await;
         let tenant = site(app).await;
-        item_type(app, "b501_once", serde_json::json!({ "fields": [] })).await;
-        let ids = eight_items(app, tenant, "b501_once").await;
+        item_type(app, &b501_once, serde_json::json!({ "fields": [] })).await;
+        let ids = eight_items(app, tenant, &b501_once).await;
 
         let newest_first: Vec<Uuid> = ids.iter().rev().copied().collect();
         assert_eq!(
@@ -276,11 +283,12 @@ fn the_chunks_together_list_each_item_once_newest_change_first() {
 #[test]
 fn an_item_edited_between_two_chunk_reads_is_not_listed_twice() {
     run_test(async {
+        let b501_edit = own("b501_edit");
         EXCLUSIONS.hold_shared().await;
         let app = shared_app().await;
         let tenant = site(app).await;
-        item_type(app, "b501_edit", serde_json::json!({ "fields": [] })).await;
-        let ids = eight_items(app, tenant, "b501_edit").await;
+        item_type(app, &b501_edit, serde_json::json!({ "fields": [] })).await;
+        let ids = eight_items(app, tenant, &b501_edit).await;
 
         let mut seen = chunk(app, tenant, 1, 3).await.expect("chunk 1");
         // The oldest item is edited: it is now the newest, ahead of chunk 1,
@@ -297,11 +305,12 @@ fn an_item_edited_between_two_chunk_reads_is_not_listed_twice() {
 #[test]
 fn a_chunk_never_lists_more_than_the_chunk_size() {
     run_test(async {
+        let b501_limit = own("b501_limit");
         EXCLUSIONS.hold_shared().await;
         let app = shared_app().await;
         let tenant = site(app).await;
-        item_type(app, "b501_limit", serde_json::json!({ "fields": [] })).await;
-        let ids = eight_items(app, tenant, "b501_limit").await;
+        item_type(app, &b501_limit, serde_json::json!({ "fields": [] })).await;
+        let ids = eight_items(app, tenant, &b501_limit).await;
 
         assert!(chunk(app, tenant, 2, 3).await.is_some());
         // The oldest item is moved into the range of chunk 2, which now holds
@@ -315,20 +324,22 @@ fn a_chunk_never_lists_more_than_the_chunk_size() {
 #[test]
 fn a_type_left_out_of_the_sitemap_lists_none_of_its_items() {
     run_test(async {
+        let b501_listed = own("b501_listed");
+        let b501_hidden = own("b501_hidden");
         EXCLUSIONS.hold().await;
         let app = shared_app().await;
         let tenant = site(app).await;
-        item_type(app, "b501_listed", serde_json::json!({ "fields": [] })).await;
+        item_type(app, &b501_listed, serde_json::json!({ "fields": [] })).await;
         item_type(
             app,
-            "b501_hidden",
+            &b501_hidden,
             serde_json::json!({ "fields": [], "sitemap": false }),
         )
         .await;
         let shown = item(
             app,
             tenant,
-            "b501_listed",
+            &b501_listed,
             FIRST_CHANGE,
             serde_json::json!({}),
         )
@@ -336,7 +347,7 @@ fn a_type_left_out_of_the_sitemap_lists_none_of_its_items() {
         item(
             app,
             tenant,
-            "b501_hidden",
+            &b501_hidden,
             FIRST_CHANGE + DAY,
             serde_json::json!({}),
         )
@@ -354,11 +365,12 @@ fn a_type_left_out_of_the_sitemap_lists_none_of_its_items() {
 #[test]
 fn an_item_whose_exclusion_field_is_checked_is_left_out_and_its_siblings_are_not() {
     run_test(async {
+        let b501_flag = own("b501_flag");
         let app = shared_app().await;
         let tenant = site(app).await;
         item_type(
             app,
-            "b501_flag",
+            &b501_flag,
             serde_json::json!({
                 "sitemap_exclude_field": "hide",
                 "fields": [{
@@ -371,7 +383,7 @@ fn an_item_whose_exclusion_field_is_checked_is_left_out_and_its_siblings_are_not
         let hidden = item(
             app,
             tenant,
-            "b501_flag",
+            &b501_flag,
             FIRST_CHANGE,
             serde_json::json!({ "hide": true }),
         )
@@ -379,7 +391,7 @@ fn an_item_whose_exclusion_field_is_checked_is_left_out_and_its_siblings_are_not
         let unchecked = item(
             app,
             tenant,
-            "b501_flag",
+            &b501_flag,
             FIRST_CHANGE + DAY,
             serde_json::json!({ "hide": false }),
         )
@@ -387,7 +399,7 @@ fn an_item_whose_exclusion_field_is_checked_is_left_out_and_its_siblings_are_not
         let unset = item(
             app,
             tenant,
-            "b501_flag",
+            &b501_flag,
             FIRST_CHANGE + 2 * DAY,
             serde_json::json!({}),
         )
@@ -396,7 +408,7 @@ fn an_item_whose_exclusion_field_is_checked_is_left_out_and_its_siblings_are_not
         let empty = item(
             app,
             tenant,
-            "b501_flag",
+            &b501_flag,
             FIRST_CHANGE + 3 * DAY,
             serde_json::json!({ "hide": "" }),
         )
@@ -406,7 +418,7 @@ fn an_item_whose_exclusion_field_is_checked_is_left_out_and_its_siblings_are_not
         let wrapped = item(
             app,
             tenant,
-            "b501_flag",
+            &b501_flag,
             FIRST_CHANGE + 4 * DAY,
             serde_json::json!({ "hide": { "value": true } }),
         )
@@ -615,15 +627,16 @@ async fn stored_settings(app: &TestApp, name: &str) -> serde_json::Value {
 #[test]
 fn the_content_type_form_saves_both_sitemap_settings() {
     run_test(async {
+        let b501_form_saved = own("b501_form_saved");
         EXCLUSIONS.hold().await;
         let app = shared_app().await;
-        form_type(app, "b501_form_saved").await;
+        form_type(app, &b501_form_saved).await;
 
         // `sitemap` is left unchecked, which a browser sends as nothing.
-        let response = post_type_form(app, "b501_form_saved", "&sitemap_exclude_field=hide").await;
+        let response = post_type_form(app, &b501_form_saved, "&sitemap_exclude_field=hide").await;
         assert!(response.status().is_redirection(), "{}", response.status());
 
-        let settings = stored_settings(app, "b501_form_saved").await;
+        let settings = stored_settings(app, &b501_form_saved).await;
         assert_eq!(settings["sitemap"], false, "{settings}");
         assert_eq!(settings["sitemap_exclude_field"], "hide", "{settings}");
     });
@@ -632,12 +645,13 @@ fn the_content_type_form_saves_both_sitemap_settings() {
 #[test]
 fn the_content_type_form_refuses_a_field_that_is_not_a_checkbox() {
     run_test(async {
+        let b501_form_refused = own("b501_form_refused");
         let app = shared_app().await;
-        form_type(app, "b501_form_refused").await;
+        form_type(app, &b501_form_refused).await;
 
         let response = post_type_form(
             app,
-            "b501_form_refused",
+            &b501_form_refused,
             "&sitemap=1&sitemap_exclude_field=note",
         )
         .await;
@@ -648,7 +662,7 @@ fn the_content_type_form_refuses_a_field_that_is_not_a_checkbox() {
                 || html.contains("Choose one of this content type's checkbox fields."),
             "the inline error is missing: {html}"
         );
-        let settings = stored_settings(app, "b501_form_refused").await;
+        let settings = stored_settings(app, &b501_form_refused).await;
         assert!(
             settings.get("sitemap_exclude_field").is_none(),
             "{settings}"
@@ -659,11 +673,12 @@ fn the_content_type_form_refuses_a_field_that_is_not_a_checkbox() {
 #[test]
 fn an_item_written_while_the_boundary_list_is_cached_is_listed_at_once() {
     run_test(async {
+        let b501_rebuild = own("b501_rebuild");
         EXCLUSIONS.hold_shared().await;
         let app = shared_app().await;
         let tenant = site(app).await;
-        item_type(app, "b501_rebuild", serde_json::json!({ "fields": [] })).await;
-        let mut ids = eight_items(app, tenant, "b501_rebuild").await;
+        item_type(app, &b501_rebuild, serde_json::json!({ "fields": [] })).await;
+        let mut ids = eight_items(app, tenant, &b501_rebuild).await;
         chunk(app, tenant, 1, 3)
             .await
             .expect("builds the boundary list");
@@ -674,7 +689,7 @@ fn an_item_written_while_the_boundary_list_is_cached_is_listed_at_once() {
         let newest = item(
             app,
             tenant,
-            "b501_rebuild",
+            &b501_rebuild,
             FIRST_CHANGE + 9 * DAY,
             serde_json::json!({}),
         )
@@ -693,19 +708,20 @@ fn an_item_written_while_the_boundary_list_is_cached_is_listed_at_once() {
 #[test]
 fn a_site_with_nothing_to_list_keeps_its_empty_list_instead_of_walking_again() {
     run_test(async {
+        let b501_nothing = own("b501_nothing");
         EXCLUSIONS.hold().await;
         let app = shared_app().await;
         let tenant = site(app).await;
         item_type(
             app,
-            "b501_nothing",
+            &b501_nothing,
             serde_json::json!({ "fields": [], "sitemap": false }),
         )
         .await;
         item(
             app,
             tenant,
-            "b501_nothing",
+            &b501_nothing,
             FIRST_CHANGE,
             serde_json::json!({}),
         )
