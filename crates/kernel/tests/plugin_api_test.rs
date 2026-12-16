@@ -1414,6 +1414,50 @@ fn a_multipart_post_hands_the_plugin_a_stored_files_id_and_metadata() {
     });
 }
 
+/// A repeated non file field reaches the plugin as every value in arrival
+/// order, next to the file; a single field stays a string, and a `[]` name is
+/// an array even once.
+#[test]
+fn a_multipart_post_hands_the_plugin_every_value_of_a_repeated_field() {
+    common::run_test(async {
+        let app = app();
+        let cookies = app
+            .create_and_login_admin(
+                "b344upload1",
+                "correct-horse-battery-staple",
+                "b344u1@test.local",
+            )
+            .await;
+        let token = csrf_token(app, &cookies).await;
+
+        let png = small_png();
+        let (status, body) = post_upload(
+            app,
+            &cookies,
+            "/tpa/upload/echo",
+            &token,
+            "logo.png",
+            "image/png",
+            &png,
+            &[
+                ("tag", "a"),
+                ("tag", "b"),
+                ("title", "x"),
+                ("tag", "c"),
+                ("opts[]", "only"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["filename"], "logo.png", "{body}");
+        assert_eq!(body["fields"]["tag"], serde_json::json!(["a", "b", "c"]));
+        assert_eq!(body["fields"]["title"], "x", "{body}");
+        assert_eq!(body["fields"]["opts[]"], serde_json::json!(["only"]));
+
+        disable_plugin(app).await;
+    });
+}
+
 /// **The promote half.** The plugin attaches the file id to a `conference`
 /// item's `field_logo` through `host::save_item`; the kernel's existing
 /// item-write path promotes it out of `Temporary`, exactly as it would for a

@@ -1812,10 +1812,11 @@ fn is_multipart_content_type(headers: &HeaderMap) -> bool {
 /// authorization decision is made from them.
 #[derive(Default)]
 struct RawMultipart {
-    /// Every non-file field, last value wins on a repeated name — the same
-    /// rule [`ApiRequest::query`] and [`ApiRequest::params`] already apply to
-    /// the request context.
-    fields: HashMap<String, String>,
+    /// Every non-file field, each name with all of its values in arrival
+    /// order, names in the order they first arrived. [`multipart_fields_json`]
+    /// turns it into the body the plugin receives: a name sent once is a JSON
+    /// string, a name sent more than once, or ending in `[]`, is an array.
+    fields: Vec<(String, Vec<String>)>,
     /// Every value a field named [`crate::routes::helpers::CSRF_FORM_FIELD`]
     /// carried, in arrival order. More than one is a forged or malformed body,
     /// not a coin flip — resolved the same way the url-encoded body's
@@ -1920,10 +1921,36 @@ async fn read_raw_multipart(
             if name == crate::routes::helpers::CSRF_FORM_FIELD {
                 raw.token_values.push(value.clone());
             }
-            raw.fields.insert(name, value);
+            match raw.fields.iter_mut().find(|(known, _)| *known == name) {
+                Some((_, values)) => values.push(value),
+                None => raw.fields.push((name, vec![value])),
+            }
         }
     }
     Ok(raw)
+}
+
+/// Encode the non-file multipart fields as the JSON object a plugin receives.
+///
+/// A name sent once is a string, as it always was; a name sent more than once
+/// is an array of strings in arrival order; a name ending in `[]` (the HTML
+/// convention for a multi value control) is always an array, even for one
+/// value, so a checkbox group does not change type with how many boxes are
+/// ticked. The CSRF field is left out.
+fn multipart_fields_json(fields: Vec<(String, Vec<String>)>) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    for (name, mut values) in fields {
+        if name == crate::routes::helpers::CSRF_FORM_FIELD {
+            continue;
+        }
+        let value = if values.len() == 1 && !name.ends_with("[]") {
+            serde_json::Value::String(values.remove(0))
+        } else {
+            serde_json::Value::Array(values.into_iter().map(serde_json::Value::String).collect())
+        };
+        object.insert(name, value);
+    }
+    serde_json::Value::Object(object)
 }
 
 /// Parse a multipart plugin-served request: check CSRF against whatever
@@ -2000,8 +2027,7 @@ async fn read_multipart_fields(
         }
     }
 
-    let mut fields = raw.fields;
-    fields.remove(crate::routes::helpers::CSRF_FORM_FIELD);
+    let fields = multipart_fields_json(raw.fields);
     let Ok(body) = serde_json::to_string(&fields) else {
         return Err(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2322,6 +2348,21 @@ fn error_response(status: StatusCode, message: &str) -> Response {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_multipart_names_become_arrays_and_single_names_stay_strings() {
+        let fields = vec![
+            ("tag".to_string(), vec!["a".into(), "b".into(), "c".into()]),
+            ("title".to_string(), vec!["x".into()]),
+            ("opts[]".to_string(), vec!["one".into()]),
+            ("_token".to_string(), vec!["t".into()]),
+        ];
+        let json = multipart_fields_json(fields);
+        assert_eq!(json["tag"], serde_json::json!(["a", "b", "c"]));
+        assert_eq!(json["title"], serde_json::json!("x"));
+        assert_eq!(json["opts[]"], serde_json::json!(["one"]));
+        assert!(json.get("_token").is_none());
+    }
 
     #[test]
     fn a_plugin_form_gets_the_kernels_parts_filled_in() {

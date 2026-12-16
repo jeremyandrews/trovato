@@ -363,12 +363,16 @@ fn echo_upload(request: &ApiRequest) -> ApiResponse {
     let Some(upload) = request.files.first() else {
         return ApiResponse::error(400, "no file uploaded");
     };
+    // The non-file fields as the kernel handed them over, so a test can prove
+    // every value of a repeated name arrived.
+    let fields: serde_json::Value = request.json().unwrap_or(serde_json::Value::Null);
     ApiResponse::json(&serde_json::json!({
         "field": upload.field,
         "file_id": upload.id,
         "filename": upload.filename,
         "mime_type": upload.mime_type,
         "size": upload.size,
+        "fields": fields,
     }))
     .unwrap_or_else(|_| ApiResponse::error(500, "serialize failed"))
 }
