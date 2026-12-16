@@ -92,12 +92,7 @@
     {% if stage_preview is defined and stage_preview %}
     <div class="stage-preview" role="region" aria-label="{{ t(s='Stage preview') }}">
         <p class="stage-preview__text">{{ t(s="You are previewing {stage}. Visitors see Live.", stage=stage_preview.label) }}</p>
-        <form class="stage-preview__switch" method="post" action="{{ stage_preview.action }}">
-            <input type="hidden" name="_token" value="{{ stage_preview.token }}">
-            <input type="hidden" name="destination" value="{{ stage_preview.destination }}">
-            <input type="hidden" name="stage_id" value="{{ stage_preview.live_id }}">
-            <button type="submit" class="stage-preview__button">{{ t(s="Switch to Live") }}</button>
-        </form>
+        {{ stage_preview.form | safe }} {# SAFE: drawn by the form renderer from a kernel-built Form (routes::stage_ui::preview_banner); every value is escaped by the form templates #}
         {% if stage_preview.review_href %}<a class="stage-preview__review" href="{{ stage_preview.review_href }}">{{ t(s="Review and publish") }}</a>{% endif %}
     </div>
     {% endif %}

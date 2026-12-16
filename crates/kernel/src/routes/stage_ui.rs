@@ -20,6 +20,16 @@ use crate::tap::UserContext;
 /// Where the stage switch form posts (`routes::admin::select_stage`).
 pub const SWITCH_ACTION: &str = "/admin/stage/select";
 
+/// The hidden field both switch forms return to the page through: named for
+/// the stage switch, so its id never meets another form's `destination`.
+pub const RETURN_FIELD: &str = "stage_return";
+
+/// The id of the stage indicator's switch form.
+pub const SWITCH_FORM_ID: &str = "stage_switch_form";
+
+/// The id of the preview banner's "Switch to Live" form.
+pub const PREVIEW_FORM_ID: &str = "stage_preview_form";
+
 /// One stage the switcher offers.
 #[derive(Debug, Clone, Serialize)]
 pub struct StageOption {
@@ -47,14 +57,11 @@ pub struct ReviewLink {
 pub struct StageIndicator {
     /// The stage the session works in; `None` on Live.
     pub current: Option<StageOption>,
-    /// Every stage, Live first, for the switcher's select.
+    /// Every stage, Live first, as the switcher's select offers them.
     pub stages: Vec<StageOption>,
-    /// The switch form's CSRF token.
-    pub token: String,
-    /// Where the switch returns to: the page it was posted from.
-    pub destination: String,
-    /// Where the form posts.
-    pub action: &'static str,
+    /// The switch form, drawn by the form renderer: the select, the page
+    /// to return to and Switch.
+    pub form: String,
     /// The current stage's review, for a holder of `publish stages`.
     pub review: Option<ReviewLink>,
 }
@@ -64,14 +71,8 @@ pub struct StageIndicator {
 pub struct PreviewBanner {
     /// The stage's label.
     pub label: String,
-    /// Live's id, what "Switch to Live" posts.
-    pub live_id: Uuid,
-    /// The switch form's CSRF token.
-    pub token: String,
-    /// Where the switch returns to.
-    pub destination: String,
-    /// Where the form posts.
-    pub action: &'static str,
+    /// The "Switch to Live" form, drawn by the form renderer.
+    pub form: String,
     /// The stage's review page, for a holder of `publish stages`.
     pub review_href: Option<String>,
 }
@@ -108,6 +109,7 @@ pub async fn admin_indicator(
     viewer: &UserContext,
     session: &Session,
     path: &str,
+    shell: &super::admin_nav::AdminShell,
 ) -> Option<StageIndicator> {
     if !viewer.authenticated || !viewer.can(USE_STAGES) {
         return None;
@@ -155,18 +157,67 @@ pub async fn admin_indicator(
         }
         _ => None,
     };
+    let destination = if path.is_empty() { "/admin" } else { path };
+    let form = crate::form::Form::new(SWITCH_FORM_ID)
+        .action(SWITCH_ACTION)
+        .attribute("class", "admin-stage__switch")
+        .element(
+            RETURN_FIELD,
+            crate::form::FormElement::hidden().default_value(destination),
+        )
+        .element("stage_id", {
+            let mut select = crate::form::FormElement::select(
+                options
+                    .iter()
+                    .map(|o| (o.id.to_string(), o.label.clone()))
+                    .collect(),
+            )
+            .data_options()
+            .title("Work in")
+            .default_value(current_id.to_string())
+            .weight(1);
+            // Every option is a real choice: no empty placeholder.
+            select.required = true;
+            select
+        })
+        .element(
+            "stage_switch",
+            crate::form::FormElement::submit("Switch")
+                .attribute("class", "button--secondary button--small")
+                .weight(2),
+        );
+    let form = render_unsaved(state, session, form, Some(shell)).await?;
     Some(StageIndicator {
         current,
         stages: options,
-        token: crate::form::csrf::generate_csrf_token(session).await,
-        destination: if path.is_empty() {
-            "/admin".to_string()
-        } else {
-            path.to_string()
-        },
-        action: SWITCH_ACTION,
+        form,
         review,
     })
+}
+
+/// `form` drawn by the one form renderer with a CSRF token of its own and no
+/// saved form state, as the Log out form is (`admin_form::render_logout`):
+/// the switch handler checks only the token, so a page view writes nothing.
+/// On an admin page, in the admin language of `shell`.
+async fn render_unsaved(
+    state: &AppState,
+    session: &Session,
+    form: crate::form::Form,
+    shell: Option<&super::admin_nav::AdminShell>,
+) -> Option<String> {
+    let token = crate::form::csrf::generate_csrf_token(session).await;
+    let render = || super::admin_form::render_logout(state, form, token);
+    let rendered = match shell {
+        Some(shell) => shell.scope(render),
+        None => render(),
+    };
+    match rendered {
+        Ok(html) => Some(html),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to render the stage switch form");
+            None
+        }
+    }
 }
 
 /// The preview banner for a front end page at `path`, when `viewer` is
@@ -189,16 +240,28 @@ pub async fn preview_banner(
             return None;
         }
     };
+    let destination = if path.starts_with('/') { path } else { "/" };
+    let form = crate::form::Form::new(PREVIEW_FORM_ID)
+        .action(SWITCH_ACTION)
+        .attribute("class", "stage-preview__switch")
+        .element(
+            RETURN_FIELD,
+            crate::form::FormElement::hidden().default_value(destination),
+        )
+        .element(
+            "stage_id",
+            crate::form::FormElement::hidden().default_value(LIVE_STAGE_ID.to_string()),
+        )
+        .element(
+            "stage_preview_switch",
+            crate::form::FormElement::submit("Switch to Live")
+                .attribute("class", "stage-preview__button")
+                .weight(1),
+        );
+    let form = render_unsaved(state, session, form, None).await?;
     Some(PreviewBanner {
         label: stage.label,
-        live_id: LIVE_STAGE_ID,
-        token: crate::form::csrf::generate_csrf_token(session).await,
-        destination: if path.starts_with('/') {
-            path.to_string()
-        } else {
-            "/".to_string()
-        },
-        action: SWITCH_ACTION,
+        form,
         review_href: viewer.can(PUBLISH_STAGES).then(|| review_href(stage.id)),
     })
 }

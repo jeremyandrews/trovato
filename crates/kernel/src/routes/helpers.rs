@@ -717,7 +717,7 @@ pub async fn render_admin_template(
     // `use stages`: once per page.
     if let Some(session) = super::flash::request_session()
         && let Some(indicator) =
-            super::stage_ui::admin_indicator(state, viewer, &session, &path).await
+            super::stage_ui::admin_indicator(state, viewer, &session, &path, &shell).await
     {
         context.insert("admin_stage", &indicator);
     }

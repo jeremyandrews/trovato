@@ -1847,11 +1847,14 @@ main.error-fallback {
     font-weight: 600;
 }
 
-.stage-preview__switch {
+.stage-preview__switch,
+.stage-preview__switch .form-actions {
     margin: 0;
+    padding: 0;
+    border: 0;
 }
 
-.stage-preview__button {
+.stage-preview__switch button {
     min-block-size: 1.5rem;
     padding: 0.25rem 0.75rem;
     font: inherit;
@@ -1860,4 +1863,5 @@ main.error-fallback {
 
 .stage-preview__review {
     color: inherit;
+    text-decoration: underline;
 }

@@ -5,7 +5,7 @@
 
 ["admin_comments.admin.cold"]
 queries = 58
-cache_gets = 59
+cache_gets = 60
 cache_misses = 50
 cache_sets = 0
 plugin_calls = 0
@@ -67,7 +67,7 @@ sql = "select * from users where id = any($?)"
 
 ["admin_comments.admin.warm"]
 queries = 13
-cache_gets = 59
+cache_gets = 60
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -105,7 +105,7 @@ sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_content.admin.cold"]
 queries = 18
-cache_gets = 17
+cache_gets = 18
 cache_misses = 10
 cache_sets = 0
 plugin_calls = 0
@@ -171,7 +171,7 @@ sql = "with g as (select distinct item_group_id from item where id = any($?)), m
 
 ["admin_content.admin.warm"]
 queries = 13
-cache_gets = 17
+cache_gets = 18
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -217,7 +217,7 @@ sql = "with g as (select distinct item_group_id from item where id = any($?)), m
 
 ["admin_content_landing.admin.cold"]
 queries = 10
-cache_gets = 5
+cache_gets = 6
 cache_misses = 3
 cache_sets = 0
 plugin_calls = 0
@@ -267,7 +267,7 @@ sql = "select * from users where id = $?"
 
 ["admin_content_landing.admin.warm"]
 queries = 6
-cache_gets = 5
+cache_gets = 6
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -301,7 +301,7 @@ sql = "select key, value from site_config where tenant_id = $? and key in (?)"
 
 ["admin_dashboard.admin.cold"]
 queries = 22
-cache_gets = 7
+cache_gets = 8
 cache_misses = 4
 cache_sets = 0
 plugin_calls = 0
@@ -383,7 +383,7 @@ sql = "select count(*) from users where status = ?"
 
 ["admin_dashboard.admin.warm"]
 queries = 18
-cache_gets = 7
+cache_gets = 8
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -453,7 +453,7 @@ sql = "select count(*) from users where status = ?"
 
 ["admin_files.admin.cold"]
 queries = 13
-cache_gets = 12
+cache_gets = 13
 cache_misses = 7
 cache_sets = 0
 plugin_calls = 0
@@ -507,7 +507,7 @@ sql = "select * from users where id = any($?)"
 
 ["admin_files.admin.warm"]
 queries = 8
-cache_gets = 12
+cache_gets = 13
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -545,7 +545,7 @@ sql = "select * from users where id = $?"
 
 ["admin_people.admin.cold"]
 queries = 14
-cache_gets = 8
+cache_gets = 9
 cache_misses = 3
 cache_sets = 0
 plugin_calls = 0
@@ -603,7 +603,7 @@ sql = "select * from users where ?=? order by lower(name) collate trovato_natura
 
 ["admin_people.admin.warm"]
 queries = 10
-cache_gets = 8
+cache_gets = 9
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -649,7 +649,7 @@ sql = "select * from users where ?=? order by lower(name) collate trovato_natura
 
 ["admin_people_landing.admin.cold"]
 queries = 9
-cache_gets = 5
+cache_gets = 6
 cache_misses = 3
 cache_sets = 0
 plugin_calls = 0
@@ -695,7 +695,7 @@ sql = "select count(*) from users where status = ?"
 
 ["admin_people_landing.admin.warm"]
 queries = 5
-cache_gets = 5
+cache_gets = 6
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -725,7 +725,7 @@ sql = "select count(*) from users where status = ?"
 
 ["admin_reports_landing.admin.cold"]
 queries = 9
-cache_gets = 5
+cache_gets = 6
 cache_misses = 3
 cache_sets = 0
 plugin_calls = 0
@@ -771,7 +771,7 @@ sql = "select * from users where id = $?"
 
 ["admin_reports_landing.admin.warm"]
 queries = 5
-cache_gets = 5
+cache_gets = 6
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0

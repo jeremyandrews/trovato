@@ -869,23 +869,35 @@
         margin: 0;
     }
 
-    .admin-stage__switch {
+    /* The switch form is drawn by the form renderer: its select and its
+       button sit in their own wrappers, laid out here in one row. */
+    .admin-stage__switch,
+    .admin-stage__switch .form-item,
+    .admin-stage__switch .form-actions {
         display: flex;
-        flex-wrap: nowrap;
+        flex-wrap: wrap;
         align-items: center;
         gap: var(--space-2);
+        min-inline-size: 0;
+        max-inline-size: 100%;
+    }
+
+    /* The label stays beside its select; the select gives way first. */
+    .admin-stage__switch .form-item {
+        flex-wrap: nowrap;
+    }
+
+    .admin-stage__switch .form-item__label {
+        margin: 0;
+        font-weight: 600;
     }
 
     .admin-stage__switch select {
         inline-size: auto;
-        max-inline-size: 20rem;
+        min-inline-size: 0;
+        max-inline-size: min(20rem, 100%);
         min-block-size: var(--target);
         margin: 0;
-    }
-
-    .admin-stage__label {
-        margin: 0;
-        font-weight: 600;
     }
 
     .admin-stage__review {
@@ -2926,3 +2938,18 @@
 .batch-progress__cancel {
     margin-top: 0.75rem;
 }
+
+/* The stage indicator's switch form (B431) is drawn by the form renderer,
+   whose field and action wrappers take their spacing from forms.css. That
+   sheet is unlayered, so it outranks every layer above: the switch's row
+   spacing is set here, unlayered as well. */
+.admin-stage__switch .form-item,
+.admin-stage__switch .form-actions {
+    margin: 0;
+}
+
+.admin-stage__switch .form-item__label {
+    margin: 0;
+    white-space: nowrap;
+}
+

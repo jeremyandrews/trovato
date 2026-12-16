@@ -84,15 +84,7 @@
 {% if admin_stage %}
 <section class="admin-stage{% if admin_stage.current %} admin-stage--staged{% endif %}" aria-labelledby="admin-stage-status">
     <p class="admin-stage__status" id="admin-stage-status">{% if admin_stage.current %}{{ t(s="Editing in:") }} <strong>{{ admin_stage.current.label }}</strong>{% else %}{{ t(s="Editing Live") }}{% endif %}</p>
-    <form id="stage_switch_form" class="admin-stage__switch" method="post" action="{{ admin_stage.action }}">
-        <input type="hidden" name="_token" value="{{ admin_stage.token }}">
-        <input type="hidden" name="destination" value="{{ admin_stage.destination }}">
-        <label class="admin-stage__label" for="admin-stage-select">{{ t(s="Work in") }}</label>
-        <select id="admin-stage-select" name="stage_id">
-            {% for stage in admin_stage.stages %}<option value="{{ stage.id }}"{% if stage.selected %} selected{% endif %}>{{ stage.label }}</option>{% endfor %}
-        </select>
-        <button type="submit" class="button button--secondary button--small">{{ t(s="Switch") }}</button>
-    </form>
+    {{ admin_stage.form | safe }} {# SAFE: drawn by the form renderer from a kernel-built Form (routes::stage_ui::admin_indicator); every value is escaped by the form templates #}
     {% if admin_stage.review %}<a class="admin-stage__review" href="{{ admin_stage.review.href }}">{{ t(s="Review and publish") }} ({{ t(s="{count} change", plural="{count} changes", count=admin_stage.review.changes) }}, {{ t(s="{count} needs a decision", plural="{count} need a decision", count=admin_stage.review.decisions) }})</a>{% endif %}
 </section>
 {% endif %}

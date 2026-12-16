@@ -57,7 +57,7 @@ async function signIn(page) {
 
 /** Switch stage with the indicator's own form, as a person does. */
 async function switchTo(page, label) {
-  await page.selectOption('#admin-stage-select', { label });
+  await page.selectOption('#stage_switch_form select[name=stage_id]', { label });
   await Promise.all([
     page.waitForLoadState('load'),
     page.locator('#stage_switch_form').getByRole('button', { name: 'Switch' }).click(),
@@ -93,10 +93,10 @@ async function main() {
   // browser, not the page, and is in no screenshot, so it is opened as a
   // list box for the picture.
   await page.evaluate(() => {
-    const select = document.querySelector('#admin-stage-select');
+    const select = document.querySelector('#stage_switch_form select[name=stage_id]');
     select.size = select.options.length;
   });
-  await page.locator('#admin-stage-select').focus();
+  await page.locator('#stage_switch_form select[name=stage_id]').focus();
   await page.screenshot({ path: `${OUT}03-switcher-open.png`, fullPage: true });
   console.log('wrote 03-switcher-open.png');
 

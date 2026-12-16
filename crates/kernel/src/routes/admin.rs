@@ -127,7 +127,7 @@ async fn store_session_stage(
 /// preview banner's "Switch to Live": a plain form post, so it works without
 /// JavaScript. CSRF (the form's `_token`) first, then `use stages`, then the
 /// switch [`switch_stage`] makes. Answers with a redirect back to
-/// `destination`, a path on this site, or to `/admin` without one.
+/// its `stage_return` field, a path on this site, or to `/admin` without one.
 async fn select_stage(
     State(state): State<AppState>,
     session: Session,
@@ -145,7 +145,10 @@ async fn select_stage(
     match store_session_stage(&state, &session, posted.get("stage_id")).await {
         Ok(stored) => {
             tracing::info!(stage = ?stored, "stage switched");
-            Redirect::to(&local_destination(posted.get("destination"))).into_response()
+            Redirect::to(&local_destination(
+                posted.get(super::stage_ui::RETURN_FIELD),
+            ))
+            .into_response()
         }
         Err(e) => e.into_response(),
     }
