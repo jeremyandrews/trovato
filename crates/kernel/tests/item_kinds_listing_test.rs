@@ -574,6 +574,7 @@ fn the_model_listings_return_content_only_and_their_counts_match() {
                 None,
                 None,
                 false,
+                None,
                 "changed DESC",
                 50,
                 0,
