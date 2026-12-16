@@ -1,1 +1,0 @@
-After a domain move, hosts listed in `SITE_URL_ALIASES` answer a permanent redirect to the same path on `SITE_URL` (health probes, ACME challenges and the WebAuthn document excepted), and `trovato domain rewrite-links` rewrites stored links to the old origin; see `docs/operations/changing-domain.md`.

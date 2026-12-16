@@ -1,1 +1,0 @@
-On AWS the `dkim_records` output names SES's regional DKIM zone (`<token>.dkim.<region>.amazonses.com`), where the keys of an identity in eu-south-1 are published; the global name it gave left a domain's DKIM pending.
