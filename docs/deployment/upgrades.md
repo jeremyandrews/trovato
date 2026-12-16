@@ -5,9 +5,11 @@ migration follows (expand, then contract) is in
 [UPGRADING.md](../../UPGRADING.md#upgrading-with-no-downtime-and-rolling-back);
 the design is [docs/design/upgrades-and-probes.md](../design/upgrades-and-probes.md).
 
-Read the new release's `UPGRADING.md` entry first. If it names a migration as
-**incompatible**, that release needs planned downtime and cannot be rolled back
-by image. Stop every server, run `trovato migrate`, then start the new release.
+Read the new release's `UPGRADING.md` entry first. Before 1.0.0, if it names a
+migration as **incompatible**, that release needs planned downtime and cannot
+be rolled back by image: stop every server, run `trovato migrate`, then start
+the new release. From 1.0.0 on there is no such release and no downtime path;
+see [no downtime from 1.0.0](#from-100-every-change-is-staged).
 
 ## On one server: nothing changes
 
@@ -44,7 +46,7 @@ a migration Job, the Deployment (`MIGRATE_ON_START=false`, liveness on
 
    ```sh
    sed -e 's/0.107.0/0.107.1/g' -e 's/name: trovato-migrate-/name: trovato-dry-run-/' \
-       -e 's/"migrate", "--lock-timeout", "10"/"migrate", "--dry-run"/' \
+       -e 's/"migrate"\]/"migrate", "--dry-run"]/' \
        deploy/kubernetes/migrate-job.yaml | kubectl apply -f -
    kubectl wait --for=condition=complete --timeout=5m job/trovato-dry-run-0.107.1
    kubectl logs job/trovato-dry-run-0.107.1
@@ -64,8 +66,11 @@ a migration Job, the Deployment (`MIGRATE_ON_START=false`, liveness on
    migration): if it fails it leaves an INVALID index, and every retry fails
    with "already exists" until you run `DROP INDEX CONCURRENTLY <name>;`
    (the name is in the error); then rerun the Job.
-   A `lock_timeout` failure means a long query held the table; the Job retries
-   by itself (`backoffLimit: 3`).
+   A statement that cannot get its table lock within one second is cancelled
+   and tried again, up to 20 times, so no query on that table waits more than
+   about a second behind it. If a long query still holds the table after the
+   last try, the Job fails naming the table and the query; the Job then runs
+   again by itself (`backoffLimit: 3`).
 
 4. Roll out the new image:
 
@@ -132,3 +137,23 @@ curl -s -H "Authorization: Bearer $HEALTH_TOKEN" https://example.com/health
 Keep `terminationGracePeriodSeconds` above `preStop` + `SHUTDOWN_DRAIN_SECS` +
 `SHUTDOWN_TIMEOUT_SECS` (one budget for in-flight requests, background work and
 closing the pool) plus a few seconds.
+
+## From 1.0.0: every change is staged
+
+A migration from 1.0.0 on never needs the servers stopped, and the migration
+rule (`crates/kernel/src/migration_rule.rs`) refuses a kernel or plugin
+migration file named `_incompatible_`, with or without a contract marker.
+There is no downtime path. A change that would break the previous release is
+split across releases:
+
+1. Release N adds the new column, table or index, and writes to both shapes.
+2. Release N+1 switches reads to the new shape.
+3. A release later drops the old one, once nothing reads it and a rollback to a
+   release that still did is no longer wanted.
+
+A column that holds sensitive data is scrubbed (set to `NULL` in a batched job)
+in the release that stops reading it, not left until the release that drops it.
+
+While a migration runs, a statement waits at most one second for a table lock
+and is tried again, so a long query cannot hold up the other queries on its
+table (see [Upgrade](#upgrade), step 3).

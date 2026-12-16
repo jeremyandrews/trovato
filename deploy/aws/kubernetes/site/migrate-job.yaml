@@ -32,7 +32,7 @@ spec:
         # minutes per release (deploy/aws/.trivyignore.yaml).
         - name: migrate
           image: ${IMAGE}
-          command: ["./trovato", "migrate", "--lock-timeout", "10"]
+          command: ["./trovato", "migrate"]
           envFrom:
             - secretRef:
                 name: trovato-migrate

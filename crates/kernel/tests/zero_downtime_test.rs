@@ -856,7 +856,12 @@ async fn lock_timeout_applies_to_the_migrations() {
     let started = Instant::now();
     let (ok, _, stderr) = tokio::time::timeout(
         Duration::from_secs(30),
-        migrate(&this_bin(), &url, &["--lock-timeout", "1"], None),
+        migrate(
+            &this_bin(),
+            &url,
+            &["--lock-timeout", "1", "--lock-attempts", "1"],
+            None,
+        ),
     )
     .await
     .expect("--lock-timeout 1 must not wait for the blocker");

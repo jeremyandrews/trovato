@@ -21,8 +21,9 @@
 //! ```
 //!
 //! A file named `<version>_incompatible_<desc>.sql` declares that it breaks the
-//! previous release. It is not checked; older binaries refuse to become ready
-//! on a schema holding it, and its release needs planned downtime.
+//! previous release. Below 1.0.0 it is not checked; older binaries refuse to
+//! become ready on a schema holding it, and its release needs planned downtime.
+//! From 1.0.0 on [`check_file`] refuses the name, and no marker waives that.
 //!
 //! A table the file creates is exempt from the checks on existing tables, and
 //! `CREATE TABLE IF NOT EXISTS` counts as creating it, so a file must not use
@@ -61,17 +62,27 @@ pub fn is_incompatible_description(description: &str) -> bool {
     description.starts_with("incompatible ")
 }
 
-/// Check a migration file by name and content.
+/// Check one migration file by name and content.
+///
+/// A file named incompatible is not checked below 1.0.0. From 1.0.0 on it is
+/// refused outright, with or without a marker: no release may need downtime.
 pub fn check_file(
     file_name: &str,
     sql: &str,
     workspace_version: &str,
     source: Source,
 ) -> Result<(), Vec<Violation>> {
-    if is_incompatible_name(file_name) {
-        return Ok(());
+    if !is_incompatible_name(file_name) {
+        return check(sql, workspace_version, source);
     }
-    check(sql, workspace_version, source)
+    match parse_version(workspace_version) {
+        Some((major, _, _)) if major >= 1 => Err(vec![Violation {
+            statement: file_name.to_string(),
+            reason: "an incompatible migration needs downtime, which a release from 1.0.0 on \
+                     may not; stage the change across releases instead",
+        }]),
+        _ => Ok(()),
+    }
 }
 
 /// Where a migration runs, which decides what it may do.

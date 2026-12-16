@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use rand::Rng;
 use sqlx::migrate::Migrator;
 use sqlx::{Connection, PgConnection, PgPool, Row};
 use tracing::info;
@@ -39,15 +40,35 @@ const LOCK_POLL: Duration = Duration::from_millis(250);
 /// Plugins by name, with their manifest and directory.
 pub type PluginSet = HashMap<String, (PluginInfo, PathBuf)>;
 
-/// How a migration waits for a table lock and tries again.
+/// The longest a retry waits, however many attempts came before it.
+const BACKOFF_CAP: Duration = Duration::from_secs(5);
+
+/// How a migration waits for a table lock, and tries again when it times out.
+///
+/// A statement that cannot get its lock within `lock_timeout` fails and its
+/// transaction rolls back; the run then waits a random time up to the backoff
+/// (doubling each attempt, capped at [`BACKOFF_CAP`]) and tries again in a
+/// fresh transaction, up to `attempts` tries in all. While it waits for a lock,
+/// a statement queues every later query on its table, so the timeout is the
+/// longest any query can be held up.
 #[derive(Debug, Clone, Copy)]
 pub struct Policy {
-    /// Longest one statement waits for a table lock.
+    /// Longest one statement waits for a table lock; zero waits without limit.
     pub lock_timeout: Duration,
     /// Tries before the run fails.
     pub attempts: u32,
-    /// First backoff between tries.
+    /// Ceiling of the first wait between tries.
     pub backoff: Duration,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            lock_timeout: Duration::from_secs(1),
+            attempts: 20,
+            backoff: Duration::from_millis(100),
+        }
+    }
 }
 
 /// The migration lock, held on a dedicated connection.
@@ -60,6 +81,10 @@ pub struct MigrationLock {
     /// What [`set_lock_timeout`](Self::set_lock_timeout) asked for; `None`
     /// keeps the session default.
     lock_timeout: Option<Duration>,
+    /// Tries a run makes before a lock timeout fails it.
+    attempts: u32,
+    /// First ceiling of the wait between tries.
+    backoff: Duration,
 }
 
 impl MigrationLock {
@@ -100,6 +125,8 @@ impl MigrationLock {
                 return Ok(Self {
                     conn,
                     lock_timeout: None,
+                    attempts: 1,
+                    backoff: Policy::default().backoff,
                 });
             }
             tokio::time::sleep(LOCK_POLL).await;
@@ -117,9 +144,62 @@ impl MigrationLock {
         self.apply_lock_timeout(Some(timeout)).await
     }
 
-    /// Stub: only the timeout is applied.
+    /// [`set_lock_timeout`](Self::set_lock_timeout) and how often, and how
+    /// patiently, a run tries again after a statement hits it.
     pub async fn set_policy(&mut self, policy: Policy) -> Result<()> {
+        self.attempts = policy.attempts;
+        self.backoff = policy.backoff;
         self.set_lock_timeout(policy.lock_timeout).await
+    }
+
+    /// What to do with the error of `attempt` (counted from 1): return it when
+    /// the attempts are spent or it is not a lock timeout, otherwise wait out
+    /// the backoff and return, for the caller to try again.
+    ///
+    /// The failed attempt rolled back, so a retry starts from the schema as it
+    /// was and applies nothing twice.
+    pub(crate) async fn retry_after(&mut self, err: anyhow::Error, attempt: u32) -> Result<()> {
+        if !is_lock_timeout(&err) {
+            return Err(err);
+        }
+        if attempt >= self.attempts {
+            let blocker = self.blocker().await.unwrap_or_default();
+            return Err(err.context(format!(
+                "gave up after {attempt} attempt(s) at lock_timeout{blocker}"
+            )));
+        }
+        let ceiling = (self.backoff.saturating_mul(1 << (attempt - 1).min(16))).min(BACKOFF_CAP);
+        let wait = ceiling.mul_f64(rand::thread_rng().gen_range(0.0..=1.0));
+        info!(
+            attempt,
+            of = self.attempts,
+            wait_ms = wait.as_millis() as u64,
+            "a migration statement hit lock_timeout; trying again in a fresh transaction"
+        );
+        tokio::time::sleep(wait).await;
+        Ok(())
+    }
+
+    /// The table held longest by another open transaction, and its last query,
+    /// as ", blocked on <table> by <query>"; Postgres does not say which
+    /// statement of a file it cancelled, so this is the likeliest culprit.
+    async fn blocker(&mut self) -> Result<String> {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT c.relname::text, a.query \
+             FROM pg_locks l \
+             JOIN pg_class c ON c.oid = l.relation AND c.relkind IN ('r', 'p') \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+              AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+             JOIN pg_stat_activity a ON a.pid = l.pid \
+             WHERE l.locktype = 'relation' AND l.granted AND l.pid <> pg_backend_pid() \
+               AND a.datname = current_database() \
+             ORDER BY a.xact_start NULLS LAST LIMIT 1",
+        )
+        .fetch_optional(&mut self.conn)
+        .await?;
+        Ok(row
+            .map(|(table, query)| format!(", blocked on table {table} by: {query}"))
+            .unwrap_or_default())
     }
 
     /// Put the session's `lock_timeout` to `timeout`, or back to its default.
@@ -150,6 +230,18 @@ impl MigrationLock {
         let _ = self.conn.close().await;
         Ok(())
     }
+}
+
+/// Whether `err` is Postgres cancelling a statement on `lock_timeout`
+/// (`lock_not_available`).
+fn is_lock_timeout(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<sqlx::Error>()
+            .and_then(|e| e.as_database_error())
+            .and_then(|e| e.code())
+            .is_some_and(|code| code == "55P03")
+    })
 }
 
 /// The kernel's migrations against the database.
@@ -442,7 +534,22 @@ pub struct Applied {
 /// Refuses, changing nothing, when the schema has a problem this binary cannot
 /// fix: a dirty or edited migration, or a newer one marked incompatible.
 /// Unknown newer migrations are otherwise accepted.
+///
+/// A statement that hits `lock_timeout` is tried again as the lock's
+/// [`Policy`] says; each attempt starts from what is applied, so the count
+/// returned is the last attempt's.
 pub async fn run_kernel(lock: &mut MigrationLock, migrator: &Migrator) -> Result<usize> {
+    let mut attempt = 1;
+    loop {
+        match run_kernel_once(lock, migrator).await {
+            Ok(applied) => return Ok(applied),
+            Err(e) => lock.retry_after(e, attempt).await?,
+        }
+        attempt += 1;
+    }
+}
+
+async fn run_kernel_once(lock: &mut MigrationLock, migrator: &Migrator) -> Result<usize> {
     let report = kernel_report(lock.conn(), migrator).await?;
     if !report.problems.is_empty() {
         bail!(
@@ -474,14 +581,15 @@ pub async fn run_kernel(lock: &mut MigrationLock, migrator: &Migrator) -> Result
     // `run_direct` rather than `run`: `run` is generic over `Acquire`, which on
     // a borrowed connection makes every caller's future fail the `Send`
     // check (sqlx documents `run_direct` as the way around exactly that).
-    tolerant
+    let ran = tolerant
         .run_direct(None, lock.conn(), false)
         .await
-        .context("failed to run kernel migrations")?;
+        .context("failed to run kernel migrations");
     if clear_timeout {
         let configured = lock.lock_timeout;
         lock.apply_lock_timeout(configured).await?;
     }
+    ran?;
     for (version, description) in &report.pending {
         info!(version, description = %description, "applied kernel migration");
     }
@@ -502,9 +610,17 @@ pub async fn run_plugins(
             .map(|(name, (info, _))| (name.as_str(), info)),
     )
     .await?;
-    let results = crate::plugin::migration::run_all_pending_migrations(lock.conn(), plugins)
-        .await
-        .context("failed to run plugin migrations")?;
+    let mut attempt = 1;
+    let results = loop {
+        match crate::plugin::migration::run_all_pending_migrations(lock.conn(), plugins).await {
+            Ok(results) => break results,
+            Err(e) => {
+                lock.retry_after(e.context("failed to run plugin migrations"), attempt)
+                    .await?;
+            }
+        }
+        attempt += 1;
+    };
     for (plugin, files) in &results {
         info!(plugin = %plugin, count = files.len(), "applied plugin migrations");
     }

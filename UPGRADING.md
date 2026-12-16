@@ -320,11 +320,28 @@ file carry `-- trovato:contract <release>: <reason>`, naming a release older
 than the one being built (the checker cannot see tags; whether that release really stopped
 using the object is the reviewer's question).
 
-**When a release cannot keep the previous one working**, name the migration
-`<version>_incompatible_<description>.sql`. Older binaries refuse to start on a
-schema that holds it (with `MIGRATE_ON_START=false`, to become ready), so that
-release needs planned downtime and
-cannot be rolled back by image. Its `UPGRADING.md` entry must say so.
+**Before 1.0.0, when a release cannot keep the previous one working**, name the
+migration `<version>_incompatible_<description>.sql`. Older binaries refuse to
+start on a schema that holds it (with `MIGRATE_ON_START=false`, to become
+ready), so that release needs planned downtime and cannot be rolled back by
+image. Its `UPGRADING.md` entry must say so.
+
+**From 1.0.0 on there is no such release and no downtime path.** The rule
+refuses a kernel or plugin migration named `_incompatible_`, marker or not, and
+`deploy/aws/scripts/deploy.sh` has no way to stop the servers first. Every
+change is staged across releases: add the new shape and write both, switch
+reads to it, and drop the old shape a release later. A removed column that holds
+sensitive data is scrubbed (set to `NULL` in a batched job) in the release that
+stops reading it, rather than left until the release that drops it.
+
+**A migration never holds a table for long.** `trovato migrate` and the
+server's own start time migrations give a statement one second to get its table
+lock. A statement that cannot is cancelled, so no query on that table waits
+more than about a second behind it, and tried again in a fresh transaction, up
+to 20 times with a random, doubling backoff (100 ms, capped at 5 s). A
+migration that is out of attempts fails, naming the table and the blocking
+query, and the serving release is untouched. `--lock-timeout`,
+`--lock-attempts` and `--retry-backoff-ms` change these.
 
 ### Rolling back
 
