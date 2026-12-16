@@ -61,6 +61,19 @@ pub fn is_incompatible_description(description: &str) -> bool {
     description.starts_with("incompatible ")
 }
 
+/// Check a migration file by name and content.
+pub fn check_file(
+    file_name: &str,
+    sql: &str,
+    workspace_version: &str,
+    source: Source,
+) -> Result<(), Vec<Violation>> {
+    if is_incompatible_name(file_name) {
+        return Ok(());
+    }
+    check(sql, workspace_version, source)
+}
+
 /// Where a migration runs, which decides what it may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -641,6 +654,42 @@ mod tests {
         assert!(!is_incompatible_description("fix incompatible types"));
     }
 
+    #[test]
+    fn an_incompatible_file_is_refused_from_1_0_0_on() {
+        let marker = "-- trovato:contract 0.5.0: unread since 0.5.0\n";
+        let sql = "ALTER TABLE item DROP COLUMN legacy_flag;";
+        for (name, source) in [
+            ("20270101000001_incompatible_drop_flag.sql", Source::Kernel),
+            ("migrations/002_incompatible_drop_flag.sql", Source::Plugin),
+        ] {
+            for (version, refused) in [
+                ("0.106.0", false),
+                ("0.999.0", false),
+                ("1.0.0", true),
+                ("1.3.2", true),
+            ] {
+                for body in [sql.to_string(), format!("{marker}{sql}")] {
+                    assert_eq!(
+                        check_file(name, &body, version, source).is_err(),
+                        refused,
+                        "{name} at {version}"
+                    );
+                }
+            }
+        }
+        // Only the name makes it an escape hatch; any other file is checked.
+        assert!(check_file("20270101000001_drop_flag.sql", sql, "1.0.0", Source::Kernel).is_err());
+        assert!(
+            check_file(
+                "20270101000001_ok.sql",
+                "SELECT 1;",
+                "1.0.0",
+                Source::Kernel
+            )
+            .is_ok()
+        );
+    }
+
     /// The `moderation.workflows` variable B301's migration seeds parses to
     /// exactly [`crate::content::moderation::builtin_editorial`], so the
     /// contract this migration's marker claims (every write before and after
@@ -772,11 +821,8 @@ mod tests {
 
         let mut check_file = |path: &std::path::Path, label: String, source: Source| {
             let name = path.file_name().unwrap().to_string_lossy().to_string();
-            if is_incompatible_name(&name) {
-                return;
-            }
             let sql = std::fs::read_to_string(path).unwrap();
-            if let Err(violations) = check(&sql, version, source) {
+            if let Err(violations) = check_file(&name, &sql, version, source) {
                 for v in violations {
                     failures.push(format!("{label}: {} — {}", v.reason, v.statement));
                 }
