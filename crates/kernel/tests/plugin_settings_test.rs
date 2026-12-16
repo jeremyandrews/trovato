@@ -68,8 +68,13 @@ fn input_value(html: &str, name: &str) -> Option<String> {
 
 /// `_token` and `_form_build_id` of the settings form on `html`.
 fn csrf_pairs(html: &str) -> String {
-    let at = html
-        .find(r#"name="_token""#)
+    // The settings form is the first with a build id: the stage indicator's
+    // switch form, above it on every admin page (B431), has a token only.
+    let built = html
+        .find(r#"name="_form_build_id""#)
+        .expect("the settings form carries a build id");
+    let at = html[..built]
+        .rfind(r#"name="_token""#)
         .expect("the settings form carries a CSRF token");
     let scoped = &html[html[..at].rfind("<form").unwrap()..];
     let scoped = &scoped[..scoped.find("</form>").unwrap()];

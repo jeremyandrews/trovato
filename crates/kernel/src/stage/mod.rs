@@ -60,7 +60,9 @@ pub mod plan;
 pub mod review;
 mod screens;
 mod service;
+pub mod status;
 pub use screens::{CompareSide, EntryComparison, EntryDiscard, StageOverview};
+pub use status::{ItemStageEntry, ItemStageStatus, LiveChange, StageCounts};
 
 /// Identifies which publish phase is executing. Phases run in declaration
 /// order, which is also their `Ord` order.

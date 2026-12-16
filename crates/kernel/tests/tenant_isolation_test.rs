@@ -10737,6 +10737,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/search"),
     ("GET", "/admin/search/suggest"),
     ("GET", "/admin/stage/current"),
+    ("POST", "/admin/stage/select"),
     ("POST", "/admin/stage/switch"),
     ("GET", "/admin/structure"),
     ("GET", "/admin/structure/aliases"),

@@ -25,6 +25,8 @@ const BACKGROUND_TAPS: &[&str] = &[
     "tap_queue_info",
     // A precise timer firing (B278): background work, like a queue job.
     "tap_timer",
+    // The account export runs in a queued job (B382b).
+    "tap_user_export",
 ];
 
 /// One handler's outcome from [`TapDispatcher::dispatch_each`].
@@ -152,6 +154,15 @@ impl TapDispatcher {
         );
 
         outcomes
+    }
+
+    /// The names of the plugins that implement a tap, in dispatch order.
+    pub fn handler_plugins(&self, tap_name: &str) -> Vec<String> {
+        self.registry
+            .get_handlers(tap_name)
+            .iter()
+            .map(|h| h.plugin.info.name.clone())
+            .collect()
     }
 
     /// Dispatch a tap and expect exactly one result.

@@ -1827,3 +1827,41 @@ main.error-fallback {
     text-align: center;
     font-family: sans-serif;
 }
+
+/* The stage preview banner (B431): on every front end page while a signed in
+   editor previews a stage. The sentence says it; the colours repeat it. */
+.stage-preview {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1.25rem;
+    padding: 0.5rem 1rem;
+    background: var(--message-warn-bg);
+    border-block-end: 2px solid var(--message-warn-border);
+    color: var(--gray-900, #111);
+    font-size: 0.9375rem;
+}
+
+.stage-preview__text {
+    margin: 0;
+    font-weight: 600;
+}
+
+.stage-preview__switch,
+.stage-preview__switch .form-actions {
+    margin: 0;
+    padding: 0;
+    border: 0;
+}
+
+.stage-preview__switch button {
+    min-block-size: 1.5rem;
+    padding: 0.25rem 0.75rem;
+    font: inherit;
+    cursor: pointer;
+}
+
+.stage-preview__review {
+    color: inherit;
+    text-decoration: underline;
+}

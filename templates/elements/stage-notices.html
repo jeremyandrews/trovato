@@ -1,0 +1,21 @@
+{#- The item edit form's stage notices (B431), from
+    routes::stage_ui::edit_notices. They inform and never block: the stage's
+    review page decides what a publish keeps. A stage the viewer may not
+    know by name is "another stage". -#}
+{% if stage_notices is defined and stage_notices %}
+<div class="stage-notices">
+    {% for n in stage_notices %}
+    {%- set names = n.stages | join(sep=", ") -%}
+    {%- if n.unnamed -%}{%- if names -%}{%- set names = names ~ ", " ~ t(s="another stage") -%}{%- else -%}{%- set names = t(s="another stage") -%}{%- endif -%}{%- endif %}
+    <p class="stage-notice notice notice--warning message message--warning" role="status">
+        {%- if n.kind == "live_modified" -%}
+        {%- if n.by -%}{{ t(s="Live was edited after this change was staged ({name}, {date}). Publishing will ask whether to keep Live's edit or this one.", name=n.by, date=n.on) }}{%- else -%}{{ t(s="Live was edited after this change was staged ({date}). Publishing will ask whether to keep Live's edit or this one.", date=n.on) }}{%- endif -%}
+        {%- elif n.kind == "also_in_stage" -%}
+        {{ t(s="Also changed in {stages}.", stages=names) }}
+        {%- else -%}
+        {{ t(s="Also changed in {stages}. Publishing that stage will ask whether to keep this edit.", stages=names) }}
+        {%- endif -%}
+    </p>
+    {% endfor %}
+</div>
+{% endif %}

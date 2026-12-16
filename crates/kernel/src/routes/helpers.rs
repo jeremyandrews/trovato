@@ -486,6 +486,26 @@ pub async fn inject_site_context_for(
         }
     }
 
+    // The preview banner (B431): only for a signed-in viewer whose session
+    // works in a stage, so a Live page pays nothing for it. Rendered by
+    // base.html, the wrapper every front end page shares, in every theme
+    // that keeps it.
+    // A page that shows a stage of its own choosing (an item link naming
+    // its stage) says so in `stage_ui::PAGE_STAGE_KEY`; an admin page has
+    // the stage indicator instead.
+    let page_stage = context
+        .get(super::stage_ui::PAGE_STAGE_KEY)
+        .and_then(|v| v.as_str())
+        .map(|s| s.parse::<Uuid>().ok());
+    if viewer.authenticated
+        && !crate::theme::ThemeEngine::is_admin_path(&requested_path)
+        && let Some(banner) =
+            super::stage_ui::preview_banner(state, viewer, session, &requested_path, page_stage)
+                .await
+    {
+        context.insert("stage_preview", &banner);
+    }
+
     let mut user_roles = vec!["anonymous user".to_string()];
     if viewer.authenticated {
         user_roles.push("authenticated user".to_string());
@@ -702,6 +722,14 @@ pub async fn render_admin_template(
         context.insert("csrf_token", &token);
     }
     add_site_problems_banner(state, viewer, &mut context);
+    // Where this viewer works, and the switcher (B431), for a holder of
+    // `use stages`: once per page.
+    if let Some(session) = super::flash::request_session()
+        && let Some(indicator) =
+            super::stage_ui::admin_indicator(state, viewer, &session, &path, &shell).await
+    {
+        context.insert("admin_stage", &indicator);
+    }
     // Ensure "errors" is always available for form templates that use form::errors().
     if context.get("errors").is_none() {
         let empty: Vec<String> = Vec::new();

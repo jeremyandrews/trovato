@@ -135,6 +135,15 @@ async fn list_content(
     let query = ListQuery::from_params(&params);
     let sort = query.sort(CONTENT_SORTS, ("changed", true));
     let like = query.like();
+    let viewer = admin_user_context(&state, &user).await;
+    // "Changed in stage" (B431), for a holder of `use stages`: the items a
+    // stage creates, revises or deletes. Ignored for anyone else, as a
+    // `?stage=` is.
+    let uses_stages = viewer.can(crate::content::USE_STAGES);
+    let changed_in = params
+        .get("changed_in")
+        .and_then(|s| s.parse::<uuid::Uuid>().ok())
+        .filter(|id| uses_stages && *id != crate::models::stage::LIVE_STAGE_ID);
 
     let (items, total) = match state
         .items()
@@ -144,6 +153,7 @@ async fn list_content(
             like.as_deref(),
             language_filter,
             translations,
+            changed_in,
             &sort.order_by(),
             PER_PAGE,
             query.offset(),
@@ -163,7 +173,6 @@ async fn list_content(
     // access, and is offered Edit and Delete only where the item pages would
     // let them. The answers are `check_access`'s, so the list never shows or
     // offers more than the items themselves allow.
-    let viewer = admin_user_context(&state, &user).await;
     // In a stage the list shows the stage's version of each item it changed
     // (B441): one query for the page, none on Live. It is put over the rows
     // before access is decided, as the item page decides it, so a row is
@@ -264,6 +273,25 @@ async fn list_content(
         }
     };
 
+    // The Stage column (B431), for a holder of `use stages`: where each row
+    // lives, the stages that change it and whether a publish will ask for a
+    // decision on it. One query for the page (`item_stage_status`), never
+    // one per row.
+    let stage_cells = if uses_stages {
+        let ids: Vec<uuid::Uuid> = items.iter().map(|i| i.id).collect();
+        let status = state
+            .stage()
+            .item_stage_status(&ids, &viewer)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "could not read where the listed items are staged");
+                crate::stage::ItemStageStatus::default()
+            });
+        Some(stage_cells_of(&items, &stages, &status))
+    } else {
+        None
+    };
+
     let mut context = tera::Context::new();
     context.insert("items", &items);
     context.insert("operations", &operations);
@@ -278,6 +306,8 @@ async fn list_content(
         })
         .collect();
     context.insert("states", &states);
+    context.insert("show_stage", &stage_cells.is_some());
+    context.insert("stage_cells", &stage_cells.unwrap_or_default());
     context.insert("authors", &authors);
     context.insert("content_types", &content_types);
     // The bulk select's options, from the registry: only the actions the
@@ -344,6 +374,23 @@ async fn list_content(
                 .default_value(status_filter.map(|s| s.to_string()).unwrap_or_default()),
         ),
     ];
+    if uses_stages {
+        let stage_choices: Vec<(String, String)> = stages
+            .iter()
+            .filter(|s| s.id != crate::models::stage::LIVE_STAGE_ID)
+            .map(|s| (s.id.to_string(), s.label.clone()))
+            .collect();
+        if !stage_choices.is_empty() {
+            filters.push((
+                "changed_in",
+                FormElement::select(stage_choices)
+                    .data_options()
+                    .title("Changed in stage")
+                    .placeholder("- Any -")
+                    .default_value(changed_in.map(|s| s.to_string()).unwrap_or_default()),
+            ));
+        }
+    }
     if multilingual {
         let language_options: Vec<(String, String)> = known_languages
             .iter()
@@ -388,6 +435,50 @@ async fn list_content(
     context.insert("path", "/admin/content");
 
     render_admin_template(&state, &viewer, "admin/content-list.html", context).await
+}
+
+/// The Stage column's cells, by item id: where each item lives (Live, or
+/// the stage it was created in), each other stage that changes it, and
+/// whether a publish will ask for a decision on it.
+fn stage_cells_of(
+    items: &[crate::models::Item],
+    stages: &[crate::models::stage::Stage],
+    status: &crate::stage::ItemStageStatus,
+) -> std::collections::HashMap<String, serde_json::Value> {
+    items
+        .iter()
+        .map(|item| {
+            let live = item.stage_id == crate::models::stage::LIVE_STAGE_ID;
+            let home = stages
+                .iter()
+                .find(|s| s.id == item.stage_id)
+                .map(|s| s.label.clone())
+                .unwrap_or_default();
+            let entries = status.of(item.id);
+            let changes: Vec<serde_json::Value> = entries
+                .iter()
+                .filter(|e| e.stage_id != item.stage_id)
+                .map(|e| {
+                    serde_json::json!({
+                        "stage": e.stage,
+                        "deleted": e.change == crate::stage::review::ItemChange::Deleted,
+                    })
+                })
+                .collect();
+            let decision = entries
+                .iter()
+                .any(crate::stage::ItemStageEntry::needs_decision);
+            (
+                item.id.to_string(),
+                serde_json::json!({
+                    "live": live,
+                    "home": home,
+                    "changes": changes,
+                    "decision": decision,
+                }),
+            )
+        })
+        .collect()
 }
 
 /// The moderated content list: every item of a moderated type whose latest
@@ -806,6 +897,12 @@ async fn render_content_form_page(
         context.insert("preview_html", preview_html);
     }
     context.insert("path", &path);
+    // Where else the item is changed (B431): notices, never a refusal.
+    if let Some(item) = item {
+        let working = super::helpers::viewer_stage(state, user_ctx, session).await;
+        let notices = super::stage_ui::edit_notices(state, user_ctx, working, item.id).await;
+        context.insert("stage_notices", &notices);
+    }
     if let Some(item) = item
         && let Some(lock) = super::item::take_edit_lock(state, user_ctx, item.id).await
     {
@@ -972,6 +1069,7 @@ async fn add_content_submit(
                 .arg("title", item.title.clone())
                 .link(format!("/admin/content/{}/edit", item.id), "Edit {title}");
             flash::set(&session, flash::Level::Status, msg).await;
+            super::stage_ui::flash_saved_in_stage(&state, &session, item.stage_id).await;
 
             // On the new item, as Drupal lands an editor on the post they made.
             Redirect::to(&super::helpers::item_path(&state, item.id).await).into_response()
@@ -1320,6 +1418,7 @@ async fn edit_content_submit(
                 .arg("title", updated.title.clone())
                 .link(format!("/admin/content/{item_id}/edit"), "Edit {title}");
             flash::set(&session, flash::Level::Status, msg).await;
+            super::stage_ui::flash_saved_in_stage(&state, &session, updated.stage_id).await;
 
             // On the item, as Drupal lands an editor on the post they saved.
             Redirect::to(&super::helpers::item_path(&state, item_id).await).into_response()

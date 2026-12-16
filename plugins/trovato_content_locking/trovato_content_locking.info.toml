@@ -7,6 +7,7 @@ dependencies = []
 [taps]
 implements = [
     "tap_user_delete",
+    "tap_user_export",
     "tap_menu",
     "tap_perm",
 ]
@@ -24,10 +25,11 @@ files = [
 # the host interfaces named here (plus baseline WASI). Derived from the
 # compiled .wasm import section.
 [capabilities]
-host_interfaces = ["logging"]
+host_interfaces = ["logging", "db"]
 # `editing_lock` holds one site's locks (BG54a). The kernel reads and writes
 # it; declaring it per site makes any plugin's structured call over it read
 # and write the request's site only on a site's host. Its trigger still stores
 # each row's item's site.
 db_tables = ["editing_lock"]
 site_tables = ["editing_lock"]
+raw_sql = true

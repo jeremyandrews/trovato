@@ -8,6 +8,7 @@ dependencies = []
 [taps]
 implements = [
     "tap_user_delete",
+    "tap_user_export",
     "tap_field_access",
     "tap_perm",
 ]
@@ -81,4 +82,6 @@ guarded = "fields.guarded"
 # its rules from the `variables` host function (falling back to baked-in
 # defaults); `logging` is referenced by the #[plugin_tap] macro.
 [capabilities]
-host_interfaces = ["logging", "variables"]
+host_interfaces = ["logging", "variables", "db"]
+db_tables = ["record_event"]
+raw_sql = true
