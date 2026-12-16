@@ -47,7 +47,9 @@ async fn create_user(app: &TestApp) -> Uuid {
 }
 
 async fn ensure_type(app: &TestApp, label: &str) -> String {
-    let item_type = &common::owned_name(label);
+    // The type column holds 32 characters: the label and the random tail of a v7 id.
+    let tail = common::owned_name("");
+    let item_type = &format!("{label}_{}", &tail[tail.len() - (31 - label.len())..]);
     app.cleanup_content_type_on_exit(item_type);
     use trovato_sdk::types::{FieldDefinition, FieldType};
     let fields = vec![FieldDefinition::new("f_layout", FieldType::PageBuilder).label("Layout")];
