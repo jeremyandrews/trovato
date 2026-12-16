@@ -54,18 +54,17 @@ fn site_scope(tenant: Uuid) -> Scope {
 /// A site made through the production service, with an owner account of
 /// its own, removed with every row it holds when the test ends: its machine
 /// name and id.
-async fn seed_site(app: &TestApp, label: &str) -> (String, Uuid) {
+async fn seed_site(pool: &sqlx::PgPool, label: &str) -> (String, Uuid) {
     let machine = format!("{label}-{}", suffix());
     {
-        let (db, machine) = (app.db.clone(), machine.clone());
+        let (db, machine) = (pool.clone(), machine.clone());
         defer_cleanup(move || async move {
             let tenant: Option<Uuid> =
                 sqlx::query_scalar("SELECT id FROM tenant WHERE machine_name = $1")
                     .bind(&machine)
                     .fetch_optional(&db)
                     .await
-                    .ok()
-                    .flatten();
+                    .expect("look up the site for cleanup");
             let Some(tenant) = tenant else { return };
             for sql in [
                 "DELETE FROM url_alias WHERE tenant_id = $1",
@@ -94,7 +93,7 @@ async fn seed_site(app: &TestApp, label: &str) -> (String, Uuid) {
     }
     let owner = format!("bg52c_owner_{}", suffix());
     let created = trovato_kernel::services::tenant_service::create_site_with_new_owner(
-        &app.db,
+        pool,
         label,
         &machine,
         &owner,
@@ -149,20 +148,32 @@ fn group_type_line(name: &str) -> Value {
 /// use: whether it succeeded, its stdout, and its stderr.
 async fn trovato(args: &[&str]) -> (bool, String, String) {
     let work = tempfile::tempdir().expect("a work directory");
+    run_cli(args, &database_url(), work.path()).await
+}
+
+async fn run_cli(args: &[&str], url: &str, work: &std::path::Path) -> (bool, String, String) {
     let root = common::project_root();
-    let out = Command::new(env!("CARGO_BIN_EXE_trovato"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trovato"));
+    command
         .env_clear()
-        .current_dir(work.path())
+        .current_dir(work)
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("DATABASE_URL", database_url())
+        .env("DATABASE_URL", url)
         .env("REDIS_URL", trovato_test_utils::env::redis_url())
         .env("DATABASE_MAX_CONNECTIONS", "5")
-        .env("RUST_LOG", "warn")
+        .env("PLUGINS_DIR", work.join("plugins"))
         .env("TEMPLATES_DIR", root.join("templates"))
         .env("STATIC_DIR", root.join("static"))
-        .env("UPLOADS_DIR", work.path().join("uploads"))
-        .env("THEMES_DIR", work.path().join("themes"))
-        .env("COOKIE_SECURE", "never")
+        .env("UPLOADS_DIR", work.join("uploads"))
+        .env("THEMES_DIR", work.join("themes"))
+        .env("COOKIE_SECURE", "never");
+    if args.contains(&"--json") {
+        // Force a startup log even on a fully migrated database.
+        command
+            .env("TRACING_EXPORT", "otlp")
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1");
+    }
+    let out = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -220,8 +231,8 @@ async fn listed_grants(site: &str, role: &str) -> Vec<String> {
 fn a_site_group_type_imports_from_the_site_own_content_type() {
     run_test(async {
         let app = shared_app().await;
-        let (_, with_type) = seed_site(app, "bg52c-gt-a").await;
-        let (_, without) = seed_site(app, "bg52c-gt-b").await;
+        let (_, with_type) = seed_site(&app.db, "bg52c-gt-a").await;
+        let (_, without) = seed_site(&app.db, "bg52c-gt-b").await;
         let name = format!("bg52c_club_{}", suffix());
         site_type(app, with_type, &name).await;
 
@@ -267,7 +278,7 @@ fn a_site_group_type_imports_from_the_site_own_content_type() {
 fn site_role_grants_are_listed_counted_and_taken_back() {
     run_test(async {
         let app = shared_app().await;
-        let (site, tenant) = seed_site(app, "bg52c-roles").await;
+        let (site, tenant) = seed_site(&app.db, "bg52c-roles").await;
         let role = "bg52c editor";
         let grants = ["access content", "post comments"];
 
@@ -371,8 +382,8 @@ fn site_role_grants_are_listed_counted_and_taken_back() {
 fn site_item_list_is_the_site_own_paged_and_filtered() {
     run_test(async {
         let app = shared_app().await;
-        let (site_a, a) = seed_site(app, "bg52c-items-a").await;
-        let (_, b) = seed_site(app, "bg52c-items-b").await;
+        let (site_a, a) = seed_site(&app.db, "bg52c-items-a").await;
+        let (_, b) = seed_site(&app.db, "bg52c-items-b").await;
         let own_type = format!("bg52c_note_{}", suffix());
         site_type(app, a, &own_type).await;
 
@@ -383,7 +394,11 @@ fn site_item_list_is_the_site_own_paged_and_filtered() {
                     &app.db,
                     CreateItem {
                         item_type,
-                        title: format!("bg52c item {n}"),
+                        title: if n == 1 {
+                            "title\r\x1b[2J\tend".into()
+                        } else {
+                            format!("bg52c item {n}")
+                        },
                         author_id: Uuid::nil(),
                         status: Some(status),
                         promote: None,
@@ -440,6 +455,10 @@ fn site_item_list_is_the_site_own_paged_and_filtered() {
             if let Some(last) = page.last() {
                 after = Some(last["id"].as_str().expect("an id").to_string());
             }
+            assert!(
+                seen.len() + page.len() <= pages.len() + notes.len(),
+                "cursor returned more than the fixture holds"
+            );
             seen.extend(page);
             if !full {
                 break;
@@ -472,6 +491,11 @@ fn site_item_list_is_the_site_own_paged_and_filtered() {
         assert_eq!(first["status"], 1);
         assert_eq!(first["title"], "bg52c item 0");
         assert!(first["changed"].as_i64().is_some(), "{first}");
+
+        let plain = trovato_ok(&["site", "item", "list", &site_a]).await;
+        assert!(plain.contains("title  [2J end"), "{plain}");
+        assert_eq!(plain.lines().count(), stored.len());
+        assert!(seen.iter().any(|row| row["title"] == "title\r\x1b[2J\tend"));
 
         // Filters.
         let listed = |args: Vec<String>| async move {
@@ -524,5 +548,101 @@ fn site_item_list_is_the_site_own_paged_and_filtered() {
         );
         let (ok, _, _) = trovato(&["site", "item", "list", &site_a, "--limit", "1001"]).await;
         assert!(!ok, "--limit is at most 1000");
+    });
+}
+
+#[test]
+fn site_listings_leave_pending_migrations_alone() {
+    run_test(async {
+        let db = trovato_test_utils::ScratchDb::create("site_list_empty").await;
+        let work = tempfile::tempdir().unwrap();
+        for kind in ["item", "role"] {
+            let (ok, _, err) =
+                run_cli(&["site", kind, "list", "missing"], &db.url(), work.path()).await;
+            assert!(!ok && err.contains("run `trovato migrate` first"), "{err}");
+            let untouched: bool =
+                sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            assert!(untouched);
+        }
+    });
+}
+
+#[test]
+fn revoking_visitor_access_delivers_one_edge_purge() {
+    run_test(async {
+        let db = trovato_test_utils::ScratchDb::create("site_revoke").await;
+        let pool = db.pool().clone();
+        let url = db.url();
+        defer_cleanup(move || async move { drop(db) });
+        trovato_kernel::db::run_migrations(&pool).await.unwrap();
+        let (site, _) = seed_site(&pool, "bg52c-edge").await;
+        let work = tempfile::tempdir().unwrap();
+        let plugin = "trovato_cdn_purge_http";
+        let dir = work.path().join("plugins").join(plugin);
+        std::fs::create_dir_all(&dir).unwrap();
+        for suffix in ["wasm", "info.toml"] {
+            let file = format!("{plugin}.{suffix}");
+            std::fs::copy(
+                common::project_root()
+                    .join("plugins")
+                    .join(plugin)
+                    .join(&file),
+                dir.join(file),
+            )
+            .unwrap();
+        }
+        use trovato_kernel::plugin::status;
+        status::install_plugin(&pool, plugin, env!("CARGO_PKG_VERSION"))
+            .await
+            .unwrap();
+        status::set_status(&pool, plugin, status::STATUS_ENABLED)
+            .await
+            .unwrap();
+        for expected in [1, 0] {
+            let (ok, out, err) = run_cli(
+                &[
+                    "site",
+                    "role",
+                    "remove",
+                    &site,
+                    "anonymous user",
+                    "--permission",
+                    "access content",
+                ],
+                &url,
+                work.path(),
+            )
+            .await;
+            assert!(ok, "{out} {err}");
+            assert_eq!(count(&out, "grants removed"), expected);
+            if expected == 0 {
+                assert!(!out.contains("Running servers"), "{out}");
+            }
+            let purges: i64 = sqlx::query_scalar("SELECT count(*) FROM plugin_queue WHERE plugin_name = $1 AND payload->>'all' = 'true'")
+                .bind(plugin).fetch_one(&pool).await.unwrap();
+            assert_eq!(purges, 1, "{out} {err}");
+        }
+    });
+}
+
+#[test]
+fn only_one_concurrent_role_deletion_succeeds() {
+    use trovato_kernel::services::site_roles::{add_role, delete_role};
+    run_test(async {
+        let pool = &shared_app().await.db;
+        let (site, _) = seed_site(pool, "bg52c-delete").await;
+        let name = "editor\twith\ncontrols\r\x1b";
+        add_role(pool, &site, name, &[]).await.unwrap();
+        let plain = trovato_ok(&["site", "role", "list", &site, name]).await;
+        assert_eq!(plain, "editor with controls  \n");
+        let (a, b) = tokio::join!(
+            delete_role(pool, &site, name),
+            delete_role(pool, &site, name)
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert!(a.and(b).unwrap_err().to_string().contains("no role"));
     });
 }
