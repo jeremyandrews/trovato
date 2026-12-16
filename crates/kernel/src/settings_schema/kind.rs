@@ -251,6 +251,11 @@ pub struct FieldDefinition {
     /// fieldset with that legend. Plugin settings only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
+    /// A `url` or `image` field that is only decoration: it needs no alt text
+    /// and renders with `alt=""` (WCAG 1.1.1), because what it decorates names
+    /// it in text beside it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub decorative: bool,
     /// The type and its limits.
     #[serde(flatten)]
     pub kind: FieldKind,
@@ -353,6 +358,8 @@ pub struct RawField {
     advanced: Option<bool>,
     #[serde(default)]
     section: Option<String>,
+    #[serde(default)]
+    decorative: Option<bool>,
     // text, rich_text
     #[serde(default)]
     max_length: Option<usize>,
@@ -424,6 +431,7 @@ impl RawField {
                 keys.push(key);
             }
         };
+        note(self.decorative.is_some(), "decorative");
         note(self.max_length.is_some(), "max_length");
         note(self.min_length.is_some(), "min_length");
         note(self.multiline.is_some(), "multiline");
@@ -483,6 +491,7 @@ impl RawField {
             deprecated: self.deprecated,
             advanced: self.advanced.unwrap_or(false),
             section: self.section,
+            decorative: self.decorative.unwrap_or(false),
             kind,
         })
     }
@@ -505,8 +514,9 @@ impl RawField {
             "text" => &["max_length", "min_length", "multiline"],
             "rich_text" => &["max_length", "min_heading"],
             "number" => &["min", "max", "integer"],
-            "heading_level" | "url" | "boolean" => &[],
-            "image" => &["alt_max_length"],
+            "heading_level" | "boolean" => &[],
+            "url" => &["decorative"],
+            "image" => &["alt_max_length", "decorative"],
             "link" => &["label_max_length"],
             "select" => &["options"],
             "list" => &["fields", "min_items", "max_items", "default_item"],
