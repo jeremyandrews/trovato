@@ -3,7 +3,7 @@
   {% if items %}
     {% for item in items %}
     <details class="pb-accordion__item"
-      {% if not allowMultiple %} name="accordion-group"{% endif %}
+      {% if not allowMultiple %} name="accordion-{{ component_uid }}"{% endif %}
       id="accordion-{{ component_uid }}-item-{{ loop.index }}">
       <summary class="pb-accordion__title"
         id="accordion-{{ component_uid }}-summary-{{ loop.index }}"
@@ -22,7 +22,7 @@
     {% for zone_key, zone_children in zones %}
       {% if zone_key is starting_with("item-") %}
       <details class="pb-accordion__item"
-        {% if not allowMultiple %} name="accordion-group"{% endif %}>
+        {% if not allowMultiple %} name="accordion-{{ component_uid }}"{% endif %}>
         <div class="pb-accordion__content">
           {% for child_html in zone_children %}{{ child_html | safe }}{% endfor %}
         </div>

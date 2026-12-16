@@ -713,7 +713,10 @@ impl Renderer<'_> {
             let mut rendered_zones: HashMap<String, Vec<String>> = HashMap::new();
 
             // Collect all zones by iterating the actual keys
-            for (zone_key, children) in &component.zones {
+            let mut zone_keys: Vec<&String> = component.zones.keys().collect();
+            zone_keys.sort();
+            for zone_key in zone_keys {
+                let children = &component.zones[zone_key];
                 if self.zone_slots && depth == 0 {
                     if is_zone_slot_name(zone_key) {
                         rendered_zones.insert(

@@ -239,10 +239,9 @@ fn page_heading_error(err: &anyhow::Error) -> bool {
     let invalid = err
         .downcast_ref::<PageBuilderInvalid>()
         .unwrap_or_else(|| panic!("not a PageBuilderInvalid: {err:#}"));
-    invalid
-        .0
-        .iter()
-        .any(|(_, e)| e.field == "headingLevel" && e.message.contains("level 1"))
+    invalid.0.iter().any(|(_, e)| {
+        e.field == "headingLevel" && e.message.contains("already has a level 1 heading")
+    })
 }
 
 #[test]

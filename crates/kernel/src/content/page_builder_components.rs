@@ -502,7 +502,7 @@ impl ComponentRegistry {
                 // the props a definition does not declare with a type of its own.
                 if def.field("headingLevel").is_none()
                     && let Some(level) = level
-                    && level < 2
+                    && !(2..=6).contains(&level)
                     && !(def.page_heading && level == 1)
                 {
                     push(
@@ -687,6 +687,14 @@ mod tests {
     }
 
     #[test]
+    fn a_heading_level_past_six_is_refused_on_save() {
+        let registry = ComponentRegistry::new();
+        let page =
+            json!({ "content": [ { "type": "TextBlock", "props": { "headingLevel": 7 } } ] });
+        assert!(!registry.validate_page(&page).is_empty());
+    }
+
+    #[test]
     fn a_hero_may_be_the_page_heading() {
         let registry = ComponentRegistry::new();
         let page = json!({ "content": [ { "type": "Hero", "props": { "headingLevel": 1 } } ] });
@@ -708,7 +716,10 @@ mod tests {
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].location, "content[2]");
         assert_eq!(errors[0].field, "headingLevel");
-        assert!(errors[0].message.contains("level 1"), "{errors:?}");
+        assert!(
+            errors[0].message.contains("already has a level 1 heading"),
+            "{errors:?}"
+        );
     }
 
     #[test]

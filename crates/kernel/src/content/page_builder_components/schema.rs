@@ -117,8 +117,8 @@ fn yes() -> bool {
     true
 }
 
-/// The field keys only the display layer reads.
-const DISPLAY_ONLY_KEYS: &[&str] = &["step", "types", "of"];
+/// The field keys only the display layer or plugin settings read.
+const DISPLAY_ONLY_KEYS: &[&str] = &["step", "types", "of", "advanced", "section"];
 
 /// A TOML read error as the page builder reports it. serde lists the keys a
 /// field may set in an "unknown field, expected one of" message, and the list
@@ -461,7 +461,7 @@ mod tests {
         assert!(message.contains("expected one of"), "{message}");
         assert!(message.contains("`max_length`"), "{message}");
         assert!(message.contains("`decorative`"), "{message}");
-        for display_only in ["`step`", "`types`", "`of`"] {
+        for display_only in ["`step`", "`types`", "`of`", "`advanced`", "`section`"] {
             assert!(!message.contains(display_only), "{display_only}: {message}");
         }
         // The same for a page root file.
