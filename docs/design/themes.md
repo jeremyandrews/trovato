@@ -798,6 +798,12 @@ derived accent exactly as on a theme palette. What is stored is the input;
 the palette is derived wherever it is needed (`theme/derive.rs`, pure
 functions), like the adjusted accent.
 
+A theme without palettes (stock) has one look, light, and its own CSS draws
+light parts whatever the mode (stock's frosted white header), so there the
+owner's colours compile for light mode only: the light tokens on `:root`
+with `color-scheme: light`, no scheme blocks and no reader control
+(`SheetPalette::light_only`). Every theme with palettes takes both modes.
+
 **Derivation.** In OKLCH, from the light page `P`, text `T` and accent `A`:
 
 | Token | Light | Dark |
@@ -3380,7 +3386,9 @@ on for every theme.
   rule checked by `Palette::check`.
 - **Compiling:** `SheetPalette::new` takes the derived palette when the
   settings hold one that derives, else the chosen theme palette, so stock,
-  which has none, compiles a palette sheet only when its owner sets colours.
+  which has none, compiles a palette sheet only when its owner sets colours,
+  and then light mode only (`light_only`; dark mode under stock's own CSS
+  drew light text on its white header in the screenshots).
   `build_map_reusing` keys its shared palettes by theme, palette, accent
   and own colours, and keeps a site's derived palette across rebuilds while
   they are unchanged. With `custom_palette` unset every sheet is byte for
@@ -3406,5 +3414,11 @@ on for every theme.
   (`theme/choice.rs`); a site's own colours reaching its sheet only, a
   refused write, and off giving the very sheet it had
   (`tests/theme_choice_test.rs`).
+- **Screenshots** (`docs/images/bg87a/palettes.png`): the theme demo
+  seed with own colours written through `trovato theme set --settings`:
+  Foglio as given (`#fff8e7`, `#2b2118`, `#b5451b`) and adjusted (`#ffb3c6`
+  asked, `#ffd3dd` used, beside each other), stock with both, light and
+  dark at 1440 and 390. axe found no colour contrast failure on any of the
+  sixteen pages.
 - **Not built here (BG87b):** the "Your own colours" control on the
   customise screen and its preview.
