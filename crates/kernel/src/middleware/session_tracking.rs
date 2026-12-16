@@ -70,6 +70,7 @@ pub async fn track_session(
     // never set a cookie.
     if crate::routes::health::is_probe(req.method(), req.uri().path())
         || req.uri().path().starts_with("/_theme/")
+        || crate::routes::inbound::is_intake_path(req.uri().path())
     {
         return next.run(req).await;
     }
