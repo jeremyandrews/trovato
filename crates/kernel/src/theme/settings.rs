@@ -272,6 +272,9 @@ pub struct SettingsInput {
     pub scheme: Option<Scheme>,
     pub palette: Option<String>,
     pub accent: Option<String>,
+    /// `""` for off, or a [`CustomPalette`] object; checked into one by
+    /// [`ThemeSettings::validate`].
+    pub custom_palette: Option<Value>,
     pub font_heading: Option<FontId>,
     pub font_body: Option<FontId>,
     pub text_size: Option<TextSize>,
@@ -370,6 +373,10 @@ pub struct ThemeSettings {
     /// survives a theme whose default names an accent.
     #[serde(serialize_with = "accent_or_empty")]
     pub accent: Option<String>,
+    /// The owner's own colours, replacing the palette's tokens in both
+    /// modes; `None`, stored as `""`, is the chosen palette.
+    #[serde(serialize_with = "custom_palette_or_empty")]
+    pub custom_palette: Option<CustomPalette>,
     pub font_heading: FontId,
     pub font_body: FontId,
     pub text_size: TextSize,
@@ -390,6 +397,26 @@ fn accent_or_empty<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(accent.as_deref().unwrap_or(""))
+}
+
+fn custom_palette_or_empty<S: serde::Serializer>(
+    custom: &Option<CustomPalette>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match custom {
+        Some(custom) => custom.serialize(serializer),
+        None => serializer.serialize_str(""),
+    }
+}
+
+/// `custom_palette`: an owner's own light mode page, text and accent, each
+/// `#rrggbb`, from which `theme::derive` makes both modes' tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomPalette {
+    pub page: String,
+    pub text: String,
+    pub accent: String,
 }
 
 /// Why a write, or a manifest, was refused.
@@ -431,6 +458,7 @@ pub const FIELDS: &[&str] = &[
     "scheme",
     "palette",
     "accent",
+    "custom_palette",
     "font_heading",
     "font_body",
     "text_size",
@@ -578,6 +606,46 @@ fn check_accent(value: &str) -> Result<Option<String>, SettingsError> {
     })
 }
 
+/// `""` is off; otherwise exactly `page`, `text` and `accent`, each
+/// `#rrggbb`, lowercased, on a theme with palettes. Whether the colours can
+/// be made readable is [`ThemeSettings::validate`]'s check, made on writes
+/// only.
+fn check_custom_palette(
+    schema: &ThemeSchema,
+    value: &Value,
+) -> Result<Option<CustomPalette>, SettingsError> {
+    if value.as_str() == Some("") {
+        return Ok(None);
+    }
+    // Such a theme (stock) draws fixed colours of its own, a white header
+    // and a dark footer, which no palette's tokens are checked against.
+    if schema.palettes.is_empty() {
+        return Err(SettingsError::field(
+            "custom_palette",
+            "This theme offers no palettes, so it takes no colours of your own.",
+        ));
+    }
+    let refused = || {
+        SettingsError::field(
+            "custom_palette",
+            "Your own colours must be a page, a text and an accent colour, each written \
+             #rrggbb, or empty for the palette's.",
+        )
+    };
+    // Serde would also take a sequence of three for the struct; only the
+    // named form is stored.
+    if !value.is_object() {
+        return Err(refused());
+    }
+    let own: CustomPalette = serde_json::from_value(value.clone()).map_err(|_| refused())?;
+    let colour = |hex: &str| parse_accent(hex).ok_or_else(refused);
+    Ok(Some(CustomPalette {
+        page: colour(&own.page)?,
+        text: colour(&own.text)?,
+        accent: colour(&own.accent)?,
+    }))
+}
+
 fn check_font(schema: &ThemeSchema, field: &str, font: FontId) -> Result<FontId, SettingsError> {
     if font.face().monospace {
         return Err(SettingsError::field(
@@ -598,6 +666,7 @@ impl ThemeSettings {
             scheme: Scheme::Device,
             palette: None,
             accent: None,
+            custom_palette: None,
             font_heading: FontId::SystemSans,
             font_body: FontId::SystemSans,
             text_size: TextSize::ONE,
@@ -614,8 +683,9 @@ impl ThemeSettings {
     /// option resolved, an option the write leaves out taking the theme's
     /// default. Refuses an unknown key, a value outside its enum or step, an
     /// option or value the theme does not offer, an unknown palette, a
-    /// malformed accent, a code font as a heading or body font, and a font
-    /// pair over two web families or over the theme's budget.
+    /// malformed accent, own colours that are malformed or cannot be made
+    /// readable, a code font as a heading or body font, and a font pair over
+    /// two web families or over the theme's budget.
     pub fn validate(schema: &ThemeSchema, raw: &Value) -> Result<Self, SettingsError> {
         let Some(object) = raw.as_object() else {
             return Err(SettingsError::whole("Theme settings must be an object."));
@@ -628,7 +698,11 @@ impl ThemeSettings {
         }
         let input: SettingsInput = serde_json::from_value(raw.clone())
             .map_err(|e| SettingsError::whole(format!("The theme settings are not valid: {e}")))?;
-        Self::from_input(schema, &input, &schema.defaults)
+        let out = Self::from_input(schema, &input, &schema.defaults)?;
+        if let Some(own) = &out.custom_palette {
+            super::derive::derive(own).map_err(|e| SettingsError::field("custom_palette", e))?;
+        }
+        Ok(out)
     }
 
     /// `input` over `base`, every value checked against `schema`.
@@ -658,6 +732,9 @@ impl ThemeSettings {
         }
         if let Some(accent) = &input.accent {
             out.accent = check_accent(accent)?;
+        }
+        if let Some(own) = &input.custom_palette {
+            out.custom_palette = check_custom_palette(schema, own)?;
         }
         if let Some(v) = input.font_heading {
             out.font_heading = check_font(schema, "font_heading", v)?;
@@ -882,6 +959,11 @@ impl ManifestSettings {
     /// are ids and unique, a budget within bounds and explained when over the
     /// default, a code face that is one.
     pub fn check(&self) -> Result<(), String> {
+        if self.defaults.custom_palette.is_some() {
+            return Err(
+                "[defaults] custom_palette is the owner's to set; a theme offers palettes".into(),
+            );
+        }
         for (name, list) in structural_lists(&self.options) {
             if list.is_empty() {
                 return Err(format!("[options] {name} lists no value"));
@@ -1502,6 +1584,72 @@ mod tests {
             ..Default::default()
         };
         assert!(reuses_palette.apply(&base, false).is_err());
+    }
+
+    /// Own colours are stored as typed, lowercased `#rrggbb` values beside
+    /// the chosen palette, which turning them off returns to; anything else,
+    /// an extra key among it, or colours no lightness makes readable, is
+    /// refused on write.
+    #[test]
+    fn own_colours_are_stored_typed_and_anything_else_is_refused() {
+        let schema = bolina();
+        let own = json!({ "page": "#FFF8E7", "text": "#2b2118", "accent": "#b5451b" });
+        let chosen = ThemeSettings::validate(
+            &schema,
+            &json!({ "palette": "burrasca", "custom_palette": own }),
+        )
+        .unwrap();
+        let want = CustomPalette {
+            page: "#fff8e7".into(),
+            text: "#2b2118".into(),
+            accent: "#b5451b".into(),
+        };
+        assert_eq!(chosen.custom_palette.as_ref(), Some(&want));
+        let (read, issues) = ThemeSettings::read(&schema, &chosen.to_stored());
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(read, chosen);
+        let off = ThemeSettings::validate(
+            &schema,
+            &json!({ "palette": "burrasca", "custom_palette": "" }),
+        )
+        .unwrap();
+        assert_eq!(
+            (off.custom_palette, off.palette.as_deref()),
+            (None, Some("burrasca"))
+        );
+        // Not a theme without palettes, whose own CSS draws fixed colours.
+        let e = ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": own }))
+            .unwrap_err();
+        assert_eq!(e.field.as_deref(), Some("custom_palette"));
+        assert!(
+            ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": "" }))
+                .is_ok()
+        );
+        // Nor a theme's default: a theme offers palettes by name.
+        let defaults: SettingsInput =
+            serde_json::from_value(json!({ "custom_palette": own })).unwrap();
+        let manifest = ManifestSettings {
+            defaults,
+            ..Default::default()
+        };
+        assert!(manifest.check().unwrap_err().contains("custom_palette"));
+
+        for bad in [
+            json!("#fff8e7"),
+            json!(1),
+            json!(["#fff8e7", "#2b2118", "#b5451b"]),
+            json!({ "page": "#fff8e7", "text": "#2b2118" }),
+            json!({ "page": "#fff8e7", "text": "#2b2118", "accent": "#b5451b", "x": "#000000" }),
+            json!({ "page": "red", "text": "#2b2118", "accent": "#b5451b" }),
+            json!({ "page": "#fff8e7", "text": "#2b211", "accent": "#b5451b" }),
+            json!({ "page": "#fff8e7", "text": "#2b2118", "accent": "#b5451g" }),
+            json!({ "page": "#fff8e7;}", "text": "#2b2118", "accent": "#b5451b" }),
+            json!({ "page": "#222222", "text": "#eeeeee", "accent": "#ffcc00" }),
+        ] {
+            let e =
+                ThemeSettings::validate(&schema, &json!({ "custom_palette": bad })).unwrap_err();
+            assert_eq!(e.field.as_deref(), Some("custom_palette"), "{bad}: {e}");
+        }
     }
 
     #[test]

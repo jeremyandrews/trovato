@@ -800,3 +800,76 @@ fn the_offered_check_refuses_when_the_store_cannot_be_read() {
         );
     });
 }
+
+/// An owner's own colours, written as their site's theme settings, reach
+/// that site's sheet only, compiled in both modes with no string of theirs
+/// in it; colours that cannot be made readable are refused; turning them
+/// off links the very sheet the site had before.
+#[test]
+fn own_colours_reach_only_their_sites_sheet_and_turn_off_to_the_same_bytes() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let engine = app.state.theme();
+        let (host, site) = seed_site(app, "bg87a-own").await;
+        let (_, other) = seed_site(app, "bg87a-other").await;
+        let write = |tenant, key: &'static str, value: serde_json::Value| async move {
+            choice::write(&app.db, engine, tenant, Writer::SiteRole, key, value).await
+        };
+        for tenant in [site, other] {
+            write(tenant, "theme_default", "harbour".into())
+                .await
+                .unwrap();
+        }
+        let sheet = |tenant| engine.site_theme(tenant).sheet.sha256;
+        let (before, other_before) = (sheet(site), sheet(other));
+
+        let own = serde_json::json!({ "page": "#fff8e7", "text": "#2b2118", "accent": "#b5451b" });
+        write(
+            site,
+            "theme_settings.harbour",
+            serde_json::json!({ "custom_palette": own }),
+        )
+        .await
+        .unwrap();
+        let derived =
+            trovato_kernel::theme::derive::derive(&serde_json::from_value(own.clone()).unwrap())
+                .unwrap()
+                .palette;
+        let (status, css) = page(app, &host, &format!("/_theme/{}.css", sheet(site))).await;
+        assert_eq!(status, StatusCode::OK);
+        for tokens in [&derived.light, &derived.dark] {
+            for colour in [tokens.page, tokens.text, tokens.accent] {
+                assert!(css.contains(&colour.css()), "{} in:\n{css}", colour.css());
+            }
+        }
+        for hex in ["#fff8e7", "#2b2118", "#b5451b"] {
+            assert!(!css.contains(hex), "{hex} reached the sheet");
+        }
+        assert_eq!(sheet(other), other_before, "another site's sheet unchanged");
+        assert_eq!(engine.site_theme(other).settings.custom_palette, None);
+
+        let e = write(
+            site,
+            "theme_settings.harbour",
+            serde_json::json!({ "custom_palette": { "page": "#222222", "text": "#eeeeee", "accent": "#ffcc00" } }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, WriteError::Refused(_)), "{e}");
+        assert!(engine.site_theme(site).settings.custom_palette.is_some());
+
+        write(
+            site,
+            "theme_settings.harbour",
+            serde_json::json!({ "custom_palette": "" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sheet(site),
+            before,
+            "off: the palette's sheet, byte for byte"
+        );
+    });
+}

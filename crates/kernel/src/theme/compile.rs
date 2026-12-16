@@ -25,10 +25,11 @@ use sha2::{Digest, Sha256};
 
 use super::accent::{AdjustedAccent, OnAccent, adjust};
 use super::colour::{Oklch, contrast};
+use super::derive::derive;
 use super::palette::{Mode, Palette, Tokens};
 use super::settings::{
     Density, FontId, LineLength, MAX_WEB_FAMILIES, Scheme, TextSize, ThemeSchema, ThemeSettings,
-    web_families,
+    first_time, web_families,
 };
 use super::webfont::{self, SYSTEM_MONO, SYSTEM_SANS, SYSTEM_SERIF};
 
@@ -304,20 +305,59 @@ const COMPONENT_ALIASES: &[(&str, &str)] = &[
 /// the settings chose and the owner's accent adjusted to it in each mode.
 /// The adjustment is most of the cost of a compile, so the theme map works
 /// it out once per site (`SiteTheme::palette`) and every compile of that
-/// site's sheet reuses it.
+/// site's sheet reuses it. The code colours' lightness and chroma, a search
+/// of their own, are found once here too, so a rebuild that reuses the
+/// value repeats neither.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SheetPalette {
     pub palette: Palette,
     pub accent: AdjustedAccent,
+    /// `--code-l` and `--code-c` in light and in dark mode.
+    code: [(f64, f64); 2],
 }
 
 impl SheetPalette {
-    /// The palette `settings` chose in `schema`, with their accent adjusted
-    /// to it; `None` for a theme without palettes.
+    /// The owner's own palette when `settings` hold one that derives, or
+    /// else the palette they chose in `schema`, with their accent adjusted
+    /// to it; `None` for neither. Own colours that no longer derive (a
+    /// kernel release tightened a rule) fall back to the chosen palette,
+    /// logged once.
     pub fn new(schema: &ThemeSchema, settings: &ThemeSettings) -> Option<Self> {
-        let palette = schema.palette(settings)?.clone();
+        let own = settings.custom_palette.as_ref().and_then(|own| {
+            derive(own)
+                .map_err(|e| {
+                    let message = format!("stored own colours {own:?} no longer derive ({e})");
+                    if first_time(&message) {
+                        tracing::warn!("{message}; the theme's palette is used");
+                    }
+                })
+                .ok()
+        });
+        let palette = match own {
+            Some(derived) => derived.palette,
+            None => schema.palette(settings)?.clone(),
+        };
         let accent = adjust(&palette, settings.accent.as_deref());
-        Some(Self { palette, accent })
+        Some(Self::of(palette, accent))
+    }
+
+    /// `palette` with `accent`, its code colours found for both modes.
+    fn of(palette: Palette, accent: AdjustedAccent) -> Self {
+        // The search reads only the surfaces and the text, which the
+        // adjusted accent leaves as the palette has them.
+        let code = [Mode::Light, Mode::Dark].map(|m| palette.tokens(m).code_lightness_chroma());
+        Self {
+            palette,
+            accent,
+            code,
+        }
+    }
+
+    fn code(&self, mode: Mode) -> (f64, f64) {
+        match mode {
+            Mode::Light => self.code[0],
+            Mode::Dark => self.code[1],
+        }
     }
 }
 
@@ -325,19 +365,18 @@ impl SheetPalette {
 /// what is drawn on the accent and on `--error`.
 struct ModeColours {
     tokens: Tokens,
-    /// `--code-l` and `--code-c`, searched for once here, since a sheet
-    /// with a fixed scheme writes the same mode twice.
+    /// `--code-l` and `--code-c`, as [`SheetPalette`] found them.
     code: (f64, f64),
     on_accent: OnAccent,
     on_danger: OnAccent,
 }
 
 impl ModeColours {
-    fn new(palette: &Palette, adjusted: &AdjustedAccent, mode: Mode) -> Self {
-        let adjusted = adjusted.mode(mode);
+    fn new(sheet: &SheetPalette, mode: Mode) -> Self {
+        let adjusted = sheet.accent.mode(mode);
         let tokens = Tokens {
             accent: adjusted.accent,
-            ..palette.tokens(mode).clone()
+            ..sheet.palette.tokens(mode).clone()
         };
         let on_error = |c: Oklch| contrast(c.to_linear(), tokens.error.to_linear());
         let on_danger = if on_error(tokens.text) >= on_error(tokens.page) {
@@ -346,7 +385,7 @@ impl ModeColours {
             OnAccent::Page
         };
         Self {
-            code: tokens.code_lightness_chroma(),
+            code: sheet.code(mode),
             tokens,
             on_accent: adjusted.on_accent,
             on_danger,
@@ -381,8 +420,8 @@ impl Colours {
     fn new(settings: &ThemeSettings, sheet: &SheetPalette) -> Self {
         Self {
             scheme: settings.scheme,
-            light: ModeColours::new(&sheet.palette, &sheet.accent, Mode::Light),
-            dark: ModeColours::new(&sheet.palette, &sheet.accent, Mode::Dark),
+            light: ModeColours::new(sheet, Mode::Light),
+            dark: ModeColours::new(sheet, Mode::Dark),
         }
     }
 
@@ -590,8 +629,8 @@ pub fn is_sheet_hash(value: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::super::settings::{
-        FeaturedImages, HeaderStyle, ManifestOptions, ManifestSettings, PostList, SettingsInput,
-        Sidebar, ThemeSchema,
+        CustomPalette, FeaturedImages, HeaderStyle, ManifestOptions, ManifestSettings, PostList,
+        SettingsInput, Sidebar, ThemeSchema,
     };
     use super::*;
     use crate::theme::accent::tests::hue_wheel;
@@ -852,10 +891,7 @@ mod tests {
 
     /// `palette` with the accent of `settings` adjusted to it.
     fn sheet_palette(palette: &Palette, settings: &ThemeSettings) -> SheetPalette {
-        SheetPalette {
-            palette: palette.clone(),
-            accent: adjust(palette, settings.accent.as_deref()),
-        }
+        SheetPalette::of(palette.clone(), adjust(palette, settings.accent.as_deref()))
     }
 
     /// The sheet of `palette` with the owner's `scheme` and `accent`.
@@ -1641,6 +1677,75 @@ mod tests {
         }
     }
 
+    /// A compile reads the code colours the sheet palette found and searches
+    /// for none of its own, so a rebuild that reuses a site's sheet palette
+    /// repeats no search however many distinct palettes the sites hold.
+    #[test]
+    fn a_compile_reads_the_code_colours_its_sheet_palette_found() {
+        let palette = &fixtures()[0];
+        let settings = ThemeSettings {
+            scheme: Scheme::Device,
+            palette: Some(palette.id.clone()),
+            ..ThemeSettings::kernel_defaults()
+        };
+        let mut sheet = sheet_palette(palette, &settings);
+        for mode in Mode::ALL {
+            assert_eq!(
+                sheet.code(mode),
+                palette.tokens(mode).code_lightness_chroma()
+            );
+        }
+        sheet.code = [(0.123, 0.0123), (0.877, 0.0877)];
+        let css = compile(&settings, Some(&sheet), None);
+        for (mode, (l, c)) in [
+            (Mode::Light, (0.123, 0.0123)),
+            (Mode::Dark, (0.877, 0.0877)),
+        ] {
+            let props = resolve(&css, Some(mode.as_str()), mode);
+            assert_eq!(props["--code-l"], l.to_string(), "{mode:?}");
+            assert_eq!(props["--code-c"], c.to_string(), "{mode:?}");
+        }
+    }
+
+    /// An owner's own colours replace the chosen palette's tokens in both
+    /// modes; the sheet holds the derived numbers and none of the owner's
+    /// strings. Unset, the theme's palette compiles as before.
+    #[test]
+    fn own_colours_compile_in_both_modes_and_no_owner_string_reaches_the_sheet() {
+        let own = CustomPalette {
+            page: "#fff8e7".into(),
+            text: "#2b2118".into(),
+            accent: "#b5451b".into(),
+        };
+        let derived = crate::theme::derive::derive(&own).unwrap().palette;
+        let schema = rich();
+        let unset = schema.defaults.clone();
+        assert_eq!(
+            SheetPalette::new(&schema, &unset)
+                .map(|p| p.palette)
+                .as_ref(),
+            schema.palette(&unset)
+        );
+        let settings = ThemeSettings {
+            custom_palette: Some(own.clone()),
+            ..unset
+        };
+        let palette = SheetPalette::new(&schema, &settings).unwrap();
+        assert_eq!(palette.palette, derived);
+        let css = compile(&settings, Some(&palette), None);
+        check_sheet(&css, RULE_COUNT);
+        for mode in Mode::ALL {
+            let props = resolve(&css, Some(mode.as_str()), mode);
+            let tokens = derived.tokens(mode);
+            assert_eq!(props["--page"], tokens.page.css(), "{}", mode.as_str());
+            assert_eq!(props["--text"], tokens.text.css(), "{}", mode.as_str());
+            assert_eq!(props["--accent"], tokens.accent.css(), "{}", mode.as_str());
+        }
+        for hex in [&own.page, &own.text, &own.accent] {
+            assert!(!css.contains(hex.as_str()), "{hex} reached the sheet");
+        }
+    }
+
     #[test]
     fn only_a_hash_and_css_is_a_sheet_file_name() {
         let hash = sheet_hash("x");
@@ -1798,9 +1903,17 @@ mod tests {
             pick(&["device", "light", "dark"]),
             pick(&["bonaccia", "burrasca"]),
             pick(&["#00ff7f", "#AA3300", ""]),
+            // Rarely: deriving a palette is most of a case's cost.
+            prop::option::weighted(
+                0.1,
+                prop::sample::select(vec![
+                    json!(""),
+                    json!({ "page": "#FFF8E7", "text": "#2b2118", "accent": "#b5451b" }),
+                ]),
+            ),
         )
             .prop_map(
-                |(size, line, density, heading, body, scheme, palette, accent)| {
+                |(size, line, density, heading, body, scheme, palette, accent, custom_palette)| {
                     let fields = [
                         ("text_size", size),
                         ("line_length", line),
@@ -1810,6 +1923,7 @@ mod tests {
                         ("scheme", scheme),
                         ("palette", palette),
                         ("accent", accent),
+                        ("custom_palette", custom_palette),
                     ];
                     Value::Object(
                         fields
@@ -1853,11 +1967,16 @@ mod tests {
                     scheme: settings.scheme,
                     palette: settings.palette.clone(),
                     accent: settings.accent.clone(),
+                    custom_palette: settings.custom_palette.clone(),
                     ..ThemeSettings::kernel_defaults()
                 };
                 let typed_palette = SheetPalette::new(&schema, &typed_only);
                 prop_assert_eq!(&css, &compile(&typed_only, typed_palette.as_ref(), None));
-                for value in raw.as_object().unwrap().values() {
+                let nested = raw.as_object().unwrap().values().flat_map(|value| match value {
+                    Value::Object(inner) => inner.values().collect(),
+                    other => vec![other],
+                });
+                for value in nested {
                     if let Value::String(s) = value
                         && s.len() >= 2
                         && !SPELLINGS.contains(&s.as_str())
