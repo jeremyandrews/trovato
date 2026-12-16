@@ -140,7 +140,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 116 tables: 83 site, 17 both, 16 operator (114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
+**Counts.** 119 tables: 83 site, 19 both, 17 operator (114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -186,6 +186,9 @@ so 29 are open.
 | `group_type` | both | `tenant_id`; NULL network | `tenant_id` | V13 | network types read live |
 | `image_style` | site | none | `tenant_id` | V26 | plugin `trovato_image_styles` |
 | `import_job` | site | `tenant_id` | not exported | - | job history; transient |
+| `inbound_endpoint` | operator | none | - | - | provider event endpoints, B484a |
+| `inbound_event` | both | `tenant_id` | not exported | - | provider events, B484a |
+| `inbound_route` | both | `tenant_id` | not exported | - | a plugin's provider account to site routes, B484a |
 | `item` | site | `tenant_id` | `tenant_id` | - | part 2 |
 | `item_accessibility` | site | `item_id` | via item | - | derived |
 | `item_counter` | site | `item_id` | via item | - | view counts |
@@ -1137,7 +1140,7 @@ would reuse.
 
 ## What S3 built
 
-`crates/kernel/src/tenant_scope/inventory.rs` holds the `### Tables` table as code: `TABLES` names every table a kernel or in tree plugin migration creates with its kind (`Site`, `Both`, `Operator`, `Fixture`), its export key, its violation and which hand kept list it is in, and `EXPORT_ORDER` lists the 100 site and both tables parents first. Counts: 83 site, 17 both, 16 operator, 9 fixture. One correction: `item_embed_state` was missing here (the design counted 82 site). `item.current_revision_id` and `item_revision.item_id` reference each other, so the order writes `item` first and `DEFERRED_REFERENCES` names that one edge.
+`crates/kernel/src/tenant_scope/inventory.rs` holds the `### Tables` table as code: `TABLES` names every table a kernel or in tree plugin migration creates with its kind (`Site`, `Both`, `Operator`, `Fixture`), its export key, its violation and which hand kept list it is in, and `EXPORT_ORDER` lists the 102 site and both tables parents first. Counts: 83 site, 19 both, 17 operator, 9 fixture. One correction: `item_embed_state` was missing here (the design counted 82 site). `item.current_revision_id` and `item_revision.item_id` reference each other, so the order writes `item` first and `DEFERRED_REFERENCES` names that one edge.
 
 The guard is a unit test that scans every `CREATE TABLE` in `crates/kernel/migrations/` and `plugins/*/migrations/` (minus tables a later migration drops, renames followed). It needs no database, so it covers `item_embeddings` and the plugins whose migrations a scratch `trovato migrate` does not run. It fails naming each table the registry lacks or names without a migration. `PER_SITE_TABLES`, `SITE_TAGGED_TABLES`, `PLUGIN_SITE_TABLES`, `KERNEL_WRITTEN_TABLES` and `NETWORK_ONLY_TABLES` stay constants (the callers use them as slices); a test checks each against the registry flags, so none can drift. Deriving them is left for the part that makes a table per site and changes its list.
 

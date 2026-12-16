@@ -218,6 +218,11 @@ pub const ROUTES_ALLOWED: &[(&str, &str, &str)] = &[
         "inbound webhook, authenticated by the provider's signature, not by a person",
     ),
     (
+        "POST",
+        "/_in/{endpoint_id}",
+        "inbound provider event, authenticated by the endpoint's scheme, not by a person",
+    ),
+    (
         "ANY",
         "/{plugin page route}",
         "a plugin's own page route (tap_page): its writes go through the host functions the manifest declares; plugins calling tools is out of scope here",

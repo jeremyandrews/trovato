@@ -453,6 +453,27 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "inbound_endpoint",
+        kind: TableKind::Operator,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "inbound_event",
+        kind: TableKind::Both,
+        export: ExportKey::NotExported,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "inbound_route",
+        kind: TableKind::Both,
+        export: ExportKey::NotExported,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "item",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
@@ -1131,6 +1152,8 @@ pub const EXPORT_ORDER: &[&str] = &[
     "group_type",
     "image_style",
     "import_job",
+    "inbound_event",
+    "inbound_route",
     "item_accessibility",
     "item_counter",
     "item_embed_state",
@@ -1567,10 +1590,11 @@ mod tests {
     fn the_registry_counts_are_the_designs_with_its_corrections() {
         // The design's Inventory said 82 site, 17 both, 15 operator (16 with `background_turn`) and 9
         // fixtures; `item_embed_state` (plugin `trovato_semantic`) is the
-        // one site table added since it was written.
+        // one site table added since it was written, and the inbound tables
+        // (B484a: two both, one operator).
         assert_eq!(count(TableKind::Site), 83);
-        assert_eq!(count(TableKind::Both), 17);
-        assert_eq!(count(TableKind::Operator), 16);
+        assert_eq!(count(TableKind::Both), 19);
+        assert_eq!(count(TableKind::Operator), 17);
         assert_eq!(count(TableKind::Fixture), 9);
     }
 }
