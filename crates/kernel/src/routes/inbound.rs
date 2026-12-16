@@ -9,6 +9,7 @@
 //! verified; 404 unknown or disabled endpoint; 413 too large; 429 rate limited
 //! or a `none` endpoint's queue is full; 503 so the provider retries.
 
+use axum::Extension;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -16,6 +17,7 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::routing::post;
 
 use crate::inbound::intake::{self, Refused};
+use crate::middleware::RequestedPath;
 use crate::state::AppState;
 
 /// The prefix every endpoint lives under.
@@ -35,16 +37,23 @@ pub fn is_intake(method: &Method, path: &str) -> bool {
     *method == Method::POST && is_intake_path(path)
 }
 
+/// The intake route.
 pub fn router() -> Router<AppState> {
     Router::new().route("/_in/{endpoint_id}", post(receive))
 }
 
+/// A language prefix is stripped before routing, after the host and rate limit
+/// checks looked at the original path, so a prefixed address is refused here.
 async fn receive(
     State(state): State<AppState>,
+    asked: Option<Extension<RequestedPath>>,
     Path(endpoint_id): Path<String>,
     headers: HeaderMap,
     body: Body,
 ) -> StatusCode {
+    if asked.is_some_and(|Extension(asked)| !is_intake_path(&asked.0)) {
+        return StatusCode::NOT_FOUND;
+    }
     let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
         return StatusCode::PAYLOAD_TOO_LARGE;
     };

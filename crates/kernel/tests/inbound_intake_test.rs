@@ -182,15 +182,29 @@ fn a_signed_event_is_stored_once_and_queued_once() {
         );
 
         assert_eq!(events(&app.db, &id).await, 1);
-        assert_eq!(jobs(&app.db, &plugin).await, vec![Some(site)]);
-        let (state, job): (String, Option<i64>) =
-            sqlx::query_as("SELECT state, job_id FROM inbound_event WHERE endpoint_id = $1")
-                .bind(&id)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let (state, stored, queue, payload, tenant, event): (
+            String,
+            Vec<u8>,
+            String,
+            Value,
+            Option<Uuid>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT e.state, e.body, q.queue_name, q.payload, q.tenant_id, e.id \
+                 FROM inbound_event e JOIN plugin_queue q ON q.id = e.job_id \
+                 WHERE e.endpoint_id = $1 AND q.plugin_name = $2",
+        )
+        .bind(&id)
+        .bind(&plugin)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(state, "queued");
-        assert!(job.is_some());
+        assert_eq!(stored, br#"{"id":"evt_1"}"#);
+        assert_eq!(queue, "inbound");
+        assert_eq!(payload, json!({ "event": event }));
+        assert_eq!(tenant, Some(site));
+        assert_eq!(jobs(&app.db, &plugin).await, vec![Some(site)]);
     });
 }
 
@@ -302,22 +316,13 @@ fn a_none_body_cannot_claim_another_events_id() {
 
 #[test]
 fn the_intake_needs_no_session_csrf_or_token_and_sets_no_cookie() {
+    // That an ordinary plugin route refuses such a request is `plugin_api_test`'s to prove.
     run_test(async {
         let app = shared_app().await;
         let (id, _) = routed_endpoint(&app.db, "none", json!({}), vec![]).await;
         let response = post_response(app, &id, b"{}", &[]).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get("set-cookie").is_none());
-
-        let ordinary = app
-            .request(
-                Request::post("/api/v1/tokens")
-                    .header("content-type", "application/json")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await;
-        assert!(ordinary.status().is_client_error(), "{}", ordinary.status());
     });
 }
 
@@ -540,6 +545,84 @@ fn a_body_that_routing_needs_as_json_but_is_not_answers_400() {
 }
 
 #[test]
+fn a_signed_event_id_holding_nul_is_refused_without_a_write() {
+    run_test(async {
+        let app = shared_app().await;
+        let (id, _) = routed_endpoint(&app.db, "hmac-sha256-header", hmac_options(), vec![]).await;
+        let body = br#"{"id":"evt\u0000x"}"#;
+        let status = post(app, &id, body, &[("x-signature", &sign(KEY, body))]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(events(&app.db, &id).await, 0);
+    });
+}
+
+#[test]
+fn a_full_none_endpoint_still_acknowledges_a_duplicate_and_restores_its_job() {
+    run_test(async {
+        let app = shared_app().await;
+        let (id, plugin) =
+            routed_endpoint(&app.db, "none", json!({ "queued_cap": 1 }), vec![]).await;
+        assert_eq!(post(app, &id, b"1", &[]).await, StatusCode::OK);
+        sqlx::query("DELETE FROM plugin_queue WHERE plugin_name = $1")
+            .bind(&plugin)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(post(app, &id, b"1", &[]).await, StatusCode::OK);
+        assert_eq!(post(app, &id, b"1", &[]).await, StatusCode::OK);
+        assert_eq!(
+            post(app, &id, b"2", &[]).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(jobs(&app.db, &plugin).await.len(), 1);
+        assert_eq!(events(&app.db, &id).await, 1);
+    });
+}
+
+/// `n` concurrent posts of the bodies `body(0..n)`, as their statuses.
+async fn post_together(
+    app: &'static TestApp,
+    endpoint: &str,
+    n: usize,
+    body: impl Fn(usize) -> Vec<u8>,
+) -> Vec<StatusCode> {
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..n {
+        let (endpoint, body) = (endpoint.to_string(), body(i));
+        set.spawn(async move { post(app, &endpoint, &body, &[]).await });
+    }
+    set.join_all().await
+}
+
+#[test]
+fn concurrent_events_cannot_pass_a_none_endpoints_cap() {
+    run_test(async {
+        let app = shared_app().await;
+        let (id, _) = routed_endpoint(&app.db, "none", json!({ "queued_cap": 2 }), vec![]).await;
+        let statuses = post_together(app, &id, 8, |i| i.to_string().into_bytes()).await;
+        assert_eq!(statuses.iter().filter(|s| s.is_success()).count(), 2);
+        assert_eq!(events(&app.db, &id).await, 2);
+    });
+}
+
+#[test]
+fn concurrent_redeliveries_restore_one_job() {
+    run_test(async {
+        let app = shared_app().await;
+        let (id, plugin) = routed_endpoint(&app.db, "none", json!({}), vec![]).await;
+        assert_eq!(post(app, &id, b"1", &[]).await, StatusCode::OK);
+        sqlx::query("DELETE FROM plugin_queue WHERE plugin_name = $1")
+            .bind(&plugin)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let statuses = post_together(app, &id, 8, |_| b"1".to_vec()).await;
+        assert!(statuses.iter().all(|s| s.is_success()));
+        assert_eq!(jobs(&app.db, &plugin).await.len(), 1);
+    });
+}
+
+#[test]
 fn a_none_endpoint_refuses_events_past_its_queued_cap() {
     run_test(async {
         let app = shared_app().await;
@@ -690,6 +773,7 @@ fn endpoints_that_break_the_rules_are_refused() {
 }
 
 const NETWORK_HOST: &str = "network.b484a-inbound.invalid";
+const ALIAS_HOST: &str = "old.b484a-inbound.invalid";
 
 fn host_app() -> &'static TestApp {
     static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
@@ -699,6 +783,7 @@ fn host_app() -> &'static TestApp {
             handle.block_on(TestApp::with_config(|config| {
                 config.runtime.tenant_resolution = TenantResolution::Host;
                 config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                config.runtime.site_url_aliases = vec![ALIAS_HOST.to_string()];
             }))
         })
         .join()
@@ -750,6 +835,15 @@ fn with_a_network_host_the_intake_answers_there_and_nowhere_else() {
             post(app, &id, b"[]", &[("host", &blog_host)]).await,
             StatusCode::NOT_FOUND
         );
+        for (path, host) in [
+            (format!("/it/_in/{id}"), blog_host.as_str()),
+            (format!("/it/_in/{id}"), NETWORK_HOST),
+            (format!("/_in/{id}"), ALIAS_HOST),
+        ] {
+            let request = Request::post(path.as_str()).header("host", host);
+            let response = app.request(request.body(Body::from("[1]")).unwrap()).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path} on {host}");
+        }
         assert_eq!(events(&app.db, &id).await, 1);
     });
 }
