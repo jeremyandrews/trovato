@@ -468,7 +468,9 @@ impl GroupService {
         // legacy anonymous row, say), has no membership to give. An id that names no
         // account at all still fails the membership's foreign key, so the group is
         // not created.
-        let person = matches!(creator.actor(), crate::tap::Actor::User(_))
+        // Asked only when the type would make the creator a member at all.
+        let person = t.creator_membership
+            && matches!(creator.actor(), crate::tap::Actor::User(_))
             && !sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND service_kind IS NOT NULL)",
             )

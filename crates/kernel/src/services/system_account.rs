@@ -7,8 +7,9 @@
 //! changes what background work may do by editing the role like any other.
 //!
 //! [`context`] builds the principal. It costs two statements (the account, and
-//! its role grants) and is built per background dispatch or per job drain, never
-//! per web request.
+//! its role grants); [`context_or_unloaded`], which background dispatches use,
+//! reuses it per tenant until the permission cache is cleared, so a dispatch on
+//! the request path costs none once warm.
 
 use anyhow::{Context, Result};
 use sqlx::PgPool;
@@ -76,12 +77,21 @@ pub async fn account_id(pool: &PgPool, tenant: Uuid) -> Result<Uuid> {
 
 /// [`context`], or the unloaded system principal when it cannot be built.
 ///
-/// The failure is logged and fails closed: the unloaded principal holds no
-/// permission, so background work that could not load its account does nothing
-/// it was not granted rather than something it should not.
+/// Reused from a per tenant cache, so a dispatch on the request path costs no
+/// statement once warm; cleared whenever the permission cache is. The failure
+/// is logged and fails closed: the unloaded principal holds no permission, so
+/// background work that could not load its account does nothing it was not
+/// granted rather than something it should not. It is not cached.
 pub async fn context_or_unloaded(pool: &PgPool) -> UserContext {
+    let key = key(pool, crate::tenant_scope::write_tenant());
+    if let Some(hit) = cached(&key) {
+        return hit;
+    }
     match context(pool).await {
-        Ok(context) => context,
+        Ok(context) => {
+            remember(key, &context);
+            context
+        }
         Err(e) => {
             tracing::warn!(error = %e, "could not load the system account, background work holds no permission");
             UserContext::system_unloaded()
@@ -105,4 +115,61 @@ pub async fn context_of(pool: &PgPool, account: Uuid, tenant: Uuid) -> Result<Us
         .context("failed to acquire a connection for the system account")?;
     let permissions = grants(&mut conn, account, tenant).await?;
     Ok(UserContext::system(account, permissions))
+}
+
+/// How long a built principal is reused when no permission change clears it
+/// sooner: a backstop for a grant edited by hand in the database.
+const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The built principal of each tenant's `system` account, so background
+/// dispatches on the request path (a vote's tap, a ranked gather, a group
+/// event, an upload's scan) cost no statement once warm. Cleared with the
+/// permission cache ([`clear_cached`]), here and, through the generation
+/// bump, on every other server.
+static CACHED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<CacheKey, (std::time::Instant, UserContext)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// A cache entry's key: the database (a process may hold pools on more than
+/// one, as tests do) and the tenant.
+type CacheKey = (Option<String>, Uuid);
+
+fn key(pool: &PgPool, tenant: Uuid) -> CacheKey {
+    (
+        pool.connect_options().get_database().map(str::to_string),
+        tenant,
+    )
+}
+
+fn cached(key: &CacheKey) -> Option<UserContext> {
+    let map = CACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.get(key)
+        .filter(|(at, _)| at.elapsed() < CACHE_TTL)
+        .map(|(_, context)| context.clone())
+}
+
+fn remember(key: CacheKey, context: &UserContext) {
+    CACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, (std::time::Instant::now(), context.clone()));
+}
+
+/// Forget every built `system` principal: a role's grants changed. Called by
+/// the permission service whenever it clears its own cache.
+pub fn clear_cached() {
+    CACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
+/// Forget `tenant`'s built `system` principal: a site's grants changed.
+pub fn clear_cached_tenant(tenant: Uuid) {
+    CACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(_, t), _| *t != tenant);
 }

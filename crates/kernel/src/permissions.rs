@@ -372,6 +372,7 @@ impl PermissionService {
     /// Clear this server's cache only: what another server's bump does here.
     pub fn clear_local(&self) {
         self.inner.user_cache.invalidate_all();
+        crate::services::system_account::clear_cached();
     }
 
     /// Clear this server's cache of one site's entries, and no other site's:
@@ -379,6 +380,7 @@ impl PermissionService {
     /// any site's request (no site in the key) go too: they cannot be told
     /// from the site's.
     pub fn clear_local_tenant(&self, tenant: Uuid) {
+        crate::services::system_account::clear_cached_tenant(tenant);
         // Infallible: the cache is built with invalidation closures.
         let _ = self
             .inner

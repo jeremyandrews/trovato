@@ -1,11 +1,12 @@
 -- BG95: the `system` and `deleted user` accounts are protected where every
 -- path goes through: refuse to unblock them, to give them a password, to clear
--- their service marker, and to take the `system` role from the `system`
--- account. (Deleting one is refused by `User::delete_row`.) The `system` role's
--- grants stay editable like any role's.
+-- their service marker, to take the `system` role from the `system` account,
+-- and to rename or delete a `system` role (the network's, or a site's while its
+-- site exists). (Deleting an account is refused by `User::delete_row`.) The
+-- `system` role's grants stay editable like any role's.
 --
 -- Expand only: the previous release never writes these rows' status, password
--- or marker, and never removes this assignment.
+-- or marker, never removes this assignment, and has no `system` role to rename.
 
 CREATE OR REPLACE FUNCTION protect_service_account() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -48,3 +49,34 @@ $$;
 CREATE OR REPLACE TRIGGER user_roles_protect_system_role
     BEFORE DELETE ON user_roles
     FOR EACH ROW EXECUTE FUNCTION protect_system_role_assignment();
+
+-- A `system` role keeps its name and stays: background work finds it by name,
+-- and the assignment guard above asks for it by name. A site's goes with its
+-- site (the site row is gone by the time the cascade reaches the role).
+CREATE OR REPLACE FUNCTION protect_system_role() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF (OLD.tenant_id IS NULL AND OLD.name = 'system')
+       OR (OLD.tenant_id IS NOT NULL AND OLD.local_name = 'system'
+           AND EXISTS (SELECT 1 FROM tenant t WHERE t.id = OLD.tenant_id)) THEN
+        IF TG_OP = 'DELETE' THEN
+            RAISE EXCEPTION 'cannot delete the system role: background work acts with it'
+                USING ERRCODE = 'check_violation';
+        END IF;
+        IF NEW.name IS DISTINCT FROM OLD.name
+           OR NEW.local_name IS DISTINCT FROM OLD.local_name
+           OR NEW.tenant_id IS DISTINCT FROM OLD.tenant_id THEN
+            RAISE EXCEPTION 'cannot rename the system role: background work finds it by name'
+                USING ERRCODE = 'check_violation';
+        END IF;
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER roles_protect_system
+    BEFORE UPDATE OR DELETE ON roles
+    FOR EACH ROW EXECUTE FUNCTION protect_system_role();

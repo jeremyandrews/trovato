@@ -2212,8 +2212,8 @@ impl ItemService {
 
     /// Whether `user` may write a translation of `item`: `edit` access on it,
     /// or [`TRANSLATE_CONTENT`] and `view` access, the rule the admin
-    /// translation screens apply. The background principal passes, as it does
-    /// [`Self::check_access`].
+    /// translation screens apply. The background principal is decided the same
+    /// way, from its role's grants.
     pub async fn may_translate(&self, item: &Item, user: &UserContext) -> bool {
         if self.check_access(item, "edit", user).await.unwrap_or(false) {
             return true;
@@ -2319,10 +2319,10 @@ impl ItemService {
         .await
         .context("failed to list item translations")?;
 
-        // The background principal reads with kernel authority, as `get-item`
-        // does for it: no field tier. Every other viewer gets one decision per
-        // distinct (type, group context), each row decided as its own item.
-        if !user.is_background() {
+        // One decision per distinct (type, group context), each row decided as
+        // its own item. The background principal too: it reads the fields its
+        // role grants, like anyone.
+        {
             let asked: Vec<(Uuid, String, Vec<String>)> = rows
                 .iter()
                 .map(|row| {
@@ -3101,10 +3101,10 @@ impl ItemService {
     /// not make an item unsaveable.
     ///
     /// One query for the whole set of files the write names, and one for the
-    /// items that already reference them. Administrators and the kernel
-    /// background principal pass, as they do every other write gate. Config
-    /// import does not come through here: it is operator trusted and has no
-    /// acting user (see `config_storage::direct`).
+    /// items that already reference them. Administrators pass, as they do every
+    /// other write gate; the background principal is decided like anyone, from
+    /// its role's grants. Config import does not come through here: it writes
+    /// as the `system` account (see `config_storage::direct`).
     async fn authorize_new_file_references(
         &self,
         item_id: Option<Uuid>,
@@ -3187,7 +3187,7 @@ impl ItemService {
             .iter()
             .filter(|f| {
                 if f.item_ids.is_empty() {
-                    viewer.authenticated && viewer.id == f.owner_id
+                    viewer.is_author(f.owner_id)
                 } else {
                     f.item_ids.iter().any(|id| viewable.contains(id))
                 }
@@ -3489,9 +3489,9 @@ impl ItemService {
     /// that the per page check in [`Self::filter_search_results`] decides
     /// those rows (and logs each one it drops).
     ///
-    /// - An administrator or the background principal bypasses every rule,
-    ///   as the check's first step does: every status, on every requested
-    ///   stage.
+    /// - An administrator bypasses every rule, as the check's first step
+    ///   does: every status, on every requested stage. The background principal
+    ///   is not an administrator and gets the site rule below.
     /// - Anyone else gets the site rule, [`crate::access::sql::site_rule_sql`],
     ///   built from the same table of role grants the check reads: a
     ///   published item on a stage that is not Internal with `access
@@ -3637,7 +3637,8 @@ impl ItemService {
     /// The rule is [`crate::access::decide_item_access`], a pure function
     /// (B401); this gathers its facts ([`Self::access_facts`]) and returns
     /// its answer. Its steps, in order:
-    /// 1. Admin and background-principal bypass (always allowed)
+    /// 1. Admin bypass (always allowed); the background principal is decided
+    ///    by the steps below, from its role's grants
     /// 2. Stage visibility — anonymous users are denied on internal stages
     /// 3. Group rules — an item a group type governs is decided by them alone
     /// 4. Published fast-path — public-stage + published + "access content"
@@ -4261,8 +4262,8 @@ impl ItemService {
     /// The field access blocks of the items `ids` for `user` (B485b): the
     /// groups holding each item and the viewer's roles there, read in one
     /// query. Empty when the decision cannot depend on them (an administrator,
-    /// who bypasses field access, the background principal, which holds no
-    /// group standing, or no plugin answering the tap), so a caller reads a missing id as "no block needed".
+    /// who bypasses field access, or no plugin answering the tap), so a caller
+    /// reads a missing id as "no block needed".
     ///
     /// Unreadable group facts give every item a block with no groups: a rule
     /// that needs a group role then denies, as item access denies governed
@@ -4288,11 +4289,7 @@ impl ItemService {
     where
         E: sqlx::PgExecutor<'e>,
     {
-        if ids.is_empty()
-            || user.is_admin()
-            || user.is_background()
-            || !self.field_access_is_decided()
-        {
+        if ids.is_empty() || user.is_admin() || !self.field_access_is_decided() {
             return HashMap::new();
         }
         match self.inner.groups.field_blocks(db, ids, user).await {
@@ -4324,7 +4321,7 @@ impl ItemService {
         group_id: Uuid,
         user: &UserContext,
     ) -> Option<FieldAccessItem> {
-        if user.is_admin() || user.is_background() || !self.field_access_is_decided() {
+        if user.is_admin() || !self.field_access_is_decided() {
             return None;
         }
         match self
@@ -4665,14 +4662,6 @@ impl ItemService {
         stored: Option<&serde_json::Value>,
         item: Option<&FieldAccessItem>,
     ) -> Result<Option<serde_json::Value>, WriteDenied> {
-        // The kernel-internal background principal (P11c / D-40) writes as
-        // nobody: it carries no human identity and holds no permissions, so
-        // every governed field would be denied to it and a cron job re-saving
-        // an item would fail. It is also constructed by no web, session or auth
-        // path, so this is not a channel a user can reach.
-        if user.is_background() {
-            return Ok(submitted.cloned());
-        }
         let Some(submitted) = submitted else {
             return Ok(None);
         };
@@ -4916,10 +4905,12 @@ impl ItemService {
     }
 
     /// Delete what has outlived its retention window at `now` (a Unix
-    /// timestamp): expired items, each through [`Self::delete`] as the
-    /// background principal so taps, aliases, the search index and
-    /// caches behave as for a manual delete, then expired past revisions. An
-    /// item's current revision is never deleted by this. At most
+    /// timestamp): expired items, each through [`Self::delete`] as its site's
+    /// `system` account so taps, aliases, the search index and caches behave as
+    /// for a manual delete, then expired past revisions, each only when that
+    /// account may delete it ([`Self::may_delete_revisions`]). What the role
+    /// does not grant stays, and is tried again next run. An item's current
+    /// revision is never deleted by this. At most
     /// `RETENTION_ROUNDS` batches of `RETENTION_BATCH` items and as many batches of
     /// revisions per call; the cron task runs again.
     ///
@@ -4929,6 +4920,10 @@ impl ItemService {
     /// logged and left for the next run.
     pub async fn enforce_retention(&self, now: i64) -> Result<RetentionOutcome> {
         let mut outcome = RetentionOutcome::default();
+        // Each site's `system` account, holding its own role's grants, built
+        // once for the run: the run touches as many sites as it touches, not
+        // as many items.
+        let mut systems: HashMap<Uuid, UserContext> = HashMap::new();
         // A few batches a run. What could not be deleted is left out of the
         // next batch, so an item that cannot be deleted does not hold the
         // rest back.
@@ -4954,16 +4949,11 @@ impl ItemService {
                     }
                 }
                 // In the item's own site, so what the delete takes with it
-                // (menu links by path) stays that site's.
+                // (menu links by path) stays that site's, and as that site's
+                // `system` account.
                 let site = Some(tenant).filter(|t| *t != crate::models::tenant::DEFAULT_TENANT_ID);
-                // As that site's `system` account, holding its role's grants.
-                let deleted = crate::tenant_scope::for_job(site, async {
-                    let system =
-                        crate::services::system_account::context_or_unloaded(&self.inner.pool)
-                            .await;
-                    self.delete(id, &system).await
-                })
-                .await;
+                let system = self.retention_principal(&mut systems, tenant).await;
+                let deleted = crate::tenant_scope::for_job(site, self.delete(id, &system)).await;
                 match deleted {
                     Ok(true) => outcome.items += 1,
                     Ok(false) => failed.push(id),
@@ -4974,8 +4964,6 @@ impl ItemService {
                 }
             }
         }
-        let background =
-            crate::services::system_account::context_or_unloaded(&self.inner.pool).await;
         let mut failed_revisions: Vec<Uuid> = Vec::new();
         for _ in 0..RETENTION_ROUNDS {
             let batch =
@@ -4984,7 +4972,30 @@ impl ItemService {
             if batch.is_empty() {
                 break;
             }
-            for (item_id, revision_id) in batch {
+            for (item_id, revision_id, tenant) in batch {
+                // Decided like any revision delete: the site's `system` role
+                // must hold `delete revisions` and delete access on the item.
+                let site = Some(tenant).filter(|t| *t != crate::models::tenant::DEFAULT_TENANT_ID);
+                let system = self.retention_principal(&mut systems, tenant).await;
+                let allowed = crate::tenant_scope::for_job(site, async {
+                    match self.load(item_id).await? {
+                        Some(item) => self.may_delete_revisions(&item, &system).await,
+                        None => Ok(false),
+                    }
+                })
+                .await;
+                match allowed {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        failed_revisions.push(revision_id);
+                        continue;
+                    }
+                    Err(error) => {
+                        warn!(%item_id, %revision_id, %error, "retention: revision access not decided");
+                        failed_revisions.push(revision_id);
+                        continue;
+                    }
+                }
                 match Item::delete_revision(&self.inner.pool, item_id, revision_id).await {
                     Ok(true) => {
                         outcome.revisions += 1;
@@ -4992,7 +5003,7 @@ impl ItemService {
                         self.audit(
                             "delete_revision",
                             item_id,
-                            Some(&background),
+                            Some(&system),
                             serde_json::json!({ "revision_id": revision_id, "reason": "retention" }),
                         )
                         .await;
@@ -5006,6 +5017,26 @@ impl ItemService {
             }
         }
         Ok(outcome)
+    }
+
+    /// The `system` principal of `tenant` for a retention run, built in that
+    /// site's scope the first time the run meets the site.
+    async fn retention_principal(
+        &self,
+        systems: &mut HashMap<Uuid, UserContext>,
+        tenant: Uuid,
+    ) -> UserContext {
+        if let Some(system) = systems.get(&tenant) {
+            return system.clone();
+        }
+        let site = Some(tenant).filter(|t| *t != crate::models::tenant::DEFAULT_TENANT_ID);
+        let system = crate::tenant_scope::for_job(
+            site,
+            crate::services::system_account::context_or_unloaded(&self.inner.pool),
+        )
+        .await;
+        systems.insert(tenant, system.clone());
+        system
     }
 
     /// Decide whether a write may set an item's own comment override
@@ -5769,8 +5800,8 @@ impl ItemService {
     /// The workflow half: a transition from `from` to `to` whose permission the
     /// user holds. The other half, that the user may edit the item (a plugin's
     /// Deny included), is the caller's, decided before this is asked. An
-    /// administrator, or the kernel background principal, may move any item to
-    /// any stage that exists. A stage that does not exist is never a target.
+    /// administrator may move any item to any stage that exists. A stage that
+    /// does not exist is never a target.
     fn may_move(&self, view: &StageView, from: Uuid, to: Uuid, user: &UserContext) -> bool {
         if view.stage(to).is_none() {
             return false;

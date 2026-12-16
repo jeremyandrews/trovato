@@ -192,6 +192,10 @@ impl GeoService {
             stop: false,
             message,
         };
+        // The `system` account the provider plugin runs as, built before the
+        // pacing lock is taken so no database wait sits inside it (reused from
+        // its cache once warm).
+        let system = crate::services::system_account::context_or_unloaded(&self.services.db).await;
         let gate = self.gate(plugin);
         let Ok(mut last_start) = tokio::time::timeout(MAX_PACE_WAIT, gate.lock()).await else {
             return Err(fall(format!("{plugin} is busy; its rate limit is reached")));
@@ -214,10 +218,7 @@ impl GeoService {
             return Err(fall("the geo.geocode slot is not registered".into()));
         };
         *last_start = Some(Instant::now());
-        let state = RequestState::new(
-            crate::services::system_account::context_or_unloaded(&self.services.db).await,
-            self.services.clone(),
-        );
+        let state = RequestState::new(system, self.services.clone());
         let outcome = self
             .dispatcher
             .dispatch_to_plugin_outcome(tap, input, plugin, state)

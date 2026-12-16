@@ -1512,7 +1512,17 @@ async fn cancel_refusal(
     target_id: uuid::Uuid,
 ) -> Result<(User, User), Response> {
     let actor = require_permission(state, session, "administer users").await?;
-    let Some(target) = state.users().find_by_id(target_id).await.ok().flatten() else {
+    // A service account (`system`, `deleted user`) is not a person who could
+    // be cancelled: blocking it changes nothing, and unpublishing or
+    // reassigning what it holds would undo what the kernel keeps there.
+    let Some(target) = state
+        .users()
+        .find_by_id(target_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|t| !t.is_service())
+    else {
         return Err(render_not_found());
     };
     if !may_act_on(state, &actor, &target).await {

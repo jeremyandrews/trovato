@@ -17,14 +17,22 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_users_service_kind
 -- The `system` role: exactly what background work needs, derived from what the
 -- cron, queue and plugin background paths do. An operator edits it like any
 -- role at /admin/people/permissions.
--- A network role already named `system` that someone else holds would gain what
--- background work needs: refuse, so no one gains access in this migration.
+-- A role already named `system` that someone holds, on the network or on a
+-- site, would gain what background work needs: refuse, so no one gains access
+-- in this migration. A site's `system` role is never assigned (its `system`
+-- account holds it by being that site's), so any assignment of one is a person.
 DO $$
 BEGIN
     IF EXISTS (
         SELECT 1 FROM roles r JOIN user_roles ur ON ur.role_id = r.id
         WHERE r.name = 'system' AND r.tenant_id IS NULL
           AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = ur.user_id AND u.service_kind = 'system')
+    ) OR EXISTS (
+        SELECT 1 FROM roles r JOIN user_tenant_role utr ON utr.role_id = r.id
+        WHERE r.tenant_id IS NOT NULL AND r.local_name = 'system'
+    ) OR EXISTS (
+        SELECT 1 FROM roles r JOIN user_roles ur ON ur.role_id = r.id
+        WHERE r.tenant_id IS NOT NULL AND r.local_name = 'system'
     ) THEN
         RAISE EXCEPTION 'a role named "system" is already assigned to accounts: rename it before upgrading, the kernel keeps its own "system" role for background work';
     END IF;
@@ -75,14 +83,19 @@ DECLARE
     kind TEXT;
     wanted TEXT;
     taken TEXT;
+    n INT;
 BEGIN
     FOREACH kind IN ARRAY ARRAY['system', 'deleted'] LOOP
         IF NOT EXISTS (SELECT 1 FROM users WHERE tenant_id = tenant AND service_kind = kind) THEN
             wanted := CASE kind WHEN 'system' THEN 'system' ELSE 'deleted user' END;
+            -- A name a person already has stays theirs: the first free one of
+            -- `wanted (service)`, `wanted (service 2)`, and so on.
             taken := wanted;
-            IF EXISTS (SELECT 1 FROM users WHERE tenant_id = tenant AND LOWER(name) = LOWER(wanted)) THEN
-                taken := wanted || ' (service)';
-            END IF;
+            n := 1;
+            WHILE EXISTS (SELECT 1 FROM users WHERE tenant_id = tenant AND LOWER(name) = LOWER(taken)) LOOP
+                taken := wanted || ' (service' || CASE WHEN n = 1 THEN '' ELSE ' ' || n::text END || ')';
+                n := n + 1;
+            END LOOP;
             INSERT INTO users (id, name, pass, mail, is_admin, status, tenant_id, service_kind)
             VALUES (gen_random_uuid(), taken, '', '', FALSE, 0, tenant, kind);
         END IF;

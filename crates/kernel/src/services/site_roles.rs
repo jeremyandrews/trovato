@@ -47,6 +47,10 @@ pub const OWNER: &str = "owner";
 pub const AUTHOR: &str = "author";
 /// The site role that moderates comments.
 pub const MODERATOR: &str = "moderator";
+/// The site role its `system` service account acts with: what the site's
+/// background work may do there. Seeded by the database with the site, edited
+/// like any role, and assigned to nobody.
+pub const SYSTEM: &str = "system";
 
 /// What [`OWNER`] holds on its site.
 pub const OWNER_PERMISSIONS: &[&str] = &[
@@ -383,6 +387,8 @@ fn kept_role(name: &str) -> Option<&'static str> {
         Some("every site has it from its creation, and site creation and membership name it")
     } else if is_implicit(name) {
         Some("every site has it: it is what visitors and signed in accounts hold on the site")
+    } else if name == SYSTEM {
+        Some("it is what the site's background work holds, through the site's `system` account")
     } else {
         None
     }
@@ -485,6 +491,9 @@ pub async fn add_member(
     }
     if let Some(role) = roles.iter().find(|r| is_implicit(r)) {
         bail!("{role:?} is held by everyone it names on the site and is assigned to nobody");
+    }
+    if roles.contains(&SYSTEM) {
+        bail!("{SYSTEM:?} is what the site's background work holds and is assigned to nobody");
     }
     let tenant = find_site(pool, machine_name).await?;
     let mut role_ids = Vec::with_capacity(roles.len());

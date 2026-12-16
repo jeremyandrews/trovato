@@ -691,7 +691,9 @@ impl Sql<'_> {
                 match cond {
                     Cond::Published => terms.push("item.status = 1".to_string()),
                     Cond::Unpublished => terms.push("item.status <> 1".to_string()),
-                    Cond::Own if self.viewer.authenticated => {
+                    // The one ownership rule: a signed in person, never the
+                    // anonymous visitor or the `system` account.
+                    Cond::Own if self.viewer.signed_in_person() => {
                         terms.push(format!("item.author_id = {}::uuid", self.uid));
                     }
                     Cond::Own => possible = false,

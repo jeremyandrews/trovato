@@ -426,10 +426,14 @@ fn the_anonymous_role_applies_to_the_anonymous_user() {
         )
         .await;
         let files = app.state.files();
-        assert_eq!(
-            files.upload_limit(uuid::Uuid::now_v7(), "text/plain").await,
-            1500
-        );
+        // What an anonymous upload records as its owner: the anonymous
+        // context's own id (the marker row), and an id naming no account.
+        for owner in [
+            trovato_kernel::tap::UserContext::anonymous().id,
+            uuid::Uuid::now_v7(),
+        ] {
+            assert_eq!(files.upload_limit(owner, "text/plain").await, 1500);
+        }
         let (id, _, _) = user_with_roles(app, &[]).await;
         assert_eq!(files.upload_limit(id, "text/plain").await, 3000);
     });

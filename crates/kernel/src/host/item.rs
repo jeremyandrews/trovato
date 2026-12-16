@@ -19,12 +19,12 @@
 //!   A denied read is indistinguishable from a missing item and writes `null`,
 //!   so the error cannot be used to confirm that a draft exists. A denied write
 //!   returns [`host_errors::ERR_ITEM_ACCESS_DENIED`].
-//! - **Background**: cron and the queue worker, under the kernel-internal
-//!   background principal, which carries no identity and holds no permissions.
-//!   A plugin that needs kernel authority there declares `item_background =
-//!   true`; the call then goes to the service as the background principal,
-//!   which passes the access decision and both write gates. Without it the call
-//!   returns [`host_errors::ERR_ITEM_BACKGROUND_DENIED`].
+//! - **Background**: cron and the queue worker, acting as the `system` service
+//!   account. A plugin that reads or writes items there declares
+//!   `item_background = true`; the call then goes to the service as that
+//!   account, decided like any other: item access, the field tier and both
+//!   write gates, from what the `system` role grants. Without the capability
+//!   the call returns [`host_errors::ERR_ITEM_BACKGROUND_DENIED`].
 //!
 //! # What a write does
 //!
@@ -82,8 +82,8 @@ enum Acting {
 }
 
 impl Acting {
-    /// The user a write is made as: the requesting user, or the background
-    /// principal for kernel authority. `None` for a refused call.
+    /// The user a write is made as: the requesting user, or the `system`
+    /// account in the background. `None` for a refused call.
     fn writer(&self) -> Option<UserContext> {
         match self {
             Self::As(user) => Some((**user).clone()),

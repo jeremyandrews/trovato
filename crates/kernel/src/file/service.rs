@@ -504,29 +504,23 @@ impl FileService {
         if limits.sets_nothing() {
             return Ok((limits, Vec::new()));
         }
-        let mut roles: Vec<String> = sqlx::query_scalar(
+        // The roles assigned to them, and the one every visitor or signed in
+        // account holds, in one statement: an owner with no account row, or
+        // the anonymous marker row, is a visitor who is not signed in.
+        let roles: Vec<String> = sqlx::query_scalar(
             "SELECT r.name FROM roles r JOIN user_roles ur ON ur.role_id = r.id \
-             WHERE ur.user_id = $1",
+             WHERE ur.user_id = $1 \
+             UNION ALL \
+             SELECT CASE WHEN EXISTS (SELECT 1 FROM users u WHERE u.id = $1 \
+                                        AND u.service_kind IS DISTINCT FROM 'anonymous') \
+                    THEN $2 ELSE $3 END",
         )
         .bind(owner_id)
+        .bind(AUTHENTICATED_ROLE_NAME)
+        .bind(ANONYMOUS_ROLE_NAME)
         .fetch_all(&mut *conn)
         .await
         .context("failed to read the uploader's roles")?;
-        // An owner with no account row is a visitor who is not signed in.
-        let signed_in: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
-                .bind(owner_id)
-                .fetch_one(&mut *conn)
-                .await
-                .context("failed to read the uploader")?;
-        roles.push(
-            if signed_in {
-                AUTHENTICATED_ROLE_NAME
-            } else {
-                ANONYMOUS_ROLE_NAME
-            }
-            .to_string(),
-        );
         Ok((limits, roles))
     }
 

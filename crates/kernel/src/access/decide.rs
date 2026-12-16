@@ -292,7 +292,7 @@ pub enum PluginVerdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccessStep {
-    /// Step 1: the administrator or the background principal.
+    /// Step 1: the administrator.
     Bypass,
     /// Step 2: the stage could not be found.
     StageMissing,
@@ -373,7 +373,8 @@ pub fn decide_item_access(facts: &AccessFacts) -> AccessDecision {
         .unwrap_or_else(|| step_roles(facts))
 }
 
-/// Step 1: the administrator and the background principal.
+/// Step 1: the administrator. The background principal is not allowed here: it
+/// is decided by the later steps from its role's grants.
 pub fn step_bypass(facts: &AccessFacts) -> Option<AccessDecision> {
     facts
         .viewer

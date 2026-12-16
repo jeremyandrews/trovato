@@ -1560,7 +1560,7 @@ async fn viewable_comment(
     };
     let target = viewable_item(state, viewer, comment.item_id).await?;
     if comment.status != CommentStatus::Published.as_i16() {
-        let is_author = viewer.authenticated && viewer.id == comment.author_id;
+        let is_author = viewer.is_author(comment.author_id);
         if !is_author && !viewer.can("administer comments") {
             return Err(render_not_found());
         }

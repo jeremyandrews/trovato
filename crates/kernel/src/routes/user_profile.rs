@@ -113,7 +113,7 @@ async fn show(
     let Some(target) = target.filter(|t| !t.is_service()) else {
         return render_not_found();
     };
-    let own = viewer.authenticated && viewer.id == target.id;
+    let own = viewer.is_author(target.id);
     let administers = viewer.can("administer users");
     if !target.is_active() && !own && !administers {
         return refuse(viewer);
@@ -128,7 +128,7 @@ async fn render_account(
     viewer: &UserContext,
     target: &User,
 ) -> Response {
-    let own = viewer.authenticated && viewer.id == target.id;
+    let own = viewer.is_author(target.id);
     let administers = viewer.can("administer users");
     let edit_url = if own {
         Some("/user/profile".to_string())
