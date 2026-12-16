@@ -21,7 +21,7 @@
 //! out, which is the same contract the permission cache has.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use moka::sync::Cache;
@@ -59,6 +59,46 @@ static CONFIG_MENUS: LazyLock<ConfigMenusCache> = LazyLock::new(config_menus_cac
 /// The cache [`CONFIG_MENUS`] is: `(site, stage, language)` to its menus.
 type ConfigMenusCache = Cache<(Option<Uuid>, Uuid, String), Arc<ConfigMenus>>;
 
+/// How many times [`CONFIG_MENUS`] has been cleared, guarded so that a fill
+/// and a clear never interleave: a load that began before a clear must not be
+/// stored after it (B575ac).
+static CONFIG_MENUS_EPOCH: Mutex<u64> = Mutex::new(0);
+
+/// The epoch to take before a read of `menu_link`, to pass to
+/// [`store_config_menus`] with what the read found.
+fn config_menus_epoch(epoch_lock: &Mutex<u64>) -> u64 {
+    *epoch_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Store `menus` unless the cache was cleared since `epoch` was taken: such a
+/// read may predate the write that cleared it, and storing it would serve the
+/// old menus until the TTL. Check and insert are one step against a clear.
+fn store_config_menus(
+    cache: &ConfigMenusCache,
+    epoch_lock: &Mutex<u64>,
+    epoch: u64,
+    key: (Option<Uuid>, Uuid, String),
+    menus: &Arc<ConfigMenus>,
+) {
+    let current = epoch_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *current == epoch {
+        cache.insert(key, Arc::clone(menus));
+    }
+}
+
+/// Clear `cache` and move `epoch_lock` on, as one step against a fill.
+fn clear_config_menus(cache: &ConfigMenusCache, epoch_lock: &Mutex<u64>) {
+    let mut epoch = epoch_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *epoch = epoch.wrapping_add(1);
+    cache.invalidate_all();
+}
+
 /// An empty config menu cache, built as [`CONFIG_MENUS`] is.
 fn config_menus_cache() -> ConfigMenusCache {
     Cache::builder()
@@ -91,7 +131,7 @@ pub fn invalidate_config_menus() {
 /// ([`crate::middleware::path_alias::clear_exact_alias_cache`]): every write
 /// that changes a URL alias comes through here.
 pub fn clear_local_config_menus() {
-    CONFIG_MENUS.invalidate_all();
+    clear_config_menus(&CONFIG_MENUS, &CONFIG_MENUS_EPOCH);
     crate::middleware::path_alias::clear_exact_alias_cache();
 }
 
@@ -171,17 +211,33 @@ pub async fn config_menus(state: &AppState, stage: Uuid, language: &str) -> Arc<
     {
         return cached;
     }
-    match load_config_menus(state, stage, language).await {
-        Ok(menus) => {
-            let menus = Arc::new(menus);
-            CONFIG_MENUS.insert(key, Arc::clone(&menus));
-            menus
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, %stage, %language, "failed to load config menus");
-            Arc::new(ConfigMenus::default())
-        }
-    }
+    fill_config_menus(&CONFIG_MENUS, &CONFIG_MENUS_EPOCH, key, || {
+        load_config_menus(state, stage, language)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, %stage, %language, "failed to load config menus");
+        Arc::new(ConfigMenus::default())
+    })
+}
+
+/// Load menus with `load` and store them under `key`, unless a clear came
+/// between the epoch taken here, before the read, and the store. The one path
+/// by which [`config_menus`] fills the cache.
+async fn fill_config_menus<F, Fut>(
+    cache: &ConfigMenusCache,
+    epoch_lock: &Mutex<u64>,
+    key: (Option<Uuid>, Uuid, String),
+    load: F,
+) -> anyhow::Result<Arc<ConfigMenus>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<ConfigMenus>>,
+{
+    let epoch = config_menus_epoch(epoch_lock);
+    let menus = Arc::new(load().await?);
+    store_config_menus(cache, epoch_lock, epoch, key, &menus);
+    Ok(menus)
 }
 
 async fn load_config_menus(
@@ -822,6 +878,35 @@ mod tests {
             title: key.to_string(),
             path: format!("/{key}"),
         }
+    }
+
+    /// B575ac: a render reads the menus, a save commits and clears the cache,
+    /// and only then does the render store what it read. The stale menus must
+    /// not be stored, or the next render misses the saved link until the TTL.
+    #[tokio::test]
+    async fn a_fill_that_began_before_a_clear_is_not_stored() {
+        let cache = config_menus_cache();
+        let lock = Mutex::new(0_u64);
+        let key = (None, Uuid::nil(), "en".to_string());
+
+        // The fill the render uses, with the clear landing mid load.
+        let filled = fill_config_menus(&cache, &lock, key.clone(), || async {
+            clear_config_menus(&cache, &lock); // the save commits and invalidates
+            Ok(ConfigMenus::default())
+        })
+        .await;
+        assert!(filled.is_ok(), "the render still gets what it read");
+        assert!(
+            cache.get(&key).is_none(),
+            "a read from before the clear was stored"
+        );
+
+        let refilled = fill_config_menus(&cache, &lock, key.clone(), || async {
+            Ok(ConfigMenus::default())
+        })
+        .await;
+        assert!(refilled.is_ok(), "a load with no clear in flight");
+        assert!(cache.get(&key).is_some());
     }
 
     #[test]
