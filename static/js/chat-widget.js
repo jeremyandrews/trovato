@@ -125,7 +125,10 @@
         assistantDiv.classList.add('chat-message--error');
       } finally {
         setBusy(false);
-        input.focus();
+        // Disabled, the input lost focus to the page; take it back for the
+        // next question unless the visitor has moved on to something else.
+        var active = document.activeElement;
+        if (!active || active === document.body) input.focus();
       }
     });
   }

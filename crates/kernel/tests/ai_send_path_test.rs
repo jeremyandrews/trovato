@@ -1216,11 +1216,204 @@ fn streamed_reply(sse: &str) -> String {
         .collect()
 }
 
+/// The role and text of every message a provider request carried, the system
+/// message left out.
+fn conversation(body: &serde_json::Value) -> Vec<(String, String)> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] != "system")
+        .map(|m| (m["role"].as_str().unwrap().to_string(), message_text(m)))
+        .collect()
+}
+
+/// `(role, text)` pairs, owned, for comparing with [`conversation`].
+fn turns(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    expected
+        .iter()
+        .map(|(role, text)| (role.to_string(), text.to_string()))
+        .collect()
+}
+
+/// A fake provider speaking both streaming protocols, for the chat history
+/// tests. It records every request body, answers with
+/// [`answer_the_unanswered`] in two deltas, ends an Anthropic stream with an
+/// `error` event, no answer, when the question is "please fail", and holds
+/// its answer to "slow question" until `release` is notified.
+struct ChatFake {
+    base: String,
+    bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+async fn chat_fake() -> ChatFake {
+    use serde_json::json;
+
+    let bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let respond = {
+        let bodies = Arc::clone(&bodies);
+        let release = Arc::clone(&release);
+        move |anthropic: bool, body: serde_json::Value| {
+            let bodies = Arc::clone(&bodies);
+            let release = Arc::clone(&release);
+            async move {
+                let messages = body["messages"].as_array().unwrap().clone();
+                let last = messages.last().map(message_text).unwrap_or_default();
+                bodies.lock().unwrap().push(body);
+                if last.ends_with("slow question") {
+                    release.notified().await;
+                }
+                if anthropic && last.ends_with("please fail") {
+                    return "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n"
+                        .to_string();
+                }
+                let reply = answer_the_unanswered(&messages);
+                let (head, tail) = reply.split_at(reply.len() / 2);
+                let mut out = String::new();
+                if anthropic {
+                    out.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n");
+                }
+                for part in [head, tail] {
+                    if anthropic {
+                        let delta = json!({
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "text_delta", "text": part},
+                        });
+                        out.push_str(&format!("event: content_block_delta\ndata: {delta}\n\n"));
+                    } else {
+                        let chunk = json!({"choices": [{"delta": {"content": part}}]});
+                        out.push_str(&format!("data: {chunk}\n\n"));
+                    }
+                }
+                if anthropic {
+                    out.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":3}}\n\n");
+                    out.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+                } else {
+                    out.push_str("data: [DONE]\n\n");
+                }
+                out
+            }
+        }
+    };
+    let openai = respond.clone();
+    let router = axum::Router::new()
+        .route(
+            "/chat/completions",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| openai(false, body)),
+        )
+        .route(
+            "/messages",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| respond(true, body)),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    common::defer_cleanup(move || async move { server.abort() });
+    allow_loopback_provider_for_tests(&base);
+    ChatFake {
+        base,
+        bodies,
+        release,
+    }
+}
+
+/// Take the site's AI settings for this test, with the stock chat settings
+/// and the switch on, all put back when it ends.
+async fn chat_settings(app: &TestApp) {
+    SERIAL.hold().await;
+    for key in ["ai_providers", "ai_defaults", "ai_switch", "ai_chat_config"] {
+        preserve_config(app, key).await;
+    }
+    SiteConfig::set(&app.db, "ai_switch", serde_json::json!({}))
+        .await
+        .unwrap();
+    app.state
+        .ai_chat()
+        .save_config(&trovato_kernel::services::ai_chat::ChatConfig::default())
+        .await
+        .unwrap();
+}
+
+/// Point chat at the fake provider, speaking `protocol`.
+async fn chat_through(app: &TestApp, base: &str, protocol: &str) {
+    use serde_json::json;
+    SiteConfig::set(
+        &app.db,
+        "ai_providers",
+        json!([{
+            "id": "bg93-turns",
+            "label": "Chat history fake",
+            "protocol": protocol,
+            "base_url": base,
+            "api_key_env": "",
+            "models": [{"operation": "chat", "model": "fake-model"}],
+            "rate_limit_rpm": 0,
+            "enabled": true,
+        }]),
+    )
+    .await
+    .unwrap();
+    SiteConfig::set(&app.db, "ai_defaults", json!({"chat": "bg93-turns"}))
+        .await
+        .unwrap();
+}
+
+/// A signed in administrator for a chat conversation, removed with the
+/// usage rows its chats recorded (they have no foreign key to go with it).
+async fn chat_admin(app: &TestApp, user: &str) -> (String, String) {
+    let name = common::username(user);
+    let cookies = app
+        .create_and_login_admin(&name, "Password123!", &format!("{name}@test.local"))
+        .await;
+    let db = app.db.clone();
+    let owned = name.clone();
+    common::defer_cleanup(move || async move {
+        sqlx::query(
+            "DELETE FROM ai_usage_log WHERE user_id IN (SELECT id FROM users WHERE name = $1)",
+        )
+        .bind(&owned)
+        .execute(&db)
+        .await
+        .ok();
+        sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(&owned)
+            .execute(&db)
+            .await
+            .ok();
+    });
+    (name, cookies)
+}
+
+/// Ask `question` in the session `cookies` and return the streamed reply.
+async fn ask(app: &TestApp, name: &str, cookies: &str, question: &str) -> String {
+    let token = csrf_token(app, cookies).await;
+    let response = app
+        .request_with_cookies(
+            Request::post("/api/v1/chat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-csrf-token", token)
+                .header("x-forwarded-for", common::test_ip_for(name))
+                .body(Body::from(
+                    serde_json::json!({"message": question}).to_string(),
+                ))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "{question}");
+    streamed_reply(&body_string(response).await)
+}
+
 /// **BG93.** Each chat answer is the reply to the question just asked. Over a
-/// three turn conversation, on both protocols, turn three streams only turn
-/// three's answer, and its provider request carries the earlier turns as
-/// separate user and assistant messages, in order, each once: the session
-/// history holds exactly one entry per turn.
+/// four turn conversation, on both protocols, each turn streams only its own
+/// answer, and each request carries the earlier turns as separate user and
+/// assistant messages, in order, each once: the session history holds exactly
+/// one entry per turn, the third answer included.
 ///
 /// Before BG93 the assistant turn was written to the session from inside the
 /// streamed body, after the session layer had already saved the session, so it
@@ -1228,149 +1421,27 @@ fn streamed_reply(sse: &str) -> String {
 /// earlier question unanswered, and each answer restated the earlier ones.
 #[test]
 fn each_chat_answer_replies_only_to_the_question_just_asked() {
-    use serde_json::json;
-
     run_test(async {
         let app = shared_app().await;
-        SERIAL.hold().await;
-        for key in ["ai_providers", "ai_defaults", "ai_switch", "ai_chat_config"] {
-            preserve_config(app, key).await;
-        }
-        SiteConfig::set(&app.db, "ai_switch", json!({}))
-            .await
-            .unwrap();
-        app.state
-            .ai_chat()
-            .save_config(&trovato_kernel::services::ai_chat::ChatConfig::default())
-            .await
-            .unwrap();
+        chat_settings(app).await;
+        let fake = chat_fake().await;
 
-        // A fake provider speaking both streaming protocols, recording every
-        // request body it is sent.
-        let bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
-        let openai_seen = Arc::clone(&bodies);
-        let anthropic_seen = Arc::clone(&bodies);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let router = axum::Router::new()
-                .route(
-                    "/chat/completions",
-                    post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-                        let seen = Arc::clone(&openai_seen);
-                        async move {
-                            let reply = answer_the_unanswered(
-                                body["messages"].as_array().unwrap(),
-                            );
-                            seen.lock().unwrap().push(body);
-                            // Two deltas, so the reply is assembled from parts.
-                            let (head, tail) = reply.split_at(reply.len() / 2);
-                            let mut out = String::new();
-                            for part in [head, tail] {
-                                let chunk = json!({"choices": [{"delta": {"content": part}}]});
-                                out.push_str(&format!("data: {chunk}\n\n"));
-                            }
-                            out.push_str("data: [DONE]\n\n");
-                            out
-                        }
-                    }),
-                )
-                .route(
-                    "/messages",
-                    post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-                        let seen = Arc::clone(&anthropic_seen);
-                        async move {
-                            let reply = answer_the_unanswered(
-                                body["messages"].as_array().unwrap(),
-                            );
-                            seen.lock().unwrap().push(body);
-                            let (head, tail) = reply.split_at(reply.len() / 2);
-                            let mut out = String::from(
-                                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
-                            );
-                            for part in [head, tail] {
-                                let delta = json!({
-                                    "type": "content_block_delta",
-                                    "index": 0,
-                                    "delta": {"type": "text_delta", "text": part},
-                                });
-                                out.push_str(&format!("event: content_block_delta\ndata: {delta}\n\n"));
-                            }
-                            out.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":3}}\n\n");
-                            out.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
-                            out
-                        }
-                    }),
-                );
-            axum::serve(listener, router).await.unwrap();
-        });
-        common::defer_cleanup(move || async move { server.abort() });
-        allow_loopback_provider_for_tests(&base);
-
-        let questions = ["first question", "second question", "third question"];
+        let questions = [
+            "first question",
+            "second question",
+            "third question",
+            "fourth question",
+        ];
         for (protocol, user) in [
             ("open_ai_compatible", "bg93_openai"),
             ("anthropic", "bg93_anthropic"),
         ] {
-            SiteConfig::set(
-                &app.db,
-                "ai_providers",
-                json!([{
-                    "id": "bg93-turns",
-                    "label": "Three turns fake",
-                    "protocol": protocol,
-                    "base_url": base,
-                    "api_key_env": "",
-                    "models": [{"operation": "chat", "model": "fake-model"}],
-                    "rate_limit_rpm": 0,
-                    "enabled": true,
-                }]),
-            )
-            .await
-            .unwrap();
-            SiteConfig::set(&app.db, "ai_defaults", json!({"chat": "bg93-turns"}))
-                .await
-                .unwrap();
-            bodies.lock().unwrap().clear();
-
-            let name = common::username(user);
-            let cookies = app
-                .create_and_login_admin(&name, "Password123!", &format!("{name}@test.local"))
-                .await;
-            // The user and the usage rows its chats recorded, which have no
-            // foreign key to go with it.
-            let db = app.db.clone();
-            let owned = name.clone();
-            common::defer_cleanup(move || async move {
-                sqlx::query(
-                    "DELETE FROM ai_usage_log WHERE user_id IN (SELECT id FROM users WHERE name = $1)",
-                )
-                .bind(&owned)
-                .execute(&db)
-                .await
-                .ok();
-                sqlx::query("DELETE FROM users WHERE name = $1")
-                    .bind(&owned)
-                    .execute(&db)
-                    .await
-                    .ok();
-            });
+            chat_through(app, &fake.base, protocol).await;
+            fake.bodies.lock().unwrap().clear();
+            let (name, cookies) = chat_admin(app, user).await;
             let mut replies = Vec::new();
             for question in questions {
-                let token = csrf_token(app, &cookies).await;
-                let response = app
-                    .request_with_cookies(
-                        Request::post("/api/v1/chat")
-                            .header(header::CONTENT_TYPE, "application/json")
-                            .header("x-csrf-token", token)
-                            .header("x-forwarded-for", common::test_ip_for(&name))
-                            .body(Body::from(json!({"message": question}).to_string()))
-                            .unwrap(),
-                        &cookies,
-                    )
-                    .await;
-                assert_eq!(response.status(), StatusCode::OK, "{protocol}");
-                replies.push(streamed_reply(&body_string(response).await));
+                replies.push(ask(app, &name, &cookies, question).await);
             }
 
             assert_eq!(
@@ -1379,32 +1450,112 @@ fn each_chat_answer_replies_only_to_the_question_just_asked() {
                     "Answer to first question.",
                     "Answer to second question.",
                     "Answer to third question.",
+                    "Answer to fourth question.",
                 ],
                 "{protocol}: each answer replies to its own question only"
             );
 
-            let bodies = bodies.lock().unwrap().clone();
-            assert_eq!(bodies.len(), 3, "{protocol}");
-            let turn_three: Vec<(String, String)> = bodies[2]["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|m| m["role"] != "system")
-                .map(|m| (m["role"].as_str().unwrap().to_string(), message_text(m)))
-                .collect();
-            let expected: Vec<(String, String)> = [
-                ("user", "first question"),
-                ("assistant", "Answer to first question."),
-                ("user", "second question"),
-                ("assistant", "Answer to second question."),
-                ("user", "third question"),
-            ]
-            .iter()
-            .map(|(role, text)| (role.to_string(), text.to_string()))
-            .collect();
+            let bodies = fake.bodies.lock().unwrap().clone();
+            assert_eq!(bodies.len(), 4, "{protocol}");
             assert_eq!(
-                turn_three, expected,
+                conversation(&bodies[2]),
+                turns(&[
+                    ("user", "first question"),
+                    ("assistant", "Answer to first question."),
+                    ("user", "second question"),
+                    ("assistant", "Answer to second question."),
+                    ("user", "third question"),
+                ]),
                 "{protocol}: turn three's request carries the earlier turns, one message each, in order"
+            );
+            assert_eq!(
+                conversation(&bodies[3]),
+                turns(&[
+                    ("user", "first question"),
+                    ("assistant", "Answer to first question."),
+                    ("user", "second question"),
+                    ("assistant", "Answer to second question."),
+                    ("user", "third question"),
+                    ("assistant", "Answer to third question."),
+                    ("user", "fourth question"),
+                ]),
+                "{protocol}: the stored history holds every turn once, the third answer included"
+            );
+        }
+    });
+}
+
+/// **BG93.** A question whose answer never arrived is not sent to the model
+/// again, and two exchanges that overlap in one session (two tabs) each stay
+/// a question followed by its own answer.
+///
+/// The history once held a question from the moment it was asked: a stream
+/// that failed left it there unanswered, and the next reply answered it again.
+/// A question is now stored together with its answer when the stream
+/// completes, and a history is read as its whole exchanges only.
+#[test]
+fn an_unanswered_or_overlapping_exchange_is_never_answered_again() {
+    run_test(async {
+        let app = shared_app().await;
+        chat_settings(app).await;
+        let fake = chat_fake().await;
+        chat_through(app, &fake.base, "anthropic").await;
+
+        // A stream that ends in a provider error.
+        let (name, cookies) = chat_admin(app, "bg93_failed").await;
+        assert_eq!(ask(app, &name, &cookies, "please fail").await, "");
+        assert_eq!(
+            ask(app, &name, &cookies, "next question").await,
+            "Answer to next question.",
+            "the failed question is not answered again"
+        );
+        let last = fake.bodies.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            conversation(&last),
+            turns(&[("user", "next question")]),
+            "the failed question is not sent again"
+        );
+
+        // Two exchanges at once in one session, finishing in reverse order.
+        let (name, cookies) = chat_admin(app, "bg93_overlap").await;
+        let slow = {
+            let (name, cookies) = (name.clone(), cookies.clone());
+            tokio::spawn(async move { ask(app, &name, &cookies, "slow question").await })
+        };
+        while !fake.bodies.lock().unwrap().iter().any(|b| {
+            conversation(b)
+                .last()
+                .is_some_and(|(_, t)| t == "slow question")
+        }) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            ask(app, &name, &cookies, "fast question").await,
+            "Answer to fast question.",
+            "the exchange still streaming is not part of this one"
+        );
+        fake.release.notify_one();
+        assert_eq!(slow.await.unwrap(), "Answer to slow question.");
+
+        ask(app, &name, &cookies, "closing question").await;
+        let last = fake.bodies.lock().unwrap().last().cloned().unwrap();
+        let history = conversation(&last);
+        let (closing, earlier) = history.split_last().unwrap();
+        assert_eq!(
+            closing,
+            &("user".to_string(), "closing question".to_string())
+        );
+        assert!(
+            !earlier.is_empty() && earlier.len() % 2 == 0,
+            "whole exchanges only: {history:?}"
+        );
+        for pair in earlier.chunks(2) {
+            assert_eq!(pair[0].0, "user", "{history:?}");
+            assert_eq!(pair[1].0, "assistant", "{history:?}");
+            assert_eq!(
+                pair[1].1,
+                format!("Answer to {}.", pair[0].1),
+                "each answer follows its own question: {history:?}"
             );
         }
     });

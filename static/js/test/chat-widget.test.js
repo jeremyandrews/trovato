@@ -73,12 +73,19 @@ function setup({ fail = false } = {}) {
       if (type === 'submit') onSubmit = fn;
     },
   };
-  const input = { ...element(), value: '', disabled: false };
+  const input = { ...element(), value: '', disabled: false, focused: 0 };
+  input.focus = () => {
+    input.focused += 1;
+    context.document.activeElement = input;
+  };
+  const body = element();
   const widget = { getAttribute: (name) => (name === 'data-machine-name' ? 'chat' : null) };
   const context = {
     TextDecoder,
     document: {
       readyState: 'complete',
+      body,
+      activeElement: body,
       documentElement: { lang: 'en' },
       getElementById: (id) =>
         ({ 'chat-form-chat': form, 'chat-input-chat': input, 'chat-messages-chat': messages })[id] ||
@@ -107,7 +114,7 @@ function setup({ fail = false } = {}) {
     await settle();
     return done;
   };
-  return { requests, input, button, messages, ask, settle };
+  return { requests, input, button, messages, ask, settle, context, element };
 }
 
 test('a second question cannot be sent while an answer streams', async () => {
@@ -142,4 +149,26 @@ test('a failed request gives the form back', async () => {
   await ask('question');
   assert.equal(input.disabled, false);
   assert.equal(button.disabled, false);
+});
+
+test('the input takes focus back only when nothing else has it', async () => {
+  // Disabled while the answer streamed, the input lost focus to the page.
+  const idle = setup();
+  const first = idle.ask('question');
+  await idle.settle();
+  idle.context.document.activeElement = idle.context.document.body;
+  idle.requests[0].stream.end();
+  await first;
+  assert.equal(idle.input.focused, 1, 'the input is ready for the next question');
+
+  // The visitor moved to another field while the answer streamed.
+  const busy = setup();
+  const second = busy.ask('question');
+  await busy.settle();
+  const elsewhere = busy.element();
+  busy.context.document.activeElement = elsewhere;
+  busy.requests[0].stream.end();
+  await second;
+  assert.equal(busy.input.focused, 0, 'focus stays where the visitor put it');
+  assert.equal(busy.context.document.activeElement, elsewhere);
 });
