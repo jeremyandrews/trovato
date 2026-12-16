@@ -632,6 +632,11 @@ fn check_custom_palette(
              #rrggbb, or empty for the palette's.",
         )
     };
+    // Serde would also take a sequence of three for the struct; only the
+    // named form is stored.
+    if !value.is_object() {
+        return Err(refused());
+    }
     let own: CustomPalette = serde_json::from_value(value.clone()).map_err(|_| refused())?;
     let colour = |hex: &str| parse_accent(hex).ok_or_else(refused);
     Ok(Some(CustomPalette {
@@ -1632,6 +1637,7 @@ mod tests {
         for bad in [
             json!("#fff8e7"),
             json!(1),
+            json!(["#fff8e7", "#2b2118", "#b5451b"]),
             json!({ "page": "#fff8e7", "text": "#2b2118" }),
             json!({ "page": "#fff8e7", "text": "#2b2118", "accent": "#b5451b", "x": "#000000" }),
             json!({ "page": "red", "text": "#2b2118", "accent": "#b5451b" }),
