@@ -1,0 +1,16 @@
+[package]
+name = "test_multipart_echo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "B344 test fixture: a route answering with the body and files a multipart post handed it"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+trovato-sdk = { path = "../../crates/plugin-sdk" }
+serde_json = { workspace = true }
