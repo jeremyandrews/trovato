@@ -35,10 +35,10 @@ use std::sync::Arc;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::accent::adjust;
 use super::compile::{COMPILER, SheetPalette, compile, is_sheet_hash, sheet_hash};
+use super::derive;
 use super::registry::{ADMIN_THEME_KEY, DEFAULT_THEME_KEY, STOCK, ThemeInfo};
-use super::settings::{FontId, ThemeSchema, ThemeSettings};
+use super::settings::{CustomPalette, FontId, ThemeSchema, ThemeSettings};
 use super::sheet::SheetRef;
 use crate::models::tenant::DEFAULT_TENANT_ID;
 
@@ -66,8 +66,9 @@ pub const CSS_PREFIX: &str = "theme_css.";
 pub struct SiteTheme {
     pub theme: String,
     pub settings: Arc<ThemeSettings>,
-    /// The theme's palette the settings chose, with their accent adjusted
-    /// to it; `None` for a theme without palettes, whose sheet has no
+    /// The owner's own palette, or else the theme's palette the settings
+    /// chose, with their accent adjusted to it
+    /// ([`SheetPalette::new`]); `None` for neither, whose sheet has no
     /// colour.
     pub palette: Option<Arc<SheetPalette>>,
     /// The theme's web monospace (`font_code`), which its sheet loads only
@@ -261,9 +262,10 @@ pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
     build_map_reusing(themes, rows, None)
 }
 
-/// [`build_map`], adjusting each accent once: a site whose palette and
-/// accent are those it had in `previous` keeps its adjustment, and sites
-/// with the same theme, palette and accent share one. The adjustment is
+/// [`build_map`], adjusting each accent and deriving each owner's palette
+/// once: a site whose palette, accent and own colours are those it had in
+/// `previous` keeps them, and sites with the same theme, palette, accent and
+/// own colours share one. The adjustment is
 /// most of a palette site's cost in a rebuild, so a save, which rebuilds
 /// the whole map while holding `ThemeEngine::lock_applying`, adjusts only
 /// what changed.
@@ -332,7 +334,13 @@ pub fn build_map_reusing(
         offered_to_all.iter().any(|n| n == name)
             || (extra.iter().any(|n| n == name) && loaded(themes, name).is_some())
     };
-    let mut shared: HashMap<(String, String, Option<String>), Arc<SheetPalette>> = HashMap::new();
+    type PaletteKey = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<CustomPalette>,
+    );
+    let mut shared: HashMap<PaletteKey, Option<Arc<SheetPalette>>> = HashMap::new();
     let mut sites = HashMap::with_capacity(own.len());
     for (tenant, own) in own {
         let theme = match own.default {
@@ -342,23 +350,32 @@ pub fn build_map_reusing(
         let saved = own.settings.get(theme.as_str()).copied();
         let settings = read_settings(tenant, info(&theme), saved);
         let schema = &info(&theme).schema;
-        let palette = schema.palette(&settings).map(|chosen| {
-            let kept = previous
-                .and_then(|map| map.sites.get(&tenant))
-                .filter(|before| before.settings.accent == settings.accent)
-                .and_then(|before| before.palette.clone())
-                .filter(|before| before.palette == *chosen);
-            let key = (theme.clone(), chosen.id.clone(), settings.accent.clone());
-            let adjusted = || {
-                kept.unwrap_or_else(|| {
-                    Arc::new(SheetPalette {
-                        palette: chosen.clone(),
-                        accent: adjust(chosen, settings.accent.as_deref()),
+        let key = (
+            theme.clone(),
+            settings.palette.clone(),
+            settings.accent.clone(),
+            settings.custom_palette.clone(),
+        );
+        let palette = shared
+            .entry(key)
+            .or_insert_with(|| {
+                // Own colours derive the same palette from the same input;
+                // a theme palette may have changed with its theme.
+                previous
+                    .and_then(|map| map.sites.get(&tenant))
+                    .filter(|before| {
+                        before.theme == theme
+                            && before.settings.accent == settings.accent
+                            && before.settings.custom_palette == settings.custom_palette
                     })
-                })
-            };
-            shared.entry(key).or_insert_with(adjusted).clone()
-        });
+                    .and_then(|before| before.palette.clone())
+                    .filter(|before| {
+                        (settings.custom_palette.is_some() && before.palette.id == derive::ID)
+                            || schema.palette(&settings) == Some(&before.palette)
+                    })
+                    .or_else(|| SheetPalette::new(schema, &settings).map(Arc::new))
+            })
+            .clone();
         let sheet = site_sheet(
             &settings,
             palette.as_deref(),
@@ -859,8 +876,9 @@ mod tests {
         }
     }
 
-    /// A rebuild adjusts an accent only for a site whose palette or accent
-    /// changed, and sites with the same palette and accent share one.
+    /// A rebuild adjusts an accent, or derives own colours, only for a site
+    /// whose palette, accent or own colours changed, and sites with the same
+    /// share one.
     #[test]
     fn a_rebuild_adjusts_only_the_accents_that_changed() {
         let palettes = crate::theme::palette::tests::fixtures();
@@ -868,7 +886,13 @@ mod tests {
         harbour.schema.defaults.palette = Some(palettes[0].id.clone());
         harbour.schema.palettes = palettes;
         let themes = vec![ThemeInfo::stock(), harbour];
-        let (a, b, c) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let (a, b, c, d) = (
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        let own = json!({ "page": "#fff8e7", "text": "#2b2118", "accent": "#b5451b" });
         let saved = |values: Value| json!({ "v": 1, "values": values });
         let rows = |a_density: &str, b_accent: &str| {
             vec![
@@ -890,6 +914,12 @@ mod tests {
                     "theme_settings.harbour",
                     saved(json!({ "accent": "#0055aa" })),
                 ),
+                row(d, DEFAULT_THEME_KEY, json!("harbour")),
+                row(
+                    d,
+                    "theme_settings.harbour",
+                    saved(json!({ "custom_palette": own.clone(), "density": a_density })),
+                ),
             ]
         };
         let palette = |map: &ThemeMap, tenant| map.site(tenant).palette.clone().unwrap();
@@ -903,6 +933,11 @@ mod tests {
         let second = build_map_reusing(&themes, &rows("airy", "#aa3300"), Some(&first));
         assert!(Arc::ptr_eq(&palette(&first, a), &palette(&second, a)));
         assert!(Arc::ptr_eq(&palette(&first, c), &palette(&second, c)));
+        assert_eq!(palette(&first, d).palette.id, crate::theme::derive::ID);
+        assert!(
+            Arc::ptr_eq(&palette(&first, d), &palette(&second, d)),
+            "own colours unchanged: not derived again"
+        );
         assert_ne!(
             first.site(a).sheet.sha256,
             second.site(a).sheet.sha256,

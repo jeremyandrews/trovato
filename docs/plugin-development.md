@@ -2149,7 +2149,10 @@ uses — the same size limit, MIME allowlist and magic-byte check — and handed
 to you in `request.files: Vec<UploadedFile>` as an id and metadata, never raw
 bytes. The form's other fields arrive in `request.body`, re-encoded as a JSON
 object, so `request.json::<T>()` works the same whether the caller posted JSON
-or a multipart form.
+or a multipart form. A field name sent once is a JSON string; a name sent more
+than once is a JSON array of strings in arrival order; a name ending in `[]`
+is always an array, even with one value. Read a field that may repeat as a
+`serde_json::Value`, or an untagged enum of a string and a list.
 
 ```rust
 fn upload_logo(request: &ApiRequest) -> ApiResponse {

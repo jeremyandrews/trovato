@@ -7,6 +7,7 @@ pub mod accent;
 pub mod choice;
 pub mod colour;
 pub mod compile;
+pub mod derive;
 mod engine;
 pub mod palette;
 pub mod registry;

@@ -298,6 +298,7 @@ trovato-kernel::plugin_queue_v2_test 67.4 0.2
 trovato-kernel::plugin_surfaces_test 0.3
 trovato-kernel::plugin_test 24.6
 trovato-kernel::plugin_view_output_test 5.7
+trovato-kernel::plugin_multipart_echo_test 3.0
 trovato-kernel::plugin_view_render_test 1.7
 trovato-kernel::plugin_write_seam_test 5.8
 trovato-kernel::promote_test 4.8
