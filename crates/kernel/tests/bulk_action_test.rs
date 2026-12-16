@@ -90,6 +90,9 @@ async fn create_items(app: &TestApp, count: usize, author: Uuid) -> Vec<Uuid> {
             .execute(&pool)
             .await;
     });
+    // Unique per call: a listing narrowed by this title shows these rows alone,
+    // not the page of newest rows another test or copy has crowded it with.
+    let tag = Uuid::now_v7().simple().to_string();
     for n in 0..count {
         let item = app
             .state
@@ -97,7 +100,7 @@ async fn create_items(app: &TestApp, count: usize, author: Uuid) -> Vec<Uuid> {
             .create(
                 CreateItem {
                     item_type: PLAIN.to_string(),
-                    title: format!("Bulk probe {n}"),
+                    title: format!("Bulk probe {tag} {n}"),
                     author_id: author,
                     status: Some(0),
                     promote: None,
@@ -132,7 +135,16 @@ async fn bulk(
     action: &str,
     ids: &[Uuid],
 ) -> (StatusCode, String) {
-    let (_, page) = get(app, cookies, "/admin/content", ip).await;
+    // The listing, narrowed to the first row's unique title: the bulk form
+    // shows when the viewer's page holds a row they may open, and the newest
+    // rows of a shared database are other tests'.
+    let title: String = sqlx::query_scalar("SELECT title FROM item WHERE id = $1")
+        .bind(ids[0])
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let uri = format!("/admin/content?q={}", urlencoding::encode(&title));
+    let (_, page) = get(app, cookies, &uri, ip).await;
     let fields = common::form_fields(&page, "content_bulk_form");
     let mut body = format!("{fields}&action={action}");
     for id in ids {

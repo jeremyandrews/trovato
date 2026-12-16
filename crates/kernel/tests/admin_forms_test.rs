@@ -380,11 +380,11 @@ fn title(html: &str) -> String {
 
 async fn admin(app: &TestApp, prefix: &str) -> String {
     let name = common::username(prefix);
-    let prefix = prefix.to_string();
     let pool = app.db.clone();
+    let owned = name.clone();
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM users WHERE name LIKE $1")
-            .bind(format!("{prefix}-%"))
+        let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(owned)
             .execute(&pool)
             .await;
     });
