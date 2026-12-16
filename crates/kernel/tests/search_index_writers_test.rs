@@ -734,6 +734,19 @@ async fn schedule(pool: &PgPool, id: Uuid, field: &str, at: i64) {
     .expect("schedule");
 }
 
+/// [`schedule`] for both dates in one statement.
+async fn schedule_both(pool: &PgPool, id: Uuid, publish_on: i64, unpublish_on: i64) {
+    sqlx::query(
+        "UPDATE item SET fields = fields || jsonb_build_object('field_publish_on', $2::text, \n         'field_unpublish_on', $3::text) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(publish_on.to_string())
+    .bind(unpublish_on.to_string())
+    .execute(pool)
+    .await
+    .expect("schedule both");
+}
+
 /// The scheduling dates an item still carries.
 async fn dates(pool: &PgPool, id: Uuid) -> (Option<String>, Option<String>) {
     sqlx::query_as(
@@ -821,8 +834,9 @@ fn a_scheduled_date_is_applied_once_so_past_dates_do_not_repeat() {
         // and items like it would fill every batch ahead of the rest.
         let id = create_page(app, "Both dates past", "Body", 0, LIVE_STAGE_ID).await;
         let past = chrono::Utc::now().timestamp() - 60;
-        schedule(&app.db, id, "field_publish_on", past).await;
-        schedule(&app.db, id, "field_unpublish_on", past).await;
+        // One statement: a cron run in the other copy can apply the first date the
+        // moment it is set, and a second write would then race its save.
+        schedule_both(&app.db, id, past, past).await;
         cron_until(app, "applied both dates", || async {
             dates(&app.db, id).await == (None, None)
         })
@@ -874,23 +888,32 @@ async fn enqueue_answer(pool: &PgPool, nonce: &str) -> Option<Value> {
     (answer.get("nonce").and_then(Value::as_str) == Some(nonce)).then_some(answer)
 }
 
+/// The fixture's `step` and `result` variables are network-wide, and a cron run
+/// in either copy may take the step: one step at a time, across both.
+static PLUGIN_STEP: common::SiteLock = common::SiteLock::new("search_enqueue_step");
+
 /// Have the fixture retitle `id` with raw SQL, queueing it or not, and return
 /// its answer.
 async fn plugin_retitle(app: &TestApp, id: Uuid, title: &str, enqueue: bool) -> Value {
-    let nonce = Uuid::now_v7().simple().to_string();
-    let step = json!({ "nonce": nonce, "id": id.to_string(), "title": title, "enqueue": enqueue });
-    SiteConfig::set(
-        &app.db,
-        "plugin.test_search_enqueue.step",
-        json!(step.to_string()),
-    )
-    .await
-    .expect("set the step");
-    cron_until(app, "ran the plugin step", || async {
-        enqueue_answer(&app.db, &nonce).await.is_some()
-    })
-    .await;
-    enqueue_answer(&app.db, &nonce).await.unwrap()
+    PLUGIN_STEP
+        .hold_while(async {
+            let nonce = Uuid::now_v7().simple().to_string();
+            let step =
+                json!({ "nonce": nonce, "id": id.to_string(), "title": title, "enqueue": enqueue });
+            SiteConfig::set(
+                &app.db,
+                "plugin.test_search_enqueue.step",
+                json!(step.to_string()),
+            )
+            .await
+            .expect("set the step");
+            cron_until(app, "ran the plugin step", || async {
+                enqueue_answer(&app.db, &nonce).await.is_some()
+            })
+            .await;
+            enqueue_answer(&app.db, &nonce).await.unwrap()
+        })
+        .await
 }
 
 #[test]
