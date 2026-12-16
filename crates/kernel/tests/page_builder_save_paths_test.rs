@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! B539 (K5, K11): a page the registry refuses is refused on every save path —
+//! B539 (K5, K11): a page the registry refuses is refused on every save path:
 //! create, update, revert and import, because every one of them runs
 //! `ItemService::validate_page_builder_fields` (create, update) or
 //! `ItemService::check_imported_fields` (import), both of which call

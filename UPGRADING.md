@@ -7,6 +7,24 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Page builder ids carry the `pb-` prefix
+
+**Who this affects:** a site with page builder pages whose components write an
+`id` (the standard Accordion does) that something outside the page's own HTML
+refers to: an external link or bookmark with a `#fragment`, a theme stylesheet
+or script that selects such an id, a test that looks for one. To find out
+whether this concerns you, search your themes and plugin templates for the ids
+your components write.
+
+**What changed:** the page builder's sanitizer used to drop every `id`, and now
+keeps them with the prefix `pb-` added: `id="pricing"` is rendered
+`id="pb-pricing"`. The values of `aria-controls`, `aria-labelledby` and
+`aria-describedby`, and an in page `href="#pricing"`, get the prefix too, so a
+reference still points at its target. A link into one of these anchors from
+outside the page must name the prefixed id (`/about#pb-pricing`); before this change the id was dropped from the page, so no such link could have landed anywhere, and a link written in the expectation of the plain id needs the prefix. Nothing is
+stored differently: the page JSON is unchanged, and the prefix is added when
+the page is drawn.
+
 ## Upgrading with no downtime, and rolling back
 
 These hold for every release from the one that added `trovato migrate` on.

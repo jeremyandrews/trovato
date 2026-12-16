@@ -331,7 +331,7 @@ fn validate_accessibility(
         && !(lowest..=6).contains(&level)
     {
         return Err(format!(
-            "component '{component_type}' has headingLevel={level} — must be {lowest}-6"
+            "component '{component_type}' has headingLevel={level}, must be {lowest}-6"
         ));
     }
 
