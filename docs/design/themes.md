@@ -321,6 +321,7 @@ only where a theme lists them.
 | `scheme` | token | `device` (default), `light`, `dark` | `data-scheme-default` on `<html>` and the stylesheet's scheme blocks |
 | `palette` | token | one of the theme's palette ids | the palette's light and dark token sets |
 | `accent` | token | `#rrggbb`, or empty for the palette's own | adjusted `--accent` and `--on-accent` per mode |
+| `custom_palette` | token | `{ "page", "text", "accent" }`, each `#rrggbb` for light mode, or empty for the chosen palette (see "An owner's own palette") | the derived light and dark token sets in place of the palette's |
 | `font_heading`, `font_body` | token | ids from the theme's `[options] fonts` list (always including `atkinson-hyperlegible-next`, `system-sans`, `system-serif`); a pair whose files exceed the theme's budget is refused on write | `--font-heading`, `--font-body` |
 | `text_size` | token | 1.00, 1.05, 1.10, 1.15, 1.20, 1.25 | `--text-scale` (multiplies the reader's default) |
 | `line_length` | token | `narrow` 45ch, `medium` 62ch (default), `wide` 75ch | `--measure` |
@@ -787,6 +788,62 @@ scheduled theme changes, settings import and export (BL candidates later).
   below is enforced; elsewhere Lc is reported in the test output, not
   enforced.
 
+### An owner's own palette
+
+Any theme takes an owner's own colours in place of its palettes: three
+light mode colours, `page`, `text` and `accent`, each `#rrggbb`, stored as
+`custom_palette` (empty is off). The `palette` setting stays as it was, so
+turning them off returns to it, and `accent` still adjusts on top of the
+derived accent exactly as on a theme palette. What is stored is the input;
+the palette is derived wherever it is needed (`theme/derive.rs`, pure
+functions), like the adjusted accent.
+
+**Derivation.** In OKLCH, from the light page `P`, text `T` and accent `A`:
+
+| Token | Light | Dark |
+|---|---|---|
+| `page` | `P` | `P`'s hue, chroma at most 0.04, L 0.20 |
+| `text` | `T` | `T`'s hue, chroma at most 0.04, L 0.93 |
+| `surface`, `surface-header` | page L -0.02 | page L +0.03 |
+| `surface-quote`, `surface-code` | page L -0.035 | page L +0.05 |
+| `text-muted` | 80% text, 20% page (OKLab) | the same |
+| `text-faint` | 74% text | the same |
+| `border` | 42% text | the same |
+| `accent` | `A`, adjusted as an owner's accent is ("Accent") | the same, from `A` |
+| `ok` | L 0.28, C 0.08, H 145 | L 0.80, C 0.12, H 145 |
+| `warn` | L 0.45, C 0.10, H 75 | L 0.66, C 0.12, H 75 |
+| `error` | L 0.47, C 0.16, H 25 | L 0.68, C 0.16, H 25 |
+| `diff-add` | page L -0.01, C 0.04, H 145 | page L +0.03, C 0.04, H 145 |
+| `diff-del` | page L -0.095, C 0.06, H 25 | page L +0.15, C 0.06, H 25 |
+
+Every token is brought into the sRGB gamut by reducing chroma only. The
+steps are constants in one table, chosen so that each palette of every
+theme in the repository, given its own light page, text and accent,
+derives a palette that passes with nothing moved.
+
+**Checks.** The derived palette meets every rule a theme palette meets at
+discovery (`Palette::check`: polarity, 7:1 body text, 4.5:1 muted, faint
+and state text, the dark mode bounds and APCA, the colour vision
+simulations and distances, the accent rules). Nothing is loosened for an
+owner.
+
+**Adjust and refuse.** When the colours as given break a rule, the kernel
+moves lightness only, hue and chroma kept: the text darker, the page
+lighter, or both by as much, whichever passes with the least move, each
+found by halving to within 1/4096. One sentence per colour moved, with
+"slightly" under a move of 0.1:
+
+- "Your page colour was lightened slightly so text stays readable."
+- "Your text colour was darkened slightly so it stays readable on the page."
+
+A write is refused, with the reason, when no lightness passes, and when the
+page is not lighter than the text ("Your page colour must be lighter than
+your text colour: these are the light mode colours, and the dark ones are
+made from them."), which is a dark palette given where a light one belongs.
+A stored value that no longer derives after a rule change is not refused on
+read: the theme's chosen palette is used, logged once, never unreadable
+colours. Only the derived numbers reach the sheet, through `Oklch::css()`.
+
 ### Light and dark (part (d))
 
 - Default is **follow the reader's device**; the owner may fix light or dark
@@ -1197,6 +1254,11 @@ while BG27kb is still in progress; (n5) is the only part that waits on it.
 - A child inherits its base's options, defaults and palettes, and may add
   palettes, narrow options, and change defaults. It may not add options the
   kernel schema does not have.
+- A child theme is no longer needed for brand colours: any site sets its
+  own (`custom_palette`, "An owner's own palette"). A child is still for
+  what settings cannot say: template overrides (a wordmark that is
+  markup), its own CSS, options narrowed and defaults changed, and named
+  palettes it offers to every site that uses it.
 - A child theme is deployed by the network operator and offered to one site
   through that site's `themes_extra`. Part (o) adds the other child: a
   site's own theme, stored in the database as revisions, never in
@@ -1312,6 +1374,12 @@ and "Customise" and "Use this theme" buttons.
   with labels, not colour only.
 - When the accent is adjusted, the screen shows both colours side by side
   with their hex values and one plain sentence.
+- **Your own colours** (BG87b), in the Colours group: three colour inputs,
+  page, text and accent, each with its hex value, which set
+  `custom_palette` in place of the palette swatches. When a colour was
+  moved the screen shows the colour asked for beside the one used, with the
+  sentence `theme::derive` returned; a refused set shows the reason and
+  saves nothing.
 - Changes preview without saving. "Save", "Discard" and "Reset to theme
   defaults" are always visible (a sticky action bar that sets
   `scroll-padding-bottom`); "Reset to theme defaults" asks for confirmation.
@@ -1798,8 +1866,8 @@ Each theme is original to Trovato: no layout, artwork or code is taken from
 any theme surveyed above or from the legacy blog themes in other
 repositories. Every theme offers Atkinson Hyperlegible Next and the system
 stacks in its font lists. Palettes below give the key OKLCH values; every other token is derived
-from them in the palette's own hue: `--surface` page L −0.02 (light) or
-+0.03 (dark); `--surface-quote` and `--surface-code` page L −0.035 or +0.05;
+from them in the palette's own hue: `--surface` page L -0.02 (light) or
++0.03 (dark); `--surface-quote` and `--surface-code` page L -0.035 or +0.05;
 `--surface-header` equals `--surface` (same polarity, like every surface)
 unless a theme section says otherwise; `--text-muted` and `--text-faint` on
 the text to page line at the lightness giving 5:1 against `--surface-code`;
@@ -3284,3 +3352,59 @@ is not on `main` yet. syntect's default syntaxes have no TOML, so a fenced
   as Markdown, which was not highlighted before, 0.7 ms before and 48.8 ms
   after, most of the rest the sanitizer reading the larger markup. The
   classed markup is 2.7 times the inline markup's bytes before compression.
+
+## Owner palettes, part one: what this run built
+
+**Facts rechecked on `origin/main` at `eb290c31` (2026-12-16).** As the
+sections above describe them, with these differences from the task: the
+only shipped theme is Foglio (`bianco`, `seppia`, `inchiostro`), stock has
+no palettes; the site role allowlist is by key
+(`SITE_ROLE_KEY_PREFIXES` = `theme_settings.`), not by option, so a site
+role already writes every option in its settings and nothing was added for
+`custom_palette`; no owner facing route writes theme settings yet
+(`choice::write` takes the site explicitly); and `[options]` narrows lists
+only, with no boolean, so a child cannot turn `custom_palette` off and it is
+on for every theme.
+
+- **`custom_palette`** (`theme/settings.rs`): `CustomPalette { page, text,
+  accent }`, `deny_unknown_fields`, each `#rrggbb` lowercased, `""` for off,
+  stored as `""` when off, as `accent` is, so turning them off survives a
+  theme default that names some.
+  `ThemeSettings::validate` refuses anything else, and colours that cannot
+  be made readable, with the field `custom_palette`; `read` checks the
+  shape only, since deriving on every map rebuild would cost as much as
+  the accent adjustment the map already avoids.
+- **`theme/derive.rs`:** `derive(&CustomPalette) -> Result<Derived,
+  String>`, `Derived { palette, moved }`, the step table above as two
+  constants of one struct, the accent adjusted by `accent::adjust` and every
+  rule checked by `Palette::check`.
+- **Compiling:** `SheetPalette::new` takes the derived palette when the
+  settings hold one that derives, else the chosen theme palette, so stock,
+  which has none, compiles a palette sheet only when its owner sets colours.
+  `build_map_reusing` keys its shared palettes by theme, palette, accent
+  and own colours, and keeps a site's derived palette across rebuilds while
+  they are unchanged. With `custom_palette` unset every sheet is byte for
+  byte what it was, so `COMPILER` stays 4.
+- **Derivation of every shipped palette** (light page, text, accent as
+  `#rrggbb`): every one passes as given, nothing moved.
+
+  | Palette | Page | Text | Accent | Result |
+  |---|---|---|---|---|
+  | Foglio `bianco` | `#fdfdfd` | `#1b1b1b` | `#26529c` | passes |
+  | Foglio `seppia` | `#faf3e5` | `#312317` | `#854324` | passes |
+  | Foglio `inchiostro` | `#f8fafd` | `#162235` | `#4c4d99` | passes |
+  | fixture `bonaccia` | `#f7fbfd` | `#162631` | `#0f5c80` | passes |
+  | fixture `burrasca` | `#fbf8f3` | `#2a1f19` | `#9d3013` | passes |
+  | fixture `secca` | `#fafbf3` | `#1f2a1c` | `#146d34` | passes |
+
+- **Tests:** every repository palette's own colours derive unmoved, and
+  twelve owner inputs across the hue wheel pass, move with their sentence,
+  or are refused (`theme/derive.rs`); the stored shape and every refusal
+  (`theme/settings.rs`); both modes compiled with no owner string in the
+  sheet, and the injection property test with own colours among its inputs
+  (`theme/compile.rs`); a derived palette kept across a rebuild
+  (`theme/choice.rs`); a site's own colours reaching its sheet only, a
+  refused write, and off giving the very sheet it had
+  (`tests/theme_choice_test.rs`).
+- **Not built here (BG87b):** the "Your own colours" control on the
+  customise screen and its preview.
