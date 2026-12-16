@@ -1163,3 +1163,227 @@ fn the_chat_route_sends_the_site_guidance_in_the_visitors_language() {
         );
     });
 }
+
+/// The text of one message in a provider request body, whichever protocol
+/// wrote it: a plain string, or the Anthropic list of text blocks.
+fn message_text(message: &serde_json::Value) -> String {
+    match &message["content"] {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        _ => String::new(),
+    }
+}
+
+/// What the fake provider answers: like a model, it answers every question
+/// the conversation left unanswered, that is every user message after the
+/// last assistant message. Anthropic joins consecutive user messages into one
+/// with a blank line, so a run of them is split back apart.
+fn answer_the_unanswered(messages: &[serde_json::Value]) -> String {
+    let unanswered = messages
+        .iter()
+        .rev()
+        .take_while(|m| m["role"] != "assistant")
+        .filter(|m| m["role"] == "user")
+        .collect::<Vec<_>>();
+    unanswered
+        .into_iter()
+        .rev()
+        .flat_map(|m| {
+            message_text(m)
+                .split("\n\n")
+                .map(|q| format!("Answer to {q}."))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The text a chat response streamed: its `token` events, in order.
+fn streamed_reply(sse: &str) -> String {
+    sse.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+        .filter(|event| event["type"] == "token")
+        .filter_map(|event| event["text"].as_str().map(String::from))
+        .collect()
+}
+
+/// **BG93.** Each chat answer is the reply to the question just asked. Over a
+/// three turn conversation, on both protocols, turn three streams only turn
+/// three's answer, and its provider request carries the earlier turns as
+/// separate user and assistant messages, in order, each once: the session
+/// history holds exactly one entry per turn.
+///
+/// Before BG93 the assistant turn was written to the session from inside the
+/// streamed body, after the session layer had already saved the session, so it
+/// was never stored. The history held only questions, the provider saw every
+/// earlier question unanswered, and each answer restated the earlier ones.
+#[test]
+fn each_chat_answer_replies_only_to_the_question_just_asked() {
+    use serde_json::json;
+
+    run_test(async {
+        let app = shared_app().await;
+        SERIAL.hold().await;
+        for key in ["ai_providers", "ai_defaults", "ai_switch", "ai_chat_config"] {
+            preserve_config(app, key).await;
+        }
+        SiteConfig::set(&app.db, "ai_switch", json!({}))
+            .await
+            .unwrap();
+        app.state
+            .ai_chat()
+            .save_config(&trovato_kernel::services::ai_chat::ChatConfig::default())
+            .await
+            .unwrap();
+
+        // A fake provider speaking both streaming protocols, recording every
+        // request body it is sent.
+        let bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let openai_seen = Arc::clone(&bodies);
+        let anthropic_seen = Arc::clone(&bodies);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let router = axum::Router::new()
+                .route(
+                    "/chat/completions",
+                    post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                        let seen = Arc::clone(&openai_seen);
+                        async move {
+                            let reply = answer_the_unanswered(
+                                body["messages"].as_array().unwrap(),
+                            );
+                            seen.lock().unwrap().push(body);
+                            // Two deltas, so the reply is assembled from parts.
+                            let (head, tail) = reply.split_at(reply.len() / 2);
+                            let mut out = String::new();
+                            for part in [head, tail] {
+                                let chunk = json!({"choices": [{"delta": {"content": part}}]});
+                                out.push_str(&format!("data: {chunk}\n\n"));
+                            }
+                            out.push_str("data: [DONE]\n\n");
+                            out
+                        }
+                    }),
+                )
+                .route(
+                    "/messages",
+                    post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                        let seen = Arc::clone(&anthropic_seen);
+                        async move {
+                            let reply = answer_the_unanswered(
+                                body["messages"].as_array().unwrap(),
+                            );
+                            seen.lock().unwrap().push(body);
+                            let (head, tail) = reply.split_at(reply.len() / 2);
+                            let mut out = String::from(
+                                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+                            );
+                            for part in [head, tail] {
+                                let delta = json!({
+                                    "type": "content_block_delta",
+                                    "index": 0,
+                                    "delta": {"type": "text_delta", "text": part},
+                                });
+                                out.push_str(&format!("event: content_block_delta\ndata: {delta}\n\n"));
+                            }
+                            out.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":3}}\n\n");
+                            out.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+                            out
+                        }
+                    }),
+                );
+            axum::serve(listener, router).await.unwrap();
+        });
+        common::defer_cleanup(move || async move { server.abort() });
+        allow_loopback_provider_for_tests(&base);
+
+        let questions = ["first question", "second question", "third question"];
+        for (protocol, user) in [
+            ("open_ai_compatible", "bg93_openai"),
+            ("anthropic", "bg93_anthropic"),
+        ] {
+            SiteConfig::set(
+                &app.db,
+                "ai_providers",
+                json!([{
+                    "id": "bg93-turns",
+                    "label": "Three turns fake",
+                    "protocol": protocol,
+                    "base_url": base,
+                    "api_key_env": "",
+                    "models": [{"operation": "chat", "model": "fake-model"}],
+                    "rate_limit_rpm": 0,
+                    "enabled": true,
+                }]),
+            )
+            .await
+            .unwrap();
+            SiteConfig::set(&app.db, "ai_defaults", json!({"chat": "bg93-turns"}))
+                .await
+                .unwrap();
+            bodies.lock().unwrap().clear();
+
+            let name = common::username(user);
+            let cookies = app
+                .create_and_login_admin(&name, "Password123!", &format!("{name}@test.local"))
+                .await;
+            let mut replies = Vec::new();
+            for question in questions {
+                let token = csrf_token(app, &cookies).await;
+                let response = app
+                    .request_with_cookies(
+                        Request::post("/api/v1/chat")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header("x-csrf-token", token)
+                            .header("x-forwarded-for", common::test_ip_for(&name))
+                            .body(Body::from(json!({"message": question}).to_string()))
+                            .unwrap(),
+                        &cookies,
+                    )
+                    .await;
+                assert_eq!(response.status(), StatusCode::OK, "{protocol}");
+                replies.push(streamed_reply(&body_string(response).await));
+            }
+
+            assert_eq!(
+                replies,
+                [
+                    "Answer to first question.",
+                    "Answer to second question.",
+                    "Answer to third question.",
+                ],
+                "{protocol}: each answer replies to its own question only"
+            );
+
+            let bodies = bodies.lock().unwrap().clone();
+            assert_eq!(bodies.len(), 3, "{protocol}");
+            let turn_three: Vec<(String, String)> = bodies[2]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] != "system")
+                .map(|m| (m["role"].as_str().unwrap().to_string(), message_text(m)))
+                .collect();
+            let expected: Vec<(String, String)> = [
+                ("user", "first question"),
+                ("assistant", "Answer to first question."),
+                ("user", "second question"),
+                ("assistant", "Answer to second question."),
+                ("user", "third question"),
+            ]
+            .iter()
+            .map(|(role, text)| (role.to_string(), text.to_string()))
+            .collect();
+            assert_eq!(
+                turn_three, expected,
+                "{protocol}: turn three's request carries the earlier turns, one message each, in order"
+            );
+        }
+    });
+}
