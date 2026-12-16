@@ -22,7 +22,7 @@ use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
 /// The version of the migration under test.
-const MINE: i64 = 20261231003200;
+const MINE: i64 = 20261231003500;
 const NETWORK: &str = "0193a5a0-0001-7000-8000-000000000001";
 const SITE: &str = "11111111-0000-7000-8000-0000000000a1";
 
@@ -322,7 +322,7 @@ async fn run(database: &str, existing: Existing) {
 
     // Running the file again changes nothing: it is idempotent.
     let again = std::fs::read_to_string(
-        migrations_dir().join("20261231003200_incompatible_administrator_role.sql"),
+        migrations_dir().join("20261231003500_incompatible_administrator_role.sql"),
     )
     .unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(again))
