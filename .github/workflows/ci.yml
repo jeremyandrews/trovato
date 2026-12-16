@@ -77,7 +77,7 @@ jobs:
       # every rust-cache step in this file (see the Build tests job).
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true
       - name: Build the CI tools
         run: |
           . ./scripts/ci-tools-bin.sh
@@ -127,6 +127,9 @@ jobs:
       # once (scripts/ci-tools-bin.sh, B575ad); built here, in a step of its
       # own, so its time shows apart from the tests', and the script's own
       # build finds it fresh.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: true
       - name: Build the CI tools
         run: /bin/bash -c '. ./scripts/ci-tools-bin.sh && ci_tools_build'
       - name: Test the timing scripts under /bin/bash
