@@ -871,13 +871,21 @@
 
     .admin-stage__switch {
         display: flex;
-        flex-wrap: wrap;
+        flex-wrap: nowrap;
         align-items: center;
         gap: var(--space-2);
     }
 
     .admin-stage__switch select {
+        inline-size: auto;
+        max-inline-size: 20rem;
         min-block-size: var(--target);
+        margin: 0;
+    }
+
+    .admin-stage__label {
+        margin: 0;
+        font-weight: 600;
     }
 
     .admin-stage__review {
