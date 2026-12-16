@@ -175,6 +175,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | stage, workflow, configuration, appearance | POST | `/admin/proposals/{id}/reject` | `admin_proposals::reject_proposal` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/recovery` | `recovery::admin_recovery_save` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/reports/page-not-found/settings` | `admin_reports::save_page_not_found_settings` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/stage/select` | `admin::select_stage` | allowlisted: session plumbing: the stage indicator's form for which stage this session works in, not site data |
 | stage, workflow, configuration, appearance | POST | `/admin/stage/switch` | `admin::switch_stage` | allowlisted: session plumbing: which stage this session views, not site data |
 | stage, workflow, configuration, appearance | POST | `/admin/structure/stages/add` | `admin_stage::add_stage_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/structure/stages/{id}/delete` | `admin_stage::delete_stage` | pending |

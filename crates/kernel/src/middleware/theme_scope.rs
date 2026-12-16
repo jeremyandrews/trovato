@@ -34,10 +34,21 @@ pub async fn scope_theme(request: Request, next: Next) -> Response {
         .extensions()
         .get::<tower_sessions::Session>()
         .cloned();
+    // The page a stage switch returns to (`routes::stage_ui`): a GET's own
+    // address, its query included, kept in the session's scope.
+    let target = (request.method() == axum::http::Method::GET)
+        .then(|| {
+            request
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+        })
+        .flatten();
     crate::form::csrf::scope_request(
         session.clone(),
         crate::routes::flash::scope_request(
             session,
+            target,
             crate::i18n::scope_request(crate::theme::scope_request_for(
                 &path,
                 tenant,
