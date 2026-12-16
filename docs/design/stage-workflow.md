@@ -662,3 +662,45 @@ shows it (`groups::stage_item_url`). The item page reads `?stage=` through
 version it names whatever stage the session reads, and Live to anyone
 without `use stages`. A URL alias or menu link entry links to its path only:
 how they are kept in a stage is a later change.
+
+## 13. Editing in a stage: indicator, banner and notices (B431)
+
+Where an editor works is said on every surface they edit from, and nothing
+there decides anything: the review page of section 12 does.
+
+- **Indicator.** `render_admin_template` adds `admin_stage`
+  (`routes::stage_ui::admin_indicator`) for a holder of `use stages`: the
+  session's stage in words, a select of every stage with Live first, and a
+  plain form posting to `POST /admin/stage/select`, which checks the form's
+  CSRF token and `use stages`, then stores the stage as the JSON
+  `/admin/stage/switch` does (one shared function) and redirects to the page
+  it was posted from (a path on the site, else `/admin`). A publisher in a
+  stage also gets the review link with `StageService::stage_counts`: the
+  entries of the review's groups and the decisions its summary counts. One
+  statement per admin page for the stage list; the counts only in a stage.
+- **Banner.** `inject_site_context_for` adds `stage_preview`
+  (`stage_ui::preview_banner`) for a signed in holder of `use stages` whose
+  session works in a stage that exists. `base.html` renders it right after
+  `<body>`, outside every block, so a theme that overrides `page.html` or a
+  block keeps it. On Live it costs nothing: no stage in the session, no
+  statement.
+- **Status.** `StageService::item_stage_status(item_ids, viewer)` reads, in
+  one statement, every pending revision (`stage_item_revision`), deletion
+  record (`stage_deletion`) and new item of the logical items of a page of
+  ids, with the Live item's current revision and its author. For each stage
+  it builds the `PublishSnapshot` the publish would load for those rows and
+  asks `plan::detect_conflicts`, so the notices, the content list marker and
+  the review never disagree; `the_item_status_and_the_review_report_the_same_conflicts`
+  holds them to it. Each entry is keyed by its review entry key
+  (`revision:{id}`, `item:{id}`, `deletion:item:{id}`) and the kind of the
+  group that claims it, so a later kind reports through the same call. A
+  viewer without `use stages` reads "another stage".
+- **Notices.** The admin and front end edit forms show
+  `elements/stage-notices.html`: in a stage, Live changed after the stage's
+  change (who and when) and the other stages that change the item; on Live,
+  the stages that change it. A save placed in a stage adds "Saved in Spring
+  campaign. Not on Live until the stage is published."
+- **Content list.** A Stage column and a *Changed in stage* filter
+  (`changed_in`, the items a stage creates, revises or deletes) for a holder
+  of `use stages`, with *Needs a decision* on a row with a conflict: one
+  status statement for the page.

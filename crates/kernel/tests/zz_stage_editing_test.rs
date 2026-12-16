@@ -486,7 +486,7 @@ fn an_admin_page_names_the_current_stage_and_carries_a_switcher() {
 
         // Another admin page carries the same indicator.
         let people = get_ok(app, &cookies, "/admin/people").await;
-        assert!(people.contains(&format!("Editing in:")), "{people}");
+        assert!(people.contains("Editing in:"), "{people}");
         assert!(people.contains(&stage.label), "{people}");
     });
 }
@@ -1085,5 +1085,166 @@ fn the_content_list_stage_column_costs_no_query_per_row() {
             "ten staged rows cost {ten_count} statements, one cost {one_count}: \
              the Stage column must not query per row"
         );
+    });
+}
+
+// =============================================================================
+// The notices and the publish screen agree
+// =============================================================================
+
+/// Every item conflict a stage's review reports, as `(item, code)`.
+fn review_conflicts(
+    review: &trovato_kernel::stage::review::StageReview,
+) -> std::collections::BTreeSet<(String, String)> {
+    review
+        .conflicts
+        .iter()
+        .filter(|c| c.entity_type == "item")
+        .map(|c| (c.entity_id.clone(), format!("{:?}", c.code)))
+        .collect()
+}
+
+/// Every conflict `item_stage_status` reports for `stage`, as `(item, code)`.
+fn status_conflicts(
+    status: &trovato_kernel::stage::ItemStageStatus,
+    items: &[Uuid],
+    stage: Uuid,
+) -> std::collections::BTreeSet<(String, String)> {
+    let mut out = std::collections::BTreeSet::new();
+    for item in items {
+        for entry in status.of(*item) {
+            if entry.stage_id == stage && entry.item_id == *item {
+                for code in &entry.conflicts {
+                    out.insert((item.to_string(), format!("{code:?}")));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// On one seeded pair of stages holding each kind of item change (a new
+/// item, a pending revision Live changed since, a pending revision the
+/// other stage also has, a deletion the other stage also revises, a
+/// deletion Live changed since, and a change with no conflict), the status
+/// call reports for each stage exactly the item conflicts its review does:
+/// the edit form and the content list never disagree with the publish
+/// screen.
+#[test]
+fn the_item_status_and_the_review_report_the_same_conflicts() {
+    run_test(async {
+        use trovato_kernel::stage::review::resolution_from;
+        use trovato_kernel::tap::UserContext;
+
+        let app = shared_app().await;
+        let b = create_stage(&app.db, "b431agb").await;
+        let a = create_stage(&app.db, "b431aga").await;
+        let (author, _) = create_user(&app.db, "b431ag").await;
+        let now = chrono::Utc::now().timestamp();
+
+        let new_item = insert_item(&app.db, a.id, author, "B431 ag new", "New", now - 500).await;
+        let modified = insert_item(
+            &app.db,
+            LIVE_STAGE_ID,
+            author,
+            "B431 ag mod",
+            "x",
+            now - 1000,
+        )
+        .await;
+        add_pending(&app.db, a.id, modified, author, "B431 ag mod", now - 500).await;
+        add_revision(&app.db, modified, author, "B431 ag mod", "Live", now - 100).await;
+        let crossed = insert_item(
+            &app.db,
+            LIVE_STAGE_ID,
+            author,
+            "B431 ag cross",
+            "x",
+            now - 1000,
+        )
+        .await;
+        add_pending(&app.db, a.id, crossed, author, "B431 ag cross", now - 500).await;
+        add_pending(&app.db, b.id, crossed, author, "B431 ag cross", now - 400).await;
+        let doomed = insert_item(
+            &app.db,
+            LIVE_STAGE_ID,
+            author,
+            "B431 ag doomed",
+            "x",
+            now - 1000,
+        )
+        .await;
+        record_deletion(&app.db, a.id, doomed, author, now - 300).await;
+        add_pending(&app.db, b.id, doomed, author, "B431 ag doomed", now - 200).await;
+        let late = insert_item(
+            &app.db,
+            LIVE_STAGE_ID,
+            author,
+            "B431 ag late",
+            "x",
+            now - 1000,
+        )
+        .await;
+        record_deletion(&app.db, a.id, late, author, now - 300).await;
+        add_revision(&app.db, late, author, "B431 ag late", "Live", now - 100).await;
+        let calm = insert_item(
+            &app.db,
+            LIVE_STAGE_ID,
+            author,
+            "B431 ag calm",
+            "x",
+            now - 1000,
+        )
+        .await;
+        add_pending(&app.db, a.id, calm, author, "B431 ag calm", now - 500).await;
+
+        let items = [new_item, modified, crossed, doomed, late, calm];
+        let viewer = UserContext::administrator(Uuid::nil(), Vec::new());
+        let status = app
+            .stage()
+            .item_stage_status(&items, &viewer)
+            .await
+            .expect("status");
+        for stage in [a.id, b.id] {
+            let review = app
+                .stage()
+                .review(stage, &viewer, &resolution_from(&[], false))
+                .await
+                .expect("review");
+            let from_review = review_conflicts(&review);
+            assert!(!from_review.is_empty(), "the seed makes conflicts");
+            assert_eq!(
+                status_conflicts(&status, &items, stage),
+                from_review,
+                "stage {stage}: the status call and the review disagree"
+            );
+        }
+
+        // And each kind is the one expected, so agreement is not two empty
+        // answers or two wrong ones.
+        let codes_of = |item: Uuid| -> Vec<String> {
+            status
+                .of(item)
+                .iter()
+                .filter(|e| e.stage_id == a.id)
+                .flat_map(|e| e.conflicts.iter().map(|c| format!("{c:?}")))
+                .collect()
+        };
+        assert!(codes_of(new_item).is_empty());
+        assert_eq!(codes_of(modified), vec!["LiveModified"]);
+        assert_eq!(codes_of(crossed), vec!["CrossStage"]);
+        assert_eq!(codes_of(doomed), vec!["CrossStage"]);
+        assert_eq!(codes_of(late), vec!["LiveModified"]);
+        assert!(codes_of(calm).is_empty());
+        let deletion = status
+            .of(doomed)
+            .iter()
+            .find(|e| e.stage_id == a.id)
+            .unwrap();
+        assert_eq!(deletion.key, format!("deletion:item:{doomed}"));
+        assert_eq!(deletion.group_kind, "deletions");
+        let revision = status.of(calm).iter().find(|e| e.stage_id == a.id).unwrap();
+        assert_eq!(revision.key, format!("revision:{calm}"));
+        assert_eq!(revision.group_kind, "items");
     });
 }

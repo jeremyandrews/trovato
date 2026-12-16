@@ -12,6 +12,68 @@ shown; the rest of the screens are.
 Nothing on these screens needs JavaScript, and every control can be reached
 with the keyboard.
 
+## Working in a stage
+
+Anyone with the `use stages` permission sees, at the top of every admin page,
+where their edits go: *Editing Live*, or *Editing in: Spring campaign*. The
+words say it; the colour of the bar only repeats it. Beside them, *Work in*
+lists Live and every stage, and *Switch* moves you to the one you choose and
+brings you back to the page you were on. It is an ordinary form, so it works
+without JavaScript. With `publish stages`, in a stage, the bar also links to
+the stage's review: *Review and publish (12 changes, 2 need a decision)*.
+
+![Editing in a stage](screenshots/B431/01-indicator-stage.png)
+
+![Editing Live](screenshots/B431/02-indicator-live.png)
+
+![Choosing a stage](screenshots/B431/03-switcher-open.png)
+
+While you work in a stage, every page of the site you open says so at the
+top: *You are previewing Spring campaign. Visitors see Live.* with *Switch to
+Live*, and for a publisher *Review and publish*. Visitors who are not signed
+in, and anyone working on Live, never see it.
+
+![The preview banner](screenshots/B431/04-preview-banner.png)
+
+### Notices on the edit form
+
+The edit form tells you when the item you are editing is also changed
+somewhere else. Nothing is blocked: you can always save, and the review page
+decides what a publish keeps.
+
+- In a stage, when Live was edited after your stage's change: *Live was edited
+  after this change was staged (Anna, 1 December). Publishing will ask whether
+  to keep Live's edit or this one.*
+- In a stage, when another stage changes the same item: *Also changed in
+  Autumn campaign.*
+- On Live, when a stage changes the item: *Also changed in Spring campaign.
+  Publishing that stage will ask whether to keep this edit.*
+
+A stage is named only to someone who may use stages; anyone else reads
+*another stage*. These notices come from the same rules as the review page's
+conflicts, so the two never disagree.
+
+![Live changed after staging](screenshots/B431/05-notice-live-modified.png)
+
+![Also changed in another stage](screenshots/B431/06-notice-also-in-stage.png)
+
+![Editing on Live an item a stage changes](screenshots/B431/07-notice-on-live.png)
+
+After a save in a stage the message says where it went: *Saved in Spring
+campaign. Not on Live until the stage is published.*
+
+![After a save in a stage](screenshots/B431/08-saved-flash.png)
+
+### The content list
+
+*Content* (`/admin/content`) has a *Stage* column for anyone who may use
+stages: *Live*, or the stage an item was created in, then each stage that
+changes or deletes it, and *Needs a decision* when publishing will ask about
+it. The filter *Changed in stage* lists only what one stage creates, changes
+or deletes.
+
+![The content list filtered by a stage](screenshots/B431/09-content-list-stage.png)
+
 ## The stages list
 
 *Content, Stages* (`/admin/content/stages`) lists every stage except Live:
