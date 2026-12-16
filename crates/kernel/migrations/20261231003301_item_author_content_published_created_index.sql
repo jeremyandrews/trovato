@@ -13,7 +13,7 @@
 -- anything still needs it.
 --
 -- CONCURRENTLY, alone in this no-transaction file, so building it does not
--- block writes to `item`. It sorts after `20261231003100_item_kinds.sql`,
+-- block writes to `item`. It sorts after `20261231003300_item_kinds.sql`,
 -- which adds `item.kind`.
 CREATE INDEX CONCURRENTLY idx_item_author_content_published_created
     ON item (author_id, created DESC, id DESC) WHERE status = 1 AND kind = 0;
