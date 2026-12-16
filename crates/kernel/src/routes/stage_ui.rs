@@ -24,27 +24,11 @@ pub const SWITCH_ACTION: &str = "/admin/stage/select";
 /// the stage switch, so its id never meets another form's `destination`.
 pub const RETURN_FIELD: &str = "stage_return";
 
-tokio::task_local! {
-    /// The address of the GET request being handled, path and query: the
-    /// page a stage switch returns to, with its filters, sort and page.
-    /// Set for every request by [`crate::middleware::scope_theme`].
-    static REQUEST_TARGET: Option<String>;
-}
-
-/// Run `f`, a request, with `target` (its path and query, when it is a GET)
-/// where the stage switch form finds the page to return to.
-pub async fn scope_request<F: std::future::Future>(target: Option<String>, f: F) -> F::Output {
-    REQUEST_TARGET.scope(target, f).await
-}
-
-/// The path and query of the GET request being handled; `None` outside a
-/// request or for any other method, whose address may not answer a GET.
+/// The path and query of the GET request being handled, when it is a path
+/// on this site: the page a stage switch returns to, with its filters, sort
+/// and page.
 fn request_target() -> Option<String> {
-    REQUEST_TARGET
-        .try_with(Clone::clone)
-        .ok()
-        .flatten()
-        .filter(|t| t.starts_with('/') && !t.starts_with("//"))
+    super::flash::request_target().filter(|t| t.starts_with('/') && !t.starts_with("//"))
 }
 
 /// The page context key a route sets when its page shows a stage it chose
