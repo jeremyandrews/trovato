@@ -33,6 +33,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::cache::generation::{CacheKind, bump, bump_tenant};
+use crate::middleware::SiteRateLimits;
 use crate::models::role::is_network_only;
 use crate::models::role::well_known::{
     ANONYMOUS_ROLE_ID, ANONYMOUS_ROLE_NAME, AUTHENTICATED_ROLE_ID, AUTHENTICATED_ROLE_NAME,
@@ -628,6 +629,100 @@ pub async fn set_enabled(pool: &PgPool, machine_name: &str, enabled: bool) -> Re
         > 0;
     bump(CacheKind::TenantDomains);
     Ok(changed)
+}
+
+/// A site's own rate limit budgets (BG66a), as `trovato site limits`
+/// reports them: both `None` when the site has the install wide defaults.
+///
+/// # Errors
+///
+/// When there is no such site, or the read fails.
+pub async fn rate_limits(pool: &PgPool, machine_name: &str) -> Result<SiteRateLimits> {
+    let tenant = find_site(pool, machine_name).await?;
+    let stored: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT data -> 'rate_limit' FROM tenant WHERE id = $1")
+            .bind(tenant.id)
+            .fetch_one(pool)
+            .await
+            .context("failed to read the site's rate limits")?;
+    Ok(stored
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default())
+}
+
+/// Set a site's own rate limit budgets (BG66a): requests and writes a
+/// minute, each `None` for the install wide default (`rate_limit.site`,
+/// `rate_limit.site_writes`). Both `None` removes the site's own budgets.
+/// Stored in `tenant.data`, read into every server's tenant directory on the
+/// `TenantDomains` bump this sends, so it holds on every server within the
+/// cache generation poll, and within the directory's refresh period on a
+/// server that missed the bump.
+///
+/// # Errors
+///
+/// When there is no such site, a count is 0 (which would refuse every
+/// request to the site, its operator's included), or the write fails.
+pub async fn set_rate_limits(
+    pool: &PgPool,
+    machine_name: &str,
+    limits: SiteRateLimits,
+) -> Result<()> {
+    if limits.requests == Some(0) || limits.writes == Some(0) {
+        bail!("a site's budget is at least 1 a minute; leave it out for the install default");
+    }
+    let tenant = find_site(pool, machine_name).await?;
+    let stored = serde_json::to_value(limits).context("failed to encode the rate limits")?;
+    sqlx::query(
+        "UPDATE tenant SET data = CASE WHEN $2::jsonb = '{}'::jsonb \
+             THEN COALESCE(data, '{}'::jsonb) - 'rate_limit' \
+             ELSE jsonb_set(COALESCE(data, '{}'::jsonb), '{rate_limit}', $2::jsonb) END \
+         WHERE id = $1",
+    )
+    .bind(tenant.id)
+    .bind(stored)
+    .execute(pool)
+    .await
+    .context("failed to store the site's rate limits")?;
+    bump(CacheKind::TenantDomains);
+    Ok(())
+}
+
+/// Change some of a site's own rate limit budgets (BG66a) and leave the
+/// rest as stored: each `Some` in `change` is set, each `None` is kept. The
+/// merge is one `UPDATE`, so two operators changing different budgets of one
+/// site at once both keep their change, which a read, a merge here and a
+/// whole write ([`set_rate_limits`]) would not. Returns the budgets stored
+/// after the change.
+///
+/// # Errors
+///
+/// When there is no such site, a count is 0, or the write fails.
+pub async fn update_rate_limits(
+    pool: &PgPool,
+    machine_name: &str,
+    change: SiteRateLimits,
+) -> Result<SiteRateLimits> {
+    if change.requests == Some(0) || change.writes == Some(0) {
+        bail!("a site's budget is at least 1 a minute; leave it out for the install default");
+    }
+    let tenant = find_site(pool, machine_name).await?;
+    // Only the fields being set: a `None` is not serialized, so `||` keeps
+    // whatever the stored object has for it.
+    let patch = serde_json::to_value(change).context("failed to encode the rate limits")?;
+    let stored: Option<serde_json::Value> = sqlx::query_scalar(
+        "UPDATE tenant SET data = jsonb_set(COALESCE(data, '{}'::jsonb), '{rate_limit}', \
+             COALESCE(data -> 'rate_limit', '{}'::jsonb) || $2::jsonb) \
+         WHERE id = $1 RETURNING data -> 'rate_limit'",
+    )
+    .bind(tenant.id)
+    .bind(patch)
+    .fetch_one(pool)
+    .await
+    .context("failed to store the site's rate limits")?;
+    bump(CacheKind::TenantDomains);
+    Ok(stored
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default())
 }
 
 /// The BG69 migration, which gave every site permission its current name.

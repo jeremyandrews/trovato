@@ -735,7 +735,7 @@ impl GatherService {
     }
 
     /// Register a query definition.
-    pub async fn register_query(&self, query: GatherQuery) -> Result<()> {
+    pub async fn register_query(&self, mut query: GatherQuery) -> Result<()> {
         let query_id = query.query_id.clone();
 
         // Execution refuses an invalid definition wherever it came from; this
@@ -761,7 +761,7 @@ impl GatherService {
         // tenancy part 5); one saved anywhere else is shared, as every gather
         // was before. An existing gather keeps its owner, and another site's
         // own gather is never overwritten from a host that does not see it.
-        let stored = sqlx::query_scalar::<_, Option<Uuid>>(
+        let stored = sqlx::query_as::<_, (Option<Uuid>, i64, i64, String)>(
             r#"
             INSERT INTO gather_query (query_id, label, description, definition, display, plugin, created, changed, tenant_id)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::uuid)
@@ -773,7 +773,7 @@ impl GatherService {
                 changed = EXCLUDED.changed
             WHERE $10 OR gather_query.tenant_id = $9
                 OR (gather_query.tenant_id IS NULL AND $9 IS NULL)
-            RETURNING tenant_id
+            RETURNING tenant_id, created, changed, plugin
             "#,
         )
         .bind(&query.query_id)
@@ -789,9 +789,17 @@ impl GatherService {
         .fetch_optional(&self.pool)
         .await
         .context("failed to register query")?;
-        let Some(owner) = stored else {
+        let Some((owner, created, changed, plugin)) = stored else {
             anyhow::bail!("gather query '{query_id}' belongs to another site");
         };
+        // The copy kept in memory is the row as stored (an update keeps the
+        // row's `created` and `plugin`), so the reload this save's bump starts
+        // on every server, this one included, reads back the same query: the
+        // live routes see nothing changed and build nothing again (BG66a),
+        // and a feed's `changed` is the save's from the first build.
+        query.created = created;
+        query.changed = changed;
+        query.plugin = plugin;
 
         // A canonical URL saved here redirects at once, not at the next reload.
         if self.sync_canonical_redirect(&query).await {
