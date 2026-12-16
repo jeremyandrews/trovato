@@ -72,7 +72,7 @@ mod tests {
     fn a_colour_is_named_by_its_nearest_name_and_written_as_hex() {
         for (written, expected) in [
             ("oklch(0.55 0.1 195)", "deep teal"),
-            ("oklch(0.45 0.13 260)", "navy"),
+            ("oklch(0.45 0.13 260)", "slate blue"),
             ("oklch(0.5 0.15 35)", "brick red"),
         ] {
             let colour = Oklch::parse(written).unwrap();

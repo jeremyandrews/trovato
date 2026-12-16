@@ -438,10 +438,10 @@ fn another_sites_owner_is_refused_on_every_route() {
         let page = format!("{CUSTOMISE}?theme=harbour");
         let get_routes = [GALLERY, &page, "/admin/appearance/harbour/screenshot"];
         let post_routes = [
-            (USE, "theme=harbour"),
+            (USE, "_token=x&theme=harbour"),
             (
                 CUSTOMISE,
-                "theme=harbour&op=save&palette=burrasca&accent=&scheme=dark",
+                "_token=x&theme=harbour&op=save&palette=burrasca&accent=&scheme=dark",
             ),
         ];
         for path in get_routes {
@@ -507,6 +507,10 @@ fn the_screen_has_one_status_region_empty_from_load_and_no_script_that_announces
         take_turn(app).await;
         let b = blog(app, "status").await;
         let (_, html) = get(app, &b, &format!("{CUSTOMISE}?theme=harbour")).await;
+        // The screen is what lies between its back link and its script; the
+        // administration shell around it has banners of its own.
+        let screen = html.split("Back to the themes").nth(1).unwrap();
+        let html = &screen[..screen.find("customise.js").unwrap()];
         let regions: Vec<_> = html.match_indices("role=\"status\"").collect();
         assert_eq!(regions.len(), 1, "one status region");
         for live in ["aria-live", "role=\"alert\"", "role=\"log\""] {
