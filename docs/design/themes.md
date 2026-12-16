@@ -3374,13 +3374,13 @@ only, with no boolean, so a child cannot turn `custom_palette` off and it is
 on for every theme with palettes.
 
 - **`custom_palette`** (`theme/settings.rs`): `CustomPalette { page, text,
-  accent }`, `deny_unknown_fields`, each `#rrggbb` lowercased, `""` for off,
-  stored as `""` when off, as `accent` is, so turning them off survives a
-  theme default that names some.
-  `ThemeSettings::validate` refuses anything else, and colours that cannot
-  be made readable, with the field `custom_palette`; `read` checks the
-  shape only, since deriving on every map rebuild would cost as much as
-  the accent adjustment the map already avoids.
+  accent }`, `deny_unknown_fields`, each `#rrggbb` lowercased, `""` for off
+  and stored so, as `accent` is. `ThemeSettings::validate` refuses anything
+  else, colours that cannot be made readable, and any on a theme without
+  palettes, with the field `custom_palette`; a theme's `[defaults]` may not
+  name it. `read` checks the shape only: the map derives a site's palette
+  once and keeps it while its colours are unchanged (`build_map_reusing`),
+  as it does the adjusted accent, so a read does not derive it again.
 - **`theme/derive.rs`:** `derive(&CustomPalette) -> Result<Derived,
   String>`, `Derived { palette, moved }`, the step table above as two
   constants of one struct, the accent adjusted by `accent::adjust` and every
