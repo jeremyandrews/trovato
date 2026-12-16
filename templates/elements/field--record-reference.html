@@ -17,7 +17,7 @@
 {%- if file.mime is starting_with("image/") %}<img src="{{ image_style_url(file=file, style=image_style) }}" alt="{{ file.alt }}" loading="lazy">
 {%- else %}<a href="{{ file.url }}" type="{{ file.mime }}">{{ file.filename }}</a>
 {%- endif %}{% endfor %}
-{%- if captioned %}<figcaption>{% if ref.caption %}{{ ref.caption | safe }}{# SAFE: the caption went through its text format's filter pipeline when the entry was built #}{% endif %}{% if ref.credit %}<span class="media__credit">{{ ref.credit }}</span>{% endif %}</figcaption></figure>{% endif %}
+{%- if captioned %}<figcaption>{% if ref.caption %}{{ ref.caption | safe }}{# SAFE: the caption went through its text format's filter pipeline when the entry was built #} {% endif %}{% if ref.credit %}<span class="media__credit">{{ ref.credit }}</span>{% endif %}</figcaption></figure>{% endif %}
 {%- else %}<a href="{{ ref.url }}">{{ ref.title }}</a>
 {%- endif -%}
 </div>

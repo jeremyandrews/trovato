@@ -446,7 +446,6 @@ fn cases() -> Vec<Case> {
     ]
 }
 
-/// Plan and draw `case` in the `summary` lens.
 /// The `media_figure` look's cases.
 fn media_cases() -> Vec<Case> {
     vec![
@@ -476,6 +475,7 @@ fn media_cases() -> Vec<Case> {
     ]
 }
 
+/// Plan and draw `case` in the `summary` lens.
 fn run(case: &Case, theme: &ThemeEngine) -> (String, String) {
     let mut definitions = Vec::new();
     let mut fields = serde_json::Map::new();

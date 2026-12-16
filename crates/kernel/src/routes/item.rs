@@ -1212,11 +1212,11 @@ fn referenced_item_entry(
         .cloned()
         .unwrap_or(serde_json::Value::Null);
     // The media item's caption through its own text format, and its credit.
-    let caption = item
-        .fields
-        .get("field_caption")
-        .and_then(crate::display::prepare::formatted)
-        .filter(|html| !html.trim().is_empty());
+    // Only an image can show them, so only an item with one pays for the format.
+    let caption = (!image.is_null())
+        .then(|| item.fields.get("field_caption"))
+        .flatten()
+        .and_then(crate::display::prepare::caption);
     let credit = item
         .fields
         .get("field_credit")

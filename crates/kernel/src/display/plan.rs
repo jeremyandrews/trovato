@@ -823,8 +823,7 @@ fn prepare(
                     })
                     .collect(),
                 caption: prepare::sibling(input, settings, "caption_field")
-                    .and_then(prepare::formatted)
-                    .filter(|html| !html.trim().is_empty()),
+                    .and_then(prepare::caption),
                 credit: text("credit_field"),
             }
         }

@@ -820,7 +820,9 @@ fn media_figure(node: &FieldNode) -> String {
     let figcaption = if caption.is_some() || credit.is_some() {
         format!(
             "<figcaption>{}{}</figcaption>",
-            caption.as_deref().unwrap_or_default(),
+            caption
+                .as_ref()
+                .map_or_else(String::new, |c| format!("{c} ")),
             credit.as_deref().map_or_else(String::new, |c| format!(
                 "<span class=\"media__credit\">{}</span>",
                 crate::i18n::data_html(c)

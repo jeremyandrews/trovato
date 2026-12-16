@@ -80,6 +80,10 @@ async fn put_media_type(app: &TestApp, name: &str) {
         ],
     )
     .await;
+    // A reload replaces the whole registry with what it read, so two tests
+    // installing at once must not interleave an install with a reload.
+    static RELOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _reloading = RELOAD.lock().await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(
         STOCK_LENS.replace("'media'", &format!("'{name}'")),
     ))
@@ -255,8 +259,13 @@ fn a_media_page_puts_the_caption_and_credit_in_one_figcaption_under_the_image() 
         let article = article(&page);
         assert_eq!(article.matches("<figure").count(), 1, "{article}");
         assert_eq!(article.matches("<img ").count(), 1, "{article}");
-        let caption = &article[article.find("<figcaption>").expect("a figcaption")..];
-        assert!(caption.contains("On the water"), "{article}");
+        let start = article.find("<figcaption>").expect("a figcaption");
+        let caption = &article[start
+            ..start
+                + article[start..]
+                    .find("</figcaption>")
+                    .expect("a closed figcaption")];
+        assert!(caption.contains("<p>On the water</p>"), "{article}");
         assert!(
             caption.contains("<span class=\"media__credit\">Ann Photographer</span>"),
             "{article}"
@@ -398,9 +407,11 @@ fn a_page_referencing_a_media_item_shows_its_caption_and_credit_under_the_image(
         .await;
         let page = referencing_page(app, &media_type, media, "b498_ref").await;
         let article = article(&page);
-        let figure = &article[article.find("<figure>").expect("a figure")..];
+        let start = article.find("<figure>").expect("a figure");
+        let figure =
+            &article[start..start + article[start..].find("</figure>").expect("a closed figure")];
         assert!(figure.find("<img ").unwrap() < figure.find("<figcaption>").expect("a figcaption"));
-        assert!(figure.contains("Under the image"), "{article}");
+        assert!(figure.contains("<p>Under the image</p>"), "{article}");
         assert!(
             figure.contains("<span class=\"media__credit\">Ann Photographer</span>"),
             "{article}"
