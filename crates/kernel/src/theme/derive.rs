@@ -100,8 +100,76 @@ pub struct Derived {
 /// The palette `own` derives, its page lightened or its text darkened when
 /// the colours as given break a rule; the reason when no lightness passes.
 pub fn derive(own: &CustomPalette) -> Result<Derived, String> {
-    let _ = (own, palette as fn(Oklch, Oklch, &str) -> Result<Palette, String>, SLIGHT, HALVINGS);
-    Err("not built yet".to_string())
+    let colour =
+        |hex: &str| from_hex(hex).ok_or_else(|| format!("{hex} is not a colour written #rrggbb."));
+    let (page, text) = (colour(&own.page)?, colour(&own.text)?);
+    colour(&own.accent)?;
+    if text.l >= page.l {
+        return Err(
+            "Your page colour must be lighter than your text colour: these are the \
+                    light mode colours, and the dark ones are made from them."
+                .to_string(),
+        );
+    }
+    let at = |lighter: f64, darker: f64| {
+        palette(
+            Oklch {
+                l: (page.l + lighter).min(1.0),
+                ..page
+            },
+            Oklch {
+                l: (text.l - darker).max(0.0),
+                ..text
+            },
+            &own.accent,
+        )
+    };
+    let reason = match at(0.0, 0.0) {
+        Ok(palette) => {
+            return Ok(Derived {
+                palette,
+                moved: Vec::new(),
+            });
+        }
+        Err(reason) => reason,
+    };
+    // Darken the text, lighten the page, or both by as much: whichever
+    // passes with the least move, each found by halving.
+    let (lighter, darker, palette) = [(0.0, 1.0), (1.0, 0.0), (1.0, 1.0)]
+        .into_iter()
+        .filter_map(|(page_share, text_share)| {
+            let try_move = |d: f64| at(d * page_share, d * text_share).ok();
+            let mut found = try_move(1.0)?;
+            let (mut fail, mut pass) = (0.0, 1.0);
+            for _ in 0..HALVINGS {
+                let middle = f64::midpoint(fail, pass);
+                match try_move(middle) {
+                    Some(palette) => (found, pass) = (palette, middle),
+                    None => fail = middle,
+                }
+            }
+            Some((pass * page_share, pass * text_share, found))
+        })
+        .min_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)))
+        .ok_or_else(|| {
+            format!("No lightness of these colours keeps every text readable: {reason}")
+        })?;
+    let mut moved = Vec::new();
+    if lighter > 0.0 {
+        moved.push(if lighter < SLIGHT {
+            "Your page colour was lightened slightly so text stays readable."
+        } else {
+            "Your page colour was lightened so text stays readable."
+        });
+    }
+    if darker > 0.0 {
+        moved.push(if darker < SLIGHT {
+            "Your text colour was darkened slightly so it stays readable on the page."
+        } else {
+            "Your text colour was darkened so it stays readable on the page."
+        });
+    }
+    Ok(Derived { palette, moved })
 }
 
 /// Both modes from a light page and text, with the owner's accent adjusted
