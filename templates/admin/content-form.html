@@ -7,6 +7,7 @@
 
 {% block content %}
 {% if content_lock is defined %}{% include "admin/elements/content-lock.html" %}{% endif %}
+{% include "elements/stage-notices.html" %}
 
 {% if preview_html is defined %}
 <div class="admin-card">

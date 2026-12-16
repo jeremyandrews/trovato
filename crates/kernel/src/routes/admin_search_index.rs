@@ -355,6 +355,7 @@ pub async fn search(
                 like.as_deref(),
                 None,
                 false,
+                None,
                 "changed DESC",
                 DATA_LIMIT,
                 0,

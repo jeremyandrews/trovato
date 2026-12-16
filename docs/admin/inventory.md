@@ -12,7 +12,7 @@ Columns: the path as registered; its methods; its group; the handler and where i
 - Appearance: 3 routes
 - People: 18 routes
 - Extend: 14 routes
-- Configuration: 37 routes
+- Configuration: 38 routes
 - Reports: 10 routes
 
 <!-- kernel routes -->
@@ -190,6 +190,7 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/config/site/test-email` | POST | Configuration | `test_email` (crates/kernel/src/routes/admin_config.rs:374) | redirect | require_permission("administer site") |
 | `/admin/recovery` | GET,POST | Configuration | `GET: admin_recovery_page \| POST: admin_recovery_save` (GET: crates/kernel/src/routes/recovery.rs:847 \| POST: crates/kernel/src/routes/recovery.rs:894) | GET: admin/recovery.html \| POST: a form post redirects back (B199), JSON answers JSON | GET: require_permission("administer users") \| POST: require_permission_json("administer users") |
 | `/admin/stage/current` | GET | Configuration | `get_current_stage` (crates/kernel/src/routes/admin.rs:113) | JSON | require_use_stages: authenticated + can("use stages") |
+| `/admin/stage/select` | POST | Configuration | `select_stage` (crates/kernel/src/routes/admin.rs) | redirect to the page posted from | CSRF (form `_token`); require_use_stages: authenticated + can("use stages") (403 AppError) |
 | `/admin/stage/switch` | POST | Configuration | `switch_stage` (crates/kernel/src/routes/admin.rs:66) | JSON | require_use_stages: authenticated + can("use stages") (403 AppError); CSRF header |
 | `/admin/structure/stages` | GET | Configuration | `list_stages` (crates/kernel/src/routes/admin_stage.rs:107) | admin/stages.html | require_permission("administer site") |
 | `/admin/structure/stages/{id}/delete` | POST | Configuration | `delete_stage` (crates/kernel/src/routes/admin_stage.rs:498) | redirect | require_permission("administer site") |

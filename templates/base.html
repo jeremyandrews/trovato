@@ -85,6 +85,17 @@
 {#- The site theme's structural options as classes, each from the kernel's own value names (theme::settings::ThemeSettings::body_classes); none for stock. #}
 {% set body_classes = theme_body_classes() -%}
 <body{% if body_classes %} class="{{ body_classes }}"{% endif %}>
+    {#- The stage preview banner (B431), from routes::stage_ui::preview_banner:
+        only for a signed in viewer whose session works in a stage. Here, in
+        the wrapper every front end page shares and outside every block, so
+        a theme's page template cannot leave it out. -#}
+    {% if stage_preview is defined and stage_preview %}
+    <div class="stage-preview" role="region" aria-label="{{ t(s='Stage preview') }}">
+        <p class="stage-preview__text">{{ t(s="You are previewing {stage}. Visitors see Live.", stage=stage_preview.label) }}</p>
+        {{ stage_preview.form | safe }} {# SAFE: drawn by the form renderer from a kernel-built Form (routes::stage_ui::preview_banner); every value is escaped by the form templates #}
+        {% if stage_preview.review_href %}<a class="stage-preview__review" href="{{ stage_preview.review_href }}">{{ t(s="Review and publish") }}</a>{% endif %}
+    </div>
+    {% endif %}
     {% block body %}
     <a href="#main-content" class="skip-link">{{ t(s="Skip to main content") }}</a>
 
