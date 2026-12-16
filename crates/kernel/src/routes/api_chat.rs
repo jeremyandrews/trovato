@@ -142,6 +142,57 @@ fn chat_history_key() -> String {
 /// Maximum length for assistant messages stored in session history.
 const MAX_ASSISTANT_MESSAGE_LEN: usize = 32_768;
 
+/// Store the reply a chat stream finished with as the assistant turn of the
+/// conversation, trimmed to `max_history_turns`.
+///
+/// This runs inside the streamed response body, after the session layer has
+/// already written the session: it does that once, when the handler returns
+/// the response, before the body streams. A turn only inserted here would stay
+/// in memory and never reach the store, leaving a history of questions alone,
+/// which every later request then sends to the model as unanswered (BG93). So
+/// the session is saved here explicitly, and reloaded first, so that whatever
+/// another request wrote to it while the reply streamed (the next CSRF token,
+/// a language) is kept rather than overwritten by this request's older copy.
+///
+/// Nothing is stored when the reloaded session no longer holds the history
+/// the handler saved before the stream: the session ended meanwhile (a sign
+/// out), and a reply must not bring it back.
+async fn save_assistant_turn(
+    session: &Session,
+    history_key: &str,
+    reply: String,
+    max_history_turns: u32,
+) {
+    if let Err(e) = session.load().await {
+        tracing::warn!(error = %e, "failed to reload the session to save the chat reply");
+        return;
+    }
+    let Some(mut history) = session
+        .get::<Vec<ChatTurn>>(history_key)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    history.push(ChatTurn {
+        role: ChatRole::Assistant,
+        content: reply,
+        timestamp: chrono::Utc::now().timestamp(),
+    });
+    let max_entries = (max_history_turns as usize) * 2;
+    if history.len() > max_entries {
+        history = history[history.len() - max_entries..].to_vec();
+    }
+    if let Err(e) = session.insert(history_key, &history).await {
+        tracing::warn!(error = %e, "failed to save assistant message to session");
+        return;
+    }
+    if let Err(e) = session.save().await {
+        tracing::warn!(error = %e, "failed to save assistant message to session");
+    }
+}
+
 // =============================================================================
 // Handler
 // =============================================================================
@@ -393,24 +444,13 @@ async fn chat_handler(
                             }
                             msg.truncate(end);
                         }
-                        let mut history: Vec<ChatTurn> = session_for_stream
-                            .get(&history_key_for_stream)
-                            .await
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default();
-                        history.push(ChatTurn {
-                            role: ChatRole::Assistant,
-                            content: msg,
-                            timestamp: chrono::Utc::now().timestamp(),
-                        });
-                        let max_entries = (max_history_turns as usize) * 2;
-                        if history.len() > max_entries {
-                            history = history[history.len() - max_entries..].to_vec();
-                        }
-                        if let Err(e) = session_for_stream.insert(&history_key_for_stream, &history).await {
-                            tracing::warn!(error = %e, "failed to save assistant message to session");
-                        }
+                        save_assistant_turn(
+                            &session_for_stream,
+                            &history_key_for_stream,
+                            msg,
+                            max_history_turns,
+                        )
+                        .await;
                     }
 
                     // The send path recorded the call's usage and cost when
