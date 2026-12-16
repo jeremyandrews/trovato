@@ -779,4 +779,78 @@ mod tests {
         assert!(!children.iter().any(|(_, m)| m.title == "Mine"));
         assert!(registry.root_menus_for(&anonymous).is_empty());
     }
+
+    // --- route patterns are never navigation (BG78) ---
+
+    fn entry(path: &str) -> MenuDefinition {
+        serde_json::from_value(serde_json::json!({"path": path, "title": path}))
+            .expect("a menu entry")
+    }
+
+    #[test]
+    fn a_path_with_a_parameter_is_no_navigation_entry() {
+        let member = viewer(&[]);
+        for pattern in ["/blog/:slug", "/files/*path", "/item/{id}"] {
+            assert!(
+                nav_entry_for(&entry(pattern), &member).is_none(),
+                "{pattern} is a route, not a link"
+            );
+        }
+        assert_eq!(
+            nav_entry_for(&entry("/blog"), &member).map(|m| m.path),
+            Some("/blog".to_string())
+        );
+        assert_eq!(
+            nav_entry_for(&entry("/user/{uid}"), &member).map(|m| m.path),
+            Some(format!("/user/{}", member.id))
+        );
+    }
+
+    #[test]
+    fn the_blog_plugins_post_route_is_not_a_root_entry() {
+        // `trovato_blog`'s two entries, as its `tap_menu` declares them.
+        let json = r#"[
+            {"path": "/blog", "title": "Blog", "permission": "access content"},
+            {"path": "/blog/:slug", "title": "Post", "permission": "access content"}
+        ]"#;
+        let registry =
+            MenuRegistry::from_tap_results(vec![("trovato_blog".to_string(), json.to_string())]);
+        let roots = registry.root_entries_for(&viewer(&["access content"]));
+        let paths: Vec<&str> = roots.iter().map(|(_, m)| m.path.as_str()).collect();
+        assert_eq!(paths, vec!["/blog"]);
+        assert!(
+            registry.match_path("/blog/hello").is_some(),
+            "the pattern is still a route"
+        );
+    }
+
+    #[test]
+    fn a_parameter_child_of_a_real_parent_is_dropped() {
+        let json = r#"[
+            {"path": "/stories", "title": "Stories"},
+            {"path": "/stories/latest", "title": "Latest", "parent": "/stories"},
+            {"path": "/stories/:id", "title": "Story", "parent": "/stories"},
+            {"path": "/stories/*rest", "title": "Rest", "parent": "/stories"}
+        ]"#;
+        let registry = MenuRegistry::from_tap_results(vec![("s".to_string(), json.to_string())]);
+        let children = registry.children_for("/stories", &viewer(&[]));
+        let paths: Vec<&str> = children.iter().map(|(_, m)| m.path.as_str()).collect();
+        assert_eq!(paths, vec!["/stories/latest"]);
+    }
+
+    #[test]
+    fn content_translation_routes_are_not_root_entries_even_for_an_admin() {
+        // `trovato_content_translation`'s two entries: following either from
+        // a menu answered 400, "Cannot parse `id` with value `:id`".
+        let json = r#"[
+            {"path": "/admin/content/:id/translate", "title": "Translate", "permission": "translate content"},
+            {"path": "/admin/content/:id/translate/:lang", "title": "Translate Language", "permission": "translate content"}
+        ]"#;
+        let registry = MenuRegistry::from_tap_results(vec![(
+            "trovato_content_translation".to_string(),
+            json.to_string(),
+        )]);
+        assert!(registry.root_entries_for(&admin_viewer()).is_empty());
+        assert!(registry.root_menus_for(&admin_viewer()).is_empty());
+    }
 }
