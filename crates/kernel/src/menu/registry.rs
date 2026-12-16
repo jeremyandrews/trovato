@@ -827,6 +827,18 @@ mod tests {
     }
 
     #[test]
+    fn a_parameter_is_a_whole_segment_that_opens_with_colon_star_or_brace() {
+        for path in ["/blog/:slug", "/files/*path", "/item/{id}", "/user/{uid}"] {
+            assert!(has_route_parameter(path), "{path} has a parameter");
+        }
+        // Punctuation inside a literal segment is part of an address, and a
+        // brace that is not closed is no parameter.
+        for path in ["/blog", "/time/12:30", "/a*b", "/odd/{open", "/"] {
+            assert!(!has_route_parameter(path), "{path} has no parameter");
+        }
+    }
+
+    #[test]
     fn the_blog_plugins_post_route_is_not_a_root_entry() {
         // `trovato_blog`'s two entries, as its `tap_menu` declares them.
         let json = r#"[

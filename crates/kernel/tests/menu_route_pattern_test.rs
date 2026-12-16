@@ -1,3 +1,5 @@
+// A failing setup step in a test should panic with its message, and the test
+// harness reports it; propagating errors would only obscure where it failed.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! A route with a parameter is never a navigation link (BG78).
 //!
@@ -10,7 +12,9 @@
 //! `trovato_media`, read the stock `templates/page.html` front page on the
 //! network host and on a hosted site's own host, and check the `site-nav`: the
 //! real pages (`/blog`, `/media`) are there, and no link carries a `:` or `{`.
-//! A post at `/blog/<slug>` still answers 200, so the route itself is intact.
+//! A post aliased to `/blog/<slug>` still answers 200: leaving the pattern
+//! out of navigation takes no page away. That the pattern still matches as a
+//! route is the registry's own unit test (`menu::registry`).
 //!
 //! Requires Postgres + Redis and the plugins built
 //! (`./scripts/ci-build-plugins.sh`).
@@ -33,8 +37,7 @@ const BASE_DOMAIN: &str = "bg78-route-pattern-test.invalid";
 const PASSWORD: &str = "test-password-123";
 const PLUGINS: [&str; 2] = ["trovato_blog", "trovato_media"];
 
-/// The app and the plugins directory it booted from, kept for its lifetime.
-static APP: std::sync::OnceLock<(TestApp, tempfile::TempDir)> = std::sync::OnceLock::new();
+static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
 /// Taken shared by every test here: `menu_tree_test` writes `main` links on
 /// the default site under the same lock, and a `main` menu there would draw
@@ -42,13 +45,12 @@ static APP: std::sync::OnceLock<(TestApp, tempfile::TempDir)> = std::sync::OnceL
 static MENU_MAIN: common::SiteLock = common::SiteLock::new("menu:main");
 
 fn app() -> &'static TestApp {
-    &APP.get_or_init(|| {
+    APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || handle.block_on(build_app()))
             .join()
             .expect("route pattern test app init thread panicked")
     })
-    .0
 }
 
 /// A plugins directory holding the two plugins and nothing else, so no other
@@ -75,7 +77,11 @@ fn plugins_dir() -> tempfile::TempDir {
     dir
 }
 
-async fn build_app() -> (TestApp, tempfile::TempDir) {
+/// The app, booted from a plugins directory that is removed again once the
+/// boot has loaded the plugins: a static is never dropped, so a directory kept
+/// beside the app would outlive the process. Nothing these tests request
+/// reads the directory after the boot (only the plugin admin pages do).
+async fn build_app() -> TestApp {
     let dir = plugins_dir();
     let path = dir.path().to_path_buf();
     let app = common::boot_with_plugins_enabled(&PLUGINS, move |config| {
@@ -86,7 +92,8 @@ async fn build_app() -> (TestApp, tempfile::TempDir) {
         config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
     })
     .await;
-    (app, dir)
+    dir.close().expect("remove the plugins directory");
+    app
 }
 
 fn suffix() -> String {
@@ -139,14 +146,18 @@ async fn hosted_site(app: &TestApp, owner: Uuid) -> (String, Uuid) {
         );
     });
     let hostname = created.primary_domain.expect("a primary domain");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while app.state.tenant_domains().lookup(&hostname).map(|t| t.id) != Some(tenant) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{hostname} never routed to {tenant}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    // Read the new domain into this app's directory now, rather than waiting
+    // for the background reload.
+    app.state
+        .tenant_domains()
+        .reload_from_db(&app.db)
+        .await
+        .expect("reload the domain directory");
+    assert_eq!(
+        app.state.tenant_domains().lookup(&hostname).map(|t| t.id),
+        Some(tenant),
+        "{hostname} routes to its site"
+    );
     (hostname, tenant)
 }
 
@@ -277,8 +288,8 @@ fn a_hosted_sites_front_page_draws_no_route_pattern_and_its_posts_still_open() {
         assert_eq!(status, StatusCode::OK, "front page on {host}");
         assert_nav_has_pages_and_no_patterns(&host, &html);
 
-        // A real post on the site, at `/blog/<slug>`: the route the pattern
-        // names still serves it.
+        // A real post on the site, aliased to `/blog/<slug>`: leaving the
+        // pattern out of navigation takes no page away.
         let slug = format!("bg78-post-{}", suffix());
         let scope = Scope {
             tenant,
