@@ -1,0 +1,1218 @@
+//! The flake gate's cases, against made-up repositories and a fake test
+//! binary, each in its own temporary directory: no build of the workspace,
+//! no database. The case names are those of the Python tests they replace.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)] // Test code: a failed unwrap is the test failing.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use super::lex::{code_only, parse_items};
+use super::run::{Built, Logs};
+use super::*;
+
+// ---------------------------------------------------------------------------
+// The lexer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_braces_in_literals_and_comments_are_blanked() {
+    let src = "let a = \"{\"; // }\n/* { /* } */ */ let b = r#\"}\"#; let c = '{'; let d: &'a str = \"\";";
+    let code = code_only(src, false);
+    assert_eq!(code.matches('{').count(), 0);
+    assert_eq!(code.matches('}').count(), 0);
+    assert_eq!(code.matches('\n').count(), 1);
+    assert!(code.contains("'a str"));
+}
+
+#[test]
+fn test_keep_strings_keeps_literals() {
+    assert!(code_only("f(\"TROVATO_X\") // no", true).contains("\"TROVATO_X\""));
+}
+
+#[test]
+fn test_items_and_test_spans() {
+    let src = r#"fn helper() -> String {
+    "}".to_string()
+}
+
+/// Docs.
+#[tokio::test(
+    flavor = "multi_thread"
+)]
+async fn first() {
+    let s = format!("{}", 1);
+}
+
+#[test]
+#[ignore]
+fn second() {}
+
+#[cfg(test)]
+mod tests {
+    #[test_log::test]
+    fn third() {}
+}
+"#;
+    let items = parse_items(src);
+    let get = |n: &str| items.iter().find(|i| i.name == n).unwrap();
+    assert!(!get("helper").is_test);
+    assert_eq!((get("helper").start_line, get("helper").end_line), (1, 3));
+    assert!(get("first").is_test);
+    assert_eq!((get("first").start_line, get("first").end_line), (6, 11));
+    assert!(get("second").is_test && get("second").ignored);
+    assert!(get("tests").cfg_test);
+    assert!(get("third").is_test);
+}
+
+// ---------------------------------------------------------------------------
+// A made-up workspace in a git repository, committed as `main`
+// ---------------------------------------------------------------------------
+
+const WORKSPACE: &str = "[workspace]
+members = [\"crates/kernel\", \"crates/kernel-test-common\"]
+exclude = [\"crates/harness\"]
+";
+
+fn sh(cwd: &Path, args: &[&str]) {
+    let o = Command::new(args[0])
+        .args(&args[1..])
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+struct Repo {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Repo {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let r = Repo { _tmp: tmp, root };
+        r.write("crates/kernel/tests/fixtures/cases.json", "[]\n");
+        r.write(
+            "crates/harness/Cargo.toml",
+            "[workspace]\n\n[package]\nname = \"harness\"\n",
+        );
+        r.write(
+            "crates/harness/tests/h_test.rs",
+            "#[test]\nfn h() {\n    assert!(true);\n}\n",
+        );
+        r.write("plugins/test_probe/src/lib.rs", "pub fn tap() {}\n");
+        r.write("crates/kernel/tests/fixtures/config-set/a.yml", "a: 1\n");
+        std::fs::create_dir_all(r.root.join("crates/kernel/tests/common")).unwrap();
+        r.write(
+            "crates/kernel/tests/guide/mod.rs",
+            "pub fn guide_helper() -> u32 {
+    1
+}
+
+#[test]
+fn g1() {
+    assert_eq!(guide_helper(), 1);
+}
+",
+        );
+        r.write(
+            "crates/kernel/tests/gamma_test.rs",
+            r##"mod guide;
+
+#[test]
+fn loads_the_set() {
+    let json = r#"
+        {"a": 1}
+    "#;
+    load_dir("tests/fixtures/config-set", json);
+}
+"##,
+        );
+        r.write(
+            "crates/kernel/src/lib.rs",
+            "pub mod multi;
+pub mod plan;
+pub mod thing;
+#[cfg(test)]
+mod test_log;
+",
+        );
+        r.write(
+            "crates/kernel/src/test_log.rs",
+            "pub fn capture() -> u32 {
+    1
+}
+",
+        );
+        r.write(
+            "crates/kernel/src/plan.rs",
+            "pub fn plan() {}
+
+#[cfg(test)]
+#[path = \"plan_tests.rs\"]
+mod tests;
+",
+        );
+        r.write(
+            "crates/kernel/src/plan_tests.rs",
+            "#[test]
+fn p1() {
+    assert!(true);
+}
+",
+        );
+        r.write("Cargo.toml", WORKSPACE);
+        r.write(
+            "crates/kernel/Cargo.toml",
+            "[package]\nname = \"trovato-kernel\"\n",
+        );
+        r.write(
+            "crates/kernel-test-common/Cargo.toml",
+            "[package]\nname = \"trovato-kernel-test-common\"\n",
+        );
+        r.write(
+            "crates/kernel-test-common/src/lib.rs",
+            "/// Docs.
+pub fn shared_helper() -> u32 {
+    inner_machinery()
+}
+
+fn inner_machinery() -> u32 {
+    1
+}
+
+pub fn other_helper() -> u32 {
+    2
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn restores() {
+        assert!(true);
+    }
+}
+",
+        );
+        r.write(
+            "crates/kernel/tests/alpha_test.rs",
+            "mod common;
+
+fn local_helper() -> u32 {
+    1
+}
+
+#[test]
+fn one() {
+    assert_eq!(local_helper(), 1);
+}
+
+#[test]
+fn two() {
+    // a comment
+    assert_eq!(2, 2);
+}
+
+#[test]
+fn three() {
+    let x = 1;
+
+    assert_eq!(x, 1);
+
+    drop(x);
+}
+",
+        );
+        r.write(
+            "crates/kernel/tests/beta_test.rs",
+            "#[test]
+fn uses_it() {
+    assert_eq!(common::shared_helper(), 1);
+    let _ = include_str!(\"fixtures/cases.json\");
+    load_plugin(\"test_probe\");
+}
+",
+        );
+        r.write(
+            "crates/kernel/src/thing.rs",
+            "pub fn production() -> u32 {
+    1
+}
+
+#[cfg(test)]
+fn top_fixture() -> u32 {
+    7
+}
+
+#[cfg(test)]
+mod tests {
+    fn fixture() -> u32 {
+        1
+    }
+
+    #[test]
+    fn unit_one() {
+        assert_eq!(super::production(), fixture());
+        let _ = crate::test_log::capture();
+        let _ = super::top_fixture();
+    }
+}
+",
+        );
+        r.write(
+            "crates/kernel/src/multi.rs",
+            "#[cfg(test)]
+mod a_tests {
+    pub fn a_helper() -> u32 {
+        1
+    }
+}
+
+#[cfg(test)]
+mod b_tests {
+    fn b_helper() -> u32 {
+        2
+    }
+
+    #[test]
+    fn b_one() {
+        assert_eq!(super::a_tests::a_helper() + 1, b_helper());
+    }
+}
+",
+        );
+        let git = |extra: &[&str]| {
+            let mut a = vec![
+                "git",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=t",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ];
+            a.extend_from_slice(extra);
+            sh(&r.root, &a);
+        };
+        sh(&r.root, &["git", "init", "-q", "-b", "main"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        r
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let p = self.root.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn edit(&self, path: &str, old: &str, new: &str) {
+        let p = self.root.join(path);
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert!(s.contains(old), "{path} lacks {old:?}");
+        std::fs::write(p, s.replacen(old, new, 1)).unwrap();
+    }
+
+    fn select(&self) -> Vec<Pick> {
+        select(&self.root, "main").map_err(|f| f.message).unwrap().0
+    }
+
+    fn picks(&self) -> BTreeSet<(String, String, String, String)> {
+        self.select().iter().map(Pick::key).collect()
+    }
+}
+
+fn k(kind: &str, pkg: &str, target: &str, test: &str) -> (String, String, String, String) {
+    (kind.into(), pkg.into(), target.into(), test.into())
+}
+
+fn set<const N: usize>(
+    items: [(String, String, String, String); N],
+) -> BTreeSet<(String, String, String, String)> {
+    items.into_iter().collect()
+}
+
+const KERNEL: &str = "trovato-kernel";
+
+#[test]
+fn test_nothing_changed_selects_nothing() {
+    assert_eq!(Repo::new().picks(), set([]));
+}
+
+#[test]
+fn test_a_changed_test_selects_that_test() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel/tests/alpha_test.rs",
+        "assert_eq!(2, 2);",
+        "assert_eq!(3, 3);",
+    );
+    assert_eq!(r.picks(), set([k("it", KERNEL, "alpha_test", "two")]));
+}
+
+#[test]
+fn test_a_deleted_line_in_a_test_selects_that_test() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel/tests/alpha_test.rs",
+        "    assert_eq!(2, 2);\n",
+        "",
+    );
+    assert_eq!(r.picks(), set([k("it", KERNEL, "alpha_test", "two")]));
+}
+
+#[test]
+fn test_a_changed_attribute_selects_the_test() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel/tests/alpha_test.rs",
+        "#[test]\nfn one",
+        "#[tokio::test]\nfn one",
+    );
+    assert_eq!(r.picks(), set([k("it", KERNEL, "alpha_test", "one")]));
+}
+
+#[test]
+fn test_a_comment_only_change_selects_nothing() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel/tests/alpha_test.rs",
+        "// a comment",
+        "// another comment",
+    );
+    assert_eq!(r.picks(), set([]));
+}
+
+#[test]
+fn test_a_changed_helper_selects_the_whole_file() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel/tests/alpha_test.rs",
+        "    1\n}",
+        "    1 + 0\n}",
+    );
+    assert_eq!(r.picks(), set([k("it", KERNEL, "alpha_test", "*")]));
+}
+
+#[test]
+fn test_a_new_test_file_selects_the_whole_file() {
+    let r = Repo::new();
+    assert!(!r.root.join("crates/kernel/tests/epsilon_test.rs").exists());
+    r.write(
+        "crates/kernel/tests/epsilon_test.rs",
+        "mod common;\nfn h() {}\n#[test]\nfn e() {\n    h();\n}\n",
+    );
+    assert_eq!(
+        r.picks(),
+        set([
+            k("it", KERNEL, "epsilon_test", "*"),
+            k("it", KERNEL, "epsilon_test", "e")
+        ])
+    );
+}
+
+#[test]
+fn test_a_changed_shared_helper_selects_the_files_that_name_it() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel-test-common/src/lib.rs",
+        "    1\n",
+        "    1 + 0\n",
+    );
+    assert_eq!(r.picks(), set([k("it", KERNEL, "beta_test", "*")]));
+}
+
+#[test]
+fn test_a_helper_nobody_names_selects_nothing() {
+    let r = Repo::new();
+    r.edit("crates/kernel-test-common/src/lib.rs", "    2\n", "    3\n");
+    assert_eq!(r.picks(), set([]));
+}
+
+#[test]
+fn test_a_helper_in_a_tests_subdirectory_is_shared() {
+    let r = Repo::new();
+    r.write(
+        "crates/kernel/tests/common/mod.rs",
+        "pub fn local_helper() {}\n",
+    );
+    assert_eq!(r.picks(), set([k("it", KERNEL, "alpha_test", "*")]));
+}
+
+#[test]
+fn test_production_code_selects_nothing() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel/src/thing.rs",
+        "pub fn production() -> u32 {\n    1",
+        "pub fn production() -> u32 {\n    2",
+    );
+    assert_eq!(r.picks(), set([]));
+}
+
+#[test]
+fn test_a_changed_unit_test_and_a_changed_unit_fixture() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel/src/thing.rs",
+        "assert_eq!(super::production(), fixture());",
+        "assert_eq!(fixture(), super::production());",
+    );
+    assert_eq!(r.picks(), set([k("unit", KERNEL, "thing", "unit_one")]));
+    r.edit(
+        "crates/kernel/src/thing.rs",
+        "        1\n    }",
+        "        1 + 0\n    }",
+    );
+    assert!(r.picks().contains(&k("unit", KERNEL, "thing", "*")));
+}
+
+#[test]
+fn test_a_changed_fixture_file_selects_the_files_that_name_it() {
+    let r = Repo::new();
+    r.write("crates/kernel/tests/fixtures/cases.json", "[1]\n");
+    assert_eq!(r.picks(), set([k("it", KERNEL, "beta_test", "*")]));
+}
+
+#[test]
+fn test_a_changed_test_plugin_selects_the_files_that_name_it() {
+    let r = Repo::new();
+    r.write(
+        "plugins/test_probe/src/lib.rs",
+        "pub fn tap() { let _ = 1; }\n",
+    );
+    assert_eq!(r.picks(), set([k("it", KERNEL, "beta_test", "*")]));
+}
+
+#[test]
+fn test_a_test_in_an_excluded_workspace_is_selected() {
+    let r = Repo::new();
+    r.edit(
+        "crates/harness/tests/h_test.rs",
+        "assert!(true);",
+        "assert!(!false);",
+    );
+    assert_eq!(r.picks(), set([k("it", "harness", "h_test", "h")]));
+}
+
+#[test]
+fn test_a_helper_only_reached_through_another_selects_its_users() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel-test-common/src/lib.rs",
+        "fn inner_machinery() -> u32 {\n    1",
+        "fn inner_machinery() -> u32 {\n    1 + 0",
+    );
+    assert_eq!(r.picks(), set([k("it", KERNEL, "beta_test", "*")]));
+}
+
+#[test]
+fn test_a_test_in_a_module_a_target_includes_is_that_targets() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel/tests/guide/mod.rs",
+        "assert_eq!(guide_helper(), 1);",
+        "assert_eq!(guide_helper(), 1 + 0);",
+    );
+    assert_eq!(r.picks(), set([k("it", KERNEL, "gamma_test", "g1")]));
+    r.edit(
+        "crates/kernel/tests/guide/mod.rs",
+        "    1\n}",
+        "    2 - 1\n}",
+    );
+    assert!(r.picks().contains(&k("it", KERNEL, "gamma_test", "*")));
+}
+
+#[test]
+fn test_a_line_of_a_multi_line_string_in_a_test_is_a_change() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel/tests/gamma_test.rs",
+        "{\"a\": 1}",
+        "{\"a\": 2}",
+    );
+    assert_eq!(
+        r.picks(),
+        set([k("it", KERNEL, "gamma_test", "loads_the_set")])
+    );
+}
+
+#[test]
+fn test_a_file_in_a_fixture_directory_selects_the_files_that_name_the_directory() {
+    let r = Repo::new();
+    r.write("crates/kernel/tests/fixtures/config-set/a.yml", "a: 2\n");
+    assert_eq!(r.picks(), set([k("it", KERNEL, "gamma_test", "*")]));
+}
+
+#[test]
+fn test_a_cfg_test_helper_module_selects_the_unit_tests_that_use_it() {
+    let r = Repo::new();
+    r.edit("crates/kernel/src/test_log.rs", "    1\n", "    1 + 0\n");
+    let picks = r.picks();
+    assert!(picks.contains(&k("unit", KERNEL, "thing", "*")));
+    assert!(!picks.iter().any(|p| p.2 == "plan::tests"));
+}
+
+#[test]
+fn test_a_path_declared_test_module_has_its_declared_module_path() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel/src/plan_tests.rs",
+        "assert!(true);",
+        "assert!(!false);",
+    );
+    assert_eq!(r.picks(), set([k("unit", KERNEL, "plan::tests", "p1")]));
+}
+
+#[test]
+fn test_a_statement_commented_out_selects_its_test() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel/tests/alpha_test.rs",
+        "    assert_eq!(2, 2);",
+        "    // assert_eq!(2, 2);",
+    );
+    assert_eq!(r.picks(), set([k("it", KERNEL, "alpha_test", "two")]));
+}
+
+#[test]
+fn test_a_statement_deleted_between_blank_lines_selects_its_test() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel/tests/alpha_test.rs",
+        "\n    assert_eq!(x, 1);\n",
+        "\n",
+    );
+    assert_eq!(r.picks(), set([k("it", KERNEL, "alpha_test", "three")]));
+}
+
+#[test]
+fn test_a_deleted_fixture_selects_the_files_that_name_its_directory() {
+    let r = Repo::new();
+    std::fs::remove_file(r.root.join("crates/kernel/tests/fixtures/config-set/a.yml")).unwrap();
+    assert_eq!(r.picks(), set([k("it", KERNEL, "gamma_test", "*")]));
+}
+
+#[test]
+fn test_a_unit_test_in_a_shared_helper_crate_is_selected() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel-test-common/src/lib.rs",
+        "assert!(true);",
+        "assert!(!false);",
+    );
+    assert_eq!(
+        r.picks(),
+        set([k("unit", "trovato-kernel-test-common", "", "restores")])
+    );
+}
+
+#[test]
+fn test_a_cfg_test_helper_outside_the_test_module_selects_the_tests_using_it() {
+    let r = Repo::new();
+    r.edit("crates/kernel/src/thing.rs", "    7\n", "    8 - 1\n");
+    assert_eq!(r.picks(), set([k("unit", KERNEL, "thing", "*")]));
+}
+
+#[test]
+fn test_two_test_modules_of_one_file_are_two_groups() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel/src/multi.rs",
+        "        1\n",
+        "        2 - 1\n",
+    );
+    r.edit(
+        "crates/kernel/src/multi.rs",
+        "        2\n",
+        "        1 + 1\n",
+    );
+    let got: BTreeSet<(String, String, Vec<String>)> = r
+        .select()
+        .into_iter()
+        .map(|p| (p.test, p.prefix, p.names))
+        .collect();
+    let want: BTreeSet<(String, String, Vec<String>)> = [
+        ("*".to_string(), "multi::a_tests".to_string(), vec![]),
+        (
+            "*".to_string(),
+            "multi::b_tests".to_string(),
+            vec!["b_one".to_string()],
+        ),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn test_uncommitted_and_untracked_changes_count() {
+    let r = Repo::new();
+    r.write("crates/kernel/tests/delta_test.rs", "#[test]\nfn d() {}\n");
+    assert_eq!(r.picks(), set([k("it", KERNEL, "delta_test", "d")]));
+}
+
+// ---------------------------------------------------------------------------
+// The run, with a fake test binary
+// ---------------------------------------------------------------------------
+
+/// A libtest stand in: runs the names after --exact, fails `flaky` when the
+/// shuffle seed is FAIL_SEED, reports one test fewer when SHORT is set. Its
+/// settings are in `<exe>.env` (`KEY=value` lines), its list in
+/// `<exe>.tests` when that exists.
+const FAKE_BINARY: &str = r#"
+use std::io::Write;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let me = args[0].clone();
+    let conf = std::fs::read_to_string(format!("{me}.env")).unwrap_or_default();
+    let get = |k: &str| conf.lines().find_map(|l| l.strip_prefix(&format!("{k}=")).map(str::to_string));
+    let rest = &args[1..];
+    if rest.first().map(String::as_str) == Some("--list") {
+        if rest.iter().any(|a| a == "--ignored") {
+            println!("ignored_one: test");
+        } else if let Ok(t) = std::fs::read_to_string(format!("{me}.tests")) {
+            print!("{t}");
+        } else {
+            for n in get("FAKE_TESTS").unwrap_or_default().split(',') {
+                println!("{n}: test");
+            }
+        }
+        return;
+    }
+    let names: Vec<String> = rest.iter().skip(1).take_while(|a| !a.starts_with('-')).cloned().collect();
+    let seed = rest.iter().find_map(|a| a.strip_prefix("--shuffle-seed=")).unwrap_or("").to_string();
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(get("FAKE_LOG").unwrap()).unwrap();
+    // One write, so the two lanes' lines never interleave.
+    let lines: String = names.iter().map(|n| format!("{n} {seed}\n")).collect();
+    f.write_all(lines.as_bytes()).unwrap();
+    let fail_seed = get("FAIL_SEED");
+    let failed: Vec<&String> = names.iter().filter(|n| n.as_str() == "flaky" && fail_seed.as_deref() == Some(seed.as_str())).collect();
+    let ran = names.len() - usize::from(get("SHORT").is_some());
+    println!("running {ran} tests");
+    for n in &names[..ran] {
+        println!("test {n} ... {}", if failed.contains(&n) { "FAILED" } else { "ok" });
+    }
+    println!("test result: {}. {} passed; {} failed; 0 ignored; 0 measured; 0 filtered out",
+        if failed.is_empty() { "ok" } else { "FAILED" }, ran - failed.len(), failed.len());
+    std::process::exit(if failed.is_empty() { 0 } else { 101 });
+}
+"#;
+
+/// Compiles the fake binary into `dir` as `name`.
+fn build_fake(dir: &Path, name: &str) -> PathBuf {
+    let src = dir.join(format!("{name}-src.rs"));
+    std::fs::write(&src, FAKE_BINARY).unwrap();
+    let exe = dir.join(name);
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let o = Command::new(rustc)
+        .args(["--edition", "2021", "-o"])
+        .arg(&exe)
+        .arg(&src)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "the fake binary: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    exe
+}
+
+/// A directory with a fake binary, its settings and its log.
+struct Fake {
+    tmp: tempfile::TempDir,
+    exe: PathBuf,
+    log: PathBuf,
+    env: Vec<(String, String)>,
+}
+
+impl Fake {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = build_fake(tmp.path(), "fake");
+        let log = tmp.path().join("log");
+        let mut f = Fake {
+            tmp,
+            exe,
+            log,
+            env: Vec::new(),
+        };
+        let log_path = f.log.to_string_lossy().into_owned();
+        f.set("FAKE_LOG", &log_path);
+        f.set("FAKE_TESTS", "flaky,steady,ignored_one");
+        f
+    }
+
+    fn set(&mut self, key: &str, value: &str) {
+        self.env.retain(|(k, _)| k != key);
+        self.env.push((key.into(), value.into()));
+        self.save();
+    }
+
+    fn unset(&mut self, key: &str) {
+        self.env.retain(|(k, _)| k != key);
+        self.save();
+    }
+
+    fn save(&self) {
+        let text: String = self.env.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+        std::fs::write(format!("{}.env", self.exe.display()), text).unwrap();
+    }
+
+    fn logs(&self) -> Logs {
+        Logs {
+            dir: Some(self.tmp.path().join("logs")),
+            temp_root: self.tmp.path().to_path_buf(),
+        }
+    }
+
+    fn binary(&self) -> Binary {
+        Binary {
+            exe: self.exe.to_string_lossy().into_owned(),
+            cwd: self.tmp.path().to_string_lossy().into_owned(),
+            prefix: String::new(),
+        }
+    }
+
+    fn unit(&self, selected: &[&str], neighbours: &[&str]) -> Unit {
+        Unit::new(
+            "pkg target",
+            self.binary(),
+            selected.iter().map(|s| s.to_string()).collect(),
+            neighbours.iter().map(|s| s.to_string()).collect(),
+        )
+    }
+
+    fn gate_with(
+        &self,
+        mut units: Vec<Unit>,
+        seed: u64,
+        rerun: &str,
+        logs: &Logs,
+    ) -> (i32, String) {
+        let mut out = Vec::new();
+        let rc = run_gate(&mut units, seed, 4, rerun, logs, &mut out)
+            .map_err(|f| f.message)
+            .unwrap();
+        (rc, String::from_utf8(out).unwrap())
+    }
+
+    fn gate(&self, units: Vec<Unit>) -> (i32, String) {
+        self.gate_with(units, 1000, "./scripts/flake-gate.sh", &self.logs())
+    }
+
+    fn lines(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn counts(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut c = std::collections::BTreeMap::new();
+        for l in self.lines() {
+            *c.entry(l.split(' ').next().unwrap().to_string())
+                .or_insert(0) += 1;
+        }
+        c
+    }
+}
+
+#[test]
+fn test_every_selected_test_runs_twenty_times_in_each_lane() {
+    let f = Fake::new();
+    let (rc, out) = f.gate(vec![f.unit(&["flaky"], &["steady"])]);
+    assert_eq!(rc, 0, "{out}");
+    let want: std::collections::BTreeMap<String, usize> = [
+        ("flaky".to_string(), 2 * RUNS),
+        ("steady".to_string(), 2 * RUNS),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(f.counts(), want);
+    let seeds: BTreeSet<String> = f
+        .lines()
+        .iter()
+        .map(|l| l.split(' ').nth(1).unwrap().to_string())
+        .collect();
+    assert_eq!(
+        seeds.len(),
+        2 * RUNS,
+        "a seed of its own for each lane and run"
+    );
+}
+
+#[test]
+fn test_one_failure_fails_the_gate_and_names_run_lane_and_seed() {
+    let mut f = Fake::new();
+    f.set("FAIL_SEED", &(1000 + 2 * 6 + 1).to_string()); // run 7, lane B
+    let (rc, out) = f.gate(vec![f.unit(&["flaky"], &["steady"])]);
+    assert_eq!(rc, 1);
+    assert!(
+        out.contains("flaky failed (selected) in run 7 of 20, lane B, seed 1013 (base seed 1000)"),
+        "{out}"
+    );
+    assert!(out.contains("FLAKE_GATE_SEED=1000"));
+    assert_eq!(
+        f.counts()["flaky"],
+        2 * 7,
+        "stops after the run that failed"
+    );
+}
+
+#[test]
+fn test_a_process_that_ran_fewer_tests_than_asked_fails() {
+    let mut f = Fake::new();
+    f.set("SHORT", "1");
+    let (rc, out) = f.gate(vec![f.unit(&["flaky", "steady"], &[])]);
+    assert_eq!(rc, 1);
+    assert!(out.contains("1 of 2 tests reported"), "{out}");
+}
+
+#[test]
+fn test_a_large_selection_samples_and_never_runs_a_test_zero_times() {
+    let f = Fake::new();
+    let names: Vec<String> = (0..SAMPLE_CAP + 5).map(|i| format!("t{i:02}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (rc, out) = f.gate(vec![f.unit(&refs, &[])]);
+    assert_eq!(rc, 0, "{out}");
+    let c = f.counts();
+    assert_eq!(
+        c.keys().cloned().collect::<BTreeSet<_>>(),
+        names.iter().cloned().collect()
+    );
+    let full = names.iter().filter(|n| c[*n] == 2 * RUNS).count();
+    let reduced = names.iter().filter(|n| c[*n] == 2 * REDUCED_RUNS).count();
+    assert_eq!((full, reduced), (SAMPLE_CAP, 5));
+    assert!(out.contains("the sample:"));
+}
+
+#[test]
+fn test_a_failure_prints_the_whole_command_and_the_whole_gate_rerun() {
+    let mut f = Fake::new();
+    let mut names = vec!["flaky".to_string()];
+    names.extend((0..SAMPLE_CAP + 5).map(|i| format!("t{i:02}")));
+    f.set("FAIL_SEED", "1000");
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (rc, text) = f.gate_with(
+        vec![f.unit(&refs, &[])],
+        1000,
+        "./scripts/flake-gate.sh --base origin/x --prebuilt m.txt",
+        &f.logs(),
+    );
+    assert_eq!(rc, 1, "{text}");
+    let cmd = text.lines().find(|l| l.starts_with("  (cd ")).unwrap();
+    for n in &names {
+        assert!(cmd.contains(&format!(" {n} ")), "{n} in {cmd}");
+    }
+    assert!(cmd.contains("--test-threads=4"));
+    assert!(cmd.contains("--shuffle-seed=1000"));
+    assert!(
+        text.contains(
+            "FLAKE_GATE_SEED=1000 ./scripts/flake-gate.sh --base origin/x --prebuilt m.txt"
+        )
+    );
+}
+
+#[test]
+fn test_the_log_directory_is_its_own_and_removed_on_a_pass() {
+    let mut f = Fake::new();
+    let d = tempfile::tempdir().unwrap();
+    let logs = Logs {
+        dir: None,
+        temp_root: d.path().to_path_buf(),
+    };
+    let listing = || -> Vec<String> {
+        std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let (rc, out) = f.gate_with(
+        vec![f.unit(&["steady"], &[])],
+        1000,
+        "./scripts/flake-gate.sh",
+        &logs,
+    );
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(listing(), Vec::<String>::new());
+    f.set("FAIL_SEED", "1000");
+    let (rc, out) = f.gate_with(
+        vec![f.unit(&["flaky"], &[])],
+        1000,
+        "./scripts/flake-gate.sh",
+        &logs,
+    );
+    assert_eq!(rc, 1, "{out}");
+    let kept = listing();
+    assert_eq!(kept.len(), 1);
+    assert!(
+        out.contains(&d.path().join(&kept[0]).display().to_string()),
+        "{out}"
+    );
+    f.unset("FAIL_SEED");
+}
+
+#[test]
+fn test_the_counts_are_constants() {
+    assert_eq!((RUNS, REDUCED_RUNS), (20, 5));
+    const { assert!(REDUCED_RUNS > 0) };
+}
+
+#[test]
+fn test_a_listed_ignored_test_is_known_as_ignored() {
+    let f = Fake::new();
+    let listed = list_tests(&f.binary()).map_err(|f| f.message).unwrap();
+    assert!(listed.contains(&("ignored_one".to_string(), true)));
+    assert!(listed.contains(&("flaky".to_string(), false)));
+}
+
+// ---------------------------------------------------------------------------
+// A change carried through `select` and `plan_units` into fake test
+// binaries: which tests run, and beside what
+// ---------------------------------------------------------------------------
+
+struct Plan {
+    repo: Repo,
+    bins: tempfile::TempDir,
+}
+
+impl Plan {
+    fn new() -> Self {
+        Plan {
+            repo: Repo::new(),
+            bins: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn log(&self) -> PathBuf {
+        self.bins.path().join("log")
+    }
+
+    fn logs(&self) -> Logs {
+        Logs {
+            dir: Some(self.bins.path().join("logs")),
+            temp_root: self.bins.path().to_path_buf(),
+        }
+    }
+
+    fn fake(&self, name: &str, tests: &[&str]) -> String {
+        let exe = build_fake(self.bins.path(), name);
+        std::fs::write(
+            format!("{}.env", exe.display()),
+            format!("FAKE_LOG={}\nFAKE_TESTS=\n", self.log().display()),
+        )
+        .unwrap();
+        let list: String = tests.iter().map(|t| format!("{t}: test\n")).collect();
+        std::fs::write(format!("{}.tests", exe.display()), list).unwrap();
+        exe.to_string_lossy().into_owned()
+    }
+
+    fn plan(&self, prebuilt: Option<&str>, built: &Built) -> (Vec<Unit>, String) {
+        let picks = self.repo.select();
+        let mut out = Vec::new();
+        let mut build = |_: &Path,
+                         _: &BTreeSet<(String, String)>,
+                         _: &BTreeSet<String>,
+                         _: &mut dyn std::io::Write| { Ok(built.clone()) };
+        let units = plan_units(&self.repo.root, &picks, prebuilt, &mut build, &mut out)
+            .map_err(|f| f.message)
+            .unwrap();
+        (units, String::from_utf8(out).unwrap())
+    }
+
+    fn run(&self, units: &mut [Unit]) -> i32 {
+        let mut out = Vec::new();
+        run_gate(
+            units,
+            7,
+            4,
+            "./scripts/flake-gate.sh",
+            &self.logs(),
+            &mut out,
+        )
+        .map_err(|f| f.message)
+        .unwrap()
+    }
+
+    fn counts(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut c = std::collections::BTreeMap::new();
+        for l in std::fs::read_to_string(self.log()).unwrap().lines() {
+            *c.entry(l.split(' ').next().unwrap().to_string())
+                .or_insert(0) += 1;
+        }
+        c
+    }
+}
+
+fn shape(units: &[Unit]) -> Vec<(Vec<String>, Vec<String>)> {
+    units
+        .iter()
+        .map(|u| (u.selected.clone(), u.neighbours.clone()))
+        .collect()
+}
+
+fn strings(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn test_two_changed_groups_of_one_file_both_run() {
+    let p = Plan::new();
+    let exe = p.fake(
+        "unit",
+        &[
+            "multi::b_tests::b_one",
+            "thing::tests::unit_one",
+            "plan::tests::p1",
+        ],
+    );
+    let built: Built = [(
+        (KERNEL.to_string(), "unit".to_string(), String::new()),
+        vec![exe],
+    )]
+    .into_iter()
+    .collect();
+    p.repo.edit(
+        "crates/kernel/src/multi.rs",
+        "        1\n",
+        "        2 - 1\n",
+    );
+    p.repo.edit(
+        "crates/kernel/src/multi.rs",
+        "        2\n",
+        "        1 + 1\n",
+    );
+    let (mut units, out) = p.plan(None, &built);
+    assert_eq!(
+        shape(&units),
+        vec![(strings(&["multi::b_tests::b_one"]), vec![])],
+        "{out}"
+    );
+    assert_eq!(p.run(&mut units), 0);
+    let want: std::collections::BTreeMap<String, usize> =
+        [("multi::b_tests::b_one".to_string(), 2 * RUNS)]
+            .into_iter()
+            .collect();
+    assert_eq!(p.counts(), want);
+}
+
+#[test]
+fn test_a_target_weighed_in_three_columns_is_known_heavy() {
+    let p = Plan::new();
+    let exe = p.fake("alpha", &["one", "two", "three"]);
+    let manifest = p.bins.path().join("manifest.txt");
+    std::fs::write(
+        &manifest,
+        format!(
+            "test trovato-kernel alpha_test {exe} {}\n",
+            p.bins.path().display()
+        ),
+    )
+    .unwrap();
+    let manifest = manifest.to_string_lossy().into_owned();
+    let weights = p.repo.root.join(".config/ci-test-weights.txt");
+    std::fs::create_dir_all(weights.parent().unwrap()).unwrap();
+    p.repo.edit(
+        "crates/kernel/tests/alpha_test.rs",
+        "assert_eq!(2, 2);",
+        "assert_eq!(3, 3);",
+    );
+    std::fs::write(&weights, "trovato-kernel::alpha_test 219.4 0.0\n").unwrap();
+    let (units, out) = p.plan(Some(&manifest), &Built::new());
+    assert_eq!(shape(&units), vec![(strings(&["two"]), vec![])], "{out}");
+    assert!(out.contains("weight 219.4 s"), "{out}");
+    std::fs::write(&weights, "trovato-kernel::alpha_test 5.0 0.1\n").unwrap();
+    let (mut units, out) = p.plan(Some(&manifest), &Built::new());
+    assert_eq!(
+        shape(&units),
+        vec![(strings(&["two"]), strings(&["one", "three"]))],
+        "{out}"
+    );
+    assert_eq!(p.run(&mut units), 0);
+    let want: std::collections::BTreeMap<String, usize> =
+        [("one", 2 * RUNS), ("two", 2 * RUNS), ("three", 2 * RUNS)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+    assert_eq!(p.counts(), want);
+}
+
+#[test]
+fn test_load_weights_reads_the_seconds_of_every_line() {
+    let p = Plan::new();
+    std::fs::create_dir_all(p.repo.root.join(".config")).unwrap();
+    std::fs::write(
+        p.repo.root.join(".config/ci-test-weights.txt"),
+        "# a comment\ntrovato-kernel::a 4.4\ntrovato-kernel::b 219.4 0.0\ntrovato-kernel::c 160.3 0.6\n",
+    )
+    .unwrap();
+    let want: std::collections::BTreeMap<String, f64> = [
+        ("trovato-kernel::a", 4.4),
+        ("trovato-kernel::b", 219.4),
+        ("trovato-kernel::c", 160.3),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    assert_eq!(load_weights(&p.repo.root), want);
+}
+
+// ---------------------------------------------------------------------------
+// What the port adds: Python's formatting and argument handling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn weights_print_as_python_g_does() {
+    use super::run::fmt_g;
+    assert_eq!(fmt_g(219.4), "219.4");
+    assert_eq!(fmt_g(20.0), "20");
+    assert_eq!(fmt_g(5.0), "5");
+    assert_eq!(fmt_g(0.1), "0.1");
+    assert_eq!(fmt_g(1234567.0), "1.23457e+06");
+    assert_eq!(fmt_g(0.00001), "1e-05");
+}
+
+#[test]
+fn the_arguments_parse_as_argparse_did() {
+    let a = |v: &[&str]| parse_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(
+        a(&[]),
+        Parsed::Run(Args {
+            base: "origin/main".into(),
+            ..Args::default()
+        })
+    );
+    assert_eq!(
+        a(&["--base", "origin/x", "--prebuilt=m.txt", "--select-only"]),
+        Parsed::Run(Args {
+            base: "origin/x".into(),
+            select_only: true,
+            prebuilt: Some("m.txt".into())
+        })
+    );
+    assert_eq!(
+        a(&["--sel", "--b=y"]),
+        Parsed::Run(Args {
+            base: "y".into(),
+            select_only: true,
+            prebuilt: None
+        })
+    );
+    assert!(matches!(a(&["--base"]), Parsed::Error(_)));
+    assert!(matches!(a(&["--nope"]), Parsed::Error(_)));
+    assert!(matches!(a(&["stray"]), Parsed::Error(_)));
+    assert_eq!(a(&["-h"]), Parsed::Help);
+}
