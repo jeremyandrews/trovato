@@ -395,13 +395,33 @@ fn viewer_may_see(menu: &MenuDefinition, viewer: &crate::tap::UserContext) -> bo
     menu.permission.is_empty() || viewer.can(&menu.permission)
 }
 
+/// Whether one segment of a route path is a parameter: `:slug`, `*path`, or
+/// `{id}`.
+///
+/// The one test for it. A path with a parameter names a family of pages, not
+/// a page, so it is a route only and never a link: navigation leaves it out
+/// ([`nav_entry_for`]) and so do breadcrumbs. `{uid}` is a parameter too;
+/// navigation alone fills it with the viewer's id before asking.
+pub fn is_route_parameter(segment: &str) -> bool {
+    segment.starts_with(':')
+        || segment.starts_with('*')
+        || (segment.starts_with('{') && segment.ends_with('}'))
+}
+
+/// Whether any segment of `path` is a parameter ([`is_route_parameter`]).
+pub fn has_route_parameter(path: &str) -> bool {
+    path.split('/').any(is_route_parameter)
+}
+
 /// A menu entry as `viewer` would follow it, or `None` when they would not.
 ///
 /// The one rule for plugin entries in navigation: the entry is visible, the
 /// viewer may see it (`viewer_may_see`), and its path is a link they can
 /// follow. A `{uid}` segment becomes the signed-in viewer's id. An entry with
-/// any other `{...}` segment, or with `{uid}` for an anonymous viewer, names a
-/// page nobody can be sent to, so it is not a link at all.
+/// any other parameter ([`is_route_parameter`]: `:slug`, `*path`, `{id}`), or
+/// with `{uid}` for an anonymous viewer, names a page nobody can be sent to,
+/// so it is not a link at all: `trovato_blog`'s `/blog/:slug` is the route its
+/// posts are served under, not a "Post" link.
 pub fn nav_entry_for(
     menu: &MenuDefinition,
     viewer: &crate::tap::UserContext,
@@ -416,7 +436,7 @@ pub fn nav_entry_for(
                 return None;
             }
             segments.push(viewer.id.to_string());
-        } else if segment.starts_with('{') && segment.ends_with('}') {
+        } else if is_route_parameter(segment) {
             return None;
         } else {
             segments.push(segment.to_string());

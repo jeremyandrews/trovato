@@ -1578,8 +1578,7 @@ fn route_page_title(state: &AppState, viewer: &UserContext, path: &str) -> Optio
         .filter(|menu| crate::plugin::site_plugins::active_here(&menu.plugin))?;
     let is_page = menu.handler_type == "page"
         && menu.method.eq_ignore_ascii_case("GET")
-        && !menu.path.contains('{')
-        && !menu.path.contains(':');
+        && !crate::menu::has_route_parameter(&menu.path);
     let may_open = menu.permission.is_empty() || viewer.can(&menu.permission);
     (is_page && may_open && !menu.title.is_empty()).then(|| menu.title.clone())
 }
