@@ -43,7 +43,7 @@ test.describe('owner screens', () => {
           await page.setViewportSize(size);
           await signIn(page);
           await open(page, url('family', path), shows);
-          expect(await axeViolations(page, { check: 'owner screens', scheme, width: size.width, page: screen })).toEqual([]);
+          expect(await axeViolations(page, { check: 'axe', palette: palettes[0], scheme, width: size.width, page: screen })).toEqual([]);
           await reflows(page);
           await focusVisible(page);
           await keepsTextSpacing(page);

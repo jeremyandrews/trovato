@@ -10,7 +10,7 @@
                 <span class="accent-pick__text"><span>{% if loop.first %}{{ t(s="This palette's own") }}{% else %}{{ t(s="From another palette") }}{% endif %}</span> <span>{{ t(s=pick.name) }}, <code>{{ pick.hex }}</code></span></span>
             </label>
             {% endfor %}
-            <label class="accent-pick">
+            <label id="accent-custom-pick" class="accent-pick">
                 <input type="radio" name="accent" value="custom"{% if colours.custom.checked %} checked{% endif %}>
                 <svg class="accent-dot" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle cx="10" cy="10" r="9" fill="{{ colours.custom.hex }}" stroke="currentColor" stroke-width="1"/></svg>
                 <span class="accent-pick__text"><span>{{ t(s="Your own colour") }}</span> <span>{{ t(s=colours.custom.name) }}, <code>{{ colours.custom.hex }}</code></span></span>

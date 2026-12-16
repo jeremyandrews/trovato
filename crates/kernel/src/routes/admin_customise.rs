@@ -190,30 +190,40 @@ struct Fields {
 }
 
 impl Fields {
-    fn wanted(&self, saved: &ThemeSettings) -> Wanted {
+    fn wanted(&self, saved: &ThemeSettings) -> Result<Wanted, &'static str> {
         let accent = match self.accent.as_deref() {
             None => saved.accent.clone(),
             Some("") => None,
             Some("custom") => self.accent_custom.clone(),
             Some(hex) => Some(hex.to_string()),
         };
-        Wanted {
+        let scheme = match self.scheme.as_deref() {
+            None => saved.scheme,
+            Some(s) => Scheme::parse(s).ok_or("Unknown colour scheme.")?,
+        };
+        Ok(Wanted {
             palette: self.palette.clone().or_else(|| saved.palette.clone()),
             accent,
-            scheme: self
-                .scheme
-                .as_deref()
-                .and_then(Scheme::parse)
-                .unwrap_or(saved.scheme),
-        }
+            scheme,
+        })
     }
 }
 
-async fn saved_settings(state: &AppState, tenant: Uuid, theme: &ThemeInfo) -> ThemeSettings {
+/// The saved settings. A failed read is an error, never the defaults, so a
+/// save cannot overwrite what it could not see.
+async fn saved_settings(
+    state: &AppState,
+    tenant: Uuid,
+    theme: &ThemeInfo,
+) -> Result<ThemeSettings, Response> {
     let key = format!("{SETTINGS_PREFIX}{}", theme.machine_name);
     match SiteConfig::get_own_for_tenant(state.db(), &key, tenant).await {
-        Ok(Some(stored)) => ThemeSettings::read(&theme.schema, &stored).0,
-        _ => theme.schema.defaults.clone(),
+        Ok(Some(stored)) => Ok(ThemeSettings::read(&theme.schema, &stored).0),
+        Ok(None) => Ok(theme.schema.defaults.clone()),
+        Err(e) => {
+            tracing::error!(error = %e, key, "failed to read theme settings");
+            Err(render_server_error("The theme settings could not be read."))
+        }
     }
 }
 
@@ -364,10 +374,14 @@ async fn customise(
     let Some(theme) = available(&state, &who, wanted).await else {
         return render_not_found();
     };
-    let saved = saved_settings(&state, who.tenant, &theme).await;
+    let saved = match saved_settings(&state, who.tenant, &theme).await {
+        Ok(saved) => saved,
+        Err(refusal) => return refusal,
+    };
     let message = page.said.as_deref().and_then(said);
     render(
         &state,
+        &session,
         &who,
         &theme,
         &saved,
@@ -379,6 +393,7 @@ async fn customise(
 
 async fn render(
     state: &AppState,
+    session: &Session,
     who: &Themer,
     theme: &ThemeInfo,
     saved: &ThemeSettings,
@@ -391,10 +406,7 @@ async fn render(
         scheme: saved.scheme,
     };
     let is_current = state.theme().site_theme(who.tenant).theme == theme.machine_name;
-    let token = match super::flash::request_session() {
-        Some(session) => crate::form::csrf::generate_csrf_token(&session).await,
-        None => String::new(),
-    };
+    let token = crate::form::csrf::generate_csrf_token(session).await;
     let viewer = super::helpers::user_context_for(state, &who.user).await;
     let mut context = tera::Context::new();
     context.insert(
@@ -448,8 +460,14 @@ async fn customise_submit(
             "reset"
         }
         "save" | "save_use" => {
-            let saved = saved_settings(&state, who.tenant, &theme).await;
-            let wanted = form.fields.wanted(&saved);
+            let saved = match saved_settings(&state, who.tenant, &theme).await {
+                Ok(saved) => saved,
+                Err(refusal) => return refusal,
+            };
+            let wanted = match form.fields.wanted(&saved) {
+                Ok(wanted) => wanted,
+                Err(message) => return render_error(message),
+            };
             // Everything the screen does not own is what is saved already.
             let mut values = saved.to_stored()["values"].clone();
             values["scheme"] = json!(wanted.scheme.as_str());
@@ -491,9 +509,16 @@ async fn accent_fragment(
     let Some(theme) = available(&state, &who, &fields.theme).await else {
         return render_not_found();
     };
-    let saved = saved_settings(&state, who.tenant, &theme).await;
+    let saved = match saved_settings(&state, who.tenant, &theme).await {
+        Ok(saved) => saved,
+        Err(refusal) => return refusal,
+    };
+    let wanted = match fields.wanted(&saved) {
+        Ok(wanted) => wanted,
+        Err(message) => return render_error(message),
+    };
     let mut context = tera::Context::new();
-    context.insert("colours", &colours(&theme, &fields.wanted(&saved)));
+    context.insert("colours", &colours(&theme, &wanted));
     match state
         .theme()
         .tera()

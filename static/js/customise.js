@@ -26,9 +26,12 @@
             .join(" ");
     }
 
-    // Swap the accent section in, or only its comparison when an accent
+    // Swap the accent section in, or only its comparison and the custom swatch when an accent
     // control (which holds focus) changed.
+    var latest = 0;
+
     function refresh(whole) {
+        var ticket = ++latest;
         var query = new URLSearchParams(new FormData(form));
         query.delete("_token");
         query.delete("op");
@@ -37,16 +40,18 @@
                 return response.ok ? response.text() : null;
             })
             .then(function (html) {
-                if (html === null) {
+                if (html === null || ticket !== latest) {
                     return;
                 }
                 var next = new DOMParser().parseFromString(html, "text/html");
-                var target = whole ? "#accent-section" : "#accent-compare";
-                var fresh = next.querySelector(target);
-                var old = form.querySelector(target);
-                if (fresh && old) {
-                    old.replaceWith(fresh);
-                }
+                var targets = whole ? ["#accent-section"] : ["#accent-compare", "#accent-custom-pick"];
+                targets.forEach(function (target) {
+                    var fresh = next.querySelector(target);
+                    var old = form.querySelector(target);
+                    if (fresh && old) {
+                        old.replaceWith(fresh);
+                    }
+                });
                 speak(sentences(next));
             });
     }

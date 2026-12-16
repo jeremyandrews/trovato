@@ -542,3 +542,25 @@ fn the_screen_has_one_status_region_empty_from_load_and_no_script_that_announces
         );
     });
 }
+
+#[test]
+fn an_unknown_scheme_is_refused_and_nothing_is_stored() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "scheme").await;
+        let page = format!("{CUSTOMISE}?theme=harbour");
+
+        let (status, location, _) = press(
+            app,
+            &b,
+            &page,
+            CUSTOMISE,
+            "theme=harbour&op=save&palette=burrasca&scheme=invalid",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(location, None);
+        assert_eq!(stored(app, b.tenant, "theme_settings.harbour").await, None);
+    });
+}

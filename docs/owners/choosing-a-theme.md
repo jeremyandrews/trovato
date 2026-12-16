@@ -1,8 +1,6 @@
 # Choosing and colouring a theme
 
-## Choosing and colouring a theme
-
-Open **Appearance** in the administration menu. Every theme your site may use
+Open `/admin/appearance` on your site (the administration menu lists it only for network administrators). Every theme your site may use
 is a card: the theme in light and in dark, its name, who it is for, and, when
 it loads a lot of fonts, how much ("Loads 180 KB of fonts").
 
