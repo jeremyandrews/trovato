@@ -42,6 +42,11 @@ async fn item_of(app: &TestApp, author_id: Uuid, status: i16) -> Item {
     let pool = app.db.clone();
     let id = item.id;
     common::defer_cleanup(move || async move {
+        let _ =
+            sqlx::query("DELETE FROM editing_lock WHERE entity_type = 'item' AND entity_id = $1")
+                .bind(id.to_string())
+                .execute(&pool)
+                .await;
         let _ = Item::delete(&pool, id).await;
     });
     item
@@ -74,7 +79,7 @@ async fn post_stale(
 ) -> (StatusCode, String) {
     let token = csrf_of(app, cookies).await;
     let body = format!(
-        "_token={}&_form_build_id=stale&title=changed&field_url=changed{extra}",
+        "_token={}&_form_build_id=stale{extra}",
         urlencoding::encode(&token)
     );
     let response = app

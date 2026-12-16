@@ -1886,7 +1886,7 @@ async fn refuse_unless_may_edit(
         .await
         .unwrap_or(false)
     {
-        return Err(AppError::not_found("Item"));
+        return Err(AppError::not_found_id("item", item.id));
     }
     Err(super::helpers::refusal_for(user, "Access denied"))
 }
@@ -1957,14 +1957,11 @@ async fn update_item(
         .ok_or_else(|| AppError::not_found_id("item", id))?;
     let row_stage = stored.stage_id;
 
-    // Before the form pipeline, which re-renders the form from the stored item.
-    if request.posted.is_some() {
-        refuse_unless_may_edit(&state, &user, &stored).await?;
-    }
-
     // A form body is built over the stored fields, so it needs the item and its
-    // type; a JSON body is sent as is.
+    // type; a JSON body is sent as is. The edit decision comes before the form
+    // pipeline, which re-renders the form from the stored item.
     let (fields, form_state) = if request.posted.is_some() {
+        refuse_unless_may_edit(&state, &user, &stored).await?;
         let content_type = state
             .content_types()
             .get(&stored.item_type)
