@@ -1863,6 +1863,34 @@ async fn form_publishing(
         })
 }
 
+/// Refuse a user who may not edit the item, as the item page and the revision
+/// pages refuse: 404 when they may not see it either, so a 403 never confirms
+/// that an unseen item exists, and 403 when they may. One who may edit passes
+/// even without a view grant, as an author with `edit own content` on their own
+/// unpublished item does.
+async fn refuse_unless_may_edit(
+    state: &AppState,
+    user: &UserContext,
+    item: &Item,
+) -> Result<(), AppError> {
+    let items = state.items();
+    if items
+        .check_access(item, "edit", user)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    if !items
+        .check_access(item, "view", user)
+        .await
+        .unwrap_or(false)
+    {
+        return Err(AppError::not_found("Item"));
+    }
+    Err(super::helpers::refusal_for(user, "Access denied"))
+}
+
 /// Display edit item form.
 async fn edit_item_form(
     State(state): State<AppState>,
@@ -1880,26 +1908,7 @@ async fn edit_item_form(
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found("Item"))?;
 
-    // A user who may not edit the item is refused as the item page and the
-    // revision pages refuse: 404 when they may not see it either, so a 403
-    // never confirms that an unseen item exists, and 403 when they may. One
-    // who may edit gets the form even without a view grant, as an author
-    // with `edit own content` on their own unpublished item does.
-    let items = state.items();
-    if !items
-        .check_access(&item, "edit", &user)
-        .await
-        .unwrap_or(false)
-    {
-        if !items
-            .check_access(&item, "view", &user)
-            .await
-            .unwrap_or(false)
-        {
-            return Err(AppError::not_found("Item"));
-        }
-        return Err(super::helpers::refusal_for(&user, "Access denied"));
-    }
+    refuse_unless_may_edit(&state, &user, &item).await?;
 
     let content_type = state
         .content_types()
@@ -1947,6 +1956,11 @@ async fn update_item(
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found_id("item", id))?;
     let row_stage = stored.stage_id;
+
+    // Before the form pipeline, which re-renders the form from the stored item.
+    if request.posted.is_some() {
+        refuse_unless_may_edit(&state, &user, &stored).await?;
+    }
 
     // A form body is built over the stored fields, so it needs the item and its
     // type; a JSON body is sent as is.
