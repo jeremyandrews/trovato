@@ -43,8 +43,41 @@ const KERNEL_FEATURE_PLUGINS: &[&str] = &["trovato_comments"];
 /// The password of every generated account.
 pub const PASSWORD: &str = "perf-site-password-0";
 
-/// The Redis database number performance sites use, and flush.
-const REDIS_DB: u32 = 13;
+/// The Redis databases performance sites may use, and flush: one for each
+/// process running at once (the flake gate runs two copies of this target),
+/// claimed by [`claim_redis_db`]. `cache_test` has 12.
+const REDIS_DBS: [u32; 3] = [13, 14, 15];
+
+/// The connection that holds this process's claim on its Redis database, for
+/// as long as the process runs: the claim is a PostgreSQL advisory lock, which
+/// the server drops when the connection goes with the process.
+static REDIS_CLAIM: tokio::sync::Mutex<Option<sqlx::PgConnection>> =
+    tokio::sync::Mutex::const_new(None);
+
+/// Take the first of [`REDIS_DBS`] no other process running now has: a copy of
+/// this target in the other lane would otherwise flush the sessions and cache
+/// generation of this one.
+async fn claim_redis_db() -> u32 {
+    use sqlx::Connection;
+
+    let url = trovato_test_utils::env::database_url();
+    let mut conn = sqlx::PgConnection::connect(&url)
+        .await
+        .expect("connect to claim a performance Redis database");
+    for db in REDIS_DBS {
+        let claimed: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
+                .bind(format!("performance_site_redis_db_{db}"))
+                .fetch_one(&mut conn)
+                .await
+                .expect("claim a performance Redis database");
+        if claimed {
+            *REDIS_CLAIM.lock().await = Some(conn);
+            return db;
+        }
+    }
+    panic!("every performance Redis database ({REDIS_DBS:?}) is in use by another process");
+}
 
 /// The expectations file.
 fn expectations_path() -> std::path::PathBuf {
@@ -233,8 +266,8 @@ pub struct PerfSite {
     member_sessions: Mutex<Vec<String>>,
 }
 
-/// The Redis URL with the database number replaced by [`REDIS_DB`].
-fn perf_redis_url() -> String {
+/// The Redis URL with the database number replaced by `db`.
+fn perf_redis_url(db: u32) -> String {
     let base = trovato_test_utils::env::redis_url();
     let (base, query) = base
         .split_once('?')
@@ -245,8 +278,8 @@ fn perf_redis_url() -> String {
         None => base,
     };
     match query {
-        Some(q) => format!("{host_part}/{REDIS_DB}?{q}"),
-        None => format!("{host_part}/{REDIS_DB}"),
+        Some(q) => format!("{host_part}/{db}?{q}"),
+        None => format!("{host_part}/{db}"),
     }
 }
 
@@ -303,7 +336,7 @@ impl PerfSite {
         trovato_kernel::db::run_migrations(db.pool())
             .await
             .expect("migrate the performance site");
-        let redis_url = perf_redis_url();
+        let redis_url = perf_redis_url(claim_redis_db().await);
         let redis = redis::Client::open(redis_url.as_str()).expect("perf Redis URL");
         {
             let mut conn = redis
