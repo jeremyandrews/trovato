@@ -46,7 +46,8 @@ async fn create_user(app: &TestApp) -> Uuid {
     id
 }
 
-async fn ensure_type(app: &TestApp, item_type: &'static str) {
+async fn ensure_type(app: &TestApp, label: &str) -> String {
+    let item_type = &common::owned_name(label);
     app.cleanup_content_type_on_exit(item_type);
     use trovato_sdk::types::{FieldDefinition, FieldType};
     let fields = vec![FieldDefinition::new("f_layout", FieldType::PageBuilder).label("Layout")];
@@ -56,7 +57,7 @@ async fn ensure_type(app: &TestApp, item_type: &'static str) {
          VALUES ($1, $2, '', true, 'Title', 'k11_test', $3) \
          ON CONFLICT (type) DO UPDATE SET settings = EXCLUDED.settings",
     )
-    .bind(item_type)
+    .bind(item_type.as_str())
     .bind("K11 Page Builder Save Paths")
     .bind(&settings)
     .execute(&app.db)
@@ -67,6 +68,7 @@ async fn ensure_type(app: &TestApp, item_type: &'static str) {
         .replace(item_type, "K11 Page Builder Save Paths", None, settings)
         .await
         .ok();
+    item_type.clone()
 }
 
 fn valid_page() -> Value {
@@ -91,7 +93,7 @@ fn unknown_component_error(err: &anyhow::Error) -> bool {
 fn create_refuses_an_unknown_component() {
     run_test(async {
         let app = shared_app().await;
-        ensure_type(app, "k11_pb_1").await;
+        let item_type = ensure_type(app, "k11_pb_1").await;
         let uid = create_user(app).await;
 
         let err = app
@@ -99,7 +101,7 @@ fn create_refuses_an_unknown_component() {
             .items()
             .create(
                 CreateItem {
-                    item_type: "k11_pb_1".to_string(),
+                    item_type: item_type.clone(),
                     title: format!("K11 create {}", Uuid::now_v7()),
                     author_id: uid,
                     status: Some(1),
@@ -122,7 +124,7 @@ fn create_refuses_an_unknown_component() {
 fn update_refuses_an_unknown_component() {
     run_test(async {
         let app = shared_app().await;
-        ensure_type(app, "k11_pb_2").await;
+        let item_type = ensure_type(app, "k11_pb_2").await;
         let uid = create_user(app).await;
 
         let item = app
@@ -130,7 +132,7 @@ fn update_refuses_an_unknown_component() {
             .items()
             .create(
                 CreateItem {
-                    item_type: "k11_pb_2".to_string(),
+                    item_type: item_type.clone(),
                     title: format!("K11 update {}", Uuid::now_v7()),
                     author_id: uid,
                     status: Some(1),
@@ -190,7 +192,7 @@ fn update_refuses_an_unknown_component() {
 fn import_refuses_an_unknown_component() {
     run_test(async {
         let app = shared_app().await;
-        ensure_type(app, "k11_pb_3").await;
+        let item_type = ensure_type(app, "k11_pb_3").await;
 
         let uid = create_user(app).await;
 
@@ -198,7 +200,7 @@ fn import_refuses_an_unknown_component() {
         let line = json!({
             "type": "item",
             "id": item_id,
-            "item_type": "k11_pb_3",
+            "item_type": item_type,
             "title": "K11 import",
             "author_id": uid,
             "created": 1_420_070_400,
@@ -247,14 +249,14 @@ fn page_heading_error(err: &anyhow::Error) -> bool {
 fn create_refuses_a_second_page_heading() {
     run_test(async {
         let app = shared_app().await;
-        ensure_type(app, "k11_pb_4").await;
+        let item_type = ensure_type(app, "k11_pb_4").await;
         let uid = create_user(app).await;
         let err = app
             .state
             .items()
             .create(
                 CreateItem {
-                    item_type: "k11_pb_4".to_string(),
+                    item_type: item_type.clone(),
                     title: format!("K5 create {}", Uuid::now_v7()),
                     author_id: uid,
                     status: Some(1),
@@ -277,14 +279,14 @@ fn create_refuses_a_second_page_heading() {
 fn revert_refuses_a_revision_holding_an_unknown_component() {
     run_test(async {
         let app = shared_app().await;
-        ensure_type(app, "k11_pb_5").await;
+        let item_type = ensure_type(app, "k11_pb_5").await;
         let uid = create_user(app).await;
         let item = app
             .state
             .items()
             .create(
                 CreateItem {
-                    item_type: "k11_pb_5".to_string(),
+                    item_type: item_type.clone(),
                     title: format!("K11 revert {}", Uuid::now_v7()),
                     author_id: uid,
                     status: Some(1),
