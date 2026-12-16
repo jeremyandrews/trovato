@@ -836,12 +836,17 @@ owner.
 
 **Adjust and refuse.** When the colours as given break a rule, the kernel
 moves lightness only, hue and chroma kept: the text darker, the page
-lighter, or both by as much, whichever passes with the least move, each
-found by halving to within 1/4096. One sentence per colour moved, with
-"slightly" under a move of 0.1:
+lighter, or both, whichever passes with the least total move. Each move
+is found by halving to within 1/4096 of the room the colour has (the page
+up to white, the text down to black); for both, the shared move is found
+first and then each colour gives back what it can and still pass. The
+accent is adjusted as an owner's accent is. One sentence per colour
+moved, with "slightly" under a move of 0.1:
 
 - "Your page colour was lightened slightly so text stays readable."
 - "Your text colour was darkened slightly so it stays readable on the page."
+- "Your accent colour was darkened slightly so links stay readable." (or
+  lightened)
 
 A write is refused, with the reason, when no lightness passes, and when the
 page is not lighter than the text ("Your page colour must be lighter than
@@ -1261,8 +1266,9 @@ while BG27kb is still in progress; (n5) is the only part that waits on it.
 - A child inherits its base's options, defaults and palettes, and may add
   palettes, narrow options, and change defaults. It may not add options the
   kernel schema does not have.
-- A child theme is no longer needed for brand colours: any site sets its
-  own (`custom_palette`, "An owner's own palette"). A child is still for
+- A child theme is no longer needed for brand colours on a theme with
+  palettes: any site using it sets its own (`custom_palette`, "An owner's
+  own palette"); stock takes none. A child is still for
   what settings cannot say: template overrides (a wordmark that is
   markup), its own CSS, options narrowed and defaults changed, and named
   palettes it offers to every site that uses it.
@@ -3384,15 +3390,19 @@ on for every theme with palettes.
 - **`theme/derive.rs`:** `derive(&CustomPalette) -> Result<Derived,
   String>`, `Derived { palette, moved }`, the step table above as two
   constants of one struct, the accent adjusted by `accent::adjust` and every
-  rule checked by `Palette::check`.
+  rule checked by `Palette::check`. The derived palette's id is `own
+  colours`, which no theme palette may hold, as its space is not allowed in
+  one.
 - **Compiling:** `SheetPalette::new` takes the derived palette when the
   settings hold one that derives, else the chosen theme palette. Stock
   refuses own colours: compiled light only, as first built here, they left
-  its dark footer's text at about 2.4:1 (found in review), and in dark mode
+  its dark footer's text at about 2.4:1, and in dark mode
   its frosted white header carried light text.
   `build_map_reusing` keys its shared palettes by theme, palette, accent
   and own colours, and keeps a site's derived palette across rebuilds while
-  they are unchanged. With `custom_palette` unset every sheet is byte for
+  they are unchanged. `SheetPalette` also holds the code colours'
+  lightness and chroma for each mode, so a rebuild that keeps it searches
+  for neither again. With `custom_palette` unset every sheet is byte for
   byte what it was, so `COMPILER` stays 4.
 - **Derivation of every shipped palette** (light page, text, accent as
   `#rrggbb`): every one passes as given, nothing moved.
