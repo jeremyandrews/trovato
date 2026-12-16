@@ -25,7 +25,10 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato site domain primary <machine_name> <hostname>` / `remove <machine_name> <hostname>` | Make one of a site's domains its primary (the address its links name), or remove a domain that is not the primary; each says whether anything changed. |
 | `trovato site plugin enable <machine_name> <plugin>` / `disable <machine_name> <plugin>` | Switch a `site_choice` or `operator_assigned` plugin on one site, live; enabling is refused when another plugin on the site serves one of its route shapes. |
 | `trovato site member add <machine_name> <username_or_email> --role <role>...` / `member list <machine_name>` | Add an account to a site holding one or more of its roles (the same answer whether or not the account exists); list the site's members. |
-| `trovato site role add <machine_name> <role> [--permission <p>]...` | Add a role of the site's own, or permissions to one; a network only permission is refused. |
+| `trovato site role add <machine_name> <role> [--permission <p>]...` | Add a role of the site's own, or permissions to one; a network only permission is refused. Prints `grants added: <n>`. |
+| `trovato site role list <machine_name> [<role>] [--json]` | List the site's own roles and their permissions, one grant a line, sorted. |
+| `trovato site role remove <machine_name> <role> [--permission <p>]...` | Take permissions from a site role (prints `grants removed: <n>`), or with no `--permission` delete a role the site added. |
+| `trovato site item list <machine_name> [--type <t>] [--status published\|unpublished] [--after <id>] [--limit <n>] [--json]` | List one site's items, read only, by id, a page at a time. |
 | `trovato site disable <machine_name>` / `enable <machine_name>` | Disable a site (503 "not available" to all but its members) or enable it again, live. |
 | `trovato site limits <machine_name> [--requests <n>] [--writes <n>] [--clear]` | Show a site's request and write budgets a minute, set either (the other kept), or give it the install defaults again, live. |
 | `trovato mail limits [<site>] [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]` | List the sites, or show or set one site's own sending limits. |
@@ -301,6 +304,8 @@ own host only. The change reaches every server within a second. See
 trovato site member add <machine_name> <username_or_email> --role <role> [--role <role>]...
 trovato site member list <machine_name>
 trovato site role add <machine_name> <role> [--permission <permission>]...
+trovato site role list <machine_name> [<role>] [--json]
+trovato site role remove <machine_name> <role> [--permission <permission>]...
 trovato site disable <machine_name>
 trovato site enable <machine_name>
 ```
@@ -322,13 +327,51 @@ type maps to them by name there.
   only permission (`administer site`, `administer users`, `administer text
   formats`, `administer themes`, `use full_html`, stages, and the rest of
   `models::role::NETWORK_ONLY_PERMISSIONS`) is refused, and nothing is
-  written.
+  written. It prints `grants added: <n>`, the permissions the role did not
+  hold before, so a setup script run again reports `grants added: 0`.
+- `role list` prints every role of the site's own (or only `<role>`) with the
+  permissions stored for it, one grant a line as `<role><TAB><permission>`,
+  a role holding nothing as its name alone, sorted by byte order. `--json`
+  prints `[{"role": ..., "permissions": [...]}, ...]` instead. Another site's
+  roles and the network's are never listed. Plain output replaces control
+  characters with spaces. JSON preserves the original strings.
+- `role remove` with `--permission` takes those permissions from the role and
+  prints `grants removed: <n>`, the grants it held; a rerun prints
+  `grants removed: 0`. Without `--permission` it deletes a role the site
+  added, with its grants and every member's assignment of it. The roles
+  every site has, `owner`, `author`, `moderator`, `anonymous user` and
+  `authenticated user`, are refused with the reason; take permissions from
+  them instead. When a role or grant is removed the command sends a purge
+  to the configured edge cache plugin before it exits.
 - `disable` makes the site answer `503` "not available" to every visitor but
   its own members, who still sign in on its host and read its content;
   `enable` restores it. Both are live on every server within a poll.
 
 The default tenant is the network itself and is refused by all of these;
 its roles are the network's (`trovato user role-add`).
+
+## `trovato site item list`
+
+```
+trovato site item list <machine_name> [--type <type>] [--status <status>]
+                       [--after <id>] [--limit <n>] [--json]
+```
+
+Lists one site's items, read only, through the same item model and site
+filter a request on the site's own host reads through, so an item of another
+site never appears. One item a line: id, content type, `published` or
+`unpublished`, title, canonical alias (`-` for none) and when it last changed
+(a Unix timestamp), tab separated. The Live alias prefers the default
+language and can fall back to another language. Plain output replaces
+control characters with spaces. `--json` prints a JSON array of
+`{"id", "type", "status", "title", "alias", "changed"}` with `status` 1 or 0.
+
+Items come in id order, `--limit` at a time (100 unless given, at most 1000).
+To read the next page, pass the last id printed as `--after`; a full page
+ends with that hint on standard error. Each page reads the current data. Items
+added with ids at or below the last id already printed will only appear
+on a new traversal. `--type` keeps one content type, `--status` one status
+(`published` or `1`, `unpublished` or `0`).
 
 ## `trovato cache clear`
 

@@ -1014,11 +1014,13 @@ pub(crate) type PageFiles = std::collections::HashMap<Uuid, serde_json::Value>;
 /// The items a page's `RecordReference` fields point at, as the template
 /// reads them (`referenced_items`): keyed by field name, one entry per stored
 /// value the viewer may view, in the field's order, each
-/// `{id, title, type, url, files, image}`. `files` are the referenced item's
+/// `{id, title, type, url, files, image, caption, credit}`. `files` are the referenced item's
 /// own File field values the viewer may be served, each a [`PageFiles`] entry
 /// whose `alt` is the referenced item's `field_alt_text`, else the file's alt
 /// text, else the referenced item's title; `image` is the first of them that
-/// is an `image/*` file, or null. A field with no viewable target is left out.
+/// is an `image/*` file, or null; `caption` is the item's `field_caption` through
+/// its text format (filtered HTML) and `credit` its `field_credit` (plain
+/// text), each null when empty. A field with no viewable target is left out.
 pub(crate) type ReferencedItems = std::collections::HashMap<String, Vec<serde_json::Value>>;
 
 /// What a page shows of the files and items its fields point at, resolved
@@ -1160,7 +1162,7 @@ pub(crate) async fn resolve_page(
 }
 
 /// One referenced item as the template reads it (see [`ReferencedItems`]):
-/// `{id, title, type, url, files, image}`, its files those of `files` its own
+/// `{id, title, type, url, files, image, caption, credit}`, its files those of `files` its own
 /// File fields name, in field order.
 fn referenced_item_entry(
     item: &crate::models::Item,
@@ -1209,6 +1211,21 @@ fn referenced_item_entry(
         })
         .cloned()
         .unwrap_or(serde_json::Value::Null);
+    // The media item's caption through its own text format, and its credit.
+    // Only an image can show them, so only an item with one pays for the format.
+    let caption = (!image.is_null())
+        .then(|| item.fields.get("field_caption"))
+        .flatten()
+        .and_then(crate::display::prepare::caption);
+    let credit = item
+        .fields
+        .get("field_credit")
+        .and_then(|v| {
+            v.as_str()
+                .or_else(|| v.get("value").and_then(|v| v.as_str()))
+        })
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
     serde_json::json!({
         "id": item.id,
         "title": item.title,
@@ -1216,6 +1233,8 @@ fn referenced_item_entry(
         "url": format!("/item/{}", item.id),
         "files": entries,
         "image": image,
+        "caption": caption,
+        "credit": credit,
     })
 }
 
@@ -1869,6 +1888,34 @@ async fn form_publishing(
         })
 }
 
+/// Refuse a user who may not edit the item, as the item page and the revision
+/// pages refuse: 404 when they may not see it either, so a 403 never confirms
+/// that an unseen item exists, and 403 when they may. One who may edit passes
+/// even without a view grant, as an author with `edit own content` on their own
+/// unpublished item does.
+async fn refuse_unless_may_edit(
+    state: &AppState,
+    user: &UserContext,
+    item: &Item,
+) -> Result<(), AppError> {
+    let items = state.items();
+    if items
+        .check_access(item, "edit", user)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    if !items
+        .check_access(item, "view", user)
+        .await
+        .unwrap_or(false)
+    {
+        return Err(AppError::not_found_id("item", item.id));
+    }
+    Err(super::helpers::refusal_for(user, "Access denied"))
+}
+
 /// Display edit item form.
 async fn edit_item_form(
     State(state): State<AppState>,
@@ -1886,26 +1933,7 @@ async fn edit_item_form(
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found("Item"))?;
 
-    // A user who may not edit the item is refused as the item page and the
-    // revision pages refuse: 404 when they may not see it either, so a 403
-    // never confirms that an unseen item exists, and 403 when they may. One
-    // who may edit gets the form even without a view grant, as an author
-    // with `edit own content` on their own unpublished item does.
-    let items = state.items();
-    if !items
-        .check_access(&item, "edit", &user)
-        .await
-        .unwrap_or(false)
-    {
-        if !items
-            .check_access(&item, "view", &user)
-            .await
-            .unwrap_or(false)
-        {
-            return Err(AppError::not_found("Item"));
-        }
-        return Err(super::helpers::refusal_for(&user, "Access denied"));
-    }
+    refuse_unless_may_edit(&state, &user, &item).await?;
 
     let content_type = state
         .content_types()
@@ -1955,8 +1983,10 @@ async fn update_item(
     let row_stage = stored.stage_id;
 
     // A form body is built over the stored fields, so it needs the item and its
-    // type; a JSON body is sent as is.
+    // type; a JSON body is sent as is. The edit decision comes before the form
+    // pipeline, which re-renders the form from the stored item.
     let (fields, form_state) = if request.posted.is_some() {
+        refuse_unless_may_edit(&state, &user, &stored).await?;
         let content_type = state
             .content_types()
             .get(&stored.item_type)
