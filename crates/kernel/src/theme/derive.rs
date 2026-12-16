@@ -14,9 +14,10 @@ use super::colour::Oklch;
 use super::palette::Palette;
 use super::settings::CustomPalette;
 
-/// The derived palette's id and name. Not a theme palette id a write could
-/// choose: `palette` names the theme's palette, which stays chosen.
-pub const ID: &str = "custom";
+/// The derived palette's id: a space no theme palette id may hold
+/// (`settings::is_palette_id`), so a derived palette is never taken for a
+/// theme's.
+pub const ID: &str = "own colours";
 const NAME: &str = "Your own colours";
 
 /// Where each derived token sits in one mode. Surfaces and the diff tints
@@ -103,7 +104,7 @@ pub fn derive(own: &CustomPalette) -> Result<Derived, String> {
     let colour =
         |hex: &str| from_hex(hex).ok_or_else(|| format!("{hex} is not a colour written #rrggbb."));
     let (page, text) = (colour(&own.page)?, colour(&own.text)?);
-    colour(&own.accent)?;
+    let accent = colour(&own.accent)?;
     if text.l >= page.l {
         return Err(
             "Your page colour must be lighter than your text colour: these are the \
@@ -111,49 +112,66 @@ pub fn derive(own: &CustomPalette) -> Result<Derived, String> {
                 .to_string(),
         );
     }
+    // Lightness moves as actually made: the page at most to white, the text
+    // at most to black.
+    let (most_lighter, most_darker) = (1.0 - page.l, text.l);
     let at = |lighter: f64, darker: f64| {
         palette(
             Oklch {
-                l: (page.l + lighter).min(1.0),
+                l: page.l + lighter,
                 ..page
             },
             Oklch {
-                l: (text.l - darker).max(0.0),
+                l: text.l - darker,
                 ..text
             },
             &own.accent,
         )
     };
-    let reason = match at(0.0, 0.0) {
-        Ok(palette) => {
-            return Ok(Derived {
-                palette,
-                moved: Vec::new(),
-            });
+    // The share of `range` nearest 0 at which `passes`, by halving; `None`
+    // when even all of it fails.
+    let least = |range: f64, passes: &dyn Fn(f64) -> bool| {
+        if !passes(range) {
+            return None;
         }
-        Err(reason) => reason,
-    };
-    // Darken the text, lighten the page, or both by as much: whichever
-    // passes with the least move, each found by halving.
-    let (lighter, darker, palette) = [(0.0, 1.0), (1.0, 0.0), (1.0, 1.0)]
-        .into_iter()
-        .filter_map(|(page_share, text_share)| {
-            let try_move = |d: f64| at(d * page_share, d * text_share).ok();
-            let mut found = try_move(1.0)?;
-            let (mut fail, mut pass) = (0.0, 1.0);
-            for _ in 0..HALVINGS {
-                let middle = f64::midpoint(fail, pass);
-                match try_move(middle) {
-                    Some(palette) => (found, pass) = (palette, middle),
-                    None => fail = middle,
-                }
+        let (mut fail, mut pass) = (0.0, range);
+        for _ in 0..HALVINGS {
+            let middle = f64::midpoint(fail, pass);
+            if passes(middle) {
+                pass = middle;
+            } else {
+                fail = middle;
             }
-            Some((pass * page_share, pass * text_share, found))
-        })
+        }
+        Some(pass)
+    };
+    let passes = |lighter: f64, darker: f64| at(lighter, darker).is_ok();
+    let (lighter, darker) = if passes(0.0, 0.0) {
+        (0.0, 0.0)
+    } else {
+        // Darken the text, lighten the page, or both, whichever passes with
+        // the least move. Both start as one share of each range, then each
+        // side gives back what the other's move made unneeded.
+        let both = least(1.0, &|d| passes(d * most_lighter, d * most_darker)).map(|d| {
+            let lighter = d * most_lighter;
+            let darker = least(d * most_darker, &|t| passes(lighter, t)).unwrap_or(d * most_darker);
+            let lighter = least(lighter, &|p| passes(p, darker)).unwrap_or(lighter);
+            (lighter, darker)
+        });
+        [
+            least(most_darker, &|t| passes(0.0, t)).map(|t| (0.0, t)),
+            least(most_lighter, &|p| passes(p, 0.0)).map(|p| (p, 0.0)),
+            both,
+        ]
+        .into_iter()
+        .flatten()
         .min_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)))
         .ok_or_else(|| {
+            let reason = at(0.0, 0.0).err().unwrap_or_default();
             format!("No lightness of these colours keeps every text readable: {reason}")
-        })?;
+        })?
+    };
+    let palette = at(lighter, darker)?;
     let mut moved = Vec::new();
     if lighter > 0.0 {
         moved.push(if lighter < SLIGHT {
@@ -167,6 +185,16 @@ pub fn derive(own: &CustomPalette) -> Result<Derived, String> {
             "Your text colour was darkened slightly so it stays readable on the page."
         } else {
             "Your text colour was darkened so it stays readable on the page."
+        });
+    }
+    // The light accent as `accent::adjust` left it: moved only when it had to.
+    let accent_move = palette.light.accent.l - accent.l;
+    if palette.light.accent != accent {
+        moved.push(match (accent_move < 0.0, accent_move.abs() < SLIGHT) {
+            (true, true) => "Your accent colour was darkened slightly so links stay readable.",
+            (true, false) => "Your accent colour was darkened so links stay readable.",
+            (false, true) => "Your accent colour was lightened slightly so links stay readable.",
+            (false, false) => "Your accent colour was lightened so links stay readable.",
         });
     }
     Ok(Derived { palette, moved })
@@ -300,18 +328,20 @@ mod tests {
         use Outcome::*;
         const PAGE: &str = "Your page colour was lightened slightly so text stays readable.";
         const TEXT_FAR: &str = "Your text colour was darkened so it stays readable on the page.";
+        const ACCENT: &str = "Your accent colour was darkened slightly so links stay readable.";
+        const ACCENT_FAR: &str = "Your accent colour was darkened so links stay readable.";
         let cases: [(&str, &str, &str, Outcome); 12] = [
-            ("#fff8e7", "#2b2118", "#b5451b", Given),
-            ("#f0f7ff", "#0b1f3a", "#1d6fd1", Given),
-            ("#f3fbf1", "#102a12", "#2e8b57", Given),
-            ("#fff0f5", "#3a0a24", "#c2185b", Given),
+            ("#fff8e7", "#2b2118", "#b5451b", Moved(&[ACCENT])),
+            ("#f0f7ff", "#0b1f3a", "#1d6fd1", Moved(&[ACCENT])),
+            ("#f3fbf1", "#102a12", "#2e8b57", Moved(&[ACCENT])),
+            ("#fff0f5", "#3a0a24", "#c2185b", Moved(&[ACCENT])),
             ("#f5f0ff", "#1e0f3c", "#6a1b9a", Given),
-            ("#fffbe6", "#222222", "#f5c400", Given),
-            ("#ffffff", "#000000", "#ff0000", Given),
-            ("#e8f6f6", "#003b3b", "#00897b", Given),
-            ("#ffb3c6", "#000000", "#c2185b", Moved(&[PAGE])),
-            ("#d0d0d0", "#000000", "#0000ee", Moved(&[PAGE])),
-            ("#ffffff", "#777777", "#3366cc", Moved(&[TEXT_FAR])),
+            ("#fffbe6", "#222222", "#f5c400", Moved(&[ACCENT_FAR])),
+            ("#ffffff", "#000000", "#ff0000", Moved(&[ACCENT_FAR])),
+            ("#e8f6f6", "#003b3b", "#00897b", Moved(&[ACCENT])),
+            ("#ffb3c6", "#000000", "#c2185b", Moved(&[PAGE, ACCENT])),
+            ("#d0d0d0", "#000000", "#0000ee", Moved(&[PAGE, ACCENT])),
+            ("#ffffff", "#777777", "#3366cc", Moved(&[TEXT_FAR, ACCENT])),
             (
                 "#222222",
                 "#eeeeee",
@@ -326,6 +356,7 @@ mod tests {
                     assert!(derived.moved.is_empty(), "{at}: {:?}", derived.moved);
                     assert_eq!(hex(derived.palette.light.page), page, "{at}");
                     assert_eq!(hex(derived.palette.light.text), text, "{at}");
+                    assert_eq!(hex(derived.palette.light.accent), accent, "{at}");
                     derived.palette.check().unwrap();
                 }
                 (Ok(derived), Moved(sentences)) => {
@@ -355,5 +386,65 @@ mod tests {
         assert_eq!((dark.page.l, dark.text.l), (DARK_PAGE, DARK_TEXT));
         assert!((dark.page.h - asked.0.h).abs() < 1e-9);
         assert!((dark.text.h - asked.1.h).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_derived_id_is_one_no_theme_palette_may_hold() {
+        assert!(!crate::theme::settings::is_palette_id(ID), "{ID}");
+    }
+
+    /// A move is the least that passes: giving back a little of either the
+    /// page's or the text's share fails. A mid grey page under grey text
+    /// needs both moved, and by different amounts.
+    #[test]
+    fn a_move_gives_back_nothing_it_could() {
+        for (page, text, accent) in [
+            ("#666666", "#555555", "#0066cc"),
+            ("#ffb3c6", "#000000", "#c2185b"),
+            ("#ffffff", "#777777", "#3366cc"),
+        ] {
+            let input = own(page, text, accent);
+            let derived = derive(&input).unwrap().palette;
+            let (asked_page, asked_text) = (
+                from_hex(&input.page).unwrap(),
+                from_hex(&input.text).unwrap(),
+            );
+            let (page_l, text_l) = (derived.light.page.l, derived.light.text.l);
+            let give_back = 0.01;
+            let fails = |page_l: f64, text_l: f64| {
+                palette(
+                    Oklch {
+                        l: page_l,
+                        ..asked_page
+                    },
+                    Oklch {
+                        l: text_l,
+                        ..asked_text
+                    },
+                    accent,
+                )
+                .is_err()
+            };
+            if page_l - asked_page.l > give_back {
+                assert!(
+                    fails(page_l - give_back, text_l),
+                    "{page}: page could move less"
+                );
+            }
+            if asked_text.l - text_l > give_back {
+                assert!(
+                    fails(page_l, text_l + give_back),
+                    "{page}: text could move less"
+                );
+            }
+        }
+        let grey = derive(&own("#666666", "#555555", "#0066cc"))
+            .unwrap()
+            .palette;
+        assert!(
+            grey.light.text.l > 0.1,
+            "text kept off black: {:?}",
+            grey.light.text
+        );
     }
 }
