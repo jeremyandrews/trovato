@@ -197,6 +197,7 @@ pub(crate) async fn render(
             .await
         {
             Ok(rendered) => {
+                support.page_heading |= rendered.has_page_heading;
                 support.page_builder.insert(name.clone(), rendered.html);
                 for sheet in rendered.stylesheets {
                     if !stylesheets.contains(&sheet) {

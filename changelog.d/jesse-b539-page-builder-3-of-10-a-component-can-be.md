@@ -1,0 +1,5 @@
+- **Behavior change:** page builder output renders every `id` with the prefix `pb-` and rewrites `aria-controls`, `aria-labelledby`, `aria-describedby` and in page `href="#..."` to match; a link into an old anchor from outside needs `#pb-<id>` ([#678](https://github.com/jeremyandrews/trovato/pull/678)).
+- A component declared `page_heading = true` (the standard Hero) may use `headingLevel` 1, once per page, and the item page then leaves out its own title heading ([#678](https://github.com/jeremyandrews/trovato/pull/678)).
+- A `url` or `image` field declared `decorative = true` needs no alt text; the Quote avatar renders `alt=""` ([#678](https://github.com/jeremyandrews/trovato/pull/678)).
+- Accordion ids and single open groups carry a per component number, in a fixed order, so two accordions neither share ids nor close each other ([#678](https://github.com/jeremyandrews/trovato/pull/678)).
+- A heading level past 6 is refused on save wherever render refuses it, and a component file's "unknown field" message lists only the keys it may use ([#678](https://github.com/jeremyandrews/trovato/pull/678)).

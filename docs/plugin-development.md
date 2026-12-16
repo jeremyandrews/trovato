@@ -3179,6 +3179,7 @@ stylesheets = ["promo-cards.css"]    # optional; paths under the plugin's static
 classes = ["promo-cards--two", "promo-cards--three"]  # every class a select may add
 # zones = ["main"]             # optional: named areas other components drop into
 # in_editor = false            # optional: validate and render it, but do not offer it
+# page_heading = true          # optional: may be the page's one level 1 heading (the standard Hero is)
 
 [[fields]]
 name = "heading"
@@ -3195,6 +3196,14 @@ starts with; it is not applied at render time), `hidden` (kept and validated,
 not shown in the editor) and `deprecated` (a sentence saying what replaced it;
 implies the field is on its way out).
 
+A `url` or `image` field may also set `decorative = true`: what it shows is
+decoration (the standard Quote's avatar sits beside the speaker's name), so it
+needs no alt text and the template should draw it with `alt=""`. An `image`
+field declared decorative is never refused for missing alt text, in a list
+entry as at the top level. A `url` prop the template draws as an image and
+that is not declared decorative still needs an `imageAlt`, `image_alt` or
+`alt` prop beside it, or `isDecorative`, as before.
+
 ### Field types
 
 Every rule below is checked on the server when the page is saved. A page that
@@ -3207,7 +3216,7 @@ shows it above the editor, and the JSON API returns it in a 422.
 | `text` | string | `max_length`, `min_length`, `multiline` (a textarea in the editor) | length in characters | the string, autoescaped by Tera |
 | `rich_text` | Markdown string | `max_length`, `min_heading` (default 2) | length of the Markdown | the string, and `<name>_html`: the kernel's sanitized rendering, headings shifted to start at `min_heading` |
 | `number` | number | `min`, `max`, `integer` | range, whole number | the number |
-| `heading_level` | 2 to 6 | none | 2 to 6 (the page title is the level 1 heading) | the number |
+| `heading_level` | 2 to 6 (1 too, on a `page_heading` component) | none | 2 to 6; level 1 only on a component that declares `page_heading = true`, and only one such heading per page | the number |
 | `url` | string | none | relative, or `http`, `https`, `mailto`, `tel`; no whitespace | the URL, or nothing if unsafe |
 | `image` | `{ src, alt, decorative }` | `alt_max_length` (default 250) | `src` is a safe URL; `alt` is required unless `decorative` is true (WCAG 1.1.1) | `{ src, alt, decorative }`, with `alt` empty when decorative |
 | `link` | `{ url, label, new_tab }` | `label_max_length` (default 120) | `url` is safe; a link has a label a screen reader can announce | `{ url, label, new_tab }` |
@@ -3270,11 +3279,40 @@ The template's context holds:
 Everything a template outputs goes through the page builder's HTML sanitizer.
 It has **no `style` attribute**: a component expresses a colour, a spacing or a
 layout as a declared class, never as inline CSS from a prop. `class`,
-`aria-label`, `role` and `lang` survive on any element, along with ammonia's
+`aria-label`, `role` and `lang` survive on any element, the ARIA state attributes (`aria-expanded`, `aria-controls`, `aria-labelledby`,
+`aria-describedby` and the rest of the display layer's list), and every `id`, along with ammonia's
 default structural tags and attributes (`href`, `src`, `alt` and the like) and
 `section`, `article`, `aside`, `nav`, `figure`, `details` and `summary`;
 scripts, event handlers and `javascript:` URLs do not. `target="_blank"` is
 the one `target` kept, and such a link gets `rel="noopener noreferrer"`.
+
+#### Ids and anchors
+
+Every `id` a template writes is kept with the prefix `pb-` added (`id="intro"`
+leaves as `id="pb-intro"`, and a value that already starts with `pb-` is left
+as it is), and so a component cannot avoid it. The values of `aria-controls`,
+`aria-labelledby` and `aria-describedby`, and an in page `href="#intro"`, get
+the same prefix in the same output, so a reference still points at its target:
+write the id you mean, and let the kernel prefix both ends. Two components on
+one page keep distinct ids by their own naming. The template's context holds
+`component_uid`, a number that is different for every component drawn on the
+page, for a template to put in the ids it builds (the Accordion's are
+`accordion-<component_uid>-item-<n>`); a template that writes a fixed id
+should expect it to clash when the component is used twice.
+
+To link to an anchor from outside the page, use the prefixed id:
+`/about#pb-pricing` for `id="pricing"`. A link that was written before the
+prefix existed, `/about#pricing`, no longer lands on the anchor.
+
+#### The page heading
+
+The item page prints the item's title as the page's one `<h1>`. A page whose
+Hero is the real heading says so: a component declared `page_heading = true`
+(the standard Hero) may be set to `headingLevel` 1, and then the item page
+leaves out its own title heading, so the page has exactly one. At most one
+component per page may be level 1; saving a second is refused with a field
+error on its `headingLevel`, and a stored page that holds two draws only the
+first. Every other component keeps 2 to 6.
 
 ```html+jinja
 {#- templates/pb/promo-cards.html -#}

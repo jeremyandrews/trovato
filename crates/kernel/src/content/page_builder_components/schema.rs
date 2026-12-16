@@ -67,6 +67,9 @@ pub struct ComponentDefinition {
     pub stylesheets: Vec<String>,
     /// Offered in the editor's component picker.
     pub in_editor: bool,
+    /// The component may be the page's one level 1 heading (`headingLevel`
+    /// 1); no other may. Declared `page_heading = true`; the standard Hero is.
+    pub page_heading: bool,
     /// Who declared it.
     pub source: ComponentSource,
     /// A JSON-Schema-like summary of the fields, kept for clients that read
@@ -105,11 +108,38 @@ struct RawComponent {
     #[serde(default = "yes")]
     in_editor: bool,
     #[serde(default)]
+    page_heading: bool,
+    #[serde(default)]
     fields: Vec<RawField>,
 }
 
 fn yes() -> bool {
     true
+}
+
+/// The field keys only the display layer or plugin settings read.
+const DISPLAY_ONLY_KEYS: &[&str] = &["step", "types", "of", "advanced", "section"];
+
+/// A TOML read error as the page builder reports it. serde lists the keys a
+/// field may set in an "unknown field, expected one of" message, and the list
+/// is the shared field record's: the display only keys are left out here, since
+/// a component file may not use them.
+fn parse_error(what: &str, err: &toml::de::Error) -> anyhow::Error {
+    let message = err.to_string();
+    let cleaned: Vec<String> = message
+        .lines()
+        .map(|line| match line.split_once("expected one of ") {
+            Some((head, keys)) => {
+                let kept: Vec<&str> = keys
+                    .split(", ")
+                    .filter(|key| !DISPLAY_ONLY_KEYS.iter().any(|d| *key == format!("`{d}`")))
+                    .collect();
+                format!("{head}expected one of {}", kept.join(", "))
+            }
+            None => line.to_string(),
+        })
+        .collect();
+    anyhow::anyhow!("{what}: {}", cleaned.join("\n"))
 }
 
 /// A PascalCase type name: an ASCII capital, then letters and digits.
@@ -278,7 +308,8 @@ pub struct RootDeclaration {
 /// name the kernel reserves ([`RESERVED_ROOT_FIELD_NAMES`]) is refused, and a
 /// select option's class must be one of the file's own `classes`.
 pub fn parse_root(text: &str, source: ComponentSource) -> Result<RootDeclaration> {
-    let raw: RawRoot = toml::from_str(text).context("not a valid page root file")?;
+    let raw: RawRoot =
+        toml::from_str(text).map_err(|e| parse_error("not a valid page root file", &e))?;
     if let Some(class) = raw.classes.iter().find(|c| !is_class_name(c)) {
         bail!("'{class}' is not a CSS class name");
     }
@@ -316,7 +347,8 @@ pub fn parse_component(
     stylesheet_base: &str,
     stylesheet_exists: &dyn Fn(&str) -> bool,
 ) -> Result<ComponentDefinition> {
-    let raw: RawComponent = toml::from_str(text).context("not a valid component file")?;
+    let raw: RawComponent =
+        toml::from_str(text).map_err(|e| parse_error("not a valid component file", &e))?;
 
     if !is_type_name(&raw.type_name) {
         bail!(
@@ -385,6 +417,7 @@ pub fn parse_component(
         template,
         stylesheets,
         in_editor: raw.in_editor,
+        page_heading: raw.page_heading,
         source,
         props,
     })
@@ -415,6 +448,47 @@ mod tests {
         assert!(format!("{err:#}").contains("colour"), "{err:#}");
     }
 
+    /// **B478o.** A refused file's message lists the keys a component file
+    /// may use, not the display layer's `step`, `types` and `of`.
+    #[test]
+    fn an_unknown_field_key_lists_only_page_builder_keys() {
+        let err = parse(
+            "type = \"A\"\nlabel = \"A\"\ncategory = \"c\"\n[[fields]]\nname = \"a\"\ntype = \"text\"\ncolour = \"red\"\n",
+        )
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("unknown field `colour`"), "{message}");
+        assert!(message.contains("expected one of"), "{message}");
+        assert!(message.contains("`max_length`"), "{message}");
+        assert!(message.contains("`decorative`"), "{message}");
+        for display_only in ["`step`", "`types`", "`of`", "`advanced`", "`section`"] {
+            assert!(!message.contains(display_only), "{display_only}: {message}");
+        }
+        // The same for a page root file.
+        let err = parse_root(
+            "[[fields]]\nname = \"a\"\ntype = \"text\"\ncolour = \"red\"\n",
+            ComponentSource::Kernel,
+        )
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("expected one of"), "{message}");
+        assert!(!message.contains("`step`"), "{message}");
+    }
+
+    #[test]
+    fn page_heading_and_decorative_are_declared_in_the_file() {
+        let def = parse(
+            "type = \"A\"\nlabel = \"A\"\ncategory = \"c\"\npage_heading = true\n[[fields]]\nname = \"u\"\ntype = \"url\"\ndecorative = true\n",
+        )
+        .unwrap();
+        assert!(def.page_heading);
+        assert!(def.field("u").unwrap().decorative);
+        let err = parse(
+            "type = \"A\"\nlabel = \"A\"\ncategory = \"c\"\n[[fields]]\nname = \"t\"\ntype = \"text\"\ndecorative = true\n",
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("does not apply"), "{err:#}");
+    }
     #[test]
     fn a_key_of_another_type_is_refused() {
         let err = parse(

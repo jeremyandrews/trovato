@@ -609,6 +609,9 @@ fn the_registry_serves_the_page_root_fields() {
 fn each_footer_mode_saves_and_renders_its_footer() {
     run_test(async {
         let app = app();
+        // The tile has one machine name (its template is named for it), so two
+        // processes of this test must take turns on it.
+        common::hold_across_processes(&app.db, "pb_footer_cta_tile").await;
         let no_choice = create(page_with_root(json!({ "title": "No choice" })))
             .await
             .expect("a page without root values saves");
@@ -1269,7 +1272,7 @@ fn a_batched_preview_answers_each_component_in_order() {
             &cookies,
             json!({ "components": [
                 { "type": "Hero", "props": { "title": "Fine" } },
-                { "type": "Hero", "props": { "title": "Bad", "headingLevel": 1 } }
+                { "type": "Cta", "props": { "title": "Bad", "headingLevel": 1 } }
             ] }),
         )
         .await;
