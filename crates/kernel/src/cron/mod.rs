@@ -3748,7 +3748,14 @@ mod tests {
         use crate::plugin::{PluginConfig, PluginRuntime};
         use crate::tap::TapRegistry;
 
-        let pool = PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").expect("lazy pool");
+        // A lazy pool that cannot reach a database, and gives up at once: the
+        // background state looks for the `system` account and, finding no
+        // database, falls back to the unloaded principal. The default
+        // acquire timeout would make this test wait thirty seconds for it.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .expect("lazy pool");
         let redis = RedisClient::open("redis://127.0.0.1:1/").expect("redis client");
         let runtime = PluginRuntime::new(&PluginConfig::default()).expect("plugin runtime");
         let registry = Arc::new(TapRegistry::from_plugins(&runtime));

@@ -290,7 +290,7 @@ def verdict (allowed : Bool) : GroupDecision :=
 
 /-- `bypasses_groups`. -/
 def bypasses_groups (viewer : ViewerFacts) : Bool :=
-  viewer.admin || viewer.background || has_permission viewer BYPASS_GROUP_ACCESS
+  viewer.admin || has_permission viewer BYPASS_GROUP_ACCESS
 
 /-- `exempt`: an exemption from group rules drops a Deny and keeps an Allow. -/
 def exempt (exempted : Bool) (d : GroupDecision) : GroupDecision :=
@@ -340,7 +340,7 @@ def governed_decision (facts : AccessFacts) : GroupDecision :=
 
 /-- `group_decision`. -/
 def group_decision (facts : AccessFacts) : GroupDecision :=
-  if facts.viewer.admin || facts.viewer.background then .Ungoverned
+  if facts.viewer.admin then .Ungoverned
   else exempt (has_permission facts.viewer BYPASS_GROUP_ACCESS) (governed_decision facts)
 
 /-! ## Role grants (`RolePattern`, `RoleGrant`, `ROLE_GRANTS`) -/
@@ -373,7 +373,7 @@ def ROLE_GRANTS : List RoleGrant :=
 
 /-- `step_bypass`: step 1. -/
 def step_bypass (facts : AccessFacts) : Option AccessDecision :=
-  if facts.viewer.admin || facts.viewer.background then some (allow .Bypass) else none
+  if facts.viewer.admin then some (allow .Bypass) else none
 
 /-- `step_stage`: step 2. -/
 def step_stage (facts : AccessFacts) : Option AccessDecision :=
