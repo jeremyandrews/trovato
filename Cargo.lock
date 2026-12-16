@@ -6520,6 +6520,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_multipart_echo"
+version = "0.107.0"
+dependencies = [
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_owned_vocabulary"
 version = "0.107.0"
 dependencies = [
