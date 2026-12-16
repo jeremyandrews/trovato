@@ -30,7 +30,7 @@ const TYPE_SEED_LOCK: i64 = 0x_B313_0000_0001;
 const HOST: &str = "page-cache.test";
 const HIT_HEADER: &str = "x-trovato-page-cache";
 
-static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static TEST_SERIAL: common::SiteLock = common::SiteLock::new("page_cache_purge");
 
 /// Maintenance mode answers every page 503, in both processes: the one test
 /// that turns it on holds this alone, the rest hold it shared.
@@ -227,7 +227,7 @@ fn unique(path: &str) -> String {
 #[test]
 fn a_second_anonymous_get_is_served_from_the_page_cache() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = app_with_page_cache(300).await;
         let id = create_item(&app, "B313 stored title").await;
@@ -259,7 +259,7 @@ fn a_second_anonymous_get_is_served_from_the_page_cache() {
 #[test]
 fn a_head_after_a_stored_get_is_a_hit_with_no_body() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = app_with_page_cache(300).await;
         let id = create_item(&app, "B313 head").await;
@@ -282,7 +282,7 @@ fn a_head_after_a_stored_get_is_a_hit_with_no_body() {
 #[test]
 fn a_hit_carries_the_cache_control_and_tags_a_miss_carries() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = app_with_page_cache(300).await;
         let id = create_item(&app, "B313 headers").await;
@@ -313,7 +313,7 @@ fn a_hit_carries_the_cache_control_and_tags_a_miss_carries() {
 #[test]
 fn a_recorded_write_evicts_exactly_the_pages_it_changed() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = app_with_page_cache(300).await;
         let id = create_item(&app, "B313 before").await;
@@ -398,7 +398,7 @@ fn a_recorded_write_evicts_exactly_the_pages_it_changed() {
 #[test]
 fn the_front_page_listing_is_evicted_when_any_item_is_saved() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = app_with_page_cache(300).await;
         let id = create_item(&app, "B313 listed").await;
@@ -428,7 +428,7 @@ fn the_front_page_listing_is_evicted_when_any_item_is_saved() {
 #[test]
 fn nothing_is_stored_for_what_must_not_be_shared() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = app_with_page_cache(300).await;
         let id = create_item(&app, "B313 never").await;
@@ -496,7 +496,7 @@ fn nothing_is_stored_for_what_must_not_be_shared() {
 #[test]
 fn a_response_over_the_size_cap_is_not_stored() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = app_with_page_cache(300).await;
         let id = create_item(&app, "B313 big").await;
@@ -529,7 +529,7 @@ fn a_response_over_the_size_cap_is_not_stored() {
 #[test]
 fn a_request_with_the_session_cookie_never_gets_the_stored_page() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = app_with_page_cache(300).await;
         let id = create_item(&app, "B313 viewer before").await;
@@ -557,7 +557,7 @@ fn a_request_with_the_session_cookie_never_gets_the_stored_page() {
 #[test]
 fn maintenance_mode_answers_503_not_the_stored_page() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold().await;
         let app = app_with_page_cache(300).await;
         let id = create_item(&app, "B313 maintenance").await;
@@ -587,7 +587,7 @@ fn maintenance_mode_answers_503_not_the_stored_page() {
 #[test]
 fn host_and_scheme_are_separate_entries() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = app_with_page_cache(300).await;
         let id = create_item(&app, "B313 keyed").await;
@@ -619,7 +619,7 @@ fn host_and_scheme_are_separate_entries() {
 #[test]
 fn a_write_that_lands_while_a_render_is_in_flight_leaves_no_stale_entry() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = Arc::new(app_with_page_cache(300).await);
         let id = create_item(&app, "B313 race before").await;
@@ -663,7 +663,7 @@ fn a_write_that_lands_while_a_render_is_in_flight_leaves_no_stale_entry() {
 #[test]
 fn clearing_every_cache_evicts_every_stored_page() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = app_with_page_cache(300).await;
         let id = create_item(&app, "B313 clear").await;
@@ -687,7 +687,7 @@ fn clearing_every_cache_evicts_every_stored_page() {
 #[test]
 fn with_the_setting_unset_nothing_is_stored() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = app_with_page_cache(0).await;
         let id = create_item(&app, "B313 off").await;
@@ -703,7 +703,7 @@ fn with_the_setting_unset_nothing_is_stored() {
 #[test]
 fn a_page_is_evicted_by_its_own_item_tag_alone_and_a_listing_by_items_alone() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = app_with_page_cache(300).await;
         let id = create_item(&app, "B313 tags").await;
@@ -737,7 +737,7 @@ fn a_page_is_evicted_by_its_own_item_tag_alone_and_a_listing_by_items_alone() {
 #[test]
 fn an_untrusted_peers_forwarded_proto_does_not_split_the_key() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = build_app(|c| {
             c.database_max_connections = 4;
@@ -760,7 +760,7 @@ fn an_untrusted_peers_forwarded_proto_does_not_split_the_key() {
 #[test]
 fn losing_the_version_hash_makes_every_stored_page_miss() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = app_with_page_cache(300).await;
         let id = create_item(&app, "B313 hash lost").await;

@@ -302,14 +302,14 @@ fn assert_never_public(response: &Response, context: &str) {
 /// what was pending" assertion meaningless. `crate::edge_cache::mod`'s own
 /// unit tests guard the same static with an equivalent, private mutex; this
 /// is its visible-from-outside-the-crate counterpart.
-static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static TEST_SERIAL: common::SiteLock = common::SiteLock::new("edge_cache_purge");
 
 // --- (a) An anonymous item page is public, with its tags, no Set-Cookie ---
 
 #[test]
 fn an_anonymous_item_page_is_public_with_site_and_item_tags() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let app = app_with_edge_cache_on().await;
         let id = create_published_item(&app, "B303 public item", 0).await;
 
@@ -347,7 +347,7 @@ fn an_anonymous_item_page_is_public_with_site_and_item_tags() {
 #[test]
 fn a_gather_listing_carries_the_items_tag() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         // `it`/`he` (non-default languages) apply a translation overlay this
         // fixture has no `item_translation` table for (that table is owned by
         // the `trovato_content_translation` plugin, not installed here), so
@@ -451,7 +451,7 @@ fn a_gather_listing_carries_the_items_tag() {
 #[test]
 fn the_stock_front_page_carries_the_items_tag() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let app = app_with_edge_cache_on().await;
         let id = create_published_item(&app, "B303 promoted front page item", 1).await;
 
@@ -477,7 +477,7 @@ fn the_stock_front_page_carries_the_items_tag() {
 #[test]
 fn a_search_page_carries_the_items_tag_even_with_no_results() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let app = app_with_edge_cache_on().await;
 
         // `/it` is a `UrlPrefix` language source, the one source this
@@ -498,7 +498,7 @@ fn a_search_page_carries_the_items_tag_even_with_no_results() {
 #[test]
 fn a_signed_in_session_cookie_is_always_private_no_store() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let app = app_with_edge_cache_on().await;
         let id = create_published_item(&app, "B303 signed in item", 0).await;
         let name = username("b303signedin");
@@ -519,7 +519,7 @@ fn a_signed_in_session_cookie_is_always_private_no_store() {
 #[test]
 fn a_session_cookie_in_a_second_cookie_header_field_is_still_private_no_store() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let app = app_with_edge_cache_on().await;
         let id = create_published_item(&app, "B303 split cookie item", 0).await;
         let name = username("b303splitcookie");
@@ -555,7 +555,7 @@ fn a_session_cookie_in_a_second_cookie_header_field_is_still_private_no_store() 
 #[test]
 fn an_authorization_header_is_always_private_no_store() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let app = app_with_edge_cache_on().await;
         let id = create_published_item(&app, "B303 bearer item", 0).await;
 
@@ -574,7 +574,7 @@ fn an_authorization_header_is_always_private_no_store() {
 #[test]
 fn an_anonymous_login_page_sets_a_cookie_and_is_private_no_store() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let app = app_with_edge_cache_on().await;
 
         let response = get(&app, "/user/login").await;
@@ -590,7 +590,7 @@ fn an_anonymous_login_page_sets_a_cookie_and_is_private_no_store() {
 #[test]
 fn a_post_is_always_private_no_store() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let app = app_with_edge_cache_on().await;
         let id = create_published_item(&app, "B303 post item", 0).await;
 
@@ -608,7 +608,7 @@ fn a_post_is_always_private_no_store() {
 #[test]
 fn a_404_is_never_public() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let app = app_with_edge_cache_on().await;
         let missing = Uuid::now_v7();
 
@@ -623,7 +623,7 @@ fn a_404_is_never_public() {
 #[test]
 fn with_settings_unset_the_anonymous_page_carries_no_public_and_the_signed_in_one_is_private() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let app = build_app(small_pool).await;
         let id = create_published_item(&app, "B303 unset settings item", 0).await;
 
@@ -649,7 +649,7 @@ fn with_settings_unset_the_anonymous_page_carries_no_public_and_the_signed_in_on
 #[test]
 fn a_configured_tag_header_name_is_comma_separated() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let app = build_app(|c| {
             small_pool(c);
             c.runtime.edge_cache.max_age = 60;
@@ -675,7 +675,7 @@ fn a_configured_tag_header_name_is_comma_separated() {
 #[test]
 fn an_unprefixed_page_on_a_multi_language_site_is_never_public_but_its_prefixed_address_is() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let app = app_with_edge_cache_on().await;
         let id = create_published_item(&app, "B303 language item", 0).await;
 
@@ -697,7 +697,7 @@ fn an_unprefixed_page_on_a_multi_language_site_is_never_public_but_its_prefixed_
 #[test]
 fn a_route_that_sets_its_own_cache_control_is_left_alone() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let app = app_with_edge_cache_on().await;
 
         // /health sets its own Cache-Control: no-store (routes/health.rs).
@@ -774,7 +774,7 @@ fn load_purge_http_dispatcher() -> std::sync::Arc<trovato_kernel::tap::TapDispat
 #[test]
 fn trovato_cdn_purge_http_delivers_item_tile_and_everything_purges() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let (mock_url, bodies) = recording_server().await;
         trovato_kernel::host::allow_loopback_http_for_tests(&mock_url);
         let dispatcher = load_purge_http_dispatcher();
@@ -1054,7 +1054,7 @@ fn form_pairs_by_form_id(html: &str, form_id: &str) -> (String, String) {
 #[test]
 fn the_admin_purge_form_validates_and_takes_both_scopes() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let app = build_app(small_pool).await;
 
         let name = username("b303purgeform");
@@ -1183,7 +1183,7 @@ fn the_admin_purge_form_validates_and_takes_both_scopes() {
 #[test]
 fn the_admin_everything_purge_dispatches_all_true_through_a_real_plugin() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let (mock_url, bodies) = recording_server().await;
         trovato_kernel::host::allow_loopback_http_for_tests(&mock_url);
 
@@ -1291,7 +1291,7 @@ fn the_admin_everything_purge_dispatches_all_true_through_a_real_plugin() {
 #[test]
 fn the_admin_purge_form_refuses_anyone_without_permission() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let app = build_app(small_pool).await;
         let name = username("b303purgedenied");
         app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
@@ -1332,7 +1332,7 @@ fn the_admin_purge_form_refuses_anyone_without_permission() {
 #[test]
 fn plugin_http_to_an_unallowed_loopback_address_is_still_refused() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let (mock_url, bodies) = recording_server().await;
         // Deliberately not calling `allow_loopback_http_for_tests`.
 
@@ -1363,6 +1363,9 @@ fn plugin_http_to_an_unallowed_loopback_address_is_still_refused() {
         .await
         .expect("configure url");
 
+        // The test builds its own client: install the provider the app's start would,
+        // or its first TLS client panics when no other test has run before it.
+        trovato_kernel::tls::install_crypto_provider();
         let services = trovato_kernel::tap::RequestServices::for_background(
             pool,
             None,
@@ -1457,7 +1460,7 @@ fn a_purge_named(bodies: &Mutex<Vec<String>>, tag: &str) -> bool {
 #[test]
 fn a_purge_the_plugin_failed_is_sent_again_by_the_next_drain() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let (dispatcher, app, cron, bodies) = recording_purge_plugin().await;
         {
             let tag = format!("item:{}", Uuid::now_v7());
@@ -1497,7 +1500,7 @@ fn a_purge_the_plugin_failed_is_sent_again_by_the_next_drain() {
 #[test]
 fn a_drain_whose_caller_stops_waiting_still_dispatches_what_it_took() {
     run_test(async {
-        let _guard = TEST_SERIAL.lock().await;
+        TEST_SERIAL.hold().await;
         let (dispatcher, app, cron, bodies) = recording_purge_plugin().await;
         {
             let tag = format!("item:{}", Uuid::now_v7());
