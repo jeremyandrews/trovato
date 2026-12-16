@@ -2150,11 +2150,14 @@ temp_case "temp guard: a variable named temp_dir passes" 0 'let p = temp_dir.joi
 
 # ── ci-check-image-registries (B575g, in Rust since B575u) ──────────────────
 # The cases are also the crate's unit tests (crates/ci-tools); here they run
-# through the binary, end to end. Through `cargo run`, so each case runs what
-# this tree builds wherever Cargo is configured to put it; the first call
-# builds it.
+# through the binary, end to end. Built once, here, through
+# scripts/ci-tools-bin.sh, so every case runs what this tree builds wherever
+# Cargo is configured to put it, and none pays for `cargo run` (B575ad).
 
-reg_bin() { cargo run --locked --quiet --manifest-path "$ROOT/Cargo.toml" -p trovato-ci-tools --bin ci-check-image-registries -- "$@"; }
+# shellcheck source=scripts/ci-tools-bin.sh
+. "$ROOT/scripts/ci-tools-bin.sh"
+ci_tools_build
+reg_bin() { "$CI_CHECK_IMAGE_REGISTRIES" "$@"; }
 reg() { printf '%s\n' "$1" > "$WORK/reg.yml"; reg_bin "$WORK/reg.yml"; }
 expect "registries: the repository passes" 0 reg_bin
 expect "registries: a missing file fails" 1 reg_bin "$WORK/no-such-file.yml"

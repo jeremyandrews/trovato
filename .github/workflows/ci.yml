@@ -71,18 +71,33 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt
+      # The guards below are Rust binaries (crates/ci-tools), built once in
+      # the next step and then called directly: `cargo run` per guard, with
+      # no cache, compiled the crate in each (B575ad). Saved on main only, as
+      # every rust-cache step in this file (see the Build tests job).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the CI tools
+        run: |
+          . ./scripts/ci-tools-bin.sh
+          ci_tools_build
+          {
+            echo "CI_CHECK_IMAGE_REGISTRIES=$CI_CHECK_IMAGE_REGISTRIES"
+            echo "CI_CHECK_NO_NEW_PYTHON=$CI_CHECK_NO_NEW_PYTHON"
+          } >> "$GITHUB_ENV"
       # No workflow or CI script pulls an image from Docker Hub when a mirror
       # of it exists: an anonymous Docker Hub pull fails the job whenever
       # Docker Hub's token service has a bad minute (B575g). Here because this
       # job is the cheapest; crates/ci-tools holds the check and its tests,
       # and scripts/ci-scripts-test.sh runs its cases through the binary.
       - name: No Docker Hub images
-        run: cargo run --locked --quiet -p trovato-ci-tools --bin ci-check-image-registries
+        run: '"$CI_CHECK_IMAGE_REGISTRIES"'
       # No new Python: new code is Rust, whose compiler checks it before it
       # runs (B575u). The files from before the rule are on the
       # check's allowlist, each with its reason.
       - name: No new Python files
-        run: cargo run --locked --quiet -p trovato-ci-tools --bin ci-check-no-new-python
+        run: '"$CI_CHECK_NO_NEW_PYTHON"'
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -108,6 +123,12 @@ jobs:
       - uses: actions/checkout@v5
       - name: Every shell script parses and works under /bin/bash
         run: /bin/bash ./scripts/ci-check-bash32.sh
+      # The image guard's cases in ci-scripts-test.sh run its binary, built
+      # once (scripts/ci-tools-bin.sh, B575ad); built here, in a step of its
+      # own, so its time shows apart from the tests', and the script's own
+      # build finds it fresh.
+      - name: Build the CI tools
+        run: /bin/bash -c '. ./scripts/ci-tools-bin.sh && ci_tools_build'
       - name: Test the timing scripts under /bin/bash
         run: |
           mkdir -p "$RUNNER_TEMP/bash32"
