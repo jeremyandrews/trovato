@@ -25,10 +25,11 @@ use sha2::{Digest, Sha256};
 
 use super::accent::{AdjustedAccent, OnAccent, adjust};
 use super::colour::{Oklch, contrast};
+use super::derive::derive;
 use super::palette::{Mode, Palette, Tokens};
 use super::settings::{
     Density, FontId, LineLength, MAX_WEB_FAMILIES, Scheme, TextSize, ThemeSchema, ThemeSettings,
-    web_families,
+    first_time, web_families,
 };
 use super::webfont::{self, SYSTEM_MONO, SYSTEM_SANS, SYSTEM_SERIF};
 
@@ -312,10 +313,26 @@ pub struct SheetPalette {
 }
 
 impl SheetPalette {
-    /// The palette `settings` chose in `schema`, with their accent adjusted
-    /// to it; `None` for a theme without palettes.
+    /// The owner's own palette when `settings` hold one that derives, or
+    /// else the palette they chose in `schema`, with their accent adjusted
+    /// to it; `None` for neither. Own colours that no longer derive (a
+    /// kernel release tightened a rule) fall back to the chosen palette,
+    /// logged once.
     pub fn new(schema: &ThemeSchema, settings: &ThemeSettings) -> Option<Self> {
-        let palette = schema.palette(settings)?.clone();
+        let own = settings.custom_palette.as_ref().and_then(|own| {
+            derive(own)
+                .map_err(|e| {
+                    let message = format!("stored own colours {own:?} no longer derive ({e})");
+                    if first_time(&message) {
+                        tracing::warn!("{message}; the theme's palette is used");
+                    }
+                })
+                .ok()
+        });
+        let palette = match own {
+            Some(derived) => derived.palette,
+            None => schema.palette(settings)?.clone(),
+        };
         let accent = adjust(&palette, settings.accent.as_deref());
         Some(Self { palette, accent })
     }
@@ -590,8 +607,8 @@ pub fn is_sheet_hash(value: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::super::settings::{
-        FeaturedImages, HeaderStyle, ManifestOptions, ManifestSettings, PostList, SettingsInput,
-        Sidebar, ThemeSchema,
+        CustomPalette, FeaturedImages, HeaderStyle, ManifestOptions, ManifestSettings, PostList,
+        SettingsInput, Sidebar, ThemeSchema,
     };
     use super::*;
     use crate::theme::accent::tests::hue_wheel;
@@ -1641,6 +1658,46 @@ mod tests {
         }
     }
 
+    /// An owner's own colours replace the chosen palette's tokens in both
+    /// modes, every theme taking them; the sheet holds the derived numbers
+    /// and none of the owner's strings. Unset, the theme's palette compiles
+    /// as before.
+    #[test]
+    fn own_colours_compile_in_both_modes_and_no_owner_string_reaches_the_sheet() {
+        let own = CustomPalette {
+            page: "#fff8e7".into(),
+            text: "#2b2118".into(),
+            accent: "#b5451b".into(),
+        };
+        let derived = crate::theme::derive::derive(&own).unwrap().palette;
+        for schema in [ThemeSchema::default(), rich()] {
+            let unset = schema.defaults.clone();
+            assert_eq!(
+                SheetPalette::new(&schema, &unset).map(|p| p.palette),
+                schema.palette(&unset).cloned(),
+                "unset: the theme's palette, or none"
+            );
+            let settings = ThemeSettings {
+                custom_palette: Some(own.clone()),
+                ..unset
+            };
+            let palette = SheetPalette::new(&schema, &settings).unwrap();
+            assert_eq!(palette.palette, derived);
+            let css = compile(&settings, Some(&palette), None);
+            check_sheet(&css, RULE_COUNT);
+            for mode in Mode::ALL {
+                let props = resolve(&css, Some(mode.as_str()), mode);
+                let tokens = derived.tokens(mode);
+                assert_eq!(props["--page"], tokens.page.css(), "{}", mode.as_str());
+                assert_eq!(props["--text"], tokens.text.css(), "{}", mode.as_str());
+                assert_eq!(props["--accent"], tokens.accent.css(), "{}", mode.as_str());
+            }
+            for hex in [&own.page, &own.text, &own.accent] {
+                assert!(!css.contains(hex.as_str()), "{hex} reached the sheet");
+            }
+        }
+    }
+
     #[test]
     fn only_a_hash_and_css_is_a_sheet_file_name() {
         let hash = sheet_hash("x");
@@ -1798,9 +1855,17 @@ mod tests {
             pick(&["device", "light", "dark"]),
             pick(&["bonaccia", "burrasca"]),
             pick(&["#00ff7f", "#AA3300", ""]),
+            // Rarely: deriving a palette is most of a case's cost.
+            prop::option::weighted(
+                0.1,
+                prop::sample::select(vec![
+                    json!(""),
+                    json!({ "page": "#FFF8E7", "text": "#2b2118", "accent": "#b5451b" }),
+                ]),
+            ),
         )
             .prop_map(
-                |(size, line, density, heading, body, scheme, palette, accent)| {
+                |(size, line, density, heading, body, scheme, palette, accent, custom_palette)| {
                     let fields = [
                         ("text_size", size),
                         ("line_length", line),
@@ -1810,6 +1875,7 @@ mod tests {
                         ("scheme", scheme),
                         ("palette", palette),
                         ("accent", accent),
+                        ("custom_palette", custom_palette),
                     ];
                     Value::Object(
                         fields
@@ -1853,11 +1919,16 @@ mod tests {
                     scheme: settings.scheme,
                     palette: settings.palette.clone(),
                     accent: settings.accent.clone(),
+                    custom_palette: settings.custom_palette.clone(),
                     ..ThemeSettings::kernel_defaults()
                 };
                 let typed_palette = SheetPalette::new(&schema, &typed_only);
                 prop_assert_eq!(&css, &compile(&typed_only, typed_palette.as_ref(), None));
-                for value in raw.as_object().unwrap().values() {
+                let nested = raw.as_object().unwrap().values().flat_map(|value| match value {
+                    Value::Object(inner) => inner.values().collect(),
+                    other => vec![other],
+                });
+                for value in nested {
                     if let Value::String(s) = value
                         && s.len() >= 2
                         && !SPELLINGS.contains(&s.as_str())
