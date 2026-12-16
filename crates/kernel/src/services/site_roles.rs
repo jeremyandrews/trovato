@@ -210,6 +210,28 @@ pub async fn create_role_in(
     name: &str,
     permissions: &[&str],
 ) -> Result<Uuid> {
+    Ok(create_role_counted_in(conn, tenant, name, permissions)
+        .await?
+        .id)
+}
+
+/// What [`add_role_counted`] did: the role, and how many of the permissions
+/// it was given it did not already hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleGrantsAdded {
+    /// The role's id.
+    pub id: Uuid,
+    /// Grants written; 0 when the role already held every permission given.
+    pub added: u64,
+}
+
+/// [`create_role_in`], counting the grants it wrote.
+async fn create_role_counted_in(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    name: &str,
+    permissions: &[&str],
+) -> Result<RoleGrantsAdded> {
     validate_role_name(name)?;
     refuse_network_only(tenant, permissions)?;
     refuse_renamed(permissions)?;
@@ -231,10 +253,13 @@ pub async fn create_role_in(
     let id = id.with_context(|| {
         format!("the role name {name:?} is taken by a network role on this install")
     })?;
+    let mut added = 0;
     for permission in permissions {
-        crate::models::Role::add_permission(&mut *conn, id, permission).await?;
+        if crate::models::Role::add_permission(&mut *conn, id, permission).await? {
+            added += 1;
+        }
     }
-    Ok(id)
+    Ok(RoleGrantsAdded { id, added })
 }
 
 /// Seed [`SEEDED_ROLES`] on a new site and make `owner` a member holding
@@ -273,12 +298,121 @@ pub async fn add_role(
     name: &str,
     permissions: &[&str],
 ) -> Result<Uuid> {
+    Ok(add_role_counted(pool, machine_name, name, permissions)
+        .await?
+        .id)
+}
+
+/// [`add_role`], saying how many grants it added: a rerun with the same
+/// permissions adds none, so a setup script run twice reports no change.
+pub async fn add_role_counted(
+    pool: &PgPool,
+    machine_name: &str,
+    name: &str,
+    permissions: &[&str],
+) -> Result<RoleGrantsAdded> {
     let tenant = find_site(pool, machine_name).await?;
     let mut tx = pool.begin().await?;
-    let id = create_role_in(&mut tx, tenant.id, name, permissions).await?;
+    let added = create_role_counted_in(&mut tx, tenant.id, name, permissions).await?;
     tx.commit().await?;
     bump_tenant(CacheKind::Permissions, tenant.id);
-    Ok(id)
+    Ok(added)
+}
+
+/// One of a site's own roles and the permissions stored for it, as
+/// [`list_role_grants`] shows them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RoleGrants {
+    /// The role's name on the site.
+    pub role: String,
+    /// Its permissions, sorted by byte order.
+    pub permissions: Vec<String>,
+}
+
+/// The site `machine_name`'s own roles and the permissions stored for each,
+/// as [`add_role`] and the seeding wrote them and [`remove_permissions`]
+/// takes them: every role of the site, or only `role` (an error when the
+/// site has no role of that name). Roles and permissions are sorted by byte
+/// order, so the listing is the same on every database. A network role is
+/// never listed.
+pub async fn list_role_grants(
+    pool: &PgPool,
+    machine_name: &str,
+    role: Option<&str>,
+) -> Result<Vec<RoleGrants>> {
+    let tenant = find_site(pool, machine_name).await?;
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT r.local_name, p.permission FROM roles r \
+         LEFT JOIN role_permissions p ON p.role_id = r.id \
+         WHERE r.tenant_id = $1 AND r.local_name IS NOT NULL \
+           AND ($2::text IS NULL OR r.local_name = $2)",
+    )
+    .bind(tenant.id)
+    .bind(role)
+    .fetch_all(pool)
+    .await
+    .context("failed to list the site's role grants")?;
+    let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (name, permission) in rows {
+        let held = grouped.entry(name).or_default();
+        if let Some(permission) = permission {
+            held.push(permission);
+        }
+    }
+    if let Some(role) = role
+        && grouped.is_empty()
+    {
+        bail!("no role {role:?} on site {machine_name}");
+    }
+    Ok(grouped
+        .into_iter()
+        .map(|(role, mut permissions)| {
+            permissions.sort();
+            RoleGrants { role, permissions }
+        })
+        .collect())
+}
+
+/// Why `name` may not be deleted from a site, `None` when it may: every site
+/// has its [`SEEDED_ROLES`] and its [`IMPLICIT_ROLES`], which the rest of
+/// the kernel names.
+fn kept_role(name: &str) -> Option<&'static str> {
+    if SEEDED_ROLES.iter().any(|(seeded, _)| *seeded == name) {
+        Some("every site has it from its creation, and site creation and membership name it")
+    } else if is_implicit(name) {
+        Some("every site has it: it is what visitors and signed in accounts hold on the site")
+    } else {
+        None
+    }
+}
+
+/// Delete the site `machine_name`'s own role `name`, one the site added:
+/// its grants and every assignment of it on the site go with it. A seeded
+/// role ([`SEEDED_ROLES`]) or an implicit one ([`IMPLICIT_ROLES`]) is
+/// refused, naming why; take permissions from it with
+/// [`remove_permissions`] instead. Pages the edge cache keeps are purged, as
+/// for [`remove_permissions`].
+pub async fn delete_role(pool: &PgPool, machine_name: &str, name: &str) -> Result<()> {
+    if let Some(why) = kept_role(name) {
+        bail!(
+            "{name:?} cannot be deleted: {why}; take permissions from it with --permission instead"
+        );
+    }
+    let tenant = find_site(pool, machine_name).await?;
+    let role = role_on_site(pool, tenant.id, name)
+        .await?
+        .with_context(|| format!("no role {name:?} on site {machine_name}"))?;
+    // Its grants and assignments go by the foreign keys' cascade.
+    sqlx::query("DELETE FROM roles WHERE id = $1 AND tenant_id = $2")
+        .bind(role)
+        .bind(tenant.id)
+        .execute(pool)
+        .await
+        .context("failed to delete the role")?;
+    bump_tenant(CacheKind::Permissions, tenant.id);
+    crate::edge_cache::purge_everything();
+    Ok(())
 }
 
 /// Take `permissions` from the site `machine_name`'s own role `name`. Returns
