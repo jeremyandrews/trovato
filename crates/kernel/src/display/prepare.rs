@@ -53,7 +53,7 @@ pub fn item_url(item: &ItemData) -> String {
 
 /// The text of one stored text value (`"…"` or `{value: "…"}`), `None` for
 /// any other shape.
-fn stored_text(value: &Value) -> Option<String> {
+pub(crate) fn stored_text(value: &Value) -> Option<String> {
     let inner = value.get("value").unwrap_or(value);
     match inner {
         Value::String(s) => Some(s.clone()),
@@ -64,7 +64,7 @@ fn stored_text(value: &Value) -> Option<String> {
 }
 
 /// One stored long text value through its own text format.
-fn formatted(value: &Value) -> Option<String> {
+pub(crate) fn formatted(value: &Value) -> Option<String> {
     let inner = value.get("value").unwrap_or(value);
     let text = inner.as_str()?;
     let format = value
@@ -72,6 +72,16 @@ fn formatted(value: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .unwrap_or("plain_text");
     Some(FilterPipeline::for_format(format).process(text))
+}
+
+/// A stored caption through its text format; `None` when the stored text is
+/// blank (a lone newline would otherwise format to a visible `<br>`).
+pub(crate) fn caption(value: &Value) -> Option<String> {
+    let inner = value.get("value").unwrap_or(value);
+    if inner.as_str()?.trim().is_empty() {
+        return None;
+    }
+    formatted(value).filter(|html| !html.trim().is_empty())
 }
 
 /// A stored number.
@@ -121,7 +131,7 @@ fn trim_settings(settings: &Map<String, Value>) -> (usize, Unit, String) {
 
 /// The stored value of another field of the item a look reads (a summary,
 /// a range's end, a caption): only when the viewer may see that field.
-fn sibling<'a>(
+pub(crate) fn sibling<'a>(
     input: &'a DisplayInput<'_>,
     settings: &Map<String, Value>,
     key: &str,
@@ -572,4 +582,20 @@ pub fn is_file_field(definition: Option<&FieldDefinition>) -> bool {
 /// value itself.
 pub fn values_of(value: &Value) -> Vec<Value> {
     form_values(Some(value)).into_iter().cloned().collect()
+}
+
+#[cfg(test)]
+mod caption_tests {
+    use super::caption;
+    use serde_json::json;
+
+    #[test]
+    fn a_caption_of_only_whitespace_is_none_even_in_plain_text() {
+        assert_eq!(caption(&json!("\n")), None);
+        assert_eq!(
+            caption(&json!({ "value": " \n ", "format": "plain_text" })),
+            None
+        );
+        assert!(caption(&json!("Harbor")).is_some());
+    }
 }

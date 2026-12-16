@@ -803,6 +803,30 @@ fn prepare(
                 .collect(),
             fallback_alt: input.item.title.clone(),
         },
+        "media_figure" => {
+            let text = |key: &str| {
+                prepare::sibling(input, settings, key)
+                    .and_then(prepare::stored_text)
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+            };
+            let alt = text("alt_field");
+            Prepared::MediaFigure {
+                files: crate::content::file_refs::file_field_values(Some(value))
+                    .into_iter()
+                    .filter_map(|id| support.files.get(&id).cloned())
+                    .map(|mut file| {
+                        if let (Some(alt), Some(obj)) = (&alt, file.as_object_mut()) {
+                            obj.insert("alt".into(), Value::String(alt.clone()));
+                        }
+                        file
+                    })
+                    .collect(),
+                caption: prepare::sibling(input, settings, "caption_field")
+                    .and_then(prepare::caption),
+                credit: text("credit_field"),
+            }
+        }
         "record_reference_template" => {
             let configured = settings
                 .get("image_style")

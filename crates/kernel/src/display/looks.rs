@@ -237,6 +237,7 @@ pub const KERNEL_LOOK_FILES: &[(&str, &str)] = kernel_looks![
     "list_chips",
     "list_key",
     "list_label",
+    "media_figure",
     "media_player",
     "number",
     "number_compact",
@@ -804,6 +805,57 @@ fn file_link(node: &FieldNode) -> String {
     )
 }
 
+/// `media_figure`: an image as a `<figure>`, its `<figcaption>` holding the
+/// caption and the credit (none when it has neither); any other file as a
+/// link with its size. No label, and an image's alt text only in its `alt`.
+fn media_figure(node: &FieldNode) -> String {
+    let Prepared::MediaFigure {
+        files,
+        caption,
+        credit,
+    } = &node.values
+    else {
+        return String::new();
+    };
+    let figcaption = if caption.is_some() || credit.is_some() {
+        format!(
+            "<figcaption>{}{}</figcaption>",
+            caption
+                .as_ref()
+                .map_or_else(String::new, |c| format!("{c} ")),
+            credit.as_deref().map_or_else(String::new, |c| format!(
+                "<span class=\"media__credit\">{}</span>",
+                crate::i18n::data_html(c)
+            ))
+        )
+    } else {
+        String::new()
+    };
+    let items: Vec<String> = files
+        .iter()
+        .filter_map(|file| {
+            let html = file_html(file, "")?;
+            let is_image = file
+                .get("mime")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.starts_with("image/"));
+            Some(if is_image {
+                format!("<figure class=\"media\">{html}{figcaption}</figure>")
+            } else {
+                format!("<p>{html}</p>")
+            })
+        })
+        .collect();
+    if items.is_empty() {
+        return String::new();
+    }
+    format!(
+        "{}{}</div>",
+        open(node, " field--media"),
+        join_blocks(node, &items)
+    )
+}
+
 /// `blocks`: content blocks through the block renderer.
 fn blocks(node: &FieldNode) -> String {
     match &node.values {
@@ -905,6 +957,7 @@ pub fn draw_pure(node: &FieldNode) -> Option<String> {
         "contact_link" => contact_link(node),
         "plugin_kind" => plugin_kind(node),
         "file_link" => file_link(node),
+        "media_figure" => media_figure(node),
         "blocks" => blocks(node),
         "page_builder" => page_builder(node),
         "reference_label" => reference_label(node),

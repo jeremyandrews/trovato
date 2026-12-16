@@ -506,7 +506,19 @@ trovato site role add jibnotes editor --permission "edit any content"
 trovato site member add jibnotes carol --role editor
 trovato site member add jibnotes dave@example.com --role author --role moderator
 trovato site member list jibnotes
+trovato site role list jibnotes
+trovato site role remove jibnotes editor --permission "edit any content"
+trovato site role remove jibnotes editor
 ```
+
+`role add` and `role remove --permission` print how many grants they changed
+(`grants added: <n>`, `grants removed: <n>`), so a setup script run a second
+time reports 0. `role list` shows each role of the site with the permissions
+it holds, one grant a line (`--json` for a script). `role remove` without a
+permission deletes a role the site added; the roles every site has (`owner`,
+`author`, `moderator`, `anonymous user`, `authenticated user`) are never
+deleted, only narrowed. `trovato site item list jibnotes` lists the site's
+items a page at a time ([CLI reference](../cli-reference.md)).
 
 A role held on one site grants nothing on another, and a site's own role is
 invisible to every other site. No site role ever holds a network only

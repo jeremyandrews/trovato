@@ -379,6 +379,11 @@ enum SiteAction {
         #[command(subcommand)]
         action: SiteRoleAction,
     },
+    /// A site's items.
+    Item {
+        #[command(subcommand)]
+        action: SiteItemAction,
+    },
     /// A site's domains.
     Domain {
         #[command(subcommand)]
@@ -503,6 +508,57 @@ enum SiteRoleAction {
         /// A permission the role holds on the site; repeat for more.
         #[arg(long = "permission")]
         permissions: Vec<String>,
+    },
+    /// List the site's own roles and the permissions each holds, one grant
+    /// a line (`role<TAB>permission`; a role holding nothing is its name
+    /// alone), sorted.
+    List {
+        /// The site's machine name.
+        machine_name: String,
+        /// Only this role.
+        role: Option<String>,
+        /// Print a JSON array of `{"role", "permissions"}` instead.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take permissions from one of the site's roles, printing how many it
+    /// held; with no `--permission`, delete a role the site added. The roles
+    /// every site has (`owner`, `author`, `moderator`, `anonymous user`,
+    /// `authenticated user`) are never deleted.
+    Remove {
+        /// The site's machine name.
+        machine_name: String,
+        /// The role's name on the site.
+        role: String,
+        /// A permission to take from the role; repeat for more.
+        #[arg(long = "permission")]
+        permissions: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SiteItemAction {
+    /// List the site's items, read only: id, type, status, title, alias and
+    /// when each changed, by id, one page at a time. A full page ends with
+    /// the `--after` that reads the next one, on stderr.
+    List {
+        /// The site's machine name.
+        machine_name: String,
+        /// Start after this item id: the last id of the page before.
+        #[arg(long)]
+        after: Option<uuid::Uuid>,
+        /// Items on the page, 1 to 1000.
+        #[arg(long, default_value_t = services::site_items::DEFAULT_LIMIT)]
+        limit: i64,
+        /// Only items of this content type.
+        #[arg(long = "type")]
+        item_type: Option<String>,
+        /// Only items of this status: `published` (1) or `unpublished` (0).
+        #[arg(long)]
+        status: Option<String>,
+        /// Print a JSON array of items instead.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1069,12 +1125,15 @@ async fn main() -> Result<()> {
     if let Some(Commands::Doc { action }) = &cli.command {
         std::process::exit(run_doc_command(action));
     }
-    // `trovato stage` prints reviews and outcomes (`--json` among them) on
-    // stdout for a script to read, so its log lines go to stderr. Every
-    // other command logs where it always has.
+    // Keep diagnostics out of machine-readable command output.
     let log_to_stderr = matches!(
         cli.command,
-        Some(Commands::Stage { .. } | Commands::Export { .. } | Commands::Ai { .. })
+        Some(
+            Commands::Stage { .. }
+                | Commands::Export { .. }
+                | Commands::Ai { .. }
+                | Commands::Site { .. }
+        )
     );
     let log_receiver = init_tracing(log_to_stderr)?;
 
@@ -1337,6 +1396,11 @@ async fn prepare_schema_for_cli(pool: &sqlx::PgPool, config: &Config) -> Result<
             .await
             .context("failed to run migrations");
     }
+    check_schema_for_cli(config).await
+}
+
+/// Read-only commands must never apply pending migrations.
+async fn check_schema_for_cli(config: &Config) -> Result<()> {
     let report = migrate::read_report(
         &config.database_url,
         db::migrator(),
@@ -1358,7 +1422,7 @@ async fn prepare_schema_for_cli(pool: &sqlx::PgPool, config: &Config) -> Result<
             .map(|(v, d)| format!("{v} {d}"))
             .collect();
         anyhow::bail!(
-            "the database schema is behind this binary (MIGRATE_ON_START=false): \
+            "the database schema is behind this binary: \
              run `trovato migrate` first. Pending kernel migrations:\n  {}",
             pending.join("\n  ")
         );
@@ -2670,20 +2734,26 @@ async fn site_limits(
     Ok(())
 }
 
-/// `trovato site`: `create` calls into `services::tenant_service`, the rest
-/// into `services::site_roles`, the same paths the admin screens a later
-/// part adds call through.
+/// Keep stored control characters out of tab-separated terminal output.
+fn plain_field(value: &str) -> String {
+    value.replace(char::is_control, " ")
+}
+
+/// Run a hosted site command using the same services as the admin screens.
 async fn run_site_command(action: SiteAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let pool = db::create_pool(&config)
         .await
         .context("failed to create database pool")?;
-    prepare_schema_for_cli(&pool, &config).await?;
-    // A role grant validates `use <format>` against the sites' own formats,
-    // which this process has not loaded.
-    content::text_format::reload(&pool)
-        .await
-        .context("failed to load the text formats")?;
+    match &action {
+        SiteAction::Item {
+            action: SiteItemAction::List { .. },
+        }
+        | SiteAction::Role {
+            action: SiteRoleAction::List { .. },
+        } => check_schema_for_cli(&config).await?,
+        _ => prepare_schema_for_cli(&pool, &config).await?,
+    }
 
     match action {
         SiteAction::Create {
@@ -2764,12 +2834,128 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 },
         } => {
             let permissions: Vec<&str> = permissions.iter().map(String::as_str).collect();
-            services::site_roles::add_role(&pool, &machine_name, &role, &permissions).await?;
+            // Only a new grant needs to validate site-owned text formats.
+            content::text_format::reload(&pool)
+                .await
+                .context("failed to load the text formats")?;
+            let added =
+                services::site_roles::add_role_counted(&pool, &machine_name, &role, &permissions)
+                    .await?;
             println!("Role {role:?} on {machine_name} holds what it held and {permissions:?}.");
+            println!("grants added: {}", added.added);
             println!(
                 "{}",
                 bump_from_cli(&config, &[CacheKind::Permissions]).await
             );
+        }
+        SiteAction::Role {
+            action:
+                SiteRoleAction::List {
+                    machine_name,
+                    role,
+                    json,
+                },
+        } => {
+            let roles =
+                services::site_roles::list_role_grants(&pool, &machine_name, role.as_deref())
+                    .await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&roles).context("failed to write the roles")?
+                );
+            } else {
+                for role in roles {
+                    let name = plain_field(&role.role);
+                    if role.permissions.is_empty() {
+                        println!("{name}");
+                    }
+                    for permission in &role.permissions {
+                        println!("{name}\t{}", plain_field(permission));
+                    }
+                }
+            }
+        }
+        SiteAction::Role {
+            action:
+                SiteRoleAction::Remove {
+                    machine_name,
+                    role,
+                    permissions,
+                },
+        } => {
+            if permissions.is_empty() {
+                services::site_roles::delete_role(&pool, &machine_name, &role).await?;
+                println!("Role {role:?} has been deleted from {machine_name}.");
+            } else {
+                let permissions: Vec<&str> = permissions.iter().map(String::as_str).collect();
+                let removed = services::site_roles::remove_permissions(
+                    &pool,
+                    &machine_name,
+                    &role,
+                    &permissions,
+                )
+                .await?;
+                println!("Role {role:?} on {machine_name} no longer holds {permissions:?}.");
+                println!("grants removed: {removed}");
+                if removed == 0 {
+                    return Ok(());
+                }
+            }
+            println!(
+                "{}",
+                bump_from_cli(&config, &[CacheKind::Permissions]).await
+            );
+            purge_edge_from_cli(&config).await?;
+        }
+        SiteAction::Item {
+            action:
+                SiteItemAction::List {
+                    machine_name,
+                    after,
+                    limit,
+                    item_type,
+                    status,
+                    json,
+                },
+        } => {
+            let filter = services::site_items::ItemFilter {
+                item_type,
+                status: status
+                    .as_deref()
+                    .map(services::site_items::parse_status)
+                    .transpose()?,
+                after,
+                limit: Some(limit),
+            };
+            let items = services::site_items::list_items(&pool, &machine_name, &filter).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&items).context("failed to write the items")?
+                );
+            } else {
+                for item in &items {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}\t{}",
+                        item.id,
+                        plain_field(&item.item_type),
+                        if item.status == 1 {
+                            "published"
+                        } else {
+                            "unpublished"
+                        },
+                        plain_field(&item.title),
+                        plain_field(item.alias.as_deref().unwrap_or("-")),
+                        item.changed
+                    );
+                }
+            }
+            if i64::try_from(items.len()).is_ok_and(|n| n == limit)
+                && let Some(last) = items.last()
+            {
+                eprintln!("More may follow: --after {}", last.id);
+            }
         }
         SiteAction::Domain {
             action:
@@ -4027,9 +4213,6 @@ async fn clear_caches(config: &Config, kinds: &[CacheKind]) -> Result<()> {
     cache::clear_everywhere(&client, kinds).await
 }
 
-/// [`clear_caches`] after a command's write, saying what happened in a line
-/// fit for the terminal: the write has happened either way, so a Redis that
-/// cannot be reached is reported rather than turned into a failure.
 /// Send the edge cache purge a change queued in this process now: the
 /// command ends before a server's drain would run, and the queue is this
 /// process's own. A change to which plugins a site runs queues a purge of
@@ -4049,6 +4232,9 @@ async fn purge_edge_from_cli(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// [`clear_caches`] after a command's write, saying what happened in a line
+/// fit for the terminal: the write has happened either way, so a Redis that
+/// cannot be reached is reported rather than turned into a failure.
 async fn bump_from_cli(config: &Config, kinds: &[CacheKind]) -> String {
     match clear_caches(config, kinds).await {
         Ok(()) => {
