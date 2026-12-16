@@ -133,21 +133,21 @@ WITH g AS (SELECT DISTINCT item_group_id FROM item WHERE id = ANY($1)), \
 m AS (SELECT i.id, i.item_group_id, i.stage_id, i.changed, i.title, i.created, \
       i.current_revision_id FROM item i JOIN g ON g.item_group_id = i.item_group_id), \
 t AS ( \
-  SELECT 'revision' AS kind, p.stage_id::text AS stage, p.item_id, p.revision_id, \
+  SELECT 'revision' AS kind, p.stage_id AS stage, p.item_id, p.revision_id, \
          p.base_revision_id, p.staged_at AS at, r.title AS staged_title \
   FROM stage_item_revision p JOIN m ON m.id = p.item_id \
   JOIN item_revision r ON r.id = p.revision_id \
   UNION ALL \
-  SELECT 'deletion', sd.stage_id::text, m.id, NULL, NULL, sd.deleted_at, m.title \
+  SELECT 'deletion', sd.stage_id, m.id, NULL, NULL, sd.deleted_at, m.title \
   FROM stage_deletion sd JOIN m ON sd.entity_type = 'item' AND sd.entity_id = m.id::text \
   UNION ALL \
-  SELECT 'item', m.stage_id::text, m.id, NULL, NULL, m.created, m.title \
+  SELECT 'item', m.stage_id, m.id, NULL, NULL, m.created, m.title \
   FROM m WHERE m.stage_id <> $2) \
 SELECT t.kind, t.stage, ct.label AS stage_label, t.item_id, m.item_group_id, \
        m.stage_id AS item_stage, t.revision_id, t.base_revision_id, t.at, t.staged_title, \
        m.title AS live_title, m.changed AS live_changed, m.current_revision_id, u.name AS live_by \
 FROM t JOIN m ON m.id = t.item_id \
-LEFT JOIN category_tag ct ON ct.id::text = t.stage AND ct.category_id = 'stages' \
+LEFT JOIN category_tag ct ON ct.id = t.stage AND ct.category_id = 'stages' \
 LEFT JOIN item_revision cr ON cr.id = m.current_revision_id \
 LEFT JOIN users u ON u.id = cr.author_id \
 ORDER BY t.stage, t.item_id, t.kind";
@@ -179,26 +179,21 @@ impl StageService {
             .context("failed to read where the items are staged")?;
         let rows: Vec<Row_> = rows
             .iter()
-            .filter_map(|r| {
-                // A deletion record of a stage id that is not a UUID names
-                // no stage a publish reads.
-                let stage: String = r.get("stage");
-                Some(Row_ {
-                    kind: r.get("kind"),
-                    stage: Uuid::parse_str(&stage).ok()?,
-                    stage_label: r.get("stage_label"),
-                    item_id: r.get("item_id"),
-                    group: r.get("item_group_id"),
-                    item_stage: r.get("item_stage"),
-                    revision: r.get("revision_id"),
-                    base: r.get("base_revision_id"),
-                    at: r.get("at"),
-                    staged_title: r.get("staged_title"),
-                    live_title: r.get("live_title"),
-                    live_changed: r.get("live_changed"),
-                    current_revision: r.get("current_revision_id"),
-                    live_by: r.get("live_by"),
-                })
+            .map(|r| Row_ {
+                kind: r.get("kind"),
+                stage: r.get("stage"),
+                stage_label: r.get("stage_label"),
+                item_id: r.get("item_id"),
+                group: r.get("item_group_id"),
+                item_stage: r.get("item_stage"),
+                revision: r.get("revision_id"),
+                base: r.get("base_revision_id"),
+                at: r.get("at"),
+                staged_title: r.get("staged_title"),
+                live_title: r.get("live_title"),
+                live_changed: r.get("live_changed"),
+                current_revision: r.get("current_revision_id"),
+                live_by: r.get("live_by"),
             })
             .collect();
         Ok(status_of(
@@ -210,10 +205,17 @@ impl StageService {
     }
 
     /// How many changes `stage_id` holds and how many need a decision, as
-    /// its review page counts them (every conflict skipped). Zero for Live.
-    pub async fn stage_counts(&self, stage_id: Uuid, viewer: &UserContext) -> Result<StageCounts> {
+    /// its review page counts them (every conflict skipped). `None` when
+    /// there is no review to open: Live, a stage that does not exist, or a
+    /// review refused here (on a site's own host), so a caller never offers
+    /// a review that would be refused as an empty one.
+    pub async fn stage_counts(
+        &self,
+        stage_id: Uuid,
+        viewer: &UserContext,
+    ) -> Result<Option<StageCounts>> {
         if stage_id == LIVE_STAGE_ID {
-            return Ok(StageCounts::default());
+            return Ok(None);
         }
         let review = match self
             .review(stage_id, viewer, &resolution_from(&[], false))
@@ -226,15 +228,15 @@ impl StageService {
                     Some(StageRequestError::NotFound(_) | StageRequestError::Refused(_))
                 ) =>
             {
-                return Ok(StageCounts::default());
+                return Ok(None);
             }
             Err(e) => return Err(e),
         };
         let groups = review.groups();
-        Ok(StageCounts {
+        Ok(Some(StageCounts {
             changes: groups.iter().map(|g| g.entries.len()).sum(),
             decisions: review.summary(&groups).conflicts,
-        })
+        }))
     }
 }
 

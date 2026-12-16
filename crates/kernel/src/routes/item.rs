@@ -868,6 +868,15 @@ async fn view_item(
     if let Some(Extension(crate::middleware::RequestedPath(ref requested_path))) = requested {
         context.insert("requested_path", requested_path);
     }
+    // A link naming its stage (`?stage=`) shows that stage, whatever the
+    // session works in: the preview banner says the stage this page shows
+    // (Live: none), not the session's.
+    if query.stage.is_some() {
+        context.insert(
+            super::stage_ui::PAGE_STAGE_KEY,
+            &stage.unwrap_or(LIVE_STAGE_ID).to_string(),
+        );
+    }
 
     // The canonical address, and every language this item can be read in with
     // its address there, computed before `inject_site_context_for` so that the
@@ -1710,6 +1719,7 @@ async fn create_item(
     // A browser's form lands on the new item with the message; an API
     // client gets the item as JSON, as it always has.
     if request.posted.is_some() {
+        super::stage_ui::flash_saved_in_stage(&state, &session, item.stage_id).await;
         return Ok(saved_landing(
             &state,
             &session,
@@ -2109,7 +2119,7 @@ async fn update_item(
             if request.posted.is_some()
                 && let Some(content_type) = state.content_types().get(&item.item_type)
             {
-                super::stage_ui::flash_saved_in_stage(&state, &session, stage).await;
+                super::stage_ui::flash_saved_in_stage(&state, &session, item.stage_id).await;
                 return Ok(saved_landing(
                     &state,
                     &session,

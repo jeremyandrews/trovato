@@ -1069,6 +1069,7 @@ async fn add_content_submit(
                 .arg("title", item.title.clone())
                 .link(format!("/admin/content/{}/edit", item.id), "Edit {title}");
             flash::set(&session, flash::Level::Status, msg).await;
+            super::stage_ui::flash_saved_in_stage(&state, &session, item.stage_id).await;
 
             // On the new item, as Drupal lands an editor on the post they made.
             Redirect::to(&super::helpers::item_path(&state, item.id).await).into_response()
@@ -1417,7 +1418,7 @@ async fn edit_content_submit(
                 .arg("title", updated.title.clone())
                 .link(format!("/admin/content/{item_id}/edit"), "Edit {title}");
             flash::set(&session, flash::Level::Status, msg).await;
-            super::stage_ui::flash_saved_in_stage(&state, &session, stage).await;
+            super::stage_ui::flash_saved_in_stage(&state, &session, updated.stage_id).await;
 
             // On the item, as Drupal lands an editor on the post they saved.
             Redirect::to(&super::helpers::item_path(&state, item_id).await).into_response()

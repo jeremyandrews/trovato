@@ -674,13 +674,18 @@ there decides anything: the review page of section 12 does.
   plain form posting to `POST /admin/stage/select`, which checks the form's
   CSRF token and `use stages`, then stores the stage as the JSON
   `/admin/stage/switch` does (one shared function) and redirects to the page
-  it was posted from (a path on the site, else `/admin`). A publisher in a
-  stage also gets the review link with `StageService::stage_counts`: the
-  entries of the review's groups and the decisions its summary counts. One
-  statement per admin page for the stage list; the counts only in a stage.
+  it was posted from, its query included (a path on the site, else
+  `/admin`). Themed plugin admin pages carry it too. A publisher in a stage
+  also gets the review link with `StageService::stage_counts`: the entries
+  of the review's groups and the decisions its summary counts, and no link
+  where the review would be refused (a site's own host). One statement per
+  admin page for the stage list; the counts only in a stage, where they cost
+  a review of the stage on every admin page.
 - **Banner.** `inject_site_context_for` adds `stage_preview`
-  (`stage_ui::preview_banner`) for a signed in holder of `use stages` whose
-  session works in a stage that exists. `base.html` renders it right after
+  (`stage_ui::preview_banner`) for a signed in holder of `use stages` when
+  the page shows a stage that exists: the stage an item link names
+  (`?stage=`, passed as `stage_ui::PAGE_STAGE_KEY`), else the session's.
+  `base.html` renders it right after
   `<body>`, outside every block, so a theme that overrides `page.html` or a
   block keeps it. On Live it costs nothing: no stage in the session, no
   statement.
@@ -699,7 +704,8 @@ there decides anything: the review page of section 12 does.
   `elements/stage-notices.html`: in a stage, Live changed after the stage's
   change (who and when) and the other stages that change the item; on Live,
   the stages that change it. A save placed in a stage adds "Saved in Spring
-  campaign. Not on Live until the stage is published."
+  campaign. Not on Live until the stage is published.", naming the stage
+  the saved or created item is stored in, whatever the session works in.
 - **Content list.** A Stage column and a *Changed in stage* filter
   (`changed_in`, the items a stage creates, revises or deletes) for a holder
   of `use stages`, with *Needs a decision* on a row with a conflict: one

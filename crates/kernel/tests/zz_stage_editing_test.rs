@@ -349,6 +349,19 @@ async fn record_deletion(pool: &PgPool, stage: Uuid, item: Uuid, author: Uuid, a
     .execute(pool)
     .await
     .expect("record the deletion");
+    // Removed before its author, whom it references, whatever order the
+    // stage and the author were made in.
+    let cleanup_pool = pool.clone();
+    common::defer_cleanup(move || async move {
+        sqlx::query(
+            "DELETE FROM stage_deletion WHERE stage_id = $1 AND entity_type = 'item' AND entity_id = $2",
+        )
+        .bind(stage)
+        .bind(item.to_string())
+        .execute(&cleanup_pool)
+        .await
+        .ok();
+    });
 }
 
 /// A stage, removed with everything recorded on it when the test ends.
@@ -806,6 +819,9 @@ fn a_stage_the_viewer_may_not_use_is_never_named() {
 fn a_save_in_a_stage_says_it_is_not_on_live_until_published() {
     run_test(async {
         let app = shared_app().await;
+        // Signed in first, so removed last: the stage's rows name this
+        // editor until the stage's own cleanup removes them.
+        let cookies = admin_session(app).await;
         let spring = create_stage(&app.db, "b431sv").await;
         let (author, _) = create_user(&app.db, "b431sv").await;
         let now = chrono::Utc::now().timestamp();
@@ -818,7 +834,6 @@ fn a_save_in_a_stage_says_it_is_not_on_live_until_published() {
             now - 1000,
         )
         .await;
-        let cookies = admin_session(app).await;
         switch_stage(app, &cookies, spring.id).await;
 
         let path = format!("/admin/content/{item}/edit");
@@ -1252,5 +1267,247 @@ fn the_item_status_and_the_review_report_the_same_conflicts() {
         let revision = status.of(calm).iter().find(|e| e.stage_id == a.id).unwrap();
         assert_eq!(revision.key, format!("revision:{calm}"));
         assert_eq!(revision.group_kind, "items");
+    });
+}
+
+// =============================================================================
+// The stage a page or a save is really in
+// =============================================================================
+
+/// A link naming its stage shows that stage, whatever the session works
+/// in, and the banner says the stage the page shows: a Live session
+/// following a stage's link is told, a session in one stage following
+/// another's link is told the other's name and offered its review, and a
+/// link naming Live shows no banner.
+#[test]
+fn a_link_naming_its_stage_gets_that_stages_banner() {
+    run_test(async {
+        let app = shared_app().await;
+        let spring = create_stage(&app.db, "b431lks").await;
+        let autumn = create_stage(&app.db, "b431lka").await;
+        let (author, _) = create_user(&app.db, "b431lk").await;
+        let now = chrono::Utc::now().timestamp();
+        let item = insert_item(
+            &app.db,
+            LIVE_STAGE_ID,
+            author,
+            "B431 linked page",
+            "Words",
+            now - 100,
+        )
+        .await;
+        let banner = |label: &str| format!("You are previewing {label}. Visitors see Live.");
+        let cookies = admin_session(app).await;
+
+        let page = get_ok(app, &cookies, &format!("/item/{item}?stage={}", spring.id)).await;
+        assert!(page.contains(&banner(&spring.label)), "{page}");
+
+        switch_stage(app, &cookies, spring.id).await;
+        let page = get_ok(app, &cookies, &format!("/item/{item}?stage={}", autumn.id)).await;
+        assert!(page.contains(&banner(&autumn.label)), "{page}");
+        assert!(!page.contains(&banner(&spring.label)), "{page}");
+        assert!(
+            page.contains(&format!("href=\"/admin/content/stages/{}\"", autumn.id)),
+            "{page}"
+        );
+
+        let page = get_ok(
+            app,
+            &cookies,
+            &format!("/item/{item}?stage={LIVE_STAGE_ID}"),
+        )
+        .await;
+        assert!(!page.contains("You are previewing"), "{page}");
+    });
+}
+
+/// The save message names the stage the save went to: an item that lives
+/// in another stage saves there, so a save of it from a session in Spring
+/// names the item's own stage, never Spring.
+#[test]
+fn a_save_of_another_stages_item_names_that_stage() {
+    run_test(async {
+        let app = shared_app().await;
+        // Signed in first, so removed last: the stage's rows name this
+        // editor until the stage's own cleanup removes them.
+        let cookies = admin_session(app).await;
+        let spring = create_stage(&app.db, "b431ows").await;
+        let autumn = create_stage(&app.db, "b431owa").await;
+        let (author, _) = create_user(&app.db, "b431ow").await;
+        let now = chrono::Utc::now().timestamp();
+        let item = insert_item(
+            &app.db,
+            autumn.id,
+            author,
+            "B431 autumn's own",
+            "Original",
+            now - 1000,
+        )
+        .await;
+        switch_stage(app, &cookies, spring.id).await;
+
+        let path = format!("/admin/content/{item}/edit");
+        let (_, cookies, form) = get(app, &cookies, &path).await;
+        let mut fields = hidden_fields(&form, "item_edit_page");
+        fields.push(("title".to_string(), "B431 autumn's own, edited".to_string()));
+        fields.push(("url_alias".to_string(), String::new()));
+        fields.push(("op".to_string(), "Save".to_string()));
+        let response = post_form(app, &cookies, &path, &fields).await;
+        assert!(
+            response.status().is_redirection(),
+            "the save goes through: {}",
+            response.status()
+        );
+        let stored: Uuid = sqlx::query_scalar("SELECT stage_id FROM item WHERE id = $1")
+            .bind(item)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(stored, autumn.id, "the item stays in its own stage");
+        let cookies = cookies_after(&cookies, &response);
+        let landed = get_ok(app, &cookies, "/admin/people").await;
+        assert!(
+            landed.contains(&format!("Saved in {}.", autumn.label)),
+            "{landed}"
+        );
+        assert!(
+            !landed.contains(&format!("Saved in {}.", spring.label)),
+            "{landed}"
+        );
+    });
+}
+
+/// The `<form>` whose action is `action`, as rendered.
+fn form_with_action<'a>(html: &'a str, action: &str) -> &'a str {
+    let needle = format!("action=\"{action}\"");
+    let at = html
+        .find(&needle)
+        .unwrap_or_else(|| panic!("no form posts to {action}: {html}"));
+    let start = html[..at].rfind("<form").expect("the form's start");
+    let end = html[at..].find("</form>").map_or(html.len(), |e| e + at);
+    &html[start..end]
+}
+
+/// Creating an item in a stage says so as a save does: the new item is in
+/// the stage and not on Live until the stage is published.
+#[test]
+fn creating_an_item_in_a_stage_says_it_is_not_on_live() {
+    run_test(async {
+        let app = shared_app().await;
+        let spring = create_stage(&app.db, "b431cr").await;
+        let cookies = admin_session(app).await;
+        let title = format!(
+            "B431 created {}",
+            &Uuid::now_v7().simple().to_string()[20..]
+        );
+
+        let (_, cookies, page) = get(app, &cookies, "/item/add/page").await;
+        let form = form_with_action(&page, "/item/add/page");
+        let mut fields: Vec<(String, String)> = inputs(form)
+            .into_iter()
+            .filter(|tag| attr(tag, "type") == Some("hidden"))
+            .filter_map(|tag| {
+                Some((
+                    attr(tag, "name")?.to_string(),
+                    attr(tag, "value").unwrap_or_default().to_string(),
+                ))
+            })
+            .collect();
+        fields.push(("title".to_string(), title.clone()));
+        fields.push(("_stage".to_string(), spring.id.to_string()));
+        let response = post_form(app, &cookies, "/item/add/page", &fields).await;
+        assert!(
+            response.status().is_redirection(),
+            "the create goes through: {}",
+            response.status()
+        );
+        let (created, stored): (Uuid, Uuid) =
+            sqlx::query_as("SELECT id, stage_id FROM item WHERE title = $1")
+                .bind(&title)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        let cleanup_pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM url_alias WHERE source = '/item/' || $1::text",
+                "DELETE FROM item WHERE id = $1",
+                "DELETE FROM item_revision WHERE item_id = $1",
+            ] {
+                sqlx::query(sql)
+                    .bind(created)
+                    .execute(&cleanup_pool)
+                    .await
+                    .ok();
+            }
+        });
+        assert_eq!(stored, spring.id, "the item is created in the stage");
+        let cookies = cookies_after(&cookies, &response);
+        let landed = get_ok(app, &cookies, "/admin/people").await;
+        assert!(
+            landed.contains(&format!(
+                "Saved in {}. Not on Live until the stage is published.",
+                spring.label
+            )),
+            "{landed}"
+        );
+    });
+}
+
+/// The switch lands back on the very page it was posted from, its filters,
+/// sort and page included.
+#[test]
+fn switching_keeps_the_lists_filters_sort_and_page() {
+    run_test(async {
+        let app = shared_app().await;
+        let stage = create_stage(&app.db, "b431kq").await;
+        let cookies = admin_session(app).await;
+        let listed = "/admin/content?q=b431kq&sort=title&order=asc&page=2";
+
+        let page = get_ok(app, &cookies, listed).await;
+        let mut fields = hidden_fields(&page, SWITCH_FORM);
+        fields.push(("stage_id".to_string(), stage.id.to_string()));
+        let response = post_form(app, &cookies, SWITCH_ACTION, &fields).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&response), listed);
+    });
+}
+
+/// A stage's counts are offered only where its review would open: on a
+/// site's own host the review is refused, so there are no counts to show
+/// as an empty review; on the network host there are.
+#[test]
+fn a_refused_review_has_no_counts() {
+    run_test(async {
+        use trovato_kernel::tap::UserContext;
+        use trovato_kernel::tenant_scope::{Scope, scope};
+        let app = shared_app().await;
+        let stage = create_stage(&app.db, "b431rc").await;
+        let viewer = UserContext::administrator(Uuid::nil(), Vec::new());
+
+        let here = app
+            .stage()
+            .stage_counts(stage.id, &viewer)
+            .await
+            .expect("counts");
+        assert!(here.is_some(), "the network host reviews the stage");
+
+        let on_site = scope(
+            Scope {
+                tenant: Uuid::now_v7(),
+                network_host: false,
+            },
+            app.stage().stage_counts(stage.id, &viewer),
+        )
+        .await
+        .expect("counts");
+        assert_eq!(on_site, None, "a refused review is no empty review");
+
+        let live = app
+            .stage()
+            .stage_counts(LIVE_STAGE_ID, &viewer)
+            .await
+            .expect("counts");
+        assert_eq!(live, None);
     });
 }

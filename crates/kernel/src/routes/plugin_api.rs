@@ -2098,7 +2098,16 @@ async fn themed_response(
     // to decide the same thing.
     let shell = if crate::theme::ThemeEngine::is_admin_path(path) {
         crate::routes::helpers::add_site_problems_banner(state, &viewer, &mut context);
-        Some(crate::routes::admin_nav::insert_context(state, &viewer, path, &mut context).await)
+        let shell =
+            crate::routes::admin_nav::insert_context(state, &viewer, path, &mut context).await;
+        // Where this viewer works, and the switcher, as on every kernel
+        // admin page (`render_admin_template`).
+        if let Some(indicator) =
+            crate::routes::stage_ui::admin_indicator(state, &viewer, session, path, &shell).await
+        {
+            context.insert("admin_stage", &indicator);
+        }
+        Some(shell)
     } else {
         None
     };

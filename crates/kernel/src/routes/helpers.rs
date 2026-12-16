@@ -490,9 +490,18 @@ pub async fn inject_site_context_for(
     // works in a stage, so a Live page pays nothing for it. Rendered by
     // base.html, the wrapper every front end page shares, in every theme
     // that keeps it.
+    // A page that shows a stage of its own choosing (an item link naming
+    // its stage) says so in `stage_ui::PAGE_STAGE_KEY`; an admin page has
+    // the stage indicator instead.
+    let page_stage = context
+        .get(super::stage_ui::PAGE_STAGE_KEY)
+        .and_then(|v| v.as_str())
+        .map(|s| s.parse::<Uuid>().ok());
     if viewer.authenticated
+        && !crate::theme::ThemeEngine::is_admin_path(&requested_path)
         && let Some(banner) =
-            super::stage_ui::preview_banner(state, viewer, session, &requested_path).await
+            super::stage_ui::preview_banner(state, viewer, session, &requested_path, page_stage)
+                .await
     {
         context.insert("stage_preview", &banner);
     }

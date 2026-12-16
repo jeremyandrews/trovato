@@ -190,6 +190,39 @@ fn a_plugin_admin_page_carries_the_site_problems_banner_for_an_administrator() {
     });
 }
 
+/// A plugin's admin page tells a holder of `use stages` where they work and
+/// carries the switch form, as every kernel admin page does (B431).
+#[test]
+fn a_plugin_admin_page_carries_the_stage_indicator() {
+    common::run_test(async {
+        let app = app();
+        let (id, cookies) = common::user_holding(
+            app,
+            "b431plugin",
+            &["access administration pages", PERM_WRITE, "use stages"],
+        )
+        .await;
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .ok();
+        });
+        let (status, html) = get(app, &cookies, DASHBOARD_PATH).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains("Editing Live"), "{html}");
+        let form = common::form_in(&html, "stage_switch_form")
+            .unwrap_or_else(|| panic!("the switch form must be on the page: {html}"));
+        assert!(form.contains("action=\"/admin/stage/select\""), "{form}");
+        assert!(
+            form.contains(&format!("value=\"{DASHBOARD_PATH}\"")),
+            "the switch returns to the plugin's page: {form}"
+        );
+    });
+}
+
 #[test]
 fn a_viewer_without_the_permission_does_not_see_the_plugin_link() {
     common::run_test(async {

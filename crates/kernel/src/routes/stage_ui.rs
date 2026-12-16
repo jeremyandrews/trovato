@@ -24,6 +24,34 @@ pub const SWITCH_ACTION: &str = "/admin/stage/select";
 /// the stage switch, so its id never meets another form's `destination`.
 pub const RETURN_FIELD: &str = "stage_return";
 
+tokio::task_local! {
+    /// The address of the GET request being handled, path and query: the
+    /// page a stage switch returns to, with its filters, sort and page.
+    /// Set for every request by [`crate::middleware::scope_theme`].
+    static REQUEST_TARGET: Option<String>;
+}
+
+/// Run `f`, a request, with `target` (its path and query, when it is a GET)
+/// where the stage switch form finds the page to return to.
+pub async fn scope_request<F: std::future::Future>(target: Option<String>, f: F) -> F::Output {
+    REQUEST_TARGET.scope(target, f).await
+}
+
+/// The path and query of the GET request being handled; `None` outside a
+/// request or for any other method, whose address may not answer a GET.
+fn request_target() -> Option<String> {
+    REQUEST_TARGET
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+        .filter(|t| t.starts_with('/') && !t.starts_with("//"))
+}
+
+/// The page context key a route sets when its page shows a stage it chose
+/// itself rather than the session's (an item link naming `?stage=`): the
+/// stage's id, Live's for Live.
+pub const PAGE_STAGE_KEY: &str = "page_stage";
+
 /// The id of the stage indicator's switch form.
 pub const SWITCH_FORM_ID: &str = "stage_switch_form";
 
@@ -57,8 +85,6 @@ pub struct ReviewLink {
 pub struct StageIndicator {
     /// The stage the session works in; `None` on Live.
     pub current: Option<StageOption>,
-    /// Every stage, Live first, as the switcher's select offers them.
-    pub stages: Vec<StageOption>,
     /// The switch form, drawn by the form renderer: the select, the page
     /// to return to and Switch.
     pub form: String,
@@ -139,31 +165,33 @@ pub async fn admin_indicator(
         .iter()
         .find(|o| o.selected && o.id != LIVE_STAGE_ID)
         .cloned();
+    // The link only when the review would open: never a refused or failed
+    // review offered as an empty one.
     let review = match &current {
         Some(stage) if viewer.can(PUBLISH_STAGES) => {
-            let counts = state
-                .stage()
-                .stage_counts(stage.id, viewer)
-                .await
-                .unwrap_or_else(|e| {
+            match state.stage().stage_counts(stage.id, viewer).await {
+                Ok(counts) => counts.map(|counts| ReviewLink {
+                    href: review_href(stage.id),
+                    changes: counts.changes,
+                    decisions: counts.decisions,
+                }),
+                Err(e) => {
                     tracing::warn!(error = %e, "could not count the stage's changes");
-                    crate::stage::StageCounts::default()
-                });
-            Some(ReviewLink {
-                href: review_href(stage.id),
-                changes: counts.changes,
-                decisions: counts.decisions,
-            })
+                    None
+                }
+            }
         }
         _ => None,
     };
-    let destination = if path.is_empty() { "/admin" } else { path };
+    // Back to this very page, its filters, sort and page included.
+    let destination = request_target()
+        .unwrap_or_else(|| if path.is_empty() { "/admin" } else { path }.to_string());
     let form = crate::form::Form::new(SWITCH_FORM_ID)
         .action(SWITCH_ACTION)
         .attribute("class", "admin-stage__switch")
         .element(
             RETURN_FIELD,
-            crate::form::FormElement::hidden().default_value(destination),
+            crate::form::FormElement::hidden().default_value(destination.as_str()),
         )
         .element("stage_id", {
             let mut select = crate::form::FormElement::select(
@@ -189,7 +217,6 @@ pub async fn admin_indicator(
     let form = render_unsaved(state, session, form, Some(shell)).await?;
     Some(StageIndicator {
         current,
-        stages: options,
         form,
         review,
     })
@@ -197,7 +224,8 @@ pub async fn admin_indicator(
 
 /// `form` drawn by the one form renderer with a CSRF token of its own and no
 /// saved form state, as the Log out form is (`admin_form::render_logout`):
-/// the switch handler checks only the token, so a page view writes nothing.
+/// the switch handler checks only the token, so a page view stores no form
+/// state; the token itself is kept in the session, as every token is.
 /// On an admin page, in the admin language of `shell`.
 async fn render_unsaved(
     state: &AppState,
@@ -221,18 +249,27 @@ async fn render_unsaved(
 }
 
 /// The preview banner for a front end page at `path`, when `viewer` is
-/// signed in, may use stages and the session works in a stage that exists;
-/// `None` on Live, so a Live page pays nothing for it.
+/// signed in, may use stages and the page shows a stage that exists: the
+/// stage the page chose itself (`shown`: `Some(Some(id))`, Live as
+/// `Some(None)` or an id that is no stage), else the session's. `None` on
+/// Live, so a Live page pays nothing for it.
 pub async fn preview_banner(
     state: &AppState,
     viewer: &UserContext,
     session: &Session,
     path: &str,
+    shown: Option<Option<Uuid>>,
 ) -> Option<PreviewBanner> {
     if !viewer.authenticated || !viewer.can(USE_STAGES) {
         return None;
     }
-    let requested = super::helpers::session_stage(session).await?;
+    let requested = match shown {
+        Some(stage) => stage?,
+        None => super::helpers::session_stage(session).await?,
+    };
+    if requested == LIVE_STAGE_ID {
+        return None;
+    }
     let stage = match Stage::find_by_id(state.db(), requested).await {
         Ok(stage) => stage?,
         Err(e) => {
@@ -262,7 +299,10 @@ pub async fn preview_banner(
     Some(PreviewBanner {
         label: stage.label,
         form,
-        review_href: viewer.can(PUBLISH_STAGES).then(|| review_href(stage.id)),
+        // The review runs from the network host only: on a site's own host
+        // it would be refused, so it is not offered.
+        review_href: (viewer.can(PUBLISH_STAGES) && !crate::tenant_scope::on_site_host())
+            .then(|| review_href(stage.id)),
     })
 }
 
@@ -346,10 +386,10 @@ fn notices_of(entries: &[crate::stage::ItemStageEntry], working: Option<Uuid>) -
 /// Say, after a save placed in stage `stage`, where it went and that Live
 /// does not have it until the stage is published. Nothing for a save on
 /// Live.
-pub async fn flash_saved_in_stage(state: &AppState, session: &Session, stage: Option<Uuid>) {
-    let Some(stage) = stage.filter(|s| *s != LIVE_STAGE_ID) else {
+pub async fn flash_saved_in_stage(state: &AppState, session: &Session, stage: Uuid) {
+    if stage == LIVE_STAGE_ID {
         return;
-    };
+    }
     let label = match Stage::find_by_id(state.db(), stage).await {
         Ok(Some(stage)) => stage.label,
         Ok(None) => return,

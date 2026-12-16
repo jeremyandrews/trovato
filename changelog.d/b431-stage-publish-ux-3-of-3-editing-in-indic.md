@@ -18,4 +18,6 @@ items is staged in one query and decides each conflict with the publish
 plan's own `detect_conflicts`, so a notice and the publish screen never
 disagree. A stage the viewer may not use is called "another stage". Each
 admin page costs one more statement for a holder of `use stages` (the stage
-list), and the content list one more for its whole page.
+list), and the content list one more for its whole page. A publisher working
+in a stage also has that stage's review computed for the counts on every
+admin page, a cost that grows with the size of the stage.

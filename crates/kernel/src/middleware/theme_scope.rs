@@ -34,6 +34,16 @@ pub async fn scope_theme(request: Request, next: Next) -> Response {
         .extensions()
         .get::<tower_sessions::Session>()
         .cloned();
+    // The page a stage switch returns to (`routes::stage_ui`): a GET's own
+    // address, its query included.
+    let target = (request.method() == axum::http::Method::GET)
+        .then(|| {
+            request
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+        })
+        .flatten();
     crate::form::csrf::scope_request(
         session.clone(),
         crate::routes::flash::scope_request(
@@ -41,7 +51,10 @@ pub async fn scope_theme(request: Request, next: Next) -> Response {
             crate::i18n::scope_request(crate::theme::scope_request_for(
                 &path,
                 tenant,
-                crate::site_problems::scope_request(host.as_deref(), next.run(request)),
+                crate::site_problems::scope_request(
+                    host.as_deref(),
+                    crate::routes::stage_ui::scope_request(target, next.run(request)),
+                ),
             )),
         ),
     )
