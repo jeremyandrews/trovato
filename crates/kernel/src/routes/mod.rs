@@ -74,6 +74,7 @@ pub mod gather_routes;
 pub mod health;
 pub mod helpers;
 pub mod image_style;
+pub mod inbound;
 pub mod install;
 pub mod item;
 pub mod item_form;
@@ -182,6 +183,7 @@ pub fn kernel_router(state: &AppState) -> Router<AppState> {
         .merge(admin::router())
         .merge(password_reset::router())
         .merge(mail_webhook::router())
+        .merge(inbound::router())
         .merge(webauthn::router())
         .merge(sessions::router())
         .merge(recovery::router())

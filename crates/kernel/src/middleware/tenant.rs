@@ -446,6 +446,18 @@ pub async fn resolve_tenant(
         TenantResolution::Host => {
             let (context, network_host) = if is_exempt(request.method(), request.uri().path()) {
                 (TenantContext::default_tenant(), true)
+            } else if crate::routes::inbound::is_intake(request.method(), request.uri().path()) {
+                // The endpoint names the tenant, not the host; with a network
+                // host configured, only that host takes provider events.
+                match (
+                    &state.runtime().network_host,
+                    resolve_from_host(&state, &request),
+                ) {
+                    (None, _) | (Some(_), Some((_, true))) => {
+                        (TenantContext::default_tenant(), true)
+                    }
+                    _ => return unknown_host(),
+                }
             } else {
                 match resolve_from_host(&state, &request) {
                     Some(resolved) => resolved,
@@ -477,6 +489,7 @@ pub async fn resolve_tenant(
 pub fn site_of_host(state: &AppState, request: &Request<Body>) -> Option<uuid::Uuid> {
     if state.runtime().tenant_resolution != TenantResolution::Host
         || is_exempt(request.method(), request.uri().path())
+        || crate::routes::inbound::is_intake(request.method(), request.uri().path())
     {
         return None;
     }

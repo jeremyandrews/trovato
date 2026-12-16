@@ -70,7 +70,8 @@ const REQUIRED_ACTIONS: &[RequiredAction] = &[RequiredAction {
 /// static asset. The static router serves `GET /static/{*path}` (and so
 /// `HEAD`); nothing else under that prefix, and no other method, is an asset.
 fn always_exempt(path: &str, method: &Method) -> bool {
-    (method == Method::POST && path == "/user/logout")
+    (method == Method::POST
+        && (path == "/user/logout" || crate::routes::inbound::is_intake_path(path)))
         || ((method == Method::GET || method == Method::HEAD)
             && (path.starts_with("/static/")
                 || crate::routes::theme_sheet::is_public_sheet_path(path)))

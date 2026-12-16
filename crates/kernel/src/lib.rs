@@ -34,6 +34,7 @@ pub mod group;
 pub mod host;
 pub mod i18n;
 pub mod import;
+pub mod inbound;
 pub mod lockout;
 pub mod mcp;
 pub mod menu;
