@@ -504,6 +504,17 @@ The people list marks them as service accounts and they cannot be deleted.
   revisions, comments, files), so deleting an account never takes the writing
   with it and never assigns it to the anonymous visitor.
 
+Both accounts are protected in the user model, which every path goes through
+(the admin screens, the command line and the API), so none can get around it:
+
+- Neither can be deleted.
+- Neither can be unblocked, given a password, or have its service account
+  marker cleared.
+- The `system` role cannot be removed from the `system` account.
+
+The people list shows no delete or block control for them, and an edit attempt
+shows the refusal. The `system` role's grants stay editable like any role's.
+
 ### Upgrading
 
 The upgrade creates both accounts per site and moves every row that

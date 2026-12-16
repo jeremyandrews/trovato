@@ -524,3 +524,102 @@ fn the_migration_moves_every_nil_authored_row_to_a_real_account() {
         }
     });
 }
+
+/// The `system` and `deleted user` accounts, each refusal on its own. Each
+/// attempt runs in a transaction that is dropped, so a protection that is
+/// missing cannot leave a changed account behind.
+#[test]
+fn a_service_account_cannot_be_deleted() {
+    run_test(async {
+        let app = shared_app().await;
+        for kind in [ServiceKind::System, ServiceKind::Deleted] {
+            let id = service(app, kind).await;
+            let mut tx = app.db.begin().await.unwrap();
+            assert!(User::delete_in(&mut tx, id).await.is_err());
+        }
+    });
+}
+
+#[test]
+fn a_service_account_cannot_be_unblocked() {
+    run_test(async {
+        let app = shared_app().await;
+        for kind in [ServiceKind::System, ServiceKind::Deleted] {
+            let id = service(app, kind).await;
+            let mut tx = app.db.begin().await.unwrap();
+            let result = User::update_returning_before(
+                &mut tx,
+                id,
+                trovato_kernel::models::user::UpdateUser {
+                    status: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(result.is_err(), "unblocking {kind:?} must be refused");
+        }
+    });
+}
+
+#[test]
+fn a_service_account_cannot_be_given_a_password() {
+    run_test(async {
+        let app = shared_app().await;
+        for kind in [ServiceKind::System, ServiceKind::Deleted] {
+            let id = service(app, kind).await;
+            assert!(
+                User::update_password(&app.db, id, "a-long-password-123")
+                    .await
+                    .is_err(),
+                "a password for {kind:?} must be refused"
+            );
+            let user = User::find_by_id(&app.db, id).await.unwrap().unwrap();
+            assert_eq!(user.pass, "");
+        }
+    });
+}
+
+#[test]
+fn a_service_account_keeps_its_service_marker() {
+    run_test(async {
+        let app = shared_app().await;
+        for kind in [ServiceKind::System, ServiceKind::Deleted] {
+            let id = service(app, kind).await;
+            let mut tx = app.db.begin().await.unwrap();
+            let result = sqlx::query("UPDATE users SET service_kind = NULL WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await;
+            assert!(result.is_err(), "clearing the marker of {kind:?}");
+        }
+    });
+}
+
+#[test]
+fn the_system_account_keeps_the_system_role() {
+    run_test(async {
+        let app = shared_app().await;
+        let system = service(app, ServiceKind::System).await;
+        let role: Uuid =
+            sqlx::query_scalar("SELECT id FROM roles WHERE name = 'system' AND tenant_id IS NULL")
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        let mut tx = app.db.begin().await.unwrap();
+        let result = trovato_kernel::models::Role::remove_from_user(&mut *tx, system, role).await;
+        assert!(
+            result.is_err(),
+            "the system role stays on the system account"
+        );
+        drop(tx);
+        let held: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM user_roles WHERE user_id = $1 AND role_id = $2",
+        )
+        .bind(system)
+        .bind(role)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(held, 1);
+    });
+}

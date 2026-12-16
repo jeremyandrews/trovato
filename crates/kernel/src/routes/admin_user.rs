@@ -1063,6 +1063,15 @@ async fn edit_user_submit(
         return render_forbidden("You may not edit an account holding permissions you do not.");
     }
 
+    // A service account (`system`, `deleted user`) is not edited into a person:
+    // the model refuses to unblock it, give it a password or take its role, and
+    // the form says so before it tries.
+    if existing_user.is_service() {
+        return render_error(
+            "A service account cannot be unblocked, given a password, or have its roles changed.",
+        );
+    }
+
     // Only a superuser may change the superuser flag, in either direction:
     // granting it would make `administer users` a self-escalation, and
     // revoking it would let a delegated user administrator lock the real
