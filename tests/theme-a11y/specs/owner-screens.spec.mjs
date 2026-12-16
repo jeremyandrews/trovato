@@ -12,11 +12,21 @@ const screens = [
   ['customise', `/admin/appearance/customise?theme=${theme}`, '#appearance-status'],
 ];
 
+// Signed in from inside the page: only the browser resolves *.demo.test.
 async function signIn(page) {
-  const response = await page.context().request.post(url('family', '/user/login/json'), {
-    data: { username: 'marta', password },
-  });
-  expect(response.status(), 'the owner signs in').toBe(200);
+  await page.goto(url('family', '/user/login'));
+  const status = await page.evaluate(
+    async ([username, pass]) =>
+      (
+        await fetch('/user/login/json', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ username, password: pass }),
+        })
+      ).status,
+    ['marta', password],
+  );
+  expect(status, 'the owner signs in').toBe(200);
 }
 
 test.describe('owner screens', () => {

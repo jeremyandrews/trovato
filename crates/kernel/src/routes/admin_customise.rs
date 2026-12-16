@@ -348,7 +348,7 @@ struct Page {
     confirm: Option<String>,
 }
 
-/// GET /admin/appearance/customise?theme=<machine name>
+/// GET `/admin/appearance/customise?theme=<machine name>`
 async fn customise(
     State(state): State<AppState>,
     session: Session,
@@ -496,7 +496,7 @@ async fn accent_fragment(
     match state
         .theme()
         .tera()
-        .render("admin/appearance-accent.html", &context)
+        .render("admin/form/customise-accent.html", &context)
     {
         Ok(html) => (
             StatusCode::OK,

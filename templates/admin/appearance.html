@@ -37,7 +37,7 @@
                 <div class="theme-card__actions">
                     <a class="button button--secondary" href="/admin/appearance/customise?theme={{ theme.machine_name }}">{{ t(s="Customise") }}<span class="visually-hidden"> {{ theme.name }}</span></a>
                     {% if not theme.is_current %}
-                    <form action="/admin/appearance/use" method="post">
+                    <form action="/admin/appearance/use" method="post" novalidate>
                         <input type="hidden" name="_token" value="{{ csrf_token }}">
                         <input type="hidden" name="theme" value="{{ theme.machine_name }}">
                         <button class="button" type="submit">{{ t(s="Use this theme") }}<span class="visually-hidden"> {{ theme.name }}</span></button>

@@ -11,7 +11,7 @@
 {% if message %}<noscript><p class="notice">{{ t(s=message) }}</p></noscript>{% endif %}
 
 {% if confirm_reset %}
-<form class="admin-card customise-confirm" action="/admin/appearance/customise" method="post" aria-labelledby="reset-heading">
+<form class="admin-card customise-confirm" novalidate action="/admin/appearance/customise" method="post" aria-labelledby="reset-heading">
     <input type="hidden" name="_token" value="{{ csrf_token }}">
     <input type="hidden" name="theme" value="{{ theme.machine_name }}">
     <h3 id="reset-heading">{{ t(s="Reset to theme defaults?") }}</h3>
@@ -21,36 +21,13 @@
 </form>
 {% endif %}
 
-<form class="customise" action="/admin/appearance/customise" method="post" data-accent-url="/admin/appearance/customise/accent">
+<form class="customise" novalidate action="/admin/appearance/customise" method="post" data-accent-url="/admin/appearance/customise/accent">
     <input type="hidden" name="_token" value="{{ csrf_token }}">
     <input type="hidden" name="theme" value="{{ theme.machine_name }}">
 
     <section class="admin-card" aria-labelledby="group-colours">
         <h3 id="group-colours">{{ t(s="Colours") }}</h3>
-        {% if colours.palettes %}
-        <fieldset class="customise-field">
-            <legend>{{ t(s="Palette") }}</legend>
-            <div class="palette-picks">
-                {% for p in colours.palettes %}
-                <label class="palette-pick">
-                    <input type="radio" name="palette" value="{{ p.id }}"{% if p.checked %} checked{% endif %}>
-                    <svg class="palette-swatch" viewBox="0 0 80 20" aria-hidden="true" focusable="false">{% for c in p.swatch %}<rect x="{{ loop.index0 * 10 }}" y="0" width="10" height="20" fill="{{ c }}"/>{% endfor %}</svg>
-                    <span class="palette-pick__name">{{ p.name }}</span>
-                </label>
-                {% endfor %}
-            </div>
-        </fieldset>
-        {% include "admin/appearance-accent.html" %}
-        {% endif %}
-        <fieldset class="customise-field">
-            <legend>{{ t(s="Light or dark") }}</legend>
-            {% for s in colours.schemes %}
-            <label class="scheme-pick">
-                <input type="radio" name="scheme" value="{{ s.value }}"{% if s.checked %} checked{% endif %}>
-                {% if s.value == "device" %}{{ t(s="Device") }}{% elif s.value == "light" %}{{ t(s="Light") }}{% else %}{{ t(s="Dark") }}{% endif %}
-            </label>
-            {% endfor %}
-        </fieldset>
+        {% include "admin/form/customise-colours.html" %}
     </section>
 
     {% for group in ["Type", "Layout", "Header and images"] %}
