@@ -733,8 +733,12 @@ fn search_off_saves_pending_items_and_semantic_queries_find_keyword_matches() {
     use trovato_kernel::models::{CreateItem, stage::LIVE_STAGE_ID};
     run_test(async {
         // The keyword fallback is the semantic provider's, so its plugin is on.
-        let app = common::semantic::app();
+        // The lock first: `semantic::app` registers the cleanup that puts the
+        // plugin's row back, and cleanups run last registered first, so taken
+        // after it the lock was released before that restore, which then
+        // switched the plugin off in the middle of the next process's turn.
         SERIAL.hold().await;
+        let app = common::semantic::app();
         for key in ["ai_providers", "ai_defaults", "ai_switch"] {
             preserve_config(app, key).await;
         }
