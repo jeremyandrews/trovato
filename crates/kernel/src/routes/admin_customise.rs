@@ -6,6 +6,7 @@
 //! [`choice::write`], with the writer that matches, so the screen can never
 //! store what a direct write would refuse.
 
+use crate::content::submission::PostedForm;
 use axum::extract::{Extension, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -16,6 +17,7 @@ use serde_json::{Value, json};
 use tower_sessions::Session;
 use uuid::Uuid;
 
+use crate::form::FormElement;
 use crate::models::tenant::{DEFAULT_TENANT_ID, TenantContext};
 use crate::models::{SiteConfig, User};
 use crate::state::AppState;
@@ -27,12 +29,15 @@ use crate::theme::registry::{DEFAULT_THEME_KEY, ThemeInfo};
 use crate::theme::settings::{Scheme, ThemeSettings};
 
 use super::admin_appearance::PERMISSION;
+use super::admin_form;
 use super::helpers::{
     render_admin_template, render_error, render_forbidden, render_not_found, render_server_error,
     require_csrf, require_login,
 };
 
 const BASE: &str = "/admin/appearance";
+const FORM_ID: &str = "customise_form";
+const RESET_FORM_ID: &str = "customise_reset_form";
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -406,7 +411,6 @@ async fn render(
         scheme: saved.scheme,
     };
     let is_current = state.theme().site_theme(who.tenant).theme == theme.machine_name;
-    let token = crate::form::csrf::generate_csrf_token(session).await;
     let viewer = super::helpers::user_context_for(state, &who.user).await;
     let mut context = tera::Context::new();
     context.insert(
@@ -418,18 +422,67 @@ async fn render(
     context.insert("colours", &colours(theme, &wanted));
     context.insert("is_current", &is_current);
     context.insert("message", &message);
-    context.insert("confirm_reset", &confirm_reset);
-    context.insert("csrf_token", &token);
+    let customise_form = crate::form::Form::new(FORM_ID)
+        .action(format!("{BASE}/customise"))
+        .attribute("class", "customise")
+        .attribute("data-accent-url", format!("{BASE}/customise/accent"));
+    match draw(
+        state,
+        session,
+        who,
+        &context,
+        "admin/form/customise-body.html",
+        customise_form,
+    )
+    .await
+    {
+        Ok(html) => context.insert("form", &html),
+        Err(refusal) => return refusal,
+    }
+    if confirm_reset {
+        let reset_form = crate::form::Form::new(RESET_FORM_ID).action(format!("{BASE}/customise"));
+        match draw(
+            state,
+            session,
+            who,
+            &context,
+            "admin/form/customise-confirm.html",
+            reset_form,
+        )
+        .await
+        {
+            Ok(html) => context.insert("confirm_form", &html),
+            Err(refusal) => return refusal,
+        }
+    }
     context.insert("path", &format!("{BASE}/customise"));
     render_admin_template(state, &viewer, "admin/appearance-customise.html", context).await
 }
 
-#[derive(Deserialize)]
+/// `partial` as the one markup element of `form`, drawn by the form renderer
+/// so the token, build id and CSRF check are the pipeline's.
+async fn draw(
+    state: &AppState,
+    session: &Session,
+    who: &Themer,
+    context: &tera::Context,
+    partial: &str,
+    form: crate::form::Form,
+) -> Result<String, Response> {
+    let viewer = super::helpers::user_context_for(state, &who.user).await;
+    let text = super::admin_nav::AdminText::for_page(state, &viewer, "/admin/").await;
+    let html = text
+        .scope(|| state.theme().tera().render(partial, context))
+        .map_err(|e| {
+            tracing::error!(error = %e, partial, "failed to render a customise partial");
+            render_server_error("This page could not be displayed.")
+        })?;
+    let form = form.element("body", FormElement::markup(html));
+    admin_form::render(state, session, &who.user, form, &[]).await
+}
+
 struct Submit {
-    #[serde(rename = "_token")]
-    token: String,
     op: String,
-    #[serde(flatten)]
     fields: Fields,
 }
 
@@ -438,15 +491,38 @@ async fn customise_submit(
     State(state): State<AppState>,
     session: Session,
     tenant: Option<Extension<TenantContext>>,
-    Form(form): Form<Submit>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let who = match require_themer(&state, &session, tenant).await {
         Ok(who) => who,
         Err(refusal) => return refusal,
     };
-    if let Err(refusal) = require_csrf(&session, &form.token).await {
+    let posted = PostedForm(pairs);
+    let field = |name: &str| posted.get(name).unwrap_or_default().to_string();
+    let form = Submit {
+        op: field("op"),
+        fields: Fields {
+            theme: field("theme"),
+            palette: posted.get("palette").map(str::to_string),
+            accent: posted.get("accent").map(str::to_string),
+            accent_custom: posted.get("accent_custom").map(str::to_string),
+            scheme: posted.get("scheme").map(str::to_string),
+        },
+    };
+    if let Err(refusal) = require_csrf(&session, &field("_token")).await {
         return refusal;
     }
+    let form_id = if form.op == "reset" {
+        RESET_FORM_ID
+    } else {
+        FORM_ID
+    };
+    let form_state =
+        match admin_form::check(&state, &session, &who.user, &posted, form_id, vec![]).await {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => return admin_form::refused(&errors),
+            Err(Err(refusal)) => return refusal,
+        };
     let Some(theme) = available(&state, &who, &form.fields.theme).await else {
         return render_not_found();
     };
@@ -491,6 +567,7 @@ async fn customise_submit(
         }
         _ => return render_error("Unknown action."),
     };
+    admin_form::submitted(&state, &who.user, &form_state, &posted).await;
     Redirect::to(&customise_url(&theme.machine_name, outcome)).into_response()
 }
 
@@ -519,11 +596,14 @@ async fn accent_fragment(
     };
     let mut context = tera::Context::new();
     context.insert("colours", &colours(&theme, &wanted));
-    match state
-        .theme()
-        .tera()
-        .render("admin/form/customise-accent.html", &context)
-    {
+    let viewer = super::helpers::user_context_for(&state, &who.user).await;
+    let text = super::admin_nav::AdminText::for_page(&state, &viewer, "/admin/").await;
+    match text.scope(|| {
+        state
+            .theme()
+            .tera()
+            .render("admin/form/customise-accent.html", &context)
+    }) {
         Ok(html) => (
             StatusCode::OK,
             [(header::CACHE_CONTROL, "no-store")],

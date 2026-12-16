@@ -12,8 +12,14 @@ const screens = [
   ['customise', `/admin/appearance/customise?theme=${theme}`, 'form.customise'],
 ];
 
-// Signed in from inside the page: only the browser resolves *.demo.test.
+// Signed in from inside the page: only the browser resolves *.demo.test. Once
+// for the file, as the login is rate limited; a test takes the cookies.
+let owner;
 async function signIn(page) {
+  if (owner) {
+    await page.context().addCookies(owner);
+    return;
+  }
   await page.goto(url('family', '/user/login'));
   const status = await page.evaluate(
     async ([username, pass]) =>
@@ -27,6 +33,7 @@ async function signIn(page) {
     ['marta', password],
   );
   expect(status, 'the owner signs in').toBe(200);
+  owner = await page.context().cookies();
 }
 
 test.describe('owner screens', () => {

@@ -35,6 +35,7 @@
         var query = new URLSearchParams(new FormData(form));
         query.delete("_token");
         query.delete("op");
+        query.delete("_form_build_id");
         fetch(form.dataset.accentUrl + "?" + query.toString(), { credentials: "same-origin" })
             .then(function (response) {
                 return response.ok ? response.text() : null;
@@ -44,7 +45,10 @@
                     return;
                 }
                 var next = new DOMParser().parseFromString(html, "text/html");
-                var targets = whole ? ["#accent-section"] : ["#accent-compare", "#accent-custom-pick"];
+                // An accent control holds focus: swap what lies beside it, never it.
+                var targets = whole
+                    ? ["#accent-section"]
+                    : ["#accent-compare", "#accent-custom-pick svg", "#accent-custom-pick .accent-pick__text"];
                 targets.forEach(function (target) {
                     var fresh = next.querySelector(target);
                     var old = form.querySelector(target);

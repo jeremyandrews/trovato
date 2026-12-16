@@ -210,8 +210,14 @@ async fn press(
 ) -> (StatusCode, Option<String>, String) {
     let (status, html) = get(app, b, page).await;
     assert_eq!(status, StatusCode::OK, "{page}: {html}");
+    // The form pipeline's forms carry a build id; the gallery's own does not.
+    let build = if html.contains("name=\"_form_build_id\"") {
+        format!("&_form_build_id={}", hidden(&html, "_form_build_id"))
+    } else {
+        String::new()
+    };
     let body = format!(
-        "_token={}&{fields}",
+        "_token={}{build}&{fields}",
         urlencoding::encode(&hidden(&html, "_token"))
     );
     send(app, &b.host, &b.cookies, Request::post(action), body).await

@@ -10,43 +10,8 @@
 <div id="appearance-status" role="status" class="customise-status"{% if message %} data-message="{{ t(s=message) }}"{% endif %}></div>
 {% if message %}<noscript><p class="notice">{{ t(s=message) }}</p></noscript>{% endif %}
 
-{% if confirm_reset %}
-<form class="admin-card customise-confirm" novalidate action="/admin/appearance/customise" method="post" aria-labelledby="reset-heading">
-    <input type="hidden" name="_token" value="{{ csrf_token }}">
-    <input type="hidden" name="theme" value="{{ theme.machine_name }}">
-    <h3 id="reset-heading">{{ t(s="Reset to theme defaults?") }}</h3>
-    <p>{{ t(s="This puts every colour and setting of {name} back to how the theme ships.", name=theme.name) }}</p>
-    <button class="button button--danger" type="submit" name="op" value="reset">{{ t(s="Yes, reset") }}</button>
-        <a class="button button--secondary" href="/admin/appearance/customise?theme={{ theme.machine_name }}">{{ t(s="Cancel") }}</a>
-</form>
-{% endif %}
+{% if confirm_form %}{{ confirm_form | safe }}{% endif %} {# SAFE: drawn by the form renderer from a kernel built Form #}
 
-<form class="customise" novalidate action="/admin/appearance/customise" method="post" data-accent-url="/admin/appearance/customise/accent">
-    <input type="hidden" name="_token" value="{{ csrf_token }}">
-    <input type="hidden" name="theme" value="{{ theme.machine_name }}">
-
-    <section class="admin-card" aria-labelledby="group-colours">
-        <h3 id="group-colours">{{ t(s="Colours") }}</h3>
-        {% include "admin/form/customise-colours.html" %}
-    </section>
-
-    {% for group in ["Type", "Layout", "Header and images"] %}
-    <section class="admin-card" aria-labelledby="group-{{ loop.index }}">
-        <h3 id="group-{{ loop.index }}">{{ t(s=group) }}</h3>
-        <p class="customise-hint">{{ t(s="Nothing to change here yet.") }}</p>
-    </section>
-    {% endfor %}
-
-    <div class="action-bar">
-        {% if is_current %}
-        <button class="button" type="submit" name="op" value="save">{{ t(s="Save") }}</button>
-        {% else %}
-        <button class="button" type="submit" name="op" value="save_use">{{ t(s="Save and use this theme") }}</button>
-        <button class="button button--secondary" type="submit" name="op" value="save">{{ t(s="Save for later") }}</button>
-        {% endif %}
-        <button class="button button--secondary" type="submit" name="op" value="discard" formnovalidate>{{ t(s="Discard") }}</button>
-        <a class="button button--secondary" href="/admin/appearance/customise?theme={{ theme.machine_name }}&amp;confirm=reset">{{ t(s="Reset to theme defaults") }}</a>
-    </div>
-</form>
+{{ form | safe }} {# SAFE: drawn by the form renderer from a kernel built Form #}
 <script src="/static/js/customise.js?v={{ asset_version() }}" defer></script>
 {% endblock content %}
