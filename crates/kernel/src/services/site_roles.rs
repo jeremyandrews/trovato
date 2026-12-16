@@ -401,16 +401,17 @@ pub async fn delete_role(pool: &PgPool, machine_name: &str, name: &str) -> Resul
         );
     }
     let tenant = find_site(pool, machine_name).await?;
-    let role = role_on_site(pool, tenant.id, name)
-        .await?
-        .with_context(|| format!("no role {name:?} on site {machine_name}"))?;
     // Its grants and assignments go by the foreign keys' cascade.
-    sqlx::query("DELETE FROM roles WHERE id = $1 AND tenant_id = $2")
-        .bind(role)
+    let deleted = sqlx::query("DELETE FROM roles WHERE tenant_id = $1 AND local_name = $2")
         .bind(tenant.id)
+        .bind(name)
         .execute(pool)
         .await
-        .context("failed to delete the role")?;
+        .context("failed to delete the role")?
+        .rows_affected();
+    if deleted == 0 {
+        bail!("no role {name:?} on site {machine_name}");
+    }
     bump_tenant(CacheKind::Permissions, tenant.id);
     crate::edge_cache::purge_everything();
     Ok(())
@@ -441,6 +442,9 @@ pub async fn remove_permissions(
             .await
             .context("failed to remove the role's permissions")?
             .rows_affected();
+    if removed == 0 {
+        return Ok(0);
+    }
     bump_tenant(CacheKind::Permissions, tenant.id);
     // A page cached for a visitor the role no longer lets see it.
     crate::edge_cache::purge_everything();

@@ -333,14 +333,16 @@ type maps to them by name there.
   permissions stored for it, one grant a line as `<role><TAB><permission>`,
   a role holding nothing as its name alone, sorted by byte order. `--json`
   prints `[{"role": ..., "permissions": [...]}, ...]` instead. Another site's
-  roles and the network's are never listed.
+  roles and the network's are never listed. Plain output replaces control
+  characters with spaces. JSON preserves the original strings.
 - `role remove` with `--permission` takes those permissions from the role and
   prints `grants removed: <n>`, the grants it held; a rerun prints
   `grants removed: 0`. Without `--permission` it deletes a role the site
   added, with its grants and every member's assignment of it. The roles
   every site has, `owner`, `author`, `moderator`, `anonymous user` and
   `authenticated user`, are refused with the reason; take permissions from
-  them instead.
+  them instead. When a role or grant is removed the command sends a purge
+  to the configured edge cache plugin before it exits.
 - `disable` makes the site answer `503` "not available" to every visitor but
   its own members, who still sign in on its host and read its content;
   `enable` restores it. Both are live on every server within a poll.
@@ -359,14 +361,16 @@ Lists one site's items, read only, through the same item model and site
 filter a request on the site's own host reads through, so an item of another
 site never appears. One item a line: id, content type, `published` or
 `unpublished`, title, canonical alias (`-` for none) and when it last changed
-(a Unix timestamp), tab separated. `--json` prints a JSON array of
+(a Unix timestamp), tab separated. The Live alias prefers the default
+language and can fall back to another language. Plain output replaces
+control characters with spaces. `--json` prints a JSON array of
 `{"id", "type", "status", "title", "alias", "changed"}` with `status` 1 or 0.
 
 Items come in id order, `--limit` at a time (100 unless given, at most 1000).
 To read the next page, pass the last id printed as `--after`; a full page
-ends with that hint on standard error. Paging by id means an item added
-between two pages moves nothing: no item is listed twice and none is
-skipped. `--type` keeps one content type, `--status` one status
+ends with that hint on standard error. Each page reads the current data. Items
+added with ids at or below the last id already printed will only appear
+on a new traversal. `--type` keeps one content type, `--status` one status
 (`published` or `1`, `unpublished` or `0`).
 
 ## `trovato cache clear`

@@ -1,6 +1,6 @@
 //! A site's items, listed for an operator (`trovato site item list`, BG52c).
 //!
-//! Read only. The list is read through [`crate::models::Item::keyset_page`]
+//! Read only. The list is read through `Item::keyset_page`
 //! inside the site's scope ([`crate::tenant_scope::of_site`]), the same
 //! model code and the same tenant filter a request on the site's own host
 //! reads through, so another site's items never appear. Pages are keyed by
@@ -44,7 +44,7 @@ pub struct SiteItem {
     pub status: i16,
     /// Its title.
     pub title: String,
-    /// Its canonical alias on Live in the site's default language, if any.
+    /// Its canonical alias on Live, preferring the default language when available.
     pub alias: Option<String>,
     /// When it last changed, a Unix timestamp.
     pub changed: i64,

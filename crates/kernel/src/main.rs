@@ -1125,12 +1125,15 @@ async fn main() -> Result<()> {
     if let Some(Commands::Doc { action }) = &cli.command {
         std::process::exit(run_doc_command(action));
     }
-    // `trovato stage` prints reviews and outcomes (`--json` among them) on
-    // stdout for a script to read, so its log lines go to stderr. Every
-    // other command logs where it always has.
+    // Keep diagnostics out of machine-readable command output.
     let log_to_stderr = matches!(
         cli.command,
-        Some(Commands::Stage { .. } | Commands::Export { .. } | Commands::Ai { .. })
+        Some(
+            Commands::Stage { .. }
+                | Commands::Export { .. }
+                | Commands::Ai { .. }
+                | Commands::Site { .. }
+        )
     );
     let log_receiver = init_tracing(log_to_stderr)?;
 
@@ -1393,6 +1396,11 @@ async fn prepare_schema_for_cli(pool: &sqlx::PgPool, config: &Config) -> Result<
             .await
             .context("failed to run migrations");
     }
+    check_schema_for_cli(config).await
+}
+
+/// Read-only commands must never apply pending migrations.
+async fn check_schema_for_cli(config: &Config) -> Result<()> {
     let report = migrate::read_report(
         &config.database_url,
         db::migrator(),
@@ -1414,7 +1422,7 @@ async fn prepare_schema_for_cli(pool: &sqlx::PgPool, config: &Config) -> Result<
             .map(|(v, d)| format!("{v} {d}"))
             .collect();
         anyhow::bail!(
-            "the database schema is behind this binary (MIGRATE_ON_START=false): \
+            "the database schema is behind this binary: \
              run `trovato migrate` first. Pending kernel migrations:\n  {}",
             pending.join("\n  ")
         );
@@ -2726,20 +2734,26 @@ async fn site_limits(
     Ok(())
 }
 
-/// `trovato site`: `create` calls into `services::tenant_service`, the rest
-/// into `services::site_roles`, the same paths the admin screens a later
-/// part adds call through.
+/// Keep stored control characters out of tab-separated terminal output.
+fn plain_field(value: &str) -> String {
+    value.replace(char::is_control, " ")
+}
+
+/// Run a hosted site command using the same services as the admin screens.
 async fn run_site_command(action: SiteAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let pool = db::create_pool(&config)
         .await
         .context("failed to create database pool")?;
-    prepare_schema_for_cli(&pool, &config).await?;
-    // A role grant validates `use <format>` against the sites' own formats,
-    // which this process has not loaded.
-    content::text_format::reload(&pool)
-        .await
-        .context("failed to load the text formats")?;
+    match &action {
+        SiteAction::Item {
+            action: SiteItemAction::List { .. },
+        }
+        | SiteAction::Role {
+            action: SiteRoleAction::List { .. },
+        } => check_schema_for_cli(&config).await?,
+        _ => prepare_schema_for_cli(&pool, &config).await?,
+    }
 
     match action {
         SiteAction::Create {
@@ -2820,6 +2834,10 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 },
         } => {
             let permissions: Vec<&str> = permissions.iter().map(String::as_str).collect();
+            // Only a new grant needs to validate site-owned text formats.
+            content::text_format::reload(&pool)
+                .await
+                .context("failed to load the text formats")?;
             let added =
                 services::site_roles::add_role_counted(&pool, &machine_name, &role, &permissions)
                     .await?;
@@ -2848,11 +2866,12 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 );
             } else {
                 for role in roles {
+                    let name = plain_field(&role.role);
                     if role.permissions.is_empty() {
-                        println!("{}", role.role);
+                        println!("{name}");
                     }
                     for permission in &role.permissions {
-                        println!("{}\t{permission}", role.role);
+                        println!("{name}\t{}", plain_field(permission));
                     }
                 }
             }
@@ -2879,11 +2898,15 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 .await?;
                 println!("Role {role:?} on {machine_name} no longer holds {permissions:?}.");
                 println!("grants removed: {removed}");
+                if removed == 0 {
+                    return Ok(());
+                }
             }
             println!(
                 "{}",
                 bump_from_cli(&config, &[CacheKind::Permissions]).await
             );
+            purge_edge_from_cli(&config).await?;
         }
         SiteAction::Item {
             action:
@@ -2916,14 +2939,14 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                     println!(
                         "{}\t{}\t{}\t{}\t{}\t{}",
                         item.id,
-                        item.item_type,
+                        plain_field(&item.item_type),
                         if item.status == 1 {
                             "published"
                         } else {
                             "unpublished"
                         },
-                        item.title.replace(['\t', '\n'], " "),
-                        item.alias.as_deref().unwrap_or("-"),
+                        plain_field(&item.title),
+                        plain_field(item.alias.as_deref().unwrap_or("-")),
                         item.changed
                     );
                 }
@@ -4190,9 +4213,6 @@ async fn clear_caches(config: &Config, kinds: &[CacheKind]) -> Result<()> {
     cache::clear_everywhere(&client, kinds).await
 }
 
-/// [`clear_caches`] after a command's write, saying what happened in a line
-/// fit for the terminal: the write has happened either way, so a Redis that
-/// cannot be reached is reported rather than turned into a failure.
 /// Send the edge cache purge a change queued in this process now: the
 /// command ends before a server's drain would run, and the queue is this
 /// process's own. A change to which plugins a site runs queues a purge of
@@ -4212,6 +4232,9 @@ async fn purge_edge_from_cli(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// [`clear_caches`] after a command's write, saying what happened in a line
+/// fit for the terminal: the write has happened either way, so a Redis that
+/// cannot be reached is reported rather than turned into a failure.
 async fn bump_from_cli(config: &Config, kinds: &[CacheKind]) -> String {
     match clear_caches(config, kinds).await {
         Ok(()) => {
