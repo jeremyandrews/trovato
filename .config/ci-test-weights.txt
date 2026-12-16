@@ -288,6 +288,7 @@ trovato-kernel::plugin_field_kinds_test 27.8 0.4
 trovato-kernel::plugin_item_api_test 11.7
 trovato-kernel::plugin_mail_rate_limit_test 1.3
 trovato-kernel::plugin_mail_test 8.4
+trovato-kernel::plugin_mail_to_address_test 20.1
 trovato-kernel::plugin_mail_to_user_cron_test 0.8
 trovato-kernel::plugin_mail_to_user_test 12.1
 trovato-kernel::plugin_menu_callbacks_test 0.0
