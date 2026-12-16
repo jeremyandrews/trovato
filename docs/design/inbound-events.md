@@ -133,7 +133,7 @@ retention; an admin report; the CLI.
 
 ## What this part built
 
-Migration `20261231003300_inbound_events.sql` (`inbound_endpoint`,
+Migration `20261231003400_inbound_events.sql` (`inbound_endpoint`,
 `inbound_event`, `inbound_route`); `crates/kernel/src/inbound/` (`endpoint`,
 `scheme`, `route`, `intake`); `routes/inbound.rs`; `enqueue_for_tenant` beside
 `insert_job` in `host/queue.rs`, which `push` and `enqueue` do not use; the
