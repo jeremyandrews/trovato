@@ -65,6 +65,7 @@ fn nearest(at: Rgb) -> &'static str {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)] // test fixtures are literals
 mod tests {
     use super::*;
 

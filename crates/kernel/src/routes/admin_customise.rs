@@ -95,12 +95,10 @@ async fn available(state: &AppState, who: &Themer, name: &str) -> Option<ThemeIn
     let names = choice::available_stored(state.db(), &themes, who.tenant)
         .await
         .ok()?;
-    names.iter().any(|n| n == name).then(|| {
-        themes
-            .into_iter()
-            .find(|t| t.machine_name == name)
-            .expect("an available theme is a loaded one")
-    })
+    if !names.iter().any(|n| n == name) {
+        return None;
+    }
+    themes.into_iter().find(|t| t.machine_name == name)
 }
 
 /// The outcomes a redirect can ask the next page to speak, by key.
