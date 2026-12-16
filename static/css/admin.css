@@ -846,6 +846,54 @@
         font-weight: 700;
     }
 
+    /* The stage indicator (B431): where the viewer works, under the
+       masthead on every admin page. The words say it; the colour only
+       repeats it. */
+    .admin-stage {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--space-2) var(--space-5);
+        padding: var(--space-2) var(--space-5);
+        background: var(--surface-sunken);
+        border-block-end: 1px solid var(--border);
+    }
+
+    .admin-stage--staged {
+        background: var(--warning-surface);
+        border-block-end-color: var(--border-strong);
+        border-inline-start: 4px solid var(--accent);
+    }
+
+    .admin-stage__status {
+        margin: 0;
+    }
+
+    .admin-stage__switch {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--space-2);
+    }
+
+    .admin-stage__switch select {
+        min-block-size: var(--target);
+    }
+
+    .admin-stage__review {
+        color: var(--link);
+    }
+
+    .stage-cell__change,
+    .stage-cell__decision {
+        display: block;
+        font-size: 0.875em;
+    }
+
+    .stage-cell__decision {
+        color: var(--danger);
+    }
+
     /* The AI switch banner (B409b): on every admin page while any AI is off. */
     .ai-switch-banner {
         margin-block-end: var(--space-5);

@@ -1694,6 +1694,9 @@ impl Item {
     /// `ILIKE` pattern (see `routes::admin_list::ListQuery::like`), and a
     /// language. With `translations` (`trovato_content_translation` keeps its
     /// table) the title and the language match an item's translations too.
+    /// `changed_in` keeps the items a stage changes (B431): those created on
+    /// it, those it holds a pending revision of, and those it records a
+    /// deletion of.
     /// `order_by` must come from the listing's own allowed columns, never from
     /// the request; ties fall back to the newest change, then the id.
     #[allow(clippy::too_many_arguments)]
@@ -1704,6 +1707,7 @@ impl Item {
         title_like: Option<&str>,
         language: Option<&str>,
         translations: bool,
+        changed_in: Option<Uuid>,
         order_by: &str,
         limit: i64,
         offset: i64,
@@ -1740,6 +1744,16 @@ impl Item {
                 conditions.push_str(&format!(" AND language = ${n}"));
             }
         }
+        if changed_in.is_some() {
+            n += 1;
+            conditions.push_str(&format!(
+                " AND (stage_id = ${n} \
+                 OR EXISTS (SELECT 1 FROM stage_item_revision p \
+                     WHERE p.item_id = item.id AND p.stage_id = ${n}) \
+                 OR EXISTS (SELECT 1 FROM stage_deletion d WHERE d.entity_type = 'item' \
+                     AND d.entity_id = item.id::text AND d.stage_id = ${n}))"
+            ));
+        }
         // Ties fall back to the newest first, then the id, so a page is
         // stable; a sort by `changed` needs only the id after it.
         let ties = if order_by.starts_with("changed ") {
@@ -1775,6 +1789,10 @@ impl Item {
         if let Some(code) = language {
             list = list.bind(code);
             count = count.bind(code);
+        }
+        if let Some(stage) = changed_in {
+            list = list.bind(stage);
+            count = count.bind(stage);
         }
         let items = list
             .bind(limit)

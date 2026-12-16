@@ -650,7 +650,10 @@ fn the_edit_form_in_a_stage_says_when_live_changed_after_staging() {
         );
         assert!(form.contains(&notice), "{notice} not in {form}");
         // A notice, never a block: the form still offers Save.
-        assert!(form.contains("value=\"Save\""), "{form}");
+        assert!(
+            form.contains("name=\"op\"") && form.contains(">Save<"),
+            "{form}"
+        );
     });
 }
 
@@ -740,7 +743,10 @@ fn the_edit_form_on_live_names_the_stage_that_changes_the_item() {
             )),
             "{form}"
         );
-        assert!(form.contains("value=\"Save\""), "{form}");
+        assert!(
+            form.contains("name=\"op\"") && form.contains(">Save<"),
+            "{form}"
+        );
     });
 }
 

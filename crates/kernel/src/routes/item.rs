@@ -1394,6 +1394,12 @@ async fn item_form_page(
     {
         context.insert("content_lock", &lock);
     }
+    // Where else the item is changed (B431): notices, never a refusal.
+    if let Some(item) = item {
+        let working = super::helpers::viewer_stage(state, user, session).await;
+        let notices = super::stage_ui::edit_notices(state, user, working, item.id).await;
+        context.insert("stage_notices", &notices);
+    }
     super::helpers::inject_site_context(state, session, &mut context, &action).await;
     let html = state
         .theme()
@@ -2073,6 +2079,7 @@ async fn update_item(
             if request.posted.is_some()
                 && let Some(content_type) = state.content_types().get(&item.item_type)
             {
+                super::stage_ui::flash_saved_in_stage(&state, &session, stage).await;
                 return Ok(saved_landing(
                     &state,
                     &session,
