@@ -111,6 +111,9 @@ pub fn shared_runtime_handle() -> tokio::runtime::Handle {
 /// teardown written at the bottom of a test body is teardown that is skipped on
 /// exactly the run where it mattered.
 pub fn run_test<F: std::future::Future<Output = ()> + Send>(f: F) {
+    // Every test client reaches for the process default TLS provider; a test that
+    // builds one before any app has started would panic with "No provider set".
+    trovato_kernel::tls::install_crypto_provider();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| SHARED_RT.block_on(f)));
     run_deferred_cleanups();
     if let Err(payload) = outcome {
