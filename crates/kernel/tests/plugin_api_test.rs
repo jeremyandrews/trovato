@@ -1454,6 +1454,16 @@ fn a_multipart_post_hands_the_plugin_every_value_of_a_repeated_field() {
         assert_eq!(body["fields"]["title"], "x", "{body}");
         assert_eq!(body["fields"]["opts[]"], serde_json::json!(["only"]));
 
+        let file_id: Uuid = body["file_id"].as_str().unwrap().parse().unwrap();
+        let files = app.state.files().clone();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = files.delete(file_id).await;
+            let _ = sqlx::query("DELETE FROM users WHERE name = 'b344upload1'")
+                .execute(&db)
+                .await;
+        });
+
         disable_plugin(app).await;
     });
 }

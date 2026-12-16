@@ -1813,10 +1813,14 @@ fn is_multipart_content_type(headers: &HeaderMap) -> bool {
 #[derive(Default)]
 struct RawMultipart {
     /// Every non-file field, each name with all of its values in arrival
-    /// order, names in the order they first arrived. [`multipart_fields_json`]
-    /// turns it into the body the plugin receives: a name sent once is a JSON
-    /// string, a name sent more than once, or ending in `[]`, is an array.
-    fields: Vec<(String, Vec<String>)>,
+    /// order. [`multipart_fields_json`] turns it into the body the plugin
+    /// receives: a name sent once is a JSON string, a name sent more than
+    /// once, or ending in `[]`, is an array.
+    fields: std::collections::BTreeMap<String, Vec<String>>,
+    /// Bytes of names and values held in `fields`, so a body of many repeated
+    /// values is refused at [`MAX_REQUEST_BODY`] before it is grouped and
+    /// encoded.
+    field_bytes: usize,
     /// Every value a field named [`crate::routes::helpers::CSRF_FORM_FIELD`]
     /// carried, in arrival order. More than one is a forged or malformed body,
     /// not a coin flip — resolved the same way the url-encoded body's
@@ -1921,10 +1925,17 @@ async fn read_raw_multipart(
             if name == crate::routes::helpers::CSRF_FORM_FIELD {
                 raw.token_values.push(value.clone());
             }
-            match raw.fields.iter_mut().find(|(known, _)| *known == name) {
-                Some((_, values)) => values.push(value),
-                None => raw.fields.push((name, vec![value])),
+            raw.field_bytes = raw
+                .field_bytes
+                .saturating_add(name.len())
+                .saturating_add(value.len());
+            if raw.field_bytes > MAX_REQUEST_BODY {
+                return Err(error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Request body too large",
+                ));
             }
+            raw.fields.entry(name).or_default().push(value);
         }
     }
     Ok(raw)
@@ -1937,7 +1948,9 @@ async fn read_raw_multipart(
 /// convention for a multi value control) is always an array, even for one
 /// value, so a checkbox group does not change type with how many boxes are
 /// ticked. The CSRF field is left out.
-fn multipart_fields_json(fields: Vec<(String, Vec<String>)>) -> serde_json::Value {
+fn multipart_fields_json(
+    fields: std::collections::BTreeMap<String, Vec<String>>,
+) -> serde_json::Value {
     let mut object = serde_json::Map::new();
     for (name, mut values) in fields {
         if name == crate::routes::helpers::CSRF_FORM_FIELD {
@@ -2351,17 +2364,88 @@ mod tests {
 
     #[test]
     fn repeated_multipart_names_become_arrays_and_single_names_stay_strings() {
-        let fields = vec![
-            ("tag".to_string(), vec!["a".into(), "b".into(), "c".into()]),
-            ("title".to_string(), vec!["x".into()]),
-            ("opts[]".to_string(), vec!["one".into()]),
-            ("_token".to_string(), vec!["t".into()]),
-        ];
+        let fields = [
+            ("tag", vec!["a", "b", "c"]),
+            ("title", vec!["x"]),
+            ("opts[]", vec!["one"]),
+            ("_token", vec!["t"]),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.into_iter().map(String::from).collect()))
+        .collect();
         let json = multipart_fields_json(fields);
         assert_eq!(json["tag"], serde_json::json!(["a", "b", "c"]));
         assert_eq!(json["title"], serde_json::json!("x"));
         assert_eq!(json["opts[]"], serde_json::json!(["one"]));
         assert!(json.get("_token").is_none());
+    }
+
+    /// Run a hand built multipart body through the real reader.
+    async fn read_body(parts: &[(&str, Option<&str>, &str)]) -> Result<RawMultipart, Response> {
+        let boundary = "B344";
+        let mut body = String::new();
+        for (name, file, value) in parts {
+            body.push_str(&format!("--{boundary}\r\n"));
+            match file {
+                Some(f) => body.push_str(&format!(
+                    "Content-Disposition: form-data; name=\"{name}\"; filename=\"{f}\"\r\nContent-Type: text/plain\r\n\r\n"
+                )),
+                None => body.push_str(&format!(
+                    "Content-Disposition: form-data; name=\"{name}\"\r\n\r\n"
+                )),
+            }
+            body.push_str(value);
+            body.push_str("\r\n");
+        }
+        body.push_str(&format!("--{boundary}--\r\n"));
+        let request = axum::http::Request::post("/")
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(axum::body::Body::from(body))
+            .expect("request builds");
+        let mut multipart = Multipart::from_request(request, &())
+            .await
+            .expect("multipart parses");
+        read_raw_multipart(&mut multipart, 64 << 20).await
+    }
+
+    #[tokio::test]
+    async fn the_reader_keeps_every_repeated_value_beside_a_file() {
+        let raw = read_body(&[
+            ("tag", None, "a"),
+            ("tag", None, "b"),
+            ("file", Some("f.txt"), "bytes"),
+            ("tag", None, "c"),
+            ("title", None, "x"),
+            ("opts[]", None, "only"),
+        ])
+        .await
+        .map_err(|_| "reader refused")
+        .expect("reads");
+        assert_eq!(raw.files.len(), 1);
+        let json = multipart_fields_json(raw.fields);
+        assert_eq!(json["tag"], serde_json::json!(["a", "b", "c"]));
+        assert_eq!(json["title"], serde_json::json!("x"));
+        assert_eq!(json["opts[]"], serde_json::json!(["only"]));
+    }
+
+    #[tokio::test]
+    async fn the_reader_reports_two_token_values_so_the_gate_refuses_them() {
+        let raw = read_body(&[("_token", None, "one"), ("_token", None, "two")])
+            .await
+            .map_err(|_| "reader refused")
+            .expect("reads");
+        assert_eq!(raw.token_values, vec!["one", "two"]);
+    }
+
+    #[tokio::test]
+    async fn the_reader_refuses_text_fields_past_the_body_limit() {
+        let big = "v".repeat(MAX_REQUEST_BODY / 2 + 1);
+        let refused = read_body(&[("a", None, &big), ("a", None, &big)]).await;
+        let status = refused.err().map(|r| r.status());
+        assert_eq!(status, Some(StatusCode::PAYLOAD_TOO_LARGE));
     }
 
     #[test]
