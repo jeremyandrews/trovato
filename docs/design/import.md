@@ -276,7 +276,10 @@ one of `outsider`, `insider`, `individual`). The type is checked as the admin
 screen checks it: names, permissions, creator roles, cardinality of at least 1,
 no group type listed as content, no content type dropped while items of it are
 still in its groups. The item type of the same name must exist already, so a
-port imports the site's content types (`trovato config import`) first. A stored
+port imports the site's content types (`trovato config import`) first. In a run
+for a site (`trovato import --site`) that is one of the site's own content
+types (`site_item_type`) or one of the network's; in a run for the main site,
+one of the network's. A stored
 type that differs is changed to what the record says; one that is the same is
 unchanged.
 
