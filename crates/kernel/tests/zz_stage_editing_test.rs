@@ -1078,8 +1078,14 @@ fn the_content_list_stage_column_costs_no_query_per_row() {
         assert_eq!(rows(&page).len(), 10, "{page}");
         assert!(page.contains(&spring.label), "{page}");
         get_ok(app, &cookies, &one_path).await;
-        let one_count = statements_of(app, &cookies, &one_path).await;
-        let ten_count = statements_of(app, &cookies, &ten_path).await;
+        // Another process on the database can clear a cache between the warm
+        // up and a measurement, which only ever adds statements: each page is
+        // measured five times, interleaved, and its fewest is its cost.
+        let (mut one_count, mut ten_count) = (usize::MAX, usize::MAX);
+        for _ in 0..5 {
+            one_count = one_count.min(statements_of(app, &cookies, &one_path).await);
+            ten_count = ten_count.min(statements_of(app, &cookies, &ten_path).await);
+        }
         assert!(
             ten_count < one_count + 5,
             "ten staged rows cost {ten_count} statements, one cost {one_count}: \
