@@ -217,7 +217,7 @@ fn cargo_build_one(
 /// target's share of a bundle).
 pub fn list_tests(b: &Binary) -> Result<Vec<(String, bool)>, Fail> {
     let list = |ignored: bool| -> Result<String, Fail> {
-        let mut cmd = Command::new(&b.exe);
+        let mut cmd = test_command(&b.exe);
         cmd.args(["--list", "--format", "terse"]);
         if ignored {
             cmd.arg("--ignored");
@@ -665,6 +665,28 @@ fn which(name: &str) -> Option<PathBuf> {
         })
 }
 
+/// A command for a test binary. `cargo run`, which starts the gate, gives it
+/// `CARGO_PKG_*` and a few more variables about trovato-ci-tools; a test
+/// process gets none of them, as it got none from the Python gate.
+fn test_command(exe: &str) -> Command {
+    let mut c = Command::new(exe);
+    for (k, _) in std::env::vars_os() {
+        let name = k.to_string_lossy();
+        if name.starts_with("CARGO_PKG_")
+            || matches!(
+                name.as_ref(),
+                "CARGO_CRATE_NAME"
+                    | "CARGO_BIN_NAME"
+                    | "CARGO_PRIMARY_PACKAGE"
+                    | "CARGO_MANIFEST_PATH"
+            )
+        {
+            c.env_remove(&k);
+        }
+    }
+    c
+}
+
 /// One finished process that failed.
 struct Failure {
     unit: usize,
@@ -793,7 +815,7 @@ pub fn run_gate(
                 let fh2 = fh
                     .try_clone()
                     .map_err(|e| Fail::msg(format!("{}: {e}", log.display())))?;
-                let mut c = Command::new(&cmd[0]);
+                let mut c = test_command(&cmd[0]);
                 c.args(&cmd[1..])
                     .current_dir(&u.binary.cwd)
                     .env("RUSTC_BOOTSTRAP", "1")

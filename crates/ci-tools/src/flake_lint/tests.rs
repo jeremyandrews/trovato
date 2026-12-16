@@ -6,8 +6,10 @@
 
 use super::run;
 
-/// Runs the lint on a repository of `files` (dedented as written) and the
-/// allowlist `allow`: the exit code and the output.
+/// Runs the lint on a repository of `files` and the allowlist `allow`: the
+/// exit code and the output. A fixture writes `SAY!(`, `ESAY!(` and `PG_EXT`
+/// for `println!(`, `eprintln!(` and `pg_extension`, so this file holds no
+/// skip or probe of its own for the lint to find.
 fn lint(files: &[(&str, &str)], allow: &str) -> (i32, String) {
     let d = tempfile::tempdir().unwrap();
     let root = d.path();
@@ -16,6 +18,10 @@ fn lint(files: &[(&str, &str)], allow: &str) -> (i32, String) {
     for (path, text) in files {
         let p = root.join(path);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let text = text
+            .replace("ESAY!(", "eprintln!(")
+            .replace("SAY!(", "println!(")
+            .replace("PG_EXT", concat!("pg_", "extension"));
         std::fs::write(p, text).unwrap();
     }
     std::fs::create_dir_all(root.join("crates")).unwrap();
@@ -32,7 +38,7 @@ fn test_a_skip_without_a_switch_fails() {
             r#"#[test]
 fn t() {
     if std::env::var("X").is_err() {
-        eprintln!("skipping: no X");
+        ESAY!("skipping: no X");
         return;
     }
 }
@@ -54,14 +60,14 @@ fn test_a_skip_with_a_switch_or_a_requiring_helper_passes() {
 fn t() {
     if !found() {
         assert!(std::env::var_os("TROVATO_REQUIRE_X").is_none(), "X is required");
-        println!("SKIPPED: no X");
+        SAY!("SKIPPED: no X");
         return;
     }
 }
 #[test]
 fn u() {
     if !probe() {
-        println!("skipped");
+        SAY!("skipped");
         return;
     }
 }
@@ -72,7 +78,7 @@ fn u() {
                 r#"pub const REQUIRE_X_ENV: &str = "TROVATO_TEST_REQUIRE_X";
 pub fn probe() -> bool {
     let required = std::env::var(REQUIRE_X_ENV).is_ok();
-    let ok = query("SELECT 1 FROM pg_extension WHERE extname = 'x'");
+    let ok = query("SELECT 1 FROM PG_EXT WHERE extname = 'x'");
     assert!(ok || !required);
     ok
 }
@@ -99,7 +105,7 @@ fn test_a_method_or_another_files_helper_named_like_a_requiring_one_does_not_cou
 fn t() {
     flag.store(true);
     if !found() {
-        println!("skipping");
+        SAY!("skipping");
         return;
     }
     store();
@@ -118,7 +124,7 @@ fn test_an_extension_probe_in_a_test_fails() {
         &[(
             "crates/k/tests/a_test.rs",
             r#"async fn t(db: &Pool) {
-    let has: bool = q("SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'vector')");
+    let has: bool = q("SELECT EXISTS(SELECT 1 FROM PG_EXT WHERE extname = 'vector')");
     if !has { return; }
 }
 "#,
@@ -146,7 +152,7 @@ mod tests;
                 "crates/k/src/plan_tests.rs",
                 r#"#[test]
 fn t() {
-    if !q("SELECT 1 FROM pg_extension WHERE extname = 'vector'") {
+    if !q("SELECT 1 FROM PG_EXT WHERE extname = 'vector'") {
         return;
     }
 }
@@ -165,7 +171,7 @@ fn test_an_allowlisted_line_passes_and_a_stale_entry_is_a_note() {
     let (rc, out) = lint(
         &[(
             "crates/k/tests/a_test.rs",
-            "#[test]\nfn t() {\n    println!(\"skipping: no X\");\n}\n",
+            "#[test]\nfn t() {\n    SAY!(\"skipping: no X\");\n}\n",
         )],
         "crates/k/tests/a_test.rs|skipping: no X # a reason\ncrates/k/src/gone.rs|x # gone\n",
     );

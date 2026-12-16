@@ -1,4 +1,4 @@
-# Lines scripts/flake_lint.py may let stand: `<path>|<text on the line> # reason`.
+# Lines the flake lint (crates/ci-tools/src/flake_lint.rs) may let stand: `<path>|<text on the line> # reason`.
 # The text is matched as a substring of the line, so an entry survives the
 # line moving. An entry that matches nothing is reported, not failed: remove
 # it when you see the note.

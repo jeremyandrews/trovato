@@ -2,8 +2,9 @@
 #
 # The flake lint: a test that skips when a service is missing with no switch
 # that makes CI fail instead, and a fixed path under the system temporary
-# directory. scripts/flake_lint.py has the rules; the allowed lines are in
-# scripts/flake-lint-allowlist.txt.
+# directory. The `flake-lint` binary of crates/ci-tools (src/flake_lint.rs)
+# has the rules; the allowed lines are in scripts/flake-lint-allowlist.txt.
 set -euo pipefail
-command -v python3 > /dev/null || { echo "the flake lint needs python3" >&2; exit 2; }
-exec python3 "$(cd "$(dirname "$0")" && pwd)/flake_lint.py" "$@"
+command -v cargo > /dev/null || { echo "the flake lint needs cargo" >&2; exit 2; }
+exec cargo run --locked --quiet --manifest-path "$(cd "$(dirname "$0")/.." && pwd)/Cargo.toml" \
+    -p trovato-ci-tools --bin flake-lint -- "$@"
