@@ -10,6 +10,17 @@ use uuid::Uuid;
 
 use super::stage::LIVE_STAGE_ID;
 
+/// Item columns needed for a site listing, without the content document.
+#[derive(sqlx::FromRow)]
+pub(crate) struct ItemSummary {
+    pub(crate) id: Uuid,
+    #[sqlx(rename = "type")]
+    pub(crate) item_type: String,
+    pub(crate) status: i16,
+    pub(crate) title: String,
+    pub(crate) changed: i64,
+}
+
 /// Item record (content record).
 ///
 /// SYNC: field names and types must match `crates/plugin-sdk/src/types.rs` Item.
@@ -1498,6 +1509,41 @@ impl Item {
         .context("failed to list all items")?;
 
         Ok(items)
+    }
+
+    /// One keyset page of items, by id ascending: those after `after` (the
+    /// last id of the page before; `None` starts at the first), at most
+    /// `limit`, of `item_type` and `status` when given, on every stage.
+    ///
+    /// Read in the current scope as every other list here is, so inside a
+    /// site's scope it lists that site's items alone. The cursor excludes
+    /// any later insert with an id at or below it.
+    pub(crate) async fn keyset_page(
+        pool: &PgPool,
+        item_type: Option<&str>,
+        status: Option<i16>,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<ItemSummary>> {
+        let (conditions, n) =
+            filter_conditions(item_type.is_some(), status.is_some(), false, false, None);
+        let sql = format!(
+            "SELECT id, type, status, title, changed FROM item WHERE (${n}::uuid IS NULL OR id > ${n}){conditions} ORDER BY id LIMIT ${}",
+            n + 1
+        );
+        let mut query = sqlx::query_as::<_, ItemSummary>(AssertSqlSafe(sql));
+        if let Some(t) = item_type {
+            query = query.bind(t);
+        }
+        if let Some(s) = status {
+            query = query.bind(s);
+        }
+        query
+            .bind(after)
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+            .context("failed to list a page of items")
     }
 
     /// List items with optional filters, on every stage.

@@ -1,0 +1,22 @@
+# The `media_figure` look (docs/media.md): a media item's file as one figure.
+label = "Media figure"
+accepts = ["file"]
+draw = "kernel"
+
+[[settings]]
+name = "alt_field"
+label = "Alt text field"
+type = "field"
+types = ["text"]
+
+[[settings]]
+name = "caption_field"
+label = "Caption field"
+type = "field"
+types = ["text", "text_long"]
+
+[[settings]]
+name = "credit_field"
+label = "Credit field"
+type = "field"
+types = ["text"]

@@ -44,6 +44,7 @@ pub mod redirect;
 pub mod reserved_path;
 pub mod role;
 pub mod session_registry;
+pub mod site_items;
 pub mod site_roles;
 pub mod tenant_service;
 pub mod text_translate;

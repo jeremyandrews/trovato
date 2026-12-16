@@ -509,7 +509,7 @@ a link.
 |---|---|---|
 | `item` | the item: `id`, `title`, `type`, `fields`, `status`, `created`, and the rest | the row |
 | `children` | the rendered field HTML and plugin render output | the field pipeline |
-| `referenced_items` | `{field_name: [{id, title, type, url, files: [{id, url, path, filename, mime, size, alt}], image}]}` | `RecordReference` fields: the items the viewer may view, each with its own files the viewer may be served. `image` is the first of them that is an image, or null |
+| `referenced_items` | `{field_name: [{id, title, type, url, files: [{id, url, path, filename, mime, size, alt}], image, caption, credit}]}` | `RecordReference` fields: the items the viewer may view, each with its own files the viewer may be served. `image` is the first of them that is an image, or null; `caption` is filtered HTML and `credit` plain text, each null when empty |
 | `referenced_files` | `{field_name: [{id, url, path, filename, mime, size, alt}]}` | `File` fields: the files the viewer may be served. `url` is the file's `/files/{path}` address; there is no download route by id |
 | `referenced_tags` | `{field_name: [{id, label, slug, url, ancestors: [{id, label, slug, url}]}]}` | `CategoryReference` fields: the tags, each with its ancestors root first |
 | `reverse_references` | `{type_name: [{id, title}]}` | items whose `RecordReference` fields point at this one |
