@@ -15,7 +15,8 @@ use trovato_kernel::models::{CreateUrlAlias, UrlAlias};
 #[test]
 fn test_alias_create_and_lookup() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("url_alias_test:test_alias_create_and_lookup");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("url_alias_test:test_alias_create_and_lookup");
         TURN.hold().await;
         let app = shared_app().await;
 
@@ -56,7 +57,8 @@ fn test_alias_create_and_lookup() {
 #[test]
 fn test_alias_canonical_url() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("url_alias_test:test_alias_canonical_url");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("url_alias_test:test_alias_canonical_url");
         TURN.hold().await;
         let app = shared_app().await;
 
@@ -90,7 +92,8 @@ fn test_alias_canonical_url() {
 #[test]
 fn test_alias_multiple_for_same_source() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("url_alias_test:test_alias_multiple_for_same_source");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("url_alias_test:test_alias_multiple_for_same_source");
         TURN.hold().await;
         let app = shared_app().await;
 
@@ -188,7 +191,8 @@ fn test_alias_update() {
 #[test]
 fn test_alias_delete_by_source() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("url_alias_test:test_alias_delete_by_source");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("url_alias_test:test_alias_delete_by_source");
         TURN.hold().await;
         let app = shared_app().await;
 
@@ -275,7 +279,8 @@ fn test_alias_upsert() {
 #[test]
 fn test_alias_list_and_count() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("url_alias_test:test_alias_list_and_count");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("url_alias_test:test_alias_list_and_count");
         TURN.hold().await;
         let app = shared_app().await;
 
@@ -331,7 +336,8 @@ fn test_alias_list_and_count() {
 #[test]
 fn test_e2e_middleware_rewrites_alias_to_source() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("url_alias_test:test_e2e_middleware_rewrites_alias_to_source");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("url_alias_test:test_e2e_middleware_rewrites_alias_to_source");
         TURN.hold().await;
         let app = shared_app().await;
 
@@ -399,7 +405,8 @@ fn test_e2e_middleware_rewrites_alias_to_source() {
 #[test]
 fn test_e2e_middleware_passthrough_for_non_alias() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("url_alias_test:test_e2e_middleware_passthrough_for_non_alias");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("url_alias_test:test_e2e_middleware_passthrough_for_non_alias");
         TURN.hold().await;
         let app = shared_app().await;
 
@@ -425,7 +432,8 @@ fn test_e2e_middleware_passthrough_for_non_alias() {
 #[test]
 fn test_e2e_middleware_skips_system_paths() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("url_alias_test:test_e2e_middleware_skips_system_paths");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("url_alias_test:test_e2e_middleware_skips_system_paths");
         TURN.hold().await;
         let app = shared_app().await;
 
@@ -445,7 +453,8 @@ fn test_e2e_middleware_skips_system_paths() {
 #[test]
 fn test_e2e_admin_alias_list_requires_auth() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("url_alias_test:test_e2e_admin_alias_list_requires_auth");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("url_alias_test:test_e2e_admin_alias_list_requires_auth");
         TURN.hold().await;
         let app = shared_app().await;
 
@@ -470,7 +479,8 @@ fn test_e2e_admin_alias_list_requires_auth() {
 #[test]
 fn test_e2e_middleware_preserves_query_string() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("url_alias_test:test_e2e_middleware_preserves_query_string");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("url_alias_test:test_e2e_middleware_preserves_query_string");
         TURN.hold().await;
         let app = shared_app().await;
 
@@ -557,7 +567,8 @@ fn test_e2e_middleware_preserves_query_string() {
 #[test]
 fn language_prefixed_routes_are_served_not_404() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("url_alias_test:language_prefixed_routes_are_served_not_404");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("url_alias_test:language_prefixed_routes_are_served_not_404");
         TURN.hold().await;
         let app = shared_app().await;
 
@@ -581,7 +592,9 @@ fn language_prefixed_routes_are_served_not_404() {
 #[test]
 fn a_language_prefix_does_not_conjure_a_missing_page() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("url_alias_test:a_language_prefix_does_not_conjure_a_missing_page");
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "url_alias_test:a_language_prefix_does_not_conjure_a_missing_page",
+        );
         TURN.hold().await;
         let app = shared_app().await;
 
@@ -654,7 +667,8 @@ fn token_in(html: &str) -> String {
 #[test]
 fn the_alias_forms_go_through_the_pipeline() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("url_alias_test:the_alias_forms_go_through_the_pipeline");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("url_alias_test:the_alias_forms_go_through_the_pipeline");
         TURN.hold().await;
         let app = shared_app().await;
         let name = common::username("b83c_alias");
@@ -775,7 +789,8 @@ fn the_alias_forms_go_through_the_pipeline() {
 #[test]
 fn test_e2e_reserved_path_cannot_be_aliased() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("url_alias_test:test_e2e_reserved_path_cannot_be_aliased");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("url_alias_test:test_e2e_reserved_path_cannot_be_aliased");
         TURN.hold().await;
         let app = shared_app().await;
         let aliases = app.state.aliases();
@@ -831,7 +846,8 @@ fn test_e2e_reserved_path_cannot_be_aliased() {
 #[test]
 fn test_e2e_a_non_language_prefix_is_not_stripped() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("url_alias_test:test_e2e_a_non_language_prefix_is_not_stripped");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("url_alias_test:test_e2e_a_non_language_prefix_is_not_stripped");
         TURN.hold().await;
         let app = shared_app().await;
         let alias = format!("/tv/search/{}", uuid::Uuid::now_v7().simple());

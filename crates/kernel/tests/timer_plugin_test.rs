@@ -42,7 +42,7 @@ fn serial<F: std::future::Future<Output = ()> + Send>(body: F) {
     // process claims this process's timers too: take turns across processes.
     common::run_test(async {
         FIXTURE_TIMERS.hold().await;
-        body.await
+        body.await;
     });
 }
 

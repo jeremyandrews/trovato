@@ -132,7 +132,9 @@ async fn drawn_fields(app: &TestApp, id: Uuid) -> (Vec<String>, String) {
 #[test]
 fn an_imported_lens_orders_and_labels_the_item_page() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("lens_config_test:an_imported_lens_orders_and_labels_the_item_page");
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "lens_config_test:an_imported_lens_orders_and_labels_the_item_page",
+        );
         TURN.hold().await;
         let app = shared_app().await;
         put_type(app, IMPORTED_TYPE).await;
@@ -192,7 +194,9 @@ fn an_imported_lens_orders_and_labels_the_item_page() {
 #[test]
 fn a_lens_naming_a_field_the_type_lacks_is_refused_and_writes_nothing() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("lens_config_test:a_lens_naming_a_field_the_type_lacks_is_refused_and_writes_nothing");
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "lens_config_test:a_lens_naming_a_field_the_type_lacks_is_refused_and_writes_nothing",
+        );
         TURN.hold().await;
         let app = shared_app().await;
         put_type(app, REFUSED_TYPE).await;
@@ -220,7 +224,9 @@ fn a_lens_naming_a_field_the_type_lacks_is_refused_and_writes_nothing() {
 #[test]
 fn a_stored_lens_that_no_longer_parses_is_disabled_and_the_default_draws() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("lens_config_test:a_stored_lens_that_no_longer_parses_is_disabled_and_the_default_draws");
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "lens_config_test:a_stored_lens_that_no_longer_parses_is_disabled_and_the_default_draws",
+        );
         TURN.hold().await;
         let app = shared_app().await;
         put_type(app, BROKEN_TYPE).await;
@@ -310,7 +316,8 @@ async fn put_chain_item(
 #[test]
 fn a_file_two_lenses_down_is_drawn() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("lens_config_test:a_file_two_lenses_down_is_drawn");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("lens_config_test:a_file_two_lenses_down_is_drawn");
         TURN.hold().await;
         let app = shared_app().await;
         put_chain_type(
@@ -422,7 +429,9 @@ const META_TARGET: &str = "lens_cfg_meta_target";
 #[test]
 fn the_item_page_draws_its_dates_its_terms_and_a_target_s_dates() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("lens_config_test:the_item_page_draws_its_dates_its_terms_and_a_target_s_dates");
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "lens_config_test:the_item_page_draws_its_dates_its_terms_and_a_target_s_dates",
+        );
         TURN.hold().await;
         let app = shared_app().await;
         put_chain_type(app, META_TARGET, Vec::new()).await;
@@ -525,7 +534,9 @@ const SEARCH_TYPE: &str = "lens_cfg_search";
 #[test]
 fn a_search_result_lens_draws_the_fields_it_names() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("lens_config_test:a_search_result_lens_draws_the_fields_it_names");
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "lens_config_test:a_search_result_lens_draws_the_fields_it_names",
+        );
         TURN.hold().await;
         let app = shared_app().await;
         let fields = vec![

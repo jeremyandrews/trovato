@@ -213,7 +213,9 @@ async fn admin_cookies(app: &TestApp) -> String {
 /// The site settings page offers no SMTP input, and renders no password.
 #[tokio::test]
 async fn the_site_page_has_no_smtp_inputs_and_no_password() {
-    SMTP_KEYS_TURN.hold_while(the_site_page_has_no_smtp_inputs_and_no_password_body()).await;
+    SMTP_KEYS_TURN
+        .hold_while(the_site_page_has_no_smtp_inputs_and_no_password_body())
+        .await;
 }
 
 async fn the_site_page_has_no_smtp_inputs_and_no_password_body() {
@@ -247,7 +249,9 @@ async fn the_site_page_has_no_smtp_inputs_and_no_password_body() {
 /// set.
 #[tokio::test]
 async fn the_site_page_shows_the_effective_smtp_configuration() {
-    SMTP_KEYS_TURN.hold_while(the_site_page_shows_the_effective_smtp_configuration_body()).await;
+    SMTP_KEYS_TURN
+        .hold_while(the_site_page_shows_the_effective_smtp_configuration_body())
+        .await;
 }
 
 async fn the_site_page_shows_the_effective_smtp_configuration_body() {
@@ -274,7 +278,9 @@ async fn the_site_page_shows_the_effective_smtp_configuration_body() {
 /// A POST that still carries the old SMTP fields stores none of them.
 #[tokio::test]
 async fn a_post_carrying_smtp_fields_stores_nothing() {
-    SMTP_KEYS_TURN.hold_while(a_post_carrying_smtp_fields_stores_nothing_body()).await;
+    SMTP_KEYS_TURN
+        .hold_while(a_post_carrying_smtp_fields_stores_nothing_body())
+        .await;
 }
 
 async fn a_post_carrying_smtp_fields_stores_nothing_body() {
@@ -304,7 +310,9 @@ async fn a_post_carrying_smtp_fields_stores_nothing_body() {
 /// key, by file name or by content.
 #[tokio::test]
 async fn the_config_export_contains_no_smtp_key() {
-    SMTP_KEYS_TURN.hold_while(the_config_export_contains_no_smtp_key_body()).await;
+    SMTP_KEYS_TURN
+        .hold_while(the_config_export_contains_no_smtp_key_body())
+        .await;
 }
 
 async fn the_config_export_contains_no_smtp_key_body() {
@@ -352,7 +360,9 @@ async fn the_config_export_contains_no_smtp_key_body() {
 /// read from the file that ships, to them.
 #[tokio::test]
 async fn the_migration_deletes_every_smtp_key() {
-    SMTP_KEYS_TURN.hold_while(the_migration_deletes_every_smtp_key_body()).await;
+    SMTP_KEYS_TURN
+        .hold_while(the_migration_deletes_every_smtp_key_body())
+        .await;
 }
 
 async fn the_migration_deletes_every_smtp_key_body() {

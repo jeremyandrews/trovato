@@ -351,3 +351,14 @@ both runs: 59 of 70 index files, mostly `fragment/*.pf_fragment`, differ
 from a full `pagefind` CLI build. Its output directories are per process.
 It needs `PAGEFIND_BIN`, which the gate sets and most local runs do not, so
 it is a real byte difference the gate exposes. Its own investigation.
+
+## BG106b status
+
+Fixes for the fixed-name, unguarded-state, left-over-state, pattern-cleanup,
+pool, count, role-grid, rate-limit and timer classes are committed. The
+two-at-once, 20-run confirmation per class was not completed: the run that
+finished this work had no PostgreSQL available. The seven undiagnosed
+targets (`bulk_action_test`, `admin_timers_test`, `alias_resolution_test`,
+`category_reference_test`, `plugin_api_test`, `stage_admin_test`,
+`tools_forms_items_test`) received per-test unique names and locks but their
+causes are not confirmed by a run. `tokenizer_parity` stays out.

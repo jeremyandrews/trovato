@@ -201,7 +201,8 @@ async fn post_ajax_add_field(
 #[test]
 fn the_form_refuses_a_field_name_the_type_already_has() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("dup_field:the_form_refuses_a_field_name_the_type_already_has");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("dup_field:the_form_refuses_a_field_name_the_type_already_has");
         TURN.hold().await;
         let app = shared_app().await;
         seed_scratch_type(app, FORM_TYPE).await;
@@ -281,7 +282,9 @@ fn the_form_refuses_a_field_name_the_type_already_has() {
 #[test]
 fn the_ajax_path_refuses_a_field_name_the_type_already_has() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("dup_field:the_ajax_path_refuses_a_field_name_the_type_already_has");
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "dup_field:the_ajax_path_refuses_a_field_name_the_type_already_has",
+        );
         TURN.hold().await;
         let app = shared_app().await;
         seed_scratch_type(app, AJAX_TYPE).await;
@@ -354,7 +357,8 @@ fn the_ajax_path_refuses_a_field_name_the_type_already_has() {
 #[test]
 fn adding_a_field_keeps_the_types_other_settings_keys() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("dup_field:adding_a_field_keeps_the_types_other_settings_keys");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("dup_field:adding_a_field_keeps_the_types_other_settings_keys");
         TURN.hold().await;
         let app = shared_app().await;
         seed_scratch_type(app, MERGE_TYPE).await;
@@ -396,7 +400,9 @@ fn adding_a_field_keeps_the_types_other_settings_keys() {
 #[test]
 fn an_unknown_field_type_is_refused_rather_than_silently_text() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("dup_field:an_unknown_field_type_is_refused_rather_than_silently_text");
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "dup_field:an_unknown_field_type_is_refused_rather_than_silently_text",
+        );
         TURN.hold().await;
         let app = shared_app().await;
         seed_scratch_type(app, UNKNOWN_TYPE).await;
@@ -457,7 +463,9 @@ fn an_unknown_field_type_is_refused_rather_than_silently_text() {
 #[test]
 fn the_migration_drops_duplicate_field_definitions_and_is_idempotent() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("dup_field:the_migration_drops_duplicate_field_definitions_and_is_idempotent");
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "dup_field:the_migration_drops_duplicate_field_definitions_and_is_idempotent",
+        );
         TURN.hold().await;
         let app = shared_app().await;
         const SCRATCH: &str = "dup_field_migration";

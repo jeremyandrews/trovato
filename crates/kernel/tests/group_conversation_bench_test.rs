@@ -118,7 +118,8 @@ fn display(per_page: u32) -> QueryDisplay {
 #[ignore = "a benchmark: run with --ignored against a quiet database"]
 fn a_million_conversations() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("conversation_seed:a_million_conversations");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("conversation_seed:a_million_conversations");
         TURN.hold().await;
         let app = shared_app().await;
         let pool = app.db.clone();

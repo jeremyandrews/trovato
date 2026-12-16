@@ -129,11 +129,13 @@ async fn ensure_tag(
         .await;
     match created {
         Ok(tag) => tag.id,
-        Err(error) => trovato_kernel::models::Tag::find_by_slug(&app.db, category, slug)
-            .await
-            .unwrap()
-            .unwrap_or_else(|| panic!("create tag: {error:#}"))
-            .id,
+        Err(error) => {
+            trovato_kernel::models::Tag::find_by_slug(&app.db, category, slug)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("create tag: {error:#}"))
+                .id
+        }
     }
 }
 

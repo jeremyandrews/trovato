@@ -189,7 +189,9 @@ async fn post_edit_form(app: &TestApp, cookies: &str, type_name: &str) {
 #[test]
 fn the_edit_form_keeps_the_types_fields_and_other_settings() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("keep_fields:the_edit_form_keeps_the_types_fields_and_other_settings");
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "keep_fields:the_edit_form_keeps_the_types_fields_and_other_settings",
+        );
         TURN.hold().await;
         let app = shared_app().await;
         seed_scratch_type(app, EDIT_TYPE).await;
@@ -243,7 +245,9 @@ fn the_edit_form_keeps_the_types_fields_and_other_settings() {
 #[test]
 fn the_edit_form_keeps_the_types_fields_across_a_reload() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("keep_fields:the_edit_form_keeps_the_types_fields_across_a_reload");
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "keep_fields:the_edit_form_keeps_the_types_fields_across_a_reload",
+        );
         TURN.hold().await;
         let app = shared_app().await;
         seed_scratch_type(app, RELOAD_TYPE).await;
@@ -281,7 +285,9 @@ fn the_edit_form_keeps_the_types_fields_across_a_reload() {
 #[test]
 fn the_add_form_refuses_a_machine_name_only_the_database_knows() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("keep_fields:the_add_form_refuses_a_machine_name_only_the_database_knows");
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "keep_fields:the_add_form_refuses_a_machine_name_only_the_database_knows",
+        );
         TURN.hold().await;
         let app = shared_app().await;
         app.cleanup_content_type_on_exit(ADD_TYPE);
@@ -367,7 +373,8 @@ fn the_add_form_refuses_a_machine_name_only_the_database_knows() {
 #[test]
 fn a_field_edit_after_a_type_edit_keeps_both_fields() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("keep_fields:a_field_edit_after_a_type_edit_keeps_both_fields");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("keep_fields:a_field_edit_after_a_type_edit_keeps_both_fields");
         TURN.hold().await;
         let app = shared_app().await;
         seed_scratch_type(app, FIELD_EDIT_TYPE).await;
@@ -490,7 +497,8 @@ async fn post_with_errors(
 #[test]
 fn b83c_the_content_type_form_is_a_pipeline_form() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("keep_fields:b83c_the_content_type_form_is_a_pipeline_form");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("keep_fields:b83c_the_content_type_form_is_a_pipeline_form");
         TURN.hold().await;
         let app = shared_app().await;
         let cookies = app
@@ -537,7 +545,9 @@ fn b83c_the_content_type_form_is_a_pipeline_form() {
 #[test]
 fn b83c_the_field_list_and_field_forms_are_pipeline_forms() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("keep_fields:b83c_the_field_list_and_field_forms_are_pipeline_forms");
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "keep_fields:b83c_the_field_list_and_field_forms_are_pipeline_forms",
+        );
         TURN.hold().await;
         let app = shared_app().await;
         seed_scratch_type(app, PIPELINE_TYPE).await;
@@ -645,7 +655,8 @@ fn b83c_the_field_list_and_field_forms_are_pipeline_forms() {
 #[test]
 fn b83c_the_search_settings_forms_are_pipeline_forms() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("keep_fields:b83c_the_search_settings_forms_are_pipeline_forms");
+        static TURN: common::SiteLock =
+            common::SiteLock::new("keep_fields:b83c_the_search_settings_forms_are_pipeline_forms");
         TURN.hold().await;
         let app = shared_app().await;
         seed_scratch_type(app, PIPELINE_SEARCH_TYPE).await;
