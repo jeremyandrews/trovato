@@ -773,7 +773,7 @@ impl Fake {
     fn logs(&self) -> Logs {
         Logs {
             dir: Some(self.tmp.path().join("logs")),
-            temp_root: self.tmp.path().to_path_buf(),
+            temp_root: Some(self.tmp.path().to_path_buf()),
         }
     }
 
@@ -932,7 +932,7 @@ fn test_the_log_directory_is_its_own_and_removed_on_a_pass() {
     let d = tempfile::tempdir().unwrap();
     let logs = Logs {
         dir: None,
-        temp_root: d.path().to_path_buf(),
+        temp_root: Some(d.path().to_path_buf()),
     };
     let listing = || -> Vec<String> {
         std::fs::read_dir(d.path())
@@ -1004,7 +1004,7 @@ impl Plan {
     fn logs(&self) -> Logs {
         Logs {
             dir: Some(self.bins.path().join("logs")),
-            temp_root: self.bins.path().to_path_buf(),
+            temp_root: Some(self.bins.path().to_path_buf()),
         }
     }
 

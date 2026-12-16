@@ -152,6 +152,8 @@ fn cargo_build_one(
         .args(&args[1..])
         .current_dir(root)
         .stdout(Stdio::piped())
+        // Progress and compiler errors reach the terminal, as they did.
+        .stderr(Stdio::inherit())
         .output()
         .map_err(|e| Fail::msg(format!("cannot run cargo: {e}")))?;
     let mut built = Built::new();
@@ -634,20 +636,20 @@ pub fn plan_units(
 pub struct Logs {
     /// `FLAKE_GATE_LOGS` when set and not empty: kept (CI uploads it).
     pub dir: Option<PathBuf>,
-    /// Otherwise a directory made for this run alone under this one, removed
-    /// when the gate passes.
-    pub temp_root: PathBuf,
+    /// Otherwise a directory made for this run alone, removed when the gate
+    /// passes: under this one, or the system temporary directory when `None`.
+    pub temp_root: Option<PathBuf>,
 }
 
 impl Logs {
-    /// From the environment: `FLAKE_GATE_LOGS`, and the system temporary
+    /// From the environment: `FLAKE_GATE_LOGS`, else the system temporary
     /// directory.
     pub fn from_env() -> Self {
         Logs {
             dir: std::env::var_os("FLAKE_GATE_LOGS")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
-            temp_root: std::env::temp_dir(),
+            temp_root: None,
         }
     }
 }
@@ -768,15 +770,13 @@ pub fn run_gate(
             (d.clone(), false)
         }
         None => {
-            let d = tempfile::Builder::new()
-                .prefix("flake-gate-")
-                .tempdir_in(&logs.temp_root)
-                .map_err(|e| {
-                    Fail::msg(format!(
-                        "a log directory in {}: {e}",
-                        logs.temp_root.display()
-                    ))
-                })?;
+            let mut b = tempfile::Builder::new();
+            b.prefix("flake-gate-");
+            let d = match &logs.temp_root {
+                Some(root) => b.tempdir_in(root),
+                None => b.tempdir(),
+            }
+            .map_err(|e| Fail::msg(format!("a log directory: {e}")))?;
             (d.keep(), true)
         }
     };

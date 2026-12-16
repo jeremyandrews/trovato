@@ -39,7 +39,6 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::flake_gate::lex::{Item, Sources, code_only, innermost, parse_items, read_text};
-use crate::flake_gate::select::SHARED_HELPER_DIRS;
 use crate::pystr::{re, splitlines};
 
 static REQUIRE_SWITCH: LazyLock<Regex> = LazyLock::new(|| {
@@ -61,8 +60,12 @@ or call a helper that does (common::semantic::pgvector_available)";
 
 const ALLOWLIST: &str = "scripts/flake-lint-allowlist.txt";
 
+/// The shared test helper crates, whole (the gate's selection reads only
+/// their `src/`).
+const SHARED_HELPER_CRATES: [&str; 2] = ["crates/kernel-test-common/", "crates/test-utils/"];
+
 fn is_shared(rel: &str) -> bool {
-    SHARED_HELPER_DIRS.iter().any(|d| rel.starts_with(d))
+    SHARED_HELPER_CRATES.iter().any(|d| rel.starts_with(d))
 }
 
 /// Whether the whole file is test code: under a `tests/` directory, a shared

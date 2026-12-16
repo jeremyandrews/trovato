@@ -356,8 +356,15 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
         use rand::Rng;
         rand::rngs::OsRng.gen_range(1..(1u64 << 31))
     } else {
+        // A seed so large that a lane's seed would not fit libtest's u64 is
+        // refused here, where Python passed it on and every process failed.
         match seed_env.parse::<u64>() {
-            Ok(s) if seed_env.bytes().all(|b| b.is_ascii_digit()) => s,
+            Ok(s)
+                if seed_env.bytes().all(|b| b.is_ascii_digit())
+                    && s <= u64::MAX - 2 * RUNS as u64 =>
+            {
+                s
+            }
             _ => {
                 writeln!(
                     out,
@@ -368,7 +375,7 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
             }
         }
     };
-    let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let threads = cpu_count();
     let mut units = plan_units(
         &root,
         &runnable,
@@ -399,4 +406,29 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
         &Logs::from_env(),
         out,
     )
+}
+
+/// The machine's online logical CPUs, as Python's `os.cpu_count()` counts
+/// them (`sysconf(_SC_NPROCESSORS_ONLN)`, by `getconf`): not reduced by an
+/// affinity mask or a container's CPU quota, as
+/// `std::thread::available_parallelism` would be. 4 when neither answers.
+fn cpu_count() -> usize {
+    std::process::Command::new("getconf")
+        .arg("_NPROCESSORS_ONLN")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<usize>()
+                .ok()
+        })
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            std::thread::available_parallelism()
+                .ok()
+                .map(std::num::NonZero::get)
+        })
+        .unwrap_or(4)
 }

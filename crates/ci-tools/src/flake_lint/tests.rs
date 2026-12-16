@@ -185,3 +185,16 @@ fn an_allowlist_line_without_a_reason_is_refused() {
     assert_eq!(rc, 2, "{out}");
     assert!(out.contains("allowlist line needs"), "{out}");
 }
+
+#[test]
+fn a_skip_anywhere_in_a_shared_helper_crate_is_test_code() {
+    let (rc, out) = lint(
+        &[(
+            "crates/test-utils/examples/probe.rs",
+            "fn main() {\n    SAY!(\"skipping: no X\");\n}\n",
+        )],
+        "",
+    );
+    assert_eq!(rc, 1, "{out}");
+    assert!(out.contains("crates/test-utils/examples/probe.rs:2"), "{out}");
+}
