@@ -140,7 +140,9 @@ What each cache, Redis key family, plugin storage call and job is:
 | Theme stylesheet cache | per site (themes part 3) |
 | Redis plugin cache (`plugin:...`) | per site on a site, today's key on the network |
 | Redis cache generations (`cache:gen`) | network wide: a write clears a kind for every site |
-| Redis sessions, rate limits, login lockout, OAuth codes, batches, mail webhook tokens, cron lock | network wide (accounts and abuse limits are the network's) |
+| Redis sessions, rate limits, login lockout, OAuth codes, batches, mail webhook tokens, cron lock | network wide (accounts and abuse limits are the network's), plus each site's own request and write budget (`rate:site:<site>`, `rate:site_writes:<site>`) |
+| Redirect cache, exact alias cache | one cap each for the install, of which a site holds at most a fifth; the network host and a single site may use all of it |
+| Gather routers | one per site that owns gathers; a save rebuilds that site's router only |
 | Search settings | network wide (the network's settings apply to every site) |
 | AI query expansion cache | per site, keyed `(query, site name, slogan, site)` on a site (part 6) |
 | Search results, totals and pagers (`search::SearchService`) | per site (part 6) |
@@ -172,6 +174,38 @@ ceiling is 4 workers per queue). When one site has all the work it uses every
 worker slot. Set the variable in the server's environment and restart. The
 turn is kept in the database (`background_turn`), so every server shares it.
 Details and measured numbers: [Background fairness](../design/hosted-tenancy.md#background-fairness).
+
+### A request budget per site
+
+In `host` mode every request a site's own host answers (static files and
+health probes aside) counts in the site's request budget, and every write
+(any method but `GET`, `HEAD` and `OPTIONS`) in its write budget too, beside
+the per address and per account limits every request already has. A site over
+either gets `429 Too Many Requests` with `Retry-After` on its own host; every
+other site, and the network host, is served as before. The counts are in
+Redis, so they hold across servers, and they cost no extra Redis round trip.
+The network host and a single site have no site budget.
+
+The defaults are 30,000 requests and 1,200 writes a minute per site, set so
+a busy real site never meets them and a flood does. Change them for every
+site with `TROVATO_RATE_LIMIT_SITE` and `TROVATO_RATE_LIMIT_SITE_WRITES` (or
+the `rate_limit.site` and `rate_limit.site_writes` settings), read at start.
+Give one site its own:
+
+```sh
+trovato site limits jibnotes                       # show
+trovato site limits jibnotes --requests 60000      # raise one, keep the other
+trovato site limits jibnotes --writes 300
+trovato site limits jibnotes --clear               # back to the defaults
+```
+
+A change reaches every server within a second, with no restart (a server
+that missed it picks it up within a minute). A budget is at least 1.
+
+One site cannot crowd another out of the shared caches either: each site
+holds at most a fifth of the redirect cache and of the alias cache, and a
+site saving its gathers rebuilds only its own routes. Details and the two
+site measurement: [Noisy neighbours](../design/hosted-tenancy.md#noisy-neighbours).
 
 Still shared between sites today (accounts and sessions are each site's own
 since BG56): the grants the network's `anonymous user` and `authenticated

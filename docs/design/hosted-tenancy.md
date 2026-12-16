@@ -949,15 +949,124 @@ budget per site or a reason it does not.
 | Cron cycle and lock, kernel cron tasks | `cron/mod.rs` `CronService` | one cycle for all: each kernel task is install wide and bounded by `CRON_TASK_TIMEOUT_SECS`; no site's data decides how long it runs | - |
 | Job claims | `plugin_queue`, `cron/mod.rs` `claim_queue_fair` | turns across sites, at most `QUEUE_SITE_CONCURRENCY_CAP` (2) rows of a site in a claim while another site has ready rows | - |
 | Plugin timers, `tap_cron`, mail, messages, imports | `timer/mod.rs`, `cron/mod.rs`, `services/mail_worker.rs`, `services/message.rs`, `import/job.rs` | turns across sites; `tap_cron` a time budget per site (see "Background fairness") | - |
-| Rate limits | Redis buckets per IP and per user | none | S23 (BG66a) |
-| Redirect cache and the other bounded caches | `services/redirect.rs` (10,000 entries), moka caches | shared capacity | S23 (BG66a) |
-| Router rebuild on a gather save | `routes/live.rs` `build_set` | rebuilds every site's routers | S23 (BG66a) |
+| Rate limits | `middleware/rate_limit.rs` `check_rate_limit`, Redis `rate:site:<site>` and `rate:site_writes:<site>` | 30,000 requests and 1,200 writes a minute per site by default (`rate_limit.site`, `rate_limit.site_writes`), the operator's own per site with `trovato site limits`; the per IP and per user buckets unchanged | built (BG66a) |
+| Redirect cache and exact alias cache | `services/redirect.rs` `RedirectCache`, `middleware/path_alias.rs` `EXACT_ALIASES` | one 10,000 entry cap each, of which a site holds at most a fifth (`cache/site_share.rs`) | built (BG66a) |
+| The other in process caches | `permissions.rs` `user_cache`, `content/item_service.rs` (items, field access), `gather/` (queries, categories, distinct values, outbound aliases), `content/type_registry.rs`, `menu/navigation.rs`, `routes/front.rs` | none: each is keyed by what a site owns (its accounts, items, types, fields, gathers, menus, one front page), which no flood of requests creates and which grows only through the site's write budget | - |
+| Shared page cache | `cache/page.rs` (Redis) | keyed by site and path, stores only pages that exist, bounded by Redis's own memory policy rather than a count | - |
+| Router rebuild on a gather save | `routes/live.rs` `LiveRoutes::rebuild` | builds the saving site's router only; a shared gather, a plugin's routes or a vocabulary owner still build every one | built (BG66a) |
 | Cache generations | `cache/generation.rs` `CacheKind::bump` | a write clears a kind for every site | S24 (BG62) |
 | Plugin snapshot reload | `plugin/site_plugins.rs` (every minute, whole) | whole reread per server | S25 |
 | AI spend | `ai_usage_log` (no site, V29) | network budget only | S26 |
 | Mail and messages | `MAIL_*`, `MESSAGE_*` limits | per site limits exist | - |
 | Static index builds | one bundle (V16) | to be per site | S12 (BG70) |
 | Database pool | `DATABASE_MAX_CONNECTIONS` | none | measured by BG64; a site on its own database is BG63, after 1.0 |
+
+### One site cannot starve another on the request path (BG66a)
+
+The rule: in `host` mode nothing one site does through ordinary requests
+(reads, writes, saves of its own definitions) degrades another site beyond
+what the shared hardware itself costs.
+
+**A budget per site.** Every request a site's own host answers, but a static
+file (bounded per IP by the `static` bucket) and a probe, counts in the site's
+request budget; every write (any method but `GET`, `HEAD` and `OPTIONS`) in
+its write budget as well. The count is in Redis, so it holds across servers,
+and it is taken in the same script as the per IP bucket: no extra round trip,
+no SQL. The per IP bucket is counted first, and a request it refuses does not
+count against the site, so one address over its own limit cannot spend its
+site's budget for every other visitor. A site over its budget gets the
+ordinary `429` with `Retry-After` on its own host; no other site's counter
+moves. The defaults, 30,000 requests a minute (500 a second, five times an
+estimated 100 page views a second of a site at the top of a large news
+aggregator) and 1,200 writes a minute (20 a second, sustained, far above a busy
+site's comments, sign ins, form posts and search beacons), are meant never to
+be met by a busy real site, only by a flood; an operator sets them install wide as `rate_limit.site` and
+`rate_limit.site_writes` (or `TROVATO_RATE_LIMIT_SITE` and
+`TROVATO_RATE_LIMIT_SITE_WRITES`), and per site with `trovato site limits`,
+stored in `tenant.data` and read into every server's tenant directory on the
+bump the command sends (within a second; within the directory's minute refresh
+on a server that missed the bump). The network host and a single site have no
+site budget.
+
+The per IP bucket stays the client's own across every host, as it was: an
+address that floods one site spends that address's allowance, and its next
+request to any host is refused once the allowance is gone, whatever the
+other site's budget. What the site budget adds is that a flood from many
+addresses at one site stops at that site's budget, and that no request to
+one site moves another site's counter. Visitors sharing an address (one
+office behind one NAT) share its allowance on every host, as before.
+
+**A share of each cache per site.** The redirect cache and the exact alias
+cache are keyed by site and path and capped at 10,000 entries for the whole
+install. Each site now holds at most a fifth of the cap; a site at its share
+caches nothing more until its own entries expire (the redirect cache sweeps
+expired entries at most once a second for a site at its share), so a flood of
+distinct paths costs the flooding site its own cache misses and nobody else
+anything. It takes five sites flooding at once to fill the cap. A single site
+(no site in the key) and the network host keep the whole cap, with the same
+eviction as before, so their hit rate and memory do not change. Chosen over a
+cache per active site under a global cap: one cache keeps memory at the cap
+whatever the number of sites, and a share keeps a busy site's entries rather
+than evicting them; the price is that a site whose working set outgrows a
+fifth of the cap caches only part of it, each miss costing the one indexed
+lookup it cost before the cache. Measured on the redirect cache with the two
+site test below: with no share the quiet site's hit rate fell from 0.80 to
+0.46 beside the flood; with the share it stays at 0.80.
+
+What a share bounds is one flooding site, not the cap itself: a flood takes
+at most a fifth, so the other sites keep at least four fifths whatever one
+site does. The cap is still one cap. When the other sites' own working sets
+already hold more than four fifths of it (many sites, each well below its
+share), a flood's fifth takes places they would otherwise have used: the
+redirect cache then caches no new path for anyone until entries expire
+(within 60 seconds), and the alias cache admits a new entry only over a
+less often used one (moka's frequency based admission, which keeps entries
+read more than once ahead of a flood's paths read once). Each such miss
+costs the one indexed lookup it cost before the cache, not a refusal. A
+redirect cache full of live entries is swept for expired ones at most once a
+second, so a flood of distinct paths against it never makes each request a
+pass over the whole cache. When that many sites are active on one server
+the cap is the setting to raise; a share sized to the number of active sites
+is left for when a measurement shows the cap too small.
+
+**A gather save rebuilds its own site's router.** The live routes keep a
+fingerprint of what every router holds (the shared gathers, the plugins' menu
+entries, the vocabulary owners) and one of each site's own gathers. A change
+to one site's gathers builds that site's router and keeps every other one; a
+change to anything every router holds builds them all, and a single site has
+one router, rebuilt as before. A site saving its gathers in a loop pays only
+for its own router and its own feed plan (`RouteBuildCounts` counts each
+build); every save still hashes every gather to find what changed, a pass
+that serializes each definition and builds nothing. A save also keeps
+in memory the timestamps and plugin it stored, so the reload its own bump
+starts reads back the same gather and builds nothing again; before, every
+save built every router twice, once for the save and once for the reload.
+
+**Measured.** `crates/kernel/tests/site_noisy_neighbour_test.rs`,
+`a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency`: two sites, one
+flooding (20,000 distinct paths through the redirect cache interleaved with
+the quiet site's rounds, four concurrent loops of requests for distinct
+missing paths on its host, one of them writes, and a gather save every
+20 ms), one at ordinary load (a sliding set of 40 paths, eight replaced a
+round, and its pages requested in turn). On the Mac Studio, debug build,
+three runs:
+
+| Quiet site | Alone | Beside the flood |
+|---|---|---|
+| Redirect cache hit rate | 0.800 | 0.800 (0.460 with no share) |
+| Median page latency | 4.0 to 4.1 ms | 6.5 to 7.0 ms |
+| 90th percentile | 7.2 to 11.1 ms | 8.8 to 9.7 ms |
+
+The flood runs in the same process on the same cores, and the latency that
+remains is most likely that (the measurement records elapsed time, not CPU
+time or lock waits, so this is not profiled). On a CI runner with a second
+copy of the test beside it (the flake gate) the medians were 16 to 19 ms
+alone and 89 to 95 ms beside the flood, the hit rate 0.800 in both. The
+test's bounds: the hit rate within 2 points of alone, the median within ten
+times alone plus 100 ms, generous so a loaded runner cannot fail it; every
+page of the quiet site answers beside the flood with the status it answers
+alone (a refusal or an error fails the test), and the flood's requests are
+answered without a server error and its saves made.
 
 ## Self contained part plan
 
@@ -1177,9 +1286,9 @@ site A's generation bump, or Redis key, never touches site B's entries:
   working set rather than with site count times cache capacity.
 - `RedirectCache` (`services/redirect.rs`): key becomes
   `(Uuid, String, String)` (tenant_id, path, language); the existing
-  10,000-entry cap is shared across all sites (an LRU-style eviction, not a
-  per-site slice) — acceptable because a redirect miss costs one indexed
-  database query, not a page failure.
+  10,000-entry cap is one cap for all sites, of which each site holds at most
+  a fifth (BG66a, see "Noisy neighbours"), so one site's distinct paths never
+  keep another's out.
 - A write on one site invalidates that site's entries only: `bump_tenant`
   (`cache/generation.rs`) sends the site and the kind as an entry in a Redis
   stream, and every server drops that site's entries of the kind and no
@@ -1194,9 +1303,9 @@ site A's generation bump, or Redis key, never touches site B's entries:
   no read on the hot path.
 - Redis-backed state (sessions, rate limit buckets): sessions are
   user-scoped, not site-scoped, by the "WebAuthn and login" decision below,
-  so they need no tenant key. Rate limit buckets stay per-IP/per-user,
-  unchanged — a site does not get its own rate-limit budget in this design;
-  abuse handling is explicitly a later run.
+  so they need no tenant key. Rate limit buckets stay per-IP/per-user, and
+  each site's own host also counts in a request and a write budget of the
+  site's (BG66a, see "Noisy neighbours").
 
 ### Per-site settings
 
@@ -1927,9 +2036,8 @@ tenant cache invalidation is reopened (S24, BG62).
   default change at once.
 - A second WebAuthn ceremony for custom domains — documented limitation.
 - A per-tenant row cap or quota enforcement — abuse handling is out of scope
-  for this run by the prompt's own text; the `RedirectCache`'s shared
-  10,000-entry cap is the one place this design accepts a shared resource
-  without a per-site carve-out, and says so.
+  for this run by the prompt's own text. (The `RedirectCache`'s cap, once
+  shared without a per-site carve-out, gives each site a share since BG66a.)
 
 None of the above breaks the frozen plugin API (all SDK-facing changes are
 additive fields) or weakens an existing security check, so this design
@@ -2230,8 +2338,8 @@ Re-verified against `main` first. The recheck matched the design for
   re-keys a colliding row; a redirect written twice with one source and
   language is refused now, where it was stored behind the newer one).
   `RedirectCache` is keyed
-  `(tenant_id, source, language)`; the 10,000 entry cap is still one cap
-  for every site.
+  `(tenant_id, source, language)`; the 10,000 entry cap is one cap for
+  every site, of which each holds at most a fifth since BG66a.
 - Files: migration `20261225000102` adds `file_reference.tenant_id`
   (backfilled from the item; a stored reference from an item to a file of
   another site is deleted, and the media listing counts only items of the
@@ -2423,9 +2531,8 @@ live route at a kernel path with another method gets the kernel's `405`
 (putting both in one router would move every kernel route behind the
 fallback, where `check_redirect`'s `/user` guard no longer sees the
 matched route), and a language prefixed path reaches a gather route before an alias of the
-same path. A gather save rebuilds every site's router on the request; at
-many sites owning gathers, rebuilding only the changed site's router would
-cap that.
+same path. A gather save rebuilds only the saving site's router since
+BG66a; a shared gather's save still rebuilds every one.
 
 ## What part 6 built (BG4h)
 

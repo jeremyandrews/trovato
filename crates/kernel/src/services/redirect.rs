@@ -15,7 +15,11 @@ const CACHE_TTL_SECS: i64 = 60;
 /// Prevents unbounded memory growth from attackers requesting unique paths.
 /// This is an approximate limit — under concurrent load, the cache may
 /// temporarily exceed this by a small amount due to DashMap's sharded len().
-const MAX_CACHE_ENTRIES: usize = 10_000;
+///
+/// Each site of a `host` install holds at most a share of it
+/// ([`crate::cache::site_share`], BG66a); a single site and the network host
+/// may use all of it.
+pub const MAX_CACHE_ENTRIES: usize = 10_000;
 
 /// Cached redirect lookup result (including negative lookups).
 #[derive(Clone)]
@@ -30,9 +34,17 @@ struct CachedEntry {
 /// Key is `(tenant, source, language)`, the tenant being the request's site in
 /// `host` mode (`None` outside one, where lookups are not filtered): two sites
 /// may each own the same source, and a site never reads another's entry. The
-/// 10,000 entry cap is one cap shared by every site.
+/// 10,000 entry cap is one cap for every site, of which each site holds at
+/// most its share (BG66a): one site requesting many distinct paths fills its
+/// own share and then caches nothing more until its entries expire, and every
+/// other site keeps caching.
 pub struct RedirectCache {
     entries: DashMap<(Option<Uuid>, String, String), CachedEntry>,
+    /// Each site's count of entries, against its share.
+    shares: crate::cache::site_share::SiteShares,
+    /// When expired entries were last swept for a site at its share, so the
+    /// sweep (a pass over the whole map) runs at most once a second.
+    last_sweep: std::sync::atomic::AtomicI64,
 }
 
 impl Default for RedirectCache {
@@ -42,9 +54,12 @@ impl Default for RedirectCache {
 }
 
 impl RedirectCache {
+    /// An empty cache.
     pub fn new() -> Self {
         Self {
             entries: DashMap::new(),
+            shares: crate::cache::site_share::SiteShares::new(MAX_CACHE_ENTRIES as u64),
+            last_sweep: std::sync::atomic::AtomicI64::new(0),
         }
     }
 
@@ -81,6 +96,36 @@ impl RedirectCache {
         source: &str,
         language: &str,
     ) -> Result<Option<Redirect>> {
+        self.find_or_load(source, language, || async {
+            let redirect = Redirect::find_by_source(pool, source, language).await?;
+            // If no language-specific redirect, try language-agnostic fallback
+            Ok(match redirect {
+                Some(r) => Some(r),
+                None if !language.is_empty() => Redirect::find_by_source(pool, source, "").await?,
+                None => None,
+            })
+        })
+        .await
+    }
+
+    /// Look up the current site's entry for `source` in `language`, calling
+    /// `load` on a miss and caching what it answers (a redirect or none)
+    /// where the cap and the site's share allow. [`Self::find`] is this with
+    /// the database as the loader.
+    ///
+    /// # Errors
+    ///
+    /// What `load` fails with; nothing is cached then.
+    pub async fn find_or_load<F, Fut>(
+        &self,
+        source: &str,
+        language: &str,
+        load: F,
+    ) -> Result<Option<Redirect>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<Redirect>>>,
+    {
         let now = chrono::Utc::now().timestamp();
 
         // Check cache for language-specific entry
@@ -97,46 +142,76 @@ impl RedirectCache {
             drop(entry);
         }
 
-        // Cache miss or expired — query DB
-        let redirect = Redirect::find_by_source(pool, source, language).await?;
+        // Cache miss or expired — ask the loader (the database)
+        let redirect = load().await?;
 
-        // If no language-specific redirect, try language-agnostic fallback
-        let redirect = match redirect {
-            Some(r) => Some(r),
-            None if !language.is_empty() => Redirect::find_by_source(pool, source, "").await?,
-            None => None,
-        };
-
-        // Cache the result if under capacity
-        if self.entries.len() < MAX_CACHE_ENTRIES {
-            self.entries.insert(
-                key,
-                CachedEntry {
-                    redirect: redirect.clone(),
-                    expires_at: now + CACHE_TTL_SECS,
-                },
-            );
-        } else {
-            // Over capacity — evict expired entries, then try again
+        // Cache the result if under capacity. At capacity, expired entries
+        // are swept (at most once a second, see `claim_sweep`) and the
+        // result cached if that made room; otherwise it is served uncached.
+        if self.entries.len() >= MAX_CACHE_ENTRIES && self.claim_sweep(now) {
             self.evict_expired(now);
-            if self.entries.len() < MAX_CACHE_ENTRIES {
-                self.entries.insert(
-                    key,
-                    CachedEntry {
-                        redirect: redirect.clone(),
-                        expires_at: now + CACHE_TTL_SECS,
-                    },
-                );
-            }
-            // If still over capacity, skip caching (serve from DB)
+        }
+        if self.entries.len() < MAX_CACHE_ENTRIES {
+            self.store(key, redirect.clone(), now);
         }
 
         Ok(redirect)
     }
 
+    /// Store `redirect` at `key` when the key's site has room in its share
+    /// (a key already there, expired, keeps its place). A site at its share
+    /// first gets its expired entries swept, at most once a second; if it is
+    /// still at its share, nothing is stored and its next request for the
+    /// path asks the database again.
+    fn store(&self, key: (Option<Uuid>, String, String), redirect: Option<Redirect>, now: i64) {
+        let entry = CachedEntry {
+            redirect,
+            expires_at: now + CACHE_TTL_SECS,
+        };
+        if let Some(mut held) = self.entries.get_mut(&key) {
+            *held = entry;
+            return;
+        }
+        let site = key.0;
+        if !self.shares.try_take(site) {
+            if !self.claim_sweep(now) {
+                return;
+            }
+            self.evict_expired(now);
+            if !self.shares.try_take(site) {
+                return;
+            }
+        }
+        if self.entries.insert(key, entry).is_some() {
+            // Another lookup stored the key meanwhile: its place stands.
+            self.shares.release(site);
+        }
+    }
+
+    /// Whether this caller sweeps expired entries at `now` (seconds): true
+    /// for the first caller in a second, false for every other one then. A
+    /// sweep is a pass over the whole map, and a flood of distinct paths
+    /// against a full cache would otherwise run one per request; entries
+    /// expire on whole seconds, so one sweep a second frees all a sweep can.
+    fn claim_sweep(&self, now: i64) -> bool {
+        use std::sync::atomic::Ordering;
+        let last = self.last_sweep.load(Ordering::Relaxed);
+        now > last
+            && self
+                .last_sweep
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+
     /// Remove all expired entries from the cache.
     fn evict_expired(&self, now: i64) {
-        self.entries.retain(|_, entry| entry.expires_at > now);
+        self.entries.retain(|key, entry| {
+            let keep = entry.expires_at > now;
+            if !keep {
+                self.shares.release(key.0);
+            }
+            keep
+        });
     }
 
     /// Invalidate a specific cached redirect entry of the current site.
@@ -144,16 +219,36 @@ impl RedirectCache {
     /// Call this after creating, updating, or deleting a redirect.
     pub fn invalidate(&self, source: &str, language: &str) {
         let tenant = crate::tenant_scope::tenant();
-        self.entries
-            .remove(&(tenant, source.to_string(), language.to_string()));
+        if self
+            .entries
+            .remove(&(tenant, source.to_string(), language.to_string()))
+            .is_some()
+        {
+            self.shares.release(tenant);
+        }
         // Also invalidate the language-agnostic entry
-        self.entries
-            .remove(&(tenant, source.to_string(), String::new()));
+        if self
+            .entries
+            .remove(&(tenant, source.to_string(), String::new()))
+            .is_some()
+        {
+            self.shares.release(tenant);
+        }
     }
 
     /// Clear the entire cache.
+    ///
+    /// Each entry gives its site's place back as it is removed, rather than
+    /// every count being reset after the map is emptied: a lookup storing
+    /// meanwhile takes its place before it inserts, so an entry it inserts
+    /// into a part of the map already cleared keeps its count, and one the
+    /// clear still reaches gives it back. A reset after the fact would leave
+    /// such an entry uncounted, letting its site pass its share.
     pub fn clear(&self) {
-        self.entries.clear();
+        self.entries.retain(|key, _| {
+            self.shares.release(key.0);
+            false
+        });
     }
 }
 
@@ -674,6 +769,60 @@ impl RedirectService {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The entries `site` holds in `cache`, counted from the map itself.
+    fn stored_for(cache: &RedirectCache, site: Option<Uuid>) -> usize {
+        cache.entries.iter().filter(|e| e.key().0 == site).count()
+    }
+
+    #[test]
+    fn a_clear_racing_stores_leaves_each_site_counted_right() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cache = RedirectCache::new();
+        let site = Some(Uuid::now_v7());
+        let now = chrono::Utc::now().timestamp();
+        for round in 0..3 {
+            let clearing = AtomicBool::new(true);
+            std::thread::scope(|threads| {
+                for writer in 0..4 {
+                    let (cache, clearing) = (&cache, &clearing);
+                    threads.spawn(move || {
+                        let mut n = 0u64;
+                        while clearing.load(Ordering::Relaxed) {
+                            let key = (site, format!("/r{round}/w{writer}/{n}"), String::new());
+                            cache.store(key, None, now);
+                            n += 1;
+                        }
+                    });
+                }
+                threads.spawn(|| {
+                    for _ in 0..30 {
+                        cache.clear();
+                    }
+                    clearing.store(false, Ordering::Relaxed);
+                });
+            });
+            assert_eq!(
+                cache.shares.held(site),
+                stored_for(&cache, site),
+                "round {round}: the count matches the entries that survived the clears"
+            );
+            cache.clear();
+            assert_eq!(cache.shares.held(site), 0, "a clear gives every place back");
+        }
+    }
+
+    #[test]
+    fn a_full_cache_is_swept_at_most_once_a_second() {
+        let cache = RedirectCache::new();
+        let now = chrono::Utc::now().timestamp();
+        assert!(cache.claim_sweep(now), "the first sweep in a second runs");
+        for _ in 0..1_000 {
+            assert!(!cache.claim_sweep(now), "no other sweep runs that second");
+        }
+        assert!(!cache.claim_sweep(now - 1), "nor one for an earlier second");
+        assert!(cache.claim_sweep(now + 1), "the next second sweeps again");
+    }
 
     // -------------------------------------------------------------------------
     // Query normalization (B164)

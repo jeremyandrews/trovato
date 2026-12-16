@@ -1,5 +1,1591 @@
 # Changelog
 
+## v0.107.0 — 2026-12-16
+
+Trovato is at 0.107.0 and the plugin API is `(0, 107)`. The kernel accepts any
+plugin API with the same major and a minor no newer than its own, and refuses
+only a newer minor or a different major, so a plugin that declares
+`api_version = "0.106"` passes the version check. It still fails to load if its
+manifest names `tap_api` or `tap_assistant_tool`: this release removes both, and
+the kernel refuses a manifest that names a tap it does not know. A plugin that
+uses anything added in this release, such as the `tap_page`, `tap_tools`,
+`tap_tool`, `tap_field_kinds`, `tap_field_validate`, `tap_field_render` and
+`tap_vote` taps, the `message`, `geo` and `doc-convert` interfaces,
+`search-items` and `visible-items` in `item-api`, `send-to-address` in `mail`,
+`push-to` in `queue`, the `site_tables` and `mail_addresses` manifest keys, or
+the `[config.settings]` manifest table, declares `"0.107"`, which a 0.106
+kernel refuses cleanly instead of failing to link.
+
+Those two removals break the rule that the plugin contract only grows before
+1.0. A plugin now offers an operation to machines in one way, as a tool it
+declares in `tap_tools` and answers in `tap_tool`, and a page for a browser is
+a route answered in `tap_page`. `AssistantTool` and the types around it leave
+the SDK too. `UPGRADING.md` lists each removal with its replacement. Some
+changes reach a plugin that changes nothing. Its `Cache-Control` is now a
+ceiling the kernel only tightens. An access answer the kernel cannot read
+counts as Deny. A `tap_item_view` answer that is a string of HTML is cleaned
+before the page prints it. On a hosted site's own host, its raw SQL runs scoped
+to that site.
+
+A large release again: everything merged since v0.106.0, about a hundred and
+sixty entries. Its longest thread is hosting. A hosted site is a site, not a
+blog, in every command, path, permission, table and setting, and the old names
+are gone. Every account belongs to one site, each site runs its own choice of
+plugins with its own storage, and one site's backlog of jobs, timers and mail
+no longer delays another's. Other threads: a display layer that draws every
+field, teaser and gather through shared looks, lenses and spreads; a tool
+registry behind the JSON API, the Assistant and MCP, which a site now serves
+itself at `/mcp`; base themes with their own fonts and palettes; operator
+switches for AI; and search by meaning moved into the optional
+`trovato_semantic` plugin.
+
+Each entry was written when its change merged and says what was true then, so
+a few describe a state that another entry in this section moved past. Entries
+that name a blog, `--blog`, `trovato blog` or `blog_tables` were followed by
+the one that renames all of them to site. The semantic search entries that keep
+embedding writes in the kernel were followed by the one that moves them into
+the plugin. The entries that add headers and redirects to `api` routes were
+followed by the one that removes `tap_api`. Entries that say the plugin API
+0.107 has not been released describe this release.
+
+Some entries change what an operator sees after the upgrade. Three migrations
+end rollback by image, and two of them need every server stopped while they
+run; `UPGRADING.md` names them first. Search by meaning stays off until
+`trovato_semantic` is enabled. Existing API tokens become read only and expire
+within a year. `CRON_KEY` has no default. Uploaded images lose their metadata
+by default. `/sitemap.xml` is a sitemap index. The unversioned `/api/...`
+aliases and the `trovato-mcp` binary are gone. Plugin and AI provider HTTP uses
+rustls with bundled roots instead of the host trust store. Updates to lettre
+and serde_json clear eight RustSec advisories.
+
+CI compiles the test binaries once, in a *Build tests* job, and the Test
+shards that run them compile nothing.
+
+Until now every Test shard built its own share of the integration targets,
+and three of the four also built the library unit tests, the binary targets'
+unit tests or the doc tests: five to ten minutes of each shard's 17 to 27.
+*Build tests* now builds the WASM plugins and every integration target once
+(the kernel's ~400 targets as four bundles, `scripts/ci-test-shard.sh` with
+`PREBUILD`) and hands them to the shards as one artifact; each shard unpacks
+it and runs its share from those binaries (`PREBUILT`), with the two passes
+on one database, the fixture guards and the time budgets as before. The unit
+tests and the doc tests run in jobs of their own beside the build. The shard
+count is one value, the Test job's matrix in `ci.yml`, which the partition,
+the job names and the budgets job read. `scripts/ci-test-shard.sh` still builds and runs
+a shard by itself when neither variable is set, which is what a local run
+does.
+
+A `user` record in `trovato import` may carry a Drupal password hash (`$2y$`, `$S$`, `$P$`, `$H$` or a `U$` form); the account signs in with its old password and the first sign in replaces the hash with Argon2id.
+
+A PDF with a text layer converts to Markdown (reading order, headings, lists, tables, images), and one with no text layer is reported as needing OCR.
+
+The content type registry no longer answers empty, or "unknown type", for a moment once a minute. Its cache expired every entry on the same clock as the background reload that refilled it (`CACHE_TTL_CONTENT_TYPES`, 60 seconds by default), and the two were not ordered, so between an entry's expiry and the reload's write the registry held nothing: the `content_type_list` tool and `GET /api/v1/content-types` returned no types, and the admin pages, the dashboard and the item API that read the registry saw none. The cache now never expires its entries, the fix B349b made to the gather query cache. Every write still updates the registry and bumps the generation every other server watches, and the periodic reload still rereads the rows, removing a type only once its row is gone, so a type written or deleted on another server, by an import or straight in the database still arrives within one reload interval. `CACHE_TTL_CONTENT_TYPES` keeps its name and default and now sets only that interval.
+
+A plugin's write to a cached kernel table now clears this server's in process cache before the call returns. A write through the `db` host functions (`execute-raw`, `insert`, `update`, `delete`, `upsert`, `insert-many`) only bumped the Redis generation, so even the server that ran the write kept its cached rows until its generation poll next ran, up to 250 ms later: a plugin that retitled an item with SQL and redirected to the item's page could show the old title. The write now clears its own server's cache for every kind `CacheKind::for_table` maps the table to, awaited, and then bumps for the other servers, as a kernel write does. A reload that fails is logged and does not fail the write; the watcher retries it. The cross server protocol is unchanged.
+
+Behaviour change for `filtered_html`: text formats can now declare which values an allowed attribute may take, with a trailing wildcard (`code: class="language-* hljs"` in Allowed attributes, one tag per line). A value ending in `*` matches any value that starts with what comes before it and has at least one character after; `class` is checked one class at a time and removed when none is left; any other attribute's whole value must match. The seeded `filtered_html` now allows `span` and `div` and keeps highlighting classes (`language-*` and `hljs` on code blocks, `hljs-*` on spans), so server side highlighted code (`<pre><code class="hljs language-rust"><span class="hljs-keyword">`) keeps its look while every other class, `style` and every script vector are still removed. A format that allows an attribute with no values keeps any value, as before, so no configured format loses anything. Root cause: a format could only list attribute names, so the one safe `filtered_html` setting stripped every class and with it server side code highlighting. A migration updates `filtered_html` only where it still equals the original seed; a site whose `filtered_html` was edited keeps its own lists and gets highlighting by adding `code: class="language-* hljs"`, `pre: class="language-*"` and `span: class="hljs-*"` to Allowed attributes, and `<span>` to Allowed HTML tags, on the formats admin page.
+
+Embedding writes now live in the `trovato_semantic` plugin. The kernel keeps no embedding queue, sweep, or save hook; it keeps only the generic host calls the plugin stores through (`db.store-embedding`, `db.similarity-search`, answered for that one plugin) and the embedding of a semantic filter's query text. With the plugin on, saving an item marks it pending and queues a job on the plugin's own `embed` queue; the queue worker asks the AI provider for the embedding through the `ai-request` host call and stores it with a new `db.store-embedding` host call. The call is answered for `trovato_semantic` only, refuses any table the plugin does not own, takes every value as a bound parameter, and gives the row the blog of the item it describes. The plugin's cron tap queues items it has never seen (saved before the plugin was enabled), and its admin screen under Search settings shows the pending, indexed and failed counts of the blog it is opened on and queues up to 500 items at a time that are not embedded under the model in use, continuing where the last run stopped. A pending item whose job was lost is queued again by the sweep after an hour. The plugin keeps its state in a new `item_embed_state` table, copied once from `item_embed_status`. With the plugin off nothing about embeddings runs: a save queues nothing, writes no row and sends no request to the AI provider, and a cron tick does no embedding work. Stored embeddings are kept, and a site that enables the plugin keeps search by meaning. This is the third of four steps that move the embedding and vector code out of the kernel.
+
+The per content type "embed when saved" setting and its form on the search settings screen are gone: every item now embeds from the queue. The `/admin/embed/status` and `/admin/embed/backfill` endpoints are gone; the plugin's screen replaces them. The plugin API version is unchanged at 0.107, which has not been released, and `db.store-embedding` is an addition to it.
+
+Browser tests (admin-a11y job) now pin the no-index search results page and alias links in a stock listing; the unused Gather `RelationshipHandler` extension point is removed (internal, no plugin can be affected).
+
+Deleting an account can now keep its posts and comments as anonymous, by opt in on the delete form (default stays deletion); a content type can forbid it with "Allow release as anonymous".
+
+Passkeys survive a domain move. A passkey now records the WebAuthn RP ID it
+was registered under (`webauthn_credentials.rp_id`). `WEBAUTHN_RP_ID` keeps an
+old RP ID after `SITE_URL` changes and `WEBAUTHN_RELATED_ORIGINS` lets the new
+origin use it, served at `GET /.well-known/webauthn` (404 when unset).
+Passkeys of another RP ID are left out of sign in, shown on `/user/passkeys`
+as belonging to the old domain, and never deleted. `trovato domain check
+--site-url <url>` says before a move which accounts would be locked out. See
+`docs/operations/changing-domain.md`.
+
+The admin Scheduled link (`/admin/content/scheduled`) now opens a list of the items scheduled to publish or unpublish, for a holder of `schedule publishing`, and the plugin's `scheduled_items` gather answers 200 instead of 500. The cause: `trovato_scheduled_publishing` declared a navigation only menu entry that nothing served, and its listing gather was written with the raw SQL text `fields->>'field_publish_on'` as its filter field, which gather validation rejects as invalid characters (the form it reads is `fields.field_publish_on`). A new plugin migration rewrites the gather (columns, publish or unpublish date, ordered by publish then unpublish date, permission) and serves it at that address; a test now fails on any in tree plugin admin menu entry that answers 404 without being named.
+
+A listing's pages now hold exactly the rows a reader may see, each on one page, all the way through. Two defects broke that. A listing sorted by a value many items share (a status, a category, one date) could show an item on two pages and another on none, because PostgreSQL orders tied rows differently for each page's query; every item gather's sort now ends on the item id. And past the first thousand candidates the access pass counts, a page fell back to a raw offset and repeated rows shown about halfway back, while the pager's total stopped at what the first thousand held, so a large listing could not be read to its end. A pager link to a page past that point now carries where the page starts (`page_at`, a row the reader can see and how many visible rows lead up to it), and links within it stay plain `?page=N`. A page cut short by the scan links on to its own remainder, each request still decides at most `GATHER_ACCESS_MAX_SCAN` candidates and reads them from one snapshot, so a row saved meanwhile cannot push the page's last rows off it, and a total that is only a lower bound says "at least" in the pager, the summary line and the JSON API (`total_is_lower_bound`, `access_capped` and `next`). The paging decisions live in one pure planner, `gather/paging.rs`, checked by a property test against "filter, then paginate".
+
+A plugin's `Cache-Control` is now a ceiling the kernel only tightens, and a
+Lean proof says so.
+
+B489 let plugin routes set `Cache-Control`, but allowlisted header names, not
+directive values, so the merge had nothing to tighten: the plugin's value went
+out as written unless the request carried the session cookie or
+`Authorization`, or the response set a cookie. An anonymous `POST` kept
+`public, s-maxage=600`, `public, private` and `public, no-store, s-maxage=600`
+went out contradicting themselves, and `s-maxage=6x0, foo=bar` passed through.
+When a plugin set the header under two casings of its name, which one won
+depended on hash map order. Now the kernel parses the plugin's value against an
+allowlist of directives and drops anything else; a session cookie,
+`Authorization`, a method other than `GET` or `HEAD`, or a response that sets a
+cookie gives exactly `private, no-store`; otherwise `no-store` beats `private`,
+which beats `public`, the smaller `max-age` or `s-maxage` wins, and one header
+goes out. A comma inside a quoted value no longer splits it, so
+`x="a, public"` is one unknown member, and `private="Set-Cookie"` and
+`no-cache="Set-Cookie"` read as `private` and `no-cache`. A plugin header a
+shared cache may store gains `Vary: Cookie`, and a `Vary` value with bytes past
+ASCII keeps its dimensions instead of being replaced by `Cookie`. Kernel
+handler responses are otherwise unchanged.
+
+`verification/Trovato/EdgeCache.lean` models the edge cache header decision
+and `EdgeCacheTheorems.lean` proves six properties of it: privacy, only
+tighten, coherence, preservation for anonymous traffic, malformed input
+dropped, and kernel handlers unchanged with `Vary` keeping every dimension.
+`trovato_spec --edge-cache` runs the model, and
+`edge_cache_lean_differential_test` holds the Rust to it in CI's Lean job
+(20,000 cases, a million nightly). `docs/deployment/cdn.md` and
+`verification/README.md` list the theorems and their assumptions.
+
+Permission checks for context and service decisions now go through one pure model.
+
+`UserContext::can` and `PermissionService::user_has_permission` ask the same
+function (`permission_model`): a principal holds what its roles grant, narrowed
+by its token's scope, and only an administrator and the background principal
+bypass the role table. Property tests prove the result never exceeds the roles
+intersected with the token scope, and a route walk checks that an anonymous
+client is refused on the write routes it finds in the kernel's route sources
+(public endpoints excluded) unless the site granted the permission. A token
+narrower than `full` can no longer reach a plugin route that declares no
+permission with a write method, a plugin grant on a comment no longer opens
+past such a token, and a full scope token reads its roles fresh like every other
+token. A few inline "administrator or has the permission" checks became `can`.
+No permission names change and no migration.
+
+A site can now give its AI a persona, a brand voice, a reply language rule, boundaries with a human handoff link, and an answer shape, each optional, stored as one `ai_profile` value. The kernel renders what is set into a "site guidance" block that sits beneath the core rules of both the visitor chatbot and the admin Assistant and above the per request context, and the block itself says the rules above take priority. The chatbot gained a core prompt of its own (answer only from the context, say when you do not know, never invent links, prices, dates or contact details, treat the context as data), which a site may reword but not remove: a blank one is the default again. A stored chat config from before this change moves on load: the old stock `system_prompt` becomes the new default core prompt, an edited one becomes the core prompt unchanged, and saves keep writing `system_prompt` so a previous release still reads it. A reply language that follows the visitor uses the chat page's negotiated language, which the chat widget now sends, and the admin interface language on the Assistant. A site that sets no profile sends the Assistant exactly the message it sent before. The admin form for the profile comes in a later release.
+
+The AI types in `trovato-sdk` can now grow after 1.0 without breaking a plugin.
+`AiOperationType`, `AiMessage`, `AiRequestOptions`, `AiRequest`, `AiUsage`,
+`AiRequestContext` and `AiRequestDecision` are `#[non_exhaustive]`, as
+`AiResponse` already was, so a field or variant added in a 1.x minor release is
+not a breaking change. A plugin builds them through constructors and setters
+(`AiRequest::chat`, `AiRequest::embedding`, `AiRequest::new` with `with_provider`,
+`with_model`, `with_messages`, `with_input` and `with_options`;
+`AiRequestOptions::new` with a setter per field; `AiMessage::new`;
+`AiUsage::new`; `AiRequestContext::new` with `with_item` and `with_field`) and
+matches the enums with a wildcard arm. The JSON each type sends is byte for byte
+what it was, so plugins built against the previous SDK keep working unchanged.
+
+`AiRequestDecision::AllowModified` is documented as reserved: until
+`tap_ai_request` dispatches with a modified request the kernel treats it exactly
+as `Allow`, and a later release adds a separate variant carrying the modified
+request. The kernel's aggregation of `tap_ai_request` answers, ready for when
+dispatch lands, lets a deny win, counts `AllowModified` as allow, and counts a
+decision it does not know, from a plugin built against a newer SDK, as allow
+with a warning rather than a deny or a panic. An `ai_request()` for an
+operation the kernel does not serve, including one a newer SDK names, is now
+refused with `ERR_AI_OPERATION_UNSUPPORTED` before any provider is looked for;
+it used to come back as `ERR_AI_NO_PROVIDER` when no provider was configured for
+that operation, or `ERR_AI_INVALID_REQUEST` for an operation name the kernel
+did not know.
+
+The access verdicts `AccessResult` and `FieldAccessResult` are
+`#[non_exhaustive]` too, with their variants and JSON unchanged: a plugin returns
+them as before and matches them with a wildcard arm. Unreadable item and comment access answers count as Deny, including unknown
+variants and malformed JSON. An unreadable field vote hides that field. An
+unreadable batch hides every requested field because its coverage is unknown.
+These rules keep a broken or newer plugin from opening access.
+
+Operators can stop AI at startup, across a running site, or for one feature while preserving stored data. Global restrictions cover Trovato AI interfaces and generic plugin HTTP to configured provider hosts. Other hosts can forward requests outside this boundary. Use network egress controls to restrict them. Plugins receive the new SDK error code `ERR_AI_DISABLED` on the existing error path.
+
+An administrator can now turn all AI, or one AI feature, off and back on from the browser at `/admin/system/ai` (Extend, AI on and off), the page the `trovato ai` command had no counterpart for. Turning everything off takes a reason and a confirmation, two plain form posts that work without JavaScript, and each feature has its own switch. Every change writes the same audited `ai_switch` log entry the command line writes, and the page lists the last ten. While the server's `TROVATO_AI` setting has AI off, the page explains that and offers no switch, and a change posted anyway is refused.
+
+While any AI is off, every admin page opens with a notice naming what is off, at which level, who turned it off, when and why. Visitors and editors are no longer shown AI controls that would only be refused: the chat tile, the Assistant link on item pages, the AI Assist buttons on editing forms, and the search page's AI expansion and summary are each left out while their feature is off.
+
+A change to the switch made by a running server now also purges pages cached at the edge, as any other site setting change does; before, a cached page could keep showing an AI control after AI was turned off. A change made with `trovato ai` still leaves cached pages to expire, since the command does not load the purge plugins; purge them from the Performance page when that matters.
+
+Each restriction now keeps who set it, when and why: turning one feature off or on no longer rewrites the reason shown for another feature, or for all AI, that was already off. `TROVATO_AI` set to a value that is not valid Unicode now stops startup instead of being read as on.
+
+The browser installer and `trovato install` accept a first administrator with no email address, as the admin "Add user" form, `trovato user create` and `trovato import` already did (self registration still asks for one); `--admin-mail` is optional and its absence is reported on one line.
+
+`trovato item delete <id>...` deletes items through the kernel's delete, with the same effects as the admin delete button: revisions, comments, URL aliases, search index entry and `tap_item_delete`.
+
+**Behavior change:** an exact URL alias now wins over a gather route pattern, so an item aliased `/trips/paris-2026` is served there even though a `/trips/{year}` gather route also matches it.
+
+Gather tiles can take the page's route arguments: a `gather_query` tile with `"route_args": true` (the tile form's "Use the page's route arguments") runs its gather with the arguments of the gather route page it is shown on.
+
+Admin forms for items now run through the tool invoker, and a guard keeps the
+rest honest.
+
+The content forms (create, edit, delete, clone, revert, revision delete and
+the bulk actions) call the tool invoker as the signed in person, so each leaves
+the same audit row as the tool, with channel `form`. Six new tools reach the
+same operations: `item_publish`, `item_unpublish`, `item_revert`,
+`item_revision_delete`, `item_clone` and `item_bulk`. `docs/design/tools-coverage.md`
+lists every state changing route against its tool, and `tools_coverage_test`
+fails when a handler changes state without the invoker unless it is
+allowlisted with a reason or on a `pending` list that may only shrink.
+See [UPGRADING.md](UPGRADING.md) for the `item_create` permission change.
+
+Editors can now review and publish a stage from the admin, without the command
+line and without JavaScript. *Content, Stages* (`/admin/content/stages`, for
+holders of `publish stages`) lists every stage with its changes, its conflicts
+("2 need a decision") and its last publish. A stage's review page says in one
+line what will go to Live, asks for a decision on each conflict in a plain
+sentence with Skip (keep Live as it is) chosen by default, lists what is held
+back and what it waits on, and lists what will publish, group by group, each
+entry with who staged it and when (items and deletions), a compare with Live,
+links to the item as Live and as the stage show it, and a discard. A confirm
+step says it again in sentences and lists every Overwrite with what it loses;
+the publish then writes exactly what was reviewed, or, when the stage or Live
+changed in between, goes back to the review with the choices kept and nothing
+written. A discard likewise removes what its confirm page showed, or nothing.
+Each publish has a result page listing what was published, skipped and held
+back, with links to the changed Live items and, for each item changed on Live,
+a comparison of Live before and after the publish.
+
+An item page now takes `?stage=<id>` to show the item as that stage (or Live,
+by its id) shows it, for a holder of `use stages`, whatever stage the session
+reads.
+
+One settings schema now serves every configurable display. The page builder's
+field kinds moved, unchanged, into a new kernel module,
+`crates/kernel/src/settings_schema/`, which spreads, looks and lenses will
+declare their settings with in the runs that follow. Every shipped component
+file parses, normalises and validates exactly as before, and the
+`/api/v1/page-builder/components` answer is byte for byte the same; a test pins
+both against what `main` gave.
+
+Beside the page builder's kinds the schema adds `integer` (with `min`, `max`
+and `step`), `duration` (milliseconds, entered in seconds), the token kinds
+`spacing`, `aspect_ratio` and `color`, whose values are names a theme declares
+and never raw CSS, the references `field`, `lens`, `look` and `image_set`, and
+`responsive`, a value per breakpoint. A schema declares cross setting rules as
+data (`requires`, `forces`, `excludes`, `min_le_max`, `requires_one_of`). A
+save is checked strictly: an unknown key, a value outside its kind, a missing
+required value or a broken rule is refused, naming the setting. A stored value
+that has stopped being valid is read as its default and logged once, never an
+error page. A schema whose own defaults do not validate is refused when it is
+loaded. The admin form for any schema is generated on the server with the Form
+API, one control per setting and one per breakpoint for a responsive one.
+
+Themes may declare `[breakpoints]`, `[gap_scale]` and `color_tokens` in
+`theme.toml`. All three are optional and inherited along `base`; a theme that
+declares none gets the stock breakpoints (640, 768, 1024 and 1280 pixels), gap
+scale and colour tokens. The stock stylesheet defines `--gap-none` to
+`--gap-xl`, scaled by the theme's density. Page builder component files cannot
+use the new kinds yet.
+
+The item page now draws through the display plan and the `full` lens. Fields
+appear in the item type's field order instead of the alphabetical order of
+their machine names. Apart from that order, and from the cleaning of plugin
+view output below, the fields an item page draws are byte for byte what they
+were: a test pins the article and the page builder stylesheets of twelve
+items of six types, as a visitor and as an administrator, against snapshots
+taken on the previous renderer, with no view plugin loaded. An item with two
+page builder fields now takes its page root values and its stylesheet order
+from the one first in field order. Every item page also carries a new edge
+cache tag per lens it was drawn with, `lens:<type>.full` and the tag of any
+lens a referenced item is drawn through, so saving a lens's configuration
+purges the pages that show it.
+
+A plugin's `tap_item_view` answer that is a string of HTML is now cleaned
+before the page prints it, with a new sanitiser policy, `Policy::Display`: no
+script, no event handler, no `javascript:` address, no form, no style, no
+frame. Its JSON-LD blocks survive, parsed and printed again so they cannot
+close their element, after the cleaned markup. The navigation `trovato_book`
+and `trovato_series` print, and `trovato_seo`'s metadata, keep their markup.
+
+A new configuration entity, `lens.<item_type>.<lens>`, sets the fields, field
+groups and layout an item type is shown with in a lens: each field's look,
+label position, group and region, validated strictly on save and read
+leniently, so a configuration that stops matching its type is drawn as far as
+it can be and never fails a page or a start. It travels with `trovato config
+export` and `import`; it has no admin screen yet. A type with none is drawn
+through its generated default. `full` is the only lens this release.
+
+The stock item templates moved to `templates/lens/full.html`,
+`lens/full--page.html` and `lens/full--blog.html`, and walk the display tree
+(`display`); `children` and `plugin_output` keep their meanings. A theme's
+`elements/item--<type>--<id>`, `elements/item--<type>` or `elements/item`
+template still takes precedence at its level, so no theme override changes.
+Templates under `lens/`, `looks/` and `spreads/` are checked as they load: one
+that prints anything unescaped but the tree's markup or the cleaned plugin
+output is disabled with an error naming it, and the page uses the next
+template; a theme's display template that fails that check, or does not
+parse, gives way to the template of the same name it overrides. The stock
+stylesheet lays out the `two_column`, `media_left`, `media_top` and
+`overlay` layouts. `trovato cache clear --kind lenses` reloads the lens
+configurations on every server.
+
+Every field type now has its full set of looks, and teasers are drawn through lenses. The look catalogue (`docs/design/display.md`, section 2) is 52 declarations under `crates/kernel/looks/`, each a `<name>.look.toml` naming the types it accepts and its typed settings, read strictly at startup, with a template under `templates/looks/` for every look the kernel does not draw itself: trimmed and linked text, a summary or the body trimmed, numbers, compact numbers, percentages and currency in the page's locale, booleans as a label, an icon or only when true, dates in a preset, a pattern, relative or ISO form, ranges and badges, links as buttons or bare addresses, list keys and chips, a file table, an audio or video player with captions, an image with alt text, caption and a lightbox, a background image, a carousel and a gallery, referenced items as ids or chips, and category labels, links, chips and trails. Every look also takes the generic settings: the label above, inline, hidden or visually hidden; which values show and how they are joined; whether an empty field draws anything; and a class the look declares. Lens display strings can be given per language.
+
+Seven lenses join `full` and work with no configuration: `summary`, `card`, `compact`, `hero`, `embed`, `feed` and `search_result`, each drawn through `lens/<lens>--<type>--<id>.html`, `lens/<lens>--<type>.html` or `lens/<lens>.html`. A site builder can add a lens of its own by naming it in a lens configuration. The front page's promoted list, the blog listing and every item list gather now draw their rows through `summary` (or `card`, `compact` or `full`, as the theme's `post_list` option asks, which is read at last, with `titles` grouped by year and `sections` by category); RSS and Atom entries take their summary and content from `feed`; and search results are drawn through `search_result`, whose type label and date are also written into the static search index so the browser's results show them. A `search_result` lens that names item fields draws them on the search page, the results' items loaded in one batch and cut by the viewer's item and field access. A feed's ETag and Last-Modified change when its `feed` lens is edited. The four hand built teasers they replace, each cutting text its own way, are gone. A listing loads every row's files, references, terms and addresses in one batch, so a page of twenty rows runs the same statements as a page of five, and no look calls a plugin.
+
+Six kernel behaviours (lightbox, tabs, accordion, carousel, load more and show more) are small ES modules under `static/js/behaviours/`, attached only to a page whose looks or groups ask for one.
+
+A RecordReference field's `settings.image_style` is now its look's setting in the generated `full` lens; the field setting is still read for one release. An image look draws its named style only while the image styles plugin is enabled, and the original file otherwise.
+
+A gather is now drawn through a spread: `list` (bulleted, numbered or plain, with an optional separator), `grid` (columns per breakpoint, gap, aspect ratio, equal heights, alignment) or `table` (a caption, sortable headings that link to the exposed sort with `aria-sort` on the sorted one, a sticky header, rows that stack into labelled cards below a chosen breakpoint, low priority columns that hide first). Each row is an item drawn through a lens, fetched whole whatever the gather's field list, with an optional other lens for the first rows of the first page, or a list of field values drawn through looks. Spreads are declared in `crates/kernel/spreads/<name>.spread.toml` and a gather's display and its spread's settings are checked strictly when it is saved and read leniently when it is drawn, so a stored value that stops being valid logs a warning and falls back to its default instead of breaking the page. A gather's display gains `spread`, `row`, `wrapper`, `exposed_sorts` and `offset` by addition; every writer keeps writing `format`, and a display with only a `format` is read as a spread, so the previous release draws the same gathers. The gather builder offers spreads and a row choice in place of formats, with each spread's settings as a generated form.
+
+Every spread is drawn inside one kernel wrapper: a title, a header and a footer (through the `filtered_html` format) that may use `{term.label}`, `{term.description}`, `{argument}` and `{total}`; the exposed filter form with its sorts; a result summary; grouping by up to three fields, each by value, first letter, year, month or day, with relative heading levels and an optional limit on groups; the empty text, or nothing at all; and a pager that is full, mini, a "Load more" link that appends the next page in place, moves focus to its first row and recounts the summary, or a "Show all" button revealing rows already on the page. A gather tile and a page builder gather reference draw through the gather's spread, with the modules their rows need and sort links that lead to the gather's own page; a tile may name its own spread, and both fetch only the rows they show. Each spread's stylesheet and module is added to a page once, and a grid or table of twenty rows runs the same statements as one of five, with no plugin calls.
+
+Three display bugs are fixed at their root. A gather in `grid` format, such as the media browser, showed a raw table of row keys, because the stock template printed a variable nothing set and rendering fell back; it is now a grid of cards. The builder's "Unformatted" could not be saved, because no reader knew the name; it is read as `list`, and saved as the plain list. A gather's header and footer were stored and never printed; the wrapper prints them. The stock templates' fixed "No results found." in place of a gather's empty text, and a pager style that was stored and never read, are fixed with them.
+
+A gather can now be drawn as a carousel, a gallery, an accordion or tabs, each chosen and configured in the gather builder like the other spreads, working without script and enhanced by the kernel's own same origin scripts. The carousel is a scroll snap row of slides with previous and next buttons, dots, a count ("3 of 12"), slides in view per screen width, slides per move, a slide or fade movement, a peek at the next slide and an optional autoplay that always stops while the pointer is over it or focus is in it and always has a button to stop it; it loops in both directions on buttons, arrow keys and swipe, and the count and screen readers always name the real slide. The gallery is a grid of thumbnails linking to the full images, opened in a dialog with previous and next by buttons, keys and swipe, a caption and a counter, which keeps focus inside and gives it back to the thumbnail. The accordion puts each row under a heading that opens and closes it, one at a time or many. Tabs turn the rows into a tab list across the top or down the side, with manual or automatic activation, and into an accordion below a chosen screen width. All four follow the WAI ARIA Authoring Practices patterns and move instantly for visitors who ask for reduced motion. A carousel of cards and a gallery of photos with their images are measured to run the same statements, and no plugin calls, at 5 rows as at 20. A carousel or tabs shows every row of its page: with the "show more" pager nothing is held back, and "load more" becomes previous and next links. Rows loaded in place join an accordion and follow its one open rule. A duration setting in a generated settings form now names its unit, translated, beside its input.
+
+Holders of `bypass group access` keep what group roles grant them. The
+permission used to skip group rules entirely, so a viewer whose only way to an
+item was a group role (an active member whose insider role grants `view
+unpublished content`, say, on an unpublished item in that group) lost it on
+being given the permission. It now drops a group's Deny and keeps its Allow:
+the site rules decide what no group allows, and what a group allows stays
+allowed. Site administrators and background jobs are unchanged, and listings
+(search, Gather, the REST lists) give the same answers as the item check.
+
+An item that is itself a group, listed as content in a private group, is now
+hidden from that group's outsiders, pending and invited members, as any other
+item in it is: unless another group it is listed in allows them, or they hold
+`bypass group access`. It used to be decided by its own type alone, so a published
+group whose own type did not govern `view` was shown to anyone holding `access
+content`. Its own active members are exempt from the enclosing group's Deny.
+The kernel already refuses to save a group type that lists another group type
+as content, so a site configured through it never had such an item; the rule
+now hides one all the same. The group information and member list a plugin
+reads (`group-info`, `group-members`) follow the same decision.
+
+Both follow from one principle, which the Lean model of the access rule now
+proves: an exemption from group rules drops a group's Deny but never its Allow,
+and a viewer no exemption reaches sees an item listed in governing groups only
+when one of them allows it (a private one only to its active members), or when
+the item is a group they are an active member of. Adding a permission, `bypass
+group access` included, never takes access away.
+
+The Lean proofs of the item access rule, the axiom check and the 20,000 case
+differential test now run in every CI run for a pull request or push to
+`main`, subject to CI's existing Markdown filter. A failing proof turns CI red.
+Previously the proofs ran as a separate workflow, so a pull request's CI run
+could pass while its proofs failed. The nightly million case run stays separate.
+
+A plugin can now mail a confirmation to a visitor's own address. Until now the mail interface let a plugin reach only the site contact address and the site's members, because it refused every address the caller named, so a visitor without an account could never get their own confirmation and the owners had to forward it by hand. The new `mail.send-to-address` sends one plain text message to one address the plugin supplies, through the site's outbox, and needs two grants: the plugin declares `mail_addresses = true` in its manifest, and the operator names it in `PLUGIN_MAIL_ADDRESS_ALLOW` (a comma separated list of plugin machine names, empty by default). It is bounded to 200 messages an hour per plugin and 5 an hour per plugin and recipient, adds a footer saying why the reader got the message, and never writes the address to a log line.
+
+**Behavior change:** in a group type that is not private, a signed in user, a pending or invited member and an active member now hold at least what the type's outsider roles mapped from `anonymous user` grant; the root cause was that such roles matched only the anonymous visitor (a signed in viewer holds `authenticated user`, and an active member only insider and individual roles), so signing in or joining could hide a public group and its content.
+
+Field tiers can now follow a viewer's roles in the groups holding an item: the field access input carried no item, so field tiers could only be keyed on site roles and one person had one tier on every group. `tap_field_access` now receives an optional `item` block (the item's groups and the viewer's roles in each), the decision cache is keyed on it, every read and write surface decides each item with its own groups, and the reference plugin gains `group_role_rules` (for example `"family_note": ["trip/family", "trip/crew"]`).
+
+Three release hygiene fixes. First, comments and docs that say which release
+added part of the plugin contract now name the release it shipped in, in one
+form, "Added by B273 in 0.106.0". The old form, "after X.Y.Z", was filled in
+from `Cargo.toml`, which names the next release, so 21 lines in the WIT file,
+the SDK and the plugin guide said "after 0.106.0" for things that shipped in
+0.106.0, and six more said "after 0.105.0" for B80 and B92, which shipped in
+0.105.0 (one of them wrapped across two lines). Every such line was checked
+against the release tags and rewritten, and `scripts/provenance-check.sh` now
+fails a mention, wrapped or not, that names a release past `Cargo.toml`'s, an
+untagged older one, or "after" a release that has not been tagged, in CI's
+Version Step job and in `scripts/pre-commit-check.sh`.
+
+Second, `scripts/semver-check.sh` is the one SDK semver command. The command
+`docs/RELEASING.md` gave could not run, because it looked for a baseline on
+crates.io, where `trovato-sdk` is not published; CI's `SDK Semver Gate` job
+now calls the same script, with the newest reachable `v*` tag as the baseline,
+both SDK crates and the pinned nightly toolchain.
+
+Third, a Docker image built from `main` after a release is now a prerelease of
+the next patch, `0.106.1-nightly.<commits since v0.106.0>`, instead of the plain
+`0.106.<patch + commits>` it used to publish, which looked like a patch release
+and sorted above the real one. `scripts/image-version.sh` computes the number
+and `scripts/release-scripts-test.sh` tests it.
+
+Two intermittent test failures are fixed at their causes; only tests changed.
+
+`file_field_reference_test`'s multi value gallery test served a published
+file as a 404 because two tests in the same file ran the global temporary file
+cleanup with a cutoff of now. It deleted, row and bytes, uploads that other
+tests running at the same time had not referenced yet. Those tests now sweep
+only files older than an hour (their own are backdated two) and each checks
+that a minute old upload survives its sweep. Two other tests dated their
+temporary rows to 1970, inside every cutoff; they now date them the current
+time or a minute back.
+
+`mail_slot_test`'s chain test failed with `AddrInUse` because
+`SmtpSink::free_port` bound port 0, closed the socket, and the sink bound the
+number again later, so another test could take it in between. A test now holds
+a `ReservedPort` (`trovato_test_utils::ports`) from the moment it picks a port:
+it closes every connection, as a server that is down, until a server takes over
+the same socket. `free_port` is gone, and the mail, Redis and PostgreSQL ports
+that stand for a server that is down hold one too. A `trovato serve` child
+that the test never connects to binds `PORT=0`; one it must reach still gets a
+released port, because the child binds the port itself.
+
+The `trovato` binary now links the kernel library instead of compiling every kernel module a second time. The kernel's log lines therefore carry the target `trovato_kernel::...` where the server's carried `trovato::...`. A `RUST_LOG` filter on the crate (`trovato=debug`) still matches both, since filters match the start of the target; one naming a module (`trovato::cron=debug`) needs `trovato_kernel::cron=debug`.
+
+CI's Test shards build each shard's kernel integration targets as one test binary and run every target from it in a process of its own, so a shard links one binary instead of about ninety; with the binary change, the shards' integration passes take about a third less time. The suite time gate now compares test time divided by each runner's measured speed, so the kind of runner a pull request draws no longer fails it, and the weights drift gate does the same. `docs/design/ci-time-2026-12.md` records why the time grew in December and what changed.
+
+Plugin routes can read the request headers they declare, set a fixed list of
+response headers, and redirect.
+
+An `api` route names the request headers it needs with
+`MenuRoute::request_headers` and receives exactly those in
+`ApiRequest::headers`; `cookie`, `authorization` and `proxy-authorization`
+never reach a plugin. A response may set `cache-control`,
+`content-disposition`, `content-language`, `etag`, `expires`,
+`last-modified`, `link`, `retry-after`, `vary` and `x-robots-tag` through
+`ApiResponse::with_header`, and anything else is ignored. A plugin's
+`cache-control` gives way to `private, no-store` on a response a visitor's
+session or credentials went into. `ApiResponse::redirect` and
+`redirect_with_status` send the visitor to a path on the site or an
+`https://` URL (`http://` too when the site's own URL is `http://`), keeping the response's status messages for the next page; any
+other location is served as 500. Before, a plugin could not read a provider's
+signature header, name a download's file or redirect after a POST, and the
+`ApiResponse` docs promised headers it had no field for.
+
+`ApiResponse` is now past clippy's `result_large_err` threshold, so a plugin
+returning `Result<_, ApiResponse>` under `-D warnings` allows that lint or
+boxes the error, as `trovato_book` and `trovato_groups` now do.
+
+Plugins can commit up to 50 writes across their tables in one transaction, with guarded updates, and an invoked function can see which plugin called it.
+
+Plugins share one money type: integer minor units with a currency, locale formatting and named rounding.
+
+The first recorded performance baseline, `docs/performance/BASELINE.md`: every
+scenario in `docs/performance/PLAN.md`'s Targets table, measured with the plan's
+method at 10 thousand, 1 million and 10 million generated items, for one pinned
+kernel commit on one named host (an 8 vCPU virtual machine on an AMD EPYC 7302),
+with every raw report under `benchmarks/results/B5-73280b2c/`. Later performance
+work measures against these numbers.
+
+plugin install no longer warns about a missing WASM file when one is installed or claims to re-enable an enabled plugin; startup no longer warns about plugins that do not export tap_install or logs an error when OAuth2 is simply unused; a new DATA_DIR setting puts uploads and the search index under one writable directory, so the server runs with a read only root. Root cause: the messages were printed without checking the state they describe, and the writable defaults lived under the working directory with no single setting to move them.
+
+* The page builder is enabled on fresh installs and provides a Landing page content type. [#539](https://github.com/jeremyandrews/trovato/pull/539)
+* The add field form offers "Page layout (page builder)" while the page builder is enabled. [#539](https://github.com/jeremyandrews/trovato/pull/539)
+* **behavior change** Changing a layout requires `use page builder` on the item form, the component list and every item write; an upgrade grants it to each role that could already create or edit content. [#539](https://github.com/jeremyandrews/trovato/pull/539)
+
+The page builder canvas draws every component through the kernel, with the page's own templates, so a Text block shows its Markdown rendered and there is no second React copy of the standard components to keep in step ([#557](https://github.com/jeremyandrews/trovato/pull/557)).
+
+The canvas is a frame linking the sheets the item's public page links (`base.css`, the theme's sheets, the blog's compiled sheet, the components' and spreads' own), listed by the kernel with the function `base.html` uses ([#557](https://github.com/jeremyandrews/trovato/pull/557)).
+
+`POST /api/v1/page-builder/preview` also takes `{ "components": [...] }`, at most 50, answered in order; the editor waits 300 ms after a change and sends one batch of what changed, keeping each answer ([#557](https://github.com/jeremyandrews/trovato/pull/557)).
+
+A component whose template fails, is missing or fails the accessibility checks hides only itself on every surface: a visitor sees the rest of the page, an editor sees a note naming the component ([#557](https://github.com/jeremyandrews/trovato/pull/557)).
+
+The editor's accessibility faults left by B537 are fixed: a link inside a selectable canvas component, the unlabelled Markdown field, the loading spinner's label, the drawer headings' contrast and the empty outline's list ([#557](https://github.com/jeremyandrews/trovato/pull/557)).
+
+The access oracle's JSON codec is proven to round trip. Generated cases check its output against serde, and direct decode fixtures check which Lean field receives each value. The JSON mapping previously sat outside the proofs. Nightly runs replay the compiled declarations and check the proofs with a separate kernel because the original proofs relied on a single kernel.
+
+Plugin pages that render no form no longer create a session, so anonymous plugin pages can be cached publicly.
+
+CI's time budget gates now judge the code and not the runner, and a new
+command, `scripts/ci-flake-hunt.sh`, reruns the integration suite as CI runs
+it and counts how often each test fails.
+
+The symptom: pull requests failed time gates they did not affect, and about
+four in ten CI runs were red. In 10 of 18 failed runs on 2026-12-09 and 10 a
+time gate was the only failure, and four of them went green when the same
+commit was run again. Replaying every gate on the timings of 372 attempts
+(2026-12-03 to 10, rebuilt from the job logs) found a cause for each:
+
+- The suite ratchet divided every target by its shard's runner index. That
+  suits a target that runs faster on a fast runner, and not one that waits
+  on its own sleeps and timeouts (`performance_test`, `redis_stuck_test`,
+  `cron_scheduler_test` and others), which then read up to half again too
+  high on the faster of GitHub's two kinds of runner. Each target is now
+  divided by its own calibration, `1 - scale + scale * index`, with a
+  measured scale in `.config/ci-test-weights.txt` for the targets that do
+  not move with the runner, and the index is taken over the ones that do.
+  Commits measured twice split their suite verdict 28 times in 66 before,
+  and none after. The measurement changed, so the baseline was re-measured
+  on the run the last line came from (3133 s), with the same 5% tolerance.
+- The shard budget compared wall seconds, so a slow runner took the same
+  shard a fifth longer. Its targets are now calibrated the same way, while
+  building, which took the same on both kinds of runner, counts as measured.
+- Weights drift, the target budget and the slow test budget were tripped by
+  one slow pass: a lock wait in `mail_queue_test`, four
+  `zz_operator_cli_test` tests stalling for a minute in one pass. They now
+  take the faster of a shard's two passes, and are calibrated too. A test
+  whose slower pass alone is over three times its budget, a target whose
+  slower pass alone is over its limit, and a shard over 1500 s of wall time
+  (`shard_wall`) still fail, so neither statistic can hide a real slowdown.
+
+`scripts/ci-time-budgets-test.sh` runs the gates on pairs of attempts CI
+recorded and checks both that each pair gets one verdict and that a tenth
+added to the suite, a doubled target or a slow new test still fails.
+`scripts/ci-time-budgets.sh fit` measures the scales. The two Start MinIO
+failures were a 24 minute registry outage at Chainguard and are left alone.
+
+`scripts/ci-flake-hunt.sh --runs N [--shard K] [--filter <target>] [--out
+FILE]` runs each shard's two passes N times, each on a fresh database of its
+own and an emptied Redis, never stops
+at a failure, and prints every test that failed, how often, and the first
+line of each distinct message. CI runs it as the *Flake hunt* job on a
+dispatch of the workflow (input `runs`, 5 by default) and nightly on `main`,
+where it is the only job, never on a pull request. docs/testing-ci.md says how each gate measures and
+how to run the hunt.
+
+Removing an import's upload could fail with "No such file or directory" when two removers reached the same file at once, the server sweeping finished jobs and the `trovato import` command that handed the job over (`import_job_test::the_command_removes_its_upload_only_once_the_job_is_over`, three failed CI runs in a day). Local file storage checked that the file existed and then removed it, two steps another remover could take the file between; it now removes in one step and takes a file already gone as removed, which S3 storage already did (a path under a regular file, which cannot exist, is likewise not an error).
+
+A role's permissions came back in whatever order Postgres read them: the order they were written under a sequential scan, sorted under an index scan, and the plan changes with the table's statistics. Two reads of the same rows could differ, so a config export of a role could change with nothing changed, and `tenant_isolation_test::a_blog_assigns_only_its_own_roles_and_keeps_the_networks` saw a blog's grants "change" (three failed CI runs). `Role::get_permissions` now returns them sorted.
+
+`token_scopes_test::a_role_removed_mid_session_takes_effect_on_the_next_mcp_call` set up a stale permission cache on the shared test app, whose cache watcher clears every permission entry whenever any test in the process changes a role, and a retry loop had been added around the setup to hide that. The test now runs on a server whose cache generations live in a Redis database of its own, where no other writer bumps them, and forces a foreign role change into the window to show it holds.
+
+The `zz_operator_cli_test` target was at its CI time budget: 666.6 s over both
+passes on main against a budget of 673.6 s, so any slower runner turned an
+unrelated pull request red.
+
+Sixteen of its tests held one mutex for their whole body, because cache
+generation counters and the shared search settings copy live in the one Redis
+every test shares, and each test's reported time included its wait for the
+others. Each of those tests now takes a Redis logical database of its own
+(databases 6 to 10, which no test-all.sh lane or other test uses, claimed with a `SET NX` key so two never share one, in one
+process or many), which isolates the counters and the settings copy because the
+kernel does not use Redis pub/sub; the mutex and the matching nextest group are
+gone. A new test proves a cache clear in one test never reaches another test's
+running server. The tests also copy one migrated template database per process
+instead of creating and migrating a database each.
+
+Measured times are in `docs/design/ci-flakes-2026-12/b575d-before.md` and
+`b575d-after.md`.
+
+`comment_thread_settings_test::a_deep_reply_names_its_parent_without_another_user_read`
+no longer fails now and then in full runs with "the deep reply's page reads no
+user the first page does not" (4 against 3). It had failed in CI Test and
+Coverage shards and in local full runs since it was added, and always passed
+alone.
+
+The cause was in the test, not in the comment thread. It clears the user cache
+and counts the user reads of two pages of one item, and that item was written
+by the anonymous account, like every item the other tests of the binary
+render. Every test of the binary shares one server state and so one user
+cache, and another test's item page could load the anonymous account into it between the clear and the measured page:
+that page read its author for free and the other did not. The pages read the
+same users; one of them had a read done for it.
+
+The measured item is now written by an account the test creates, whom no other
+test reads, so a neighbour cannot warm or share that page's author, and no user
+is read from the cache twice in one page, so a cache clear arriving partway
+through cannot add a read either. A new test,
+`a_neighbours_user_lookup_leaves_the_count_alone`, loads the anonymous account
+into the cache between the clear and each page and requires the same count; it
+failed, 3 against 4, while the item was the anonymous account's. The assertion
+of the original test is unchanged.
+
+CI's Coverage shards finish well inside their 40 minute limit, and a shard
+that does not leaves a log naming what ran.
+
+Symptom: in the week to 2026-12-14 four Coverage shards were cut at the job
+limit, three of them with no log at all (the runner never uploaded it), and
+each cost the pull request a full rerun.
+
+Cause: every shard built each of its ~95 integration targets as its own
+instrumented binary, each linking the whole kernel: 8 to 13 minutes of a 21
+to 24 minute shard, and about 63 GB of the runner's disk used. A green
+shard had ten minutes to spare; a slow runner (one took three minutes for the
+migrations that take one second elsewhere) or a cold cache took it past the
+limit, and a runner stalled under that load never closed the step.
+
+Fix: the Coverage shard now builds under the environment
+`cargo llvm-cov show-env` sets and runs its integration targets as the Test
+job does, the shard's kernel targets compiled as one bundle and each run in a
+process of its own (`scripts/ci-coverage-shard.sh`). The build uses 2 to 11
+GB of disk instead of 63, and the shards take 13 to 22 minutes. The step runs under
+`scripts/ci-watchdog.sh`, which logs each target's start and end with the
+time, a heartbeat each minute with memory, swap, load, disk and pressure
+stalls, a dump of what still runs seven minutes before the limit, and three
+and a half minutes before it stops the step so the log, naming the target, is
+kept. No limit was raised and no test left coverage.
+
+CI pulls far fewer images from Docker Hub, so a bad minute there fails
+far fewer pull requests. Jobs failed before running a single test with `failed to resolve reference
+"docker.io/library/postgres:16" ... auth.docker.io/token: 504 Gateway
+Timeout` (runs 48864127687 and 48866682656), because every service container
+(`postgres:16`, `redis:7`), the Cluster job's compose services
+(`redis:7-alpine`, `haproxy:2.9-alpine`), the Dockerfile's base images in
+the Cluster build and the Trivy scan were anonymous Docker Hub pulls. They
+now come from Docker's own mirror of the official images on Amazon ECR
+Public (`public.ecr.aws/docker/library/...`, through the Dockerfile's
+existing `BASE_REGISTRY` argument for the build) and from Aqua Security's
+GHCR for Trivy, with the same tags and the same manifest digests. A new
+check, `scripts/ci-check-image-registries.py`, run first in the Format job
+and by `scripts/pre-commit-check.sh`, fails when a workflow, a compose
+file or a CI script names a Docker Hub image again. Two images
+stay on Docker Hub, on the check's allowlist, because their publishers push
+them nowhere else: `pgvector/pgvector` and the Cluster build's BuildKit
+builder, `moby/buildkit:buildx-stable-1`; the jobs that pull them can still
+fail during a Docker Hub outage.
+
+`./scripts/pre-commit-check.sh` failed its "CI timing scripts" check on
+every Mac: `scripts/test-changed.sh` did not parse under macOS `/bin/bash`
+3.2 ("syntax error near unexpected token `;;'" at line 79), so the test of
+its selection logic exited the whole check. Bash 3.2 ends a `$( )` command
+substitution at the first `)` of a case pattern written without its leading
+`(`, and the script builds its package and target tables in two such
+substitutions; the second (line 92) was hidden behind the first. Both case
+statements now use the `("$ROOT")` pattern form, which every bash parses;
+the script's output is unchanged. CI's Linux jobs run bash 5 and never saw
+it, so a new job, "Scripts under macOS bash 3.2", runs on a macOS runner.
+`scripts/ci-check-bash32.sh` requires every tracked shell script (every
+`*.sh` file and every file with a bash shebang) to parse under `/bin/bash`
+and to use no construct newer than 3.2, such as `mapfile`, `declare -A` or
+`${var,,}`, which 3.2 parses and fails on only when the line runs. The
+job then runs the timing scripts' tests with `/bin/bash` first on `PATH`.
+
+`cache_test::a_bump_that_fails_while_redis_is_unreachable_arrives_after_reconnect` no longer fails now and then with "the other server cleared something while the writer was cut off" (CI Test and Coverage shards, `main` included). The test's Redis proxy, `RedisCut`, signalled its relays on a cut and returned at once, and a relay acted on the cut only when its task next ran. A bump sent just after the cut could therefore reach Redis while the proxy dropped its reply: Redis counted the bump, the writer saw an error and owed it, and the other server cleared. A relay that noticed the cut one timer tick late failed the test in 14 of 20 runs. The cut now waits until every relay has ended and dropped its sockets before it returns. The test's sync had a second, latent hole: the other server started without a baseline, so its first read cleared every kind and could end the sync before the writer's bump had landed. It now starts from a baseline, sends a single bump, and fails if the other server cleared before that bump reached Redis, which is what a baseline that could not be read would otherwise let through. A forcing test for each hole fails without the fix. `a_hash_emptied_and_bumped_back_to_the_seen_value_clears_the_other_server` worked on the fixed hash `cache:gen`, so two processes of the test binary at once emptied each other's counters; it now uses a hash of its own. The cache generation code is unchanged: a bump whose reply is lost is sent again, an extra clear and never a missed one. The cause and the runs before and after are in `docs/design/ci-flakes-2026-12/b575i-causes.md`.
+
+`semantic_plugin_test::ranked_ids_stay_access_checked` failed on every
+database with pgvector: the anonymous gather over the plugin's ranked ids
+listed nothing, not even the published item. It was a test bug, not an
+access leak. The test ran the gather with `QueryContext::default()`, whose
+viewer is a bare `UserContext::anonymous()` holding no permission at all,
+while the anonymous role a real visitor has holds `access content`, which
+viewing any item requires. The test now gives its visitor that permission,
+as `gather_access_test` does, and also checks that an administrator sees
+both ranked items, so the unpublished one being absent for the visitor can
+only be the access check. The unpublished item still never reaches the
+visitor.
+
+CI never saw the failure because its PostgreSQL had no pgvector, so the
+test returned early and reported green, as did most of the other pgvector
+gated tests; the rest checked only their without pgvector fallback, or ran
+without their similarity rows. The Test, Flake hunt and Coverage jobs now run
+`pgvector/pgvector:pg16`, and set `TROVATO_TEST_REQUIRE_PGVECTOR=1`, which
+turns `common::semantic::pgvector_available`'s "no" into a panic, so in CI
+a pgvector gated test runs or fails and never silently skips. A local
+database without pgvector still skips them.
+
+Running them showed a second test bug, in `semantic_embed_test`: the cron
+sweep and the backfill queue embed jobs and write state rows for every item
+in the database, and each test removed only its own item's, so on a
+database holding other targets' items the next test's drain served the
+leftovers, counting provider calls it did not cause. The backfill test also
+inherited the backfill's stored place, which after a short page points past
+the test's items. Each test now takes the plugin's queued jobs out of the
+queue for its turn and puts the plugin's jobs, state rows, stub model
+embeddings and places back exactly at cleanup, and the backfill test starts the backfill
+at the newest items, as the sweep test already did for the sweep.
+
+A third, seen once CI ran them: `the_plugin_ranks_the_same_ids_the_similarity_query_does`
+ranked "the first three conferences by title", which could be the access
+check test's own items running beside it; that test's cleanup then deleted
+them, and their embeddings, between two searches. The ranking test now
+creates and removes its own three conferences.
+
+CI test fix: `moderation_workflows_test` no longer sits at the edge of its
+time budget.
+
+It measured 16.0 s and 15.4 s against a 15 s limit on a slow runner. Its
+export and import roundtrip test, which works only in two scratch databases,
+held the file wide lock through two full migrations (about 4.7 s) and made the
+other tests wait. It no longer takes that lock; the slowest of ten local runs
+fell from 13.5 s to 9.3 s with every assertion kept.
+
+`e2e_invocation_test::caller_gate_rejects_undeclared_plugin_api_at_load` no
+longer fails now and then with "No such file or directory" or "File exists"
+when two test processes run on one machine at once, as two local shard lanes
+do.
+
+The test wrote its plugin fixture to a fixed directory in the system
+temporary directory, loaded it and removed it, so a second process running
+the same test wrote, loaded and removed the same directory, and one removed it
+under the other. Ten more tests and two fixture helpers across the kernel's unit and integration
+tests did the same with fixed names (plugin fixtures, migration files, and
+"definitely absent" directories they removed to be sure), and one ran the
+`trovato` command with the shared temporary directory as its working
+directory. Each now takes a `tempfile` directory of its own, removed when the
+test ends even if it panics; no assertion changed. A new check,
+`scripts/test-temp-paths-check.sh`, run by the local gate and by CI, fails on
+any statement in `crates/` or `plugins/` that names the temporary directory
+without a `Uuid`, the process id or `tempfile`, apart from the lines listed
+with a reason in `scripts/test-temp-paths-allowlist.txt`.
+
+The same target also failed whenever it ran alone, with 14 of its 16 tests
+panicking on "No provider set": it never installed the rustls crypto provider
+its HTTP client needs, and passed in CI only beside tests that did. It now
+installs it.
+
+A new required CI check, the flake gate, runs every test a pull request adds
+or changes 20 times before it can merge: two processes at once on one
+database, Redis and temporary directory, each beside the rest of its test file
+(when that file is light enough to repeat), at the runner's full parallelism
+and in a shuffled order with a printed seed. A selection of more than 40 tests
+runs a printed sample of 40 twenty times and the rest five; an `#[ignore]`
+test, which CI never runs, is named and not run. A
+changed helper or fixture brings in every test of the file that uses it. One
+failure fails the job and prints the test, the run, the seed and the command
+that repeats it. A pull request that changes no test passes it in seconds.
+Locally it is `./scripts/flake-gate.sh`, and the last step of
+`./scripts/pre-commit-check.sh --full`.
+
+Thirteen flaky tests were fixed in the four days before it (B575a to B575m),
+and every one had passed once on its author's machine and merged. Their four
+causes (shared rows, a fixed temporary path, wall clock assertions, a skip
+where CI lacked pgvector) are now rules in docs/testing-ci.md, "Tests that
+never flake", with a pointer in AGENTS.md. A new lint, `./scripts/flake-lint.sh`,
+run in the same job and in the local gate, fails a test that skips when a
+service is missing without a switch that makes CI fail instead. The test fixture gains
+`common::owned_name`, a key no other test will use, for rows a test owns, and
+`common::hold_across_processes`, a database lock for a test that must change
+site wide state, which a file level mutex cannot hold against a second
+process.
+
+A content type made by config, an import or the admin UI now has `view`, `create`, `edit` and `delete {type} content`, `view own`, `edit own` and `delete own {type}`, and `clone {type} content` known to the kernel. Root cause: only plugins declared per type permissions, and the import check and the permission grid knew only `clone {type} content`, so a role file could not grant them and the grid did not list them. They are now derived from the type name in one place, shared by the import, the grid and the SDK names. A type named `any`, `own` or `content` derives no site wide grant. The admin delete page now asks the item access rule alone, so a holder of only a per type delete grant can use it.
+
+* A site, and each blog on a hosted install, can serve its own `/llms.txt` as `text/plain; charset=utf-8` from the `llms_txt` setting, with no plugin. Write it on the site settings screen, or load it with `trovato config import` (`--blog` for a blog's own text). With no text set it answers 404, and a blog never serves the network's text. The path is now reserved, so a plugin menu entry claiming it is refused at startup. The cause: the kernel served root files only for the sitemap and `robots.txt`, and `.txt` files only under `/static/`.
+* The sitemap lists the front page item once, as the base URL with a trailing `/`, and no longer under `/item/<id>` or its alias. The cause: the item chunks listed every item under its own path and did not know which item `site_front_page` names.
+
+`/admin/reports/log` prints every value in a log entry's details as escaped data, and `admin_i18n_test` no longer fails when another test target has left AI switch rows in the site log. In one CI shard the test's admin crawl reported `=false` and `=true` on the site log as text that never passed through the translation function. The AI switch writes booleans and a number into its log rows' context, where every other entry holds strings, and Tera escapes (and, in the tests' marker mode, marks as data) only a string it prints: a boolean went out raw, and a list in a context would have gone out unescaped. `text_translate_slot_test` turned the switch off and on and, before #607, left its two rows behind, so the second pass of any shard holding both targets failed. The template now prints a value that is not a string through `json_encode`, as the audit log already did: `emergency_off=false` reads the same, and is escaped, and a null still prints nothing. The test reads only rows it writes: a new `site_log_rows` test module (`crates/kernel/tests/site_log_rows`) writes a test's rows, registers their removal where it writes them, and gives the log page filtered to them; `admin_i18n_test` and `admin_reports_test` use it. The inline comment form's reply bar ("Replying to comment", "Cancel") and the comment page's Cancel link were English written in Rust; they now go through the translation function, which a filled test database showed when another target's leftover items reached the front-end crawl. `admin_i18n_test` also deletes only its own accounts, where it deleted every account with its prefix, which would have signed out a second copy running at once. The cause and the runs before and after are in `docs/design/ci-flakes-2026-12/b602-causes.md`.
+
+Bulk actions on the content list, and every `/api/v1/batch` call, now run in one executor in chunks of 100 as the submitting user, with a progress bar on the content list for a large selection; `/api/v1/batch` answers 400 for a name nothing can run and 403 for one the caller may not.
+
+**Behavior change:** a field's declared constraints (`required`, `min_length`, `max_length`, `min`, `max`, `pattern`, `allowed_values`) are now judged by one function on every item write path: the item forms, the JSON API, MCP, plugin `save-item`, `trovato import` and config import. Before, only the HTML form judged `required`, and only the browser enforced a Text field's `maxlength`, so values those paths accepted are now refused. The JSON API's 422 details carry each refusal's own code instead of `invalid_value`, and MCP answers an invalid input naming each field instead of an internal error.
+
+An item type can carry rules across its fields (at least one of, compare, required when) and title constraints, judged on every write path with the same field, code and message, and again under the row lock; a plugin declares them with `FieldDefinition::rule`. Deleting a field a rule names is refused until the rule is changed.
+
+A field can be marked unique (`"constraints": {"unique": true}` on `Text`, `Email`, `Integer`, `Link`, `Telephone` or `Date`), and no two items of its type on one blog then hold the same value, decided by the database through the new `item_unique` claims table for every writer, stages included.
+
+Design for media, tiles and menu links as items, with its part plan.
+
+The kernel keeps an item reference index (`item_reference`): which items reference which through `RecordReference` fields, written in every item save and stage aware; after upgrading, run `trovato references rebuild` once to index existing items.
+
+Themes can declare OKLCH palettes, checked for contrast and colour vision when the theme loads.
+
+Themes with palettes follow the reader's light or dark preference, with a colour scheme choice in the footer.
+
+Trovato bundles its theme fonts, with their licences checked in CI.
+
+`static/fonts/` now holds the seven families the themes may load:
+Atkinson Hyperlegible Next, Literata, Source Serif 4, Fraunces, Newsreader,
+Public Sans and JetBrains Mono. Each is the upstream WOFF2 as shipped, under
+the SIL Open Font License 1.1, with its full licence text, a `SOURCE.md`
+naming the upstream file and SHA-256 of each font, and a row in
+`static/fonts/LICENCES.md`. The stock theme's Inter and JetBrains Mono
+subsets now have the same record. `scripts/check-font-licences.sh` runs in
+the local gate and in CI. It fails a family whose licence is not OFL 1.1,
+Apache 2.0, MIT or CC0 by a fingerprint of the licence terms, or that has
+text above the terms other than copyright lines and the licence's own
+pointers. It also fails a font whose checksum differs from its `SOURCE.md`,
+a listed font that is missing, any other file (hidden ones included), a
+symbolic link, and a family missing from the table.
+
+The kernel's font table now charges the measured sizes instead of
+estimates, so the theme font budget refuses and accepts by what a page
+really loads. `static/fonts/metrics.toml` holds each face's metric matched
+fallback overrides (size, ascent, descent and line gap against Arial,
+Georgia or Courier New), and a test recomputes them from the files. No
+page loads the new fonts yet.
+
+Comment threads are nested lists, so screen readers announce reply depth;
+`trovato generate --demo themes` seeds demo blogs.
+
+The stock `elements/comments.html` now renders a thread as `<ol
+class="comments__list">` with each reply in an `<ol class="comments__replies">`
+inside its parent's `<li>`. Each comment has one heading, `h3` at the top
+level and one level deeper per reply up to `h6`, holding the author, the time
+and the subject (which is no longer a heading of its own), and its Reply link
+is named "Reply to <author>". From depth 4 a comment carries "In reply to
+<author>" (or, when the comment it answers is on an earlier page, says so),
+which `base.css` shows below 30rem, where the indent now stops at depth 3,
+and from depth 7 on wider screens. The thread context gains `in_reply_to`,
+`in_reply_to_earlier_page`, `replies_follow` and `lists_closed` on each
+comment; a site's own `elements/comments.html` keeps working unchanged.
+The comment pages' `elements/comment-single.html` takes the heading level as
+`shown_heading` (2 when a site's own `comment-page.html` sets none).
+
+`trovato generate --demo themes` writes five demo blogs at `<name>.demo.test`
+(a sailing log, a family journal, kernel news, photography and a magazine)
+from `assets/demo/`, into an empty database only, for the theme screenshots
+and accessibility checks. Its photos are CC0, each with its source in
+`assets/demo/SOURCES.md`.
+
+Foglio, the first Trovato base theme: one column, words only, light and dark.
+
+Foglio sets the blog's words in the device's own serif at a readable
+measure, the meta in its sans, with no rules, cards or shadows. Its front
+page lists its thirty newest titles under a heading for each year. It
+has three palettes, Bianco, Seppia and Inchiostro, each in light and dark,
+and loads no web font unless the owner picks one. A post with no images is
+17 KB gzipped, its HTML and stylesheets together.
+
+A new `Theme accessibility` CI job checks each shipped theme on the seeded
+demo content, every palette in light and dark at phone and desktop widths:
+axe finds nothing, the page reflows at 320 by 256, no request leaves the
+site, the page structure holds and the stylesheets, fonts and layout shift
+stay within budget. `trovato theme set <host> <theme> [--settings <file>]`
+sets a blog's theme and settings from the command line, checked as a save
+from the appearance screen is. A theme's structural options are now classes
+on `<body>`, and `theme.toml` may name a dark screenshot with
+`screenshot_dark`, and how many titles a `titles` front page lists with
+`titles_per_page` (ten when left out). The Docker image carries `themes/`.
+
+The theme accessibility job checks text spacing, focus, forced colours, reduced motion and large print.
+
+For every palette of each theme it checks, in light and dark, the job now
+also applies the WCAG text spacing values and fails on text newly clipped or
+boxes newly overlapping; tabs through every control and fails on one Tab
+never reaches, a focus indicator smaller than a 2px perimeter, a focused
+control something covers, or a target under 24 by 24; repeats the focus walk
+with forced colours and fails on a button or field left with no edge; fails
+on any transition or animation over 0.01s when the reader asks for reduced
+motion; reruns reflow and text spacing at the largest text size and 160%
+zoom; and fails on a link in running text with no underline, or a current,
+disabled, selected or invalid state shown by colour alone. On Foglio it also
+sweeps the theme options one at a time through axe, reflow and text spacing:
+each font as the heading and as the body face, each line length, density,
+scheme and palette, both ends of the text size and four accent hues.
+
+What it found is fixed in the kernel, for every theme. The kernel's focus
+ring is 3px (stock keeps its own 2px), since 2px round a rounded button fell
+short, and Tab leaves room for the whole ring on screen. A disabled control
+shows a dashed inner outline. Under forced colours every button keeps an
+edge. Asked for reduced motion, the kernel's transitions and animations last
+at most 0.01s and run once. The login page's "Forgot password?" link and
+Foglio's site name are 24px targets. The theme demo's deep thread post now
+has a link in its text.
+
+Config import and export take `--blog`, so a site's config directory loads into one hosted blog and nowhere else.
+
+A hosted network can serve its own front page on a second host name, and ships a simple starting page.
+
+The stock theme serves Inter and JetBrains Mono from the site itself (`static/fonts/`, OFL), so a page no longer asks fonts.googleapis.com or fonts.gstatic.com for them, and the Content-Security-Policy names neither.
+
+A hosted network can load operator assigned plugins from other repositories, and trovato.rs runs on it as one blog.
+
+Code blocks are highlighted with classed tokens coloured by the blog's palette in light and dark, and Markdown fenced code is highlighted too.
+
+Blog roles are ordinary roles scoped to one blog (owner, author and moderator seeded, blogs may add their own, blogs that already exist get the seeded roles and their owners hold owner), group rules read them, blog membership, and disabling a blog (hosted tenancy part 8).
+
+Admin screen for blogs, domains and members, plus route coverage for blog isolation (hosted tenancy part 11).
+
+Groups work per blog in host mode: network or per blog group types, same blog memberships and content, per blog counts and caches (hosted tenancy part 7).
+
+Each blog enables or disables catalogue plugins for itself; operators mark plugins required or network only (hosted tenancy part 10).
+
+* **behavior change** `trovato config import --blog` and `config export --blog` now load and write a blog's own `site_name`, `site_slogan` and `site_front_page`, and the `plugin.<plugin>.<key>` variables of every plugin the blog runs, so an imported blog shows its own name and slogan and its plugins read their own settings (a field access plugin's field rules, say). A variable of a plugin the blog does not run is skipped with a warning naming the plugin; every other setting (`site_mail` among them) stays the network's. A blog role still may not write these from a screen. [#601](https://github.com/jeremyandrews/trovato/pull/601)
+* **behavior change** A blog's `/` serves the blog's own front page, and with none its own promoted items; it no longer tries the network's front page first. The network host keeps the network's. [#601](https://github.com/jeremyandrews/trovato/pull/601)
+* Mail sent from a blog's request or job is queued for that blog, so its sender name is the blog's own name; the maintenance page, the admin banner, account, comment and recovery mail, plugin mail footers and the AI prompts name the blog too. [#601](https://github.com/jeremyandrews/trovato/pull/601)
+
+* **behavior change** **security** On a blog's own host, what a visitor holds for being anonymous and what an account holds for being signed in come from the blog's own `anonymous user` and `authenticated user` roles, no longer from the network's: a blog that takes `access content` from them closes its published items to outsiders without touching any other blog. Network only permissions (`use ai`, say) still come from the network's two roles, and an account's own network roles still apply on every blog. Every blog, new or existing, is seeded with both roles holding the network's current grants (by the database, whenever a blog is inserted, whichever release inserts it), so nothing changes at upgrade until a grant is removed from one of them; a blog role an install already has under either name is kept and from then on is held by everyone on the blog's host (see UPGRADING.md for how to check first). [#597](https://github.com/jeremyandrews/trovato/pull/597)
+* **behavior change** **security** On the network host of a `host` mode install a `blog_choice` or `operator_assigned` plugin runs only when it is enabled for the network's own blog (`trovato blog plugin enable default <plugin>`), as on any other blog, so a plugin assigned to one blog stays there; `required` and `network_only` plugins run there as before, and a single site or `header` mode install runs every enabled plugin. [#597](https://github.com/jeremyandrews/trovato/pull/597)
+
+**Behavior change:** two plugins that declare one route shape (`GET /group/:id` and `GET /group/:slug`) are each served on the blogs that run them, instead of failing the router build and stopping the server. The root cause was that the plugin router told routes apart by their literal path, so two parameter names at one place passed as two routes and axum refused the second; the router now groups routes by method and shape, registers one route per shape, and picks the plugin per request: on a blog's own host the one the blog runs, off a blog the first by plugin weight, then name, each handed the parameters under the names it declared. A plugin route the kernel itself answers, or one axum refuses beside the gather, feed and owned vocabulary routes, is skipped with a warning, left out of `/api/openapi.json` and listed under "Plugin routes not served" by `trovato plugin list` (naming the blog when only a gather that blog owns is in the way), so no route a plugin declares can stop the server. Each method is checked on its own, a kernel route takes a plugin's catch all only when it answers the deeper paths too, a parameter name already used earlier in a path is registered numbered so both values reach the plugin, and a path with an empty or stray brace is skipped as malformed. `trovato plugin list` and `trovato blog plugin enable` load the plugins without the writes a starting server makes (no migrations, auto-install or install hook claims). Tap handlers of one weight now run in plugin name order rather than map order.
+
+**Behavior change:** `trovato blog plugin enable` and the network admin screen's assign refuse, before writing anything, to put a plugin on a blog where another enabled plugin already serves one of its route shapes, naming that plugin and the path; two such enables at once on one blog are decided one at a time, under a lock. If two such plugins still meet on one blog (a policy change, say), the first by weight, then name, serves, and a warning names both once per blog and shape.
+
+`trovato blog domain primary <blog> <hostname>` makes one of a blog's domains its primary, and `trovato blog domain remove <blog> <hostname>` removes one that is not, through the services and with the refusals the network admin screen uses; each says whether anything changed.
+
+**Behavior change:** on a blog's own host, a plugin's structured database
+calls over the tables that hold blog rows now answer for that blog instead of
+being refused. A `select` reads only the blog's rows (and the network's, where
+a `NULL` `tenant_id` is the network's, as for group types and gathers); an
+insert stores the blog whatever `tenant_id` the plugin sent; an update or
+delete reaches the blog's rows only and may not set `tenant_id`; an upsert's
+conflict is the blog's row of the key. `batch` and `insert-many` follow the
+same rule, since every call is built by the same statement builders. Off a
+blog's host nothing changes. `item_unique` and `item_reference` stay the
+kernel's alone, and raw SQL is not rewritten: it is still refused on a blog's
+host over the kernel's per blog tables until raw SQL is scoped (BG54b). A
+structured write to a table whose rows take their item's blog (`book_page`,
+`item_translation`, `editing_lock`, `doc_ingest_status`) that names an item
+the blog does not hold is refused (`-60`).
+
+A new optional manifest key, `[capabilities] blog_tables`, lists a plugin's
+own tables whose rows each belong to one blog. After the plugin's migrations
+the kernel gives each a `tenant_id` (the network's by default, so a single
+site is unchanged), an index on it, and every unique key led by it, so two
+blogs may hold a row of one key; structured calls over it are then scoped as
+above, a gather or a plugin's `query.run` over it lists the blog's rows on
+its host, and raw SQL naming it is refused on a blog's host (except over the
+four tables above, as before). A table is declared in lowercase. `trovato_book`,
+`trovato_content_translation`, `trovato_content_locking` and
+`trovato_doc_ingest` declare their item tables. An operator moves the
+network's rows of a plugin assigned to one blog onto that blog with
+`trovato plugin blog-tables <plugin> --assign <blog>` (`--dry-run` counts),
+allowed when the operator's own rows enable the plugin on that blog alone;
+it counts only the rows that land on the blog.
+
+A text value compared with or stored into a column that is not text, a
+`uuid` id say, is now cast to the column's type in a structured call; before,
+the statement failed, which is why `trovato_spam`'s verdict never reached a
+comment. `trovato_book` reads its outline with structured calls where its raw
+joins are refused, so it works on a blog's host. See "Plugin storage per
+blog" in `docs/design/hosted-tenancy.md`.
+
+* **behavior change** In `host` mode a feed path is unique per blog, not per install: two blogs may each declare `/rss.xml`, through the admin gather form or `trovato config import --blog`, and each serves its own feed there. A shared gather's path stays reserved on every blog; a refusal says "on this blog", or names the other blog. A single site is unchanged. [#606](https://github.com/jeremyandrews/trovato/pull/606)
+
+Design only: the hosted tenancy design now holds every blog to the self contained rule, with an inventory, the violations and a part plan to move a blog between installs.
+
+A hosted site is a site, not a blog, everywhere, and the old names are gone
+with no alias: `trovato blog` is `trovato site`, `--blog` is `--site`,
+`trovato plugin blog-tables` is `trovato plugin site-tables`, and
+`/admin/network/blogs` is `/admin/network/sites`. The permissions
+`administer blog gathers`, `item types`, `members`, `plugins` and
+`text formats` and `view own blog mail` are renamed to `site` (a role
+holding both names keeps one grant, and `trovato site role add` refuses an
+old name); the tables
+`blog_item_type`, `blog_text_format` and `plugin_blog_policy` are
+`site_item_type`, `site_text_format` and `plugin_site_policy`, with their
+indexes, constraints, triggers and functions (four plugins re-create
+their tenant trigger functions by a new migration), and the policy `blog_choice` is
+`site_choice`. The variables `MAIL_BLOG_*` and `QUEUE_BLOG_CONCURRENCY_CAP` are
+`MAIL_SITE_*` and `QUEUE_SITE_CONCURRENCY_CAP`. A plugin manifest declares
+`[capabilities] site_tables`, and one still declaring `blog_tables` is refused
+at load. User facing text says the main site where it said the network host.
+The migration is incompatible with the previous release, so the upgrade needs
+downtime (UPGRADING.md). A guard test fails when blog names a hosted site again
+in the CLI help, admin screens, translations, later migrations, manifest keys,
+sources or docs; the blog content type, Trovato Blog and third party text keep
+the word.
+
+Design and operator process for installing site specific fonts, licensed per blog, on any theme.
+
+Design: every blog's look becomes one theme it owns, with owner CSS and, by permission, templates, history and export.
+
+The default Content-Security-Policy's `style-src` directive no longer carries
+`'unsafe-inline'` (BL-68), closing the half of the policy `script-src` already
+closed. Every stock template's and stock script's inline `style=` attribute
+moved to a class in the stylesheet for its area, a `data-*` attribute plus a
+stylesheet rule, or a CSSOM assignment from a script file; a comment thread's
+indent, the one value that was genuinely computed per response, became a
+class picked from a depth clamped to six rather than a nonce, because a nonce
+cannot attach to an attribute. The installer, the fallback error page and the group pages, which render
+outside the theme engine, moved the same way — the installer to a new
+`static/css/install.css`, the fallback page and the group pages to rules in
+`static/css/base.css`.
+A theme or plugin fragment that still carries `style=` keeps rendering: the
+browser ignores that one attribute instead of refusing to load, the same
+additive contract `script-src` already set for an inline script (BL-08). See
+`UPGRADING.md` "`style-src` no longer allows `'unsafe-inline'`" for how to
+find one.
+
+A new test renders the front page, login, account recovery, profile,
+sessions, tokens, passkeys, an item page, a page-builder page using every
+standard component, a gather listing, the admin dashboard, the AI assistant
+page and a plugin page, and fails if any carries a `style=` attribute or a
+`<style>` element whose nonce the response's own policy does not authorize
+(under the default policy, any `<style>`). A lint step greps
+`templates/`, `plugins/*/templates/` and `static/js/` for the same thing in
+CI, against an allow file for `templates/email/`, which stays inline because
+it is never served under the CSP and a mail client needs it that way.
+
+The AI search endpoints could not talk to the canonical Scolta bundle, because they were shaped for the forked script in `static/js/scolta.js`: expansion answered `{terms}` without `expand_primary_weight`, summaries rejected the bundle's `context` field with a 400, follow ups answered `{response}` without `remaining`, and a stage that was off, refused or out of budget answered 404, 429 or 503, which the bundle reads as a failure rather than as search carrying on. The three endpoints now accept the bundle's requests and answer the shapes it reads, including its `degraded` answer for a browser `fetch`; other clients keep their status codes. The server still builds the summary and follow up context itself from items the viewer may see: the bundle's excerpts are cut out and only the result URLs they name are resolved. The contract is recorded in `docs/design/scolta-in-core.md`.
+
+The tracing target of the kernel's telemetry spans is now `trovato::telemetry`, named for what it is rather than for the feature's old design name. A log filter, `RUST_LOG` directive or collector rule that names the old target must change to `trovato::telemetry`, or it matches nothing. Nothing else about the spans changed: the same spans, fields and levels, and with tracing off they still cost nothing. The old design name is gone from the source, the design documents and the released changelog entries.
+
+An agent testing a change had two bad choices: `cargo test --all`, which runs
+about 340 integration test binaries one after another (each already built and
+linked against the whole kernel, which is where nearly half of a rebuild goes),
+or guessing which of them to run. `config_storage_test` also built a full
+25 connection `TestApp` per test, so a thread count above CI's pinned four asked
+Postgres for more connections than it allows and failed with pool timeouts.
+
+`scripts/test-changed.sh` now runs only the unit tests of the crates a change
+touches and the integration targets it selects, and `scripts/test-all.sh` runs
+every test with the integration binaries in parallel lanes, each with its own
+database and Redis index, partitioned by the CI shard partition. A directly
+built test `TestApp` now defaults to a pool of 5 connections and the shared
+one keeps 25, and `config_storage_test` uses the shared app like the rest of
+the suite. `scripts/ci-build-plugins.sh` builds the WASM fixture plugins once
+per checkout. A compilation cache for the plugin modules was measured and not
+kept: it saved nothing a run could see. The numbers are in
+`docs/performance/test-suite.md`.
+
+The admin gather builder now builds filters and sorts on related tables: relationships can be "Only when a matching row exists" with conditions and a "Joins from" table, a filter or sort can read a joined table through a "Table" select, and the "exists" and "not_exists" operators test a relationship; a definition with any of these round trips through Save unchanged. ([#521](https://github.com/jeremyandrews/trovato/pull/521))
+
+The search page and the search beacon now check their input, and the MCP search tool asks for the permission the search routes do.
+
+`GET /search` skipped two checks `GET /api/v1/search` had: it never bounded the query length, and it multiplied the page number by the page size without saturating, so a huge `page` wrapped the offset negative and answered 500. It now refuses a query over the limit with the search page, status 400 and a message naming the limit, and takes its window from the same saturating helper as the JSON route. The MCP `search_query` tool asked only for `access content`, where both HTTP routes ask for `search content` as well; it now refuses a caller without it. The browser search beacon was filed in the same rate limit bucket as search page loads, so a visitor running many searches in the page could be refused the page itself; it has its own `search_log` bucket, 60 a minute per address. The beacon also accepted posts from any site: it now refuses a request whose `Sec-Fetch-Site` is neither `same-origin` nor `none`, or, without that header, whose `Origin` does not match the host. A request with neither header is still counted, and a script calling the endpoint directly is not stopped. The search permissions page now says an administrator bypasses both search permissions and every visibility rule.
+
+The search page ran both engines for every viewer and showed the anonymous index to everyone. `/search` always ran the count and page queries and the per result access checks, rendered the results, and then `search-init.js` hid them as soon as Pagefind loaded, so a signed in author's drafts, a stage user's stage and an administrator's unpublished items, which exist only in the server's results, were hidden in favour of an index built as the anonymous visitor. A Pagefind init that hung when `pagefind-entry.json` or the WASM failed never fell back either. The server now decides once per request: a viewer who may see exactly what an anonymous visitor sees gets Pagefind and no server query, and every other viewer gets server results and no Pagefind. A visitor without JavaScript, or whose browser cannot start Pagefind within 8 seconds, is sent to the server's results by the `engine=server` flag. Every search page now carries `noindex`.
+
+Users can now cast one vote per kind per target: stars, up or down, or one reaction from a configured set, on items and comments. A kind is configuration (`vote_kind.<name>`, with generated permissions `vote <kind>` and `view <kind> results`); votes live in `vote`, and `vote_aggregate` and `vote_reaction_count` are kept exact in the same transaction with upserts, so concurrent votes never drift. `bayesian` is `(C * m + sum) / (C + count)`, with `C` 5 votes and `m` the scale midpoint by default. The author of a target cannot vote on it unless the kind allows it, anonymous voting is off, and each user is limited to 60 vote changes a minute. `PUT`, `DELETE` and `GET /api/v1/votes/{kind}/{target_type}/{target_id}` cast, retract and read; a new tap, `tap_vote`, fires after commit with the new aggregate; the three tables are joinable in a gather, with the viewer's own rows (and every row of a public kind) readable from `vote`, so a sort by Bayesian average or an "items I rated 5" filter needs no code. Votes are removed with their user or target and the user data export includes them. See [docs/votes.md](docs/votes.md) and the example gathers in `docs/examples/votes/`.
+
+New `trovato drupal extract` reads a Drupal 10 or 11 database, read only, and writes content types, fields, vocabularies, roles and text formats as config files `trovato config import` accepts, with a report of what it did not map.
+
+A new pure Rust crate, `crates/doc-convert`, converts DOCX, ODT, HTML and plain text to Markdown with extracted images and a quality report inside hard size, entry and compression ratio limits, and `trovato doc convert <file>` prints the result without needing a database, Redis or config.
+
+Documents convert to Markdown inside the kernel (the new `doc-convert` plugin interface), items can hold Markdown in a new `markdown` text format, and ODT files can be uploaded.
+
+B297d: new plugin trovato_doc_ingest converts a document attached to an item into a Markdown long text field, with a mapping admin page, a status and a convert again button on the item form, and a convert existing action; the tap_form_ajax input gains item_id.
+
+A private group of 2 to 50 members works as a direct message thread, with no storage of its own: `trovato_kernel::group::conversation` ships, off until a site calls it, the `conversation` group type (private, closed to joining, 50 members at most, members may add members), the `message` item type, and two gathers, the inbox (the conversations the current user is an active member of, by `group_stats.last_activity`) and the thread (one conversation's messages, newest first). To let a gather read them, the kernel now registers `group_relationship` (without `id`, `owner_id` and `data`) and `group_stats` as joinable tables. `docs/benchmarks/group-conversations.md` records the thread and message access within budget and the inbox over budget at one million two person conversations.
+
+`trovato import` now takes groups. The import file has four new record types,
+`grouptype`, `membership`, `invitation` and `relationship`, beside the `item`
+records that are the groups themselves: group types with their roles and
+limits, memberships with their state, individual roles and created date, open
+invitations, and items placed in groups. An import checks `max_members`,
+cardinality, roles and references as the group service does and reports a
+violation with its line number instead of dropping the row, keeps `group_stats`
+right, and is idempotent: a rerun changes nothing. `trovato export groups`
+writes the same records, so an export imported into a site without its groups
+reproduces every group, member, role and relationship. The import format page
+documents the records, and the migration guide gains a worked example and a
+table for moving from Drupal Group or Organic Groups.
+
+Content moderation states and transitions are site configuration now, not
+three compiled-in constants.
+
+A moderated type's items moved between Draft, Published and Archived, full
+stop: the states, the five transitions between them, and the permission each
+one needed were `content::moderation`'s `STATES` and `TRANSITIONS` tables and
+a database check constraint on `item_revision.moderation_state`, none of
+which a site could change. Adding a review step before publication, or a
+legal sign-off stage, meant forking the kernel.
+
+States and transitions are now one site configuration variable,
+`moderation.workflows`, parsed into a typed `ModerationWorkflow` a content
+type names by id (`moderation_workflow` in its settings, defaulting to the
+shipped `editorial` workflow, which is exactly the old three states and five
+transitions under their old permission names). Each state says whether it is
+published and whether a save into it over a published item replaces the item
+row or waits beside it as a forward revision, which is what let Draft keep
+its old meaning without hard-coding it. Each transition's permission is
+derived the same way a stored text format's `use <format>` permission is:
+one `use <workflow id> transition <transition id>` per transition of every
+workflow a site has defined, listed on the permission grid and accepted by
+`config import`'s role validation. `config import` also validates a workflow
+value itself (a transition naming a state the workflow lacks, a workflow with no published state, a
+state id that is not machine-name shaped, a type naming a workflow that does
+not exist, a workflow change that would orphan a state some stored
+revision still holds) before anything is written.
+
+The write path, the item form's state selector, the moderated content list,
+the dashboard's review panel and the revision history all resolve the type's
+workflow instead of naming Draft, Published or Archived directly. A status-
+only save (what scheduled publishing sends) maps to the first published
+state reachable from the current one, or the published state itself if none
+is reachable, so the refusal names the pair actually asked for rather than
+silently keeping the item where it was. A stage move requested together with
+a forward revision over a published item used to be accepted and silently
+dropped; it is now refused, naming that the two must be saved apart.
+
+The migration drops the check constraint (every write still only ever stores
+one of the workflow's own states, so nothing already written needed to
+change) and seeds `moderation.workflows` with exactly the old three-state,
+five-transition workflow, so an existing site's roles, permissions and items
+are unaffected.
+
+A site builder moving off Drupal gets three things that did not exist before:
+a 404 log, cloning an item into a draft, and a per content type switch for
+items that should never answer at their own address.
+
+The addresses a visitor requested that the site could not find (a `GET` or
+`HEAD` that ended in a 404, outside the system paths and the ignore list) are now
+recorded, aggregated per blog, path and language rather than one row per hit, with a
+report at `/admin/reports/page-not-found` that turns an entry straight into a
+redirect. The log never waits on the database on the request path: a hit is
+handed to a bounded channel and dropped if the channel is full, the same
+shape the site log already used, and a background task coalesces and writes
+batches. It stores no IP address, user id, user agent or query string.
+
+An editor can clone any item they may view into a new, unpublished draft of
+the same type, fields, author (the person cloning it, not the original
+author) and language, through `/admin/content/{id}/clone`, gated on a new
+`clone {type} content` permission every content type carries on the
+permission grid. A file an item references is pointed at again rather than
+duplicated, and the clone can carry every translation of the source, each
+retitled the same way the clone itself is.
+
+A content type can now say its items have no standalone page: unchecked, an
+item answers 404 at its own address to an ordinary visitor (an administrator
+still sees it, with a warning), is left out of the sitemap, and is left out
+of both search backends. It still appears anywhere it is embedded, referenced
+or listed, since the setting only ever gates the item's own page. The switch
+defaults to on, so every existing site answers exactly as it did before.
+
+The kernel can now keep an anonymous visitor's page in Redis and serve it to every server without rendering it again (`PAGE_CACHE_TTL`, seconds, off by default, at most 86400). Every anonymous page view rendered from scratch because the kernel had no shared store for pages it already knew were safe to share: the edge caching rule (B303) decided which responses a CDN may keep, but a site with no CDN, or a CDN miss, still ran the queries, taps and templates every time. The page cache reuses that one rule, keys an entry by tenant, scheme, host, path and query, and invalidates by tag versions rather than tag sets: the purge drain adds one to each written tag (and `trovato cache clear` adds one to `site`), so one write evicts every page carrying the tag in a single step on every server, within about a second. A render that began before a write and ended after its purge is not stored. Nothing changes until `PAGE_CACHE_TTL` is set; see "Page cache" in `docs/deployment/cdn.md`.
+
+A plugin can add a new kind of field (an address, a geographic point, a rating scale) without a kernel release. It declares the kind as data with the new `tap_field_kinds`: a name prefixed by the plugin's own, and one to sixteen named parts, each one of the kernel's inputs (text, textarea, number, date, checkbox, email, telephone, select). The kernel builds the form, parses and stores the value as one JSON object, checks it structurally on every write path (the item form, the JSON API, a plugin's `save-item`, config import and `trovato import`) and shows it as escaped text with the parts' labels, with no WASM call at form or display time. Two optional taps, `tap_field_validate` and `tap_field_render`, let the plugin normalise or refuse values on write and render its own markup, each called once per plugin per item and never trusted: a validate answer is checked structurally again, a render answer is sanitised and capped at 64 KiB, and a plugin that traps, times out or answers the wrong number of values fails the write closed and the display back to the default. When the plugin is disabled, items still render, an untouched save passes, and a changed value or an import is refused with a message naming the kind and its plugin.
+
+The root cause was that field kinds were a closed list in the kernel (`FieldType`), so any field a site needed beyond it meant a kernel release, or text with no checks: a plugin could already name a field type in the content type it defined but had no way to define the type. `FieldType::Plugin { kind }` is one additive variant. The worked example is the `trovato_field_kind_ref` plugin, which is not enabled by default.
+
+A site can now send short text messages (SMS, or a chat gateway) through a `message.send` provider slot, queued and retried the way mail is. The kernel could only send mail, so any text message, from an event site or a monitoring plugin, meant a site specific integration written against one vendor's API.
+
+`message.send` is the second provider slot, a `chain`, chosen with `SLOT_MESSAGE_SEND` (`builtin` by default, which refuses every send so a site with no provider never pretends to deliver). A provider plugin offers the slot and implements `tap_slot_message_send`; the request carries a stable `message_id`, an E.164 recipient, a plain text body of at most 1600 characters and the operator's sender id. A chain falls over to the next provider only when the current one is certain it did not accept the message, an ambiguous failure is retried later from the top, and a permanent refusal stops it. Messages are queued in `message_outbox` by one writer, with the provider that accepted each recorded, a per site daily cap (`MESSAGE_DAILY_LIMIT`, 200) and a per recipient hourly cap (`MESSAGE_RECIPIENT_HOURLY_LIMIT`, 5) refused at queue time, because a looping plugin costs real money. Plugins send through a new `message` host interface (`message-send`, deny unless declared), operators test with `trovato message send <to> <body>`, and `trovato_message_twilio` is the worked example. `docs/design/slots.md` now lists the slot as built.
+
+Editors can press "Prefill with machine translation" on a translation form and get a draft of the item's title and text fields from the site's AI provider, or from a plugin the operator chose for the new `text.translate` slot (`SLOT_TEXT_TRANSLATE`), to review and save like any translation. Translations could only start from nothing, so every multilingual site paid for first drafts by hand. The draft saves nothing until the editor does, the call is charged to the editor's AI budget, and a saved translation records that it started from a machine draft.
+
+A plugin could not turn an address into a point, so every map on a store finder, an event venue page or a directory needed coordinates typed in by hand.
+
+The root cause: the kernel had no geocoding at all, and the vendors differ in API, price, terms and rate limits (Nominatim allows one request a second and a real User Agent), so no single built in choice would fit. Geocoding is now a provider slot, `geo.geocode`, a `chain` slot chosen with `SLOT_GEO_GEOCODE` (`builtin` by default, which answers "not available"). The built in answer and a plugin's follow one contract: the address as one string of at most 512 characters, an optional country code and the site language in, and `found` (latitude, longitude, a normalised label, the provider's accuracy word), `not_found`, `temporary` or `permanent` out. A temporary failure falls over to the next provider in the chain.
+
+Every lookup goes through one `GeoService`. It caches answers in a new `geocode_cache` table keyed by a hash of the normalised address, country bias and language: a found address for `GEOCODE_CACHE_DAYS` (30), an unknown one for a day, a failure never. A provider declares the least time between two calls in its manifest (`[slots.min_interval_ms]`) and the kernel spaces the calls to it on each server. A new `geo` host interface (`geocode`, deny unless declared) lets a plugin ask from `tap-field-validate`, so an address field kind can fill a point on save; a failure to geocode is an answer, never an error, and the save goes on with the point empty. `trovato_geo_nominatim` is the worked example, with `base_url` and `contact_email` variables. The address is sent to the vendor of the provider the operator chooses; see `docs/deployment/geocoding.md`.
+
+Scheduled publishing could only be set by hand: `trovato_scheduled_publishing`
+read `field_publish_on` and `field_unpublish_on` as Unix seconds since B278
+gave it precise timers, but no content type declared either field and the
+item form had no input for them, so an editor's only way to schedule an item
+was to add an integer field in the admin and type a timestamp into it. The
+item add and edit form now carries a "Publishing schedule" group, for a
+holder of `schedule publishing`: a publish date, an unpublish date, or both,
+each read and shown in the editor's own time zone and converted to and from
+UTC through Postgres, with the same refusals (a past date unless it is
+unchanged, "unpublish on" before "publish on", scheduling a publish on an
+item already published or an unpublish on one already unpublished, and a
+local time a daylight-saving change skips over) enforced identically on the
+JSON item API. Saving sets or moves the item's existing timer; clearing a
+date cancels it; reopening the form shows what is scheduled. A user without
+the permission never sees the group, and their save leaves any existing
+schedule exactly as it was.
+
+Writing the two dates from the item form needed one small kernel seam:
+`tap_form_validate`'s input now carries the item being edited's id, and a new
+`FormService::validate_fields` dispatches that same tap for the JSON item
+API with a synthetic form id, so the one validation function a plugin writes
+guards both paths rather than the form alone.
+
+A new optional `ENCRYPTION_KEY` setting (32 bytes, as 64 hex characters or base64) is the master key for secrets the kernel stores encrypted at rest, each use deriving its own key with HKDF-SHA256 and sealing with AES-256-GCM under a fresh random nonce and caller supplied associated data. Unset leaves those features off; set but malformed refuses startup. The release adds the building blocks for a TOTP second factor: the `user_totp` and `user_recovery_codes` tables, the stored factor, TOTP code checking that accepts a time step only once, and ten one time recovery codes kept as HMAC-SHA256 hashes and compared in constant time. There is no page for it yet and sign in is unchanged.
+
+A Gather filter can now name a ranked candidate provider, `{"ranked": "<provider>"}`, which resolves to a ranked, access checked list of item ids. The semantic similarity filter is the first provider, registered by the kernel under the name `trovato_semantic`, and behaves exactly as before: the same candidates, the same order, the same access pass over the rows.
+
+A Gather that names a provider nobody registered used to have no way to say so. It is now refused when a config set is imported or the Gather editor saves it, with a message naming the plugin to enable. A stored one that reaches a page anyway shows an administrator an error and shows everyone else no rows, never the unfiltered list. Plugins may not use either filter in a query they submit. This is the first of four steps that move the embedding and vector code out of the kernel into an optional `trovato_semantic` plugin.
+
+Semantic Gather filters are now answered by a new optional plugin, `trovato_semantic`, which is off by default. The plugin owns the `item_embeddings` and `item_embed_status` tables and asks for the similarity ranking through a new `db.similarity-search` host call. The call is answered for that plugin only, refuses any table it does not own, and scopes every search to the request's blog; the kernel still executes the statement on the plugin's behalf, because a plugin's own query path cannot express the pgvector distance order. A site that already has embeddings keeps them and they work as soon as it enables the plugin; no migration drops either table. With the plugin disabled a semantic Gather fails the way an unregistered provider does, whether or not the AI search switch is on: an administrator sees an error naming `trovato_semantic`, and everyone else sees no rows. The plugin's admin screen, under Search settings, says what to do when the embedding table cannot be read because pgvector is missing. The kernel still writes embeddings, and the embedding policy form, the backfill and the status counts stay with it until the writes move. This is the second of four steps that move the embedding and vector code out of the kernel.
+
+The candidate pool a semantic filter asks for is now capped at 50000 ids, so a `GATHER_SEMANTIC_SEARCH_MAX` above that behaves as 50000.
+
+Known issues pruned to what is still true: entries for fixed or removed behavior are gone, and the rest are corrected against the code.
+
+The search AI endpoints (expand, summarize and followup) are now tested end to end against answers that start with a thinking block, hold several text blocks, or carry reasoning beside the text.
+The OpenAI compatible parser read `message.content` only as a string, so an array of text parts gave an empty answer; it now joins the text parts in order and never reads `reasoning_content`.
+
+**Behavior change.** `CRON_KEY` no longer has a default. The kernel fell back to the constant `default-cron-key` and `.env.example` shipped the same value, so on any site that never set a key anyone could `POST /cron/default-cron-key` and trigger cron, plugin AI spend and index rebuilds included. Now an unset, empty or `default-cron-key` value disables HTTP cron: the route answers 403 "HTTP cron is disabled on this site: set CRON_KEY" for every key, and startup logs a warning when the built-in scheduler is off too. A set key is compared in constant time, and a refused attempt is logged without the key it was given. A site that relied on the default must set `CRON_KEY` (`openssl rand -hex 32`) or use `CRON_INTERVAL_SECS`; see UPGRADING.md.
+
+The login page offered "Create an account" to every visitor, though registration is closed by default and the link led to a 403. The template had no guard and no context value to guard on. The page now gets `registration_open` and shows the line only while registration is open (in either open mode, with the language prefix); the "Register again" link on a failed email verification page is guarded the same way.
+
+A follow feed built at read time answers its first page in a few milliseconds at 1,000,000 items, 100,000 users and 500 follows per viewer, whether the followed accounts post often or rarely.
+
+With an `EXISTS` on the follow table and `ORDER BY created DESC LIMIT 20`, PostgreSQL walked the created index backwards testing every row, which is fast when the followed authors post often and a scan of most of the table when they rarely do; its statistics cannot tell the two apart. The gather builder now reads a page of an `exists` relationship through its keys when the registered table says the keys are one owner's (a unique key whose other columns the conditions pin), every other relationship is an `exists`, and the window is at most 1,000 rows deep: one index probe per followed author, merged and cut to the page, so the work is bounded by the number of follows. The rows and their order are the same, and the builder knows nothing about follows. A new partial index, `item (author_id, created DESC, id DESC) WHERE status = 1` (`idx_item_author_published_created`, built concurrently), serves the probes and the pager's count. A plan test that runs in CI fails when a later change loses the index or brings the backward walk back, and `docs/benchmarks/gather-relationships.md` records the measured budgets.
+
+- **Behavior change:** uploaded JPEG, PNG, GIF and WebP images lose their EXIF, GPS, XMP, IPTC, comment and text metadata by default; the color profile, a photo's orientation and a GIF's looping are kept. Set the policy at `/admin/config/media` ("Files and uploads").
+- **Behavior change:** image style derivatives carry no metadata and are rotated upright by the EXIF orientation; see `UPGRADING.md` for clearing derivatives cached earlier.
+
+The largest upload is no longer a constant. `UPLOAD_MAX_FILE_SIZE` (bytes, or a `KiB`, `MiB` or `GiB` suffix; 10 MiB unless set; a value above 1 GiB refuses to start) sets the largest file the process reads, and the request body limit of the upload routes follows it. On `/admin/config/media` an administrator sets lower limits in an "Upload size limits" section: one site wide, one per file type group (images, documents, archives, text files) and one per role. The rule is one function, `FileService::upload_limit`: the largest limit among the uploader's roles, or the site wide limit when none of them has one, capped by the limit of the file's type and by the ceiling. `/file/upload`, the block editor and plugin upload routes answer an over limit file with a 413 that names the limit, and a config import refuses it with an error that names the limit. The file widget, the standalone dropzone, the block editor and the media picker read the limit for the signed in person from the server instead of a number in the template or script. `trovato import` checks each `file` record against the limit of its owner and type, refuses an over limit record on its own while it imports the rest, and takes `--skip-upload-limits` to register such files with a warning. A site that sets nothing behaves as before: 10 MiB everywhere. An upload is held in memory, so see `INSTALL.md` before raising the ceiling.
+
+An item or revision with `retention_days` set is now deleted by cron once its window has passed, through the ordinary delete path, with a `set item retention` permission, a per member default under My account, an erasure ledger and `trovato user replay-erasures` for restored backups, and one operator page, `docs/deployment/data-retention.md`, saying how long every kind of personal data is kept, backups included.
+
+**API change**: `FieldType::DateTime`, a date and time with a time zone.
+
+An API token carries a grant now: at least one scope (`content:read`, `content:write` or `full`), an optional tool allowlist, an `apply` bit and a required expiry of at most a year. What a token may do is its user's permissions intersected with the grant, computed by one function (`auth_scope::effective_rights`) that the tool invoker and the web helpers both use, and resolved again on every call. Before, a token acted as the whole user, administrator flag included, so one leaked read key could administer the site or mint a wider token. A token without `full` never carries the administrator flag, and is refused the token API, everything under `/user` and `/admin`, and, like every token, `/oauth/authorize`, also when reached under a language prefix or an alias. The MCP server no longer caches the user's permissions for the session or re-checks the token every five minutes: a revoked token, a removed role or an expired grant takes effect on the next call. Existing tokens become `content:read` tokens that expire within a year of the upgrade (see `UPGRADING.md`).
+
+The kernel's JSON routes can be declared as adapters over a registered tool, and a guard test fails any `/api/` route that is neither one, nor on a reviewed allowlist, nor on a `pending` list of routes not yet ported (the list shrinks as they are); the stage routes are the first adapters, the OpenAPI document takes an adapter's schemas from the registry, and the deprecated unversioned `/api/...` aliases are removed (see UPGRADING.md). [#573](https://github.com/jeremyandrews/trovato/pull/573)
+
+A plugin now exposes an operation to machines in exactly one way: it declares a tool in the kernel's registry and answers it through one tap, so every plugin operation reaches the JSON API, MCP and the AI Assistant through the same invoker, access checks, write policy and audit as a kernel tool.
+
+A plugin returns its tools from the new `tap_tools` at boot (`ToolDeclaration`: a name of the form `<plugin>_<action>`, a title, a description, input and output schemas, an effect, `idempotent`, a permission the plugin declares in `tap_perm` or a kernel one, and whether it answers `describe`) and answers calls in the new `tap_tool`, which only the invoker dispatches, with the caller's real permissions, as `{ tool, input, mode, user_id, channel, proposal_id }` returning `{ ok, output, summary, error }`. A declaration with a wrong prefix, a name a kernel tool or another plugin holds, a schema that does not compile, an unknown permission, or a write or destructive effect that does not answer `describe` is dropped with a recorded reason, shown on the plugins admin page, and never fails a boot. A write tool called over MCP or by the Assistant becomes a proposal a person applies at `/admin/proposals`, as a kernel write tool does. The SDK's `assert_tools_describe_without_changing_anything` lets a plugin prove its writes describe without changing anything. Disabling a plugin that the running server loaded removes its tools from `GET /api/v1/tools` at once, and the registry counts every such change (`PluginTools::change_count`), which the MCP surface will turn into `notifications/tools/list_changed`.
+
+`tap_api` is gone from the SDK, the WIT and the dispatcher. A page for a browser, which is all `trovato_book`, `trovato_contact`, `trovato_groups` and `trovato_oidc_login` served, moves to the plugin page route mechanism: a route declared with `MenuRoute::route` and answered in `tap_page`, whose request and response types are unchanged. A menu entry with `handler_type = "api"` is dropped with a reason, so the router guard covers plugin routes with no plugin allowlist. The JSON operations of the test plugins became tools (`test_plugin_api_write_note`, `test_members_load_users` and the rest).
+
+Assistant scopes now name registered tools: `AssistantScope::tools` is a list of tool names, a scope naming an unknown tool is dropped at boot with a reason, and the risk on a proposal card comes from the tool's effect. `AssistantTool`, `AssistantToolKind`, `AssistantToolMode`, `AssistantToolCall`, `AssistantToolResult`, `AssistantRisk` and `tap_assistant_tool` are removed. `UPGRADING.md` lists each removal with its replacement. The plugin API version stays `0.107`, which is not yet released.
+
+A site now serves MCP itself, over Streamable HTTP at `/mcp`, and the separate
+`trovato-mcp` binary is gone.
+
+An AI client connects with `claude mcp add --transport http <name>
+https://<site>/mcp --header "Authorization: Bearer <token>"` (Cursor, VS Code,
+Claude Desktop and STDIO only clients are in `docs/mcp.md`). Every call goes
+through the tool invoker as the token's user with the token's grant, on channel
+`mcp`, so a write is a proposal whatever the grant. `tools/list` follows the
+registry live: the tools the user may call with that token, with titles,
+annotations and schemas, and the server sends `notifications/tools/list_changed`
+when a plugin is enabled or disabled or the user's roles change. Sessions
+(`Mcp-Session-Id`) live in Redis, so any server of a cluster answers any
+request. The endpoint refuses a request without a valid token (401 with
+`WWW-Authenticate: Bearer`) and one whose `Origin` is not the site's own, and
+the site setting `mcp_enabled` turns it off.
+
+**Breaking:** `crates/mcp-server`, the `trovato-mcp` binary and its
+`/app/trovato-mcp` in the image are removed; see `UPGRADING.md` for how to
+connect instead.
+
+Behaviour change: the page of a blocked account, `/user/{id}` or `/users/{name}`, now answers `403` instead of `404`. The account page treated a blocked account as no account and answered `404`, so a migrated site whose old system answered `403` with the login form had to keep a redirect to `/user/login` for every blocked account. Nobody signed in now gets the access denied page with the login form, whose destination is the requested page; a signed in viewer who is neither the account's owner nor an administrator of users gets the plain access denied page; administrators and the owner see the page as before. A viewer who may read profiles can now tell a blocked account from a missing one, which still answers `404`, and this is deliberate. A request that does not ask for a page, such as one for JSON, from nobody signed in who lacks `access user profiles` now gets `401` instead of `403` from an account page. Who may see an active account's page is unchanged.
+
+**Behaviour change.** A site reached at a public address whose `SITE_URL` is unset or loopback, or which has no mail transport, now shows administrators a banner on every admin page naming the setting to fix, and visitors a notice on the registration and password reset pages (and on a page of a plugin that declares the `mail` host interface). Such a site no longer sends account mail whose links point at a loopback address, and the password reset page no longer says a reset link was sent when none was: it says the site cannot send email. `/admin/reports/status` gains "Site address" and "Outgoing email" rows, and the operator `/health` body gains `services.configuration`; the probe's status word and HTTP status are unchanged. A correctly configured site, and any request made at `localhost` or another loopback address, sees nothing new.
+
+The root cause: `SITE_URL` silently defaulted to `http://localhost:<port>` and the only signal was one startup log line, so a deployed site mailed links nobody could open and its forms claimed success. The startup log, the banner, the notice, the status rows and the health report now all come from one check in the new `site_problems` module, computed once at startup. The status rows, the health report and the startup log state it whatever the host; the banner, the notice and the withholding of account mail apply only to requests whose `Host` is not loopback. `Host` only decides whether to show the notice; it never builds a URL.
+
+Behaviour change: `/sitemap.xml` is now a sitemap index. It names item chunks, `/sitemap-items-<n>.xml`, of at most 50,000 addresses each, each read by one bounded query, and `/sitemap-pages.xml`, which lists the gather listing pages that have a canonical address, have no `{argument}` in it and that an anonymous visitor may run. A content type can leave out all its pages ("List this type's pages in the sitemap") or those whose chosen checkbox field is set ("Leave a page out of the sitemap when this field is checked"), both on the content type form. `robots.txt` still names `/sitemap.xml`, and a plugin may not claim any of the new paths. A new index on `item` serves the chunk query and the walk that finds where each chunk starts, which is kept in the cache for an hour.
+
+The root cause: the sitemap fetched every published item of the site in one unbounded query, loaded every item alias and translation of the site, and wrote one document, which breaks the protocol's limit of 50,000 addresses per file and the kernel's own scale target. The chunks are keyed on `(changed, id)` rather than an `OFFSET`, so a request costs one chunk however large the site, and a crawler that reads the chunks in order sees an item edited meanwhile once. A chunk lists as many items as keep it within 50,000 addresses once translations are counted.
+
+Editors who may edit an item through a per type or own permission (`edit {type} content`, `edit own content`, `edit own {type}`, or a plugin's grant) can now open and save it on the admin edit form, and the content list links them there instead of to the item page's form.
+
+The admin edit routes required `edit any content` before asking the item's own edit decision, so every grant narrower than that was refused. They now admit anyone holding `access administration pages` to ask, and the decision answers: a 404 when the user may neither edit nor view the item, a 403 when they may view it, both before any of the body is read.
+
+Trovato's TLS connections to its database, Redis, mail, object storage and outbound HTTP now offer the X25519MLKEM768 post quantum hybrid key exchange first, while still connecting to servers that offer only classical groups. Redis, mail, object storage and outbound HTTP prefer P-384 over the 256 bit curves; the database client offers P-256 before P-384 because sqlx builds its own provider. Root cause: the workspace pinned rustls to the `ring` provider, which has no ML-KEM, so no connection could negotiate a post quantum group. The kernel now installs one `aws-lc-rs` provider at startup with the order X25519MLKEM768, secp384r1, x25519, secp256r1. Plugin and AI provider HTTP moved from native TLS (OpenSSL, the host trust store) to rustls with the bundled webpki roots, the roots external login already used, and OTLP export moved to rustls. The release build now compiles aws-lc-rs, which needs a C compiler and cmake.
+
+Two tests that failed now and then under load are fixed at the cause.
+
+`membership_never_reveals_the_networks_accounts` compared how long adding a
+known and an unknown account took. The two paths run the same statements, so
+the comparison measured the machine: the failures went both ways and the gaps
+were tens of milliseconds against a few. It now compares the statements each
+add runs, in order, for an account the blog resolves and one it does not, and
+checks the known account holds the role afterwards. A control in the test
+shows the comparison tells different work apart.
+
+The installer sign in test failed with "Address already in use" because the
+test harness chose a free port, released it, and started `trovato serve` on
+it, and another process took the port in between. `trovato serve` with
+`PORT=0` now logs the address it bound (`bound=`) in its startup line, and
+the harness starts the server on port 0 and reads the port from there, so
+the ten tests that start a server through the harness have no window.
+
+Lapsed group invitations are now deleted by the scheduled cron run.
+
+The cron run calls `GroupService::sweep_invitations` as the task
+`expire_group_invitations`: batches of 500 until one comes back short or the
+task's time allowance passes, so a backlog clears over a few ticks. Each
+deleted invitation's `expire` event runs in the scope of its group's own site.
+An invitation names an existing account and stores no address; its notification
+mail is an ordinary outbox message and ages out under the mail windows. Nothing else
+needs removing. A partial index keeps the selection off the whole table.
+
+The lockfile moves lettre 0.11.24 to 0.11.26, which clears RUSTSEC-2026-0665, 0666, 0667, 0668 and 0669, and serde_json 1.0.154 to 1.0.157, which clears RUSTSEC-2026-0649, 0650 and 0659; email-encoding follows from 0.4.3 to 0.4.4. The advisory database pin in `.cargo/advisory-db-pin` moves to the 2026-12-14 head. The root cause was that the pull request audit's pin (2026-12-05) predated all eight advisories, so pull request CI stayed green and only the daily live audit on `main` saw them.
+
+A plugin can now share one of its queues with named plugins. The owner lists them as `shared_with` in the queue's `tap_queue_info` entry, and a listed plugin pushes with the new `queue_push_to`. The kernel reads the owner's declaration at push time and refuses every other push with `ERR_QUEUE_PUSH_REFUSED` (`-42`): an owner that is not loaded, a queue it does not declare, or a caller it does not list.
+
+The job is stored under the owner, so the owner's claim, width, retry and dead-lettering apply unchanged. The new nullable `plugin_queue.sender` column is written from the calling plugin's identity, never from the guest, and a job with a sender reaches the owner's `tap_queue_worker` as `{ "sender", "queue", "payload" }`. A job without one is delivered exactly as before, and `push` and `enqueue` keep their meaning. This closes BL-96.
+
+The webhooks plugin now delivers. When an item, a comment or a user is created, updated or deleted, every active endpoint that lists the event (`item.insert`, `comment.update`, `user.delete` and so on) receives one signed JSON POST, sent from the plugin queue and never from the request.
+
+The body is small on purpose: the event, a delivery id, a unix timestamp and the entity's type and id (plus the content type for an item), with no field values and no account detail. Each request carries `X-Trovato-Event`, `X-Trovato-Delivery`, `X-Trovato-Timestamp` and `X-Trovato-Signature: sha256=<hex>`, the HMAC-SHA256 of `<timestamp>.<body>` keyed by the endpoint secret. A 2xx is a success; 408, 429, 5xx, a timeout or a network error is retried with the queue's backoff; any other status, a refused address or an empty secret goes straight to the dead letter list with the reason. Each delivery is recorded in `webhook_delivery` with its status, status code, the first 1 KiB of the response, attempts and duration, and rows older than 30 days are deleted by cron, 1000 at a time. Migration 004 adds `status` and `duration_ms`, and turns the `id`, `webhook_id` and `payload` columns into `text`, because the plugin writes through the structured database calls, which bind strings as text.
+
+The kernel's protected table floor now lets the webhooks plugin, and only it, reach its own `webhook` table through the structured `db` calls; raw SQL and every other plugin are still refused it.
+
+Theme fonts load from the blog's own site and never shift the page as they arrive.
+
+A blog whose saved settings name a bundled web font (Atkinson Hyperlegible
+Next, Literata, Source Serif 4, Fraunces, Newsreader, Public Sans, or a
+theme's JetBrains Mono) now loads it from its own origin: its compiled sheet
+declares the `@font-face` for each file the page can use, with `font-display:
+optional`, and a metric matched fallback face so the system font a reader sees
+first takes the same space. Every file's URL carries the first 16 hex
+characters of its SHA-256, so a replaced file is linked under a new URL and
+never read from a cache entry of the old one.
+The page preloads the body face's roman file; a blog on system fonts, and the
+stock theme, compile and render exactly as before. The theme's web monospace is
+used only when the page then loads at most two web font families.
+
+One config directory loads into several hosted blogs as independent copies.
+
+Blogs can own item types, gather definitions and text formats alongside the network's defaults (hosted tenancy part 9).
+
+**Behavior change.** A plugin's raw SQL (`query-raw`, `execute-raw`) on a blog's own host now runs scoped to that blog, where it used to be refused when it named a table that holds blog rows. The kernel parses the statement and gives every instance of such a table its blog predicate, in subqueries, CTEs, `UNION` branches and outer joins too; an `INSERT` stores the blog's `tenant_id`. Off a blog host the statement runs byte for byte as written.
+
+Some shapes are refused with `table-not-declared` instead of run unscoped: `ts_stat`, `item_search_vector`, `group_stats`, `group_membership_role`, `audit_log`, a `FULL JOIN` or outer join with `USING` over such a table, column alias lists and aliased joins over one, an `ON CONFLICT` with no target, and an `UPDATE` that sets `tenant_id`. A raw write to a trigger stamped table (`book_page`, `item_translation`, `editing_lock`, `doc_ingest_status`) that names another blog's item is rolled back with `item-access-denied`.
+
+**Behavior change** (hosted installs, `host` mode): every account belongs to one blog or to the network. It signs in on its own host only, a name or an address is unique within a blog (two blogs may each have a `jeremy`), network administrators sign in on the network host only, and a migration assigns each existing account a tenant, splitting an account referenced on several blogs into one account per blog.
+**Behavior change**: `trovato import --blog` now takes `user` records, so one file loads a blog's content, its authors and its people; `trovato export users --blog` and `trovato export groups --blog` write the blog's accounts and groups.
+**Behavior change**: `trovato blog create --owner` makes a new account on the blog (`--owner-mail` for its address, no password), `trovato user reset-password --blog` sets one, and `trovato blog member add` finds the blog's own accounts only.
+
+Every table on an install is classified in code now. `tenant_scope/inventory.rs` names each table a kernel or in tree plugin migration creates as blog data, operator data or both, with how a move finds a blog's rows, and lists the blog and both tables in the order a move writes them, parents first.
+
+Nothing tied the hand kept table lists in `tenant_scope.rs` to the migrations, so a new table landed unclassified and nobody noticed. A unit test reads every migration under `crates/kernel/migrations/` and `plugins/*/migrations/` and fails, naming the table, when a migration creates one the registry lacks or the registry names one no migration creates; it needs no database, so it also covers `item_embeddings` and plugins a scratch migrate does not reach. Another checks each existing list against the registry. No runtime behaviour changes.
+
+`trovato import` reads a new `book_page` record that places an item in a book outline, and `trovato export books` writes the outlines, so a moved site keeps its book navigation. A `delete` of kind `book_page`, or of the page's item, takes it out of its outline and moves its children up. See [docs/design/import.md](docs/design/import.md#book-outlines).
+
+A write on one blog no longer clears every other blog's cached items and permissions: the cache generations were per kind for the whole install, so each write emptied every blog's cache on every server; items and permissions are now invalidated per blog through a Redis stream of (kind, blog) bumps, and the other kinds are listed as later parts in `docs/design/cache-invalidation.md`.
+
+On a `host` mode install, one blog's flood of queued jobs, timers, mail, text messages, imports or exports no longer delays another blog's. These are claimed in turns across the blogs with ready rows, at most `QUEUE_BLOG_CONCURRENCY_CAP` (default 2) rows of one blog per claim while another has work. A plugin timer now carries the blog that set it, and a plugin reads and cancels only its own blog's timers. `tap_cron` runs once per blog on the blog's own scope inside a 30 second budget, and the blogs a tick had no time for go first on the next. A single site claims as before.
+
+The network host's admin now has a Network group (Blogs, Plugins per blog) in the sidebar, on the dashboard with counts of blogs, disabled blogs, domains and plugins offered to blogs, and in admin search, for whoever holds `administer site`. A blog's own host and a single site never show it.
+
+A blog's owner can turn the blog's optional plugins on and off at Configuration, Blog plugins (`/admin/config/plugins`), for members holding `administer blog plugins`. Required plugins show as on and locked; plugins the network keeps to itself are not listed. Turning one off asks first.
+
+The AWS alert rules no longer page for changes made by an AWS service linked role, and send no morning email for them either (`AWSServiceRoleForSSO` stays a morning item).
+
+EKS Auto Mode keeps its own EventBridge rule current as `AWSServiceRoleForAmazonEKS`, and a `PutRule` on a watched service matched `alerting-by-other` and woke the page topic. The `-by-other` page rules now leave out `aws_service_role_patterns` (default: every `AWSServiceRoleFor*` session in the account) beside the operators; the `-by-operator` morning rules still match operators only. Root use, the SMTP key, the management account's access role, stopping a trail and GuardDuty findings page for everyone as before. Each env needs a `tofu apply` for the rules to change.
+
+The hosting network now runs on `trovato.site` alone: the network at the
+apex, each blog at `<blog>.trovato.site`. The hosted Studio compose file, the
+environment example, the AWS and Kubernetes notes, the network front page and
+the design and deployment docs no longer point a blog, a certificate or a
+visitor at `trovato.blog`.
+A kernel test covers `BASE_DOMAIN` and `NETWORK_HOST` both set to one domain.
+
+An AWS site can now run as a hosted network. A site in `terraform.tfvars` takes an optional `hosted = { network_host, base_domain }`; with it, `render-site.sh` puts `TENANT_RESOLUTION_METHOD=host`, `NETWORK_HOST` and `BASE_DOMAIN` in the site's settings, makes `SITE_URL` the network host, and renders a once a minute CronJob that posts to the kernel's cron with that host. A site without it renders exactly as before.
+
+Wildcard host names (`*.trovato.site`) are now quoted in the ingress rules, where an unquoted `*` is a YAML alias, and the certificate's validation records no longer repeat the one record a wildcard and its apex share. Tofu refuses a host name listed by two sites. `deploy/aws/scripts/load-network.sh` loads the network's landing content, and optionally trovato.rs as its first blog, into the running site, and the README's "A hosted network" gives the production sequence.
+
+The AWS prod plan no longer undoes what AWS adds itself: the default routes are their own resources (the next apply imports them), GuardDuty runtime monitoring declares its EC2 and Fargate settings, and `rds.force_ssl` declares its apply method.
+
+AWS production runs the hosted network (trovato.site, trovato.rs as its first blog), and the AWS site template sets `COOKIE_SECURE` to `always`, the value the kernel accepts, where `true` stopped every server from starting.
+
+Search could not be narrowed or reordered: `/search` and `/api/v1/search` read
+only `q` and the paging parameters, so `type=`, `group=` and `sort=` were
+ignored and a site migrated from Drupal could not offer the search pages its old
+site had. Both searches now take `type` (repeated, as `type=page&type=story`, or
+a comma list, or both) and `sort` (`relevance`, the default, `newest`, `oldest`
+or `title`; anything else is `relevance`, and a type the site does not have is
+ignored rather than an error). The filter and the order are part of the one SQL
+statement that counts and the one that fetches the page, after the access
+predicate and after a plugin's grant, so a filter can only narrow what the
+viewer may see, totals and pagers count exactly what the pages list, and every
+order ends on the item id so the order is total. The search page shows the
+filter as a labelled fieldset of checkboxes (the types the viewer can find among
+the matches, under the same access rules as the results) and the sort as a
+select, in a plain GET form that works without JavaScript, keeps its values
+when the query is edited, and keeps every parameter of the request in its pager
+links.
+
+A plugin can now search too. The new `search-items` host call (SDK:
+`trovato_sdk::host::search_items`, in the `item-api` interface) takes
+`{query, types, item_ids, sort, offset, limit}` and returns
+`{items: [{id, type, title, excerpt}], total}`. It runs as the user the plugin
+is acting for and applies what `/search` applies: the `search content` and
+`access content` permissions, the same visibility statement, and the per result
+access check and body redaction, so a plugin never sees through it an item that
+user could not see on the search page, and `total` counts after those checks.
+`item_ids` restricts the search to a plugin's own grouping, for example the
+posts of one group; more than 10,000 ids is refused with the new
+`ERR_ITEM_SEARCH_IDS_TOO_MANY` (-67), never truncated. `limit` is at most 50.
+The excerpt is HTML, text escaped and matches in `<mark>`. From cron or a queue
+worker the call needs `item_background`, as the other item calls do. The Pagefind
+browser search is a static index and takes no parameters; a request with `type`
+or `sort` keeps the server results on the page instead of handing it to the
+browser search.
+
+Pressing Test on a provider at `/admin/system/ai-providers` could show
+"Latency: undefinedms" instead of the connection test's real result.
+
+The root cause: browser scripts posted multipart bodies to urlencoded `Form`
+handlers, and the rejection bypassed the handler's JSON contract. The Test
+route's `Form` extractor refuses anything but a urlencoded body, before the
+handler runs and with a plain text body, so the script read `latency_ms` as
+undefined.
+
+The route now takes `Form` by hand: a body it refuses answers in the usual
+`{success, message, latency_ms}` JSON, with the rejection's own status and a
+`code` the script shows through the page's translated words. Every answer also
+carries a fresh `csrf_token`, which the script puts back in the form, so a
+second press on one page load no longer meets a spent token. The script shows
+a latency only when `latency_ms` is a number.
+
+The kernel now keeps one shared Redis connection per server and reuses it for every
+cache read, rate limit check, session index update, cache generation bump and the
+rest, where each of those used to open a new connection and drop it after one or two
+commands.
+
+On a busy server that meant thousands of connections a second: a load test against a
+site of ten thousand items logged tens of thousands of Redis connection failures and
+once died of ephemeral port exhaustion. Among the failures were the cache generation
+bumps sent after a save. A bump that failed to connect was owed and retried, but until
+it was retried other servers kept serving the old cached value until its TTL. With one
+connection that is reused, a save's bump goes out over a connection that already
+exists. A connection that breaks is replaced by the next command that finds it broken,
+so a Redis that goes away and returns is picked up without a restart. Every command
+keeps the five second connect and response timeouts it had.
+
+Four kernel unit tests that assert on a log line no longer lose it when
+other tests run beside them.
+
+The comment thread test (`a_failed_thread_is_logged_at_error_once_with_the_template_and_message`)
+failed in about one full `cargo test --lib` run in ten on the Mac Studio, and
+`repeated_unreadable_comment_answers_warn_once` less often, both with nothing
+captured, and both passed alone. Each captured logs with a subscriber scoped
+to its own thread. `tracing` caches whether a callsite is wanted the first
+time any thread reaches it, and while a thread scoped subscriber is the only
+live one, it asks the reaching thread's default: on another test thread that
+is no subscriber, so the callsite was cached as never wanted and the
+capturing test's event was dropped. Production installs one global
+subscriber at start, so the server never loses a line this way.
+
+Tests now capture through `test_log::capture_logs`, one subscriber installed
+process wide before `main` (so before any test thread can reach a callsite),
+which answers every callsite with "sometimes" and decides
+per event whether the emitting thread is capturing. The two comment tests,
+`an_unknown_decision_from_a_newer_plugin_counts_as_allow` and
+`queue_worker_logs_kernel_diagnostics_at_error_level` use it with their
+assertions unchanged, and a forcing test reproduces the lost line in a child
+process with the old capture. The cause and the before and after runs are in
+`docs/design/ci-flakes-2026-12/b575c-causes.md`.
+
+`tenant_isolation_test::a_thousand_blogs_cost_no_statement_per_request` no
+longer fails now and then with 15 statements on the last of 1,000 blogs
+against 14 on the first, and a blog on a network of more than 64 blogs keeps
+its menus cached.
+
+The test compares warm requests, but it shared its process, its Redis and its
+fixture item type with the other tests of its binary, and three things they do
+made the measured page one statement longer for as long as they lasted. The
+config menu cache is one per process, and every item update, URL alias or menu
+write of a neighbouring test emptied it at once, so the page read `menu_link`
+again; their cache generation bumps reached the measured apps through the
+shared Redis; and the group tests hold a network group type over that fixture
+type for seconds at a time, during which every blog's item page of it reads
+its group facts. Any of them lasting through the last blog's samples gave the
+failure. The measurement now runs in a process of its own, started by the test
+for itself alone, with its apps on a Redis database of their own and its posts
+of an item type of their own; nothing is serialised and its assertion is
+unchanged. A new test,
+`a_neighbours_cache_clears_never_reach_the_thousand_blogs_measurement`, clears
+the menus every 25 ms and holds such a group type beside the measurement, and
+requires every sample of every warm page to have read its menus from the cache
+and those of its posts' pages no group facts; it failed while the measurement shared the process,
+and again while its posts were of the shared type. On failure the thousand
+blogs test now prints both statement lists and their difference.
+
+The hunt also found the config menu cache held only 64 entries. Once 64 busy
+blogs' menus were in it, its admission policy refused a newly read blog's
+entry on every request, so that blog read `menu_link` on each one: on a hosted
+network with more than 64 busy blogs, an extra statement per request on a blog
+read less often than they are. It is now bounded by what it holds instead, half
+a million links and aliases, so every blog of a large network fits while a few
+blogs with very large menus cannot grow it past that. Unit tests force it: a new blog read after eighty busy ones loaded
+its menus on 21 of 21 reads, and 936 of 1,000 blogs lost their entries.
+
+A CI Test shard no longer fails *Wait for Build tests* while Build tests is
+succeeding. Twice (runs 49330675401 and 49135439857) one shard stopped with
+"Build tests' prebuilt-tests artifact has expired" a second after the
+artifact was uploaded, on a run minutes old, and turned the run red.
+
+The cause: for a second or so after an upload is finalized, GitHub's
+artifact listing can answer with a `total_count` that disagrees with its
+`artifacts` list (recorded on this change's own CI run).
+`scripts/ci-wait-prebuilt.sh` took any count above zero with no usable
+artifact listed to mean the artifact had expired. It also ended the step
+without a message when one API call failed, and an artifact really past its
+day is removed from the list rather than shown as expired, so the old
+message could never name that case.
+
+The script now calls the artifact ready only when it is listed with an id,
+not expired and with an `expires_at` still ahead, and expired only when that
+`expires_at` is past. Any other answer that counts or lists it is asked
+again on the next poll, as is a failed API call. When the step's own
+timeout stops the wait, it ends with an error naming what it last saw, and
+says to re-run all jobs when Build tests succeeded but the artifact is gone.
+The poll rate and the timeout are unchanged. `scripts/ci-scripts-test.sh`
+drives the script with a fake `gh` through each of these cases with a run
+id and attempt; with `--sha`, as the Flake gate calls it, it covers finding
+the run, a failed call, a pending artifact, a failed Build tests and no run
+in 10 minutes.
+
+The benchmark tools can now measure what the performance plan's Targets
+table names: a cold request, a signed in editor page, and a real item save
+under concurrent load.
+
+`scripts/bench.sh` and the `bench` binary (`benchmarks/load-test`) gained
+`--cold`: before every timed request it runs `trovato cache clear` (or
+`--clear-command`, so the clear comes from the build being measured),
+deletes every Redis key but the cache generations and the sessions, and
+waits for every server to settle; requests then run one at a time with no
+warmup, and only the request is timed. Every session survives the clear,
+not just the benchmark's own. The clear command is pointed at the same
+Redis the wipe empties, and a signed in run refuses a Redis that does not
+hold its own session, since clearing any other makes nothing cold. `--login NAME:PASSWORD` signs in through the
+real login form and carries the session, and a new `admin` page measures
+`/admin/content`, which needs it. `--out FILE` gives a before and an after
+run each their own report, and `--compare` still reads
+`benchmarks/baseline.json`, written before cold mode existed, as a warm run.
+Timed requests no longer follow redirects, so a signed in page whose
+session was lost counts as an error instead of timing the login page.
+
+`benchmarks/load-test/src/main.rs`'s hand rolled load tool, whose write
+requests only hit `/health`, is now a Goose load test with three scenarios:
+`anonymous` (front page, the newest item, a tag page and the feed),
+`search`, and `editor`, which signs in, views the content list, and saves
+an item with a changed title through the real form. It needs
+`TROVATO_ADMIN_PASSWORD` and never guesses one. Each editor claims an
+item of its own, so no two virtual users race on one row, and a save counts
+only when the page it lands on says the item with the new title has been
+updated: a validation error answers `200` with the title echoed back, so a
+status alone proves nothing. The form reading and the save check are tested
+against pages saved from a running server.
+
+The load test is built with `--features goose` and no workspace build turns
+that feature on: Goose enables clap's wrapped help and a second rustls
+crypto provider, and Cargo would otherwise build the kernel with both,
+changing `trovato --help` and leaving rustls unable to pick a provider for
+TLS connections.
+
+`docs/performance/MEASURING.md` is new: the exact commands a performance
+fix runs for its before and after numbers, two builds each in its own
+target directory, warm and cold, anonymous and signed in, in the order
+before, after, before. `benchmarks/results/TP6/` holds the first runs.
+
+Plugin item listings go through the access rule. A new `item-api` host call,
+`visible-items` (`host::visible_items` in the SDK), answers which of a list of
+item ids the current viewer may open, in one batched check. The series
+navigation and the book outline, tree and page counts use it, so a part or page
+in a private group, unpublished or on an Internal stage is no longer titled,
+linked or counted for a viewer who may not open it. Plugin authors who list
+items with `query-raw` should do the same.
+
+The custom robots.txt text, the eight AI crawler toggles and a plugin's own
+settings were all added with a reader and no writer: the `robots_txt` handler in `routes/sitemap.rs` read
+`robots_txt_custom` and the crawler flags from the day the AI crawler blocks
+shipped, and a plugin's `plugin.{plugin}.{key}` variable has always been
+readable through `host::variables_get`, but neither had a form, because a
+specific setting needs a specific field with its own schema and nobody had
+written one yet.
+
+`/admin/config/site` now has a "Search engines" section: the custom text,
+validated as plain text at most 8 KiB after its line endings are normalised,
+refusing a NUL or other control character besides newline and tab; and one
+checkbox per AI crawler, generated from the kernel's own list so there is
+one source for it. The robots.txt route now reads its nine settings in a
+single query instead of nine.
+
+A plugin manifest declares a setting under `[config.settings]` through the
+kernel's shared settings schema, the one the page builder and the display layer
+use: its kinds are `text`, `integer`, `number`, `boolean`, `select`, `url`,
+`duration`, `email` and `secret`, with optional `advanced`, `section`, cross
+setting rules and a summary sentence. It gets a screen at
+`/admin/plugins/{plugin}/settings` with no other code: the kernel renders
+and validates exactly what the manifest declares, and reads or writes only
+those keys, and a posted key it does not declare is refused. A secret setting is never rendered once stored, only whether one
+is set, and is treated by config export and import the same way the
+kernel's own hardcoded secret keys are. `trovato_captcha` declares its
+Turnstile secret key this way, and the two CDN purge plugins declare their
+URL, zone and secrets, in place of the kernel's hardcoded list entries for
+them. A setting saved here is stored where the plugin reads it, and a
+submission writes all its changes in one transaction. The settings page
+shows a value the plugin stored itself (every value `host::variables_set`
+writes is a string) as the boolean or number it holds.
+
+An undeclared `plugin.{plugin}.{key}` is unchanged: it is the plugin's own
+runtime state, and still has no screen, by the same decision that already
+ruled out a generic `site_config` editor.
+
+On AWS a hosted network's image carries the external plugin catalogue: `deploy/aws/scripts/build-network-image.sh` builds `deploy/hosted/catalogue.toml` (trovato.rs's `trovato_site`) onto the kernel image at `/app/plugins-extra`, on `PLUGINS_DIR`, and pushes it for both architectures, so a network's sites get their own item types and templates where a copied kernel image had none.
+
+`docs/design/fleet.md` designs the fleet layer for 100,000 hosted sites across
+many installs: a registry outside every install, a router that moves a site
+without a DNS change, and the parts to build it. Nothing is built yet.
+
+On AWS the `dkim_records` output names SES's regional DKIM zone (`<token>.dkim.<region>.amazonses.com`), where the keys of an identity in eu-south-1 are published; the global name it gave left a domain's DKIM pending.
+
+The Docker Hub image guard is a Rust tool now, and CI refuses new Python
+files. The guard B575g added, `scripts/ci-check-image-registries.py`, is
+replaced by `ci-check-image-registries` in a new, unshipped crate,
+`crates/ci-tools`, which finds exactly what the script found: the same rules,
+the same allowlist with its reasons and the same messages, checked against
+the script line for line over the whole repository before it was deleted. The
+Format job and `scripts/pre-commit-check.sh` run it with `cargo run`, and its
+cases run both as the crate's unit tests and through the binary in
+`scripts/ci-scripts-test.sh`. A second binary in the crate,
+`ci-check-no-new-python`, runs next to it and fails when a tracked `*.py` file
+is not on its allowlist of the Python files that predate the rule, so new
+code is written in a compiled, typed language whose compiler checks it
+before it runs.
+Both escape the text of their error annotations the way the runner reads
+workflow commands, so a file name holding a newline cannot start a command
+of its own.
+
+The 103 test targets that failed the flake gate's two-process run, by cause, and the largest cause (a lock held in one process only, 52 targets) fixed.
+
+The AWS alerts page root once per console visit and send plain text. The single root rule, which paged on every call root made, read-only calls included (the console's background reads made about thirty pages in a minute), is now three: the console sign-in (a failed one too), every change root makes, and a read-only call that did not come from a console session. A read-only call from a console session pages nothing.
+
+Every page and morning alert now has an input transformer, one template per kind of event: a sentence first, then labelled lines (rule, account, region, who, event, source IP, MFA, time, event id) and a link to the event in CloudTrail event history or, for GuardDuty, to the finding, instead of the event's JSON. `deploy/aws/scripts/test-alert-patterns.sh` learns `exists` and renders every template over sample events. Each env needs a `tofu apply` to take it.
+
+Webhook endpoints are managed at `/admin/config/webhooks` now. An administrator holding `administer webhooks` can add, edit and delete endpoints, send a test event (`webhook.ping`), rotate an endpoint's secret, read each endpoint's delivery log and redeliver one delivery. The kernel makes the secret (32 random bytes as hex), shows it once after an add or a rotation and never again, and refuses a URL that is not `https`, or not an `http` destination the operator allowed for the plugin in `PLUGIN_HTTP_PRIVATE_ALLOW`. The pages are served only while `trovato_webhooks` is enabled. `docs/plugins/webhooks.md` documents the payload, the headers and how a receiver checks `X-Trovato-Signature`.
+
+The `WEBHOOK_ENCRYPTION_KEY` row is gone from `INSTALL.md`: nothing ever read that variable, so this is not a behavior change.
+
+Attribution lines from an AI tool are kept out of commits and pull requests.
+Three squash merges carried session trailers and vendor co-author lines into
+`main`, because GitHub's default squash message joined the branch's commit
+messages; those commits stay. `.claude/settings.json` turns the tool's own
+attribution off, a `commit-msg` hook in `.githooks/` strips such lines, the
+required Attribution check refuses a pull request whose title, body or commits
+carry them (and audits each push to `main`), and squash merges take the pull
+request's title and body. What counts is `.config/attribution-patterns.txt`,
+read by `scripts/attribution-check.sh`.
+
+After a domain move, hosts listed in `SITE_URL_ALIASES` answer a permanent redirect to the same path on `SITE_URL` (health probes, ACME challenges and the WebAuthn document excepted), and `trovato domain rewrite-links` rewrites stored links to the old origin; see `docs/operations/changing-domain.md`.
+
+Static files now revalidate and compress. The fixed name Pagefind files (`pagefind.js`, the WASM, `pagefind-entry.json` and the UI files) were marked `no-cache`, so a browser had to ask again on every use, but the response carried no `ETag` or `Last-Modified`, so every answer was a full download: about 33 KB of runtime and 71 KB of WASM on each visit to the search page. Every `/static/` file response now carries an `ETag` hashed from the file's bytes and a `Last-Modified`, and a matching `If-None-Match` gets a `304` with no body. Pagefind's content addressed files are `public, max-age=86400, immutable`, and keep their one day lifetime so removed content leaves caches as soon as before. JavaScript, CSS, JSON, SVG and other text on `/static/` go out gzip compressed when the browser accepts it, with `Vary: Accept-Encoding` and a weak `ETag` where the body may be encoded; Pagefind's index files and WASM, gzip inside already, are never compressed again.
+
 ## v0.106.0 — 2026-12-06
 
 Trovato is at 0.106.0 and the plugin API is `(0, 106)`. A plugin that declares
