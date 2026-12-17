@@ -1160,6 +1160,7 @@ impl TestApp {
         self.ensure_conference_type().await;
 
         let now = chrono::Utc::now().timestamp();
+        let nil_author = Uuid::nil();
         let live_stage = trovato_kernel::models::stage::LIVE_STAGE_ID;
 
         // One lock for the whole batch, so a concurrent seeder either sees all
@@ -1170,13 +1171,6 @@ impl TestApp {
             .execute(&mut *tx)
             .await
             .expect("take conference seed lock");
-        let author = trovato_kernel::models::user::User::service_account_id(
-            &mut tx,
-            trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
-            trovato_kernel::models::user::ServiceKind::System,
-        )
-        .await
-        .expect("the system account");
 
         let conferences = [
             (
@@ -1240,7 +1234,7 @@ impl TestApp {
             )
             .bind(item_id)
             .bind(title)
-            .bind(author)
+            .bind(nil_author)
             .bind(now)
             .bind(fields)
             .bind(live_stage)
@@ -1254,7 +1248,7 @@ impl TestApp {
             )
             .bind(rev_id)
             .bind(item_id)
-            .bind(author)
+            .bind(nil_author)
             .bind(title)
             .bind(fields)
             .bind(now)
