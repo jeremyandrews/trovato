@@ -140,7 +140,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 116 tables: 83 site, 17 both, 16 operator (114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
+**Counts.** 117 tables: 83 site, 17 both, 17 operator (item_kind, BG11 part 5a; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -193,6 +193,7 @@ so 29 are open.
 | `item_embed_state` | site | none | via item | V26 | plugin `trovato_semantic`; replaced `item_embed_status` for the plugin bookkeeping (S3 found it missing) |
 | `item_embeddings` | site | `tenant_id` | `tenant_id` | - | derived; rebuildable |
 | `item_field_index` | site | `item_id` | rebuilt | - | derived field index |
+| `item_kind` | operator | none (catalogue) | catalogue hash | - | the item kinds, a registry of rows seeded by the migration (BG11 part 5a) |
 | `item_reference` | site | `tenant_id` | `tenant_id` | - | written by item saves |
 | `item_revision` | site | `tenant_id` | `tenant_id` | - | part 2 |
 | `item_translation` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_content_translation` |

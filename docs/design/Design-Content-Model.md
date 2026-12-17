@@ -38,7 +38,7 @@ for fields a site marks as filterable.
 
 | Table | Holds |
 |---|---|
-| `item_type` | One row per content type: `type` (the machine name, the primary key), `label`, `description`, `has_title`, `title_label`, `plugin` (the plugin that declared it) and `settings` (JSONB). |
+| `item_type` | One row per content type: `type` (the machine name, the primary key), `label`, `description`, `has_title`, `title_label`, `plugin` (the plugin that declared it) and `settings` (JSONB). And `kind`, the name of a row of `item_kind` (`content` by default), set when the type is created. |
 | `item` | One row per item. |
 | `item_revision` | One row per saved version of an item. |
 
@@ -70,6 +70,42 @@ them with the type.
 | `comment_mode` | TEXT | A per item override of the type's comment setting. |
 | `retention_days` | INTEGER | A per item retention period. |
 | `tenant_id` | UUID | The site the row belongs to. |
+| `kind` | SMALLINT | What the item is: 0 content, 1 comment, 2 tag, 3 form submission, 4 profile. A copy of its type's kind, set by a database trigger. |
+
+### Item kinds
+
+Content, comments, category tags, form submissions and user profiles are all
+items in the one `item` table, told apart by a kind. A type has a kind
+(`item_type.kind`, a name), and each item row carries a copy of it as a code
+(`item.kind`) so that a listing filters without joining `item_type`:
+
+| `item_type.kind` | `item.kind` |
+|---|---|
+| `content` (default) | 0 |
+| `comment` | 1 |
+| `tag` | 2 |
+| `form` | 3 |
+| `profile` | 4 |
+
+The kinds are rows of a global `item_kind` registry table (`code`, `name`, `searchable`; no `tenant_id`), not code: a kind is registered by inserting one row, and `item_type.kind` is a foreign key to `item_kind.name`. The five above are seeded.
+
+A `BEFORE INSERT OR UPDATE OF type, kind` trigger on `item` sets `kind` from the
+type, whatever the writer sent, so the writers that bypass `ItemService`
+(`trovato import`, config import, `trovato generate`, a stage publish) cannot
+store a submission as content. Changing an item's type to a type of another
+kind is refused, and so is changing a type's kind once it has items (a
+`BEFORE UPDATE OF kind` trigger on `item_type`). A plugin declared type is
+always `content`; a site's own type is content. `item_search_vector` returns an
+empty vector for a kind whose `item_kind.searchable` is false (all but `content` and `comment` as seeded).
+
+Every gather, feed and item listing in `models::Item` returns content only
+unless it asks for another kind. The predicate is the literal SQL text
+`kind = 0` (`content::kind::listable_predicate()`), never a bound parameter, so
+a generic plan can still prove a partial index; it is added beside the site
+filter, never instead of it. A load by id, and a count that must include every
+kind (deletion, erasure, a type's item count before the type is deleted), are
+not listings and stay unfiltered. The design is in
+[everything-is-an-item.md](everything-is-an-item.md#item-kinds).
 
 Beside the GIN indexes there are B-tree indexes on `type`, `author_id`,
 `status`, `created`, `changed`, `stage_id`, `language` and `item_group_id`.

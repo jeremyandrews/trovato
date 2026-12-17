@@ -305,6 +305,7 @@ impl GatherQueryBuilder {
 
         // Filter by stage (only for stage-aware tables like `item`)
         self.add_stage_filter(&mut query);
+        self.add_kind_filter(&mut query);
 
         // Filter by item_type if specified
         if let Some(ref item_type) = self.definition.item_type {
@@ -357,6 +358,7 @@ impl GatherQueryBuilder {
 
         // Stage filter (only for stage-aware tables)
         self.add_stage_filter(&mut query);
+        self.add_kind_filter(&mut query);
 
         // Item type filter
         if let Some(ref item_type) = self.definition.item_type {
@@ -480,6 +482,19 @@ impl GatherQueryBuilder {
         } else {
             query.and_where(col.is_in(self.stage_ids.clone()));
         }
+    }
+
+    /// The kind predicate of an item gather: content only, or the gather's
+    /// own `kinds`. Literal SQL, never bound, so a generic plan can still
+    /// prove a partial index on `kind`. Only kind names of a safe shape reach the text, never
+    /// anything else. A gather over another table ignores it.
+    fn add_kind_filter(&self, query: &mut SelectStatement) {
+        if !self.is_item_table() {
+            return;
+        }
+        query.and_where(Expr::cust(crate::content::kind::kinds_predicate(
+            &self.definition.kinds,
+        )));
     }
 
     /// Returns `true` when the base table is `"item"` — the only table
@@ -2435,7 +2450,7 @@ mod tests {
             "SELECT \"item\".* FROM \"item\" WHERE \
              (COALESCE(item.fields->'city'->>'value', item.fields->>'city')) = 'Barga' \
              AND \"item\".\"status\" = 1 AND \"item\".\"stage_id\" = \
-             '0193a5a0-0000-7000-8000-000000000001' AND \"item\".\"type\" = 'blog' \
+             '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) AND \"item\".\"type\" = 'blog' \
              ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC LIMIT 10 OFFSET 0"
         );
     }
@@ -2505,7 +2520,7 @@ mod tests {
         assert_eq!(
             sql,
             "SELECT COUNT(*) FROM \"item\" WHERE \"item\".\"status\" = 1 \
-             AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' \
+             AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) \
              AND \"item\".\"type\" = 'blog'"
         );
     }

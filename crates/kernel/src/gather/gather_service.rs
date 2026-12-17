@@ -743,6 +743,13 @@ impl GatherService {
         // gather that can never run.
         let mut errors = Self::validate_definition(&query.definition);
         errors.extend(self.record_field_errors(&query.definition));
+        for kind in &query.definition.kinds {
+            if crate::content::kind::is_kind_name(kind)
+                && !crate::content::kind::kind_exists(&self.pool, kind).await?
+            {
+                errors.push(format!("Kind '{kind}' is not a registered item kind"));
+            }
+        }
         if !errors.is_empty() {
             anyhow::bail!(
                 "gather query '{query_id}' is invalid: {}",
@@ -4233,6 +4240,15 @@ impl GatherService {
         }
 
         errors.extend(Self::validate_relationships(definition, own_tables));
+
+        // A kind name has the shape of a registered one; that the row exists
+        // is checked where the definition is saved (`register_query`), which
+        // can reach the registry.
+        for kind in &definition.kinds {
+            if !crate::content::kind::is_kind_name(kind) {
+                errors.push(format!("Kind '{kind}' is not a valid item kind name"));
+            }
+        }
 
         // Validate select field names and table aliases
         for field in &definition.fields {

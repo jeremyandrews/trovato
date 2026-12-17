@@ -88,6 +88,7 @@ async fn seed_tutorial_data(app: &'static common::TestApp) {
                             record_type: None,
                             access: None,
                             network_wide: false,
+ kinds: Vec::new(),
                             item_type: Some("conference".to_string()),
                             fields: vec![],
                             filters: vec![QueryFilter { table_alias: None,
