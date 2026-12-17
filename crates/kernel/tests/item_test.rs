@@ -276,6 +276,7 @@ fn update_item_input_partial() {
 #[test]
 fn create_item_type_input() {
     let input = CreateItemType {
+        kind: "content".to_string(),
         type_name: "blog".to_string(),
         label: "Blog Post".to_string(),
         description: Some("A blog article".to_string()),
@@ -833,6 +834,7 @@ fn item_status_unpublished() {
 #[test]
 fn item_type_struct() {
     let it = ItemType {
+        kind: "content".to_string(),
         type_name: "blog".to_string(),
         label: "Blog Post".to_string(),
         description: Some("A blog article".to_string()),

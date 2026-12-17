@@ -30,6 +30,7 @@ mod form;
 pub mod item_checks;
 pub(crate) mod item_service;
 pub mod item_write;
+pub mod kind;
 pub mod moderation;
 pub mod owned_vocabulary;
 pub mod page_builder;

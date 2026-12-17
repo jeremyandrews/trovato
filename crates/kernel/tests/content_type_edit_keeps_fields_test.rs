@@ -289,6 +289,7 @@ fn the_add_form_refuses_a_machine_name_only_the_database_knows() {
         ItemType::create(
             &app.db,
             CreateItemType {
+                kind: "content".to_string(),
                 type_name: ADD_TYPE.to_string(),
                 label: "Database Only".to_string(),
                 description: Some("Written where this process cannot see it.".to_string()),
