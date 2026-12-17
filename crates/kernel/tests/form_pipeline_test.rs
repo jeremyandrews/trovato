@@ -51,7 +51,17 @@ fn app() -> &'static TestApp {
     })
 }
 
+/// The fixture plugins' `plugin_status` rows: a build installs them and then
+/// loads them, and each test switches them off again after it, so a build
+/// holds this alone and the switch-offs hold it shared. Neither copy of this
+/// target switches the plugins off between the other's install and its load.
+static FIXTURE_STATUS: common::SiteLock = common::SiteLock::new("plugin:form_pipeline_fixtures");
+
 async fn build_app() -> TestApp {
+    FIXTURE_STATUS.hold_while(build_app_in_turn()).await
+}
+
+async fn build_app_in_turn() -> TestApp {
     trovato_test_utils::env::load_dotenv();
 
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -89,6 +99,12 @@ async fn build_app() -> TestApp {
 
 /// Put the plugins' status back so they do not load in other test binaries.
 async fn restore_plugins(app: &TestApp) {
+    FIXTURE_STATUS
+        .hold_shared_while(restore_plugins_in_turn(app))
+        .await;
+}
+
+async fn restore_plugins_in_turn(app: &TestApp) {
     sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = ANY($1)")
         .bind(
             FIXTURES

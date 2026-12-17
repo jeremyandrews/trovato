@@ -66,10 +66,11 @@ struct Fixture {
 static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
 static NO_MAIL_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
-/// Held while a fixture app is built, which installs the plugin and then loads it:
-/// the last test, which leaves the plugin disabled, takes it too, so it cannot
-/// disable the plugin between a build's install and its load.
-static BUILD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The plugin's `plugin_status` row, held while a fixture app is built, which
+/// installs the plugin and then loads it: the last test, which leaves the
+/// plugin disabled, takes it too, so neither it nor its copy in another
+/// process disables the plugin between a build's install and its load.
+static PLUGIN_STATUS: common::SiteLock = common::SiteLock::new("plugin:trovato_contact");
 
 /// An app with the contact plugin and no mail transport.
 fn no_mail_app() -> &'static TestApp {
@@ -102,7 +103,10 @@ fn fixture() -> &'static Fixture {
 }
 
 async fn build_app(smtp_port: Option<u16>) -> TestApp {
-    let _building = BUILD_LOCK.lock().await;
+    PLUGIN_STATUS.hold_while(build_app_in_turn(smtp_port)).await
+}
+
+async fn build_app_in_turn(smtp_port: Option<u16>) -> TestApp {
     trovato_test_utils::env::load_dotenv();
 
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -620,7 +624,7 @@ fn markup_a_visitor_types_comes_back_escaped() {
 fn zz_leaves_the_plugin_disabled() {
     common::run_test(async {
         let fixture = fixture();
-        let _building = BUILD_LOCK.lock().await;
+        PLUGIN_STATUS.hold().await;
         sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
             .bind(PLUGIN)
             .execute(&fixture.app.db)

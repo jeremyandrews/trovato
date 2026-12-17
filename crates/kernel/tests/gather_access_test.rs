@@ -664,7 +664,19 @@ fn app_with_field_access() -> &'static TestApp {
 /// `AppState` resolves its enabled plugin set at construction, so the row has to
 /// say "enabled" while the app is built and nothing longer. The plugin is copied
 /// alone into a temporary plugins directory so the app loads only this plugin.
+/// The reference plugin's `plugin_status` row, which the build saves, sets,
+/// reads at boot and puts back: one turn across both copies of this target,
+/// so neither puts back the other's value or switches it off mid-boot.
+static FIELD_ACCESS_STATUS: common::SiteLock =
+    common::SiteLock::new("plugin:trovato_field_access_ref");
+
 async fn build_app_with_field_access() -> TestApp {
+    FIELD_ACCESS_STATUS
+        .hold_while(build_app_with_field_access_in_turn())
+        .await
+}
+
+async fn build_app_with_field_access_in_turn() -> TestApp {
     // Two `AppState`s built concurrently race on plugin migrations; the shared
     // app other tests in this file use is built first.
     let shared = shared_app().await;

@@ -59,8 +59,7 @@ fn apps() -> &'static Apps {
 /// The fixture's `plugin_status` row, which both apps read as they boot:
 /// one copy of this file in another process setting it while this one boots
 /// would give the "on" app a disabled plugin.
-static STATUS_TURN: common::SiteLock =
-    common::SiteLock::new("plugin_status:trovato_field_kind_ref");
+static STATUS_TURN: common::SiteLock = common::SiteLock::new("plugin:trovato_field_kind_ref");
 
 fn build_apps() -> Apps {
     let handle = common::shared_runtime_handle();

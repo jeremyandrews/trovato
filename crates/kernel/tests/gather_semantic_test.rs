@@ -289,9 +289,23 @@ fn embedding_search_feeds_gather_when_pgvector_available() {
         .await
         .unwrap();
 
-        let model = "pf4-test-model";
+        // A model of its own: the other copy of this test stores under the same
+        // item, and each removes only its own embedding.
+        let model = format!("pf4-test-model-{}", Uuid::now_v7().simple());
+        let model = model.as_str();
         let embedding = vec![0.10_f32, 0.20, 0.30, 0.40];
         common::semantic::store_embedding(&app.db, target, "_content", model, &embedding).await;
+        {
+            let (db, model) = (app.db.clone(), model.to_string());
+            common::defer_cleanup(move || async move {
+                sqlx::query("DELETE FROM item_embeddings WHERE item_id = $1 AND model = $2")
+                    .bind(target)
+                    .bind(model)
+                    .execute(&db)
+                    .await
+                    .ok();
+            });
+        }
 
         // The ranking is the `trovato_semantic` plugin's, asked as the kernel asks.
         let ids = common::semantic::candidates(&app.db, &embedding, model, 100, false).await;
@@ -332,12 +346,6 @@ fn embedding_search_feeds_gather_when_pgvector_available() {
             returned.iter().any(|r| r == &target.to_string()),
             "target item should be returned via the id-set gather"
         );
-
-        sqlx::query("DELETE FROM item_embeddings WHERE item_id = $1")
-            .bind(target)
-            .execute(&app.db)
-            .await
-            .ok();
     });
 }
 
