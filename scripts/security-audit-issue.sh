@@ -9,31 +9,45 @@
 # A red scheduled run reaches nobody: it sits in the Actions tab until someone
 # happens to look. So either workflow, on a failing audit, opens this issue or
 # comments on the one already open, and on a passing audit closes it. One issue
-# at a time, found by its label rather than by guessing at a title, so the two
-# workflows never file two issues about the same advisory.
+# at a time, found by its label rather than by guessing at a title. The two
+# workflows can race, each find none open and each file one; the run that sees
+# two keeps the oldest and closes the rest as duplicates, and `close` closes
+# every one.
 #
-#   scripts/security-audit-issue.sh findings LOG    # the advisories in a cargo-audit log, as Markdown
+#   scripts/security-audit-issue.sh findings LOG    # what a failed cargo-audit log reports, as Markdown
 #   scripts/security-audit-issue.sh open BODY_FILE  # open the issue, or comment on the open one
-#   scripts/security-audit-issue.sh close MESSAGE   # close the open issue, if there is one
+#   scripts/security-audit-issue.sh close MESSAGE   # close every open one; a failed lookup fails
 #
 # `open` and `close` call `gh`, which reads its token from GH_TOKEN and the
-# repository from GH_REPO or the checkout it runs in.
+# repository from GH_REPO or the checkout it runs in. Tested by
+# scripts/ci-scripts-test.sh.
 set -euo pipefail
 
 title="Security audit: live advisories on main"
 label="security-audit"
+
+# The most advisories the summary names, and the longest line it gives one. The
+# summary goes into an issue or pull request body, which GitHub caps at 65536
+# characters, alongside at most 40000 bytes of the log; 50 lines of at most 300
+# characters leave room for both and the prose around them.
+max_findings=50
+max_line=300
 
 die() {
     echo "security-audit-issue: $*" >&2
     exit 1
 }
 
-# The advisories in a cargo-audit log, one Markdown bullet each.
+# What a failed cargo-audit log says, as Markdown: the vulnerabilities it reports,
+# one bullet each, or, when it reports none, that the audit failed without a
+# finding. A database that could not be fetched or checked out, a pin past its
+# age limit, or a cargo-audit error is a broken audit, not a vulnerable
+# dependency, and is not reported as one.
 findings() {
     local log="$1"
     [ -f "$log" ] || die "no such log: $log"
-    # Parse a copy with ANSI escapes removed, never the raw log. Whether cargo
-    # colourises depends on CARGO_TERM_COLOR, a cargo config, or a future
+    # Parse a copy with ANSI escapes removed, whatever the caller passed. Whether
+    # cargo colourises depends on CARGO_TERM_COLOR, a cargo config, or a future
     # cargo-audit default, none of which this parser should be answerable to.
     # The escapes sit between the start of the line and the label, so they defeat
     # every `^Label:` anchor below: cargo-audit wraps every label, so the line a
@@ -44,7 +58,7 @@ findings() {
     # A vulnerability block carries no `Warning:` line; an unmaintained, unsound
     # or yanked block does. Only the vulnerabilities are worth waking someone for,
     # and they are what the issue names.
-    local out
+    local out count
     out="$(sed $'s/\033\\[[0-9;?]*[ -\/]*[@-~]//g' "$log" | awk '
         BEGIN { RS = ""; FS = "\n" }
         /(^|\n)Crate:/ && !/(^|\n)Warning:/ {
@@ -62,49 +76,79 @@ findings() {
             print line
         }
     ')"
-    if [ -n "$out" ]; then
-        printf '%s\n' "$out"
-    else
-        echo "The audit failed with no vulnerability block in its output; read the full log."
+    if [ -z "$out" ]; then
+        echo "**The audit failed without reporting a vulnerability.** It did not run to"
+        echo "a verdict: the advisory database could not be fetched or checked out, the"
+        echo "pin is past its age limit, or cargo-audit itself failed. That is a broken"
+        echo "audit, not a vulnerable dependency; the audit output says which."
+        return
+    fi
+    count="$(printf '%s\n' "$out" | wc -l | tr -d ' ')"
+    echo "**The audit reports $count vulnerable dependency finding(s) on \`main\`:**"
+    echo
+    printf '%s\n' "$out" | head -n "$max_findings" | cut -c "1-$max_line"
+    if [ "$count" -gt "$max_findings" ]; then
+        echo "- and $((count - max_findings)) more; the audit output lists them all."
     fi
 }
 
-open_number() {
-    gh issue list --label "$label" --state open --json number --jq '.[0].number // empty'
+# The open advisory issues, oldest first, one number a line.
+open_numbers() {
+    gh issue list --label "$label" --state open --limit 100 --json number \
+        --jq '[.[].number] | sort | .[]'
 }
 
 open_issue() {
     local body="$1"
     [ -f "$body" ] || die "no such body file: $body"
     # The label has to exist before it can be filtered on; creating it is
-    # idempotent, and fails harmlessly when it is already there.
+    # idempotent, and fails harmlessly when it is already there. A real failure
+    # (no access) fails the lookup below instead.
     gh label create "$label" \
         --description "Opened when a cargo-audit run finds a live advisory against main" \
         --color B60205 > /dev/null 2>&1 || true
 
-    local existing
-    existing="$(open_number)"
-    if [ -n "$existing" ]; then
+    local numbers existing
+    numbers="$(open_numbers)"
+    existing="$(printf '%s\n' "$numbers" | sed -n 1p)"
+    if [ -z "$existing" ]; then
+        gh issue create --title "$title" --label "$label" --body-file "$body"
+        # Another run may have filed one at the same moment. Then the oldest
+        # stays, and if what was just filed is not it, its body goes to the
+        # oldest and it is closed with the other duplicates below.
+        numbers="$(open_numbers)"
+        existing="$(printf '%s\n' "$numbers" | sed -n 1p)"
+        [ -n "$existing" ] || die "filed the issue, then found none open"
+        [ "$(printf '%s\n' "$numbers" | wc -l | tr -d ' ')" -gt 1 ] || return 0
+        gh issue comment "$existing" --body-file "$body"
+    else
         # The title is set again so that an issue filed under an older title
         # carries the one this script files under.
         gh issue edit "$existing" --title "$title" > /dev/null
         gh issue comment "$existing" --body-file "$body"
         echo "security-audit-issue: commented on the open issue #$existing."
-    else
-        gh issue create --title "$title" --label "$label" --body-file "$body"
     fi
+    local n
+    for n in $(printf '%s\n' "$numbers" | sed 1d); do
+        gh issue close "$n" --reason "not planned" --comment "Duplicate of #$existing."
+        echo "security-audit-issue: closed #$n, a duplicate of #$existing."
+    done
 }
 
 close_issue() {
     local message="$1"
-    local existing
-    existing="$(open_number 2> /dev/null || true)"
-    if [ -n "$existing" ]; then
-        gh issue close "$existing" --comment "$message"
-        echo "security-audit-issue: closed #$existing."
-    else
+    # No `|| true` on the lookup: a failure there fails the run, so "no advisory
+    # issue open" means exactly that and never that the question went unanswered.
+    local numbers n
+    numbers="$(open_numbers)"
+    if [ -z "$numbers" ]; then
         echo "security-audit-issue: no advisory issue open."
+        return
     fi
+    for n in $numbers; do
+        gh issue close "$n" --comment "$message"
+        echo "security-audit-issue: closed #$n."
+    done
 }
 
 [ $# -eq 2 ] || die "usage: $0 findings LOG | open BODY_FILE | close MESSAGE"

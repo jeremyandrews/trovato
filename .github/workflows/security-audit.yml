@@ -17,6 +17,11 @@ name: Live Security Audit
 # (advisory-pin-bump.yml) files and closes the same issue through the same
 # script, scripts/security-audit-issue.sh, so the issue is opened on a day either
 # workflow finds an advisory, even one the other did not run.
+#
+# This workflow files the issue with its own GITHUB_TOKEN, not the pin bump's
+# GitHub App, on purpose: it is the report that still arrives when the bump, its
+# app or the app's secrets are what broke. The app is needed only where a write
+# must trigger other workflows, which an issue need not.
 
 on:
   schedule:
@@ -42,9 +47,6 @@ env:
   # channel; dtolnay/rust-toolchain does not read rust-toolchain.toml.
   RUST_TOOLCHAIN: "1.97.0"
   CARGO_INCREMENTAL: 0
-  # The label that identifies this workflow's own issue. One open issue at a
-  # time, found by label rather than by guessing at a title.
-  AUDIT_LABEL: security-audit
 
 jobs:
   audit:
@@ -100,20 +102,21 @@ jobs:
             echo "Commit: \`$COMMIT_SHA\`"
             echo "Run: $RUN_URL"
             echo
-            echo "**Fix it by upgrading the dependency.** The daily advisory pin bump"
-            echo "(\`.github/workflows/advisory-pin-bump.yml\`) will not move"
-            echo "\`.cargo/advisory-db-pin\` past it, and nobody else should: that pin is"
-            echo "the floor pull requests audit against, so moving it forward hides"
-            echo "the finding from every branch while leaving it live here. If the"
-            echo "advisory genuinely does not apply to how Trovato uses the crate,"
-            echo "suppress it in \`.cargo/audit.toml\` with the justification and a"
-            echo "review date, per \`docs/security-audit.md\`."
+            echo "**A vulnerable dependency is fixed by upgrading it.** The daily"
+            echo "advisory pin bump (\`.github/workflows/advisory-pin-bump.yml\`) will"
+            echo "not move \`.cargo/advisory-db-pin\` past it, and nobody else should:"
+            echo "that pin is what every pull request audits against, so moving it"
+            echo "forward turns every open branch red for an advisory none of them"
+            echo "caused. If the advisory genuinely does not apply to how Trovato uses"
+            echo "the crate, suppress it in \`.cargo/audit.toml\` with the justification"
+            echo "and a review date, per \`docs/security-audit.md\`."
             echo
             echo "<details><summary>Full audit output</summary>"
             echo
             echo '```'
-            # An issue body is capped at 65536 characters.
-            tail -c 50000 audit-plain.log
+            # An issue body is capped at 65536 characters; findings.md is bounded
+            # by scripts/security-audit-issue.sh to leave room for this.
+            tail -c 40000 audit-plain.log
             echo '```'
             echo
             echo "</details>"

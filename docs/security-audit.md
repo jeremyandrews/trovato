@@ -28,7 +28,8 @@ the advisory and the crate, or comments on the one already open rather than
 filing a duplicate. A clean live audit, or a pin bump whose audit passes, closes
 it, so no open issue means the last run was clean rather than that nobody
 looked. Both workflows file it through `scripts/security-audit-issue.sh`, and
-find it by its label, `security-audit`.
+find it by its label, `security-audit`; when two runs race and both file one, the
+run that finds two keeps the oldest and closes the rest as duplicates.
 
 ## The pinned advisory database
 
@@ -63,12 +64,18 @@ without a human.
 3. It pushes the change to the branch `automation/advisory-db-pin` and opens a
    pull request, or updates the one already open from an earlier day; there is
    never a second one.
-4. **The audit passes:** auto merge (squash) is enabled on the pull request, which
-   merges itself once its required checks are green, and the advisory issue, if
-   open, is closed.
-5. **The audit fails:** the pull request stays open and red with auto merge off
-   and the audit output in its body, the advisory issue is opened or updated, and
-   the run fails.
+4. **The audit passes:** auto merge (squash) is enabled on the pull request, at
+   the commit the run audited only, so it merges itself once its required checks
+   are green, and the advisory issue, if open, is closed.
+5. **The audit fails:** auto merge is turned off and confirmed off before the
+   failing pin is pushed, the pull request stays open and red with the audit
+   output in its body, the advisory issue is opened or updated (even when
+   publishing the pull request failed), and the run fails. An audit that failed
+   without naming a vulnerability, such as a database it could not fetch, is
+   reported as a broken audit, not as a vulnerable dependency.
+
+The pull request is `scripts/advisory-pin-pr.sh`, which touches only a pull
+request from this repository's own branch, never a fork's of the same name.
 
 The pull request, its pushes, the merge and the issue all use a token minted for
 the `trovato-pin-bump` GitHub App, from the repository secrets `PIN_BUMP_APP_ID`
@@ -93,10 +100,11 @@ new head passes. An advisory is answered by upgrading the dependency, or, when i
 genuinely does not apply to how Trovato uses the crate, by suppressing it in
 `.cargo/audit.toml` with a justification and a review date (see below). Once
 either lands on `main`, the next day's bump passes and merges. Merging the bump
-past a finding does neither: it hides the finding from every pull request while
-leaving it live on `main`, where the daily job goes on reporting it and no branch
-ever shows it again. That is the single way to turn this mechanism into something
-weaker than the bare `cargo audit` it replaced.
+past a finding does neither: the finding stays live on `main`, and since every
+pull request audits against the pin, every open branch turns red for an advisory
+none of them caused, which is the very thing the pin exists to prevent. Until the
+fix lands the bump stays open and red, the advisory issue stays open, and pull
+requests stay green on the older floor.
 
 ## Response SLA
 

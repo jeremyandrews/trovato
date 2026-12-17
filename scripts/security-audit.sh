@@ -41,9 +41,9 @@
 #
 # A real advisory is fixed by upgrading the dependency, never by moving the pin
 # past it, which is why the bump merges only when this script passes at the new
-# head. Moving the pin forward past a finding hides it from pull requests and
-# leaves it live on `main`, where the daily job will keep reporting it and no
-# branch will ever show it again.
+# head. Moving the pin forward past a finding does not fix it: it turns every
+# open pull request red for an advisory none of them caused, which is the very
+# thing the pin exists to prevent, while `main` stays vulnerable.
 set -euo pipefail
 
 # The oldest pin this script will audit against. The pin moves daily
