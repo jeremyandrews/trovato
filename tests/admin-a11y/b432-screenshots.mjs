@@ -99,7 +99,8 @@ async function main() {
   await shot(page, '01-result-with-undo');
   await live(browser, '06-live-after');
 
-  // The undo, nothing changed on Live since: one button.
+  // The undo's confirm page: what goes back, and one button. Showing it
+  // prepares nothing.
   await Promise.all([page.waitForLoadState('load'), page.getByRole('link', { name: /Undo this publish/ }).first().click()]);
   const confirm = page.url();
   await axe(page, 'undo confirm');
@@ -116,7 +117,10 @@ async function main() {
       FROM item_revision r JOIN item i ON i.current_revision_id = r.id WHERE i.id = (SELECT id FROM target)
       RETURNING id, item_id, created, fields)
     UPDATE item SET current_revision_id = rev.id, changed = rev.created, fields = rev.fields FROM rev WHERE item.id = rev.item_id`]);
+  // The button checks Live first and, with a decision to make, comes back
+  // to the confirm page to ask it before anything changes.
   await page.goto(confirm);
+  await press(page, 'Undo publish');
   await axe(page, 'undo confirm with a conflict');
   await shot(page, '03-undo-confirm-conflict');
 
