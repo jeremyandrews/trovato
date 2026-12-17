@@ -237,6 +237,12 @@ struct AppStateInner {
     /// is served at once (B161); before, the set was frozen at startup.
     languages: parking_lot::RwLock<Arc<LanguageSet>>,
 
+    /// Held through a whole [`AppState::reload_languages`], so two reloads
+    /// never interleave: without it a reload that read the table before a
+    /// language was added could store its stale set after the reload that
+    /// saw the addition, and the new prefix would be a 404.
+    languages_reload: tokio::sync::Mutex<()>,
+
     /// User service for user CRUD with tap integration and caching.
     users: Arc<services::user::UserService>,
 
@@ -1916,6 +1922,7 @@ impl AppState {
                 batch_executor,
                 stage,
                 languages: parking_lot::RwLock::new(language_set),
+                languages_reload: tokio::sync::Mutex::new(()),
                 users,
                 roles,
                 tiles,
@@ -2618,6 +2625,7 @@ impl AppState {
     /// next request: what a change on the languages page, here or on another
     /// server, does (`CacheKind::Languages`).
     pub async fn reload_languages(&self) -> Result<()> {
+        let _reload = self.inner.languages_reload.lock().await;
         let set = LanguageSet::load(self.db())
             .await
             .context("failed to reload languages")?;
