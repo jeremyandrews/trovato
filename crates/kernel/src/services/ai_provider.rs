@@ -2417,7 +2417,9 @@ mod tests {
                 }
             }
         }
-        assert!(seen >= 8, "found only {seen} kernel caller constructions");
+        // The scan finds every construction: seven today (the search route's
+        // person and anonymous constructors are one `for_context` call).
+        assert!(seen >= 7, "found only {seen} kernel caller constructions");
     }
 
     #[test]
