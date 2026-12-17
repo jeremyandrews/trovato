@@ -284,7 +284,7 @@ impl Seed {
     /// The context a request by heavy user `n` (1 based) carries.
     pub fn viewer(&self, n: i64) -> UserContext {
         UserContext::authenticated(user_id(n), vec!["access content".to_string()])
-            .with_roles(vec!["authenticated".to_string()])
+            .with_roles(vec!["authenticated user".to_string()])
     }
 
     /// Remove everything the seed wrote, and the types. Item and user
