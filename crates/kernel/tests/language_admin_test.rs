@@ -217,6 +217,12 @@ fn the_default_language_prefix_redirects_or_serves() {
     run_test(async {
         let app = shared_app().await;
         PREFIX_DEFAULT.hold().await;
+        // The app snapshots the setting when it loads languages: the other copy may have
+        // turned it on since this one last did.
+        app.state
+            .reload_languages()
+            .await
+            .expect("reload languages");
         let cookies = admin_cookies(app, "b161prefix").await;
         let db = app.db.clone();
         let state = app.state.clone();

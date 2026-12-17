@@ -44,32 +44,68 @@ fn app() -> &'static TestApp {
     })
 }
 
+/// Every test here enables the fixture plugin, uses it and turns it off again, a status
+/// the app reads at each request: one test at a time across both copies of this target.
+static PLUGIN_API: common::SiteLock = common::SiteLock::new("plugin_api");
+
+/// One turn at the `trovato_groups` status row, across every file that moves it.
+static GROUPS_TURN: common::SiteLock = common::SiteLock::new("plugin_trovato_groups");
+
 async fn build_app() -> TestApp {
     trovato_test_utils::env::load_dotenv();
 
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     common::ensure_database_migrated(&database_url).await;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&database_url)
-        .await
-        .expect("failed to connect for fixture setup");
-    trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "1.0.0")
-        .await
-        .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
-    pool.close().await;
+    GROUPS_TURN
+        .hold_while(async {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect(&database_url)
+                .await
+                .expect("failed to connect for fixture setup");
+            trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "1.0.0")
+                .await
+                .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
+            // The groups plugin answers 404 for a group that is not there, which the
+            // route probe below reads as "not served", and the app lists the routes of
+            // every plugin enabled on the database: build with it off whatever an
+            // earlier target left, and put its status back after.
+            let groups_status: Option<i16> = sqlx::query_scalar(
+                "SELECT status FROM plugin_status WHERE name = 'trovato_groups'",
+            )
+            .fetch_optional(&pool)
+            .await
+            .expect("read the groups plugin status");
+            if groups_status.is_some() {
+                sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = 'trovato_groups'")
+                    .execute(&pool)
+                    .await
+                    .expect("turn the groups plugin off");
+            }
 
-    // Integration tests run with the crate directory as CWD, so `Config`'s
-    // default `./plugins` resolves to nothing. Point it at the real directory
-    // through the config rather than through `PLUGINS_DIR`: `plugins_dirs` is a
-    // `Config` field, so this fixture needs no process-global write at all. The
-    // environment still wins when it says something, as it did before.
-    TestApp::with_config(|config| {
-        if std::env::var_os("PLUGINS_DIR").is_none() {
-            config.plugins_dirs = vec![common::project_root().join("plugins")];
-        }
-    })
-    .await
+            // Integration tests run with the crate directory as CWD, so `Config`'s
+            // default `./plugins` resolves to nothing. Point it at the real directory
+            // through the config rather than through `PLUGINS_DIR`: `plugins_dirs` is a
+            // `Config` field, so this fixture needs no process-global write at all. The
+            // environment still wins when it says something, as it did before.
+            let app = TestApp::with_config(|config| {
+                if std::env::var_os("PLUGINS_DIR").is_none() {
+                    config.plugins_dirs = vec![common::project_root().join("plugins")];
+                }
+            })
+            .await;
+
+            if let Some(status) = groups_status {
+                sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = 'trovato_groups'")
+                    .bind(status)
+                    .execute(&pool)
+                    .await
+                    .expect("put the groups plugin status back");
+            }
+            pool.close().await;
+            app
+        })
+        .await
 }
 
 async fn json_body(response: axum::response::Response) -> serde_json::Value {
@@ -215,9 +251,7 @@ async fn session_tool(
 #[test]
 fn an_authenticated_caller_writes_a_plugin_owned_table() {
     common::run_test(async {
-        static TURN: common::SiteLock =
-            common::SiteLock::new("plugin_api:an_authenticated_caller_writes_a_plugin_owned_table");
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let cookies = app
@@ -302,9 +336,7 @@ fn an_authenticated_caller_writes_a_plugin_owned_table() {
 #[test]
 fn an_anonymous_caller_is_refused_and_writes_nothing() {
     common::run_test(async {
-        static TURN: common::SiteLock =
-            common::SiteLock::new("plugin_api:an_anonymous_caller_is_refused_and_writes_nothing");
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let response = app
@@ -344,10 +376,7 @@ fn an_anonymous_caller_is_refused_and_writes_nothing() {
 #[test]
 fn an_authenticated_caller_without_the_permission_is_refused() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:an_authenticated_caller_without_the_permission_is_refused",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let cookies = app
@@ -387,10 +416,7 @@ fn an_authenticated_caller_without_the_permission_is_refused() {
 #[test]
 fn a_cookie_authenticated_write_without_a_csrf_token_is_refused() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:a_cookie_authenticated_write_without_a_csrf_token_is_refused",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let cookies = app
@@ -440,9 +466,7 @@ fn a_cookie_authenticated_write_without_a_csrf_token_is_refused() {
 #[test]
 fn a_bearer_authenticated_write_needs_no_csrf_token() {
     common::run_test(async {
-        static TURN: common::SiteLock =
-            common::SiteLock::new("plugin_api:a_bearer_authenticated_write_needs_no_csrf_token");
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         app.create_test_user(
@@ -517,10 +541,7 @@ fn a_bearer_authenticated_write_needs_no_csrf_token() {
 #[test]
 fn a_plain_page_menu_entry_is_not_dispatched_to_the_plugin() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:a_plain_page_menu_entry_is_not_dispatched_to_the_plugin",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
         let response = app
             .request(Request::get("/tpa/page").body(Body::empty()).unwrap())
@@ -570,10 +591,7 @@ fn token_from_form(html: &str) -> String {
 #[test]
 fn an_anonymous_visitor_posts_a_plugin_served_form_without_javascript() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:an_anonymous_visitor_posts_a_plugin_served_form_without_javascript",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         // GET the form with no session at all, the way a visitor arrives.
@@ -630,9 +648,7 @@ fn an_anonymous_visitor_posts_a_plugin_served_form_without_javascript() {
 #[test]
 fn a_form_post_with_a_bad_or_missing_token_is_refused() {
     common::run_test(async {
-        static TURN: common::SiteLock =
-            common::SiteLock::new("plugin_api:a_form_post_with_a_bad_or_missing_token_is_refused");
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let response = app
@@ -677,9 +693,7 @@ fn a_form_post_with_a_bad_or_missing_token_is_refused() {
 #[test]
 fn a_form_token_cannot_be_replayed() {
     common::run_test(async {
-        static TURN: common::SiteLock =
-            common::SiteLock::new("plugin_api:a_form_token_cannot_be_replayed");
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let response = app
@@ -715,9 +729,7 @@ fn a_form_token_cannot_be_replayed() {
 #[test]
 fn a_json_body_carrying_a_token_field_is_not_accepted() {
     common::run_test(async {
-        static TURN: common::SiteLock =
-            common::SiteLock::new("plugin_api:a_json_body_carrying_a_token_field_is_not_accepted");
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let response = app
@@ -807,10 +819,7 @@ async fn post_pipeline(app: &TestApp, cookies: &str, body: String) -> (StatusCod
 #[test]
 fn a_plugin_form_is_built_drawn_and_checked_by_the_kernel() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:a_plugin_form_is_built_drawn_and_checked_by_the_kernel",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let (cookies, html, token, build_id) = load_pipeline_form(app).await;
@@ -859,10 +868,7 @@ fn a_plugin_form_is_built_drawn_and_checked_by_the_kernel() {
 #[test]
 fn a_failed_plugin_form_submission_is_shown_again_by_the_kernel() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:a_failed_plugin_form_submission_is_shown_again_by_the_kernel",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let (cookies, _, token, build_id) = load_pipeline_form(app).await;
@@ -898,9 +904,7 @@ fn a_failed_plugin_form_submission_is_shown_again_by_the_kernel() {
 #[test]
 fn a_plugin_form_post_without_its_token_is_refused() {
     common::run_test(async {
-        static TURN: common::SiteLock =
-            common::SiteLock::new("plugin_api:a_plugin_form_post_without_its_token_is_refused");
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let (cookies, _, token, build_id) = load_pipeline_form(app).await;
@@ -922,10 +926,7 @@ fn a_plugin_form_post_without_its_token_is_refused() {
 #[test]
 fn a_plugin_form_post_naming_no_saved_form_is_refused_as_expired() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:a_plugin_form_post_naming_no_saved_form_is_refused_as_expired",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let (cookies, _, token, _) = load_pipeline_form(app).await;
@@ -948,9 +949,7 @@ fn a_plugin_form_post_naming_no_saved_form_is_refused_as_expired() {
 #[test]
 fn a_themed_render_tree_is_drawn_by_the_theme() {
     common::run_test(async {
-        static TURN: common::SiteLock =
-            common::SiteLock::new("plugin_api:a_themed_render_tree_is_drawn_by_the_theme");
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let response = app
@@ -987,10 +986,7 @@ const THEME_CHROME: [&str; 3] = [
 #[test]
 fn a_plugin_page_that_asks_for_the_theme_is_wrapped_in_it() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:a_plugin_page_that_asks_for_the_theme_is_wrapped_in_it",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let response = app
@@ -1038,10 +1034,7 @@ fn a_plugin_page_that_asks_for_the_theme_is_wrapped_in_it() {
 #[test]
 fn a_plugin_page_that_does_not_ask_for_the_theme_is_served_raw() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:a_plugin_page_that_does_not_ask_for_the_theme_is_served_raw",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let response = app
@@ -1067,10 +1060,7 @@ fn a_plugin_page_that_does_not_ask_for_the_theme_is_served_raw() {
 #[test]
 fn a_json_answering_plugin_route_is_unchanged_by_the_theme_seam() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:a_json_answering_plugin_route_is_unchanged_by_the_theme_seam",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let cookies = app
@@ -1111,10 +1101,7 @@ fn a_json_answering_plugin_route_is_unchanged_by_the_theme_seam() {
 #[test]
 fn a_token_minted_for_one_session_does_not_verify_in_another() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:a_token_minted_for_one_session_does_not_verify_in_another",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let first = app
@@ -1162,10 +1149,7 @@ fn a_token_minted_for_one_session_does_not_verify_in_another() {
 #[test]
 fn openapi_lists_plugin_routes_and_every_listed_path_is_served() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:openapi_lists_plugin_routes_and_every_listed_path_is_served",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         let response = app
@@ -1305,9 +1289,7 @@ async fn filter_through_plugin(
 #[test]
 fn a_plugin_filters_user_html_through_a_text_format() {
     common::run_test(async {
-        static TURN: common::SiteLock =
-            common::SiteLock::new("plugin_api:a_plugin_filters_user_html_through_a_text_format");
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
         let cookies = app
             .create_and_login_user(
@@ -1437,10 +1419,7 @@ async fn post_upload(
 #[test]
 fn a_multipart_post_hands_the_plugin_a_stored_files_id_and_metadata() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:a_multipart_post_hands_the_plugin_a_stored_files_id_and_metadata",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
         let cookies = app
             .create_and_login_admin(
@@ -1500,10 +1479,7 @@ fn a_multipart_post_hands_the_plugin_a_stored_files_id_and_metadata() {
 #[test]
 fn saving_an_item_through_the_plugin_promotes_the_uploaded_file() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:saving_an_item_through_the_plugin_promotes_the_uploaded_file",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
         app.ensure_conference_type().await;
         let cookies = app
@@ -1563,10 +1539,7 @@ fn saving_an_item_through_the_plugin_promotes_the_uploaded_file() {
 #[test]
 fn an_oversized_or_disallowed_upload_is_refused_by_the_kernels_own_checks() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:an_oversized_or_disallowed_upload_is_refused_by_the_kernels_own_checks",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
         let cookies = app
             .create_and_login_admin(
@@ -1616,9 +1589,7 @@ fn an_oversized_or_disallowed_upload_is_refused_by_the_kernels_own_checks() {
 #[test]
 fn a_multipart_post_without_a_csrf_token_is_refused() {
     common::run_test(async {
-        static TURN: common::SiteLock =
-            common::SiteLock::new("plugin_api:a_multipart_post_without_a_csrf_token_is_refused");
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
         let cookies = app
             .create_and_login_admin(
@@ -1655,10 +1626,7 @@ fn a_multipart_post_without_a_csrf_token_is_refused() {
 #[test]
 fn a_non_multipart_post_is_unchanged_by_the_multipart_seam() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:a_non_multipart_post_is_unchanged_by_the_multipart_seam",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
         let cookies = app
             .create_and_login_user(
@@ -1709,10 +1677,7 @@ fn notices(html: &str) -> Vec<String> {
 #[test]
 fn a_plugin_message_shows_once_on_the_next_front_end_page() {
     common::run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new(
-            "plugin_api:a_plugin_message_shows_once_on_the_next_front_end_page",
-        );
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
 
         // A session with a token, as a visitor arrives.
@@ -1776,9 +1741,7 @@ fn a_plugin_message_shows_once_on_the_next_front_end_page() {
 #[test]
 fn a_themed_plugin_page_shows_its_own_message() {
     common::run_test(async {
-        static TURN: common::SiteLock =
-            common::SiteLock::new("plugin_api:a_themed_plugin_page_shows_its_own_message");
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         let app = app();
         let response = app
             .request(
@@ -1810,9 +1773,7 @@ fn a_themed_plugin_page_shows_its_own_message() {
 #[test]
 fn a_plugin_upload_route_enforces_the_uploaders_limit() {
     common::run_test(async {
-        static TURN: common::SiteLock =
-            common::SiteLock::new("plugin_api:a_plugin_upload_route_enforces_the_uploaders_limit");
-        TURN.hold().await;
+        PLUGIN_API.hold().await;
         use trovato_kernel::models::{Role, SiteConfig, User};
         let app = app();
         let name = "b381a_plugin_up";

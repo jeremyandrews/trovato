@@ -25,6 +25,9 @@ const PLAIN: &str = "b158_promote_plain";
 /// A type whose form sets the defaults on.
 const PROMOTED: &str = "b158_promote_default";
 
+/// One turn at the promoted type, across both copies of this target.
+static PROMOTED_TYPE: common::SiteLock = common::SiteLock::new("b158_promote_default_type");
+
 async fn body_string(response: axum::response::Response) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
@@ -216,6 +219,8 @@ fn bulk_promote_needs_publish_content() {
 #[test]
 fn a_new_item_takes_its_types_promote_and_sticky_defaults() {
     run_test(async {
+        // The type's defaults are rewritten on its form: one copy at a time.
+        PROMOTED_TYPE.hold().await;
         let app = shared_app().await;
         ensure_type(app, PROMOTED).await;
         let name = common::username("b158promadm");
