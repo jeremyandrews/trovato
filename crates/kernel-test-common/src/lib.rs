@@ -1329,8 +1329,18 @@ impl TestApp {
         // the migration creates. One statement writes the account and its
         // administrator role together, so another process removing an account
         // of the same name cannot land between the two.
-        sqlx::query(
-            r#"
+        //
+        // The conflict target is the name, so a second process inserting the
+        // same account at the same moment can still hit the unique index on the
+        // mail address (checked only after the name), or lose the account to
+        // that process's cleanup before its role row lands. Either error means
+        // the other statement has finished, so the same statement run again
+        // takes the name conflict path or inserts afresh.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let written = sqlx::query(
+                r#"
             WITH account AS (
                 INSERT INTO users (id, name, pass, mail, status)
                 VALUES ($1, $2, $3, $4, 1)
@@ -1351,15 +1361,21 @@ impl TestApp {
             )
             SELECT 1
             "#,
-        )
-        .bind(id)
-        .bind(username)
-        .bind(&password_hash)
-        .bind(email)
-        .bind(is_admin)
-        .execute(&self.db)
-        .await
-        .expect("Failed to create test user");
+            )
+            .bind(id)
+            .bind(username)
+            .bind(&password_hash)
+            .bind(email)
+            .bind(is_admin)
+            .execute(&self.db)
+            .await;
+            match written {
+                Ok(_) => break,
+                Err(sqlx::Error::Database(e))
+                    if attempt < 5 && matches!(e.code().as_deref(), Some("23505" | "23503")) => {}
+                Err(e) => panic!("Failed to create test user: {e:?}"),
+            }
+        }
     }
 }
 
