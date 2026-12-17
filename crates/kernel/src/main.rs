@@ -2780,20 +2780,16 @@ async fn site_limits(
 /// The install wide cache share as a server would read it: the environment
 /// variable, else the stored setting, else the default.
 async fn stored_default_cache_share(pool: &sqlx::PgPool, config: &Config) -> Result<u8> {
-    use trovato_kernel::cache::site_share::{
-        DEFAULT_SHARE_PERCENT, SHARE_CONFIG_KEY, parse_percent,
+    use trovato_kernel::cache::site_share::{SHARE_CONFIG_KEY, effective_default_percent};
+    let stored = if config.runtime.site_cache_share.is_some() {
+        None
+    } else {
+        trovato_kernel::models::SiteConfig::get(pool, SHARE_CONFIG_KEY).await?
     };
-    if let Some(share) = config.runtime.site_cache_share {
-        return Ok(share);
-    }
-    let stored = trovato_kernel::models::SiteConfig::get(pool, SHARE_CONFIG_KEY).await?;
-    Ok(stored
-        .map(|value| match value {
-            serde_json::Value::String(s) => s,
-            other => other.to_string(),
-        })
-        .and_then(|raw| parse_percent(&raw))
-        .unwrap_or(DEFAULT_SHARE_PERCENT))
+    Ok(effective_default_percent(
+        config.runtime.site_cache_share,
+        stored.as_ref(),
+    ))
 }
 
 /// `trovato site limits --default-cache-share <percent>`: store the install

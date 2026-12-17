@@ -202,10 +202,12 @@ trovato site limits jibnotes --clear               # back to the defaults
 A change reaches every server within a second, with no restart (a server
 that missed it picks it up within a minute). A budget is at least 1.
 
-One site cannot crowd another out of the shared caches either: each site,
-the network host included, holds at most a share of the redirect cache and
-of the alias cache, a fifth by default, and a site saving its gathers
-rebuilds only its own routes. Details and the two site measurement:
+One site cannot crowd another out of the shared caches either, at the default
+share: each site, the network host included, holds at most a share of the
+redirect cache and of the alias cache, a fifth by default, and a site saving
+its gathers rebuilds only its own routes. A share bounds a site rather than
+reserving room for the others: a site given a large share can take that much
+of a cache, up to all of it at 100, and leaves the rest that much less. Details and the two site measurement:
 [Noisy neighbours](../design/hosted-tenancy.md#noisy-neighbours).
 
 ### The cache share
@@ -226,9 +228,9 @@ trovato site limits jibnotes --clear               # back to the defaults
 `default` is the network's own machine name; the network host has a cache
 share and no request or write budget. A share is at least one entry and at
 most the whole cache; the command refuses 0 and anything above 100. A site
-already over a lowered share keeps what it holds and caches nothing new until
-its entries expire (a minute for redirects, five for aliases); nothing is
-evicted. A single site has no share and keeps the whole of each cache.
+already over a lowered share keeps what it holds and caches nothing new; its
+entries leave as they expire (a minute for redirects, five for aliases), so
+it comes down to the new share within that time; nothing is evicted early. A single site has no share and keeps the whole of each cache.
 
 ### When a site keeps hitting its limit
 
@@ -236,8 +238,9 @@ Every server counts, per site, the requests its request budget refuses, the
 writes its write budget refuses, the requests the per address limit refuses on
 its host, and the cache entries skipped at its share. Counting costs one
 in-memory addition per event; the counts reach Redis once a minute as hourly
-totals kept nine days ([multi server](multi-server.md)). The first event of a
-kind for a site in any 15 minutes writes one warning to the log, naming the
+totals kept nine days ([multi server](multi-server.md)). An event of a kind
+for a site that wrote no warning for it in the 15 minutes before writes one
+warning to the log, naming the
 site, the kind and its limit:
 
 ```text

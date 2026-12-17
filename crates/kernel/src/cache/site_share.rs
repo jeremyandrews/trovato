@@ -67,6 +67,32 @@ pub fn parse_percent(raw: &str) -> Option<u8> {
         .filter(|percent| (1..=100).contains(percent))
 }
 
+/// The install wide share in effect: `env` (the [`SHARE_ENV`] variable, as
+/// parsed at startup), else the `stored` [`SHARE_CONFIG_KEY`] setting (a
+/// number or a string holding one), else [`DEFAULT_SHARE_PERCENT`]. A stored
+/// value that is not a percentage from 1 to 100 is warned of and the default
+/// used. The one reading of it, for the servers and the CLI alike.
+pub fn effective_default_percent(env: Option<u8>, stored: Option<&serde_json::Value>) -> u8 {
+    if let Some(share) = env {
+        return share;
+    }
+    let Some(value) = stored else {
+        return DEFAULT_SHARE_PERCENT;
+    };
+    let raw = match value {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    parse_percent(&raw).unwrap_or_else(|| {
+        tracing::warn!(
+            key = SHARE_CONFIG_KEY,
+            value = %raw,
+            "the install wide cache share is not a percentage from 1 to 100; keeping the default"
+        );
+        DEFAULT_SHARE_PERCENT
+    })
+}
+
 /// The entries `percent` of a cache of `capacity` entries comes to: at
 /// least 1 and at most the whole cap.
 pub fn share_of(capacity: u64, percent: u8) -> u64 {
@@ -218,23 +244,41 @@ impl SiteShares {
     /// site already holding its share (or more, after its share was
     /// lowered), which then caches nothing more.
     pub fn try_take(&self, tenant: Option<Uuid>) -> bool {
-        let Some(site) = tenant else {
-            return true;
-        };
-        let share = usize::try_from(self.share_for(tenant)).unwrap_or(usize::MAX);
-        let mut held = self.held.entry(site).or_insert(0);
-        if *held >= share {
-            return false;
-        }
-        *held += 1;
-        true
+        self.take(tenant).is_ok()
     }
 
-    /// Count one insert of `tenant`'s skipped because it holds its share,
+    /// [`Self::try_take`], refusing with the share the site holds, which a
+    /// skipped insert is counted against ([`Self::count_skip`]) without
+    /// reading the settings again.
+    ///
+    /// # Errors
+    ///
+    /// The site's share, when it holds that many entries or more.
+    pub fn take(&self, tenant: Option<Uuid>) -> Result<(), u64> {
+        let Some(site) = tenant else {
+            return Ok(());
+        };
+        let share = self.share_for(tenant);
+        let mut held = self.held.entry(site).or_insert(0);
+        if *held as u64 >= share {
+            return Err(share);
+        }
+        *held += 1;
+        Ok(())
+    }
+
+    /// Whether `tenant` holds more than its share: its share was lowered
+    /// below what it held. `None` when it does not, else its share.
+    pub fn over_share(&self, tenant: Option<Uuid>) -> Option<u64> {
+        let share = self.share_for(tenant);
+        (self.held(tenant) as u64 > share && tenant.is_some()).then_some(share)
+    }
+
+    /// Count one insert of `tenant`'s skipped because it holds its `share`,
     /// where these shares count events: one atomic add.
-    pub fn count_skip(&self, tenant: Option<Uuid>) {
+    pub fn count_skip(&self, tenant: Option<Uuid>, share: u64) {
         if let (Some(site), Some((events, kind))) = (tenant, self.events) {
-            events.record(site, kind, self.share_for(tenant));
+            events.record(site, kind, share);
         }
     }
 
@@ -327,8 +371,8 @@ where
     /// its share already or a live entry is there (which is kept).
     pub fn insert(&self, key: (Option<Uuid>, K), value: V) {
         let site = key.0;
-        if !self.shares.try_take(site) {
-            self.shares.count_skip(site);
+        if let Err(share) = self.shares.take(site) {
+            self.shares.count_skip(site, share);
             return;
         }
         let entry = self.cache.entry(key).or_insert(value);
@@ -407,6 +451,26 @@ mod tests {
     }
 
     #[test]
+    fn the_install_wide_share_is_the_environment_then_the_setting_then_a_fifth() {
+        let stored = serde_json::json!(30);
+        assert_eq!(effective_default_percent(Some(7), Some(&stored)), 7);
+        assert_eq!(effective_default_percent(None, Some(&stored)), 30);
+        assert_eq!(
+            effective_default_percent(None, Some(&serde_json::json!(" 40 "))),
+            40
+        );
+        assert_eq!(
+            effective_default_percent(None, Some(&serde_json::json!(0))),
+            DEFAULT_SHARE_PERCENT
+        );
+        assert_eq!(
+            effective_default_percent(None, Some(&serde_json::json!("ten"))),
+            DEFAULT_SHARE_PERCENT
+        );
+        assert_eq!(effective_default_percent(None, None), DEFAULT_SHARE_PERCENT);
+    }
+
+    #[test]
     fn a_share_is_a_percentage_of_the_cap_between_one_entry_and_all() {
         assert_eq!(share_of(10_000, 20), 2_000);
         assert_eq!(share_of(10_000, 1), 100);
@@ -473,15 +537,15 @@ mod tests {
             assert!(shares.try_take(Some(site)));
         }
         assert!(!shares.try_take(Some(site)));
-        shares.count_skip(Some(site));
-        shares.count_skip(None);
+        shares.count_skip(Some(site), 2);
+        shares.count_skip(None, 10);
         assert_eq!(
             limit_events::installed().pending(site, LimitKind::AliasCache),
             before + 1
         );
         // An uncounted one counts nothing.
         let quiet = SiteShares::new(10);
-        quiet.count_skip(Some(site));
+        quiet.count_skip(Some(site), 2);
         assert_eq!(
             limit_events::installed().pending(site, LimitKind::AliasCache),
             before + 1

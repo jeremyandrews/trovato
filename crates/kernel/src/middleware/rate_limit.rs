@@ -863,18 +863,14 @@ impl RateLimiter {
                 retry_after: window.as_secs(),
                 limit,
             },
-            Ok(2) => {
-                debug!(site = %site.site, bucket = "site", "site budget exceeded");
-                Checked::Site {
-                    retry_after: site_window.as_secs(),
-                }
-            }
-            Ok(_) => {
-                debug!(site = %site.site, bucket = "site_writes", "site budget exceeded");
-                Checked::SiteWrites {
-                    retry_after: writes_window.as_secs(),
-                }
-            }
+            // No log line per refusal: the caller counts it as a limit event,
+            // whose warning is written once per site and kind a window.
+            Ok(2) => Checked::Site {
+                retry_after: site_window.as_secs(),
+            },
+            Ok(_) => Checked::SiteWrites {
+                retry_after: writes_window.as_secs(),
+            },
             Err(e) => {
                 warn!(error = %e, "rate limit check failed, allowing request");
                 Checked::Admitted

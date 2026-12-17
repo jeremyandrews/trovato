@@ -559,12 +559,6 @@ impl Metrics {
         self.rate_limit_rejections.inc();
     }
 
-    /// Record a limit event on a hosted network (BG66c): see
-    /// [`record_limit_event`], which this calls.
-    pub fn record_limit_event(&self, kind: LimitKind) {
-        record_limit_event(kind);
-    }
-
     /// Increment active connections.
     pub fn connection_start(&self) {
         self.active_connections.inc();
@@ -656,7 +650,7 @@ mod tests {
         };
         let series = "trovato_site_limit_events_total{kind=\"cache\",cache=\"alias\"}";
         let start = before(&metrics.encode(), series);
-        metrics.record_limit_event(LimitKind::AliasCache);
+        record_limit_event(LimitKind::AliasCache);
         let output = metrics.encode();
         assert!(before(&output, series) > start, "{output}");
         for kind in LimitKind::ALL {

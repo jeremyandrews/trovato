@@ -157,11 +157,23 @@ async fn account(app: &TestApp, tag: &str, admin: bool) -> (Uuid, String) {
         .expect("the account's id");
     let db = app.db.clone();
     let cleanup_name = name.clone();
+    let redis = app.state.redis().clone();
     defer_cleanup(move || async move {
         let _ = sqlx::query("DELETE FROM users WHERE LOWER(name) = LOWER($1)")
             .bind(cleanup_name)
             .execute(&db)
             .await;
+        // The per user counters its signed in requests made, every bucket.
+        if let Ok(mut conn) = redis.bounded_connection().await {
+            let keys: Vec<String> = redis::cmd("KEYS")
+                .arg(format!("rate:*:user:{id}"))
+                .query_async(&mut conn)
+                .await
+                .unwrap_or_default();
+            if !keys.is_empty() {
+                let _: Result<(), _> = conn.del(&keys).await;
+            }
+        }
     });
     (id, name)
 }
@@ -797,6 +809,73 @@ fn ten_thousand_refusals_write_one_warning_per_kind_per_window() {
     );
 }
 
+/// Requests refused by a site's budget through the middleware, with every
+/// level down to DEBUG captured, write the one warning for the site and the
+/// kind and no line of the kernel's per refusal.
+#[test]
+fn a_flood_of_budget_refusals_logs_no_line_per_refusal() {
+    common::scoped_subscribers_see_every_callsite();
+    run_test(async {
+        use tracing::instrument::WithSubscriber;
+        let app = host_app();
+        let (owner, _) = account(app, "lg_owner", false).await;
+        let (host, site, name) = seed_site(app, "bg66c-lg", owner).await;
+        let limits = SiteRateLimits {
+            requests: Some(2),
+            writes: None,
+            cache_share: None,
+        };
+        trovato_kernel::services::site_roles::set_rate_limits(&app.db, &name, limits)
+            .await
+            .expect("set the site's limits");
+        wait_until("the site's limits are live", || {
+            app.state.tenant_domains().rate_limits_of(site) == limits
+        })
+        .await;
+
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let ip = client_ip(app, "bg66c-lg");
+        let refused = async {
+            let mut refused = 0;
+            for _ in 0..40 {
+                if send(app, "GET", Some(&host), "/bg66c-nothing", &ip).await
+                    == StatusCode::TOO_MANY_REQUESTS
+                {
+                    refused += 1;
+                }
+            }
+            refused
+        }
+        .with_subscriber(subscriber)
+        .await;
+        assert_eq!(refused, 38, "every request past the budget of 2 is refused");
+
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let about_site: Vec<&str> = log
+            .lines()
+            .filter(|line| {
+                line.contains("budget exceeded")
+                    || (line.contains("trovato_kernel::") && line.contains(&site.to_string()))
+            })
+            .collect();
+        assert_eq!(
+            about_site.len(),
+            1,
+            "one line for 38 refusals: {about_site:?}"
+        );
+        assert!(
+            about_site[0].contains("WARN") && about_site[0].contains("kind=requests"),
+            "{about_site:?}"
+        );
+    });
+}
+
 // =============================================================================
 // (e) and (f) The report, on the network host and from the CLI
 // =============================================================================
@@ -804,6 +883,9 @@ fn ten_thousand_refusals_write_one_warning_per_kind_per_window() {
 /// The sites the report tests seed: their machine names, in the order the
 /// report must list them.
 struct Seeded {
+    /// The hour (Unix seconds over 3,600) the events were seeded in, as the
+    /// hour in progress.
+    hour: i64,
     busy: String,
     always: String,
     quiet: String,
@@ -819,12 +901,6 @@ struct Seeded {
 /// - quiet: two per IP refusals, two hours ago;
 /// - old: nine alias skips three days ago, nothing since.
 async fn seed_report(app: &TestApp, tag: &str) -> Seeded {
-    // The hour in progress is the report's last hour: seed and read in the
-    // same one, starting again after the turn when it is near.
-    let into_hour = now_secs() % 3600;
-    if into_hour > 3600 - 20 {
-        tokio::time::sleep(Duration::from_secs((3601 - into_hour) as u64)).await;
-    }
     let (owner, _) = account(app, &format!("{tag}_owner"), false).await;
     let (site_host, busy_id, busy) = seed_site(app, &format!("bg66c-{tag}-busy"), owner).await;
     let (_, always_id, always) = seed_site(app, &format!("bg66c-{tag}-always"), owner).await;
@@ -865,6 +941,7 @@ async fn seed_report(app: &TestApp, tag: &str) -> Seeded {
     }
     events.flush_at(redis, at).await.expect("flush");
     Seeded {
+        hour: now.div_euclid(3600),
         busy,
         always,
         quiet,
@@ -873,12 +950,40 @@ async fn seed_report(app: &TestApp, tag: &str) -> Seeded {
     }
 }
 
+/// `read`, run until one run starts and ends in the same hour: its output
+/// and that hour (Unix seconds over 3,600), which the report it read was
+/// built for.
+async fn read_in_one_hour<T, F>(read: impl Fn() -> F) -> (T, i64)
+where
+    F: std::future::Future<Output = T>,
+{
+    loop {
+        let hour = now_secs().div_euclid(3600);
+        let out = read().await;
+        if now_secs().div_euclid(3600) == hour {
+            return (out, hour);
+        }
+    }
+}
+
+/// What the report shows for `seeded` read in `hour`: the counts in the
+/// hour in progress are the seeded ones when the report was read in the
+/// seeding hour, none when the hour turned in between; every other count is
+/// the same either way.
+fn in_progress(seeded: &Seeded, hour: i64, n: u64) -> u64 {
+    assert!(
+        hour == seeded.hour || hour == seeded.hour + 1,
+        "read within an hour of seeding: {} then {hour}",
+        seeded.hour
+    );
+    if hour == seeded.hour { n } else { 0 }
+}
+
 /// The session cookies of `name` signed in on `host`.
 async fn login_as(app: &TestApp, host: &str, name: &str) -> String {
     app.put_account_on_host(name, host).await;
     app.state.lockout().clear_all(name).await.ok();
-    let ip = common::test_ip_for(name);
-    app.state.rate_limiter().reset("login", &ip).await.ok();
+    let ip = client_ip(app, name);
     let response = app
         .request(
             Request::post("/user/login/json")
@@ -895,12 +1000,20 @@ async fn login_as(app: &TestApp, host: &str, name: &str) -> String {
     extract_cookies(&response)
 }
 
-/// GET `path` on `host` with `cookies`: status and body.
-async fn get(app: &TestApp, host: &str, cookies: &str, path: &str) -> (StatusCode, String) {
+/// GET `path` on `host` from `ip` (one of [`client_ip`]'s, whose counters
+/// are removed) with `cookies`: status and body.
+async fn get(
+    app: &TestApp,
+    host: &str,
+    ip: &str,
+    cookies: &str,
+    path: &str,
+) -> (StatusCode, String) {
     let response = app
         .request_with_cookies(
             Request::get(path)
                 .header(header::HOST, host)
+                .header("x-forwarded-for", ip)
                 .header("accept", "text/html")
                 .body(Body::empty())
                 .unwrap(),
@@ -938,7 +1051,10 @@ fn the_report_page_lists_triggering_sites_for_the_network_administrator() {
         let seeded = seed_report(app, "pg").await;
         let (_, admin) = account(app, "net_admin", true).await;
         let cookies = login_as(app, NETWORK_HOST, &admin).await;
-        let (status, html) = get(app, NETWORK_HOST, &cookies, "/admin/network/limits").await;
+        let ip = client_ip(app, "bg66c-pg-read");
+        let ((status, html), hour) =
+            read_in_one_hour(|| get(app, NETWORK_HOST, &ip, &cookies, "/admin/network/limits"))
+                .await;
         assert_eq!(status, StatusCode::OK, "{html}");
 
         let at = |site: &str| {
@@ -954,7 +1070,10 @@ fn the_report_page_lists_triggering_sites_for_the_network_administrator() {
 
         let busy = row_of(&html, &seeded.busy);
         assert!(
-            busy.contains("data-kind=\"requests\" data-counts=\"50/50/50\""),
+            busy.contains(&format!(
+                "data-kind=\"requests\" data-counts=\"{}/50/50\"",
+                in_progress(&seeded, hour, 50)
+            )),
             "{busy}"
         );
         assert!(busy.contains("60000") && busy.contains("10%"), "{busy}");
@@ -967,7 +1086,10 @@ fn the_report_page_lists_triggering_sites_for_the_network_administrator() {
 
         let always = row_of(&html, &seeded.always);
         assert!(
-            always.contains("data-kind=\"requests\" data-counts=\"1/21/21\""),
+            always.contains(&format!(
+                "data-kind=\"requests\" data-counts=\"{}/21/21\"",
+                in_progress(&seeded, hour, 1)
+            )),
             "{always}"
         );
         assert!(always.contains("Always triggering"), "{always}");
@@ -989,9 +1111,16 @@ fn the_report_page_lists_triggering_sites_for_the_network_administrator() {
         // A network account without `administer site` is refused.
         let (_, plain) = account(app, "net_plain", false).await;
         let plain_cookies = login_as(app, NETWORK_HOST, &plain).await;
-        let (status, _) = get(app, NETWORK_HOST, &plain_cookies, "/admin/network/limits").await;
+        let (status, _) = get(
+            app,
+            NETWORK_HOST,
+            &ip,
+            &plain_cookies,
+            "/admin/network/limits",
+        )
+        .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        let (status, _) = get(app, NETWORK_HOST, "", "/admin/network/limits").await;
+        let (status, _) = get(app, NETWORK_HOST, &ip, "", "/admin/network/limits").await;
         assert!(
             matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
             "anonymous got {status}"
@@ -1002,6 +1131,7 @@ fn the_report_page_lists_triggering_sites_for_the_network_administrator() {
         let (status, html) = get(
             app,
             &seeded.site_host,
+            &ip,
             &site_cookies,
             "/admin/network/limits",
         )
@@ -1017,7 +1147,8 @@ fn the_report_from_the_cli_prints_the_same_rows() {
     run_test(async {
         let app = host_app();
         let seeded = seed_report(app, "cli").await;
-        let (code, out) = trovato(&["site", "limits", "--report"]).await;
+        let ((code, out), hour) =
+            read_in_one_hour(|| trovato(&["site", "limits", "--report"])).await;
         assert_eq!(code, Some(0), "trovato site limits --report: {out}");
         let line_of = |site: &str| -> (usize, &str) {
             out.lines()
@@ -1033,7 +1164,13 @@ fn the_report_from_the_cli_prints_the_same_rows() {
             busy_at < always_at && always_at < quiet_at && quiet_at < old_at,
             "sorted by events in the last 24 hours: {out}"
         );
-        assert!(busy.contains("requests 50/50/50"), "{busy}");
+        assert!(
+            busy.contains(&format!(
+                "requests {}/50/50",
+                in_progress(&seeded, hour, 50)
+            )),
+            "{busy}"
+        );
         assert!(
             busy.contains("60000 (own)") && busy.contains("10% (own)"),
             "{busy}"
@@ -1042,7 +1179,10 @@ fn the_report_from_the_cli_prints_the_same_rows() {
             busy.contains(&format!("trovato site limits {}", seeded.busy)),
             "{busy}"
         );
-        assert!(always.contains("requests 1/21/21"), "{always}");
+        assert!(
+            always.contains(&format!("requests {}/21/21", in_progress(&seeded, hour, 1))),
+            "{always}"
+        );
         assert!(always.contains("always triggering"), "{always}");
         assert!(!busy.contains("always triggering"), "{busy}");
         assert!(quiet.contains("ip 0/2/2"), "{quiet}");
@@ -1051,7 +1191,8 @@ fn the_report_from_the_cli_prints_the_same_rows() {
         // The page lists the same sites in the same order.
         let (_, admin) = account(app, "cli_admin", true).await;
         let cookies = login_as(app, NETWORK_HOST, &admin).await;
-        let (status, html) = get(app, NETWORK_HOST, &cookies, "/admin/network/limits").await;
+        let ip = client_ip(app, "bg66c-cli-read");
+        let (status, html) = get(app, NETWORK_HOST, &ip, &cookies, "/admin/network/limits").await;
         assert_eq!(status, StatusCode::OK);
         let on_page: Vec<usize> = [&seeded.busy, &seeded.always, &seeded.quiet, &seeded.old]
             .iter()

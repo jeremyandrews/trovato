@@ -371,18 +371,12 @@ struct AppStateInner {
 /// (`middleware::tenant::TenantDirectory::spawn_refresh`).
 const TENANT_DOMAIN_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Read every stored `rate_limit.*` override (the bucket defaults,
-/// `rate_limit.<bucket>`, and the per-role counts, `rate_limit.<bucket>.<role>`)
-/// for the default tenant, as `(key, value)` pairs.
-///
-/// A read failure is not fatal: the caller keeps the compiled defaults, because
-/// refusing to boot over an unreadable *optional* setting would turn a tuning
-/// knob into a liveness dependency.
 /// The rate limits as a server enforces them: each bucket's default, then
 /// `TROVATO_RATE_LIMIT_<BUCKET>` or the `rate_limit.<bucket>` setting,
 /// environment first, and the per-role counts the same way. What
 /// [`AppState`] reads once at start, and `trovato site limits --report`
-/// shows as the install wide budgets.
+/// shows as the install wide budgets. A stored setting that cannot be read
+/// leaves the compiled default (see [`load_rate_limit_overrides`]).
 pub async fn rate_limit_config_from(db: &PgPool) -> RateLimitConfig {
     let mut rate_limit_config = RateLimitConfig::default();
     let stored_limits = load_rate_limit_overrides(db).await;
@@ -399,6 +393,13 @@ pub async fn rate_limit_config_from(db: &PgPool) -> RateLimitConfig {
     rate_limit_config
 }
 
+/// Read every stored `rate_limit.*` override (the bucket defaults,
+/// `rate_limit.<bucket>`, and the per-role counts, `rate_limit.<bucket>.<role>`)
+/// for the default tenant, as `(key, value)` pairs.
+///
+/// A read failure is not fatal: the caller keeps the compiled defaults, because
+/// refusing to boot over an unreadable *optional* setting would turn a tuning
+/// knob into a liveness dependency.
 async fn load_rate_limit_overrides(db: &PgPool) -> Vec<(String, String)> {
     // One query for every key under the prefix: the bucket defaults and the
     // per-role counts alike. The role half of a key is open-ended, so there is

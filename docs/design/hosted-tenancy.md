@@ -998,8 +998,8 @@ office behind one NAT) share its allowance on every host, as before.
 
 **A share of each cache per site.** The redirect cache and the exact alias
 cache are keyed by site and path and capped at 10,000 entries for the whole
-install. Each site now holds at most a fifth of the cap; a site at its share
-caches nothing more until its own entries expire (the redirect cache sweeps
+install. Each site now holds at most its share of the cap, a fifth by
+default; a site at its share caches nothing more until its own entries expire (the redirect cache sweeps
 expired entries at most once a second for a site at its share), so a flood of
 distinct paths costs the flooding site its own cache misses and nobody else
 anything. It takes five sites flooding at once to fill the cap at the
@@ -1017,8 +1017,10 @@ site test below: with no share the quiet site's hit rate fell from 0.80 to
 0.46 beside the flood; with the share it stays at 0.80.
 
 What a share bounds is one flooding site, not the cap itself: a flood takes
-at most a fifth, so the other sites keep at least four fifths whatever one
-site does. The cap is still one cap. When the other sites' own working sets
+at most a fifth at the default share, so the other sites keep at least four
+fifths whatever one site does. A share is a bound, not a reservation: a site
+given a larger share (up to the whole cap, `--cache-share 100`) can take that
+much, and the other sites then have that much less room. The cap is still one cap. When the other sites' own working sets
 already hold more than four fifths of it (many sites, each well below its
 share), a flood's fifth takes places they would otherwise have used: the
 redirect cache then caches no new path for anyone until entries expire
@@ -1055,20 +1057,28 @@ the site's request budget, a write by its write budget, a request refused by
 the per IP bucket on the site's host (the network's own on the network
 host), and an insert the redirect or the alias cache skipped at the site's
 share. On the request path an event is one atomic add to an in-process slot
-(made on the site's first event) and one to the install wide Prometheus
+(made on the site's first event of the hour) and one to the install wide Prometheus
 counter `trovato_site_limit_events_total{kind, cache}`, which carries no site
 label so its series stay five whatever the number of sites. No SQL, no Redis
 round trip, no log line per event: a log line per refusal would turn a flood
-of requests into a flood of log writes on the same servers. The first event of
-a kind for a site in a 15 minute window writes one `warn` line naming the
-site, the kind and its limit, so a flood of 10,000 refusals writes one line
-per site and kind. Once a minute each server moves its counts into Redis in
-one pipeline: `HINCRBY limit_events:<hour> <site>:<kind> <n>`, one hash per
-hour, nine days to live. Every server adds into the same hash, so the counts
-add up across servers and survive a restart; a failed flush keeps them for
-the next. A slot is forgotten once it is empty and its warning window has
-passed, so a site with no events holds no memory. A single site counts
-nothing.
+of requests into a flood of log writes on the same servers. An event of a kind
+for a site writes one `warn` line naming the site, the kind and its limit
+when that site wrote none for the kind in the 15 minutes before, so a flood
+of 10,000 refusals writes one line per site and kind every 15 minutes. Once a
+minute each server moves its counts into Redis in one pipeline: `HINCRBY
+limit_events:<hour> <site>:<kind> <n>`, one hash per hour, each count in the
+hour it happened in (the slots are kept per hour, so a flush just after the
+hour turns, or after Redis was away for hours, puts nothing in the wrong
+hour), and each hash expiring nine days after its hour began. Every server
+adds into the same hash, so the counts add up across servers and survive a
+restart; a failed flush keeps them for the next. Delivery is at least once: a
+flush whose reply is lost after Redis applied it is written again by the
+next, so such a minute counts twice. Chosen over losing the counts on every
+Redis timeout, or a batch id checked in Redis on every flush; the report is
+for finding the sites that keep meeting a limit, which a rare doubled minute
+does not change. A slot is forgotten once it is empty and its site's last
+warning for the kind is 15 minutes old, so a site with no events holds no
+memory. A single site counts nothing.
 
 The report (`services/limit_report.rs`, `/admin/network/limits` and `trovato
 site limits --report`) reads the last 168 hourly hashes in one pipeline and

@@ -112,7 +112,7 @@ struct Directory {
     rate_limits: HashMap<uuid::Uuid, crate::middleware::SiteRateLimits>,
     /// Every routed site's name and machine name, by id: for the limit
     /// report and the limit warning, never read per request.
-    sites: HashMap<uuid::Uuid, TenantContext>,
+    sites: Arc<HashMap<uuid::Uuid, TenantContext>>,
     /// The install wide cache share this snapshot was built with.
     default_share: u8,
 }
@@ -290,46 +290,15 @@ impl TenantDirectory {
         let stored_share =
             crate::models::SiteConfig::get(pool, crate::cache::site_share::SHARE_CONFIG_KEY)
                 .await?;
-        let default_share = match *self.env_share.read() {
-            Some(share) => share,
-            None => match stored_share {
-                None => crate::cache::site_share::DEFAULT_SHARE_PERCENT,
-                Some(value) => {
-                    let raw = match &value {
-                        serde_json::Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    crate::cache::site_share::parse_percent(&raw).unwrap_or_else(|| {
-                        tracing::warn!(
-                            key = crate::cache::site_share::SHARE_CONFIG_KEY,
-                            value = %raw,
-                            "the install wide cache share is not a percentage from 1 to 100; \
-                             keeping the default"
-                        );
-                        crate::cache::site_share::DEFAULT_SHARE_PERCENT
-                    })
-                }
-            },
-        };
+        let default_share = crate::cache::site_share::effective_default_percent(
+            *self.env_share.read(),
+            stored_share.as_ref(),
+        );
         let mut sites: HashMap<uuid::Uuid, TenantContext> = HashMap::new();
         for context in map.values() {
             sites.entry(context.id).or_insert_with(|| context.clone());
         }
-        // The serving caches' shares and the limit warning's names follow
-        // this snapshot (BG66c).
-        crate::cache::site_share::installed().publish(crate::cache::site_share::SharePolicy::new(
-            default_share,
-            rate_limits
-                .iter()
-                .filter_map(|(site, limits)| limits.cache_share.map(|share| (*site, share)))
-                .collect(),
-        ));
-        crate::services::limit_events::installed().set_names(
-            sites
-                .iter()
-                .map(|(id, context)| (*id, Arc::clone(&context.machine_name)))
-                .collect(),
-        );
+        let sites = Arc::new(sites);
         // The disabled sites and their members: few sites, read only on a
         // reload, never per request.
         let disabled_rows = sqlx::query_as::<_, (uuid::Uuid, Option<uuid::Uuid>)>(
@@ -346,19 +315,38 @@ impl TenantDirectory {
                 site.members.insert(member);
             }
         }
+        // Published from this snapshot, after every statement of the
+        // reload has succeeded: a failed reload changes nothing.
+        let policy = crate::cache::site_share::SharePolicy::new(
+            default_share,
+            rate_limits
+                .iter()
+                .filter_map(|(site, limits)| limits.cache_share.map(|share| (*site, share)))
+                .collect(),
+        );
+        let names = Arc::clone(&sites);
         // The old snapshot is taken out under the write lock and dropped after
         // it is released, so readers never wait on freeing every old entry.
-        let old = std::mem::replace(
-            &mut *self.map.write(),
-            Arc::new(Directory {
-                hosts: map,
-                addresses,
-                disabled,
-                rate_limits,
-                sites,
-                default_share,
-            }),
-        );
+        // The serving caches' shares and the limit warning's names (BG66c)
+        // are published under the same lock, so two reloads at once cannot
+        // leave the directory from one and the shares from the other.
+        let old = {
+            let mut current = self.map.write();
+            let old = std::mem::replace(
+                &mut *current,
+                Arc::new(Directory {
+                    hosts: map,
+                    addresses,
+                    disabled,
+                    rate_limits,
+                    sites,
+                    default_share,
+                }),
+            );
+            crate::cache::site_share::installed().publish(policy);
+            crate::services::limit_events::installed().set_names(names);
+            old
+        };
         drop(old);
         Ok(())
     }

@@ -197,8 +197,11 @@ impl RedirectCache {
         Ok(redirect)
     }
 
-    /// Store `redirect` at `key` when the key's site has room in its share
-    /// (a key already there, expired, keeps its place). A site at its share
+    /// Store `redirect` at `key` when the key's site has room in its share.
+    /// A key already there, expired, keeps its place, unless its site holds
+    /// more than its share (the share was lowered): then the expired entry
+    /// leaves instead, so a site over a lowered share comes down to it as
+    /// its entries expire, whichever paths it asks for. A site at its share
     /// first gets its expired entries swept, at most once a second; if it is
     /// still at its share, nothing is stored and its next request for the
     /// path asks the database again.
@@ -207,19 +210,31 @@ impl RedirectCache {
             redirect,
             expires_at: now + CACHE_TTL_SECS,
         };
+        let site = key.0;
         if let Some(mut held) = self.entries.get_mut(&key) {
-            *held = entry;
+            let Some(share) = self.shares.over_share(site) else {
+                *held = entry;
+                return;
+            };
+            drop(held);
+            if self
+                .entries
+                .remove_if(&key, |_, held| held.expires_at <= now)
+                .is_some()
+            {
+                self.shares.release(site);
+            }
+            self.shares.count_skip(site, share);
             return;
         }
-        let site = key.0;
-        if !self.shares.try_take(site) {
+        if let Err(share) = self.shares.take(site) {
             if !self.claim_sweep(now) {
-                self.shares.count_skip(site);
+                self.shares.count_skip(site, share);
                 return;
             }
             self.evict_expired(now);
-            if !self.shares.try_take(site) {
-                self.shares.count_skip(site);
+            if let Err(share) = self.shares.take(site) {
+                self.shares.count_skip(site, share);
                 return;
             }
         }
@@ -814,6 +829,33 @@ mod tests {
     /// The entries `site` holds in `cache`, counted from the map itself.
     fn stored_for(cache: &RedirectCache, site: Option<Uuid>) -> usize {
         cache.entries.iter().filter(|e| e.key().0 == site).count()
+    }
+
+    #[test]
+    fn a_site_over_a_lowered_share_comes_down_as_its_entries_expire() {
+        use crate::cache::site_share::{SharePolicy, ShareSettings, share_of};
+        use std::collections::HashMap;
+        let settings = std::sync::Arc::new(ShareSettings::default());
+        let cache = RedirectCache::with_settings(std::sync::Arc::clone(&settings));
+        let site = Uuid::now_v7();
+        let full = share_of(MAX_CACHE_ENTRIES as u64, 10) as usize;
+        settings.publish(SharePolicy::new(20, HashMap::from([(site, 10)])));
+        let now = 1_000_000;
+        for n in 0..full {
+            cache.store((Some(site), format!("/p{n}"), String::new()), None, now);
+        }
+        assert_eq!(cache.held(Some(site)), full as u64);
+
+        settings.publish(SharePolicy::new(20, HashMap::from([(site, 5)])));
+        let lowered = share_of(MAX_CACHE_ENTRIES as u64, 5);
+        // Every entry has expired and the site asks for each old path again,
+        // with the cache far from full: none is renewed past the new share.
+        let later = now + CACHE_TTL_SECS + 1;
+        for n in 0..full {
+            cache.store((Some(site), format!("/p{n}"), String::new()), None, later);
+        }
+        assert_eq!(cache.held(Some(site)), lowered);
+        assert_eq!(stored_for(&cache, Some(site)), lowered as usize);
     }
 
     #[test]

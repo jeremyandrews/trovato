@@ -11,22 +11,31 @@
 //! A flood is exactly when these happen most, so counting must not add load:
 //!
 //! - **On the request path, one atomic add.** [`LimitEvents::record`] adds 1
-//!   to the site's in-process count for the kind (a `DashMap` slot, made on
-//!   the site's first event) and to the install wide Prometheus counter. No
-//!   SQL, no Redis, no log line.
-//! - **A warning, rate limited.** The first event of a kind for a site in a
-//!   15 minute window ([`WARN_WINDOW_SECS`]) writes one `warn` line naming
-//!   the site, the kind and its limit; the rest of the window only counts.
-//!   A flood of 10,000 refusals writes one line per site and kind.
+//!   to the site's in-process count for the kind in the hour in progress (a
+//!   `DashMap` slot, made on the first such event of the hour) and to the
+//!   install wide Prometheus counter. No SQL, no Redis, no log line.
+//! - **A warning, rate limited.** An event of a kind for a site writes one
+//!   `warn` line naming the site, the kind and its limit when that site
+//!   wrote none for the kind in the 15 minutes before it
+//!   ([`WARN_WINDOW_SECS`]); the rest only count. A flood of 10,000 refusals
+//!   writes one line per site and kind every 15 minutes.
 //! - **Flushed in batches.** Every [`FLUSH_PERIOD`] each server moves its
 //!   counts into Redis in one pipeline: `HINCRBY limit_events:<hour>
-//!   <site>:<kind> <n>` per count, the hour being Unix seconds over 3,600,
-//!   and an `EXPIRE` of [`BUCKET_TTL_SECS`] (nine days) on each hour's hash.
-//!   Every server adds into the same hash, so the counts add up across
-//!   servers and survive a restart; a failed flush puts the counts back for
-//!   the next one.
-//! - **Bounded memory.** A flush forgets a site's slot once it is empty and
-//!   its warning window has passed, so a site with no events holds nothing.
+//!   <site>:<kind> <n>` per count, the hour being the one the events
+//!   happened in (Unix seconds over 3,600), and an `EXPIREAT` nine days
+//!   ([`BUCKET_TTL_SECS`]) after that hour began on each hour's hash. Every
+//!   server adds into the same hash, so the counts add up across servers
+//!   and survive a restart; a failed flush puts the counts back, still
+//!   under their own hours, for the next one. Delivery is at least once: a
+//!   flush whose reply is lost after Redis applied it (a timeout) is written
+//!   again by the next, so such a minute can count twice. Losing counts on
+//!   every Redis hiccup was the alternative; the report is for finding the
+//!   sites that keep meeting a limit, which a rare double minute does not
+//!   change.
+//! - **Bounded memory.** A flush forgets a slot once it is empty and its
+//!   site's warning for the kind is over 15 minutes old, so a site with no
+//!   events holds nothing; counts a failing Redis kept are dropped once
+//!   their hour's bucket would have expired.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -37,6 +46,7 @@ use anyhow::Context;
 use dashmap::DashMap;
 use uuid::Uuid;
 
+use crate::models::tenant::TenantContext;
 use crate::redis_conn::BoundedRedis;
 
 /// How a site met a limit.
@@ -131,42 +141,60 @@ fn parse_field(field: &str) -> Option<(Uuid, LimitKind)> {
     Some((Uuid::parse_str(site).ok()?, LimitKind::parse(kind)?))
 }
 
-/// One site's count of one kind, and the window its last warning was in.
+/// The hour (Unix seconds over 3,600) holding `now`.
+fn hour_of(now: i64) -> i64 {
+    now.div_euclid(3600)
+}
+
+/// No warning written yet.
+const NEVER: i64 = i64::MIN;
+
+/// One site's count of one kind in one hour, and when the site's last
+/// warning for the kind was written.
 #[derive(Debug)]
 struct Slot {
     count: AtomicU64,
-    /// [`WARN_WINDOW_SECS`] windows since the epoch; `i64::MIN` before the
-    /// first warning.
+    /// Unix seconds of the last warning, [`NEVER`] before the first; a
+    /// new hour's slot starts from the previous hour's.
     warned: AtomicI64,
 }
 
 impl Slot {
-    fn new() -> Self {
+    fn new(warned: i64) -> Self {
         Self {
             count: AtomicU64::new(0),
-            warned: AtomicI64::new(i64::MIN),
+            warned: AtomicI64::new(warned),
         }
     }
 
-    /// Count one event in `window`: whether it is the window's first warning.
-    fn count(&self, window: i64) -> bool {
+    /// Whether a warning at `now` is due: none was written in the
+    /// [`WARN_WINDOW_SECS`] before it.
+    fn due(last: i64, now: i64) -> bool {
+        last == NEVER || now.saturating_sub(last) >= WARN_WINDOW_SECS
+    }
+
+    /// Count one event at `now`: whether it writes the warning.
+    fn count(&self, now: i64) -> bool {
         self.count.fetch_add(1, Ordering::Relaxed);
         let last = self.warned.load(Ordering::Relaxed);
-        last < window
+        Self::due(last, now)
             && self
                 .warned
-                .compare_exchange(last, window, Ordering::Relaxed, Ordering::Relaxed)
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
     }
 }
 
+/// A count taken out of the slots: site, kind, hour and how many.
+type Drained = (Uuid, LimitKind, i64, u64);
+
 /// One server's counts of limit events not flushed yet, by site and kind.
 #[derive(Debug, Default)]
 pub struct LimitEvents {
-    slots: DashMap<(Uuid, LimitKind), Slot>,
-    /// Each site's machine name, for the warning; published by the tenant
-    /// directory.
-    names: parking_lot::RwLock<Arc<HashMap<Uuid, Arc<str>>>>,
+    slots: DashMap<(Uuid, LimitKind, i64), Slot>,
+    /// The routed sites, for the warning's machine name: the tenant
+    /// directory's own map, shared rather than copied.
+    names: parking_lot::RwLock<Arc<HashMap<Uuid, TenantContext>>>,
     warnings: AtomicU64,
     /// Held across a flush's drain and write, and by [`Self::discard`], so a
     /// discard never lands between the two.
@@ -190,18 +218,30 @@ impl LimitEvents {
     /// [`Self::record`] at `now` (Unix seconds).
     pub fn record_at(&self, site: Uuid, kind: LimitKind, limit: u64, now: i64) -> bool {
         crate::metrics::record_limit_event(kind);
-        let window = now.div_euclid(WARN_WINDOW_SECS);
-        let first = match self.slots.get(&(site, kind)) {
-            Some(slot) => slot.count(window),
-            None => self
-                .slots
-                .entry((site, kind))
-                .or_insert_with(Slot::new)
-                .count(window),
+        let hour = hour_of(now);
+        let first = match self.slots.get(&(site, kind, hour)) {
+            Some(slot) => slot.count(now),
+            None => {
+                // The first event of the hour: the warning goes on from
+                // where the hour before left it. Read before the entry is
+                // taken, since both may live in one shard.
+                let warned = self
+                    .slots
+                    .get(&(site, kind, hour - 1))
+                    .map_or(NEVER, |slot| slot.warned.load(Ordering::Relaxed));
+                self.slots
+                    .entry((site, kind, hour))
+                    .or_insert_with(|| Slot::new(warned))
+                    .count(now)
+            }
         };
         if first {
             self.warnings.fetch_add(1, Ordering::Relaxed);
-            let name = self.names.read().get(&site).cloned();
+            let name = self
+                .names
+                .read()
+                .get(&site)
+                .map(|context| Arc::clone(&context.machine_name));
             tracing::warn!(
                 site = %site,
                 machine_name = name.as_deref().unwrap_or("-"),
@@ -213,20 +253,23 @@ impl LimitEvents {
         first
     }
 
-    /// Replace the machine names the warning names sites by.
-    pub fn set_names(&self, names: HashMap<Uuid, Arc<str>>) {
-        let old = std::mem::replace(&mut *self.names.write(), Arc::new(names));
+    /// Replace the sites the warning names by their machine names: the
+    /// tenant directory's map, shared.
+    pub fn set_names(&self, names: Arc<HashMap<Uuid, TenantContext>>) {
+        let old = std::mem::replace(&mut *self.names.write(), names);
         drop(old);
     }
 
-    /// `site`'s count of `kind` not flushed yet.
+    /// `site`'s count of `kind` not flushed yet, every hour's together.
     pub fn pending(&self, site: Uuid, kind: LimitKind) -> u64 {
         self.slots
-            .get(&(site, kind))
-            .map_or(0, |slot| slot.count.load(Ordering::Relaxed))
+            .iter()
+            .filter(|slot| slot.key().0 == site && slot.key().1 == kind)
+            .map(|slot| slot.count.load(Ordering::Relaxed))
+            .sum()
     }
 
-    /// How many site and kind slots this server holds.
+    /// How many site, kind and hour slots this server holds.
     pub fn tracked(&self) -> usize {
         self.slots.len()
     }
@@ -237,34 +280,38 @@ impl LimitEvents {
     }
 
     /// Take every count, leaving each slot at zero, and forget the slots
-    /// with nothing counted whose warning window is over at `now`.
-    fn drain(&self, now: i64) -> Vec<(Uuid, LimitKind, u64)> {
+    /// with nothing counted whose last warning is a whole window old at
+    /// `now`. Counts of an hour whose bucket would have expired by `now`
+    /// (kept through a long Redis outage) are dropped, not drained.
+    fn drain(&self, now: i64) -> Vec<Drained> {
+        let oldest = hour_of(now - BUCKET_TTL_SECS) + 1;
         let mut drained = Vec::new();
         for slot in self.slots.iter() {
+            let (site, kind, hour) = *slot.key();
             let n = slot.count.swap(0, Ordering::Relaxed);
-            if n > 0 {
-                drained.push((slot.key().0, slot.key().1, n));
+            if n > 0 && hour >= oldest {
+                drained.push((site, kind, hour, n));
             }
         }
-        let window = now.div_euclid(WARN_WINDOW_SECS);
         self.slots.retain(|_, slot| {
-            slot.count.load(Ordering::Relaxed) > 0 || slot.warned.load(Ordering::Relaxed) >= window
+            slot.count.load(Ordering::Relaxed) > 0
+                || !Slot::due(slot.warned.load(Ordering::Relaxed), now)
         });
         drained
     }
 
-    /// Put back counts a flush could not write.
-    fn restore(&self, drained: &[(Uuid, LimitKind, u64)]) {
-        for (site, kind, n) in drained {
+    /// Put back counts a flush could not write, each under its own hour.
+    fn restore(&self, drained: &[Drained]) {
+        for (site, kind, hour, n) in drained {
             self.slots
-                .entry((*site, *kind))
-                .or_insert_with(Slot::new)
+                .entry((*site, *kind, *hour))
+                .or_insert_with(|| Slot::new(NEVER))
                 .count
                 .fetch_add(*n, Ordering::Relaxed);
         }
     }
 
-    /// Move every count into the current hour's bucket in Redis: one
+    /// Move every count into the bucket of the hour it was counted in: one
     /// pipeline. The number of counts written.
     ///
     /// # Errors
@@ -275,7 +322,8 @@ impl LimitEvents {
         self.flush_at(redis, chrono::Utc::now().timestamp()).await
     }
 
-    /// [`Self::flush`] into the bucket of `now` (Unix seconds).
+    /// [`Self::flush`] at `now` (Unix seconds), which decides which slots a
+    /// quiet site gives up; each count still goes to its own hour.
     ///
     /// # Errors
     ///
@@ -286,12 +334,17 @@ impl LimitEvents {
         if drained.is_empty() {
             return Ok(0);
         }
-        let key = bucket_key(now.div_euclid(3600));
         let mut pipe = redis::pipe();
-        for (site, kind, n) in &drained {
-            pipe.hincr(&key, bucket_field(*site, *kind), *n).ignore();
+        let mut hours = std::collections::BTreeSet::new();
+        for (site, kind, hour, n) in &drained {
+            pipe.hincr(bucket_key(*hour), bucket_field(*site, *kind), *n)
+                .ignore();
+            hours.insert(*hour);
         }
-        pipe.expire(&key, BUCKET_TTL_SECS).ignore();
+        for hour in hours {
+            pipe.expire_at(bucket_key(hour), hour * 3600 + BUCKET_TTL_SECS)
+                .ignore();
+        }
         let written = async {
             let mut conn = redis.bounded_connection().await?;
             pipe.query_async::<()>(&mut conn).await
@@ -310,7 +363,7 @@ impl LimitEvents {
     /// progress has written: for a site being removed.
     pub async fn discard(&self, site: Uuid) {
         let _turn = self.flushing.lock().await;
-        self.slots.retain(|(slot_site, _), _| *slot_site != site);
+        self.slots.retain(|(slot_site, _, _), _| *slot_site != site);
     }
 }
 
@@ -442,13 +495,73 @@ mod tests {
     }
 
     #[test]
+    fn no_second_warning_within_fifteen_minutes_across_a_quarter_hour() {
+        let events = LimitEvents::new();
+        let site = Uuid::now_v7();
+        // 12:14:59 and 12:15:00, on either side of a quarter hour.
+        let quarter = 1_000 * WARN_WINDOW_SECS;
+        assert!(events.record_at(site, LimitKind::Requests, 5, quarter - 1));
+        assert!(!events.record_at(site, LimitKind::Requests, 5, quarter));
+        assert!(!events.record_at(site, LimitKind::Requests, 5, quarter + WARN_WINDOW_SECS - 2));
+        assert!(events.record_at(site, LimitKind::Requests, 5, quarter + WARN_WINDOW_SECS - 1));
+        assert_eq!(events.warnings_written(), 2);
+    }
+
+    #[test]
+    fn no_second_warning_within_fifteen_minutes_across_an_hour() {
+        let events = LimitEvents::new();
+        let site = Uuid::now_v7();
+        let hour = 500 * 3600;
+        assert!(events.record_at(site, LimitKind::Ip, 5, hour - 1));
+        assert!(!events.record_at(site, LimitKind::Ip, 5, hour));
+        assert_eq!(events.warnings_written(), 1);
+    }
+
+    #[test]
+    fn each_count_goes_to_the_hour_it_happened_in() {
+        let events = LimitEvents::new();
+        let site = Uuid::now_v7();
+        let hour = 400 * 3600;
+        events.record_at(site, LimitKind::Writes, 3, hour - 1);
+        events.record_at(site, LimitKind::Writes, 3, hour - 1);
+        events.record_at(site, LimitKind::Writes, 3, hour + 1);
+        // Drained after the hour turned, and again after a failed flush
+        // three hours later: each count keeps its own hour.
+        let mut drained = events.drain(hour + 2);
+        drained.sort_by_key(|d| d.2);
+        assert_eq!(
+            drained,
+            vec![
+                (site, LimitKind::Writes, hour_of(hour - 1), 2),
+                (site, LimitKind::Writes, hour_of(hour + 1), 1),
+            ]
+        );
+        events.restore(&drained);
+        let mut again = events.drain(hour + 3 * 3600);
+        again.sort_by_key(|d| d.2);
+        assert_eq!(again, drained);
+    }
+
+    #[test]
+    fn counts_older_than_their_bucket_are_dropped() {
+        let events = LimitEvents::new();
+        let site = Uuid::now_v7();
+        events.record_at(site, LimitKind::Writes, 3, 0);
+        assert!(events.drain(BUCKET_TTL_SECS + 3600).is_empty());
+        assert_eq!(events.tracked(), 0);
+    }
+
+    #[test]
     fn a_drain_takes_the_counts_and_forgets_quiet_sites_after_their_window() {
         let events = LimitEvents::new();
         let site = Uuid::now_v7();
         let start = 7 * WARN_WINDOW_SECS;
         events.record_at(site, LimitKind::Ip, 20, start);
         events.record_at(site, LimitKind::Ip, 20, start);
-        assert_eq!(events.drain(start), vec![(site, LimitKind::Ip, 2)]);
+        assert_eq!(
+            events.drain(start),
+            vec![(site, LimitKind::Ip, hour_of(start), 2)]
+        );
         assert_eq!(events.tracked(), 1, "kept while its warning window runs");
         assert!(
             !events.record_at(site, LimitKind::Ip, 20, start + 1),

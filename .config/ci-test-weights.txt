@@ -358,13 +358,8 @@ trovato-kernel::server_timing_test 5.2
 trovato-kernel::session_ended_security_test 4.0
 trovato-kernel::session_management_test 6.2
 trovato-kernel::site_cli_verbs_test 18.7
-# BG66c (PR #687): these two measured 10.6 and 13.4 s normalized. At those
-# weights the partition put permission_route_walk_test beside neighbours it
-# ran 103 to 153 s with (69 to 72 s elsewhere), and its shard went over budget
-# twice. 10.0 and 9.2 are the nearest weights whose partition keeps it with
-# the neighbours it ran at 72 s beside; both are within the drift gate.
-trovato-kernel::site_limit_events_test 10.0
-trovato-kernel::site_noisy_neighbour_test 9.2
+trovato-kernel::site_limit_events_test 10.6
+trovato-kernel::site_noisy_neighbour_test 13.4
 trovato-kernel::site_operations_test 6.6 0.7
 trovato-kernel::site_queries_test 7.1
 trovato-kernel::site_url_ip_test 4.8
