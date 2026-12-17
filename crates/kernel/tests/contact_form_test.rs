@@ -220,10 +220,21 @@ fn messages_for(sink: &SmtpSink, subject: &str) -> Vec<Envelope> {
         .collect()
 }
 
+/// Point the site's contact address at the sink, and start the plugin's mail
+/// bucket (`mail`, `plugin:trovato_contact`, 100 an hour, one for the whole
+/// network) empty. Called in a `site_mail` turn: the bucket counts every
+/// message both copies of this target send, and twenty gate runs of both send
+/// more than an hour's worth, so a turn that did not start it empty would be
+/// refused for the other copy's earlier messages.
 async fn set_site_contact(app: &TestApp) {
     SiteConfig::set_site_mail(&app.db, SITE_CONTACT)
         .await
         .expect("set the site contact address");
+    app.state
+        .rate_limiter()
+        .reset("mail", &format!("plugin:{PLUGIN}"))
+        .await
+        .expect("empty the plugin's mail bucket");
 }
 
 /// **All three surfaces, together.** An anonymous visitor loads the form, posts
