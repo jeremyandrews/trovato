@@ -2,11 +2,13 @@
 //!
 //! A publish keeps, in its record (`stage_publish.undo`), what Live held
 //! before it for every entry it wrote: one [`UndoEntry`] per entry of each
-//! review group, written by the group's kind ([`GroupKind::snapshot_before`])
+//! review group, written by the group's kind
+//! ([`GroupKind::snapshot_before`](super::groups::GroupKind::snapshot_before))
 //! in the publish's own transaction before its first write.
 //!
 //! An undo never writes Live itself. It builds a generated stage holding the
-//! inverse, each entry put back by its kind ([`GroupKind::restore`]): a
+//! inverse, each entry put back by its kind
+//! ([`GroupKind::restore`](super::groups::GroupKind::restore)): a
 //! pending revision carrying the replaced revision's values for an item the
 //! publish changed, a deletion record for an item, alias or menu link the
 //! publish created, and the rows a publish deleted with their original ids.
