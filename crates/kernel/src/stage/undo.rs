@@ -947,10 +947,11 @@ impl super::StageService {
                 Some(publish_id),
             )
             .await?;
-        if outcome.publish_id.is_some() && !self.has_changes(stage_id).await? {
-            if let Err(e) = self.delete_stage(stage_id).await {
-                tracing::warn!(error = %e, stage_id = %stage_id, "the undo's stage was kept");
-            }
+        if outcome.publish_id.is_some()
+            && !self.has_changes(stage_id).await?
+            && let Err(e) = self.delete_stage(stage_id).await
+        {
+            tracing::warn!(error = %e, stage_id = %stage_id, "the undo's stage was kept");
         }
         Ok(outcome)
     }
