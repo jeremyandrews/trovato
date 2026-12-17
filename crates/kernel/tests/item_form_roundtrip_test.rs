@@ -218,6 +218,8 @@ fn the_json_api_path_is_unchanged() {
             )
             .await;
         let csrf = input_value(&body_string(page).await, "_token").unwrap();
+        // A title of its own: the other copy of this test posts one too.
+        let title = common::owned_name("Posted as JSON");
 
         let response = app
             .request_with_cookies(
@@ -228,7 +230,7 @@ fn the_json_api_path_is_unchanged() {
                     .header("X-CSRF-Token", &csrf)
                     .body(Body::from(
                         json!({
-                            "title": "Posted as JSON",
+                            "title": title,
                             "status": 1,
                             "fields": {"field_headline": {"value": "wrapped"}}
                         })
@@ -242,12 +244,12 @@ fn the_json_api_path_is_unchanged() {
 
         // A JSON client's `{"value": …}` wrapper still renders back — the form
         // reads both shapes rather than picking a winner and stranding data.
-        let id: Uuid =
-            sqlx::query_scalar("SELECT id FROM item WHERE type = $1 AND title = 'Posted as JSON'")
-                .bind(TYPE)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE type = $1 AND title = $2")
+            .bind(TYPE)
+            .bind(&title)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
         let edit = app
             .request_with_cookies(
                 Request::builder()
@@ -676,13 +678,14 @@ fn a_json_create_asking_to_publish_is_refused_without_the_permission() {
 
         let (_, html) = get_page(app, &format!("/item/add/{TYPE}"), &cookies).await;
         let csrf = input_value(&html, "_token").expect("csrf token");
+        let title = common::owned_name("Published by API");
 
         let (status, body) = post_json(
             app,
             &format!("/item/add/{TYPE}"),
             &cookies,
             &csrf,
-            json!({"title": "Published by API", "status": 1}),
+            json!({"title": title, "status": 1}),
         )
         .await;
         assert_eq!(
@@ -691,13 +694,13 @@ fn a_json_create_asking_to_publish_is_refused_without_the_permission() {
             "`status: 1` without `{PUBLISH}` must be 403, got {status}: {body}"
         );
 
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM item WHERE type = $1 AND title = 'Published by API')",
-        )
-        .bind(TYPE)
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item WHERE type = $1 AND title = $2)")
+                .bind(TYPE)
+                .bind(&title)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
         assert!(!exists, "the refused create must not have landed");
     });
 }
