@@ -204,8 +204,12 @@ fn a_bearer_request_mints_nothing_and_gets_an_empty_token() {
     common::run_test(async {
         let app = app();
         let name = common::username("lazycsrf");
-        app.create_test_user(&name, "correct-horse-battery-staple", "lazy@test.local")
-            .await;
+        app.create_test_user(
+            &name,
+            "correct-horse-battery-staple",
+            &format!("{name}@test.local"),
+        )
+        .await;
         let user = common::user_id_of(app, &name).await;
         common::defer_cleanup(move || async move {
             let app = APP.get().expect("app was built");
@@ -247,7 +251,11 @@ fn a_signed_in_user_posts_a_form_page_end_to_end() {
         let app = app();
         let name = common::username("lazycsrf");
         let cookies = app
-            .create_and_login_user(&name, "correct-horse-battery-staple", "lazy2@test.local")
+            .create_and_login_user(
+                &name,
+                "correct-horse-battery-staple",
+                &format!("{name}@test.local"),
+            )
             .await;
         let user = common::user_id_of(app, &name).await;
         common::defer_cleanup(move || async move {
