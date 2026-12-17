@@ -14,7 +14,8 @@
 --      accounts (the default tenant) are assigned: a site's account cannot
 --      hold a network role (`user_roles_network_account`), and on a site host
 --      the flag never granted what a role now would.
---   4. `users.is_admin` is dropped.
+--   4. `users.is_admin` is dropped, and `seed_principals`, which wrote it,
+--      is replaced by the same function without it.
 --
 -- Named `incompatible`: the previous release reads the dropped column on every
 -- account load, so it cannot serve on this schema. A rollback across it fails
@@ -89,4 +90,53 @@ BEGIN
         ALTER TABLE users DROP COLUMN is_admin;
     END IF;
 END
+$$;
+
+-- `seed_principals` (20261231003201) wrote the dropped column; the same
+-- function without it, so a new tenant still gets its service accounts.
+CREATE OR REPLACE FUNCTION seed_principals(tenant UUID) RETURNS VOID
+LANGUAGE plpgsql AS $$
+DECLARE
+    net CONSTANT UUID := '0193a5a0-0001-7000-8000-000000000001';
+    sys_id UUID;
+    site_role UUID;
+    kind TEXT;
+    wanted TEXT;
+    taken TEXT;
+    n INT;
+BEGIN
+    FOREACH kind IN ARRAY ARRAY['system', 'deleted'] LOOP
+        IF NOT EXISTS (SELECT 1 FROM users WHERE tenant_id = tenant AND service_kind = kind) THEN
+            wanted := CASE kind WHEN 'system' THEN 'system' ELSE 'deleted user' END;
+            -- A name a person already has stays theirs: the first free one of
+            -- `wanted (service)`, `wanted (service 2)`, and so on.
+            taken := wanted;
+            n := 1;
+            WHILE EXISTS (SELECT 1 FROM users WHERE tenant_id = tenant AND LOWER(name) = LOWER(taken)) LOOP
+                taken := wanted || ' (service' || CASE WHEN n = 1 THEN '' ELSE ' ' || n::text END || ')';
+                n := n + 1;
+            END LOOP;
+            INSERT INTO users (id, name, pass, mail, status, tenant_id, service_kind)
+            VALUES (gen_random_uuid(), taken, '', '', 0, tenant, kind);
+        END IF;
+    END LOOP;
+
+    SELECT id INTO sys_id FROM users WHERE tenant_id = tenant AND service_kind = 'system';
+    IF tenant = net THEN
+        INSERT INTO user_roles (user_id, role_id)
+        SELECT sys_id, r.id FROM roles r WHERE r.name = 'system' AND r.tenant_id IS NULL
+        ON CONFLICT DO NOTHING;
+    ELSE
+        INSERT INTO roles (id, name, tenant_id, local_name)
+        VALUES (gen_random_uuid(), 'system@' || tenant::text, tenant, 'system')
+        ON CONFLICT (name) DO NOTHING;
+        SELECT id INTO site_role FROM roles WHERE tenant_id = tenant AND local_name = 'system';
+        INSERT INTO role_permissions (role_id, permission)
+        SELECT site_role, rp.permission
+        FROM role_permissions rp JOIN roles n ON n.id = rp.role_id
+        WHERE n.name = 'system' AND n.tenant_id IS NULL
+          AND site_implicit_role_may_hold(rp.permission)
+        ON CONFLICT DO NOTHING;
+    END IF;
+END;
 $$;
