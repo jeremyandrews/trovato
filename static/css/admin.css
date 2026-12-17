@@ -2232,6 +2232,14 @@
         block-size: 1.5rem;
     }
 
+    .scheme-pick {
+        display: inline-flex;
+        align-items: center;
+        gap: var(--space-2);
+        min-block-size: var(--target-primary);
+        margin-inline-end: var(--space-4);
+    }
+
     .accent-compare__row {
         display: flex;
         flex-wrap: wrap;
@@ -2420,6 +2428,11 @@
         .local-tasks__link[aria-current="page"]:focus-visible {
             outline: 3px solid Highlight;
             outline-offset: var(--focus-offset);
+        }
+
+        /* The section toggles are buttons, which keep an edge with the fills gone. */
+        .admin-nav__toggle {
+            border: 1px solid ButtonText;
         }
 
         .icon-chip {

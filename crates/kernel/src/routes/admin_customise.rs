@@ -509,9 +509,8 @@ async fn customise_submit(
             scheme: posted.get("scheme").map(str::to_string),
         },
     };
-    if let Err(refusal) = require_csrf(&session, &field("_token")).await {
-        return refusal;
-    }
+    // `admin_form::check` verifies the CSRF token, which is single use: a
+    // check here first would leave it spent.
     let form_id = if form.op == "reset" {
         RESET_FORM_ID
     } else {

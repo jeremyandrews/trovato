@@ -385,6 +385,7 @@ trovato-kernel::term_autocomplete_test 4.6
 trovato-kernel::text_format_config_test 4.3
 trovato-kernel::text_formats_test 4.6
 trovato-kernel::theme_choice_test 32.7 0.2
+trovato-kernel::theme_gallery_test 14
 trovato-kernel::theme_sheet_test 23.9 0.3
 trovato-kernel::theme_test 0.0
 trovato-kernel::tile_audience_test 4.6
