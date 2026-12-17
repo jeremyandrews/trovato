@@ -286,12 +286,18 @@ async fn list_users(
     let ids: Vec<uuid::Uuid> = users.iter().map(|u| u.id).collect();
     let mut user_roles: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
+    // The anonymous and authenticated roles are everyone's and not shown:
+    // only the labels of `roles`, which leaves those two out by id, are kept
+    // (a label names one role), so renaming either still hides it.
+    let shown: std::collections::HashSet<&str> = roles.iter().map(|r| r.name.as_str()).collect();
     if !ids.is_empty() {
         for (id, name) in crate::models::Role::names_for_users(state.db(), &ids)
             .await
             .unwrap_or_default()
         {
-            user_roles.entry(id.to_string()).or_default().push(name);
+            if shown.contains(name.as_str()) {
+                user_roles.entry(id.to_string()).or_default().push(name);
+            }
         }
     }
 

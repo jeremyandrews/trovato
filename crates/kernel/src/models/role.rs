@@ -784,17 +784,15 @@ impl Role {
     }
 
     /// The labels of the roles each of `user_ids` holds, `(user_id, label)` by
-    /// label, the two built in roles left out: one query for a page of the
-    /// people list.
+    /// label: one query for a page of the people list. A label is unique among
+    /// roles (`roles.name`), so a caller tells a role by it.
     pub async fn names_for_users(pool: &PgPool, user_ids: &[Uuid]) -> Result<Vec<(Uuid, String)>> {
         sqlx::query_as::<_, (Uuid, String)>(
             "SELECT ur.user_id, r.name FROM user_roles ur \
              JOIN roles r ON r.id = ur.role_id \
-             WHERE ur.user_id = ANY($1) AND r.id NOT IN ($2, $3) ORDER BY r.name",
+             WHERE ur.user_id = ANY($1) ORDER BY r.name",
         )
         .bind(user_ids)
-        .bind(well_known::ANONYMOUS_ROLE_ID)
-        .bind(well_known::AUTHENTICATED_ROLE_ID)
         .fetch_all(pool)
         .await
         .context("failed to list the roles of a page of users")
