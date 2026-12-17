@@ -157,6 +157,8 @@ fn the_kernel_registers_every_operation() {
         "stage_list",
         "stage_publish",
         "stage_review",
+        "undo_stage_publish",
+        "undo_stage_publish_review",
     ];
     expected.sort();
     assert_eq!(names, expected);

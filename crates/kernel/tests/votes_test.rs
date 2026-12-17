@@ -854,7 +854,7 @@ fn the_example_gathers_compile_to_one_join_per_target() {
         "SELECT \"item\".* FROM \"item\" INNER JOIN \"vote_aggregate\" AS \"r\" ON \"item\".\"id\" = \"r\".\"target_id\" \
          AND \"r\".\"kind\" = 'rating' AND \"r\".\"target_type\" = 'item' \
          WHERE \"item\".\"status\" = '1' AND \"r\".\"count\" >= 3 \
-         AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' AND \"item\".\"type\" = 'article' \
+         AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) AND \"item\".\"type\" = 'article' \
          ORDER BY \"r\".\"bayesian\" DESC, \"item\".\"id\" DESC LIMIT 11 OFFSET 0"
     );
     let most = GatherQueryBuilder::new(
@@ -871,7 +871,7 @@ fn the_example_gathers_compile_to_one_join_per_target() {
         "SELECT \"item\".* FROM \"item\" INNER JOIN \"vote_aggregate\" AS \"r\" ON \"item\".\"id\" = \"r\".\"target_id\" \
          AND \"r\".\"kind\" = 'reactions' AND \"r\".\"target_type\" = 'item' \
          WHERE \"item\".\"status\" = '1' \
-         AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' AND \"item\".\"type\" = 'article' \
+         AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) AND \"item\".\"type\" = 'article' \
          ORDER BY \"r\".\"count\" DESC, \"item\".\"id\" DESC LIMIT 11 OFFSET 0"
     );
 }

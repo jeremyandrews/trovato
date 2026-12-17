@@ -1,0 +1,134 @@
+//! Item kinds: what an item is, content or one of the things stored beside it.
+//!
+//! Content, comments, category tags, form submissions and user profiles are
+//! all items in the one `item` table. A type has a kind (`item_type.kind`, the
+//! name of a row of the `item_kind` registry table); the database copies the
+//! row's code onto each item row (`item.kind`), so a listing filters without
+//! joining `item_type`. A listing shows content only unless it asks for
+//! another kind.
+//!
+//! The kinds are rows, not code: registering one is an `INSERT` into
+//! `item_kind`. Only content, the default every listing shows, is known here,
+//! as the literal `kind = 0` of [`listable_predicate`].
+//!
+//! The predicates are literal SQL text, never a bound parameter, so a generic
+//! plan can still prove a partial index on `kind`. An explicit list of kinds
+//! names rows of the registry, and only names of the shape [`is_kind_name`]
+//! accepts reach the SQL text.
+
+use anyhow::Result;
+use sqlx::PgPool;
+
+/// The name of the content kind, the default of every type and gather.
+pub const CONTENT_KIND: &str = "content";
+
+/// The code of the content kind, which every listing shows by default.
+pub const CONTENT_CODE: i16 = 0;
+
+/// The constraint name the kind triggers raise a refused change under, so a
+/// caller can tell it from any other check violation.
+pub const KIND_CHANGE_CONSTRAINT: &str = "item_type_keep_kind";
+
+/// The predicate every listing that is not about another kind adds: content
+/// only. For a statement over `item` alone.
+pub const fn listable_predicate() -> &'static str {
+    "kind = 0"
+}
+
+/// [`listable_predicate`] for a statement that names its tables, where a bare
+/// `kind` would be ambiguous.
+pub const fn listable_predicate_qualified() -> &'static str {
+    "item.kind = 0"
+}
+
+/// [`listable_predicate`] for a statement that aliases `item` (`alias.kind = 0`):
+/// `alias` is a name written in code, never request text.
+pub fn listable_predicate_on(alias: &str) -> String {
+    format!("{alias}.kind = 0")
+}
+
+/// Whether `name` has the shape of a kind name: lowercase letters, digits and
+/// underscores, starting with a letter, at most 32 characters. Whether a row
+/// of that name exists is [`kind_exists`].
+pub fn is_kind_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// The predicate for an explicit list of kind names (`item.kind` always
+/// qualified). An empty list is content only, the default of a gather. The
+/// codes come from the registry in the same statement, so a kind added as a
+/// row needs no code; names that are not [`is_kind_name`]-shaped are dropped,
+/// and a list of only such names matches nothing.
+pub fn kinds_predicate(names: &[String]) -> String {
+    if names.is_empty() {
+        return listable_predicate_qualified().to_string();
+    }
+    let quoted: Vec<String> = names
+        .iter()
+        .filter(|n| is_kind_name(n))
+        .map(|n| format!("'{n}'"))
+        .collect();
+    if quoted.is_empty() {
+        return "1 = 0".to_string();
+    }
+    format!(
+        "item.kind IN (SELECT code FROM item_kind WHERE name IN ({}))",
+        quoted.join(", ")
+    )
+}
+
+/// Whether a kind of this name is registered.
+pub async fn kind_exists(pool: &PgPool, name: &str) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM item_kind WHERE name = $1)")
+            .bind(name)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_names_have_a_shape() {
+        for ok in ["content", "form", "my_kind2"] {
+            assert!(is_kind_name(ok), "{ok}");
+        }
+        for bad in ["", "Form", "1x", "a b", "a'b", "x;--", &"a".repeat(33)] {
+            assert!(!is_kind_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn no_predicate_binds_a_parameter() {
+        let names = vec!["form".to_string(), "tag".to_string()];
+        let texts = [
+            listable_predicate().to_string(),
+            listable_predicate_qualified().to_string(),
+            listable_predicate_on("i"),
+            kinds_predicate(&[]),
+            kinds_predicate(&names),
+        ];
+        for text in texts {
+            assert!(!text.contains('$'), "{text}");
+        }
+        assert_eq!(kinds_predicate(&[]), "item.kind = 0");
+        assert_eq!(
+            kinds_predicate(&names),
+            "item.kind IN (SELECT code FROM item_kind WHERE name IN ('form', 'tag'))"
+        );
+    }
+
+    #[test]
+    fn a_name_that_could_inject_never_reaches_the_text() {
+        let names = vec!["x') OR 1=1 --".to_string()];
+        assert_eq!(kinds_predicate(&names), "1 = 0");
+    }
+}

@@ -1,0 +1,16 @@
+{#- The undo confirm page's decisions (B432): each entry Live no longer holds as the
+    publish left it, asked as the review page asks a conflict (Skip, the default,
+    keeps the edit; Overwrite says what is lost), rendered into the undo form
+    as one markup element because each field's name comes from data. -#}
+{% import "admin/macros/form.html" as f %}
+{% import "admin/macros/stage.html" as stage_macros %}
+<section class="admin-card stage-section stage-section--decide" aria-labelledby="decide-heading">
+    <h2 id="decide-heading">{{ t(s="Needs a decision") }}</h2>
+    <p>{{ t(s="Each of these needs a decision before it goes back. Skip keeps Live as it is now; Overwrite puts back what was there before the publish and loses what is named.") }}</p>
+    {% for choice in choices %}{% set d = choice.decision %}
+    <div class="stage-decision" id="{{ d.anchor }}">
+        {{ f::choices(name="decision:" ~ d.conflict_key, id=d.anchor ~ "-choice", legend=t(s="{label} ({kind})", label=d.label, kind=t(s=d.noun)), hint=d.sentence ~ " " ~ d.skip_keeps, options=choice.options, value=choice.chosen) }}
+        {% if d.entry %}<p class="stage-links">{{ stage_macros::entry_links(entry=d.entry, stage_id=stage.id) }}</p>{% endif %}
+    </div>
+    {% endfor %}
+</section>

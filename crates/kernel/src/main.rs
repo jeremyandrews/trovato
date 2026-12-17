@@ -1054,6 +1054,36 @@ enum StageAction {
         #[arg(long)]
         id: Option<Uuid>,
     },
+    /// Undo a whole publish (B432): Live returns to how it was before it for
+    /// everything it touched, through a publish of its own. With --review,
+    /// print what the undo would change, its conflicts (a Live edit since
+    /// the publish, skipped unless named with --overwrite) and the
+    /// fingerprint; without, undo exactly what that review showed.
+    Undo {
+        /// The publish record, by id (`trovato stage publishes` lists them).
+        publish_id: Uuid,
+        /// Only print the review; nothing is published.
+        #[arg(long)]
+        review: bool,
+        /// The fingerprint `trovato stage undo --review` printed.
+        #[arg(long)]
+        fingerprint: Option<String>,
+        /// Overwrite this conflict (`type:id`), losing the Live edit; every
+        /// other conflict is skipped. Repeatable.
+        #[arg(long, value_name = "ENTITY")]
+        overwrite: Vec<String>,
+        /// Print the review or the outcome as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete publish records older than a number of days. A pruned
+    /// publish can no longer be undone; records are otherwise kept forever.
+    PrunePublishes {
+        /// Delete the records of publishes that finished more than this many
+        /// days ago.
+        #[arg(long, value_name = "DAYS")]
+        older_than: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3929,18 +3959,108 @@ async fn run_stage_command(action: StageAction) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&record)?);
             } else {
                 for r in stages.publishes(stage_id).await? {
+                    let undone = r
+                        .undone_by
+                        .map(|by| format!("  undone by {by}"))
+                        .unwrap_or_default();
                     println!(
-                        "{}  started {}  {} published, {} deleted, {} dependents, {} conflicts ({} skipped)",
+                        "{}  started {}  {} published, {} deleted, {} dependents, {} conflicts ({} skipped){}",
                         r.id,
                         r.started,
                         r.counts.items_published,
                         r.counts.items_deleted,
                         r.counts.dependents_published,
                         r.counts.conflicts,
-                        r.counts.skipped
+                        r.counts.skipped,
+                        undone
                     );
                 }
             }
+        }
+        StageAction::Undo {
+            publish_id,
+            review,
+            fingerprint,
+            overwrite,
+            json,
+        } => {
+            let resolution = resolution_from(&overwrite, false);
+            let print_review = |review: &trovato_kernel::stage::review::StageReview| -> Result<()> {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(review)?);
+                } else {
+                    print!("{}", render_text(review));
+                }
+                Ok(())
+            };
+            if review || fingerprint.is_none() {
+                let (_, found) = stages
+                    .undo_review(publish_id, &operator, &resolution)
+                    .await?;
+                if !json && let Some(record) = stages.publish_record(publish_id).await? {
+                    println!(
+                        "{}",
+                        trovato_kernel::stage::undo::UndoCounts::of(&record.undo).sentence()
+                    );
+                    for gap in stages.undo_gaps(&record).await? {
+                        println!("{gap}");
+                    }
+                }
+                print_review(&found)?;
+                if !review {
+                    anyhow::bail!(
+                        "no --fingerprint: nothing was undone. Read the review above and undo \
+                         with --fingerprint {}",
+                        found.fingerprint
+                    );
+                }
+                return Ok(());
+            }
+            let fingerprint = fingerprint.unwrap_or_default();
+            match stages
+                .undo(publish_id, &operator, &resolution, &fingerprint)
+                .await
+            {
+                Ok(outcome) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&outcome)?);
+                    } else if outcome.result.success {
+                        println!(
+                            "Undid publish {publish_id}: {} items published, {} deleted, {} aliases and menu links. Record {}.",
+                            outcome.result.items_published,
+                            outcome.result.items_deleted,
+                            outcome.result.dependents_published,
+                            outcome
+                                .publish_id
+                                .map(|id| id.to_string())
+                                .unwrap_or_default()
+                        );
+                    }
+                    if !outcome.result.success {
+                        anyhow::bail!(
+                            "nothing was undone: {}",
+                            outcome.result.error_message.unwrap_or_default()
+                        );
+                    }
+                }
+                Err(e) => {
+                    if let Some(stale) = e.downcast_ref::<StaleReview>() {
+                        print_review(&stale.review)?;
+                        anyhow::bail!(
+                            "Live changed since that review; nothing was undone. Read the review \
+                             above and undo with --fingerprint {}",
+                            stale.review.fingerprint
+                        );
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        StageAction::PrunePublishes { older_than } => {
+            let pruned = stages.prune_publishes(older_than).await?;
+            println!(
+                "Deleted {pruned} publish records older than {older_than} days. They can no longer be undone."
+            );
         }
     }
     Ok(())

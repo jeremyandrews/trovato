@@ -121,6 +121,7 @@ async fn site_type(app: &TestApp, tenant: Uuid, name: &str) {
                 has_title: Some(true),
                 title_label: None,
                 plugin: "core".to_string(),
+                kind: "content".to_string(),
                 settings: Some(json!({ "fields": [] })),
             },
         ),

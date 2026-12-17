@@ -236,6 +236,10 @@ fn filter_conditions(
     }
     // The site first: group rules only narrow what it admits (hosted
     // tenancy part 7).
+    conditions.push_str(&format!(
+        " AND {}",
+        crate::content::kind::listable_predicate()
+    ));
     conditions.push_str(&crate::tenant_scope::sql_filter("tenant_id"));
     if let Some(g) = group {
         conditions.push_str(&format!(" AND {g}"));
@@ -350,7 +354,8 @@ impl Item {
     /// List items by content type.
     pub async fn list_by_type(pool: &PgPool, item_type: &str) -> Result<Vec<Self>> {
         let items = sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE type = $1{tenant} ORDER BY created DESC",
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE type = $1 AND {kind}{tenant} ORDER BY created DESC",
+            kind = crate::content::kind::listable_predicate(),
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(item_type)
@@ -412,8 +417,9 @@ impl Item {
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                     promote, sticky, fields, stage_id, language, item_group_id, retention_days, \
                     comment_mode \
-             FROM item WHERE status = 1 AND stage_id = $1{tenant}{group} \
+             FROM item WHERE status = 1 AND stage_id = $1 AND {kind}{tenant}{group} \
              ORDER BY sticky DESC, created DESC LIMIT $2 OFFSET $3",
+            kind = crate::content::kind::listable_predicate(),
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(LIVE_STAGE_ID)
@@ -432,7 +438,8 @@ impl Item {
     /// simply never seen, however many promoted items the site has.
     pub async fn list_promoted(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Self>> {
         let items = sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE status = 1 AND promote = 1 AND stage_id = $1{tenant} ORDER BY sticky DESC, created DESC LIMIT $2 OFFSET $3",
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE status = 1 AND promote = 1 AND stage_id = $1 AND {kind}{tenant} ORDER BY sticky DESC, created DESC LIMIT $2 OFFSET $3",
+            kind = crate::content::kind::listable_predicate(),
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(LIVE_STAGE_ID)
@@ -1377,7 +1384,7 @@ impl Item {
                         m.wf AS workflow, \
                         (r.id IS DISTINCT FROM i.current_revision_id) AS ahead \
                  FROM item i \
-                 JOIN item_type t ON t.type = i.type AND t.settings -> 'moderation' = 'true'::jsonb{tenant} \
+                 JOIN item_type t ON t.type = i.type AND t.settings -> 'moderation' = 'true'::jsonb{tenant} AND {kind} \
                  JOIN LATERAL ( \
                      SELECT ir.id, ir.title, ir.author_id, ir.created, ir.status, ir.moderation_state \
                      FROM ({newest}) w JOIN item_revision ir ON ir.id = w.rid \
@@ -1390,6 +1397,7 @@ impl Item {
              AND ($5::text IS NULL OR workflow = $5) \
              ORDER BY changed DESC, id DESC LIMIT $3",
             newest = NEWEST_LIVE_HISTORY.replace("{item}", "i.id"),
+            kind = crate::content::kind::listable_predicate_on("i"),
             tenant = crate::tenant_scope::sql_filter("i.tenant_id")
         )))
         .bind(published_states)
@@ -1500,7 +1508,8 @@ impl Item {
     /// List all items with pagination.
     pub async fn list_all(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Self>> {
         let items = sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1{tenant} ORDER BY changed DESC LIMIT $1 OFFSET $2",
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND {kind}{tenant} ORDER BY changed DESC LIMIT $1 OFFSET $2",
+            kind = crate::content::kind::listable_predicate(),
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(limit)
@@ -1731,7 +1740,8 @@ impl Item {
         let group = crate::tenant_scope::sql_filter("tenant_id")
             + &group.map(|g| format!(" AND {g}")).unwrap_or_default();
         format!(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE type = $1{group} ORDER BY created DESC"
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE type = $1 AND {kind}{group} ORDER BY created DESC",
+            kind = crate::content::kind::listable_predicate()
         )
     }
 
@@ -1808,6 +1818,10 @@ impl Item {
         } else {
             "changed DESC, id DESC"
         };
+        conditions.push_str(&format!(
+            " AND {}",
+            crate::content::kind::listable_predicate()
+        ));
         conditions.push_str(&crate::tenant_scope::sql_filter("tenant_id"));
         let list_sql = format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
@@ -1854,10 +1868,11 @@ impl Item {
         Ok((items, total))
     }
 
-    /// Count all items.
+    /// Count all content items: the rows [`Self::list_all`] lists.
     pub async fn count_all(pool: &PgPool) -> Result<i64> {
         let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM item WHERE 1=1{tenant}",
+            "SELECT COUNT(*) FROM item WHERE {kind}{tenant}",
+            kind = crate::content::kind::listable_predicate(),
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .fetch_one(pool)
@@ -1898,6 +1913,8 @@ impl Item {
              promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
              FROM item WHERE (fields @> $1::jsonb OR fields @> $2::jsonb)",
         );
+        sql.push_str(" AND ");
+        sql.push_str(crate::content::kind::listable_predicate());
         if item_type.is_some() {
             sql.push_str(" AND type = $3");
         }
@@ -1917,10 +1934,12 @@ impl Item {
             .context("failed to find referencing items")
     }
 
-    /// Count published items (live stage only).
+    /// Count published content items (live stage only): the rows
+    /// [`Self::list_published`] lists.
     pub async fn count_published(pool: &PgPool) -> Result<i64> {
         let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM item WHERE status = 1 AND stage_id = $1{tenant}",
+            "SELECT COUNT(*) FROM item WHERE status = 1 AND stage_id = $1 AND {kind}{tenant}",
+            kind = crate::content::kind::listable_predicate(),
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(LIVE_STAGE_ID)
@@ -1944,32 +1963,32 @@ mod tests {
     fn without_group_rules_the_filtered_list_sql_is_unchanged() {
         assert_eq!(
             Item::list_where_sql(true, true, false, false, None),
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND type = $1 AND status = $2 ORDER BY changed DESC, id DESC LIMIT $3 OFFSET $4"
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND type = $1 AND status = $2 AND kind = 0 ORDER BY changed DESC, id DESC LIMIT $3 OFFSET $4"
         );
         assert_eq!(
             Item::list_where_sql(true, true, true, true, None),
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND type = $1 AND status = $2 AND author_id = $3 AND stage_id = ANY($4) ORDER BY changed DESC, id DESC LIMIT $5 OFFSET $6"
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND type = $1 AND status = $2 AND author_id = $3 AND stage_id = ANY($4) AND kind = 0 ORDER BY changed DESC, id DESC LIMIT $5 OFFSET $6"
         );
         assert_eq!(
             Item::count_filtered_sql(true, true, true, None),
-            "SELECT COUNT(*) FROM item WHERE 1=1 AND type = $1 AND status = $2 AND author_id = $3"
+            "SELECT COUNT(*) FROM item WHERE 1=1 AND type = $1 AND status = $2 AND author_id = $3 AND kind = 0"
         );
         assert_eq!(
             Item::count_filtered_sql(false, false, false, None),
-            "SELECT COUNT(*) FROM item WHERE 1=1"
+            "SELECT COUNT(*) FROM item WHERE 1=1 AND kind = 0"
         );
         // A group predicate is one more condition, binding nothing.
         assert_eq!(
             Item::list_of_type_sql(None),
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE type = $1 ORDER BY created DESC"
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE type = $1 AND kind = 0 ORDER BY created DESC"
         );
         assert_eq!(
             Item::count_filtered_sql(true, false, false, Some("(G)")),
-            "SELECT COUNT(*) FROM item WHERE 1=1 AND type = $1 AND (G)"
+            "SELECT COUNT(*) FROM item WHERE 1=1 AND type = $1 AND kind = 0 AND (G)"
         );
         assert_eq!(
             Item::list_where_sql(false, true, false, false, Some("(G)")),
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND status = $1 AND (G) ORDER BY changed DESC, id DESC LIMIT $2 OFFSET $3"
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND status = $1 AND kind = 0 AND (G) ORDER BY changed DESC, id DESC LIMIT $2 OFFSET $3"
         );
     }
 

@@ -102,6 +102,7 @@ fn item_types(configs: &Configs, report: &mut ReportBuilder) -> Vec<ItemType> {
         types.insert(
             machine.clone(),
             ItemType {
+                kind: "content".to_string(),
                 type_name: machine,
                 label: text(data, "name").unwrap_or_else(|| fallback.to_string()),
                 description: text(data, "description").filter(|d| !d.is_empty()),

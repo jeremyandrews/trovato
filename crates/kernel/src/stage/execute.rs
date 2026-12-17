@@ -182,8 +182,9 @@ pub(crate) async fn load_snapshot(
         .collect();
 
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT entity_type, entity_id, deleted_at FROM stage_deletion WHERE stage_id = $1 \
-         ORDER BY entity_type, entity_id{}",
+        "SELECT entity_type, entity_id, deleted_at, base_revision_id, base_version \
+         FROM stage_deletion \
+         WHERE stage_id = $1 ORDER BY entity_type, entity_id{}",
         for_update(lock)
     )))
     .bind(source)
@@ -199,6 +200,8 @@ pub(crate) async fn load_snapshot(
             let entity_type: String = r.get("entity_type");
             let entity_id: String = r.get("entity_id");
             let deleted_at: i64 = r.get("deleted_at");
+            let base: Option<Uuid> = r.get("base_revision_id");
+            let version: Option<String> = r.get("base_version");
             let id = || {
                 Uuid::parse_str(&entity_id).with_context(|| {
                     format!("the stage's {entity_type} deletion record {entity_id:?} is not a UUID")
@@ -208,9 +211,16 @@ pub(crate) async fn load_snapshot(
                 "item" => Deletion::Item {
                     id: id()?,
                     deleted_at,
+                    base,
                 },
-                "url_alias" => Deletion::UrlAlias { id: id()? },
-                "menu_link" => Deletion::MenuLink { id: id()? },
+                "url_alias" => Deletion::UrlAlias {
+                    id: id()?,
+                    base: version,
+                },
+                "menu_link" => Deletion::MenuLink {
+                    id: id()?,
+                    base: version,
+                },
                 _ => Deletion::Other {
                     entity_type,
                     entity_id,
@@ -271,14 +281,35 @@ async fn load_live(
     // Deleted items are locked for the delete; on any stage, as the delete
     // is by id, but only those on the target are Live items.
     let mut rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT id, item_group_id, changed, title, stage_id FROM item WHERE id = ANY($1) \
-         ORDER BY id{}",
+        "SELECT id, item_group_id, changed, title, stage_id, current_revision_id FROM item \
+         WHERE id = ANY($1) ORDER BY id{}",
         for_update(lock)
     )))
     .bind(&deleted)
     .fetch_all(&mut **tx)
     .await
     .context("failed to load the deleted items")?;
+    // A deletion recorded against a Live revision (B432) is checked by the
+    // item's current revision, read here under the delete's lock.
+    let based: BTreeSet<Uuid> = snapshot
+        .deletions
+        .iter()
+        .filter_map(|d| match d {
+            Deletion::Item {
+                id, base: Some(_), ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let deleted_current: Vec<LiveCurrent> = rows
+        .iter()
+        .filter(|r| r.get::<Uuid, _>("stage_id") == target)
+        .filter(|r| based.contains(&r.get::<Uuid, _>("id")))
+        .map(|r| LiveCurrent {
+            item: r.get("id"),
+            revision: r.get("current_revision_id"),
+        })
+        .collect();
     // Referenced Live items may not be deleted under the publish.
     rows.extend(
         sqlx::query(AssertSqlSafe(format!(
@@ -315,6 +346,12 @@ async fn load_live(
             revision: r.get("current_revision_id"),
         })
         .collect();
+    let mut have: BTreeSet<Uuid> = snapshot.live.current.iter().map(|c| c.item).collect();
+    for current in deleted_current {
+        if have.insert(current.item) {
+            snapshot.live.current.push(current);
+        }
+    }
     rows.extend(current_rows);
     let mut seen = BTreeSet::new();
     snapshot.live.items = rows
@@ -378,6 +415,49 @@ async fn load_live(
             tenant: Some(r.get("tenant_id")),
         })
         .collect();
+
+    // The Live rows of based alias and menu link deletions (B432), locked
+    // for the delete: their version decides the live modified check.
+    let based_rows = |entity: &str| -> Vec<Uuid> {
+        snapshot
+            .deletions
+            .iter()
+            .filter_map(|d| match d {
+                Deletion::UrlAlias { id, base: Some(_) } if entity == "url_alias" => Some(*id),
+                Deletion::MenuLink { id, base: Some(_) } if entity == "menu_link" => Some(*id),
+                _ => None,
+            })
+            .collect()
+    };
+    snapshot.live.rows.clear();
+    for (entity, sql) in [
+        ("url_alias", crate::stage::undo::LIVE_ALIAS_VERSIONS),
+        ("menu_link", crate::stage::undo::LIVE_LINK_VERSIONS),
+    ] {
+        let ids = based_rows(entity);
+        if ids.is_empty() {
+            continue;
+        }
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "{sql} ORDER BY t.id{}",
+            for_update(lock)
+        )))
+        .bind(target)
+        .bind(&ids)
+        .fetch_all(&mut **tx)
+        .await
+        .context("failed to load the Live rows of based deletions")?;
+        snapshot
+            .live
+            .rows
+            .extend(rows.iter().map(|r| crate::stage::plan::LiveRow {
+                entity_type: entity.to_string(),
+                id: r.get("id"),
+                version: r.get("version"),
+                label: r.get("label"),
+                changed: r.get("changed"),
+            }));
+    }
 
     let types: Vec<String> = snapshot
         .config

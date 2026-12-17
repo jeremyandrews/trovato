@@ -168,6 +168,72 @@ even when the staged version that replaced it is older:
 
 ![Live before and after a publish](screenshots/B430/11-result-compare.png)
 
+## Undoing a publish
+
+A publish can be undone in one step. The result page, and each publish in
+the stage's list of recent publishes, has *Undo this publish*. It opens a
+confirm page that says in sentences what goes back, for example *1 item
+returns to its earlier version, 1 new item is removed, 1 deleted item and its
+alias and its menu link come back.* Everything that publish touched returns
+to how it was on Live before it: a changed item gets its earlier version back
+as a new revision of the same item, a new item is removed, a deleted item
+comes back with its revisions, its URL alias and its menu link, and a moved
+alias moves back.
+
+![The result page, with Undo this publish](screenshots/B432/01-result-with-undo.png)
+
+Opening the confirm page changes nothing. It has one button, *Undo publish*,
+which first checks Live. When nothing needs a decision, the undo is carried
+out in that same step:
+
+![The undo, confirm](screenshots/B432/02-undo-confirm-clean.png)
+
+When Live changed since the publish, the button changes nothing yet and the
+confirm page asks about each change the way the review page asks about a
+conflict. That covers an item edited on Live, an alias or menu link edited in
+place, and an alias or menu link added to an item the undo would remove.
+*Skip*, the default, keeps what Live has now; *Overwrite* puts back what was
+there before the publish and says what is lost. A later edit is never thrown
+away unless you choose Overwrite.
+
+![The undo, with a later Live edit to decide](screenshots/B432/03-undo-confirm-conflict.png)
+
+An item the publish changed that was deleted from Live since cannot get its
+earlier version back. The confirm page names it before the button, and the
+rest of the undo goes ahead. A menu link that comes back returns under its
+parent when the parent comes back too, and a deleted item comes back with the
+references other items make to it.
+
+The undo is a publish of its own: you land on its result page, which offers
+*Undo this publish* in turn, and the original publish's page says it was
+undone, with a link to the undo. A publish can be undone once; its page links
+the undo instead. A publish is undone the same way after its stage was
+deleted. If something on Live changed between the confirm page and the
+button, nothing is changed and the confirm page comes back, saying so.
+
+![The undo's own result page](screenshots/B432/04-undo-result.png)
+
+An item, its alias and its menu link on Live before the publish, after it,
+and after the undo:
+
+![Before the publish](screenshots/B432/05-live-before.png)
+![After the publish](screenshots/B432/06-live-after.png)
+![After the undo](screenshots/B432/07-live-after-undo.png)
+
+From the command line, `trovato stage undo <publish-id> --review` prepares the
+undo and prints it with its fingerprint, and `trovato stage undo <publish-id>
+--fingerprint <hex>` carries it out. To lose a later Live edit, give
+`--overwrite <entity>` for it to both: the fingerprint belongs to the review of
+those exact choices, so review with `--review --overwrite <entity>` and undo
+with the same `--overwrite`. The stage an undo is prepared on holds that undo
+and nothing else: it cannot be published or discarded from on its own, and an
+undo whose stage was changed after it was prepared is refused.
+
+Publish records are kept forever; `trovato stage prune-publishes --older-than
+<days>` deletes old ones, which can then no longer be undone. A revision the
+retention policy removed does not come back with an undo, and erasing an
+account removes what the records kept of that account's content.
+
 ## Compare
 
 *Compare with Live* shows one change field by field: Live's version against
@@ -191,4 +257,5 @@ removed: the confirm page comes back, saying so, with what goes with it now.
 ## For developers
 
 The screens and the service behind them are described in
-[the stage workflow design](design/stage-workflow.md), section 12.
+[the stage workflow design](design/stage-workflow.md), section 12; undoing a
+publish in section 14.
