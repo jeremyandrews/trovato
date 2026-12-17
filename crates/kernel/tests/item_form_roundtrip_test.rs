@@ -384,7 +384,7 @@ fn a_record_reference_survives_an_edit() {
             .await;
         let html = body_string(page).await;
         let form = format!(
-            "{}&title=Refers&field_target={target}&status=1",
+            "{}&title=Refers-{target}&field_target={target}&status=1",
             form_tokens(&html)
         );
         let created = app
@@ -400,12 +400,12 @@ fn a_record_reference_survives_an_edit() {
             .await;
         assert_eq!(created.status(), StatusCode::SEE_OTHER);
 
-        let id: Uuid =
-            sqlx::query_scalar("SELECT id FROM item WHERE type = $1 AND title = 'Refers'")
-                .bind(TYPE)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE type = $1 AND title = $2")
+            .bind(TYPE)
+            .bind(format!("Refers-{target}"))
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
 
         // Re-render the edit form: the reference must still be there.
         let edit = app

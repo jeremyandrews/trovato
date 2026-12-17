@@ -7607,7 +7607,7 @@ fn e2e_search_filters_by_stage_live() {
         let live_stage_id = trovato_kernel::models::stage::LIVE_STAGE_ID;
 
         // Create a non-live stage for test isolation
-        let suffix = &uuid::Uuid::now_v7().simple().to_string()[..8];
+        let suffix = &uuid::Uuid::now_v7().simple().to_string()[24..];
         let nonlive_stage_id = uuid::Uuid::now_v7();
         let now = Utc::now().timestamp();
         sqlx::query(
@@ -7715,7 +7715,7 @@ fn e2e_search_includes_active_stage() {
         let search_term = format!("stageact_{}", &unique_id[..12]);
 
         // Create a non-live stage
-        let suffix = &uuid::Uuid::now_v7().simple().to_string()[..8];
+        let suffix = &uuid::Uuid::now_v7().simple().to_string()[24..];
         let nonlive_stage_id = uuid::Uuid::now_v7();
         let now = Utc::now().timestamp();
         sqlx::query(

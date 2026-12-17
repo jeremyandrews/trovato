@@ -368,9 +368,15 @@ struct Probe {
     id: Uuid,
 }
 
+/// The rows the snapshots are of, under fixed ids: the same ids in both copies of this
+/// target would be one row written twice and removed by the first to finish.
+static PARITY_ROWS: common::SiteLock = common::SiteLock::new("item_render_parity_rows");
+
 #[test]
 fn every_seeded_item_renders_as_its_snapshot() {
     run_test(async {
+        // The snapshots name the seeded rows by fixed id, so one copy at a time.
+        PARITY_ROWS.hold().await;
         let app = shared_app().await;
         // Fixed item ids and type names: two processes of this test (the flake
         // gate's two lanes) take turns, or one removes the other's rows.
@@ -744,6 +750,8 @@ fn every_seeded_item_renders_as_its_snapshot() {
 #[test]
 fn the_blog_item_template_renders_as_its_snapshot() {
     run_test(async {
+        // The snapshots name the seeded rows by fixed id, so one copy at a time.
+        PARITY_ROWS.hold().await;
         let app = shared_app().await;
         // Fixed item ids and type names: two processes of this test (the flake
         // gate's two lanes) take turns, or one removes the other's rows.
