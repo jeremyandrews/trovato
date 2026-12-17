@@ -530,8 +530,10 @@ fn the_model_listings_return_content_only_and_their_counts_match() {
         only_content(&seed, &titles(&all), "list_all", true);
 
         // The two plain counts are the listings' counts: content rows only.
-        // Read either side of each count, so rows other targets add or
-        // remove meanwhile cannot decide it.
+        // Other tests write `item` at the same time, adding and removing rows,
+        // so a count read either side of the model's can still miss it. A
+        // SHARE lock held for the comparison lets reads through and holds
+        // every write back until it ends, so all three reads see one state.
         for (what, sql) in [
             ("count_all", "SELECT COUNT(*) FROM item WHERE kind = 0"),
             (
@@ -540,17 +542,19 @@ fn the_model_listings_return_content_only_and_their_counts_match() {
                  AND stage_id = '0193a5a0-0000-7000-8000-000000000001'",
             ),
         ] {
-            let before: i64 = sqlx::query_scalar(sql).fetch_one(pool).await.unwrap();
+            let mut lock = pool.begin().await.unwrap();
+            sqlx::query("LOCK TABLE item IN SHARE MODE")
+                .execute(&mut *lock)
+                .await
+                .unwrap();
+            let expected: i64 = sqlx::query_scalar(sql).fetch_one(&mut *lock).await.unwrap();
             let counted = if what == "count_all" {
                 Item::count_all(pool).await.unwrap()
             } else {
                 Item::count_published(pool).await.unwrap()
             };
-            let after: i64 = sqlx::query_scalar(sql).fetch_one(pool).await.unwrap();
-            assert!(
-                before.min(after) <= counted && counted <= before.max(after),
-                "{what}: {counted} is not the content count ({before}..{after})"
-            );
+            lock.rollback().await.unwrap();
+            assert_eq!(counted, expected, "{what}: not the content count");
         }
 
         // A listing and its count agree, for every type.
