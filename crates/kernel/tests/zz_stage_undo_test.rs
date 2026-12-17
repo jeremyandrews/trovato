@@ -1067,3 +1067,171 @@ fn the_confirm_page_asks_a_later_live_edit_with_skip_by_default() {
         );
     });
 }
+
+// =============================================================================
+// CLI, end to end
+// =============================================================================
+
+fn repo_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+struct Ran {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Ran {
+    fn all(&self) -> String {
+        format!(
+            "exit {:?}\n--- stdout\n{}--- stderr\n{}",
+            self.code, self.stdout, self.stderr
+        )
+    }
+}
+
+/// Run `trovato <args>` against `database_url` with a clean environment.
+async fn trovato(database_url: &str, args: &[&str]) -> Ran {
+    let work = tempfile::tempdir().expect("a work directory");
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_trovato"))
+        .env_clear()
+        .current_dir(work.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("DATABASE_URL", database_url)
+        .env("REDIS_URL", trovato_test_utils::env::redis_url())
+        .env("DATABASE_MAX_CONNECTIONS", "5")
+        .env("RUST_LOG", "warn")
+        .env("TEMPLATES_DIR", repo_root().join("templates"))
+        .env("STATIC_DIR", repo_root().join("static"))
+        .env("UPLOADS_DIR", work.path().join("uploads"))
+        .env("THEMES_DIR", work.path().join("themes"))
+        .env("PLUGINS_DIR", work.path().join("plugins"))
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("run trovato");
+    Ran {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+    }
+}
+
+/// `trovato stage undo` without a fingerprint shows what goes back and
+/// undoes nothing, `--review --json` gives the fingerprint, the undo with it
+/// returns Live to before the publish, the publish list says "undone by",
+/// and `trovato stage prune-publishes` deletes only records older than the
+/// days given. Against a scratch database: pruning reaches every record.
+#[test]
+fn the_cli_undoes_a_publish_and_prunes_old_records() {
+    run_test(async {
+        let db = trovato_test_utils::ScratchDb::create("b432_undo_cli").await;
+        trovato_kernel::db::run_migrations(db.pool())
+            .await
+            .expect("migrate the scratch database");
+        let url = db.url();
+        let pool = db.pool();
+        // The scratch database goes with everything in it: nothing to register.
+        let owned = Owned::default();
+        let seed = seed(pool, &owned, "b432cli").await;
+        let machine: String =
+            sqlx::query_scalar("SELECT machine_name FROM stage_config WHERE tag_id = $1")
+                .bind(seed.stage)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let before = live_snapshot(pool, &seed).await;
+
+        let ran = trovato(&url, &["stage", "review", &machine, "--json"]).await;
+        assert_eq!(ran.code, Some(0), "{}", ran.all());
+        let review: serde_json::Value = serde_json::from_str(&ran.stdout).expect("JSON review");
+        let fingerprint = review["fingerprint"].as_str().unwrap().to_string();
+        let ran = trovato(
+            &url,
+            &["stage", "publish", &machine, "--fingerprint", &fingerprint],
+        )
+        .await;
+        assert_eq!(ran.code, Some(0), "{}", ran.all());
+        let published: Uuid =
+            sqlx::query_scalar("SELECT id FROM stage_publish WHERE stage_id = $1")
+                .bind(seed.stage)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let after = live_snapshot(pool, &seed).await;
+        assert_ne!(after, before);
+        let id = published.to_string();
+
+        // No fingerprint: the sentence and the review, nothing undone.
+        let ran = trovato(&url, &["stage", "undo", &id]).await;
+        assert_ne!(ran.code, Some(0), "{}", ran.all());
+        assert!(
+            ran.stdout.contains("return to their earlier version")
+                || ran.stdout.contains("returns to its earlier version"),
+            "the sentence says what goes back: {}",
+            ran.all()
+        );
+        assert!(ran.all().contains("--fingerprint"), "{}", ran.all());
+        assert_eq!(live_snapshot(pool, &seed).await, after);
+
+        let ran = trovato(&url, &["stage", "undo", &id, "--review", "--json"]).await;
+        assert_eq!(ran.code, Some(0), "{}", ran.all());
+        let review: serde_json::Value = serde_json::from_str(&ran.stdout).expect("JSON review");
+        let fingerprint = review["fingerprint"].as_str().unwrap().to_string();
+        assert_eq!(
+            live_snapshot(pool, &seed).await,
+            after,
+            "a review writes no Live row"
+        );
+
+        let ran = trovato(&url, &["stage", "undo", &id, "--fingerprint", &fingerprint]).await;
+        assert_eq!(ran.code, Some(0), "{}", ran.all());
+        assert!(ran.stdout.contains("Undid publish"), "{}", ran.all());
+        assert_eq!(live_snapshot(pool, &seed).await, before);
+
+        let ran = trovato(&url, &["stage", "publishes", &machine]).await;
+        assert_eq!(ran.code, Some(0), "{}", ran.all());
+        assert!(ran.stdout.contains("undone by"), "{}", ran.all());
+
+        // A second undo of the same publish is refused.
+        let ran = trovato(&url, &["stage", "undo", &id, "--fingerprint", &fingerprint]).await;
+        assert_ne!(ran.code, Some(0), "{}", ran.all());
+        assert!(ran.all().contains("undone already"), "{}", ran.all());
+
+        // Prune: only the record made to look 40 days old goes.
+        let old = chrono::Utc::now().timestamp() - 40 * 86_400;
+        sqlx::query("UPDATE stage_publish SET started = $2, finished = $2 WHERE id = $1")
+            .bind(published)
+            .bind(old)
+            .execute(pool)
+            .await
+            .unwrap();
+        let records: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stage_publish")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let ran = trovato(&url, &["stage", "prune-publishes", "--older-than", "30"]).await;
+        assert_eq!(ran.code, Some(0), "{}", ran.all());
+        assert!(
+            ran.stdout.contains("Deleted 1 publish record"),
+            "{}",
+            ran.all()
+        );
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stage_publish")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(left, records - 1);
+        let gone: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stage_publish WHERE id = $1")
+            .bind(published)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(gone, 0);
+    });
+}
