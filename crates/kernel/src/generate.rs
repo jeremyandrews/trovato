@@ -209,7 +209,8 @@ pub async fn generate(
     // `generate` gives, and the administrator's event says so (`admin`).
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO user_roles (user_id, role_id) \
-         SELECT {id}, id FROM roles WHERE name = 'administrator'",
+         SELECT {id}, id FROM roles \
+         WHERE name = 'administrator' AND is_admin AND tenant_id IS NULL",
         id = id_sql(seed, "admin", "0")
     )))
     .execute(&mut *tx)
