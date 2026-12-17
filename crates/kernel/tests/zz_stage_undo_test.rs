@@ -1042,6 +1042,14 @@ fn the_confirm_page_asks_a_later_live_edit_with_skip_by_default() {
             html.contains("Overwrite: "),
             "Overwrite says what is lost: {html}"
         );
+        assert!(
+            html.contains("1 of these changed on Live after the publish and needs a decision."),
+            "the page says one entry needs a decision: {html}"
+        );
+        assert!(
+            !html.contains("cannot go back now"),
+            "the skipped conflict is not counted again as one that cannot go back: {html}"
+        );
         let mut fields: Vec<(String, String)> =
             fields.into_iter().filter(|(k, _)| *k != name).collect();
         fields.push((name, "overwrite".to_string()));

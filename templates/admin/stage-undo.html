@@ -13,8 +13,8 @@
     {% else %}
     <p>{{ t(s="Nothing changed on Live since the publish.") }}</p>
     {% endif %}
-    {% if summary.held_back > 0 %}
-    <p>{{ t(s="{count} entry cannot go back now and stays on the undo's stage.", plural="{count} entries cannot go back now and stay on the undo's stage.", count=summary.held_back) }}</p>
+    {% if cannot_go_back > 0 %}
+    <p>{{ t(s="{count} entry cannot go back now and stays on the undo's stage.", plural="{count} entries cannot go back now and stay on the undo's stage.", count=cannot_go_back) }}</p>
     {% endif %}
 </div>
 {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; its markup element is admin/stage-undo-decisions.html, escaped by autoescape #}

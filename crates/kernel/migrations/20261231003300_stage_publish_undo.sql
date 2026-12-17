@@ -20,11 +20,10 @@
 -- judges a pending revision's, rather than by time.
 --
 -- Expand only: the previous release reads none of these columns and writes
--- their defaults.
+-- their defaults. No index on `finished`: pruning is a rare operator command
+-- over a small table, and building one would block the table's writes.
 ALTER TABLE stage_publish ADD COLUMN IF NOT EXISTS undo JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE stage_publish ADD COLUMN IF NOT EXISTS undoes UUID;
 ALTER TABLE stage_publish ADD COLUMN IF NOT EXISTS undone_by UUID;
 ALTER TABLE stage_publish ADD COLUMN IF NOT EXISTS undo_stage_id UUID;
 ALTER TABLE stage_deletion ADD COLUMN IF NOT EXISTS base_revision_id UUID;
-
-CREATE INDEX IF NOT EXISTS stage_publish_finished ON stage_publish (finished);

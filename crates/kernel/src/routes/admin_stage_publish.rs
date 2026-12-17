@@ -928,6 +928,20 @@ async fn undo_page(
         &crate::stage::undo::UndoCounts::of(&record.undo).sentence(),
     );
     context.insert("summary", &summary);
+    // Held back for a reason other than the decision asked above: a skipped
+    // conflict and what waits on it go back once the conflict is overwritten.
+    let cannot_go_back = review
+        .held_back
+        .iter()
+        .filter(|h| {
+            !matches!(
+                h.reason,
+                crate::stage::review::HeldReason::Skipped
+                    | crate::stage::review::HeldReason::DependsOnSkipped
+            )
+        })
+        .count();
+    context.insert("cannot_go_back", &cannot_go_back);
     context.insert("decisions", &decisions);
     context.insert("form", &form_html);
     render_admin_template(&state, &viewer, "admin/stage-undo.html", context).await
