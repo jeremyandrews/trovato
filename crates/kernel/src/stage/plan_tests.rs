@@ -131,6 +131,7 @@ fn an_item_changed_on_live_after_its_deletion_was_staged_is_live_modified() {
         deletions: vec![Deletion::Item {
             id: live,
             deleted_at: 10,
+            base: None,
         }],
         live: LiveState {
             items: vec![live_item_row(live, 20)],
@@ -211,6 +212,7 @@ fn deleting_an_item_deletes_what_points_at_it() {
         deletions: vec![Deletion::Item {
             id: doomed,
             deleted_at: 50,
+            base: None,
         }],
         live: LiveState {
             items: vec![live_item_row(doomed, 10)],
@@ -269,6 +271,7 @@ fn deleting_an_item_leaves_another_sites_link_to_the_same_path() {
         deletions: vec![Deletion::Item {
             id: doomed,
             deleted_at: 50,
+            base: None,
         }],
         live: LiveState {
             items: vec![live_item_row(doomed, 10)],
@@ -393,6 +396,7 @@ fn deleting_an_item_spares_a_staged_alias_to_it_that_is_skipped() {
         deletions: vec![Deletion::Item {
             id: doomed,
             deleted_at: 50,
+            base: None,
         }],
         live: LiveState {
             items: vec![live_item_row(doomed, 10)],
@@ -481,6 +485,7 @@ fn a_live_edit_in_the_same_second_as_a_deletion_is_live_modified() {
         deletions: vec![Deletion::Item {
             id: live,
             deleted_at: 10,
+            base: None,
         }],
         live: LiveState {
             items: vec![live_item_row(live, 10)],
@@ -490,6 +495,52 @@ fn a_live_edit_in_the_same_second_as_a_deletion_is_live_modified() {
     };
     let plan = plan_publish(&snapshot, &ConflictResolution::Cancel);
     assert!(matches!(plan, PublishPlan::Cancelled { .. }));
+}
+
+/// B432: an undo deletes an item its publish created against the revision
+/// the publish left current. Live still at that revision is no conflict,
+/// however recently the item changed; a later Live revision is one.
+#[test]
+fn a_deletion_against_a_revision_is_judged_by_revision_ids() {
+    let live = item(0);
+    let snapshot = |current: u128| PublishSnapshot {
+        stage_id: stage(),
+        deletions: vec![Deletion::Item {
+            id: live,
+            deleted_at: 10,
+            base: Some(rev(1)),
+        }],
+        live: LiveState {
+            items: vec![live_item_row(live, 50)],
+            current: vec![live_current(live, Some(rev(current)))],
+            ..LiveState::default()
+        },
+        ..PublishSnapshot::default()
+    };
+    let unchanged = plan_publish(&snapshot(1), &ConflictResolution::Cancel);
+    assert!(unchanged.conflicts().is_empty(), "{unchanged:?}");
+    assert_eq!(unchanged.steps(), &[PublishStep::DeleteItem { id: live }]);
+    let edited = plan_publish(&snapshot(2), &ConflictResolution::SkipAll);
+    assert!(has_conflict(&edited, ITEM, &live.to_string()), "{edited:?}");
+    assert!(edited.steps().is_empty(), "{edited:?}");
+}
+
+/// A deletion without a base serializes as it always did, so a snapshot
+/// recorded before B432 keeps its fingerprint.
+#[test]
+fn a_deletion_without_a_base_serializes_as_before() {
+    let d = Deletion::Item {
+        id: item(0),
+        deleted_at: 3,
+        base: None,
+    };
+    let json = serde_json::to_value(&d).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({ "kind": "item", "id": item(0), "deleted_at": 3 })
+    );
+    let back: Deletion = serde_json::from_value(json).unwrap();
+    assert_eq!(back, d);
 }
 
 #[test]
@@ -646,6 +697,7 @@ fn a_pending_revision_of_an_item_the_stage_deletes_does_not_publish() {
         deletions: vec![Deletion::Item {
             id: live,
             deleted_at: 20,
+            base: None,
         }],
         live: LiveState {
             items: vec![live_item_row(live, 5)],
@@ -757,7 +809,8 @@ struct Raw {
     live_aliases: Vec<(usize, usize, String)>,
     staged_links: Vec<(String, Option<usize>)>,
     live_links: Vec<String>,
-    item_deletions: Vec<(u128, i64)>,
+    /// Item deletions: (pool item, deleted at, base `rev(n)` if any).
+    item_deletions: Vec<(u128, i64, Option<u128>)>,
     alias_deletions: Vec<usize>,
     link_deletions: Vec<usize>,
     other_deletions: usize,
@@ -777,7 +830,7 @@ fn raw() -> impl Strategy<Value = Raw> {
         prop::collection::vec(alias_row(), 0..5),
         prop::collection::vec((path(), prop::option::of(0..5usize)), 0..5),
         prop::collection::vec(path(), 0..5),
-        prop::collection::vec((0..POOL, 0..20i64), 0..4),
+        prop::collection::vec((0..POOL, 0..20i64, prop::option::of(0..2u128)), 0..4),
         prop::collection::vec(0..5usize, 0..3),
         prop::collection::vec(0..5usize, 0..3),
         0..2usize,
@@ -900,11 +953,12 @@ fn build(raw: &Raw) -> PublishSnapshot {
     }
 
     let mut deleted = BTreeSet::new();
-    for (n, deleted_at) in &raw.item_deletions {
+    for (n, deleted_at, base) in &raw.item_deletions {
         if deleted.insert(*n) {
             snapshot.deletions.push(Deletion::Item {
                 id: item(*n),
                 deleted_at: *deleted_at,
+                base: base.map(rev),
             });
         }
     }
@@ -1325,13 +1379,24 @@ proptest! {
             }
         }
         for d in &s.deletions {
-            if let Deletion::Item { id, deleted_at } = d
+            if let Deletion::Item { id, deleted_at, base } = d
                 && let Some(l) = s.live.items.iter().find(|l| l.id == *id)
             {
                 if others(&OtherTouch::ItemGroup { group: l.group }) {
                     prop_assert!(reported(ITEM, &id.to_string(), true), "cross stage deletion {d:?}");
                 }
-                if l.changed >= *deleted_at {
+                // A deletion recorded against a revision (B432) is judged
+                // by revision ids, any other by time.
+                let modified = match base {
+                    Some(base) => s
+                        .live
+                        .current
+                        .iter()
+                        .find(|c| c.item == *id)
+                        .is_none_or(|c| c.revision != Some(*base)),
+                    None => l.changed >= *deleted_at,
+                };
+                if modified {
                     prop_assert!(reported(ITEM, &id.to_string(), false), "live modified deletion {d:?}");
                 }
             }
@@ -1450,6 +1515,37 @@ proptest! {
                 count == 1,
                 "logical item {group} has {count} Live rows after the plan"
             );
+        }
+    }
+
+    /// B432: no item is reported live modified without a cause: a
+    /// deletion recorded against a revision Live no longer has, a deletion
+    /// by time with a Live change at or after it, or a pending revision
+    /// whose base is not current. An undo's deletion of an item its
+    /// publish created, against the revision Live still has, is never a
+    /// conflict however recently the item changed.
+    #[test]
+    fn every_live_modified_item_has_a_cause(raw in raw()) {
+        let s = build(&raw);
+        for c in detect_conflicts(&s) {
+            if c.entity_type != ITEM || !matches!(c.conflict_type, ConflictType::LiveModified { .. }) {
+                continue;
+            }
+            let id: Uuid = c.entity_id.parse().expect("an item id");
+            let current = s.live.current.iter().find(|l| l.item == id).map(|l| l.revision);
+            let live = s.live.items.iter().find(|l| l.id == id);
+            let by_deletion = s.deletions.iter().any(|d| match d {
+                Deletion::Item { id: d_id, deleted_at, base } if *d_id == id => match base {
+                    Some(base) => current != Some(Some(*base)),
+                    None => live.is_some_and(|l| l.changed >= *deleted_at),
+                },
+                _ => false,
+            });
+            let by_revision = s
+                .revisions
+                .iter()
+                .any(|r| r.item == id && current.is_some_and(|c| c != r.base));
+            prop_assert!(by_deletion || by_revision, "no cause for {c:?}");
         }
     }
 

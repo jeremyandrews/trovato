@@ -120,6 +120,13 @@ pub enum Deletion {
         id: Uuid,
         /// When the deletion was recorded.
         deleted_at: i64,
+        /// The item's current revision on Live when the deletion was
+        /// recorded, when the deletion knows it (an undo deletes an item its
+        /// publish created, B432). With one, the live modified check is by
+        /// revision ids, as for a pending revision: Live's current revision
+        /// is no longer this one. Without, it is by time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<Uuid>,
     },
     /// Delete a URL alias.
     UrlAlias {
@@ -237,7 +244,7 @@ pub struct LiveState {
     /// Config entities.
     pub config: Vec<LiveConfig>,
     /// The current revision of each Live item the stage has a pending
-    /// revision of (B441).
+    /// revision of (B441), or deletes with a base revision (B432).
     #[serde(default)]
     pub current: Vec<LiveCurrent>,
 }
@@ -608,11 +615,24 @@ fn alias_cross_stage(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Vec<C
 
 /// The items the stage deletes, with when each deletion was recorded.
 fn item_deletions(snapshot: &PublishSnapshot) -> Vec<(Uuid, i64)> {
+    item_deletions_with_base(snapshot)
+        .into_iter()
+        .map(|(id, deleted_at, _)| (id, deleted_at))
+        .collect()
+}
+
+/// The items the stage deletes, with when each deletion was recorded and
+/// the Live revision it was recorded against, when it names one.
+fn item_deletions_with_base(snapshot: &PublishSnapshot) -> Vec<(Uuid, i64, Option<Uuid>)> {
     snapshot
         .deletions
         .iter()
         .filter_map(|d| match d {
-            Deletion::Item { id, deleted_at } => Some((*id, *deleted_at)),
+            Deletion::Item {
+                id,
+                deleted_at,
+                base,
+            } => Some((*id, *deleted_at, *base)),
             _ => None,
         })
         .collect()
@@ -658,15 +678,25 @@ fn item_conflict(id: Uuid, title: &str, other_stages: Vec<Uuid>) -> ConflictInfo
 
 /// Deleted items changed on Live after the deletion was recorded.
 ///
-/// Times are whole seconds, so a Live edit in the same second as the deletion
-/// counts as after it: a needless report costs the editor one Overwrite,
-/// where a missed one loses the Live edit.
+/// A deletion that names the Live revision it was recorded against (B432)
+/// is decided by revision ids: Live's current revision is not that one, or
+/// is not known. Any other is decided by time, in whole seconds, so a Live
+/// edit in the same second as the deletion counts as after it: a needless
+/// report costs the editor one Overwrite, where a missed one loses the Live
+/// edit.
 fn item_live_modified(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Vec<ConflictInfo> {
-    item_deletions(snapshot)
+    item_deletions_with_base(snapshot)
         .into_iter()
-        .filter_map(|(id, deleted_at)| {
+        .filter_map(|(id, deleted_at, base)| {
             let live = index.live_items.get(&id)?;
-            (live.changed >= deleted_at).then(|| {
+            let modified = match base {
+                Some(base) => index
+                    .live_current
+                    .get(&id)
+                    .is_none_or(|current| *current != Some(base)),
+                None => live.changed >= deleted_at,
+            };
+            modified.then(|| {
                 labelled(
                     id,
                     &live.title,

@@ -44,6 +44,14 @@
 //! writes a `stage_publish` record in the same transaction.
 //! [`StageService::discard`] removes one entry from the stage, never touching
 //! Live.
+//!
+//! ## Undo a publish
+//!
+//! Every publish record keeps what Live held before each entry it wrote
+//! ([`undo`]). [`StageService::prepare_undo`] builds from it a generated
+//! stage holding the inverse, and [`StageService::undo`] publishes that stage
+//! through [`StageService::publish_reviewed`]: an undo is a publish, with its
+//! conflicts, its record and its own undo.
 
 use anyhow::{Context, Result};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -61,6 +69,7 @@ pub mod review;
 mod screens;
 mod service;
 pub mod status;
+pub mod undo;
 pub use screens::{CompareSide, EntryComparison, EntryDiscard, StageOverview};
 pub use status::{ItemStageEntry, ItemStageStatus, LiveChange, StageCounts};
 
