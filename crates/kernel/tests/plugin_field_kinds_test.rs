@@ -56,7 +56,22 @@ fn apps() -> &'static Apps {
     })
 }
 
+/// The fixture's `plugin_status` row, which both apps read as they boot:
+/// one copy of this file in another process setting it while this one boots
+/// would give the "on" app a disabled plugin.
+static STATUS_TURN: common::SiteLock =
+    common::SiteLock::new("plugin_status:trovato_field_kind_ref");
+
 fn build_apps() -> Apps {
+    let handle = common::shared_runtime_handle();
+    handle.block_on(STATUS_TURN.hold_while(async {
+        tokio::task::spawn_blocking(build_apps_in_turn)
+            .await
+            .expect("app init task panicked")
+    }))
+}
+
+fn build_apps_in_turn() -> Apps {
     {
         let handle = common::shared_runtime_handle();
         let dir = common::plugin_copy::copy_with_manifest(PLUGIN, |manifest| manifest.to_string());

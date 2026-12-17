@@ -360,7 +360,7 @@ fn menu_link_writes_are_audited() {
         let app = app().await;
         let links = app.state.menu_links();
         let create = serde_json::from_value(serde_json::json!({
-            "menu_name": "main", "path": "/b88b", "title": unique("Audited link")
+            "menu_name": "main", "path": format!("/{}", unique("b88b")), "title": unique("Audited link")
         }))
         .unwrap();
         let link = links.create(create).await.expect("create link");
