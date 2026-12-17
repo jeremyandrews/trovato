@@ -2150,11 +2150,14 @@ temp_case "temp guard: a variable named temp_dir passes" 0 'let p = temp_dir.joi
 
 # ── ci-check-image-registries (B575g, in Rust since B575u) ──────────────────
 # The cases are also the crate's unit tests (crates/ci-tools); here they run
-# through the binary, end to end. Through `cargo run`, so each case runs what
-# this tree builds wherever Cargo is configured to put it; the first call
-# builds it.
+# through the binary, end to end. Built once, here, through
+# scripts/ci-tools-bin.sh, so every case runs what this tree builds wherever
+# Cargo is configured to put it, and none pays for `cargo run` (B575ad).
 
-reg_bin() { cargo run --locked --quiet --manifest-path "$ROOT/Cargo.toml" -p trovato-ci-tools --bin ci-check-image-registries -- "$@"; }
+# shellcheck source=scripts/ci-tools-bin.sh
+. "$ROOT/scripts/ci-tools-bin.sh"
+ci_tools_build
+reg_bin() { "$CI_CHECK_IMAGE_REGISTRIES" "$@"; }
 reg() { printf '%s\n' "$1" > "$WORK/reg.yml"; reg_bin "$WORK/reg.yml"; }
 expect "registries: the repository passes" 0 reg_bin
 expect "registries: a missing file fails" 1 reg_bin "$WORK/no-such-file.yml"
@@ -2223,6 +2226,26 @@ expect "registries: a variable passes" 0 reg '        image: ${{ matrix.image }}
 expect "registries: a comment passes" 0 reg '        # image: postgres:16 was here'
 expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
 expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name "$NAME" "$IMAGE" server /data'
+
+# ── ci-tools-bin.sh (B575ad) ────────────────────────────────────────────────
+# A failed build, or one that names no binary, leaves no CI_CHECK_ path
+# behind, even one the caller inherited from another build or checkout, so a
+# guard can never pass by running a stale binary. A fake cargo on PATH.
+
+mkdir -p "$WORK/fakecargo-fail" "$WORK/fakecargo-nobin"
+printf '#!/bin/sh\necho "error: could not compile" >&2\nexit 101\n' > "$WORK/fakecargo-fail/cargo"
+printf '#!/bin/sh\necho %s\n' "'{\"reason\":\"build-finished\",\"success\":true}'" > "$WORK/fakecargo-nobin/cargo"
+chmod +x "$WORK/fakecargo-fail/cargo" "$WORK/fakecargo-nobin/cargo"
+# helper_left_nothing <fake cargo dir>: with every path inherited, the build
+# must fail and leave none set.
+helper_left_nothing() {
+  CI_CHECK_IMAGE_REGISTRIES=/usr/bin/true CI_CHECK_NO_NEW_PYTHON=/usr/bin/true FLAKE_GATE=/usr/bin/true FLAKE_LINT=/usr/bin/true PATH="$1:$PATH" \
+    bash -c '. "$0/scripts/ci-tools-bin.sh"; if ci_tools_build; then exit 1; fi
+      [ -z "${CI_CHECK_IMAGE_REGISTRIES:-}${CI_CHECK_NO_NEW_PYTHON:-}${FLAKE_GATE:-}${FLAKE_LINT:-}" ]' "$ROOT"
+}
+expect "ci-tools-bin: a failed build unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-fail"
+expect "ci-tools-bin: a build naming no binary unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-nobin"
+expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_LINT"
 
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 

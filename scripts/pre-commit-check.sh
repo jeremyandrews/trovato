@@ -42,9 +42,13 @@ run_check() {
 # --- Always run: format + clippy (matches CI: Format + Clippy jobs) ---
 run_check "Format check" cargo fmt --all -- --check
 # No Docker Hub images in CI, and no new Python (matches CI: the Format job;
-# B575g, B575u). Both are Rust binaries in crates/ci-tools.
-run_check "No Docker Hub images" cargo run --locked --quiet -p trovato-ci-tools --bin ci-check-image-registries
-run_check "No new Python files" cargo run --locked --quiet -p trovato-ci-tools --bin ci-check-no-new-python
+# B575g, B575u). Both are Rust binaries in crates/ci-tools, built once and
+# called directly (scripts/ci-tools-bin.sh, B575ad); a failed build fails both.
+# shellcheck source=scripts/ci-tools-bin.sh
+. "$(dirname "$0")/ci-tools-bin.sh"
+ci_tools_build || true
+run_check "No Docker Hub images" "${CI_CHECK_IMAGE_REGISTRIES:-false}"
+run_check "No new Python files" "${CI_CHECK_NO_NEW_PYTHON:-false}"
 # --workspace so the plugin crates are linted too; they are workspace members
 # that were not in default-members, so a plain `cargo clippy` skipped them.
 run_check "Clippy" cargo clippy --workspace --all-features --all-targets -- -D warnings
@@ -81,10 +85,10 @@ run_check "Migration compatibility rule" cargo test --all --lib migration_rule
 run_check "CI timing scripts" ./scripts/ci-scripts-test.sh
 run_check "CI time budget gates on recorded timings" ./scripts/ci-time-budgets-test.sh
 run_check "Flake hunt script" ./scripts/ci-flake-hunt-test.sh
-# The flake lint and the flake gate's own tests (mirrors CI: the Flake gate
-# job's first steps; B575n). No database, no build.
+# The flake lint (mirrors CI: the Flake gate job's first step; B575n, in Rust
+# since B575v). No database; it builds only crates/ci-tools. The flake gate's
+# and the lint's own tests are library tests, run with "Unit tests" above.
 run_check "Flake lint" ./scripts/flake-lint.sh
-run_check "Flake gate and lint tests" python3 scripts/flake_gate_test.py
 # Every bundled font carries an allowed licence, its checksums and a row in
 # static/fonts/LICENCES.md (mirrors CI: the Test job's font licence step).
 run_check "Font licences" ./scripts/check-font-licences.sh
