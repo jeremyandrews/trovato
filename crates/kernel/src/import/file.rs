@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use super::record::FileRecord;
-use super::{Outcome, Run, SiteTable, refuse_other_site, require_id, require_user};
+use super::{Outcome, Run, SiteTable, author_of, refuse_other_site, require_id, require_user};
 use crate::file::{FileService, FileStatus, is_not_found};
 
 /// A stored file, as a record would describe it, with the storage URI import
@@ -77,8 +77,9 @@ async fn check_local_containment(root: &Path, rel: &str) -> Result<()> {
 /// Import one `file` record: a file already in the store, registered under
 /// the id, owner and date the record gives. Never copies, moves or rewrites
 /// the file.
-pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outcome> {
+pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<Outcome> {
     require_id(r.id, "id")?;
+    r.owner_id = author_of(run, r.owner_id).await?;
     require_user(run, r.owner_id, "owner_id").await?;
     let filename = r.filename.trim();
     if filename.is_empty() {

@@ -37,30 +37,67 @@ pub fn new_field_access_cache() -> Cache<(Option<Uuid>, String), bool> {
         .build()
 }
 
+/// Who is acting: the explicit principal behind every request and background job.
+///
+/// Never inferred from an id: an anonymous visitor has no account, a person is
+/// their account, and background work is the `system` service account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Actor {
+    /// A visitor who is not signed in. No account, never an author or owner.
+    Anonymous,
+    /// A signed in person, acting as their account.
+    User(Uuid),
+    /// Background work (cron, the queue worker, plugin background calls),
+    /// acting as the `system` service account with the given id.
+    System(Uuid),
+}
+
+impl Actor {
+    /// The account the actor acts as: `None` for the anonymous visitor.
+    pub fn account_id(&self) -> Option<Uuid> {
+        match self {
+            Actor::Anonymous => None,
+            Actor::User(id) | Actor::System(id) => Some(*id),
+        }
+    }
+
+    /// Whether this actor is the author (or owner) named by `author`.
+    ///
+    /// The one ownership check. False for every actor that is not a signed in
+    /// person, so an anonymous visitor or a background job is never the author
+    /// of an item and the "own" grants never reach them.
+    pub fn is_author(&self, author: Uuid) -> bool {
+        matches!(self, Actor::User(id) if *id == author)
+    }
+}
+
+/// The value of [`UserContext::id`] for the anonymous visitor, who has no
+/// account. A placeholder only: never stored, never compared (use
+/// [`UserContext::actor`]).
+const ANONYMOUS_PLACEHOLDER: Uuid = Uuid::nil();
+
 /// User context for the current request.
 #[derive(Debug, Clone)]
 pub struct UserContext {
-    /// User ID (Uuid::nil() for anonymous).
+    /// The account id the context acts as, for binding into a row.
+    ///
+    /// Meaningful only when [`UserContext::actor`] is [`Actor::User`] or
+    /// [`Actor::System`]. For the anonymous visitor it is a placeholder that
+    /// names no account, is never stored and is never compared: who is acting
+    /// is [`UserContext::actor`], not this value.
     pub id: Uuid,
     /// Whether the user is authenticated.
     pub authenticated: bool,
     /// Cached permissions for the user.
     pub permissions: Vec<String>,
-    /// Kernel-internal background principal marker (P11c / D-40).
-    ///
-    /// `true` only for the cron and queue-worker dispatch contexts the kernel
-    /// builds through [`RequestServices::for_background`] — set exclusively by
-    /// [`UserContext::background`]. **No web/session/auth middleware path
-    /// constructs or inherits this marker** (the structural invariant that makes
-    /// the background-AI principal safe): every request-handling context is built
-    /// with [`UserContext::anonymous`] or [`UserContext::authenticated`], both of
-    /// which leave this `false`.
-    ///
-    /// The marker authorizes background AI (`ai-request`) **only when the calling
-    /// plugin also holds the `ai_background` manifest capability** (D-41); it does
-    /// **not** grant the human `use ai` permission plane, which stays the sole
-    /// gate for web/user AI calls.
-    background: bool,
+    /// Who is acting. [`Actor::System`] is the kernel's background work, acting
+    /// as the `system` service account and holding only what its role grants;
+    /// it is built only by [`UserContext::system`], never by a web, session or
+    /// auth path. It also gates background AI (`ai-request`, with the
+    /// `ai_background` manifest capability, D-41) and the `item_background`
+    /// capabilities, which are separate from access: they say a plugin may ask,
+    /// not what the account may do.
+    actor: Actor,
 
     /// The `users.is_admin` column, carried rather than inferred.
     ///
@@ -118,10 +155,10 @@ impl UserContext {
     /// Create context for anonymous user.
     pub fn anonymous() -> Self {
         Self {
-            id: Uuid::nil(),
+            id: ANONYMOUS_PLACEHOLDER,
             authenticated: false,
             permissions: Vec::new(),
-            background: false,
+            actor: Actor::Anonymous,
             is_admin: false,
             roles: vec![crate::models::role::well_known::ANONYMOUS_ROLE_NAME.to_string()],
             name: None,
@@ -140,7 +177,7 @@ impl UserContext {
             id,
             authenticated: true,
             permissions,
-            background: false,
+            actor: Actor::User(id),
             is_admin: false,
             roles: Vec::new(),
             name: None,
@@ -161,7 +198,7 @@ impl UserContext {
             id,
             authenticated: true,
             permissions,
-            background: false,
+            actor: Actor::User(id),
             is_admin: true,
             roles: Vec::new(),
             name: None,
@@ -170,26 +207,54 @@ impl UserContext {
         }
     }
 
-    /// Create the kernel-internal background principal (P11c / D-40).
+    /// The kernel's background principal: the `system` service account
+    /// acting with `permissions`, what its role grants.
     ///
-    /// Carried only by cron and queue-worker dispatch (the `for_background`
-    /// contexts). It is **not** authenticated and holds **no** permissions — it
-    /// carries no human identity and does not satisfy the `use ai` permission
-    /// plane. Its sole authority is to authorize `ai-request` from a plugin that
-    /// declared the `ai_background` capability. Never construct this from a
-    /// web/session/auth path.
-    pub fn background() -> Self {
+    /// Carried by cron, the queue worker and plugin background calls. It holds
+    /// **only** the permissions passed in; being background bypasses nothing.
+    /// It does not satisfy the `use ai` permission plane; its AI authority is
+    /// the separate `ai_background` capability a plugin declares (D-41). Built
+    /// from the account row by [`crate::services::system_account`]; never
+    /// construct this from a web, session or auth path.
+    pub fn system(account_id: Uuid, permissions: Vec<String>) -> Self {
         Self {
-            id: Uuid::nil(),
-            authenticated: false,
-            permissions: Vec::new(),
-            background: true,
+            id: account_id,
+            authenticated: true,
+            permissions,
+            actor: Actor::System(account_id),
             is_admin: false,
-            roles: Vec::new(),
-            name: None,
+            roles: vec![crate::models::role::well_known::SYSTEM_ROLE_NAME.to_string()],
+            name: Some(crate::models::user::SYSTEM_ACCOUNT_NAME.to_string()),
             admin_ceiling: None,
             scope_limited: false,
         }
+    }
+
+    /// A system principal whose account is not loaded: it holds no
+    /// permission and its id names no row, so anything it writes is refused.
+    /// For the gates that only ask *who* is acting (the background AI plane,
+    /// the `item_background` capability) and for tests of them.
+    pub fn system_unloaded() -> Self {
+        Self::system(Uuid::now_v7(), Vec::new())
+    }
+
+    /// Who is acting. The one answer to "who", never derived from an id.
+    pub fn actor(&self) -> Actor {
+        self.actor
+    }
+
+    /// Whether this context is the author of a row whose author is `author`.
+    ///
+    /// True only for a signed in person acting as that account: false for the
+    /// anonymous visitor and for the system principal, whatever the stored id
+    /// (B378).
+    pub fn is_author(&self, author: Uuid) -> bool {
+        self.actor.is_author(author)
+    }
+
+    /// Whether the anonymous visitor is acting.
+    pub fn is_anonymous(&self) -> bool {
+        self.actor == Actor::Anonymous
     }
 
     /// This context carrying `roles` as the names of the user's roles.
@@ -262,8 +327,10 @@ impl UserContext {
     /// `effective_permissions` on this value need the role grants passed in. See [`crate::permission_model`].
     pub fn principal(&self) -> crate::permission_model::Principal {
         use crate::permission_model::{Kind, Principal};
-        let kind = if self.background {
-            Kind::Background
+        let kind = if self.is_background() {
+            Kind::System {
+                roles: Default::default(),
+            }
         } else if self.is_admin || self.admin_ceiling.is_some() {
             Kind::Admin {
                 roles: Default::default(),
@@ -298,10 +365,10 @@ impl UserContext {
 
     /// Whether this is the kernel-internal background principal (P11c / D-40).
     ///
-    /// `true` only for contexts built by [`UserContext::background`]; every
+    /// `true` only for contexts built by [`UserContext::system`]; every
     /// web-constructed context returns `false`.
     pub fn is_background(&self) -> bool {
-        self.background
+        matches!(self.actor, Actor::System(_))
     }
 }
 
@@ -886,7 +953,8 @@ mod tests {
     #[test]
     fn anonymous_user_context() {
         let ctx = UserContext::anonymous();
-        assert_eq!(ctx.id, Uuid::nil());
+        assert_eq!(ctx.actor(), Actor::Anonymous);
+        assert_eq!(ctx.actor().account_id(), None);
         assert!(!ctx.authenticated);
         assert!(ctx.permissions.is_empty());
         assert!(!ctx.has_permission("admin"));
@@ -906,30 +974,42 @@ mod tests {
     }
 
     #[test]
-    fn background_principal_marker_only_from_background_ctor() {
+    fn background_principal_marker_only_from_system_ctor() {
         // P11c / D-40 structural invariant: the background marker is set by
-        // `UserContext::background()` and by *no* web-constructible constructor.
-        assert!(UserContext::background().is_background());
+        // `UserContext::system` and by *no* web-constructible constructor.
+        let account = Uuid::now_v7();
+        assert!(UserContext::system(account, Vec::new()).is_background());
         assert!(!UserContext::anonymous().is_background());
         assert!(
             !UserContext::authenticated(Uuid::now_v7(), vec!["use ai".to_string()]).is_background(),
-            "an authenticated web user — even one holding 'use ai' — is never a background principal"
+            "an authenticated web user, even one holding 'use ai', is never a background principal"
         );
         assert!(!UserContext::default().is_background());
 
-        // The background principal carries no human identity or permissions: it
-        // must not satisfy the `use ai` permission plane on its own.
-        let bg = UserContext::background();
-        assert!(!bg.authenticated);
-        assert!(bg.permissions.is_empty());
+        // The system principal is a real account that holds only what its role
+        // grants: it must not satisfy the `use ai` permission plane on its own.
+        let bg = UserContext::system(account, vec!["access content".to_string()]);
+        assert_eq!(bg.actor(), Actor::System(account));
         assert!(!bg.has_permission("use ai"));
-        assert_eq!(bg.id, Uuid::nil());
+        assert!(!bg.can("use ai"), "being background bypasses nothing");
+        assert!(bg.can("access content"));
+    }
+
+    #[test]
+    fn only_a_signed_in_person_is_ever_an_author() {
+        let id = Uuid::now_v7();
+        assert!(UserContext::authenticated(id, Vec::new()).is_author(id));
+        assert!(UserContext::administrator(id, Vec::new()).is_author(id));
+        assert!(!UserContext::authenticated(id, Vec::new()).is_author(Uuid::now_v7()));
+        assert!(!UserContext::anonymous().is_author(id));
+        assert!(!UserContext::anonymous().is_author(Uuid::nil()));
+        assert!(!UserContext::system(id, Vec::new()).is_author(id));
     }
 
     #[test]
     fn request_state_default() {
         let state = RequestState::default();
-        assert_eq!(state.user.id, Uuid::nil());
+        assert_eq!(state.user.actor(), Actor::Anonymous);
         assert!(!state.user.authenticated);
         assert!(!state.has_services());
     }

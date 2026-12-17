@@ -502,7 +502,7 @@ impl GroupService {
     }
 
     fn authenticated(user: &UserContext) -> Result<()> {
-        if user.authenticated && !user.id.is_nil() {
+        if matches!(user.actor(), crate::tap::Actor::User(_)) {
             Ok(())
         } else {
             Err(GroupError::AnonymousMember.into())
@@ -902,7 +902,7 @@ impl GroupService {
                 .await?;
             }
             None => {
-                let owner = (!actor.id.is_nil()).then_some(actor.id);
+                let owner = matches!(actor.actor(), crate::tap::Actor::User(_)).then_some(actor.id);
                 insert_member(&mut tx, group_id, user_id, owner, MemberState::Invited).await?;
                 sqlx::query(
                     "UPDATE group_relationship SET data = $3 WHERE group_id = $1 \
@@ -1010,7 +1010,7 @@ impl GroupService {
         if matches!(&current, Some((s, _)) if s == "active") {
             return Err(GroupError::AlreadyMember.into());
         }
-        let owner = (!actor.id.is_nil()).then_some(actor.id);
+        let owner = matches!(actor.actor(), crate::tap::Actor::User(_)).then_some(actor.id);
         Self::activate(
             &mut tx,
             group_id,

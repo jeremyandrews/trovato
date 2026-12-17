@@ -106,7 +106,7 @@ pub async fn resolve_target(
                 return Err(not_found);
             }
             if comment.status != CommentStatus::Published.as_i16() {
-                let is_author = viewer.authenticated && viewer.id == comment.author_id;
+                let is_author = viewer.is_author(comment.author_id);
                 if !is_author && !viewer.can("administer comments") {
                     return Err(not_found);
                 }
@@ -285,7 +285,10 @@ async fn after_commit(
         crate::edge_cache::tags::ITEMS.to_string(),
     ]);
     let payload = event_payload(kind, target, user_id, outcome);
-    let request = RequestState::new(UserContext::background(), state.tap_services().clone());
+    let request = RequestState::new(
+        crate::services::system_account::context_or_unloaded(state.db()).await,
+        state.tap_services().clone(),
+    );
     state
         .tap_dispatcher()
         .dispatch("tap_vote", &payload.to_string(), request)

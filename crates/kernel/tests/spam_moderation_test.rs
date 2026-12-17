@@ -104,7 +104,7 @@ fn background_state(pool: &PgPool, runtime: Arc<PluginRuntime>) -> RequestState 
     let services =
         RequestServices::for_background(pool.clone(), ai_providers, None, reqwest::Client::new())
             .with_plugin_runtime(runtime);
-    RequestState::new(UserContext::background(), services)
+    RequestState::new(UserContext::system_unloaded(), services)
 }
 
 fn cron_with(pool: PgPool, disp: Arc<TapDispatcher>) -> Arc<CronService> {

@@ -4,6 +4,24 @@ Every command reads the same settings as the server (environment, or `.env` in
 the working directory); `DATABASE_URL` is always required. `trovato --help`
 and `trovato <command> --help` print the same, from the binary.
 
+## Who a command acts as
+
+A command acts as a named account, never as a special id. By default it is the
+`system` service account, which holds only what the `system` role grants (see
+[admin permissions](admin-permissions.md)). `--as <user>` runs it as that
+person instead (an active account on the network, never a service account),
+with exactly the access their roles grant; an administrator keeps the
+administrator's.
+
+Which commands ask: `item delete` and `item revision-delete` decide with the
+account's access on the item's own site (without `--as`, that site's own
+`system` account, so a network grant never reaches a site), and `stage`
+refuses a `--as` account without `publish stages`. The commands that administer
+the install itself (`user`, `site`, `plugin`, `migrate`, `import`, `config`,
+and `stage` without `--as`) act with the database access whoever runs them
+already has. Configuration import authors what it writes as the `system`
+account; the content importer keeps each record's own author.
+
 | Command | What it does |
 |---|---|
 | `trovato` / `trovato serve` | Start the HTTP server. |

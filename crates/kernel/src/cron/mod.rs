@@ -696,8 +696,7 @@ async fn run_queue_job_inner(
     // `services` comes from `CronService::background_services`, the builder
     // `tap_cron` uses too, so the rate limiter and the email service reach a
     // queue worker exactly as they reach cron.
-    let state = RequestState::new(crate::tap::UserContext::background(), services)
-        .with_invocation_sink(invocation_sink);
+    let db = services.db.clone();
 
     let budget = dispatcher
         .runtime()
@@ -706,10 +705,18 @@ async fn run_queue_job_inner(
     let started = std::time::Instant::now();
     // On the site the job was enqueued from, so every host call the worker
     // makes reads and writes that site's rows (hosted tenancy part 4).
-    let outcome = crate::tenant_scope::for_job(
-        job.tenant_id,
-        dispatcher.dispatch_to_plugin_outcome("tap_queue_worker", &input_json, &plugin_name, state),
-    )
+    let outcome = crate::tenant_scope::for_job(job.tenant_id, async {
+        // Inside the job's scope: the site's own `system` account, never the
+        // network's, so a site job holds only what the site's role grants.
+        let state = RequestState::new(
+            crate::services::system_account::context_or_unloaded(&db).await,
+            services,
+        )
+        .with_invocation_sink(invocation_sink);
+        dispatcher
+            .dispatch_to_plugin_outcome("tap_queue_worker", &input_json, &plugin_name, state)
+            .await
+    })
     .await;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -1986,7 +1993,7 @@ impl CronService {
                 // capability may call AI from `tap_cron`. The marker never
                 // reaches a web/session context.
                 let state = RequestState::new(
-                    crate::tap::UserContext::background(),
+                    crate::services::system_account::context_or_unloaded(&self.pool).await,
                     self.background_services(dispatcher),
                 );
                 if crate::background_fair::hosted() {
@@ -2379,19 +2386,21 @@ impl CronService {
             |site| {
                 let dispatcher = dispatcher.clone();
                 let ran = ran.clone();
-                let state = RequestState::new(
-                    crate::tap::UserContext::background(),
-                    self.background_services(&dispatcher),
-                );
+                let services = self.background_services(&dispatcher);
+                let pool = self.pool.clone();
                 async move {
                     let scope = crate::tenant_scope::Scope {
                         tenant: site,
                         network_host: site == crate::models::tenant::DEFAULT_TENANT_ID,
                     };
-                    let results = crate::tenant_scope::scope(
-                        scope,
-                        dispatcher.dispatch("tap_cron", input_json, state),
-                    )
+                    let results = crate::tenant_scope::scope(scope, async {
+                        // Inside the site's scope: the site's own `system` account.
+                        let state = RequestState::new(
+                            crate::services::system_account::context_or_unloaded(&pool).await,
+                            services,
+                        );
+                        dispatcher.dispatch("tap_cron", input_json, state).await
+                    })
                     .await;
                     if let Ok(mut ran) = ran.lock() {
                         ran.extend(
@@ -2968,7 +2977,7 @@ impl CronService {
         {
             return BTreeMap::new();
         }
-        let state = self.background_state(dispatcher);
+        let state = self.background_state(dispatcher).await;
         match dispatcher
             .dispatch_to_plugin("tap_queue_info", "{}", plugin_name, state)
             .await
@@ -2988,7 +2997,7 @@ impl CronService {
         input_json: &str,
     ) -> Option<crate::tap::DispatchOutcome> {
         let dispatcher = self.tap_dispatcher.as_ref()?;
-        let state = self.background_state(dispatcher);
+        let state = self.background_state(dispatcher).await;
         Some(
             dispatcher
                 .dispatch_to_plugin_outcome(tap_name, input_json, plugin_name, state)
@@ -3006,12 +3015,12 @@ impl CronService {
 
     /// Build a background `RequestState` for kernel-internal tap dispatch.
     ///
-    /// Carries the P11c / D-40 background principal so a plugin holding the
-    /// `ai_background` capability may call AI from `tap_queue_worker`; the marker
-    /// never reaches a web/session context.
-    fn background_state(&self, dispatcher: &Arc<TapDispatcher>) -> RequestState {
+    /// Carries the `system` service account (holding its role's grants) so a
+    /// plugin holding the `ai_background` capability may call AI from
+    /// `tap_queue_worker`; it never reaches a web/session context.
+    async fn background_state(&self, dispatcher: &Arc<TapDispatcher>) -> RequestState {
         RequestState::new(
-            crate::tap::UserContext::background(),
+            crate::services::system_account::context_or_unloaded(&self.pool).await,
             self.background_services(dispatcher),
         )
     }
@@ -3739,7 +3748,14 @@ mod tests {
         use crate::plugin::{PluginConfig, PluginRuntime};
         use crate::tap::TapRegistry;
 
-        let pool = PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").expect("lazy pool");
+        // A lazy pool that cannot reach a database, and gives up at once: the
+        // background state looks for the `system` account and, finding no
+        // database, falls back to the unloaded principal. The default
+        // acquire timeout would make this test wait thirty seconds for it.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .expect("lazy pool");
         let redis = RedisClient::open("redis://127.0.0.1:1/").expect("redis client");
         let runtime = PluginRuntime::new(&PluginConfig::default()).expect("plugin runtime");
         let registry = Arc::new(TapRegistry::from_plugins(&runtime));
@@ -3764,7 +3780,7 @@ mod tests {
             "the one gather service, not a copy"
         );
 
-        let state = cron.background_state(&dispatcher);
+        let state = cron.background_state(&dispatcher).await;
         assert!(state.user.is_background(), "still the background principal");
         let carried = state
             .services()

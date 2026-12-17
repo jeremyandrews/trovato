@@ -1257,19 +1257,17 @@ fn loading_permissions_on_a_site_costs_no_extra_statement() {
         NETWORK_ROLES.hold_shared().await;
         let owner = account(app, "owner").await;
         let (_host, one, _machine) = seed_site(app, "bg52b-count", owner.id).await;
-        let anonymous = User::find_by_id(&app.db, trovato_kernel::models::user::ANONYMOUS_USER_ID)
-            .await
-            .expect("load the anonymous user")
-            .expect("the anonymous user exists");
         let mut counts = Vec::new();
-        for user in [&anonymous, &owner] {
+        for user in [None, Some(&owner)] {
             let profile = Arc::new(RequestProfile::new(None, false));
             let access = profile::scope(
                 profile.clone(),
-                tenant_scope::scope(
-                    scope_of(one),
-                    app.state.permissions().user_access_fresh(user),
-                ),
+                tenant_scope::scope(scope_of(one), async {
+                    match user {
+                        None => app.state.permissions().anonymous_access_fresh().await,
+                        Some(user) => app.state.permissions().user_access_fresh(user).await,
+                    }
+                }),
             )
             .await
             .expect("load the access");

@@ -102,7 +102,7 @@ async fn item_created_at(
             Some(created),
             None,
             retention,
-            &UserContext::background(),
+            &common::system_context(&app.db).await,
         )
         .await
         .unwrap();
@@ -312,7 +312,7 @@ fn a_new_revision_copies_the_items_window() {
         let (author, _) = account(app, "retcopy").await;
         let now = chrono::Utc::now().timestamp();
         let item = item_created_at(app, author, "copies", Some(40), now).await;
-        let admin = UserContext::background();
+        let admin = common::system_context(&app.db).await;
         app.state
             .items()
             .update(
@@ -577,7 +577,11 @@ fn deleting_an_account_writes_the_ledger_and_a_restore_is_erased_again() {
         assert!(
             app.state
                 .users()
-                .delete(id, &UserContext::background(), app.state.session_registry())
+                .delete(
+                    id,
+                    &common::system_context(&app.db).await,
+                    app.state.session_registry()
+                )
                 .await
                 .unwrap()
         );
@@ -759,5 +763,100 @@ fn a_ledger_window_too_long_for_a_date_prunes_nothing() {
                 .await
                 .unwrap();
         assert!(kept);
+    });
+}
+
+/// A site's expired revisions go only as its own `system` role allows:
+/// without `delete revisions` they stay, and granting it deletes them.
+#[test]
+fn a_sites_revisions_expire_only_as_its_system_role_allows() {
+    run_test(async {
+        ENFORCE.hold().await;
+        let app = shared_app().await;
+        app.ensure_conference_type().await;
+        let machine = format!("bg95-ret-{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let tenant = trovato_kernel::models::tenant::Tenant::create(&app.db, &machine, &machine)
+            .await
+            .expect("a site")
+            .id;
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE tenant_id = $1")
+                .bind(tenant)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
+                .bind(tenant)
+                .execute(&pool)
+                .await;
+        });
+        let author: Uuid = sqlx::query_scalar(
+            "SELECT id FROM users WHERE tenant_id = $1 AND service_kind = 'deleted'",
+        )
+        .bind(tenant)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let item = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
+             language, stage_id, item_group_id, tenant_id) \
+             VALUES ($1, 'conference', 'bg95 site revisions', $2, 1, $3, $3, '{}'::jsonb, 'en', $4, $1, $5)",
+        )
+        .bind(item)
+        .bind(author)
+        .bind(now - 100 * DAY)
+        .bind(trovato_kernel::models::stage::LIVE_STAGE_ID)
+        .bind(tenant)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let old = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
+             retention_days, tenant_id) \
+             VALUES ($1, $2, $3, 'older', 1, '{}'::jsonb, $4, 'seed', 5, $5)",
+        )
+        .bind(old)
+        .bind(item)
+        .bind(author)
+        .bind(now - 20 * DAY)
+        .bind(tenant)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let alive = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM item_revision WHERE id = $1")
+                .bind(old)
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+                == 1
+        };
+
+        sqlx::query(
+            "DELETE FROM role_permissions WHERE permission = 'delete revisions' \
+             AND role_id = (SELECT id FROM roles WHERE tenant_id = $1 AND local_name = 'system')",
+        )
+        .bind(tenant)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        trovato_kernel::services::system_account::clear_cached_tenant(tenant);
+        app.state.items().enforce_retention(now).await.unwrap();
+        assert!(alive().await, "the site's role does not grant it: it stays");
+
+        sqlx::query(
+            "INSERT INTO role_permissions (role_id, permission) \
+             SELECT id, 'delete revisions' FROM roles WHERE tenant_id = $1 AND local_name = 'system'",
+        )
+        .bind(tenant)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        trovato_kernel::services::system_account::clear_cached_tenant(tenant);
+        app.state.items().enforce_retention(now).await.unwrap();
+        assert!(!alive().await, "granted, the revision goes");
     });
 }

@@ -839,10 +839,10 @@ impl GatherQueryBuilder {
         })
     }
 
-    /// The id the viewer's private rows are matched against; the nil uuid
+    /// The account the viewer's private rows are matched against; `None`
     /// (matching nothing) for an anonymous or absent viewer.
-    fn viewer_id(&self) -> Uuid {
-        self.viewer.as_ref().map_or(Uuid::nil(), |v| v.id)
+    fn viewer_id(&self) -> Option<Uuid> {
+        self.viewer.as_ref().and_then(|v| v.actor().account_id())
     }
 
     /// The registered row scope and the `conditions` of `rel`, as predicates
