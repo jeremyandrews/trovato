@@ -58,6 +58,15 @@ signatures are the same, so no plugin is rebuilt. A plugin that compared a role
 name to the literal "authenticated user" must compare to `authenticated`; none
 in this repository did.
 
+A group type a plugin saves (`save-group-type`), a config file imports or the
+admin form posts may still name a site role the old way. `GroupService::save_type`
+stores each mapped site role as the machine name it means: `anonymous user` and
+`authenticated user` become `anonymous` and `authenticated`, and any other name
+that is not a machine name is folded the way the migration derived machine names
+(`Site editor` becomes `site_editor`). So a caller written before machine names
+keeps mapping the role it meant rather than silently mapping none, and the
+request path still compares plain machine names.
+
 ## One authenticated row in the AI budget table
 
 The AI budget page listed every role and then added a pseudo role named

@@ -55,6 +55,8 @@ Every role belongs to one group type and has one scope:
 - **Outsider**: applies to a site user who is not an active member of the
   group, anonymous visitors included, when they hold one of the role's
   mapped site roles (by machine name: `anonymous`, `authenticated`, or any other role's).
+  A name from before machine names (`authenticated user`) is stored as the
+  machine name it means when the type is saved.
   A visitor who is not signed in holds `anonymous` and no other site
   role.
 - **Insider**: applies to an active member holding one of its mapped site
