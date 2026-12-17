@@ -195,7 +195,8 @@ Docker Hub by default.
 
 New checks and tools are written in Rust, so the compiler checks their
 types before they run (B575u); the Python and shell checks from before
-stay where they are. `ci-check-no-new-python`, in the same crate and run next to the
+stay where they are until each is ported (the flake gate and lint were, in
+B575v). `ci-check-no-new-python`, in the same crate and run next to the
 image guard, fails when a tracked `*.py` file is not on its allowlist
 (`ALLOWED_PYTHON` in `crates/ci-tools/src/no_new_python.rs`, the files from
 before the rule, each with its reason), and when an entry names a file that
@@ -458,8 +459,9 @@ skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
 
 ### The flake gate
 
-`scripts/flake-gate.sh` selects, by diff against the merge base with
-`origin/main` (the working tree included):
+`scripts/flake-gate.sh` (the `flake-gate` binary of `crates/ci-tools`, whose
+module docs in `src/flake_gate/mod.rs` are its specification) selects, by
+diff against the merge base with `origin/main` (the working tree included):
 
 - every test function the change adds or changes (a changed line anywhere from
   its first attribute to its closing brace, a line of a string literal
@@ -520,8 +522,9 @@ run on `main` tell apart. Fix the test, not the gate.
 In CI it is the *Flake gate* check, required for merge, from its own
 workflow (`.github/workflows/flake-gate.yml`) with no path filter, so a pull
 request CI's Markdown filter skips still reports it. It runs the flake lint
-and the gate's own tests (`scripts/flake_gate_test.py`), selects, and stops
-there in seconds when nothing is selected; otherwise it waits for the CI
+and the gate's own tests (`cargo test -p trovato-ci-tools flake_`), selects,
+and stops there in a few minutes, the toolchain and `crates/ci-tools` built,
+when nothing is selected; otherwise it waits for the CI
 run of the same commit and runs from its Build tests' prebuilt binaries, as a
 Test shard does (`scripts/ci-wait-prebuilt.sh`), with the Test job's services and
 switches (pgvector, the Pagefind CLI, MinIO), and builds only a selected unit

@@ -1,6 +1,6 @@
 # Tests that collide two processes at once
 
-The flake gate (`.github/workflows/flake-gate.yml`, `scripts/flake_gate.py`)
+The flake gate (`.github/workflows/flake-gate.yml`, `crates/ci-tools/src/flake_gate`)
 runs each selected target as two processes at once on one database, one
 Redis and one temporary directory, shuffled, 20 times (5 past a sample of
 40). It runs one target at a time: the two copies of a target meet each

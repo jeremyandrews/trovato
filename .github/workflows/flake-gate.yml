@@ -5,10 +5,10 @@ name: Flake gate
 # before it may merge: two processes at once on one database, Redis and
 # temporary directory, each at the runner's parallelism, beside the rest of
 # its target, in a shuffled order with a printed seed. One failure fails the
-# job. A pull request that changes no test passes in seconds, after the flake
-# lint. Required for merge; there is no label or variable that skips it for a
-# test. scripts/flake_gate.py has the selection and the run;
-# docs/testing-ci.md, "The flake gate", says how to read a failure.
+# job. A pull request that changes no test passes in a few minutes (the
+# toolchain and crates/ci-tools built), after the flake lint. Required for merge; there is no label or variable that skips it for a
+# test. The `flake-gate` binary of crates/ci-tools has the selection and
+# the run; docs/testing-ci.md, "The flake gate", says how to read a failure.
 #
 # Its own workflow, with no path filter: ci.yml skips a Markdown only pull
 # request, and a required check that never reports would hold that pull
@@ -93,12 +93,24 @@ jobs:
         with:
           fetch-depth: 0
 
+      # The toolchain rust-toolchain.toml pins, the one ci.yml's
+      # RUST_TOOLCHAIN repeats (dtolnay/rust-toolchain reads neither). Every
+      # step needs it: the lint, the selection and the gate are Rust
+      # (crates/ci-tools).
+      - name: The pinned toolchain
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: wasm32-wasip1
+
       # A skip with no requirement switch, which CI would report green (a
       # fixed temporary path is ci.yml's check, test-temp-paths-check.sh).
       - name: Flake lint
         run: ./scripts/flake-lint.sh
       - name: Test the flake gate and the lint
-        run: python3 scripts/flake_gate_test.py
+        run: cargo test --locked -p trovato-ci-tools flake_
 
       # From here on, `!cancelled()`: a lint finding does not hide what the
       # gate finds, and the job fails if either does.
@@ -112,17 +124,6 @@ jobs:
           ./scripts/flake-gate.sh --select-only --base "$BASE"
 
       # Everything below only when the selection is not empty.
-      # The toolchain rust-toolchain.toml pins, the one ci.yml's
-      # RUST_TOOLCHAIN repeats (dtolnay/rust-toolchain reads neither).
-      - name: The pinned toolchain
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
-        id: toolchain
-        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@master
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
-        with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-          targets: wasm32-wasip1
       - name: Key the cache on the dev profile
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         id: profile

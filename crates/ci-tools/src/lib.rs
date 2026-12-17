@@ -10,10 +10,16 @@
 //!   mirror exists ([`image_registries`]).
 //! * `ci-check-no-new-python`: no tracked Python file outside the allowlist
 //!   ([`no_new_python`]).
+//! * `flake-gate`: the tests a change adds or changes run 20 times in two
+//!   shuffled lanes before it merges ([`flake_gate`]).
+//! * `flake-lint`: no test skips where CI would report it green
+//!   ([`flake_lint`]).
 //!
 //! Nothing here ships: the crate is not a default member, and no release
 //! build or image builds it.
 
+pub mod flake_gate;
+pub mod flake_lint;
 pub mod image_registries;
 pub mod no_new_python;
 pub mod paths;
