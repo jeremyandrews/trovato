@@ -301,6 +301,7 @@ trovato-kernel::plugin_view_output_test 5.7
 trovato-kernel::plugin_multipart_echo_test 3.0
 trovato-kernel::plugin_view_render_test 1.7
 trovato-kernel::plugin_write_seam_test 5.8
+trovato-kernel::principals_test 31.0
 trovato-kernel::promote_test 4.8
 trovato-kernel::publish_permission_grant_test 4.0
 trovato-kernel::publishing_options_test 5.3
