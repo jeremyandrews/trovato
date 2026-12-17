@@ -479,7 +479,7 @@ async fn send_to_user(
 
     let unsubscribe_url = format!(
         "{}/user/mail/unsubscribe/{}",
-        email.site_url().trim_end_matches('/'),
+        email.link_base(),
         preference.token
     );
     let site_name = crate::models::SiteConfig::site_name_here(db)
@@ -684,7 +684,7 @@ async fn send_to_address(
     let body = format!(
         "{body}\n\n-- \nThis address was given at {site_name} ({}). \
          If that was not you, you can ignore this message.\n",
-        email.site_url().trim_end_matches('/')
+        email.link_base()
     );
 
     let mail = crate::services::email::NewMail::notification(
