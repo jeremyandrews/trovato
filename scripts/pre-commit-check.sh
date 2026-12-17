@@ -81,11 +81,10 @@ run_check "Migration compatibility rule" cargo test --all --lib migration_rule
 run_check "CI timing scripts" ./scripts/ci-scripts-test.sh
 run_check "CI time budget gates on recorded timings" ./scripts/ci-time-budgets-test.sh
 run_check "Flake hunt script" ./scripts/ci-flake-hunt-test.sh
-# The flake lint and the flake gate's own tests (mirrors CI: the Flake gate
-# job's first steps; B575n, in Rust since B575v). No database; they build
-# only crates/ci-tools.
+# The flake lint (mirrors CI: the Flake gate job's first step; B575n, in Rust
+# since B575v). No database; it builds only crates/ci-tools. The flake gate's
+# and the lint's own tests are library tests, run with "Unit tests" above.
 run_check "Flake lint" ./scripts/flake-lint.sh
-run_check "Flake gate and lint tests" cargo test --locked --quiet -p trovato-ci-tools flake_
 # Every bundled font carries an allowed licence, its checksums and a row in
 # static/fonts/LICENCES.md (mirrors CI: the Test job's font licence step).
 run_check "Font licences" ./scripts/check-font-licences.sh

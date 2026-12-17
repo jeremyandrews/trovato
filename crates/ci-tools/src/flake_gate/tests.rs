@@ -76,11 +76,12 @@ exclude = [\"crates/harness\"]
 ";
 
 fn sh(cwd: &Path, args: &[&str]) {
-    let o = Command::new(args[0])
-        .args(&args[1..])
-        .current_dir(cwd)
-        .output()
-        .unwrap();
+    let mut cmd = Command::new(args[0]);
+    // The made-up repository, even when the tests run inside a git hook.
+    for v in super::select::GIT_REPO_ENV {
+        cmd.env_remove(v);
+    }
+    let o = cmd.args(&args[1..]).current_dir(cwd).output().unwrap();
     assert!(
         o.status.success(),
         "{args:?}: {}",
@@ -368,6 +369,40 @@ fn test_a_deleted_line_in_a_test_selects_that_test() {
         "",
     );
     assert_eq!(r.picks(), set([k("it", KERNEL, "alpha_test", "two")]));
+}
+
+#[test]
+fn an_unreadable_changed_test_fails_the_selection() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new();
+    // Untracked, so git lists it without reading it; the gate must.
+    r.write("crates/kernel/tests/zeta_test.rs", "#[test]\nfn z() {}\n");
+    let p = r.root.join("crates/kernel/tests/zeta_test.rs");
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&p).is_ok() {
+        // Running as root: nothing is unreadable.
+        return;
+    }
+    let failed = select(&r.root, "main").err().and_then(|f| f.message);
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let message = failed.expect("an unreadable changed file selected silently");
+    assert!(
+        message.contains("cannot read crates/kernel/tests/zeta_test.rs"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_git_command_ignores_a_hook_s_repository() {
+    let cmd = super::select::git_command(Path::new("."));
+    let removed: BTreeSet<String> = cmd
+        .get_envs()
+        .filter(|(_, v)| v.is_none())
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .collect();
+    for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+        assert!(removed.contains(v), "{v} is inherited");
+    }
 }
 
 #[test]
@@ -1215,4 +1250,29 @@ fn the_arguments_parse_as_argparse_did() {
     assert!(matches!(a(&["--nope"]), Parsed::Error(_)));
     assert!(matches!(a(&["stray"]), Parsed::Error(_)));
     assert_eq!(a(&["-h"]), Parsed::Help);
+    assert!(
+        matches!(a(&["--help=x"]), Parsed::Error(m) if m.contains("ignored explicit argument 'x'"))
+    );
+    assert!(
+        matches!(a(&["--select-only=x"]), Parsed::Error(m) if m.contains("ignored explicit argument 'x'"))
+    );
+    // An empty manifest path is no manifest: Python tested it for truth.
+    assert_eq!(
+        a(&["--prebuilt="]),
+        Parsed::Run(Args {
+            base: "origin/main".into(),
+            ..Args::default()
+        })
+    );
+}
+
+#[test]
+fn the_largest_seed_whose_lanes_fit_is_accepted() {
+    // The last lane's seed is the base plus 2 * RUNS - 1.
+    let top = u64::MAX - (2 * RUNS as u64 - 1);
+    assert_eq!(parse_seed(&top.to_string()), Some(top));
+    assert_eq!(parse_seed(&(top + 1).to_string()), None);
+    assert_eq!(parse_seed("17"), Some(17));
+    assert_eq!(parse_seed("+17"), None);
+    assert_eq!(parse_seed("x"), None);
 }

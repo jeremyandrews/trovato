@@ -250,10 +250,19 @@ pub fn parse_args(argv: &[String]) -> Parsed {
             }
         };
         match opt {
-            "--help" => return Parsed::Help,
+            "--help" => {
+                if let Some(v) = inline {
+                    return err(format!(
+                        "argument -h/--help: ignored explicit argument '{v}'"
+                    ));
+                }
+                return Parsed::Help;
+            }
             "--select-only" => {
-                if inline.is_some() {
-                    return err("argument --select-only: ignored explicit argument".into());
+                if let Some(v) = inline {
+                    return err(format!(
+                        "argument --select-only: ignored explicit argument '{v}'"
+                    ));
                 }
                 args.select_only = true;
             }
@@ -269,12 +278,23 @@ pub fn parse_args(argv: &[String]) -> Parsed {
                 if opt == "--base" {
                     args.base = value;
                 } else {
-                    args.prebuilt = Some(value);
+                    // An empty manifest path is no manifest, as before.
+                    args.prebuilt = (!value.is_empty()).then_some(value);
                 }
             }
         }
     }
     Parsed::Run(args)
+}
+
+/// A `FLAKE_GATE_SEED` value as the base seed, or `None` when it is not
+/// one. The last lane's seed is the base plus `2 * RUNS - 1`, so a seed so
+/// large that it would not fit libtest's u64 is refused here, where Python
+/// passed it on and every process failed.
+pub fn parse_seed(value: &str) -> Option<u64> {
+    let s = value.parse::<u64>().ok()?;
+    (value.bytes().all(|b| b.is_ascii_digit()) && s <= u64::MAX - (2 * RUNS as u64 - 1))
+        .then_some(s)
 }
 
 /// The gate, as the command line runs it: returns the exit code.
@@ -356,15 +376,8 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
         use rand::Rng;
         rand::rngs::OsRng.gen_range(1..(1u64 << 31))
     } else {
-        // A seed so large that a lane's seed would not fit libtest's u64 is
-        // refused here, where Python passed it on and every process failed.
-        match seed_env.parse::<u64>() {
-            Ok(s)
-                if seed_env.bytes().all(|b| b.is_ascii_digit())
-                    && s <= u64::MAX - 2 * RUNS as u64 =>
-            {
-                s
-            }
+        match parse_seed(&seed_env) {
+            Some(s) => s,
             _ => {
                 writeln!(
                     out,

@@ -2,7 +2,7 @@
 //! temporary directory. The case names are those of the Python tests they
 //! replace.
 
-#![allow(clippy::unwrap_used)] // Test code: a failed unwrap is the test failing.
+#![allow(clippy::unwrap_used, clippy::expect_used)] // Test code: a failed unwrap is the test failing.
 
 use super::run;
 
@@ -137,6 +137,15 @@ fn test_an_extension_probe_in_a_test_fails() {
 
 #[test]
 fn test_a_skip_in_a_test_module_declared_by_path_fails() {
+    // `plan_cases.rs` is not named as test code: only the `#[cfg(test)]`
+    // declaration makes it a test module.
+    const CASES: &str = r#"#[test]
+fn t() {
+    if !q("SELECT 1 FROM PG_EXT WHERE extname = 'vector'") {
+        return;
+    }
+}
+"#;
     let (rc, out) = lint(
         &[
             (
@@ -144,26 +153,25 @@ fn test_a_skip_in_a_test_module_declared_by_path_fails() {
                 r#"pub fn plan() {}
 
 #[cfg(test)]
-#[path = "plan_tests.rs"]
+#[path = "plan_cases.rs"]
 mod tests;
 "#,
             ),
-            (
-                "crates/k/src/plan_tests.rs",
-                r#"#[test]
-fn t() {
-    if !q("SELECT 1 FROM PG_EXT WHERE extname = 'vector'") {
-        return;
-    }
-}
-"#,
-            ),
+            ("crates/k/src/plan_cases.rs", CASES),
         ],
         "",
     );
     assert_eq!(rc, 1, "{out}");
-    assert!(out.contains("plan_tests.rs"), "{out}");
+    assert!(out.contains("plan_cases.rs"), "{out}");
     assert!(out.contains("an extension probe"), "{out}");
+    let (rc, out) = lint(
+        &[
+            ("crates/k/src/plan.rs", "pub fn plan() {}\n"),
+            ("crates/k/src/plan_cases.rs", CASES),
+        ],
+        "",
+    );
+    assert_eq!(rc, 0, "undeclared, the file is not test code: {out}");
 }
 
 #[test]
@@ -199,5 +207,30 @@ fn a_skip_anywhere_in_a_shared_helper_crate_is_test_code() {
     assert!(
         out.contains("crates/test-utils/examples/probe.rs:2"),
         "{out}"
+    );
+}
+
+#[test]
+fn an_unreadable_file_fails_the_lint() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    std::fs::write(root.join("scripts/flake-lint-allowlist.txt"), "").unwrap();
+    let p = root.join("crates/k/tests/a_test.rs");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, "#[test]\nfn t() {}\n").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&p).is_ok() {
+        // Running as root: nothing is unreadable.
+        return;
+    }
+    let result = run(root, &mut Vec::new());
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let e = result.expect_err("an unreadable file passed unchecked");
+    assert!(
+        e.to_string()
+            .contains("cannot read crates/k/tests/a_test.rs"),
+        "{e}"
     );
 }

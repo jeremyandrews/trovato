@@ -143,7 +143,10 @@ pub fn run(root: &Path, out: &mut dyn Write) -> std::io::Result<i32> {
     files.sort();
     let mut sources: BTreeMap<String, String> = BTreeMap::new();
     for rel in files {
-        let text = read_text(&root.join(&rel)).unwrap_or_default();
+        // A file that cannot be read fails the lint rather than passing
+        // unchecked.
+        let text = read_text(&root.join(&rel))
+            .map_err(|e| std::io::Error::new(e.kind(), format!("cannot read {rel}: {e}")))?;
         sources.insert(rel, text);
     }
     let src = Sources::new(root);

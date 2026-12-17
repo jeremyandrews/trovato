@@ -47,9 +47,8 @@ fn has_text(s: &str) -> bool {
 
 /// Runs git in `root` and returns its standard output.
 pub fn git(root: &Path, args: &[&str]) -> Result<String, Fail> {
-    let out = std::process::Command::new("git")
+    let out = git_command(root)
         .args(args)
-        .current_dir(root)
         .output()
         .map_err(|e| Fail::msg(format!("cannot run git: {e}")))?;
     if !out.status.success() {
@@ -62,6 +61,29 @@ pub fn git(root: &Path, args: &[&str]) -> Result<String, Fail> {
     Ok(super::lex::universal_newlines(&String::from_utf8_lossy(
         &out.stdout,
     )))
+}
+
+/// The variables by which git picks a repository other than the working
+/// directory's, set inside a git hook.
+pub(crate) const GIT_REPO_ENV: [&str; 7] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+];
+
+/// A git command on the repository at `root` and no other: under a hook
+/// the inherited `GIT_DIR` would otherwise win over the directory.
+pub(crate) fn git_command(root: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(root);
+    for v in GIT_REPO_ENV {
+        cmd.env_remove(v);
+    }
+    cmd
 }
 
 /// Changed line numbers per path (`None`: the whole file, new or untracked).
@@ -590,6 +612,12 @@ fn token_found(text: &str, token: &str) -> bool {
     false
 }
 
+/// A source file the selection needs (`rel` from the root): a file that
+/// cannot be read fails the gate rather than selecting nothing for it.
+fn read_source(root: &Path, rel: &str) -> Result<String, Fail> {
+    read_text(&root.join(rel)).map_err(|e| Fail::msg(format!("flake gate: cannot read {rel}: {e}")))
+}
+
 /// Whether a path is named as test code wholly (`tests.rs`, `*_test(s).rs`,
 /// or under such a directory).
 fn test_file_name(path: &str) -> bool {
@@ -601,7 +629,7 @@ struct Selector<'a> {
     root: &'a Path,
     src: Sources,
     targets: Vec<Target>,
-    target_code: BTreeMap<String, String>,
+    target_code: BTreeMap<String, std::rc::Rc<String>>,
     picks: BTreeMap<(String, String, String, String, String), Pick>,
 }
 
@@ -610,19 +638,19 @@ impl Selector<'_> {
         self.picks.entry(p.ident()).or_insert(p);
     }
 
-    /// A target file's code with its strings kept.
-    fn tcode(&mut self, tpath: &str) -> String {
+    /// A target file's code with its strings kept, read and lexed once.
+    fn tcode(&mut self, tpath: &str) -> Result<std::rc::Rc<String>, Fail> {
         if let Some(c) = self.target_code.get(tpath) {
-            return c.clone();
+            return Ok(c.clone());
         }
-        let c = code_only(&read_text(&self.root.join(tpath)).unwrap_or_default(), true);
+        let c = std::rc::Rc::new(code_only(&read_source(self.root, tpath)?, true));
         self.target_code.insert(tpath.to_string(), c.clone());
-        c
+        Ok(c)
     }
 
     /// The integration targets of `pkg` that include `tests/<sub>/...` as a
     /// module.
-    fn including_targets(&mut self, pkg: &Package, rel: &str) -> Vec<Target> {
+    fn including_targets(&mut self, pkg: &Package, rel: &str) -> Result<Vec<Target>, Fail> {
         let sub = rel.split('/').nth(1).unwrap_or("");
         let sub = sub.strip_suffix(".rs").unwrap_or(sub);
         let e = regex::escape(sub);
@@ -635,13 +663,13 @@ impl Selector<'_> {
             .filter(|t| t.pkg.name == pkg.name)
             .cloned()
             .collect();
-        candidates
-            .into_iter()
-            .filter(|t| {
-                let code = self.tcode(&t.path);
-                pat.is_match(&code)
-            })
-            .collect()
+        let mut out = Vec::new();
+        for t in candidates {
+            if pat.is_match(&self.tcode(&t.path)?) {
+                out.push(t);
+            }
+        }
+        Ok(out)
     }
 
     /// The module path a `src/` file's tests have.
@@ -721,7 +749,7 @@ pub fn select(root: &Path, base: &str) -> Result<(Vec<Pick>, Vec<String>), Fail>
         let Some(pkg) = owning_package(&pkgs, path) else {
             continue;
         };
-        let src = read_text(&root.join(path)).unwrap_or_default();
+        let src = read_source(root, path)?;
         // Comments go, string contents stay: a changed line of a multi-line
         // literal (inline JSON, SQL) is a change.
         let code = code_only(&src, true);
@@ -785,7 +813,7 @@ pub fn select(root: &Path, base: &str) -> Result<(Vec<Pick>, Vec<String>), Fail>
         if rel.starts_with("tests/") && !shared {
             // A module of one or more targets (`mod agent_guide;`): part of
             // their source, so the same rules as the target's own file.
-            let inc = s.including_targets(pkg, rel);
+            let inc = s.including_targets(pkg, rel)?;
             if !inc.is_empty() {
                 let (hits, loose) = test_hits();
                 for t in &inc {
@@ -1035,7 +1063,7 @@ pub fn select(root: &Path, base: &str) -> Result<(Vec<Pick>, Vec<String>), Fail>
             }
         }
         for h in helper_files {
-            let text = read_text(&root.join(&h)).unwrap_or_default();
+            let text = read_source(root, &h)?;
             let lines = code_only(&text, true)
                 .split('\n')
                 .map(str::to_string)
@@ -1047,7 +1075,7 @@ pub fn select(root: &Path, base: &str) -> Result<(Vec<Pick>, Vec<String>), Fail>
     for (token, f) in &fixture_tokens {
         let mut hits = 0;
         for t in &targets {
-            if token_found(&s.tcode(&t.path), token) {
+            if token_found(&s.tcode(&t.path)?, token) {
                 hits += 1;
                 s.add(Pick::new(
                     "it",
@@ -1089,7 +1117,7 @@ pub fn select(root: &Path, base: &str) -> Result<(Vec<Pick>, Vec<String>), Fail>
         let pat = NameSet(names);
         let mut hits = 0;
         for t in &targets {
-            let code = code_only(&read_text(&root.join(&t.path)).unwrap_or_default(), false);
+            let code = code_only(&read_source(root, &t.path)?, false);
             if let Some(m) = pat.first(&code) {
                 hits += 1;
                 s.add(Pick::new(
@@ -1124,7 +1152,9 @@ pub fn select(root: &Path, base: &str) -> Result<(Vec<Pick>, Vec<String>), Fail>
         if src_dir.is_dir() {
             for p in crate::paths::walk(&src_dir) {
                 if p.to_string_lossy().ends_with(".rs") {
-                    srcs.insert(rel_to(root, &p), read_text(&p).unwrap_or_default());
+                    let rel = rel_to(root, &p);
+                    let text = read_source(root, &rel)?;
+                    srcs.insert(rel, text);
                 }
             }
         }
