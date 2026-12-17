@@ -7,7 +7,6 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
-<<<<<<< HEAD
 ## Page builder ids carry the `pb-` prefix
 
 **Who this affects:** a site with page builder pages whose components write an
@@ -25,7 +24,7 @@ reference still points at its target. A link into one of these anchors from
 outside the page must name the prefixed id (`/about#pb-pricing`); before this change the id was dropped from the page, so no such link could have landed anywhere, and a link written in the expectation of the plain id needs the prefix. Nothing is
 stored differently: the page JSON is unchanged, and the prefix is added when
 the page is drawn.
-=======
+
 ## Themes declare their regions
 
 **Who this affects:** sites with a theme of their own that reads
@@ -47,7 +46,6 @@ before then. A theme that overrides `page--front.html` with its own `content`
 block keeps working as before. To find out whether you have tiles that will
 now appear: `SELECT machine_name, region FROM tile WHERE region IN
 ('content_top', 'content_bottom') AND status = 1`.
->>>>>>> 4a4544b1 ([BG101] Themes declare regions, standard set (work in progress, not yet built))
 
 ## Upgrading with no downtime, and rolling back
 
