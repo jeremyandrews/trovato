@@ -9,10 +9,19 @@ name: Live Security Audit
 # do is block a merge, which is exactly why it is allowed to go red for a reason
 # no branch caused.
 #
-# A failure opens an issue naming the advisory and the crate, or comments on the
-# one already open rather than filing a duplicate. A clean run closes an issue
-# that is open, so no open issue means the last run was clean rather than that
-# nobody looked.
+# A red scheduled run on `main` reaches nobody, so a failure opens the issue
+# "Security audit: live advisories on main" naming the advisory and the crate, or
+# comments on the one already open rather than filing a duplicate. A clean run
+# closes an issue that is open, so no open issue means the last run was clean
+# rather than that nobody looked. The daily advisory pin bump
+# (advisory-pin-bump.yml) files and closes the same issue through the same
+# script, scripts/security-audit-issue.sh, so the issue is opened on a day either
+# workflow finds an advisory, even one the other did not run.
+#
+# This workflow files the issue with its own GITHUB_TOKEN, not the pin bump's
+# GitHub App, on purpose: it is the report that still arrives when the bump, its
+# app or the app's secrets are what broke. The app is needed only where a write
+# must trigger other workflows, which an issue need not.
 
 on:
   schedule:
@@ -38,9 +47,6 @@ env:
   # channel; dtolnay/rust-toolchain does not read rust-toolchain.toml.
   RUST_TOOLCHAIN: "1.97.0"
   CARGO_INCREMENTAL: 0
-  # The label that identifies this workflow's own issue. One open issue at a
-  # time, found by label rather than by guessing at a title.
-  AUDIT_LABEL: security-audit
 
 jobs:
   audit:
@@ -73,43 +79,18 @@ jobs:
 
       - name: Name the advisories
         run: |
-          # Parse a copy with ANSI escapes removed, never the raw log. Whether
-          # cargo colourises depends on CARGO_TERM_COLOR, a cargo config, or a
-          # future cargo-audit default, none of which this parser should be
-          # answerable to. The escapes sit between the start of the line and the
-          # label, so they defeat every `^Label:` anchor below. Bash expands the
-          # \033 here, so the expression is the same under GNU and BSD sed.
+          # The parse, and the reason it reads a copy with ANSI escapes removed,
+          # live in scripts/security-audit-issue.sh, shared with the advisory pin
+          # bump (advisory-pin-bump.yml), which files the same issue.
           sed $'s/\033\\[[0-9;?]*[ -\/]*[@-~]//g' audit.log > audit-plain.log
-
-          # A vulnerability block carries no `Warning:` line; an unmaintained,
-          # unsound or yanked block does. Only the vulnerabilities are worth
-          # waking someone for, and they are what the issue names.
-          awk '
-            BEGIN { RS = ""; FS = "\n" }
-            /(^|\n)Crate:/ && !/(^|\n)Warning:/ {
-                crate = id = severity = solution = ""
-                for (i = 1; i <= NF; i++) {
-                    if ($i ~ /^Crate:/)    { crate = $i;    sub(/^Crate:[ \t]*/, "", crate) }
-                    if ($i ~ /^ID:/)       { id = $i;       sub(/^ID:[ \t]*/, "", id) }
-                    if ($i ~ /^Severity:/) { severity = $i; sub(/^Severity:[ \t]*/, "", severity) }
-                    if ($i ~ /^Solution:/) { solution = $i; sub(/^Solution:[ \t]*/, "", solution) }
-                }
-                if (id == "") next
-                line = "- **" id "** in `" crate "`"
-                if (severity != "") line = line ", severity " severity
-                if (solution != "") line = line ". " solution
-                print line
-            }
-          ' audit-plain.log > findings.md
-          if [ ! -s findings.md ]; then
-            echo "The audit failed with no vulnerability block in its output; read the full log below." > findings.md
-          fi
+          ./scripts/security-audit-issue.sh findings audit-plain.log > findings.md
           cat findings.md
 
       - name: Open or update the advisory issue
         if: steps.audit.outputs.status != '0'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
@@ -121,54 +102,36 @@ jobs:
             echo "Commit: \`$COMMIT_SHA\`"
             echo "Run: $RUN_URL"
             echo
-            echo "**Fix it by upgrading the dependency.** Do not move the pinned"
-            echo "advisory commit in \`.cargo/advisory-db-pin\` past it: that pin is"
-            echo "the floor pull requests audit against, so moving it forward hides"
-            echo "the finding from every branch while leaving it live here. If the"
-            echo "advisory genuinely does not apply to how Trovato uses the crate,"
-            echo "suppress it in \`.cargo/audit.toml\` with the justification and a"
-            echo "review date, per \`docs/security-audit.md\`."
+            echo "**A vulnerable dependency is fixed by upgrading it.** The daily"
+            echo "advisory pin bump (\`.github/workflows/advisory-pin-bump.yml\`) will"
+            echo "not move \`.cargo/advisory-db-pin\` past it, and nobody else should:"
+            echo "that pin is what every pull request audits against, so moving it"
+            echo "forward turns every open branch red for an advisory none of them"
+            echo "caused. If the advisory genuinely does not apply to how Trovato uses"
+            echo "the crate, suppress it in \`.cargo/audit.toml\` with the justification"
+            echo "and a review date, per \`docs/security-audit.md\`."
             echo
             echo "<details><summary>Full audit output</summary>"
             echo
             echo '```'
-            cat audit-plain.log
+            # An issue body is capped at 65536 characters; findings.md is bounded
+            # by scripts/security-audit-issue.sh to leave room for this.
+            tail -c 40000 audit-plain.log
             echo '```'
             echo
             echo "</details>"
           } > issue-body.md
-
-          # The label has to exist before it can be filtered on; creating it is
-          # idempotent.
-          gh label create "$AUDIT_LABEL" \
-            --description "Opened by the daily live cargo-audit run" \
-            --color B60205 2>/dev/null || true
-
-          existing="$(gh issue list --label "$AUDIT_LABEL" --state open \
-            --json number --jq '.[0].number')"
-          if [ -n "$existing" ]; then
-            gh issue comment "$existing" --body-file issue-body.md
-            echo "Commented on the open advisory issue #$existing."
-          else
-            gh issue create --title "Live cargo-audit is failing on main" \
-              --label "$AUDIT_LABEL" --body-file issue-body.md
-          fi
+          ./scripts/security-audit-issue.sh open issue-body.md
 
       - name: Close the advisory issue when the audit is clean
         if: steps.audit.outputs.status == '0'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
-          existing="$(gh issue list --label "$AUDIT_LABEL" --state open \
-            --json number --jq '.[0].number' 2>/dev/null || true)"
-          if [ -n "$existing" ]; then
-            gh issue close "$existing" --comment \
-              "Live \`cargo audit\` on \`main\` is clean as of \`$COMMIT_SHA\`. Closing; the next failure files a fresh issue."
-            echo "Closed #$existing."
-          else
-            echo "Audit clean, and no advisory issue open."
-          fi
+          ./scripts/security-audit-issue.sh close \
+            "Live \`cargo audit\` on \`main\` is clean as of \`$COMMIT_SHA\`. Closing; the next failure files a fresh issue."
 
       - name: Fail the run if the audit failed
         if: steps.audit.outputs.status != '0'
