@@ -203,6 +203,9 @@ pub struct Support {
     pub link_aliases: HashMap<String, String>,
     /// Each page builder field of the page's item, drawn.
     pub page_builder: HashMap<String, String>,
+    /// A page builder field of the page's item holds the page's level 1
+    /// heading, so the `full` lens leaves out its own title heading.
+    pub page_heading: bool,
     /// The field kinds the loaded plugins declare, for the `plugin_kind` look.
     pub field_kinds: crate::content::field_kinds::FieldKinds,
     /// What the plugins' render taps answered, sanitised, by `(field, delta)`.
@@ -271,6 +274,7 @@ pub fn plan_display(input: &DisplayInput<'_>) -> DisplayTree {
         lens,
         cache_tags: tags.into_iter().collect(),
         behaviours,
+        page_heading: input.support.page_heading,
     }
 }
 
