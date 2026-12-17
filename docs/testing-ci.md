@@ -181,9 +181,9 @@ Two images are published only to Docker Hub and stay there:
 `pgvector/pgvector` and the BuildKit builder the Cluster job's
 `docker/setup-buildx-action` starts (`moby/buildkit:buildx-stable-1`, named
 in the step so the check sees it).
-The image guard, `ci-check-image-registries` in `crates/ci-tools` (run as
-`cargo run --locked --quiet -p trovato-ci-tools --bin ci-check-image-registries`,
-in the Format job and by `scripts/pre-commit-check.sh`), fails
+The image guard, `ci-check-image-registries` in `crates/ci-tools` (run in
+the Format job and by `scripts/pre-commit-check.sh`, see "How the guards
+run" below), fails
 on any other Docker Hub reference in a workflow, a compose file or a CI
 script (test scripts, which only feed it made up files, aside); an image
 with no mirror goes on its allowlist (`ALLOWED` in
@@ -202,6 +202,35 @@ image guard, fails when a tracked `*.py` file is not on its allowlist
 before the rule, each with its reason), and when an entry names a file that
 is no longer tracked, so the list only shrinks. Write a new check or tool as
 a binary in `crates/ci-tools` instead.
+
+### How the guards run
+
+The binaries in `crates/ci-tools` are built once per job and then called
+directly, never through `cargo run`, which ran a Cargo build on every call:
+a compile in the Format job, which had no build cache, and a freshness check
+of about a third of a second on each of the image guard's 47 cases in the
+macOS bash job (B575ad). `scripts/ci-tools-bin.sh`, sourced, defines `ci_tools_build`, which runs `cargo build --locked -p trovato-ci-tools`
+and exports one variable per binary (`CI_CHECK_IMAGE_REGISTRIES`,
+`CI_CHECK_NO_NEW_PYTHON`) holding the path Cargo reports for it, so it is right
+wherever `CARGO_TARGET_DIR` puts the build:
+
+```sh
+. ./scripts/ci-tools-bin.sh
+ci_tools_build
+"$CI_CHECK_IMAGE_REGISTRIES"
+```
+
+`scripts/pre-commit-check.sh`, `scripts/ci-scripts-test.sh`,
+`scripts/flake-lint.sh` and `scripts/flake-gate.sh` build through it. The
+flake gate job runs the flake scripts three times and restores a cache and unpacks prebuilt tests into `target/` between them, so
+each run checks the build itself (a freshness check after the first). The
+Format job builds in a step of its own, writes the paths to
+`$GITHUB_ENV` and runs each guard in its own step, with a `Swatinem/rust-cache`
+step saved on main like every other. A failed build leaves every
+binary's variable unset, so a guard cannot pass by running a path
+inherited from another build or checkout. A new binary in the crate gets its
+variable with no change to the helper. It needs `jq`, which the GitHub runners
+have.
 
 ### Unit tests under nextest, integration targets under libtest
 

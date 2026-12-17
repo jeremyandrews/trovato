@@ -667,7 +667,8 @@ fn which(name: &str) -> Option<PathBuf> {
         })
 }
 
-/// A command for a test binary. `cargo run`, which starts the gate, gives it
+/// A command for a test binary. `cargo run`, if it started the gate (the
+/// scripts run the built binary), gives it
 /// `CARGO_PKG_*` and a few more variables about trovato-ci-tools; a test
 /// process gets none of them, as it got none from the Python gate.
 fn test_command(exe: &str) -> Command {

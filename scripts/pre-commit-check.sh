@@ -42,9 +42,13 @@ run_check() {
 # --- Always run: format + clippy (matches CI: Format + Clippy jobs) ---
 run_check "Format check" cargo fmt --all -- --check
 # No Docker Hub images in CI, and no new Python (matches CI: the Format job;
-# B575g, B575u). Both are Rust binaries in crates/ci-tools.
-run_check "No Docker Hub images" cargo run --locked --quiet -p trovato-ci-tools --bin ci-check-image-registries
-run_check "No new Python files" cargo run --locked --quiet -p trovato-ci-tools --bin ci-check-no-new-python
+# B575g, B575u). Both are Rust binaries in crates/ci-tools, built once and
+# called directly (scripts/ci-tools-bin.sh, B575ad); a failed build fails both.
+# shellcheck source=scripts/ci-tools-bin.sh
+. "$(dirname "$0")/ci-tools-bin.sh"
+ci_tools_build || true
+run_check "No Docker Hub images" "${CI_CHECK_IMAGE_REGISTRIES:-false}"
+run_check "No new Python files" "${CI_CHECK_NO_NEW_PYTHON:-false}"
 # --workspace so the plugin crates are linted too; they are workspace members
 # that were not in default-members, so a plain `cargo clippy` skipped them.
 run_check "Clippy" cargo clippy --workspace --all-features --all-targets -- -D warnings
