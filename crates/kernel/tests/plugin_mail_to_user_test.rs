@@ -523,6 +523,9 @@ fn the_unsubscribe_link_confirms_on_get_and_opts_out_on_post() {
 #[test]
 fn a_forged_token_changes_nothing() {
     common::run_test(async {
+        // It counts every opt out in the network before and after: no test, in either
+        // copy, may add one between.
+        BUCKET_LOCK.hold().await;
         let app = &capable().app;
         let before: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM user_mail_preference WHERE opted_out_at IS NOT NULL",
