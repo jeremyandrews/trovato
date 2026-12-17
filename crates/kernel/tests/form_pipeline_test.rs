@@ -1266,6 +1266,7 @@ fn b83b_the_registration_form_is_altered_and_a_refusal_creates_no_account() {
     use trovato_kernel::models::{RegistrationMode, SiteConfig};
     run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
+        common::USER_REGISTRATION.hold().await;
         let saved = SiteConfig::get(&app.db, "user_registration")
             .await
             .ok()

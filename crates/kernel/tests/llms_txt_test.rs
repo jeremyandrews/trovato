@@ -32,6 +32,9 @@ const TYPE_SEED_LOCK: i64 = 0x_B598_0000_0001;
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
+/// One turn at the shared item type, across both copies of this target.
+static TYPE_TURN: common::SiteLock = common::SiteLock::new("llms_txt_item_type");
+
 /// One hosted app for the file.
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
@@ -73,6 +76,9 @@ fn scope_of(tenant: Uuid) -> Scope {
 static TYPE_USERS: tokio::sync::Mutex<usize> = tokio::sync::Mutex::const_new(0);
 
 async fn ensure_item_type(app: &TestApp) {
+    // The type goes when the last test of this process using it ends, which is the
+    // wrong moment while the other copy still has tests on it: one copy at a time.
+    TYPE_TURN.hold().await;
     let mut users = TYPE_USERS.lock().await;
     *users += 1;
     let db = app.db.clone();

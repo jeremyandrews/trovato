@@ -130,6 +130,7 @@ async fn post_with_smtp_fields(app: &TestApp, cookies: &str) -> StatusCode {
 
 /// The POST [`post_with_smtp_fields`] makes.
 async fn post_site_form(app: &TestApp, cookies: &str) -> StatusCode {
+    common::USER_REGISTRATION.hold().await;
     let html = site_page(app, cookies).await;
     let pipeline = common::form_fields(&html, "site_settings_form");
 

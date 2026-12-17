@@ -349,6 +349,12 @@ async fn seed_test_languages(database_url: &str) {
     pool.close().await;
 }
 
+/// The registration mode (`user_registration`, and the legacy
+/// `allow_user_registration` it falls back to): one network-wide setting. A test
+/// that writes either, or that restores them after reading, holds this for the
+/// whole test, in both copies of its target.
+pub static USER_REGISTRATION: SiteLock = SiteLock::new("user_registration");
+
 /// The most a test reads of `/admin/people/permissions`. The grid has a box for
 /// every permission of every role in the network, and every content type any
 /// target left behind adds its own permissions, so on a database that has run

@@ -563,6 +563,7 @@ async fn post_site_form_with(
     front_page: &str,
     llms_txt: Option<&str>,
 ) -> (StatusCode, String) {
+    common::USER_REGISTRATION.hold().await;
     let mut registration = Vec::new();
     for key in ["user_registration", "allow_user_registration"] {
         registration.push((key, SiteConfig::get(&app.db, key).await.unwrap()));

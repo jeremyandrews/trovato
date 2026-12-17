@@ -214,6 +214,7 @@ fn signing_in_lands_on_a_local_destination_and_nowhere_else() {
 fn closed_registration_is_access_denied_not_missing() {
     run_test(async {
         let app = shared_app().await;
+        common::USER_REGISTRATION.hold().await;
         let mut saved = Vec::new();
         for key in ["user_registration", "allow_user_registration"] {
             saved.push((key, SiteConfig::get(&app.db, key).await.ok().flatten()));
