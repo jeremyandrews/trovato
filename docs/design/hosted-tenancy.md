@@ -3272,7 +3272,7 @@ time, so a domain made primary meanwhile was not the one it carried.
 
 **What changed.** `EmailService` holds the domain directory
 (`set_domains`) and builds a link's start with `link_base`: inside a site's
-scope it is `BLOG_URL_MARKER`, and everywhere else (single site, network
+scope it is `SITE_URL_MARKER`, and everywhere else (single site, network
 host, no scope) exactly `SITE_URL` without
 a trailing slash, so a single site's queued rows and sent mail are byte for
 byte what they were. The `MailWorker` replaces the marker, in the text body,
@@ -3282,7 +3282,7 @@ mints a one time secret at that moment. The tenant already rides on the
 outbox row (`mail_outbox.tenant_id`, from `write_tenant()` at queue time, so a
 job queued under `tenant_scope::for_job` carries its site); no payload field
 was added. `AppState::mail_base_url` is `link_base` for the account mail
-routes. The mail log shows the marker as `[the blog's address]`. The
+routes. The mail log shows the marker as `[the site's address]`. The
 site name was already per site (`SiteConfig::site_name_here`, request or
 job). The CLI, which has no scope, mails `SITE_URL` as before (`trovato user reset-password` sends no mail). A site the directory does not know at queue time still gets its marker, and the worker falls back to `SITE_URL` if it is still unknown at send. The worker replaces the marker only in a site's mail, so a single site's mail is never rewritten.
 

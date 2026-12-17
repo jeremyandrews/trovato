@@ -13972,7 +13972,7 @@ fn every_link_uses_the_owners_own_domain_when_it_is_primary() {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         };
         assert!(
-            waiting.contains(trovato_kernel::services::email::BLOG_URL_MARKER)
+            waiting.contains(trovato_kernel::services::email::SITE_URL_MARKER)
                 && !waiting.contains(&subdomain),
             "the queued mail holds the marker, not the address: {waiting}"
         );
