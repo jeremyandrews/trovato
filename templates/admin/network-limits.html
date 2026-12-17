@@ -17,14 +17,12 @@
         <thead>
             <tr>
                 <th scope="col">{{ t(s="Site") }}</th>
-                <th scope="col">{{ t(s="Request budget refusals") }}</th>
-                <th scope="col">{{ t(s="Write budget refusals") }}</th>
-                <th scope="col">{{ t(s="Per address refusals") }}</th>
+                <th scope="col">{{ t(s="Requests refused") }}</th>
+                <th scope="col">{{ t(s="Writes refused") }}</th>
+                <th scope="col">{{ t(s="Refused per address") }}</th>
                 <th scope="col">{{ t(s="Redirect cache skips") }}</th>
                 <th scope="col">{{ t(s="Alias cache skips") }}</th>
-                <th scope="col">{{ t(s="Limits now") }}</th>
-                <th scope="col">{{ t(s="Cache fill on this server") }}</th>
-                <th scope="col">{{ t(s="Change with") }}</th>
+                <th scope="col">{{ t(s="Limits now, and cache fill on this server") }}</th>
             </tr>
         </thead>
         <tbody>
@@ -33,27 +31,25 @@
                 <th scope="row">
                     <span>{{ row.name }}</span><br><code>{{ row.machine_name }}</code>
                     {% if row.always_triggering %}<br>{{ list::status(label=t(s="Always triggering"), kind="attention") }}
-                    <small>{{ t(s="Met a limit in {hours} of the last 24 hours", hours=row.hours_triggered) }}</small>{% endif %}
+                    <small class="limit-line">{{ t(s="Met a limit in {hours} of the last 24 hours", hours=row.hours_triggered) }}</small>{% endif %}
+                    <span class="limit-command">{{ t(s="Change with") }}: <code>{{ row.command }}</code></span>
                 </th>
                 {% for counts in row.counts %}
                 <td data-kind="{{ counts.kind }}" data-counts="{{ counts.hour }}/{{ counts.day }}/{{ counts.week }}">{{ counts.hour }} · {{ counts.day }} · {{ counts.week }}</td>
                 {% endfor %}
                 <td>
-                    {% if row.requests %}{{ t(s="Requests") }}: {{ row.requests.value }}{% if row.requests.own %} {{ t(s="(own)") }}{% endif %}<br>
-                    {{ t(s="Writes") }}: {{ row.writes.value }}{% if row.writes.own %} {{ t(s="(own)") }}{% endif %}<br>{% else %}{{ t(s="No request budget (the network)") }}<br>{% endif %}
-                    {{ t(s="Cache share") }}: {{ row.cache_share.value }}%{% if row.cache_share.own %} {{ t(s="(own)") }}{% endif %}
+                    {% if row.requests %}<span class="limit-line">{{ t(s="Requests") }}: {{ row.requests.value }}{% if row.requests.own %} {{ t(s="(own)") }}{% endif %}</span>
+                    <span class="limit-line">{{ t(s="Writes") }}: {{ row.writes.value }}{% if row.writes.own %} {{ t(s="(own)") }}{% endif %}</span>{% else %}<span class="limit-line">{{ t(s="No request budget") }}</span>{% endif %}
+                    <span class="limit-line">{{ t(s="Cache share") }}: {{ row.cache_share.value }}%{% if row.cache_share.own %} {{ t(s="(own)") }}{% endif %}</span>
+                    {% if row.redirect_fill %}<span class="limit-line">{{ t(s="Redirect cache here") }}: {{ row.redirect_fill.held }} / {{ row.redirect_fill.share }}</span>{% endif %}
+                    {% if row.alias_fill %}<span class="limit-line">{{ t(s="Alias cache here") }}: {{ row.alias_fill.held }} / {{ row.alias_fill.share }}</span>{% endif %}
                 </td>
-                <td>
-                    {% if row.redirect_fill %}{{ t(s="Redirects") }}: {{ row.redirect_fill.held }} / {{ row.redirect_fill.share }}<br>{% endif %}
-                    {% if row.alias_fill %}{{ t(s="Aliases") }}: {{ row.alias_fill.held }} / {{ row.alias_fill.share }}{% endif %}
-                </td>
-                <td><code>{{ row.command }}</code></td>
             </tr>
             {% endfor %}
         </tbody>
     </table>
 </div>
-<p>{{ t(s="A site is marked always triggering when it met a limit in at least {hours} of the last 24 hours. Requests and writes are budgets a minute; the cache share is a percentage of each cache.", hours=always_hours) }}</p>
+<p>{{ t(s="A site is marked always triggering when it met a limit in at least {hours} of the last 24 hours. Requests and writes are budgets a minute; the cache share is a percentage of each cache. The network host has a cache share and no request budget.", hours=always_hours) }}</p>
 {% else %}
 {{ list::empty(message=t(s="No site met a limit in the last 7 days.")) }}
 {% endif %}

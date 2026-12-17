@@ -1127,7 +1127,7 @@ pub const LINKS: &[Link] = &[
             "noisy neighbours",
             "429",
         ],
-        icon: Some("gauge"),
+        icon: Some("hourglass"),
         ..page(
             Network,
             "Site limits",
@@ -3236,7 +3236,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_network_screens_exist_on_the_network_host_only() {
-        for href in ["/admin/network/sites", "/admin/network/plugins"] {
+        for href in [
+            "/admin/network/sites",
+            "/admin/network/plugins",
+            "/admin/network/limits",
+        ] {
             assert!(on_host(true, || offers(href)).await, "{href}: network host");
             assert!(!on_host(false, || offers(href)).await, "{href}: a site");
             assert!(!offers(href), "{href}: a single site");
@@ -3255,7 +3259,7 @@ mod tests {
                 .await
                 .items
                 .len()
-                == 2
+                == 3
         );
         assert!(landing(&admin, &[], Network, &[], &[]).is_empty());
     }

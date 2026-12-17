@@ -104,7 +104,7 @@ pub fn router() -> Router<AppState> {
             "/admin/network/plugins",
             get(list_plugins).post(save_policies),
         )
-        .route(LIMITS, get(limit_report))
+        .route("/admin/network/limits", get(limit_report))
 }
 
 /// GET /admin/network/limits: the sites that met a limit in the last seven
