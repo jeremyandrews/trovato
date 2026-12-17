@@ -27,11 +27,11 @@ use crate::services::mail_transport::MailTransport;
 /// it survives HTML escaping and sits safely inside a URL.
 pub const SECRET_MARKER: &str = "__TROVATO_ONE_TIME_SECRET__";
 
-/// Where a blog's own address goes in a queued body or unsubscribe URL
+/// Where a site's own address goes in a queued body or unsubscribe URL
 /// (hosted tenancy): the worker replaces every occurrence with the primary
-/// domain of the blog the row belongs to, read when it sends. Letters and
+/// domain of the site the row belongs to, read when it sends. Letters and
 /// underscores only, like [`SECRET_MARKER`].
-pub const BLOG_URL_MARKER: &str = "__TROVATO_BLOG_BASE_URL__";
+pub const SITE_URL_MARKER: &str = "__TROVATO_SITE_BASE_URL__";
 
 /// Longest subject accepted, in bytes.
 pub const MAX_SUBJECT_BYTES: usize = 512;
@@ -299,8 +299,8 @@ impl NewMail {
 }
 
 /// The base URL, with no trailing slash, of a link in mail sent for `tenant`:
-/// the blog's primary domain read from the in memory directory at this moment,
-/// `SITE_URL` for a single site and a blog the directory does not know. A disabled blog gets `SITE_URL`.
+/// the site's primary domain read from the in memory directory at this moment,
+/// `SITE_URL` for a single site and a site the directory does not know. A disabled site gets `SITE_URL`.
 pub fn resolve_base(
     site_url: &str,
     domains: Option<&crate::middleware::TenantDirectory>,
@@ -308,7 +308,7 @@ pub fn resolve_base(
 ) -> String {
     let address = tenant
         .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID)
-        // A disabled blog's host refuses a visitor with no session, so a link
+        // A disabled site's host refuses a visitor with no session, so a link
         // there (an unsubscribe above all) would not open: the network's address
         // does.
         .filter(|tenant| !domains.is_some_and(|d| d.is_disabled(*tenant)))
@@ -335,8 +335,8 @@ pub struct EmailService {
     transport: Arc<dyn MailTransport>,
     from_email: String,
     site_url: String,
-    /// The blog address directory, set once at start-up, so a link in mail
-    /// names the blog it is built for ([`Self::link_base`]).
+    /// The site address directory, set once at start-up, so a link in mail
+    /// names the site it is built for ([`Self::link_base`]).
     domains: std::sync::OnceLock<Arc<crate::middleware::TenantDirectory>>,
     config: MailConfig,
     wake: Arc<Notify>,
@@ -367,31 +367,31 @@ impl EmailService {
         &self.site_url
     }
 
-    /// Give the service the blog address directory, so [`Self::link_base`]
-    /// can name a blog. The first call wins.
+    /// Give the service the site address directory, so [`Self::link_base`]
+    /// can name a site. The first call wins.
     pub fn set_domains(&self, domains: Arc<crate::middleware::TenantDirectory>) {
         let _ = self.domains.set(domains);
     }
 
-    /// The blog address directory, once set.
+    /// The site address directory, once set.
     pub fn domains(&self) -> Option<&Arc<crate::middleware::TenantDirectory>> {
         self.domains.get()
     }
 
-    /// What a link in mail queued now starts with: [`BLOG_URL_MARKER`] inside
-    /// a blog's scope (the worker puts the blog's primary domain in its place
+    /// What a link in mail queued now starts with: [`SITE_URL_MARKER`] inside
+    /// a site's scope (the worker puts the site's primary domain in its place
     /// when it sends, so a domain change while the mail waits is honoured),
     /// and `SITE_URL` exactly as before on a single site, on the network host
     /// and outside any scope.
     pub fn link_base(&self) -> String {
-        // Any blog, known to the directory yet or not: the worker resolves the
+        // Any site, known to the directory yet or not: the worker resolves the
         // marker at send time and falls back to `SITE_URL` itself.
         // The default tenant is the network itself: the worker fills no marker
         // for its rows, so it must never get one.
         match crate::tenant_scope::job_tenant()
             .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID)
         {
-            Some(_) => BLOG_URL_MARKER.to_string(),
+            Some(_) => SITE_URL_MARKER.to_string(),
             None => self.site_url.trim_end_matches('/').to_string(),
         }
     }

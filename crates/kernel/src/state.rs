@@ -2936,8 +2936,8 @@ impl AppState {
     }
 
     /// What a link in account mail queued by this request starts with: the
-    /// blog's own marker ([`services::email::BLOG_URL_MARKER`], which the mail
-    /// worker resolves to the blog's primary domain when it sends) on a blog,
+    /// site's own marker ([`services::email::SITE_URL_MARKER`], which the mail
+    /// worker resolves to the site's primary domain when it sends) on a site,
     /// and exactly [`Self::base_url`] on a single site and the network host.
     pub fn mail_base_url(&self) -> String {
         match self.inner.email.as_ref() {

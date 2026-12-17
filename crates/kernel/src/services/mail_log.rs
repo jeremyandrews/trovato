@@ -14,7 +14,7 @@ use serde::Serialize;
 use sqlx::{PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
-use crate::services::email::{BLOG_URL_MARKER, SECRET_MARKER};
+use crate::services::email::{SECRET_MARKER, SITE_URL_MARKER};
 
 /// Every outbox status, in the order the pages list them.
 pub const STATUSES: &[&str] = &[
@@ -195,11 +195,11 @@ pub async fn detail(pool: &PgPool, id: i64) -> Result<Option<MailDetail>> {
     }))
 }
 
-/// `body` with the one time secret and blog address markers shown as what
+/// `body` with the one time secret and site address markers shown as what
 /// they stand for.
 pub fn redact_secret_marker(body: &str) -> String {
     body.replace(SECRET_MARKER, SECRET_PLACEHOLDER)
-        .replace(BLOG_URL_MARKER, "[the blog's address]")
+        .replace(SITE_URL_MARKER, "[the site's address]")
 }
 
 /// Put a failed or cancelled message back in the queue, its attempts reset.

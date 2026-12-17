@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::config::MailConfig;
 use crate::services::email::{
-    Attachment, BLOG_URL_MARKER, EmailService, MailSecret, SECRET_MARKER, resolve_base,
+    Attachment, EmailService, MailSecret, SECRET_MARKER, SITE_URL_MARKER, resolve_base,
 };
 use crate::services::mail_transport::{MailTransport, OutgoingMail, TransportError};
 
@@ -166,7 +166,7 @@ pub struct MailWorker {
     pool: PgPool,
     transport: Arc<dyn MailTransport>,
     config: MailConfig,
-    /// What a blog's address is resolved from when a message is sent.
+    /// What a site's address is resolved from when a message is sent.
     site_url: String,
     domains: Option<Arc<crate::middleware::TenantDirectory>>,
     from_email: String,
@@ -753,26 +753,26 @@ impl MailWorker {
             text = text.replace(SECRET_MARKER, &minted);
             html = html.map(|h| h.replace(SECRET_MARKER, &minted));
         }
-        // The blog's address as it is now, not as it was when the mail was queued.
+        // The site's address as it is now, not as it was when the mail was queued.
         let base = resolve_base(&self.site_url, self.domains.as_deref(), Some(row.tenant_id));
-        // Only a blog's mail carries the marker; a single site and the network
+        // Only a site's mail carries the marker; a single site and the network
         // host send every byte as queued, and marker free mail is not copied.
         let fill = |s: String| {
-            if s.contains(BLOG_URL_MARKER) {
-                s.replace(BLOG_URL_MARKER, &base)
+            if s.contains(SITE_URL_MARKER) {
+                s.replace(SITE_URL_MARKER, &base)
             } else {
                 s
             }
         };
-        let blog_mail = row.tenant_id != crate::models::tenant::DEFAULT_TENANT_ID;
-        if blog_mail {
+        let site_mail = row.tenant_id != crate::models::tenant::DEFAULT_TENANT_ID;
+        if site_mail {
             text = fill(text);
             html = html.map(fill);
         }
         let unsubscribe_url = row
             .unsubscribe_url
             .clone()
-            .map(|u| if blog_mail { fill(u) } else { u });
+            .map(|u| if site_mail { fill(u) } else { u });
         let attachments = decode_attachments(row.attachments.as_ref())?;
         Ok(OutgoingMail {
             message_id: crate::services::email::message_id(&self.from_email, row.id),
