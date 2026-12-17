@@ -32,7 +32,7 @@
                     <span>{{ row.name }}</span><br><code>{{ row.machine_name }}</code>
                     {% if row.always_triggering %}<br>{{ list::status(label=t(s="Always triggering"), kind="attention") }}
                     <small class="limit-line">{{ t(s="Met a limit in {hours} of the last 24 hours", hours=row.hours_triggered) }}</small>{% endif %}
-                    <span class="limit-command">{{ t(s="Change with") }}: <code>{{ row.command }}</code></span>
+                    <span class="limit-command">{{ t(s="Change with") }}: <code>{% for part in row.command | split(pat=" --") %}{% if loop.first %}{{ part }}{% else %} <span class="limit-arg">--{{ part }}</span>{% endif %}{% endfor %}</code></span>
                 </th>
                 {% for counts in row.counts %}
                 <td data-kind="{{ counts.kind }}" data-counts="{{ counts.hour }}/{{ counts.day }}/{{ counts.week }}">{{ counts.hour }} · {{ counts.day }} · {{ counts.week }}</td>

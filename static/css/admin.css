@@ -1003,7 +1003,13 @@
     }
 
     .network-limits tbody th {
-        min-inline-size: 18rem;
+        min-inline-size: 16rem;
+    }
+
+    /* Wrapped headings keep the count columns as narrow as their counts,
+       so the table fits the page instead of scrolling. */
+    .table.network-limits thead th {
+        white-space: normal;
     }
 
     .network-limits .limit-line {
@@ -1015,6 +1021,11 @@
         margin-block-start: var(--space-2);
         font-size: 0.875em;
         white-space: normal;
+    }
+
+    /* A flag and its value wrap together, never between a flag's hyphens. */
+    .network-limits .limit-arg {
+        white-space: nowrap;
     }
 
     /* Tables. A wide table scrolls inside its own labelled region, never the
