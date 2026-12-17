@@ -214,6 +214,31 @@ async fn cache_turn_write() -> CacheTurn {
     }
 }
 
+/// Whether `e` is Postgres refusing a transaction to end a deadlock (40P01).
+fn is_deadlock(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|d| d.code())
+        .is_some_and(|code| code == "40P01")
+}
+
+/// One attempt at storing the fixture item type, under the seed lock.
+async fn seed_item_type_once(app: &TestApp) -> Result<(), sqlx::Error> {
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(TYPE_SEED_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+         VALUES ($1, 'Tenant Isolation Test', 'Fixture type', true, 'Title', 'core', '{}'::jsonb) \
+         ON CONFLICT (type) DO NOTHING",
+    )
+    .bind(ITEM_TYPE)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
 /// The fixture item type, for the length of the calling test. Register it
 /// before anything of the type is made: cleanups run last first, so it is
 /// removed after the test's items are.
@@ -245,22 +270,16 @@ async fn ensure_item_type(app: &TestApp) {
         }
         let _ = sqlx::Connection::close(session).await;
     });
-    let mut tx = app.db.begin().await.expect("begin type seed");
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(TYPE_SEED_LOCK)
-        .execute(&mut *tx)
-        .await
-        .expect("take type seed lock");
-    sqlx::query(
-        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
-         VALUES ($1, 'Tenant Isolation Test', 'Fixture type', true, 'Title', 'core', '{}'::jsonb) \
-         ON CONFLICT (type) DO NOTHING",
-    )
-    .bind(ITEM_TYPE)
-    .execute(&mut *tx)
-    .await
-    .expect("seed item type");
-    tx.commit().await.expect("commit type seed");
+    // The insert's trigger takes `roles` rows, as any other item type write
+    // does, so another process's type write can deadlock with it; Postgres
+    // aborts one side, which is retried.
+    for attempt in 1.. {
+        match seed_item_type_once(app).await {
+            Ok(()) => break,
+            Err(e) if is_deadlock(&e) && attempt < 5 => continue,
+            Err(e) => panic!("seed item type: {e:?}"),
+        }
+    }
     app.state
         .content_types()
         .replace(
@@ -6268,6 +6287,15 @@ fn the_static_index_queue_is_emptied_where_the_index_is_off() {
                 .execute(&db)
                 .await;
         });
+        // The discard empties the whole queue, so another copy of this test on
+        // the same database (the flake gate runs two at once) would take these
+        // rows into its own count. One copy at a time.
+        let mut turn = app.db.acquire().await.expect("a connection for the turn");
+        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+            .bind("tenant_isolation_test static index discard")
+            .execute(&mut *turn)
+            .await
+            .expect("take the discard's turn");
         // Rows as the delete trigger leaves them for items that are gone.
         for id in &ids {
             sqlx::query(
@@ -6290,6 +6318,11 @@ fn the_static_index_queue_is_emptied_where_the_index_is_off() {
                 .await
                 .expect("count the queue");
         assert_eq!(left, 0);
+        sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+            .bind("tenant_isolation_test static index discard")
+            .execute(&mut *turn)
+            .await
+            .expect("give the discard's turn back");
     });
 }
 
@@ -11492,15 +11525,23 @@ async fn ensure_scale_item_type(apps: &[&TestApp]) {
             .execute(&db)
             .await;
     });
-    sqlx::query(
-        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
-         VALUES ($1, 'BG4j scale post', 'Thousand sites fixture type', true, 'Title', 'core', \
-         '{}'::jsonb) ON CONFLICT (type) DO NOTHING",
-    )
-    .bind(name)
-    .execute(&first.db)
-    .await
-    .expect("seed the scale item type");
+    // A deadlock with another process's item type write (see
+    // `ensure_item_type`) is retried.
+    for attempt in 1.. {
+        let seeded = sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+             VALUES ($1, 'BG4j scale post', 'Thousand sites fixture type', true, 'Title', 'core', \
+             '{}'::jsonb) ON CONFLICT (type) DO NOTHING",
+        )
+        .bind(name)
+        .execute(&first.db)
+        .await;
+        match seeded {
+            Ok(_) => break,
+            Err(e) if is_deadlock(&e) && attempt < 5 => continue,
+            Err(e) => panic!("seed the scale item type: {e:?}"),
+        }
+    }
     for app in apps {
         app.state
             .content_types()
@@ -13556,6 +13597,33 @@ async fn sign_up_on(app: &TestApp, host: &str, name: &str, address: &str) {
     );
 }
 
+/// Open a mailed link on `host` as a client of its own.
+///
+/// The link routes count per client IP (`verify_email`, the recovery
+/// buckets), and every request without an `X-Forwarded-For` shares the
+/// `127.0.0.1` budget with every other test in every process on this
+/// database's Redis, so a fresh address keeps the visit in a budget of its own.
+async fn open_link_on(app: &TestApp, host: &str, path: &str) -> (StatusCode, String) {
+    let id = Uuid::new_v4().as_u128();
+    let ip = format!(
+        "10.{}.{}.{}",
+        (id % 250) as u8,
+        ((id >> 8) % 250) as u8,
+        ((id >> 16) % 250) as u8 + 1
+    );
+    let response = app
+        .request(
+            Request::get(path)
+                .header(header::HOST, host)
+                .header("x-forwarded-for", ip)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let status = response.status();
+    (status, text_of(response).await)
+}
+
 /// Ask for a password reset for `address` on `host`.
 async fn ask_reset_on(app: &TestApp, host: &str, address: &str) {
     let ip = common::test_ip_for(address);
@@ -13619,7 +13687,7 @@ fn a_signup_on_a_blog_mails_a_verification_link_on_that_blog() {
             a.host
         );
 
-        let (status, page) = get_on(&f.app, &a.host, &path).await;
+        let (status, page) = open_link_on(&f.app, &a.host, &path).await;
         assert!(
             status.is_success() || status.is_redirection(),
             "the link works on {}: {status} {page}",
@@ -13644,7 +13712,7 @@ fn a_password_reset_asked_on_a_blog_mails_a_link_that_works_there() {
         let mail = delivered(f, &address).await;
         assert_names_only(f, &mail, &a, &[&b]);
         let (_, path) = link_with(&mail, "/user/password-reset/");
-        let (status, page) = get_on(&f.app, &a.host, &path).await;
+        let (status, page) = open_link_on(&f.app, &a.host, &path).await;
         assert_eq!(
             status,
             StatusCode::OK,
@@ -13695,7 +13763,7 @@ fn an_administrators_account_mail_names_the_blog_it_was_sent_from() {
         let mail = delivered(f, &address).await;
         assert_names_only(f, &mail, &a, &[&b]);
         let (_, path) = link_with(&mail, "/user/password-reset/");
-        let (status, page) = get_on(&f.app, &a.host, &path).await;
+        let (status, page) = open_link_on(&f.app, &a.host, &path).await;
         assert_eq!(
             status,
             StatusCode::OK,
@@ -13769,7 +13837,7 @@ fn a_plugin_mail_to_a_user_on_a_blog_unsubscribes_on_that_blog() {
             a.host
         );
 
-        let (status, page) = get_on(app, &a.host, &path).await;
+        let (status, page) = open_link_on(app, &a.host, &path).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         let response = app
             .request(
@@ -14013,7 +14081,7 @@ fn every_link_uses_the_owners_own_domain_when_it_is_primary() {
         assert_names_only(f, &mail, &owned, &[&b]);
         assert!(!mail.contains(&subdomain), "the subdomain appears: {mail}");
         let (_, path) = link_with(&mail, "/user/password-reset/");
-        let (status, page) = get_on(app, &own, &path).await;
+        let (status, page) = open_link_on(app, &own, &path).await;
         assert_eq!(status, StatusCode::OK, "the link works on {own}: {page}");
 
         // An action that comes in on the subdomain links the primary too.
