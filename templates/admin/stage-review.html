@@ -30,7 +30,8 @@
     <ul>
         {% for p in publishes %}
         <li><a href="/admin/content/stages/{{ stage.id }}/publishes/{{ p.id }}">{% if p.by %}{{ t(s="{date} by {name}", date=admin_time_text(ts=p.finished), name=p.by) }}{% else %}{{ admin_time_text(ts=p.finished) }}{% endif %}</a>:
-        {{ t(s="{count} item published", plural="{count} items published", count=p.items_published) }}, {{ t(s="{count} deleted", plural="{count} deleted", count=p.items_deleted) }}</li>
+        {{ t(s="{count} item published", plural="{count} items published", count=p.items_published) }}, {{ t(s="{count} deleted", plural="{count} deleted", count=p.items_deleted) }}.
+        {% if p.undone %}{{ t(s="Undone.") }}{% elif p.undo_url %}<a href="{{ p.undo_url }}">{{ t(s="Undo this publish") }}<span class="visually-hidden">: {% if p.by %}{{ t(s="{date} by {name}", date=admin_time_text(ts=p.finished), name=p.by) }}{% else %}{{ admin_time_text(ts=p.finished) }}{% endif %}</span></a>{% endif %}</li>
         {% endfor %}
     </ul>
 </section>

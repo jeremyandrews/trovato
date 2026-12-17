@@ -120,16 +120,32 @@ pub enum Deletion {
         id: Uuid,
         /// When the deletion was recorded.
         deleted_at: i64,
+        /// The item's current revision on Live when the deletion was
+        /// recorded, when the deletion knows it (an undo deletes an item its
+        /// publish created, B432). With one, the live modified check is by
+        /// revision ids, as for a pending revision: Live's current revision
+        /// is no longer this one. Without, it is by time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<Uuid>,
     },
     /// Delete a URL alias.
     UrlAlias {
         /// The alias row.
         id: Uuid,
+        /// The row's version ([`LiveRow::version`]) when the deletion was
+        /// recorded, when the deletion knows it (an undo deletes an alias
+        /// its publish made, B432). With one, a Live row of another version
+        /// is a live modified conflict; without, the row is deleted as it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
     },
     /// Delete a menu link.
     MenuLink {
         /// The menu link.
         id: Uuid,
+        /// As for [`Deletion::UrlAlias`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
     },
     /// A record of a kind the publish does not apply (or whose id is not a
     /// UUID): it is discarded, as the publish always has.
@@ -225,6 +241,23 @@ pub struct LiveCurrent {
     pub revision: Option<Uuid>,
 }
 
+/// A Live URL alias or menu link a based deletion names (B432), with the
+/// version of its row: a digest of its columns other than its stage and its
+/// times, so an edit in place (another path, title or parent) changes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveRow {
+    /// `url_alias` or `menu_link`.
+    pub entity_type: String,
+    /// The row.
+    pub id: Uuid,
+    /// Its version.
+    pub version: String,
+    /// Its alias path or link title, for the conflict label.
+    pub label: String,
+    /// When it last changed.
+    pub changed: i64,
+}
+
 /// What Live (the publish target) holds that the plan needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveState {
@@ -237,9 +270,13 @@ pub struct LiveState {
     /// Config entities.
     pub config: Vec<LiveConfig>,
     /// The current revision of each Live item the stage has a pending
-    /// revision of (B441).
+    /// revision of (B441), or deletes with a base revision (B432).
     #[serde(default)]
     pub current: Vec<LiveCurrent>,
+    /// The Live rows of every URL alias and menu link deletion with a base
+    /// (B432), as they are now; a row not listed is not on Live.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<LiveRow>,
 }
 
 /// One thing another stage holds of an entity this stage also touches.
@@ -481,6 +518,7 @@ pub fn detect_conflicts(snapshot: &PublishSnapshot) -> Vec<ConflictInfo> {
     conflicts.extend(alias_cross_stage(snapshot, &index));
     conflicts.extend(item_cross_stage(snapshot, &index));
     conflicts.extend(item_live_modified(snapshot, &index));
+    conflicts.extend(row_live_modified(snapshot));
     conflicts.extend(revision_cross_stage(snapshot, &index));
     conflicts.extend(revision_live_modified(snapshot, &index));
     conflicts.extend(revision_missing(snapshot, &index));
@@ -608,11 +646,24 @@ fn alias_cross_stage(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Vec<C
 
 /// The items the stage deletes, with when each deletion was recorded.
 fn item_deletions(snapshot: &PublishSnapshot) -> Vec<(Uuid, i64)> {
+    item_deletions_with_base(snapshot)
+        .into_iter()
+        .map(|(id, deleted_at, _)| (id, deleted_at))
+        .collect()
+}
+
+/// The items the stage deletes, with when each deletion was recorded and
+/// the Live revision it was recorded against, when it names one.
+fn item_deletions_with_base(snapshot: &PublishSnapshot) -> Vec<(Uuid, i64, Option<Uuid>)> {
     snapshot
         .deletions
         .iter()
         .filter_map(|d| match d {
-            Deletion::Item { id, deleted_at } => Some((*id, *deleted_at)),
+            Deletion::Item {
+                id,
+                deleted_at,
+                base,
+            } => Some((*id, *deleted_at, *base)),
             _ => None,
         })
         .collect()
@@ -658,24 +709,143 @@ fn item_conflict(id: Uuid, title: &str, other_stages: Vec<Uuid>) -> ConflictInfo
 
 /// Deleted items changed on Live after the deletion was recorded.
 ///
-/// Times are whole seconds, so a Live edit in the same second as the deletion
-/// counts as after it: a needless report costs the editor one Overwrite,
-/// where a missed one loses the Live edit.
+/// A deletion that names the Live revision it was recorded against (B432)
+/// is decided by revision ids: Live's current revision is not that one, or
+/// is not known. Any other is decided by time, in whole seconds, so a Live
+/// edit in the same second as the deletion counts as after it: a needless
+/// report costs the editor one Overwrite, where a missed one loses the Live
+/// edit.
 fn item_live_modified(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Vec<ConflictInfo> {
-    item_deletions(snapshot)
+    item_deletions_with_base(snapshot)
         .into_iter()
-        .filter_map(|(id, deleted_at)| {
-            let live = index.live_items.get(&id)?;
-            (live.changed >= deleted_at).then(|| {
+        .filter_map(|(id, deleted_at, base)| {
+            let live = index.live_items.get(&id);
+            let modified = match (live, base) {
+                (Some(_), Some(base)) => {
+                    index
+                        .live_current
+                        .get(&id)
+                        .is_none_or(|current| *current != Some(base))
+                        || based_dependents_changed(snapshot, id)
+                }
+                // Not on Live, its delete still takes what points at it.
+                (None, Some(_)) => based_dependents_changed(snapshot, id),
+                (Some(live), None) => live.changed >= deleted_at,
+                (None, None) => false,
+            };
+            modified.then(|| {
+                let (title, live_changed) = match live {
+                    Some(live) => (live.title.as_str(), live.changed),
+                    None => (
+                        snapshot
+                            .items
+                            .iter()
+                            .find(|i| i.id == id)
+                            .map_or("", |i| i.title.as_str()),
+                        0,
+                    ),
+                };
                 labelled(
                     id,
-                    &live.title,
+                    title,
                     ConflictType::LiveModified {
                         staged_at: deleted_at,
-                        live_changed: live.changed,
+                        live_changed,
                     },
                 )
             })
+        })
+        .collect()
+}
+
+/// Whether deleting item `id` under a based deletion would take a Live
+/// alias or menu link with it that the stage does not delete as it was:
+/// one made after the deletion was recorded, or one the stage deletes whose
+/// row changed since ([`row_live_modified`]). Deleting the item takes every
+/// alias and link pointing at it, so either is a Live change the deletion
+/// would lose.
+fn based_dependents_changed(snapshot: &PublishSnapshot, id: Uuid) -> bool {
+    let deleted = BTreeSet::from([id]);
+    let (aliases, links) = cascade_of_deletions(snapshot, &BTreeSet::new(), &deleted);
+    let staged_alias: BTreeSet<Uuid> = snapshot.aliases.iter().map(|a| a.id).collect();
+    let staged_link: BTreeSet<Uuid> = snapshot.menu_links.iter().map(|l| l.id).collect();
+    let modified = modified_rows(snapshot);
+    let kept = |entity: &str, row: Uuid| {
+        snapshot.deletions.iter().any(|d| match d {
+            Deletion::UrlAlias { id, base: Some(_) } => {
+                entity == URL_ALIAS && *id == row && !modified.contains(&(URL_ALIAS, row))
+            }
+            Deletion::MenuLink { id, base: Some(_) } => {
+                entity == MENU_LINK && *id == row && !modified.contains(&(MENU_LINK, row))
+            }
+            _ => false,
+        })
+    };
+    aliases
+        .iter()
+        .filter(|a| !staged_alias.contains(a))
+        .any(|a| !kept(URL_ALIAS, *a))
+        || links
+            .iter()
+            .filter(|l| !staged_link.contains(l))
+            .any(|l| !kept(MENU_LINK, *l))
+}
+
+/// The based URL alias and menu link deletions whose Live row is of another
+/// version than the one recorded.
+fn modified_rows(snapshot: &PublishSnapshot) -> BTreeSet<(&'static str, Uuid)> {
+    let live: HashMap<(&str, Uuid), &LiveRow> = snapshot
+        .live
+        .rows
+        .iter()
+        .map(|r| ((r.entity_type.as_str(), r.id), r))
+        .collect();
+    snapshot
+        .deletions
+        .iter()
+        .filter_map(|d| match d {
+            Deletion::UrlAlias { id, base: Some(b) } => Some((URL_ALIAS, *id, b)),
+            Deletion::MenuLink { id, base: Some(b) } => Some((MENU_LINK, *id, b)),
+            _ => None,
+        })
+        .filter(|(entity, id, base)| {
+            live.get(&(*entity, *id))
+                .is_some_and(|r| r.version != **base)
+        })
+        .map(|(entity, id, _)| (entity, id))
+        .collect()
+}
+
+/// Based URL alias and menu link deletions (B432) whose Live row changed
+/// since the deletion was recorded: each a live modified conflict on the
+/// row, keyed by its id. A row no longer on Live is not one: there is
+/// nothing left to lose.
+fn row_live_modified(snapshot: &PublishSnapshot) -> Vec<ConflictInfo> {
+    let modified = modified_rows(snapshot);
+    snapshot
+        .live
+        .rows
+        .iter()
+        .filter(|r| {
+            modified
+                .iter()
+                .any(|(entity, id)| *entity == r.entity_type && *id == r.id)
+        })
+        .map(|r| {
+            let label = if r.entity_type == URL_ALIAS {
+                format!("URL alias: {}", r.label)
+            } else {
+                format!("Menu link: {}", r.label)
+            };
+            ConflictInfo::new(
+                r.entity_type.as_str(),
+                r.id.to_string(),
+                ConflictType::LiveModified {
+                    staged_at: 0,
+                    live_changed: r.changed,
+                },
+            )
+            .with_label(label)
         })
         .collect()
 }
@@ -1098,11 +1268,17 @@ fn plan_dependents(
     for deletion in &snapshot.deletions {
         match deletion {
             Deletion::Item { .. } => {}
-            Deletion::UrlAlias { id } => {
-                delete_aliases.insert(*id);
+            // A based deletion whose row changed on Live and is skipped
+            // leaves the row as it is (B432).
+            Deletion::UrlAlias { id, .. } => {
+                if !skipped.contains(&(URL_ALIAS.to_string(), id.to_string())) {
+                    delete_aliases.insert(*id);
+                }
             }
-            Deletion::MenuLink { id } => {
-                delete_links.insert(*id);
+            Deletion::MenuLink { id, .. } => {
+                if !skipped.contains(&(MENU_LINK.to_string(), id.to_string())) {
+                    delete_links.insert(*id);
+                }
             }
             Deletion::Other {
                 entity_type,

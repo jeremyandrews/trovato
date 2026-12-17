@@ -426,6 +426,20 @@ pub struct StagePublishRecord {
     /// did with it (B430). Empty for a publish recorded before.
     #[serde(default)]
     pub groups: Vec<super::groups::ReviewGroup>,
+    /// What Live held before each entry the publish wrote, for an undo
+    /// (B432). Empty for a publish recorded before.
+    #[serde(default)]
+    pub undo: Vec<super::undo::UndoEntry>,
+    /// The publish this one undid, when it is an undo.
+    #[serde(default)]
+    pub undoes: Option<Uuid>,
+    /// The publish that undid this one, once one has.
+    #[serde(default)]
+    pub undone_by: Option<Uuid>,
+    /// The generated stage holding this publish's undo, once one was
+    /// prepared.
+    #[serde(default)]
+    pub undo_stage_id: Option<Uuid>,
 }
 
 /// A publish record without its plan and items, for a list of them.
@@ -445,6 +459,12 @@ pub struct StagePublishSummary {
     pub finished: i64,
     /// What it wrote.
     pub counts: PublishRecordCounts,
+    /// The publish this one undid, when it is an undo (B432).
+    #[serde(default)]
+    pub undoes: Option<Uuid>,
+    /// The publish that undid this one, once one has (B432).
+    #[serde(default)]
+    pub undone_by: Option<Uuid>,
 }
 
 /// The counts a publish record keeps.
@@ -770,8 +790,8 @@ pub async fn load_details(
     let mut aliases = Vec::new();
     for d in &snapshot.deletions {
         match d {
-            Deletion::MenuLink { id } => links.push(*id),
-            Deletion::UrlAlias { id } => aliases.push(*id),
+            Deletion::MenuLink { id, .. } => links.push(*id),
+            Deletion::UrlAlias { id, .. } => aliases.push(*id),
             _ => {}
         }
     }
@@ -1097,7 +1117,7 @@ pub fn build_review(
                     steps.has(&PublishStep::DeleteItem { id: *id }),
                 )
             }
-            Deletion::UrlAlias { id } => (
+            Deletion::UrlAlias { id, .. } => (
                 URL_ALIAS.to_string(),
                 id.to_string(),
                 details
@@ -1107,7 +1127,7 @@ pub fn build_review(
                     .unwrap_or_else(|| id.to_string()),
                 steps.has(&PublishStep::DeleteAlias { id: *id }),
             ),
-            Deletion::MenuLink { id } => (
+            Deletion::MenuLink { id, .. } => (
                 MENU_LINK.to_string(),
                 id.to_string(),
                 details
@@ -1136,7 +1156,7 @@ pub fn build_review(
             Deletion::Item { id, .. } => takes_with(&lookup, &steps, *id, details),
             _ => (Vec::new(), Vec::new()),
         };
-        if let Deletion::Item { id, deleted_at } = d {
+        if let Deletion::Item { id, deleted_at, .. } = d {
             items.push(ReviewItem {
                 key: key.clone(),
                 id: *id,

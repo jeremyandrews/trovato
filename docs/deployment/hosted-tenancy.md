@@ -202,10 +202,83 @@ trovato site limits jibnotes --clear               # back to the defaults
 A change reaches every server within a second, with no restart (a server
 that missed it picks it up within a minute). A budget is at least 1.
 
-One site cannot crowd another out of the shared caches either: each site
-holds at most a fifth of the redirect cache and of the alias cache, and a
-site saving its gathers rebuilds only its own routes. Details and the two
-site measurement: [Noisy neighbours](../design/hosted-tenancy.md#noisy-neighbours).
+One site cannot crowd another out of the shared caches either, at the default
+share: each site, the network host included, holds at most a share of the
+redirect cache and of the alias cache, a fifth by default, and a site saving
+its gathers rebuilds only its own routes. A share bounds a site rather than
+reserving room for the others: a site given a large share can take that much
+of a cache, up to all of it at 100, and leaves the rest that much less. Details and the two site measurement:
+[Noisy neighbours](../design/hosted-tenancy.md#noisy-neighbours).
+
+### The cache share
+
+The share is a percentage of each cache (10,000 entries each), from 1 to 100.
+Set it for every site without its own with `TROVATO_RATE_LIMIT_SITE_CACHE_SHARE`
+in the environment (read at start, and it wins), or the
+`rate_limit.site_cache_share` setting, which a command stores and every server
+applies within a second:
+
+```sh
+trovato site limits --default-cache-share 10       # every site: a tenth
+trovato site limits jibnotes --cache-share 40      # one site: its own
+trovato site limits default --cache-share 30       # the network host
+trovato site limits jibnotes --clear               # back to the defaults
+```
+
+`default` is the network's own machine name; the network host has a cache
+share and no request or write budget. A share is at least one entry and at
+most the whole cache; the command refuses 0 and anything above 100. A site
+already over a lowered share keeps what it holds and caches nothing new; its
+entries leave as they expire (a minute for redirects, five for aliases), so
+it comes down to the new share within that time; nothing is evicted early. A single site has no share and keeps the whole of each cache.
+
+### When a site keeps hitting its limit
+
+Every server counts, per site, the requests its request budget refuses, the
+writes its write budget refuses, the requests the per address limit refuses on
+its host, and the cache entries skipped at its share. Counting costs one
+in-memory addition per event; the counts reach Redis once a minute as hourly
+totals kept nine days ([multi server](multi-server.md)). An event of a kind
+for a site that wrote no warning for it in the 15 minutes before writes one
+warning to the log, naming the
+site, the kind and its limit:
+
+```text
+WARN a site met its limit; further events of this kind in the next 15 minutes are counted, not logged site=0193... machine_name=jibnotes kind=requests limit=30000
+```
+
+The rest are counted, not logged, so a flood never floods the log. The
+install wide counter `trovato_site_limit_events_total{kind, cache}` on
+`/metrics` counts them for every site together.
+
+A network administrator reads the counts per site at
+`/admin/network/limits` on `NETWORK_HOST` (linked as *Site limits* in the
+Network group), or with `trovato site limits --report` as plain text. Both
+list every site that met a limit in the last seven days, most events in the
+last 24 hours first, with each kind's count over the hour in progress, the
+last 24 hours and the last seven days, the limits the site has now (its own
+marked *own*), how full its share of each cache is on the server that drew the
+page, and the exact command that changes its limits. A site that met a limit
+in at least 20 of the last 24 hours is marked *always triggering*.
+
+What to do with a site on the report:
+
+1. Read which limit it meets. Cache skips alone cost the site its own cache
+   misses (an indexed lookup each) and nobody else anything; a site whose
+   working set outgrows its share shows a full fill and a steady trickle of
+   skips. Refusals cost the site's visitors a `429`.
+2. Decide whether the traffic is the site's own. A site whose readers grew
+   (steady refusals through the day, many addresses, ordinary pages) has
+   outgrown its budget: raise it with the command on its row, for example
+   `trovato site limits jibnotes --requests 60000`, or its share with
+   `--cache-share`. The change is live within a second.
+3. A burst of refusals from few addresses, refusals of the per address limit,
+   or requests for many distinct missing paths is abuse, not growth: leave the
+   limit where it is (it is doing its job), and block the source at the edge
+   or ask the site's owner. A site that is itself the abuse can be disabled
+   with `trovato site disable`.
+4. Check the report again an hour later: the hour column shows whether the
+   change took.
 
 Still shared between sites today (accounts and sessions are each site's own
 since BG56): the grants the network's `anonymous user` and `authenticated

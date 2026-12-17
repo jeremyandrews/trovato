@@ -1,0 +1,28 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{{ t(s="Undo the publish of {label}?", label=stage_label) }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Published to Live on {date}.", date=admin_time_text(ts=finished)) }} {{ t(s="Undoing it returns Live to how it was before, for everything that publish touched. The undo is a publish of its own, so it can be undone too.") }}</p>{% endblock page_intro %}
+{% block page_actions %}<a href="{{ result_url }}" class="button button--secondary">{{ t(s="Back to the publish") }}</a>{% endblock page_actions %}
+
+{% block content %}
+<div class="admin-card">
+    <h2>{{ t(s="What goes back") }}</h2>
+    <p>{{ goes_back }}</p>
+    {% if not prepared %}
+    <p>{{ t(s="Undo publish checks Live first. If anything needs a decision, it is asked here before anything changes.") }}</p>
+    {% elif decisions %}
+    <p>{{ t(s="{count} of these needs a decision before it goes back.", plural="{count} of these need a decision before they go back.", count=summary.conflicts) }}</p>
+    {% else %}
+    <p>{{ t(s="Nothing needs a decision.") }}</p>
+    {% endif %}
+    {% if gaps %}
+    <ul>
+        {% for title in gaps %}<li>{{ t(s="“{title}” was deleted from Live after this publish, so its earlier version cannot come back.", title=title) }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+    {% if cannot_go_back > 0 %}
+    <p>{{ t(s="{count} entry cannot go back now and stays on the undo's stage.", plural="{count} entries cannot go back now and stay on the undo's stage.", count=cannot_go_back) }}</p>
+    {% endif %}
+</div>
+{{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; its markup element is admin/stage-undo-decisions.html, escaped by autoescape #}
+{% endblock content %}

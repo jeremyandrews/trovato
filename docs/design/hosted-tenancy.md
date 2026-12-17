@@ -140,7 +140,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 116 tables: 83 site, 17 both, 16 operator (114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
+**Counts.** 117 tables: 83 site, 17 both, 17 operator (item_kind, BG11 part 5a; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -193,6 +193,7 @@ so 29 are open.
 | `item_embed_state` | site | none | via item | V26 | plugin `trovato_semantic`; replaced `item_embed_status` for the plugin bookkeeping (S3 found it missing) |
 | `item_embeddings` | site | `tenant_id` | `tenant_id` | - | derived; rebuildable |
 | `item_field_index` | site | `item_id` | rebuilt | - | derived field index |
+| `item_kind` | operator | none (catalogue) | catalogue hash | - | the item kinds, a registry of rows seeded by the migration (BG11 part 5a) |
 | `item_reference` | site | `tenant_id` | `tenant_id` | - | written by item saves |
 | `item_revision` | site | `tenant_id` | `tenant_id` | - | part 2 |
 | `item_translation` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_content_translation` |
@@ -949,8 +950,8 @@ budget per site or a reason it does not.
 | Cron cycle and lock, kernel cron tasks | `cron/mod.rs` `CronService` | one cycle for all: each kernel task is install wide and bounded by `CRON_TASK_TIMEOUT_SECS`; no site's data decides how long it runs | - |
 | Job claims | `plugin_queue`, `cron/mod.rs` `claim_queue_fair` | turns across sites, at most `QUEUE_SITE_CONCURRENCY_CAP` (2) rows of a site in a claim while another site has ready rows | - |
 | Plugin timers, `tap_cron`, mail, messages, imports | `timer/mod.rs`, `cron/mod.rs`, `services/mail_worker.rs`, `services/message.rs`, `import/job.rs` | turns across sites; `tap_cron` a time budget per site (see "Background fairness") | - |
-| Rate limits | `middleware/rate_limit.rs` `check_rate_limit`, Redis `rate:site:<site>` and `rate:site_writes:<site>` | 30,000 requests and 1,200 writes a minute per site by default (`rate_limit.site`, `rate_limit.site_writes`), the operator's own per site with `trovato site limits`; the per IP and per user buckets unchanged | built (BG66a) |
-| Redirect cache and exact alias cache | `services/redirect.rs` `RedirectCache`, `middleware/path_alias.rs` `EXACT_ALIASES` | one 10,000 entry cap each, of which a site holds at most a fifth (`cache/site_share.rs`) | built (BG66a) |
+| Rate limits | `middleware/rate_limit.rs` `check_rate_limit`, Redis `rate:site:<site>` and `rate:site_writes:<site>` | 30,000 requests and 1,200 writes a minute per site by default (`rate_limit.site`, `rate_limit.site_writes`), the operator's own per site with `trovato site limits`; the per IP and per user buckets unchanged; every refusal counted per site (`services/limit_events.rs`) | built (BG66a, BG66c) |
+| Redirect cache and exact alias cache | `services/redirect.rs` `RedirectCache`, `middleware/path_alias.rs` `EXACT_ALIASES` | one 10,000 entry cap each, of which a site, the network host included, holds at most its share, a fifth by default (`cache/site_share.rs`), install wide and per site with `trovato site limits`; every skipped insert counted per site | built (BG66a, BG66c) |
 | The other in process caches | `permissions.rs` `user_cache`, `content/item_service.rs` (items, field access), `gather/` (queries, categories, distinct values, outbound aliases), `content/type_registry.rs`, `menu/navigation.rs`, `routes/front.rs` | none: each is keyed by what a site owns (its accounts, items, types, fields, gathers, menus, one front page), which no flood of requests creates and which grows only through the site's write budget | - |
 | Shared page cache | `cache/page.rs` (Redis) | keyed by site and path, stores only pages that exist, bounded by Redis's own memory policy rather than a count | - |
 | Router rebuild on a gather save | `routes/live.rs` `LiveRoutes::rebuild` | builds the saving site's router only; a shared gather, a plugin's routes or a vocabulary owner still build every one | built (BG66a) |
@@ -998,13 +999,16 @@ office behind one NAT) share its allowance on every host, as before.
 
 **A share of each cache per site.** The redirect cache and the exact alias
 cache are keyed by site and path and capped at 10,000 entries for the whole
-install. Each site now holds at most a fifth of the cap; a site at its share
-caches nothing more until its own entries expire (the redirect cache sweeps
+install. Each site now holds at most its share of the cap, a fifth by
+default; a site at its share caches nothing more until its own entries expire (the redirect cache sweeps
 expired entries at most once a second for a site at its share), so a flood of
 distinct paths costs the flooding site its own cache misses and nobody else
-anything. It takes five sites flooding at once to fill the cap. A single site
-(no site in the key) and the network host keep the whole cap, with the same
-eviction as before, so their hit rate and memory do not change. Chosen over a
+anything. It takes five sites flooding at once to fill the cap at the
+default share. The network host has a share like any site since BG66c: its
+key is the network's own tenant, and before, a flood of distinct paths on the
+network host filled the whole cap, which no share then protected. A single
+site (no site in the key) keeps the whole cap, with the same eviction as
+before, so its hit rate and memory do not change. Chosen over a
 cache per active site under a global cap: one cache keeps memory at the cap
 whatever the number of sites, and a share keeps a busy site's entries rather
 than evicting them; the price is that a site whose working set outgrows a
@@ -1014,8 +1018,10 @@ site test below: with no share the quiet site's hit rate fell from 0.80 to
 0.46 beside the flood; with the share it stays at 0.80.
 
 What a share bounds is one flooding site, not the cap itself: a flood takes
-at most a fifth, so the other sites keep at least four fifths whatever one
-site does. The cap is still one cap. When the other sites' own working sets
+at most a fifth at the default share, so the other sites keep at least four
+fifths whatever one site does. A share is a bound, not a reservation: a site
+given a larger share (up to the whole cap, `--cache-share 100`) can take that
+much, and the other sites then have that much less room. The cap is still one cap. When the other sites' own working sets
 already hold more than four fifths of it (many sites, each well below its
 share), a flood's fifth takes places they would otherwise have used: the
 redirect cache then caches no new path for anyone until entries expire
@@ -1028,6 +1034,66 @@ second, so a flood of distinct paths against it never makes each request a
 pass over the whole cache. When that many sites are active on one server
 the cap is the setting to raise; a share sized to the number of active sites
 is left for when a measurement shows the cap too small.
+
+**The share is a setting (BG66c).** A share is a percentage of the cap, from
+1 to 100: install wide from `TROVATO_RATE_LIMIT_SITE_CACHE_SHARE` (read at
+start, and it wins) or the `rate_limit.site_cache_share` setting (`trovato
+site limits --default-cache-share`), else 20; per site, the network's own
+included under its machine name `default`, as `cache_share` in the site's
+`tenant.data.rate_limit` beside its budgets (`trovato site limits <site>
+--cache-share`). The tenant directory reads all three on each reload, the
+bump a change sends or its minute timer, and publishes them to the caches
+(`cache::site_share::installed`): live within a second, as a changed budget
+is, with no restart. A share is at least one entry and at most the cap. A
+cache reads the policy only when it stores an entry, never on a hit. Lowering
+a share evicts nothing: a site over its new share caches nothing more until
+enough of its entries expire, the same rule as a site at its share, and no
+pass over the cache is needed to apply it.
+
+**Limit events are counted, not logged (BG66c).** A network administrator
+needs to know which sites keep meeting their limits, and the events happen
+most exactly when a site is flooded, so the counting cannot add load. Five
+kinds are counted per site (`services/limit_events.rs`): a request refused by
+the site's request budget, a write by its write budget, a request refused by
+the per IP bucket on the site's host (the network's own on the network
+host), and an insert the redirect or the alias cache skipped at the site's
+share. On the request path an event is one atomic add to an in-process slot
+(made on the site's first event of the hour) and one to the install wide Prometheus
+counter `trovato_site_limit_events_total{kind, cache}`, which carries no site
+label so its series stay five whatever the number of sites. No SQL, no Redis
+round trip, no log line per event: a log line per refusal would turn a flood
+of requests into a flood of log writes on the same servers. An event of a kind
+for a site writes one `warn` line naming the site, the kind and its limit
+when that site wrote none for the kind in the 15 minutes before, so a flood
+of 10,000 refusals writes one line per site and kind every 15 minutes. Once a
+minute each server moves its counts into Redis in one pipeline: `HINCRBY
+limit_events:<hour> <site>:<kind> <n>`, one hash per hour, each count in the
+hour it happened in (the slots are kept per hour, so a flush just after the
+hour turns, or after Redis was away for hours, puts nothing in the wrong
+hour), and each hash expiring nine days after its hour began. Every server
+adds into the same hash, so the counts add up across servers and survive a
+restart; a failed flush keeps them for the next. Delivery is at least once: a
+flush whose reply is lost after Redis applied it is written again by the
+next, so such a minute counts twice. Chosen over losing the counts on every
+Redis timeout, or a batch id checked in Redis on every flush; the report is
+for finding the sites that keep meeting a limit, which a rare doubled minute
+does not change. A slot is forgotten once it is empty and its site's last
+warning for the kind is 15 minutes old, so a site with no events holds no
+memory. A single site counts nothing.
+
+The report (`services/limit_report.rs`, `/admin/network/limits` and `trovato
+site limits --report`) reads the last 168 hourly hashes in one pipeline and
+lists every site with an event, sorted by its events in the last 24 hours,
+with each kind over the hour in progress, the last 24 hours and the last
+seven days, the limits it has now, its cache fill on the server drawing the
+page, and the command that changes them; a site with events in at least 20 of
+the last 24 hours is marked always triggering. Names and limits come from the
+tenant directory in memory. Chosen over a table of events: a row per event
+is a write per refusal on the shared database, the load the counting must
+not add; over a Redis increment per event: a round trip on every refused
+request, which a flood multiplies. The price is up to a minute's delay before
+an event shows in the report, and a server that stops losing its last
+minute's counts.
 
 **A gather save rebuilds its own site's router.** The live routes keep a
 fingerprint of what every router holds (the shared gathers, the plugins' menu

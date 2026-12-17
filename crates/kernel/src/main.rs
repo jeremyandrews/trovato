@@ -410,13 +410,19 @@ enum SiteAction {
         #[command(subcommand)]
         action: SitePluginAction,
     },
-    /// A site's own rate limit budgets, requests and writes a minute counted
-    /// on its own host across every server: show them, set either, or clear
-    /// both back to the install wide defaults (`rate_limit.site`,
-    /// `rate_limit.site_writes`). Live on every server within a second.
+    /// A site's own limits: its request and write budgets, a minute counted
+    /// on its own host across every server, and its share of the redirect
+    /// and alias caches, a percentage. Show them, set any, or clear them back
+    /// to the install wide defaults (`rate_limit.site`,
+    /// `rate_limit.site_writes`, `rate_limit.site_cache_share`). `default`
+    /// names the network itself, which has only a cache share. With
+    /// `--default-cache-share` and no site, set the install wide share; with
+    /// `--report`, print the sites that met a limit in the last 7 days. Live
+    /// on every server within a second.
     Limits {
-        /// The site's machine name.
-        machine_name: String,
+        /// The site's machine name (`default` for the network).
+        #[arg(required_unless_present_any = ["report", "default_cache_share"])]
+        machine_name: Option<String>,
         /// Requests a minute on the site's host (static files excepted).
         #[arg(long)]
         requests: Option<u32>,
@@ -424,9 +430,30 @@ enum SiteAction {
         /// site's host.
         #[arg(long)]
         writes: Option<u32>,
+        /// The site's share of each of the redirect and alias caches, a
+        /// percentage from 1 to 100.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+        cache_share: Option<u8>,
         /// Give the site the install wide defaults again.
-        #[arg(long, conflicts_with_all = ["requests", "writes"])]
+        #[arg(long, conflicts_with_all = ["requests", "writes", "cache_share"])]
         clear: bool,
+        /// Set the install wide cache share, a percentage from 1 to 100, for
+        /// every site without its own (`TROVATO_RATE_LIMIT_SITE_CACHE_SHARE`,
+        /// when set, wins over it).
+        #[arg(
+            long,
+            value_parser = clap::value_parser!(u8).range(1..=100),
+            conflicts_with_all = ["machine_name", "requests", "writes", "cache_share", "clear"]
+        )]
+        default_cache_share: Option<u8>,
+        /// Print every site that met a limit in the last 7 days, most events
+        /// in the last 24 hours first: the network administrator's report
+        /// (`/admin/network/limits`) as plain text.
+        #[arg(
+            long,
+            conflicts_with_all = ["machine_name", "requests", "writes", "cache_share", "clear", "default_cache_share"]
+        )]
+        report: bool,
     },
 }
 
@@ -1026,6 +1053,36 @@ enum StageAction {
         /// One record, in full, as JSON.
         #[arg(long)]
         id: Option<Uuid>,
+    },
+    /// Undo a whole publish (B432): Live returns to how it was before it for
+    /// everything it touched, through a publish of its own. With --review,
+    /// print what the undo would change, its conflicts (a Live edit since
+    /// the publish, skipped unless named with --overwrite) and the
+    /// fingerprint; without, undo exactly what that review showed.
+    Undo {
+        /// The publish record, by id (`trovato stage publishes` lists them).
+        publish_id: Uuid,
+        /// Only print the review; nothing is published.
+        #[arg(long)]
+        review: bool,
+        /// The fingerprint `trovato stage undo --review` printed.
+        #[arg(long)]
+        fingerprint: Option<String>,
+        /// Overwrite this conflict (`type:id`), losing the Live edit; every
+        /// other conflict is skipped. Repeatable.
+        #[arg(long, value_name = "ENTITY")]
+        overwrite: Vec<String>,
+        /// Print the review or the outcome as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete publish records older than a number of days. A pruned
+    /// publish can no longer be undone; records are otherwise kept forever.
+    PrunePublishes {
+        /// Delete the records of publishes that finished more than this many
+        /// days ago.
+        #[arg(long, value_name = "DAYS")]
+        older_than: u32,
     },
 }
 
@@ -2699,21 +2756,20 @@ async fn set_site_enabled(
     Ok(())
 }
 
-/// `trovato site limits`: show a site's budgets, or set the ones given (the
-/// other kept) or clear both, then the bump that tells every server.
+/// `trovato site limits <site>`: show a site's budgets and cache share, or
+/// set the ones given (the others kept) or clear them all, then the bump
+/// that tells every server.
 async fn site_limits(
     pool: &sqlx::PgPool,
     config: &Config,
     machine_name: &str,
-    requests: Option<u32>,
-    writes: Option<u32>,
+    change: trovato_kernel::middleware::SiteRateLimits,
     clear: bool,
 ) -> Result<()> {
-    let change = trovato_kernel::middleware::SiteRateLimits { requests, writes };
     let changed = clear || change != Default::default();
     // A change is merged into what is stored in one statement, never read
-    // here and written back whole, so a concurrent change of the other
-    // budget is kept.
+    // here and written back whole, so a concurrent change of another limit
+    // is kept.
     let limits = if clear {
         let cleared = trovato_kernel::middleware::SiteRateLimits::default();
         services::site_roles::set_rate_limits(pool, machine_name, cleared).await?;
@@ -2723,22 +2779,92 @@ async fn site_limits(
     } else {
         services::site_roles::rate_limits(pool, machine_name).await?
     };
-    let defaults = trovato_kernel::middleware::RateLimitConfig::default();
+    let defaults = trovato_kernel::state::rate_limit_config_from(pool).await;
+    let default_share = stored_default_cache_share(pool, config).await?;
     let describe = |own: Option<u32>, default: u32, what: &str| match own {
         Some(n) => format!("{n} {what} a minute (its own)"),
-        None => format!("{what} a minute: the install default ({default} unless configured)"),
+        None => format!("{what} a minute: the install default ({default})"),
     };
-    println!(
-        "{machine_name}: {}; {}.",
-        describe(limits.requests, defaults.site.0, "requests"),
-        describe(limits.writes, defaults.site_writes.0, "writes"),
-    );
+    let share = match limits.cache_share {
+        Some(share) => format!("cache share {share}% of each cache (its own)"),
+        None => format!("cache share: the install default ({default_share}% of each cache)"),
+    };
+    if machine_name == "default" {
+        println!("{machine_name} (the network): {share}.");
+    } else {
+        println!(
+            "{machine_name}: {}; {}; {share}.",
+            describe(limits.requests, defaults.site.0, "requests"),
+            describe(limits.writes, defaults.site_writes.0, "writes"),
+        );
+    }
     if changed {
         println!(
             "{}",
             bump_from_cli(config, &[CacheKind::TenantDomains]).await
         );
     }
+    Ok(())
+}
+
+/// The install wide cache share as a server would read it: the environment
+/// variable, else the stored setting, else the default.
+async fn stored_default_cache_share(pool: &sqlx::PgPool, config: &Config) -> Result<u8> {
+    use trovato_kernel::cache::site_share::{SHARE_CONFIG_KEY, effective_default_percent};
+    let stored = if config.runtime.site_cache_share.is_some() {
+        None
+    } else {
+        trovato_kernel::models::SiteConfig::get(pool, SHARE_CONFIG_KEY).await?
+    };
+    Ok(effective_default_percent(
+        config.runtime.site_cache_share,
+        stored.as_ref(),
+    ))
+}
+
+/// `trovato site limits --default-cache-share <percent>`: store the install
+/// wide share and tell every server.
+async fn set_default_cache_share(pool: &sqlx::PgPool, config: &Config, share: u8) -> Result<()> {
+    use trovato_kernel::cache::site_share::{SHARE_CONFIG_KEY, SHARE_ENV};
+    trovato_kernel::models::SiteConfig::set(pool, SHARE_CONFIG_KEY, serde_json::json!(share))
+        .await
+        .context("failed to store the install wide cache share")?;
+    println!("Every site without its own share now holds at most {share}% of each cache.");
+    if config.runtime.site_cache_share.is_some() {
+        println!(
+            "{SHARE_ENV} is set in this environment and wins over the setting where it is set."
+        );
+    }
+    println!(
+        "{}",
+        bump_from_cli(config, &[CacheKind::TenantDomains]).await
+    );
+    Ok(())
+}
+
+/// `trovato site limits --report`: the network administrator's limit report
+/// as plain text, built as the page builds it, with no server's cache fill.
+async fn site_limits_report(pool: &sqlx::PgPool, config: &Config) -> Result<()> {
+    use trovato_kernel::services::limit_report;
+    let directory = trovato_kernel::middleware::TenantDirectory::default();
+    directory.set_env_share(config.runtime.site_cache_share);
+    directory
+        .reload_from_db(pool)
+        .await
+        .context("failed to load the sites")?;
+    let policy = trovato_kernel::cache::site_share::installed().policy();
+    let limits = trovato_kernel::state::rate_limit_config_from(pool).await;
+    let redis = redis::Client::open(config.redis_url.as_str()).context("invalid REDIS_URL")?;
+    let inputs = limit_report::Inputs {
+        directory: &directory,
+        config: &limits,
+        policy: &policy,
+        fill: None,
+    };
+    let rows = limit_report::build(&redis, &inputs, chrono::Utc::now().timestamp())
+        .await
+        .context("failed to read the limit events")?;
+    print!("{}", limit_report::to_text(&rows));
     Ok(())
 }
 
@@ -3032,9 +3158,24 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
             machine_name,
             requests,
             writes,
+            cache_share,
             clear,
+            default_cache_share,
+            report,
         } => {
-            site_limits(&pool, &config, &machine_name, requests, writes, clear).await?;
+            if report {
+                site_limits_report(&pool, &config).await?;
+            } else if let Some(share) = default_cache_share {
+                set_default_cache_share(&pool, &config, share).await?;
+            } else {
+                let machine_name = machine_name.context("name the site whose limits to show")?;
+                let change = trovato_kernel::middleware::SiteRateLimits {
+                    requests,
+                    writes,
+                    cache_share,
+                };
+                site_limits(&pool, &config, &machine_name, change, clear).await?;
+            }
         }
         SiteAction::Enable { machine_name } => {
             set_site_enabled(&pool, &config, &machine_name, true).await?;
@@ -3818,18 +3959,108 @@ async fn run_stage_command(action: StageAction) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&record)?);
             } else {
                 for r in stages.publishes(stage_id).await? {
+                    let undone = r
+                        .undone_by
+                        .map(|by| format!("  undone by {by}"))
+                        .unwrap_or_default();
                     println!(
-                        "{}  started {}  {} published, {} deleted, {} dependents, {} conflicts ({} skipped)",
+                        "{}  started {}  {} published, {} deleted, {} dependents, {} conflicts ({} skipped){}",
                         r.id,
                         r.started,
                         r.counts.items_published,
                         r.counts.items_deleted,
                         r.counts.dependents_published,
                         r.counts.conflicts,
-                        r.counts.skipped
+                        r.counts.skipped,
+                        undone
                     );
                 }
             }
+        }
+        StageAction::Undo {
+            publish_id,
+            review,
+            fingerprint,
+            overwrite,
+            json,
+        } => {
+            let resolution = resolution_from(&overwrite, false);
+            let print_review = |review: &trovato_kernel::stage::review::StageReview| -> Result<()> {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(review)?);
+                } else {
+                    print!("{}", render_text(review));
+                }
+                Ok(())
+            };
+            if review || fingerprint.is_none() {
+                let (_, found) = stages
+                    .undo_review(publish_id, &operator, &resolution)
+                    .await?;
+                if !json && let Some(record) = stages.publish_record(publish_id).await? {
+                    println!(
+                        "{}",
+                        trovato_kernel::stage::undo::UndoCounts::of(&record.undo).sentence()
+                    );
+                    for gap in stages.undo_gaps(&record).await? {
+                        println!("{gap}");
+                    }
+                }
+                print_review(&found)?;
+                if !review {
+                    anyhow::bail!(
+                        "no --fingerprint: nothing was undone. Read the review above and undo \
+                         with --fingerprint {}",
+                        found.fingerprint
+                    );
+                }
+                return Ok(());
+            }
+            let fingerprint = fingerprint.unwrap_or_default();
+            match stages
+                .undo(publish_id, &operator, &resolution, &fingerprint)
+                .await
+            {
+                Ok(outcome) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&outcome)?);
+                    } else if outcome.result.success {
+                        println!(
+                            "Undid publish {publish_id}: {} items published, {} deleted, {} aliases and menu links. Record {}.",
+                            outcome.result.items_published,
+                            outcome.result.items_deleted,
+                            outcome.result.dependents_published,
+                            outcome
+                                .publish_id
+                                .map(|id| id.to_string())
+                                .unwrap_or_default()
+                        );
+                    }
+                    if !outcome.result.success {
+                        anyhow::bail!(
+                            "nothing was undone: {}",
+                            outcome.result.error_message.unwrap_or_default()
+                        );
+                    }
+                }
+                Err(e) => {
+                    if let Some(stale) = e.downcast_ref::<StaleReview>() {
+                        print_review(&stale.review)?;
+                        anyhow::bail!(
+                            "Live changed since that review; nothing was undone. Read the review \
+                             above and undo with --fingerprint {}",
+                            stale.review.fingerprint
+                        );
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        StageAction::PrunePublishes { older_than } => {
+            let pruned = stages.prune_publishes(older_than).await?;
+            println!(
+                "Deleted {pruned} publish records older than {older_than} days. They can no longer be undone."
+            );
         }
     }
     Ok(())

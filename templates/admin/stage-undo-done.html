@@ -1,0 +1,13 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{{ t(s="This publish of {label} was undone", label=stage_label) }}{% endblock page_title %}
+
+{% block content %}
+<div class="admin-card">
+    <p>{{ t(s="The publish of {date} was undone already, so there is nothing to undo.", date=admin_time_text(ts=finished)) }}</p>
+    <ul>
+        {% if undone_by_url %}<li><a href="{{ undone_by_url }}">{{ t(s="See the undo") }}</a></li>{% endif %}
+        <li><a href="{{ result_url }}">{{ t(s="Back to the publish") }}</a></li>
+    </ul>
+</div>
+{% endblock content %}

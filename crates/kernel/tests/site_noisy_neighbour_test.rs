@@ -33,7 +33,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, defer_cleanup, run_test};
 use serde_json::json;
-use trovato_kernel::cache::site_share::{SITE_SHARE_DIVISOR, SiteShareCache};
+use trovato_kernel::cache::site_share::{DEFAULT_SHARE_PERCENT, SiteShareCache, share_of};
 use trovato_kernel::gather::GatherQuery;
 use trovato_kernel::middleware::{SiteRateLimits, TenantResolution};
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
@@ -259,6 +259,7 @@ fn a_site_over_its_request_budget_is_refused_and_another_site_is_served() {
         let limits = SiteRateLimits {
             requests: Some(5),
             writes: None,
+            cache_share: None,
         };
         trovato_kernel::services::site_roles::set_rate_limits(&app.db, &name_a, limits)
             .await
@@ -315,6 +316,7 @@ fn a_site_over_its_write_budget_is_refused_writes_and_another_site_is_not() {
         let limits = SiteRateLimits {
             requests: None,
             writes: Some(2),
+            cache_share: None,
         };
         trovato_kernel::services::site_roles::set_rate_limits(&app.db, &name_a, limits)
             .await
@@ -445,6 +447,7 @@ fn the_operator_sets_a_site_budget_from_the_cli() {
         let limits = SiteRateLimits {
             requests: Some(3),
             writes: Some(2),
+            cache_share: None,
         };
         let took = wait_for_limits(app, a, limits).await;
         assert!(took < Duration::from_secs(10), "took {took:?}");
@@ -502,10 +505,12 @@ fn concurrent_changes_to_different_budgets_both_hold() {
             let requests = SiteRateLimits {
                 requests: Some(1_000 + round),
                 writes: None,
+                cache_share: None,
             };
             let writes = SiteRateLimits {
                 requests: None,
                 writes: Some(100 + round),
+                cache_share: None,
             };
             let (a, b) = tokio::join!(
                 trovato_kernel::services::site_roles::update_rate_limits(&app.db, &name, requests),
@@ -521,6 +526,7 @@ fn concurrent_changes_to_different_budgets_both_hold() {
                 SiteRateLimits {
                     requests: Some(1_000 + round),
                     writes: Some(100 + round),
+                    cache_share: None,
                 },
                 "round {round}: both changes hold"
             );
@@ -650,9 +656,141 @@ fn a_flood_of_distinct_paths_leaves_another_sites_alias_entries() {
             "site B caches new paths beside site A's flood"
         );
         assert!(
-            cache.held(a) <= trovato_kernel::middleware::EXACT_ALIAS_CAPACITY / SITE_SHARE_DIVISOR,
+            cache.held(a)
+                <= share_of(
+                    trovato_kernel::middleware::EXACT_ALIAS_CAPACITY,
+                    DEFAULT_SHARE_PERCENT
+                ),
             "site A holds at most its share: {}",
             cache.held(a)
+        );
+    });
+}
+
+/// Look `path` up in `cache` on the network host (BG66c), counting a load in
+/// `loads` when the cache misses.
+async fn network_redirect_lookup(cache: &RedirectCache, path: &str, loads: &AtomicUsize) {
+    let network = Scope {
+        tenant: DEFAULT_TENANT_ID,
+        network_host: true,
+    };
+    tenant_scope::scope(network, async {
+        cache
+            .find_or_load(path, "en", || async {
+                loads.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            })
+            .await
+            .expect("a lookup with a loader that never fails");
+    })
+    .await;
+}
+
+/// BG66c: the network host requesting 20,000 distinct missing paths stops at
+/// its share of the redirect cache, a fifth of it by default, like any site:
+/// the paths past its share are asked of the database again, and a site's
+/// warm entries stay cached and the site still caches paths it has not asked
+/// for yet.
+#[test]
+fn the_network_host_flooding_distinct_paths_stops_at_its_redirect_share() {
+    run_test(async {
+        let cache = RedirectCache::new();
+        let site = Uuid::now_v7();
+        let loads = AtomicUsize::new(0);
+        for n in 0..50 {
+            redirect_lookup(&cache, site, &format!("/s/warm-{n}-r"), &loads).await;
+        }
+        let flood = AtomicUsize::new(0);
+        for n in 0..20_000 {
+            network_redirect_lookup(&cache, &format!("/net/flood-{n}"), &flood).await;
+        }
+        assert_eq!(flood.load(Ordering::Relaxed), 20_000);
+        // The default share: a fifth of the cap.
+        let share = MAX_CACHE_ENTRIES / 5;
+        flood.store(0, Ordering::Relaxed);
+        for n in 0..20_000 {
+            network_redirect_lookup(&cache, &format!("/net/flood-{n}"), &flood).await;
+        }
+        assert_eq!(
+            flood.load(Ordering::Relaxed),
+            20_000 - share,
+            "the network host caches its share of {share} paths and no more"
+        );
+
+        loads.store(0, Ordering::Relaxed);
+        for n in 0..50 {
+            redirect_lookup(&cache, site, &format!("/s/warm-{n}-r"), &loads).await;
+        }
+        assert_eq!(
+            loads.load(Ordering::Relaxed),
+            0,
+            "the site's warm entries are still cached after the network's flood"
+        );
+        for round in 0..2 {
+            loads.store(0, Ordering::Relaxed);
+            for n in 0..50 {
+                redirect_lookup(&cache, site, &format!("/s/new-{n}"), &loads).await;
+            }
+            assert_eq!(
+                loads.load(Ordering::Relaxed),
+                if round == 0 { 50 } else { 0 },
+                "the site caches new paths beside the network's flood (round {round})"
+            );
+        }
+    });
+}
+
+/// BG66c: the same for the exact alias cache's shape. The network host's
+/// 20,000 distinct paths stop at its share, never push out a site's warm
+/// entries, and the site's new entries are admitted.
+#[test]
+fn the_network_host_flooding_distinct_paths_stops_at_its_alias_share() {
+    run_test(async {
+        let capacity = trovato_kernel::middleware::EXACT_ALIAS_CAPACITY;
+        let cache: SiteShareCache<String, u32> =
+            SiteShareCache::new(capacity, Duration::from_secs(300));
+        let (site, network) = (Some(Uuid::now_v7()), Some(DEFAULT_TENANT_ID));
+        for n in 0..50 {
+            cache.insert((site, format!("/s/warm-{n}")), n);
+        }
+        for _ in 0..3 {
+            for n in 0..50 {
+                assert_eq!(cache.get(&(site, format!("/s/warm-{n}"))), Some(n));
+            }
+        }
+        for n in 0..20_000u32 {
+            let key = (network, format!("/net/flood-{n}"));
+            if cache.get(&key).is_none() {
+                cache.insert(key, n);
+            }
+        }
+        cache.run_pending_tasks();
+        // The default share: a fifth of the cap.
+        let share = capacity / 5;
+        assert_eq!(
+            cache.held(network),
+            share,
+            "the network host holds exactly its share"
+        );
+        assert!(
+            cache.entry_count() <= share + 50,
+            "the cache holds the network's share and the site's entries: {}",
+            cache.entry_count()
+        );
+        let kept = (0..50)
+            .filter(|n| cache.get(&(site, format!("/s/warm-{n}"))) == Some(*n))
+            .count();
+        assert_eq!(kept, 50, "every warm entry of the site survives the flood");
+        for n in 0..50 {
+            cache.insert((site, format!("/s/new-{n}")), n);
+        }
+        cache.run_pending_tasks();
+        let admitted = (0..50)
+            .filter(|n| cache.get(&(site, format!("/s/new-{n}"))) == Some(*n))
+            .count();
+        assert_eq!(
+            admitted, 50,
+            "the site caches new paths beside the network's flood"
         );
     });
 }

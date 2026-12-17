@@ -14,6 +14,12 @@
 //!
 //! [`StageReview::decisions`] and [`StageReview::held`] present the conflicts
 //! and what is held back the same way, by key.
+//!
+//! Each kind also supplies the pair an undo of a publish needs (B432):
+//! [`GroupKind::snapshot_before`], what Live held of an entry before a
+//! publish wrote it, and [`GroupKind::restore`], how the undo's generated
+//! stage puts it back. A later kind adds its own pair; the publish record
+//! does not change.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, RwLock};
@@ -196,6 +202,35 @@ pub trait GroupKind: Send + Sync {
     ) -> Result<()> {
         service.discard(stage_id, user, key).await.map(|_| ())
     }
+
+    /// What Live holds of `entry` of `review` before a publish writes it,
+    /// read on `conn` in the publish's transaction before its first write,
+    /// for the record an undo is built from (B432). `None`, the default,
+    /// keeps nothing: a publish of such an entry cannot be undone.
+    async fn snapshot_before(
+        &self,
+        _conn: &mut sqlx::PgConnection,
+        _review: &StageReview,
+        _entry: &ReviewEntry,
+    ) -> Result<Option<serde_json::Value>> {
+        Ok(None)
+    }
+
+    /// Put into the undo stage `target` what makes its publish return Live
+    /// to what `entry` kept (B432): a pending revision, a deletion record,
+    /// or a row with its original id. Never a write to Live: only the
+    /// publish of that stage writes Live. The default refuses.
+    async fn restore(
+        &self,
+        _conn: &mut sqlx::PgConnection,
+        _target: &super::undo::RestoreTarget,
+        entry: &super::undo::UndoEntry,
+    ) -> Result<()> {
+        Err(super::undo::refused(format!(
+            "Entries of the kind \u{201c}{}\u{201d} cannot be undone.",
+            entry.kind
+        )))
+    }
 }
 
 /// The kinds, in the order their groups are shown.
@@ -314,6 +349,7 @@ pub fn describe_discard(review: &StageReview, key: &str, preview: &DiscardPrevie
 /// Staged items and pending revisions of Live items.
 struct Items;
 
+#[async_trait::async_trait]
 impl GroupKind for Items {
     fn kind(&self) -> &str {
         "items"
@@ -351,11 +387,28 @@ impl GroupKind for Items {
             })
             .collect()
     }
+    async fn snapshot_before(
+        &self,
+        _conn: &mut sqlx::PgConnection,
+        review: &StageReview,
+        entry: &ReviewEntry,
+    ) -> Result<Option<serde_json::Value>> {
+        Ok(super::undo::items_before(review, entry))
+    }
+    async fn restore(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        target: &super::undo::RestoreTarget,
+        entry: &super::undo::UndoEntry,
+    ) -> Result<()> {
+        super::undo::restore_item(conn, target, entry).await
+    }
 }
 
 /// Staged URL aliases.
 struct Aliases;
 
+#[async_trait::async_trait]
 impl GroupKind for Aliases {
     fn kind(&self) -> &str {
         "url_aliases"
@@ -398,11 +451,28 @@ impl GroupKind for Aliases {
             })
             .collect()
     }
+    async fn snapshot_before(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        review: &StageReview,
+        entry: &ReviewEntry,
+    ) -> Result<Option<serde_json::Value>> {
+        super::undo::alias_before(conn, review, entry).await
+    }
+    async fn restore(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        target: &super::undo::RestoreTarget,
+        entry: &super::undo::UndoEntry,
+    ) -> Result<()> {
+        super::undo::restore_new_row(conn, target, entry, URL_ALIAS).await
+    }
 }
 
 /// Staged menu links.
 struct MenuLinks;
 
+#[async_trait::async_trait]
 impl GroupKind for MenuLinks {
     fn kind(&self) -> &str {
         "menu_links"
@@ -443,11 +513,28 @@ impl GroupKind for MenuLinks {
             })
             .collect()
     }
+    async fn snapshot_before(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        review: &StageReview,
+        entry: &ReviewEntry,
+    ) -> Result<Option<serde_json::Value>> {
+        super::undo::menu_link_before(conn, review, entry).await
+    }
+    async fn restore(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        target: &super::undo::RestoreTarget,
+        entry: &super::undo::UndoEntry,
+    ) -> Result<()> {
+        super::undo::restore_new_row(conn, target, entry, MENU_LINK).await
+    }
 }
 
 /// The stage's deletion records.
 struct Deletions;
 
+#[async_trait::async_trait]
 impl GroupKind for Deletions {
     fn kind(&self) -> &str {
         "deletions"
@@ -500,6 +587,22 @@ impl GroupKind for Deletions {
                 }
             })
             .collect()
+    }
+    async fn snapshot_before(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        review: &StageReview,
+        entry: &ReviewEntry,
+    ) -> Result<Option<serde_json::Value>> {
+        super::undo::deletion_before(conn, review, entry).await
+    }
+    async fn restore(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        target: &super::undo::RestoreTarget,
+        entry: &super::undo::UndoEntry,
+    ) -> Result<()> {
+        super::undo::restore_deletion(conn, target, entry).await
     }
 }
 

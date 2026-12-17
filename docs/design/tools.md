@@ -249,6 +249,8 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `stage_review` | read | `publish stages` |
 | `stage_publish` | write | `publish stages` (a stale review is a conflict carrying the fresh review) |
 | `stage_discard` | destructive | `publish stages` |
+| `undo_stage_publish_review` | read | `publish stages` (changes nothing; before the undo is prepared it answers `prepared: false` with what goes back) |
+| `undo_stage_publish` | write | `publish stages` (`review: true` prepares the undo and answers its review only; a stale review is a conflict carrying the fresh review) |
 | `proposal_get` | read | `access content` (a caller sees only its own proposals) |
 
 ## JSON routes as adapters (B419d, in progress)

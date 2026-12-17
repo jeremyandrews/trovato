@@ -44,6 +44,8 @@ pub(super) fn register_all(registry: &mut Registry) -> Result<(), RegistryError>
     registry.register(stage_review())?;
     registry.register(stage_publish())?;
     registry.register(stage_discard())?;
+    registry.register(undo_stage_publish_review())?;
+    registry.register(undo_stage_publish())?;
     registry.register(proposal_get())?;
     super::item_ops::register(registry)?;
     Ok(())
@@ -1354,6 +1356,189 @@ fn stage_discard() -> Tool {
                 preview.deletions.len()
             ),
             details: serde_json::to_value(&preview).map_err(ToolError::internal)?,
+        })
+    })
+}
+
+// =============================================================================
+// undo_stage_publish_review, undo_stage_publish (B432)
+// =============================================================================
+
+/// The review of an undo: the review of its generated stage, with the
+/// stage and what goes back in a sentence. Before anyone prepared the undo
+/// there is no stage to review: `prepared` is false and the review's
+/// fields are absent.
+#[derive(Debug, Serialize)]
+struct UndoReviewOut {
+    /// The publish undone.
+    publish_id: Uuid,
+    /// Whether the generated stage holding the undo has been made.
+    prepared: bool,
+    /// The generated stage holding the undo, once made.
+    undo_stage_id: Option<Uuid>,
+    /// What goes back, in a sentence.
+    summary: String,
+    /// What cannot go back, each in a sentence.
+    cannot_go_back: Vec<String>,
+    /// The review, as `stage_review` gives it, once prepared.
+    #[serde(flatten)]
+    review: Option<crate::stage::review::StageReview>,
+}
+
+/// A publish record's id from a tool's input.
+fn publish_id_of(text: &str) -> Result<Uuid, ToolError> {
+    Uuid::parse_str(text)
+        .map_err(|_| ToolError::invalid("/publish", format!("not a publish id: {text}")))
+}
+
+/// The undo review of `publish` with `overwrite`, as a tool answers it.
+/// With `prepare`, the generated stage is made when there is none (a
+/// write); without, nothing is written and an unprepared undo answers
+/// without a review.
+async fn undo_review_of(
+    ctx: &ToolContext,
+    publish: &str,
+    overwrite: Option<Vec<String>>,
+    prepare: bool,
+) -> Result<UndoReviewOut, ToolError> {
+    let publish_id = publish_id_of(publish)?;
+    let resolution = resolution_from(&overwrite.unwrap_or_default(), false);
+    let stages = ctx.state.stage();
+    let found = if prepare {
+        Some(
+            stages
+                .undo_review(publish_id, &ctx.user, &resolution)
+                .await
+                .map_err(stage_error)?,
+        )
+    } else {
+        stages
+            .prepared_undo_review(publish_id, &ctx.user, &resolution)
+            .await
+            .map_err(stage_error)?
+    };
+    let record = stages
+        .publish_record(publish_id)
+        .await
+        .map_err(stage_error)?
+        .ok_or_else(|| ToolError::not_found(format!("no publish '{publish_id}'")))?;
+    let cannot_go_back = stages.undo_gaps(&record).await.map_err(stage_error)?;
+    let (undo_stage_id, review) = match found {
+        Some((stage, review)) => (Some(stage), Some(review)),
+        None => (None, None),
+    };
+    Ok(UndoReviewOut {
+        publish_id,
+        prepared: review.is_some(),
+        undo_stage_id,
+        summary: crate::stage::undo::UndoCounts::of(&record.undo).sentence(),
+        cannot_go_back,
+        review,
+    })
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct UndoReviewInput {
+    /// The publish record to undo, by id.
+    publish: String,
+    /// Conflicts to plan with Overwrite, as `type:id`. Every other
+    /// conflict is skipped, so a Live edit since the publish is kept.
+    overwrite: Option<Vec<String>>,
+}
+
+fn undo_stage_publish_review() -> Tool {
+    Tool::new(
+        "undo_stage_publish_review",
+        "Review undoing a stage publish",
+        "Review what undoing a stage publish would change on Live: every item, alias and menu \
+         link the publish touched goes back to how it was before it, each Live edit made since \
+         as a conflict (Skip keeps the edit, Overwrite loses it), with the fingerprint \
+         undo_stage_publish needs. Changes nothing: until the undo is prepared (by \
+         undo_stage_publish with review: true) it answers prepared: false, with what goes back \
+         in a sentence and no review.",
+        Effect::Read,
+        PUBLISH_STAGES,
+        |ctx: ToolContext, input: UndoReviewInput| async move {
+            let out = undo_review_of(&ctx, &input.publish, input.overwrite, false).await?;
+            obj(&out)
+        },
+    )
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct UndoInput {
+    /// The publish record to undo, by id.
+    publish: String,
+    /// The `fingerprint` of the undo review being carried out. Needed
+    /// unless `review` is true.
+    fingerprint: Option<String>,
+    /// The same `overwrite` list the review was asked with.
+    overwrite: Option<Vec<String>>,
+    /// Only prepare and review the undo: the generated stage holding it is
+    /// made when there is none, and nothing is published.
+    review: Option<bool>,
+}
+
+fn undo_stage_publish() -> Tool {
+    Tool::new(
+        "undo_stage_publish",
+        "Undo a stage publish",
+        "Undo a stage publish as reviewed: Live returns to how it was before that publish for \
+         everything it touched, through a publish of its own that can itself be undone. Give \
+         the undo review's fingerprint and the same overwrite list; unnamed conflicts are \
+         skipped, keeping Live edits made since. With review: true, the undo is prepared \
+         (its generated stage made) and its review answered; nothing is published. If Live \
+         changed since the review, nothing is published and the error carries the fresh review.",
+        Effect::Write,
+        PUBLISH_STAGES,
+        |ctx: ToolContext, input: UndoInput| async move {
+            if input.review.unwrap_or(false) {
+                let out = undo_review_of(&ctx, &input.publish, input.overwrite, true).await?;
+                return obj(&out);
+            }
+            let publish_id = publish_id_of(&input.publish)?;
+            let fingerprint = input.fingerprint.ok_or_else(|| {
+                ToolError::invalid(
+                    "/fingerprint",
+                    "the undo review's fingerprint is needed to undo",
+                )
+            })?;
+            let resolution = resolution_from(&input.overwrite.unwrap_or_default(), false);
+            let outcome = ctx
+                .state
+                .stage()
+                .undo(publish_id, &ctx.user, &resolution, &fingerprint)
+                .await
+                .map_err(stage_error)?;
+            obj(&outcome)
+        },
+    )
+    .with_describe(|ctx: ToolContext, input: UndoInput| async move {
+        // Said without doing: an unprepared undo is not prepared here.
+        let out = undo_review_of(&ctx, &input.publish, input.overwrite, false).await?;
+        let summary = match &out.review {
+            _ if input.review.unwrap_or(false) => {
+                format!("Prepare and review the undo of a publish: {}", out.summary)
+            }
+            Some(review) => {
+                let current = if input.fingerprint.as_deref() == Some(review.fingerprint.as_str()) {
+                    "as reviewed"
+                } else {
+                    "but Live changed since that review, so nothing would be published"
+                };
+                format!(
+                    "Undo the publish of \"{}\", {current}. {} {} conflicts.",
+                    review.stage_label, out.summary, review.counts.conflicts
+                )
+            }
+            None => format!(
+                "Undo a publish not yet reviewed, so nothing would be published: {}",
+                out.summary
+            ),
+        };
+        Ok(Description {
+            summary,
+            details: serde_json::to_value(&out).map_err(ToolError::internal)?,
         })
     })
 }

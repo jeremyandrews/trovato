@@ -72,6 +72,11 @@ struct ContentTypeRegistryInner {
     /// evicted entry would read as "has a page" and fail open.
     no_page: parking_lot::RwLock<std::collections::HashSet<String>>,
 
+    /// The types whose kind is not content, by machine name: what
+    /// [`ContentTypeRegistry::kind_of`] reads. A plain map, never a bounded
+    /// cache, and kept apart from `types` for the reason `no_page` is.
+    kinds: parking_lot::RwLock<std::collections::HashMap<String, String>>,
+
     /// Every site's own content types, by (site, machine name) (hosted
     /// tenancy part 9). A request on a site's own host reads its site's
     /// entries first and the network's `types` after, from memory, with no
@@ -195,8 +200,11 @@ pub enum CreateContentTypeError {
 }
 
 /// The columns every statement here reads back, in `ItemType`'s shape.
-const RETURNING_ITEM_TYPE: &str =
-    "RETURNING type AS type_name, label, description, has_title, title_label, plugin, settings";
+const RETURNING_ITEM_TYPE: &str = "RETURNING type AS type_name, label, description, has_title, title_label, plugin, settings, kind";
+
+/// [`RETURNING_ITEM_TYPE`] for a site's own type, which is content and has no
+/// `kind` column.
+const RETURNING_SITE_ITEM_TYPE: &str = "RETURNING type AS type_name, label, description, has_title, title_label, plugin, settings, 'content'::text AS kind";
 
 /// Where a write to an existing type goes: the table, the `RETURNING` list in
 /// `ItemType`'s shape, and the site filter. On a site's own host it is that
@@ -214,7 +222,7 @@ impl WriteTarget {
         match crate::tenant_scope::site_host_tenant() {
             Some(site) => Self {
                 table: "site_item_type",
-                returning: RETURNING_ITEM_TYPE,
+                returning: RETURNING_SITE_ITEM_TYPE,
                 site: Some(site),
             },
             None => Self {
@@ -422,6 +430,7 @@ impl ContentTypeRegistry {
             inner: Arc::new(ContentTypeRegistryInner {
                 pool,
                 no_page: parking_lot::RwLock::new(std::collections::HashSet::new()),
+                kinds: parking_lot::RwLock::new(std::collections::HashMap::new()),
                 // No `time_to_live` here (deliberately, see the field doc): a
                 // time to live on this cache raced the very reload meant to
                 // refresh it (B332).
@@ -538,6 +547,7 @@ impl ContentTypeRegistry {
             return Ok(());
         }
         let input = CreateItemType {
+            kind: "content".to_string(),
             type_name: def.machine_name.clone(),
             label: def.label.clone(),
             description: Some(def.description.clone()),
@@ -656,6 +666,13 @@ impl ContentTypeRegistry {
                 self.inner.no_page.write().remove(&name);
             }
         }
+        // The kinds map is not the bounded cache, so an evicted or invalidated
+        // entry of a deleted type is still in it: drop every name the rows no
+        // longer hold.
+        self.inner
+            .kinds
+            .write()
+            .retain(|name, _| stored.contains(name));
         let cached_site: Vec<(Uuid, String)> = self
             .inner
             .site_types
@@ -682,6 +699,26 @@ impl ContentTypeRegistry {
     /// leaves them out.
     pub fn no_page_types(&self) -> Vec<String> {
         self.inner.no_page.read().iter().cloned().collect()
+    }
+
+    /// Record `row`'s kind (content is the default and is not stored).
+    fn remember_kind(&self, row: &ItemType) {
+        let mut kinds = self.inner.kinds.write();
+        if row.kind == crate::content::kind::CONTENT_KIND {
+            kinds.remove(&row.type_name);
+        } else {
+            kinds.insert(row.type_name.clone(), row.kind.clone());
+        }
+    }
+
+    /// The kind name of a type's items: `content` for a type that is not known.
+    pub fn kind_of(&self, type_name: &str) -> String {
+        self.inner
+            .kinds
+            .read()
+            .get(type_name)
+            .cloned()
+            .unwrap_or_else(|| crate::content::kind::CONTENT_KIND.to_string())
     }
 
     /// Record `row`'s `has_page` setting.
@@ -806,6 +843,7 @@ impl ContentTypeRegistry {
 
     /// Cache the definition a write just returned.
     fn cache_row(&self, row: &ItemType, owner: Option<Uuid>) {
+        self.remember_kind(row);
         self.remember_has_page(row);
         let def = self.definition_from_row(row);
         let rules = Arc::new(TypeRules::from_settings(
@@ -838,6 +876,7 @@ impl ContentTypeRegistry {
         label: &str,
         description: Option<&str>,
         settings: serde_json::Value,
+        kind: String,
     ) -> CreateItemType {
         CreateItemType {
             type_name: machine_name.to_string(),
@@ -850,6 +889,7 @@ impl ContentTypeRegistry {
             ),
             plugin: "core".to_string(),
             settings: Some(settings),
+            kind,
         }
     }
 
@@ -868,7 +908,13 @@ impl ContentTypeRegistry {
         settings: serde_json::Value,
     ) -> Result<(), CreateContentTypeError> {
         refuse_invalid_rules(&fields_of(&settings), &settings)?;
-        let input = Self::core_type_input(machine_name, label, description, settings);
+        let input = Self::core_type_input(
+            machine_name,
+            label,
+            description,
+            settings,
+            "content".to_string(),
+        );
 
         // Held from the write to the cache update; see `writes`.
         let _write = self.inner.writes.lock().await;
@@ -899,10 +945,18 @@ impl ContentTypeRegistry {
         settings: serde_json::Value,
     ) -> Result<()> {
         refuse_invalid_rules(&fields_of(&settings), &settings)?;
-        let input = Self::core_type_input(machine_name, label, description, settings);
         // Held from the write to the cache update; see `writes`.
         let _write = self.inner.writes.lock().await;
-        let row = ItemType::upsert(&self.inner.pool, input).await?;
+        // A type keeps its kind: replacing its definition never changes it, so
+        // the statement leaves the stored kind alone (a new type is content).
+        let input = Self::core_type_input(
+            machine_name,
+            label,
+            description,
+            settings,
+            "content".to_string(),
+        );
+        let row = ItemType::upsert_keeping_kind(&self.inner.pool, input).await?;
 
         self.cache_written(&row, crate::tenant_scope::site_host_tenant());
         info!(type_name = %machine_name, "content type replaced");

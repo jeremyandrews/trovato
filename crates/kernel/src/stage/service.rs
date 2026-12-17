@@ -13,7 +13,7 @@ use super::review::{
     PublishRecordCounts, StagePublishRecord, StagePublishSummary, StageRequestError, StageReview,
     StaleReview,
 };
-use super::{ConflictResolution, PublishResult, StageService, execute};
+use super::{ConflictResolution, PublishResult, StageService, execute, undo};
 use crate::models::stage::{LIVE_STAGE_ID, Stage};
 use crate::tap::UserContext;
 
@@ -146,16 +146,32 @@ impl StageService {
             .await
     }
 
-    /// The one publish every entry point runs: load the locked snapshot, plan
-    /// it, check the fingerprint when one is `expected`, carry out the steps
-    /// and record the publish, all in one transaction. `actor` is who asked,
-    /// none for a publish with no user behind it.
+    /// [`Self::run_publish`] with no publish to mark undone.
     pub(super) async fn run_publish(
         &self,
         stage_id: Uuid,
         resolution: &ConflictResolution,
         actor: Option<&UserContext>,
         expected: Option<&str>,
+    ) -> Result<PublishOutcome> {
+        self.run_publish_undoing(stage_id, resolution, actor, expected, None)
+            .await
+    }
+
+    /// The one publish every entry point runs: load the locked snapshot, plan
+    /// it, check the fingerprint when one is `expected`, keep what Live holds
+    /// of every entry it writes (B432), carry out the steps and record the
+    /// publish, all in one transaction. `actor` is who asked, none for a
+    /// publish with no user behind it. `undoes` is the publish this one
+    /// undoes, marked undone by it in the same transaction (refused if
+    /// another undo got there first).
+    pub(super) async fn run_publish_undoing(
+        &self,
+        stage_id: Uuid,
+        resolution: &ConflictResolution,
+        actor: Option<&UserContext>,
+        expected: Option<&str>,
+        undoes: Option<Uuid>,
     ) -> Result<PublishOutcome> {
         refuse_site_host("publishing")?;
         refuse_live(stage_id)?;
@@ -183,6 +199,37 @@ impl StageService {
             .execute(&mut *tx)
             .await
             .context("failed to wait for other publishes")?;
+        // A generated undo stage (B432) is published only by its undo, and
+        // only while it holds what was built for it.
+        let pending_undo = undo::is_pending_undo_stage(&mut tx, stage_id).await?;
+        match undoes {
+            None if pending_undo => {
+                return Err(undo::refused(
+                    "This stage holds the undo of a publish: it is published by undoing that \
+                     publish, from its page. Nothing was published.",
+                ));
+            }
+            Some(original) => {
+                let built: Option<String> = sqlx::query_scalar(
+                    "SELECT undo_stage_digest FROM stage_publish WHERE id = $1 AND undo_stage_id = $2",
+                )
+                .bind(original)
+                .bind(stage_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("failed to read what the undo's stage was built with")?
+                .flatten();
+                let now = undo::stage_digest(&mut tx, stage_id).await?;
+                if built.as_deref() != Some(now.as_str()) {
+                    return Err(undo::refused(
+                        "The stage holding this undo was changed after it was prepared, so it no \
+                         longer holds just the undo. Delete that stage and undo the publish \
+                         again. Nothing was published.",
+                    ));
+                }
+            }
+            None => {}
+        }
         let loaded = load(&mut tx, stage_id, true).await?;
         let plan = plan::plan_publish(&loaded.snapshot, resolution);
         // Built once, and hashed once: the fingerprint checked here is the
@@ -238,6 +285,11 @@ impl StageService {
             "starting stage publish"
         );
 
+        // What Live holds of every entry the publish writes, read before its
+        // first write, for the record an undo is built from.
+        let groups = reviewed.groups();
+        let undo = super::undo::snapshot_entries(&mut tx, &reviewed, &groups).await?;
+
         let counts = match execute::execute_steps(
             &mut tx,
             &loaded.snapshot,
@@ -272,8 +324,6 @@ impl StageService {
         };
 
         let items = review::published_items(&loaded.snapshot, &plan, &loaded.details);
-        // What the review showed, by group, for the record's result page.
-        let groups = reviewed.groups();
         let mut result = PublishResult::success_with_conflicts(
             stage_id,
             counts.items_published,
@@ -291,8 +341,8 @@ impl StageService {
         let publish_id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO stage_publish (id, stage_id, stage_label, user_id, started, finished, \
-             fingerprint, resolution, plan, counts, items, groups) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+             fingerprint, resolution, plan, counts, items, groups, undo, undoes) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(publish_id)
         .bind(stage_id)
@@ -306,9 +356,29 @@ impl StageService {
         .bind(serde_json::to_value(&record_counts).context("serialize the counts")?)
         .bind(serde_json::to_value(&items).context("serialize the items")?)
         .bind(serde_json::to_value(&groups).context("serialize the groups")?)
+        .bind(serde_json::to_value(&undo).context("serialize what the publish replaced")?)
+        .bind(undoes)
         .execute(&mut *tx)
         .await
         .context("failed to record the publish")?;
+        if let Some(original) = undoes {
+            let marked = sqlx::query(
+                "UPDATE stage_publish SET undone_by = $1 WHERE id = $2 AND undone_by IS NULL",
+            )
+            .bind(publish_id)
+            .bind(original)
+            .execute(&mut *tx)
+            .await
+            .context("failed to mark the publish undone")?;
+            if marked.rows_affected() == 0 {
+                tx.rollback()
+                    .await
+                    .context("failed to roll back a second undo")?;
+                return Err(super::undo::refused(
+                    "This publish was undone already; nothing was changed.",
+                ));
+            }
+        }
 
         tx.commit().await.context("failed to commit transaction")?;
         info!(
@@ -345,8 +415,9 @@ impl StageService {
         limit: Option<i64>,
     ) -> Result<Vec<StagePublishSummary>> {
         let rows = sqlx::query(
-            "SELECT id, stage_id, stage_label, user_id, started, finished, counts \
-             FROM stage_publish WHERE stage_id = $1 ORDER BY started DESC, id DESC LIMIT $2",
+            "SELECT id, stage_id, stage_label, user_id, started, finished, counts, undoes, \
+             undone_by FROM stage_publish WHERE stage_id = $1 \
+             ORDER BY started DESC, id DESC LIMIT $2",
         )
         .bind(stage_id)
         .bind(limit)
@@ -364,6 +435,8 @@ impl StageService {
                     finished: row.get("finished"),
                     counts: serde_json::from_value(row.get("counts"))
                         .context("bad publish record counts")?,
+                    undoes: row.get("undoes"),
+                    undone_by: row.get("undone_by"),
                 })
             })
             .collect()
@@ -429,6 +502,12 @@ impl StageService {
             .begin()
             .await
             .context("failed to start the discard")?;
+        if undo::is_pending_undo_stage(&mut tx, stage_id).await? {
+            return Err(undo::refused(
+                "This stage holds the undo of a publish, which goes back whole or not at all: \
+                 nothing on it is discarded on its own. Nothing was discarded.",
+            ));
+        }
         // A pending revision's item row first, as a stage or Live save of it
         // locks it: the release of what the revision alone held reads what
         // the item's other holders hold, and a save of the item must not
@@ -572,6 +651,10 @@ fn record_of(row: &sqlx::postgres::PgRow) -> Result<StagePublishRecord> {
         counts: serde_json::from_value(row.get("counts")).context("bad publish record counts")?,
         items: serde_json::from_value(row.get("items")).context("bad publish record items")?,
         groups: serde_json::from_value(row.get("groups")).context("bad publish record groups")?,
+        undo: serde_json::from_value(row.get("undo")).context("bad publish record undo")?,
+        undoes: row.get("undoes"),
+        undone_by: row.get("undone_by"),
+        undo_stage_id: row.get("undo_stage_id"),
     })
 }
 

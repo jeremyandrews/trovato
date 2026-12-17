@@ -2,9 +2,15 @@
 
 {% block page_title %}{{ t(s="Published {label}", label=stage_label) }}{% endblock page_title %}
 {% block page_intro %}<p class="page-intro">{% if by %}{{ t(s="Published to Live on {date} by {name}.", date=admin_time_text(ts=finished), name=by) }}{% else %}{{ t(s="Published to Live on {date}.", date=admin_time_text(ts=finished)) }}{% endif %}</p>{% endblock page_intro %}
-{% block page_actions %}{% if review_url %}<a href="/admin/content/stages/{{ stage_id }}" class="button button--secondary">{{ t(s="Back to the stage") }}</a>{% endif %}<a href="/admin/content/stages" class="button button--secondary">{{ t(s="All stages") }}</a>{% endblock page_actions %}
+{% block page_actions %}{% if undo_url %}<a href="{{ undo_url }}" class="button">{{ t(s="Undo this publish") }}</a>{% endif %}{% if review_url %}<a href="/admin/content/stages/{{ stage_id }}" class="button button--secondary">{{ t(s="Back to the stage") }}</a>{% endif %}<a href="/admin/content/stages" class="button button--secondary">{{ t(s="All stages") }}</a>{% endblock page_actions %}
 
 {% block content %}
+{% if undone_by_url or undoes_url %}
+<div class="admin-card" role="status">
+    {% if undone_by_url %}<p>{{ t(s="This publish was undone.") }} <a href="{{ undone_by_url }}">{{ t(s="See the undo") }}</a></p>{% endif %}
+    {% if undoes_url %}<p>{{ t(s="This publish undid an earlier one.") }} <a href="{{ undoes_url }}">{{ t(s="See the publish it undid") }}</a></p>{% endif %}
+</div>
+{% endif %}
 <div class="admin-card">
     <p>{{ t(s="{count} item published", plural="{count} items published", count=counts.items_published) }}, {{ t(s="{count} item deleted", plural="{count} items deleted", count=counts.items_deleted) }}, {{ t(s="{count} alias or menu link published", plural="{count} aliases or menu links published", count=counts.dependents_published) }}.</p>
     <p>{{ t(s="Skipped: {count} conflict, kept as it was on Live.", plural="Skipped: {count} conflicts, kept as they were on Live.", count=counts.skipped) }}</p>

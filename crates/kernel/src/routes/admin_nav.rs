@@ -1117,6 +1117,25 @@ pub const LINKS: &[Link] = &[
             "How each plugin is offered to sites, and the sites it runs on.",
         )
     },
+    Link {
+        at: At::Network,
+        synonyms: &[
+            "limits",
+            "rate limits",
+            "budgets",
+            "cache share",
+            "noisy neighbours",
+            "429",
+        ],
+        icon: Some("hourglass"),
+        ..page(
+            Network,
+            "Site limits",
+            "/admin/network/limits",
+            Permission("administer site"),
+            "The sites that keep meeting their request, write or cache limits, and how to change them.",
+        )
+    },
 ];
 
 /// A state a landing tile or dashboard card shows in one sentence: what
@@ -3217,7 +3236,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_network_screens_exist_on_the_network_host_only() {
-        for href in ["/admin/network/sites", "/admin/network/plugins"] {
+        for href in [
+            "/admin/network/sites",
+            "/admin/network/plugins",
+            "/admin/network/limits",
+        ] {
             assert!(on_host(true, || offers(href)).await, "{href}: network host");
             assert!(!on_host(false, || offers(href)).await, "{href}: a site");
             assert!(!offers(href), "{href}: a single site");
@@ -3236,7 +3259,7 @@ mod tests {
                 .await
                 .items
                 .len()
-                == 2
+                == 3
         );
         assert!(landing(&admin, &[], Network, &[], &[]).is_empty());
     }

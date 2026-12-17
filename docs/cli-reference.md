@@ -48,7 +48,9 @@ account; the content importer keeps each record's own author.
 | `trovato site role remove <machine_name> <role> [--permission <p>]...` | Take permissions from a site role (prints `grants removed: <n>`), or with no `--permission` delete a role the site added. |
 | `trovato site item list <machine_name> [--type <t>] [--status published\|unpublished] [--after <id>] [--limit <n>] [--json]` | List one site's items, read only, by id, a page at a time. |
 | `trovato site disable <machine_name>` / `enable <machine_name>` | Disable a site (503 "not available" to all but its members) or enable it again, live. |
-| `trovato site limits <machine_name> [--requests <n>] [--writes <n>] [--clear]` | Show a site's request and write budgets a minute, set either (the other kept), or give it the install defaults again, live. |
+| `trovato site limits <machine_name> [--requests <n>] [--writes <n>] [--cache-share <percent>] [--clear]` | Show a site's request and write budgets a minute and its cache share, set any (the others kept), or give it the install defaults again, live; `default` is the network, which has only a share. |
+| `trovato site limits --default-cache-share <percent>` | Set the install wide cache share, live. |
+| `trovato site limits --report` | Print every site that met a limit in the last 7 days, busiest in the last 24 hours first. |
 | `trovato mail limits [<site>] [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]` | List the sites, or show or set one site's own sending limits. |
 | `trovato mail suppress <address> [--detail <note>]` / `suppressed <address>` / `unsuppress <address>` | Stop all mail to an address from every site, say whether it is stopped, or allow it again. |
 | `trovato queue-runner enable [--poll-interval-secs <n>]` / `disable` / `show` | Turn the resident queue runner on or off, as **Reports > Cron** does. |
@@ -302,8 +304,10 @@ address, make another domain primary, then remove the old one.
 
 ```
 trovato site limits <machine_name>
-trovato site limits <machine_name> [--requests <n>] [--writes <n>]
+trovato site limits <machine_name> [--requests <n>] [--writes <n>] [--cache-share <percent>]
 trovato site limits <machine_name> --clear
+trovato site limits --default-cache-share <percent>
+trovato site limits --report
 ```
 
 A site's own budget in `host` mode: the requests a minute its host answers
@@ -315,6 +319,25 @@ install wide defaults again (30,000 requests and 1,200 writes a minute, or
 0 is refused. A site over its budget answers `429` with `Retry-After` on its
 own host only. The change reaches every server within a second. See
 [hosted tenancy](deployment/hosted-tenancy.md#a-request-budget-per-site).
+
+`--cache-share` sets the site's share of the redirect cache and of the alias
+cache, a percentage from 1 to 100 (anything else is refused); `--clear` drops
+it with the budgets. `default` names the network itself: it takes
+`--cache-share` and `--clear`, and refuses a budget, since the network host
+has none. `--default-cache-share` sets the share of every site without its
+own (the `rate_limit.site_cache_share` setting, default 20;
+`TROVATO_RATE_LIMIT_SITE_CACHE_SHARE` wins over it where it is set). A
+lowered share evicts nothing. See
+[the cache share](deployment/hosted-tenancy.md#the-cache-share).
+
+`--report` prints the network administrator's limit report as tab separated
+text: every site that met a limit in the last seven days, most events in the
+last 24 hours first, each kind's counts as hour/day/week, the limits it has
+now (`(own)` marks its own), its cache fill (`-` from the command line, which
+serves nothing), `always triggering` for a site that met a limit in at least
+20 of the last 24 hours, and the command that changes its limits. The same
+report is at `/admin/network/limits`. See
+[when a site keeps hitting its limit](deployment/hosted-tenancy.md#when-a-site-keeps-hitting-its-limit).
 
 ## `trovato site member`, `role`, `disable` and `enable`
 

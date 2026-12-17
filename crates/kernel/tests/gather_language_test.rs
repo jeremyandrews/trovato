@@ -58,7 +58,7 @@ fn an_or_group_is_anded_with_the_rest() {
          AND ((COALESCE(item.fields->'city'->>'value', item.fields->>'city')) = 'Barga' \
          OR (COALESCE(item.fields->'city'->>'value', item.fields->>'city')) = 'Lucca') \
          AND \"item\".\"status\" = 1 \
-         AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' \
+         AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) \
          ORDER BY \"item\".\"id\" ASC LIMIT 10 OFFSET 0"
     );
 }
@@ -85,7 +85,7 @@ fn groups_nest() {
          OR ((COALESCE(item.fields->'city'->>'value', item.fields->>'city')) = 'Lucca' \
          AND (COALESCE(item.fields->'lang'->>'value', item.fields->>'lang')) = 'it')) \
          AND \"item\".\"status\" = 1 \
-         AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' \
+         AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) \
          AND \"item\".\"type\" = 'blog' ORDER BY \"item\".\"id\" ASC LIMIT 10 OFFSET 0"
     );
 }
@@ -124,7 +124,7 @@ fn the_count_carries_the_group() {
         count,
         "SELECT COUNT(*) FROM \"item\" WHERE (\"item\".\"type\" = 'blog' OR \"item\".\"type\" = 'news') \
          AND \"item\".\"status\" = 1 \
-         AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001'"
+         AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0)"
     );
 }
 

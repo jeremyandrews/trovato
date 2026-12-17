@@ -131,6 +131,7 @@ fn an_item_changed_on_live_after_its_deletion_was_staged_is_live_modified() {
         deletions: vec![Deletion::Item {
             id: live,
             deleted_at: 10,
+            base: None,
         }],
         live: LiveState {
             items: vec![live_item_row(live, 20)],
@@ -211,6 +212,7 @@ fn deleting_an_item_deletes_what_points_at_it() {
         deletions: vec![Deletion::Item {
             id: doomed,
             deleted_at: 50,
+            base: None,
         }],
         live: LiveState {
             items: vec![live_item_row(doomed, 10)],
@@ -269,6 +271,7 @@ fn deleting_an_item_leaves_another_sites_link_to_the_same_path() {
         deletions: vec![Deletion::Item {
             id: doomed,
             deleted_at: 50,
+            base: None,
         }],
         live: LiveState {
             items: vec![live_item_row(doomed, 10)],
@@ -393,6 +396,7 @@ fn deleting_an_item_spares_a_staged_alias_to_it_that_is_skipped() {
         deletions: vec![Deletion::Item {
             id: doomed,
             deleted_at: 50,
+            base: None,
         }],
         live: LiveState {
             items: vec![live_item_row(doomed, 10)],
@@ -481,6 +485,7 @@ fn a_live_edit_in_the_same_second_as_a_deletion_is_live_modified() {
         deletions: vec![Deletion::Item {
             id: live,
             deleted_at: 10,
+            base: None,
         }],
         live: LiveState {
             items: vec![live_item_row(live, 10)],
@@ -490,6 +495,52 @@ fn a_live_edit_in_the_same_second_as_a_deletion_is_live_modified() {
     };
     let plan = plan_publish(&snapshot, &ConflictResolution::Cancel);
     assert!(matches!(plan, PublishPlan::Cancelled { .. }));
+}
+
+/// B432: an undo deletes an item its publish created against the revision
+/// the publish left current. Live still at that revision is no conflict,
+/// however recently the item changed; a later Live revision is one.
+#[test]
+fn a_deletion_against_a_revision_is_judged_by_revision_ids() {
+    let live = item(0);
+    let snapshot = |current: u128| PublishSnapshot {
+        stage_id: stage(),
+        deletions: vec![Deletion::Item {
+            id: live,
+            deleted_at: 10,
+            base: Some(rev(1)),
+        }],
+        live: LiveState {
+            items: vec![live_item_row(live, 50)],
+            current: vec![live_current(live, Some(rev(current)))],
+            ..LiveState::default()
+        },
+        ..PublishSnapshot::default()
+    };
+    let unchanged = plan_publish(&snapshot(1), &ConflictResolution::Cancel);
+    assert!(unchanged.conflicts().is_empty(), "{unchanged:?}");
+    assert_eq!(unchanged.steps(), &[PublishStep::DeleteItem { id: live }]);
+    let edited = plan_publish(&snapshot(2), &ConflictResolution::SkipAll);
+    assert!(has_conflict(&edited, ITEM, &live.to_string()), "{edited:?}");
+    assert!(edited.steps().is_empty(), "{edited:?}");
+}
+
+/// A deletion without a base serializes as it always did, so a snapshot
+/// recorded before B432 keeps its fingerprint.
+#[test]
+fn a_deletion_without_a_base_serializes_as_before() {
+    let d = Deletion::Item {
+        id: item(0),
+        deleted_at: 3,
+        base: None,
+    };
+    let json = serde_json::to_value(&d).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({ "kind": "item", "id": item(0), "deleted_at": 3 })
+    );
+    let back: Deletion = serde_json::from_value(json).unwrap();
+    assert_eq!(back, d);
 }
 
 #[test]
@@ -646,6 +697,7 @@ fn a_pending_revision_of_an_item_the_stage_deletes_does_not_publish() {
         deletions: vec![Deletion::Item {
             id: live,
             deleted_at: 20,
+            base: None,
         }],
         live: LiveState {
             items: vec![live_item_row(live, 5)],
@@ -757,9 +809,12 @@ struct Raw {
     live_aliases: Vec<(usize, usize, String)>,
     staged_links: Vec<(String, Option<usize>)>,
     live_links: Vec<String>,
-    item_deletions: Vec<(u128, i64)>,
-    alias_deletions: Vec<usize>,
-    link_deletions: Vec<usize>,
+    /// Item deletions: (pool item, deleted at, base `rev(n)` if any).
+    item_deletions: Vec<(u128, i64, Option<u128>)>,
+    /// Alias and menu link deletions: (Live row, base version `v{n}` if
+    /// any, B432).
+    alias_deletions: Vec<(usize, Option<u8>)>,
+    link_deletions: Vec<(usize, Option<u8>)>,
     other_deletions: usize,
     config: Vec<(usize, Option<i64>)>,
     live_config: Vec<(usize, i64)>,
@@ -768,6 +823,9 @@ struct Raw {
     live_current: Vec<u128>,
     /// Pending revisions: (pool item, base `rev(n)` if any, staged at).
     revisions: Vec<(u128, Option<u128>, i64)>,
+    /// The version of each Live alias (first five) and menu link (last
+    /// five) row: `v{n}`.
+    row_versions: Vec<u8>,
 }
 
 fn raw() -> impl Strategy<Value = Raw> {
@@ -777,9 +835,9 @@ fn raw() -> impl Strategy<Value = Raw> {
         prop::collection::vec(alias_row(), 0..5),
         prop::collection::vec((path(), prop::option::of(0..5usize)), 0..5),
         prop::collection::vec(path(), 0..5),
-        prop::collection::vec((0..POOL, 0..20i64), 0..4),
-        prop::collection::vec(0..5usize, 0..3),
-        prop::collection::vec(0..5usize, 0..3),
+        prop::collection::vec((0..POOL, 0..20i64, prop::option::of(0..2u128)), 0..4),
+        prop::collection::vec((0..5usize, prop::option::of(0..2u8)), 0..3),
+        prop::collection::vec((0..5usize, prop::option::of(0..2u8)), 0..3),
         0..2usize,
         prop::collection::vec((0..CONFIG_IDS.len(), prop::option::of(0..20i64)), 0..3),
         prop::collection::vec((0..CONFIG_IDS.len(), 0..20i64), 0..3),
@@ -790,6 +848,7 @@ fn raw() -> impl Strategy<Value = Raw> {
                 Just(first),
                 prop::collection::vec(0..2u128, POOL as usize),
                 prop::collection::vec((0..POOL, prop::option::of(0..2u128), 0..20i64), 0..4),
+                prop::collection::vec(0..2u8, 10),
             )
         })
         .prop_map(
@@ -810,6 +869,7 @@ fn raw() -> impl Strategy<Value = Raw> {
                 ),
                 live_current,
                 revisions,
+                row_versions,
             )| Raw {
                 places,
                 staged_aliases,
@@ -825,6 +885,7 @@ fn raw() -> impl Strategy<Value = Raw> {
                 other_stages,
                 live_current,
                 revisions,
+                row_versions,
             },
         )
 }
@@ -900,30 +961,57 @@ fn build(raw: &Raw) -> PublishSnapshot {
     }
 
     let mut deleted = BTreeSet::new();
-    for (n, deleted_at) in &raw.item_deletions {
+    for (n, deleted_at, base) in &raw.item_deletions {
         if deleted.insert(*n) {
             snapshot.deletions.push(Deletion::Item {
                 id: item(*n),
                 deleted_at: *deleted_at,
+                base: base.map(rev),
             });
         }
     }
     let mut seen = BTreeSet::new();
-    for n in &raw.alias_deletions {
+    let mut rows = Vec::new();
+    for (n, base) in &raw.alias_deletions {
         if let Some(a) = snapshot.live.aliases.get(*n)
             && seen.insert(a.id)
         {
-            snapshot.deletions.push(Deletion::UrlAlias { id: a.id });
+            let base = base.map(|b| format!("v{b}"));
+            if base.is_some() {
+                rows.push(LiveRow {
+                    entity_type: URL_ALIAS.to_string(),
+                    id: a.id,
+                    version: format!("v{}", raw.row_versions[*n]),
+                    label: a.alias.clone(),
+                    changed: 1,
+                });
+            }
+            snapshot
+                .deletions
+                .push(Deletion::UrlAlias { id: a.id, base });
         }
     }
     let mut seen = BTreeSet::new();
-    for n in &raw.link_deletions {
+    for (n, base) in &raw.link_deletions {
         if let Some(l) = snapshot.live.menu_links.get(*n)
             && seen.insert(l.id)
         {
-            snapshot.deletions.push(Deletion::MenuLink { id: l.id });
+            let base = base.map(|b| format!("v{b}"));
+            if base.is_some() {
+                rows.push(LiveRow {
+                    entity_type: MENU_LINK.to_string(),
+                    id: l.id,
+                    version: format!("v{}", raw.row_versions[5 + *n]),
+                    label: l.path.clone(),
+                    changed: 1,
+                });
+            }
+            snapshot
+                .deletions
+                .push(Deletion::MenuLink { id: l.id, base });
         }
     }
+    snapshot.live.rows = rows;
     for n in 0..raw.other_deletions {
         snapshot.deletions.push(Deletion::Other {
             entity_type: "category".to_string(),
@@ -983,6 +1071,9 @@ fn resolution_keys() -> Vec<String> {
     keys.extend(ALIAS_TEXTS.iter().map(|a| format!("url_alias:{a}")));
     keys.extend(CONFIG_IDS.iter().map(|c| format!("item_type:{c}")));
     keys.extend((0..5u128).map(|n| format!("menu_link:{}", Uuid::from_u128(2000 + n))));
+    // The Live rows a based alias or menu link deletion names (B432).
+    keys.extend((0..5u128).map(|n| format!("url_alias:{}", Uuid::from_u128(1500 + n))));
+    keys.extend((0..5u128).map(|n| format!("menu_link:{}", Uuid::from_u128(2500 + n))));
     keys
 }
 
@@ -1077,10 +1168,10 @@ fn recorded(s: &PublishSnapshot) -> (BTreeSet<Uuid>, BTreeSet<Uuid>, BTreeSet<Uu
             Deletion::Item { id, .. } => {
                 items.insert(*id);
             }
-            Deletion::UrlAlias { id } => {
+            Deletion::UrlAlias { id, .. } => {
                 aliases.insert(*id);
             }
-            Deletion::MenuLink { id } => {
+            Deletion::MenuLink { id, .. } => {
                 links.insert(*id);
             }
             Deletion::Other { .. } => {}
@@ -1325,13 +1416,24 @@ proptest! {
             }
         }
         for d in &s.deletions {
-            if let Deletion::Item { id, deleted_at } = d
+            if let Deletion::Item { id, deleted_at, base } = d
                 && let Some(l) = s.live.items.iter().find(|l| l.id == *id)
             {
                 if others(&OtherTouch::ItemGroup { group: l.group }) {
                     prop_assert!(reported(ITEM, &id.to_string(), true), "cross stage deletion {d:?}");
                 }
-                if l.changed >= *deleted_at {
+                // A deletion recorded against a revision (B432) is judged
+                // by revision ids, any other by time.
+                let modified = match base {
+                    Some(base) => s
+                        .live
+                        .current
+                        .iter()
+                        .find(|c| c.item == *id)
+                        .is_none_or(|c| c.revision != Some(*base)),
+                    None => l.changed >= *deleted_at,
+                };
+                if modified {
                     prop_assert!(reported(ITEM, &id.to_string(), false), "live modified deletion {d:?}");
                 }
             }
@@ -1453,6 +1555,101 @@ proptest! {
         }
     }
 
+    /// B432: no item is reported live modified without a cause: a
+    /// deletion recorded against a revision Live no longer has, a deletion
+    /// by time with a Live change at or after it, or a pending revision
+    /// whose base is not current. An undo's deletion of an item its
+    /// publish created, against the revision Live still has, is never a
+    /// conflict however recently the item changed.
+    #[test]
+    fn every_live_modified_item_has_a_cause(raw in raw()) {
+        let s = build(&raw);
+        for c in detect_conflicts(&s) {
+            if c.entity_type != ITEM || !matches!(c.conflict_type, ConflictType::LiveModified { .. }) {
+                continue;
+            }
+            let id: Uuid = c.entity_id.parse().expect("an item id");
+            let current = s.live.current.iter().find(|l| l.item == id).map(|l| l.revision);
+            let live = s.live.items.iter().find(|l| l.id == id);
+            let by_deletion = s.deletions.iter().any(|d| match d {
+                Deletion::Item { id: d_id, deleted_at, base } if *d_id == id => match base {
+                    Some(base) => {
+                        current != Some(Some(*base)) || dependent_not_kept(&s, id)
+                    }
+                    None => live.is_some_and(|l| l.changed >= *deleted_at),
+                },
+                _ => false,
+            });
+            let by_revision = s
+                .revisions
+                .iter()
+                .any(|r| r.item == id && current.is_some_and(|c| c != r.base));
+            prop_assert!(by_deletion || by_revision, "no cause for {c:?}");
+        }
+    }
+
+    /// B432: an alias or menu link is reported live modified only when a
+    /// based deletion names it and its Live row is of another version.
+    #[test]
+    fn every_live_modified_row_has_a_cause(raw in raw()) {
+        let s = build(&raw);
+        for c in detect_conflicts(&s) {
+            let row = c.entity_type == URL_ALIAS || c.entity_type == MENU_LINK;
+            if !row || !matches!(c.conflict_type, ConflictType::LiveModified { .. }) {
+                continue;
+            }
+            let id: Uuid = c.entity_id.parse().expect("a row id");
+            let live = s.live.rows.iter().find(|r| r.id == id && r.entity_type == c.entity_type);
+            let based = s.deletions.iter().find_map(|d| match d {
+                Deletion::UrlAlias { id: d_id, base: Some(b) } if *d_id == id => Some(b),
+                Deletion::MenuLink { id: d_id, base: Some(b) } if *d_id == id => Some(b),
+                _ => None,
+            });
+            prop_assert!(
+                live.zip(based).is_some_and(|(l, b)| l.version != *b),
+                "no cause for {c:?}"
+            );
+        }
+    }
+
+    /// B432: a Live alias or menu link changed since a based deletion was
+    /// recorded is deleted only by an Overwrite: of the row itself, or of
+    /// an item whose deletion takes it (a deletion by time takes what points
+    /// at its item, as it always has).
+    #[test]
+    fn a_changed_row_goes_only_by_an_overwrite(raw in raw(), resolution in resolution()) {
+        let s = build(&raw);
+        let PublishPlan::Writes { steps, .. } = plan_publish(&s, &resolution) else {
+            return Ok(());
+        };
+        let overwritten = |entity: &str, id: Uuid| {
+            resolution.resolution_for(entity, &id.to_string()) == Some(Resolution::Overwrite)
+        };
+        for (entity, id) in modified_rows(&s) {
+            let step = if entity == URL_ALIAS {
+                PublishStep::DeleteAlias { id }
+            } else {
+                PublishStep::DeleteMenuLink { id }
+            };
+            if !steps.contains(&step) || overwritten(entity, id) {
+                continue;
+            }
+            let by_item = steps.iter().any(|st| match st {
+                PublishStep::DeleteItem { id: item } => {
+                    let (aliases, links) =
+                        cascade_of_deletions(&s, &BTreeSet::new(), &BTreeSet::from([*item]));
+                    let takes = aliases.contains(&id) || links.contains(&id);
+                    let unbased = s.deletions.iter().any(|d| {
+                        matches!(d, Deletion::Item { id: d_id, base: None, .. } if d_id == item)
+                    });
+                    takes && (unbased || overwritten(ITEM, *item))
+                }
+                _ => false,
+            });
+            prop_assert!(by_item, "{entity} {id} deleted without an Overwrite");
+        }
+    }
+
     /// The decision survives a JSON round trip of its input.
     #[test]
     fn a_snapshot_round_trips_and_plans_the_same(raw in raw(), resolution in resolution()) {
@@ -1461,4 +1658,52 @@ proptest! {
         prop_assert_eq!(&back, &s);
         prop_assert_eq!(plan_publish(&back, &resolution), plan_publish(&s, &resolution));
     }
+}
+
+/// Whether deleting item `id` would take a Live alias or menu link the
+/// stage does not delete, by a based deletion, as it was (B432): written
+/// out from the rule rather than calling it.
+fn dependent_not_kept(s: &PublishSnapshot, id: Uuid) -> bool {
+    let paths: Vec<String> = item_paths(id).to_vec();
+    let aliases: Vec<&LiveAlias> = s
+        .live
+        .aliases
+        .iter()
+        .filter(|a| paths.contains(&a.source))
+        .collect();
+    let alias_paths: Vec<&str> = aliases
+        .iter()
+        .map(|a| a.alias.as_str())
+        .chain(
+            s.aliases
+                .iter()
+                .filter(|a| paths.contains(&a.source))
+                .map(|a| a.alias.as_str()),
+        )
+        .collect();
+    let links = s
+        .live
+        .menu_links
+        .iter()
+        .filter(|l| paths.contains(&l.path) || alias_paths.contains(&l.path.as_str()));
+    let kept = |entity: &str, row: Uuid| {
+        let base = s.deletions.iter().find_map(|d| match d {
+            Deletion::UrlAlias { id, base: Some(b) } if entity == URL_ALIAS && *id == row => {
+                Some(b)
+            }
+            Deletion::MenuLink { id, base: Some(b) } if entity == MENU_LINK && *id == row => {
+                Some(b)
+            }
+            _ => None,
+        });
+        let version = s
+            .live
+            .rows
+            .iter()
+            .find(|r| r.entity_type == entity && r.id == row)
+            .map(|r| &r.version);
+        base.is_some_and(|b| version.is_none_or(|v| v == b))
+    };
+    aliases.iter().any(|a| !kept(URL_ALIAS, a.id))
+        || links.into_iter().any(|l| !kept(MENU_LINK, l.id))
 }

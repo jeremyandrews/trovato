@@ -358,7 +358,8 @@ trovato-kernel::server_timing_test 5.2
 trovato-kernel::session_ended_security_test 4.0
 trovato-kernel::session_management_test 6.2
 trovato-kernel::site_cli_verbs_test 18.7
-trovato-kernel::site_noisy_neighbour_test 8.0
+trovato-kernel::site_limit_events_test 10.6
+trovato-kernel::site_noisy_neighbour_test 13.4
 trovato-kernel::site_operations_test 6.6 0.7
 trovato-kernel::site_queries_test 7.1
 trovato-kernel::site_url_ip_test 4.8
@@ -424,5 +425,6 @@ trovato-kernel::zz_operator_cli_test 72.5 0.6
 trovato-kernel::zz_stage_review_edges_test 9.5
 trovato-kernel::zz_stage_review_test 18.1
 trovato-kernel::zz_stage_revision_test 7.6
+trovato-kernel::zz_stage_undo_test 20.2
 trovato-search-index::incremental 20.9
 trovato-search-index::name_clash 0.1

@@ -309,13 +309,14 @@ applying it in one helper and testing every path.
 
 **Decision.**
 
-- `item_type.kind`, a text enum: `content` (default), `comment`, `tag`,
-  `form`, `profile`. A type's kind is set when it is created and cannot
-  change once it has items.
+- `item_type.kind`, the name of a row of the global `item_kind` registry
+  (`code`, `name`, `searchable`), a foreign key: seeded `content` (default), `comment`, `tag`,
+  `form`, `profile`, and a new kind is one more row.
+  A type's kind is set when it is created and cannot change once it has items.
 - `item.kind`, a `SMALLINT NOT NULL` copy of the type's kind, so listings
   filter without joining `item_type` and partial indexes can be keyed on it.
   0 content, 1 comment, 2 tag, 3 form submission, 4 profile. A `BEFORE INSERT
-  OR UPDATE OF type` trigger sets it from `item_type.kind`, whatever the
+  OR UPDATE OF type, kind` trigger sets it from `item_type.kind`, whatever the
   writer sent, so the writers that bypass `ItemService` (`trovato import`,
   config import, `trovato generate`) cannot store a submission as content;
   changing an item's type to a type of another kind is refused.
@@ -1415,13 +1416,27 @@ every kind is an item.
    `unique`).
    Depends on: 1. The `item-api` upsert host call can follow right after.
 
-5. **Item kinds and listing exclusion (BG11f).**
+5. **Item kinds and listing exclusion (BG11f).** Split in three: 5a (BG11p5, the
+   kind columns, the triggers, `item_search_vector`, the gather `kinds` key and
+   the listings in `models::Item`: gathers, feeds, `/api/v1/items`, MCP
+   `item_list` and recent items, the front page, the admin content list, the
+   dashboard drafts panel and plugin `query-items`, and one partial index,
+   `idx_item_author_content_published_created ON item (author_id, created DESC,
+   id DESC) WHERE status = 1 AND kind = 0`, because the follow feed's index
+   `idx_item_author_published_created` does not cover `kind = 0` and the
+   planner abandoned it; the old index stays until 5c), 5b (BG11p5b, the raw SQL
+   listings: server search, Pagefind, the sitemap, autocomplete and the
+   dashboard counts; `/item/{id}` for a non-content kind; non-content kinds
+   refused in a stage) and 5c (BG11p5c, the partial indexes `WHERE kind = 0` and
+   the `EXPLAIN` tests). Each concurrent index needs a `-- no-transaction`
+   file of its own, and no `(promote, sticky, created)` index exists on `main`
+   to rebuild.
    Scope: `item_type.kind` and `item.kind`; the listable predicate on every
    path named in [Item kinds](#item-kinds); the gather `kinds` key;
    `item_search_vector` per kind; listing indexes rebuilt `WHERE kind = 0`
    concurrently; `/item/{id}` for a non-content kind; non-content kinds refused
    in a stage.
-   Files: kernel migrations (one `-- no-transaction` for the indexes),
+   Files: kernel migrations (one `-- no-transaction` file per index),
    `crates/kernel/src/content/kind.rs`, `crates/kernel/src/gather/{types,query_builder}.rs`,
    `crates/kernel/src/search/mod.rs`, `crates/kernel/src/cron/pagefind.rs`,
    `crates/kernel/src/routes/{sitemap,item,front,admin_content,admin_dashboard}.rs`,

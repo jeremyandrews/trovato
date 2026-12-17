@@ -69,6 +69,7 @@ fn config_storage_save_and_load_item_type() {
         let type_name = format!("ttype{}", &Uuid::now_v7().simple().to_string()[..8]);
 
         let item_type = ItemType {
+            kind: "content".to_string(),
             type_name: type_name.clone(),
             label: "Test Content Type".to_string(),
             description: Some("A test content type".to_string()),
@@ -115,6 +116,7 @@ fn config_storage_delete_item_type() {
         let type_name = format!("dtest{}", &Uuid::now_v7().simple().to_string()[..8]);
 
         let item_type = ItemType {
+            kind: "content".to_string(),
             type_name: type_name.clone(),
             label: "Delete Test".to_string(),
             description: None,
@@ -528,6 +530,7 @@ fn config_storage_does_not_write_to_revision_tables() {
         let type_name = format!("rev{}", &Uuid::now_v7().simple().to_string()[..8]);
 
         let item_type = ItemType {
+            kind: "content".to_string(),
             type_name: type_name.clone(),
             label: "Revision Test Type".to_string(),
             description: None,
@@ -595,6 +598,7 @@ fn config_storage_list_with_filter() {
 
         for type_name in [&type1, &type2] {
             let item_type = ItemType {
+                kind: "content".to_string(),
                 type_name: type_name.clone(),
                 label: format!("{type_name} Label"),
                 description: None,
@@ -766,6 +770,7 @@ fn config_round_trip_keeps_link_list_telephone_settings_and_allowed_values() {
         let settings = serde_json::json!({ "fields": serde_json::to_value(&fields).unwrap() });
 
         let item_type = ItemType {
+            kind: "content".to_string(),
             type_name: type_name.clone(),
             label: "B302 Config Round Trip".to_string(),
             description: Some("link/list/telephone config round trip".to_string()),
