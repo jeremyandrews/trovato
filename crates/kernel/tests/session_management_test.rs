@@ -570,8 +570,21 @@ fn the_session_index_survives_a_cycle_id() {
         // AC-1's migration clause. A password change cycles the session id; the
         // device must stay ONE row, updated in place, not become a phantom pair.
         let app = common::shared_app().await;
-        let username = "sess_cycle";
+        // A name of its own: the password change is counted against the
+        // account's `password` bucket, and a fixed account keeps its id, and
+        // so its bucket, from one run to the next.
+        let owned = common::username("sess_cycle");
+        let username = owned.as_str();
         let user_id = fresh_user(app, username).await;
+        {
+            let (db, name) = (app.db.clone(), owned.clone());
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+                    .bind(&name)
+                    .execute(&db)
+                    .await;
+            });
+        }
         let cookies = login_with_agent(app, username, "test-password-123", UA_CHROME).await;
 
         let before = app.state.session_registry().list(user_id).await.unwrap();
