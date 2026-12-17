@@ -221,11 +221,11 @@ pub(crate) async fn write_document(
     user: &User,
     out: &mut (impl Write + Send),
 ) -> Result<()> {
-    let roles: Vec<_> = Role::get_user_roles(&mut *conn, user.id)
-        .await?
-        .into_iter()
-        .map(|r| r.name)
-        .collect();
+    let held = Role::get_user_roles(&mut *conn, user.id).await?;
+    // The export format keeps `account.is_admin`: true when the account holds
+    // a role with the every permission setting.
+    let administrator = held.iter().any(|r| r.is_admin);
+    let roles: Vec<_> = held.into_iter().map(|r| r.name).collect();
     let sessions: Vec<_> = sessions
         .list(user.id)
         .await?
@@ -262,7 +262,7 @@ pub(crate) async fn write_document(
         "account": {
             "id": user.id, "username": user.name, "email": user.mail, "url": profile,
             "created": user.created.timestamp(), "last_login": user.login.map(|t| t.timestamp()),
-            "status": user.status
+            "status": user.status, "is_admin": administrator
         },
         "consent": {
             "given": user.consent_given,
