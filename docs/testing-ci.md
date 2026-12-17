@@ -205,11 +205,10 @@ a binary in `crates/ci-tools` instead.
 ### How the guards run
 
 The binaries in `crates/ci-tools` are built once per job and then called
-directly, never through `cargo run`, which built the crate on every call:
-in the Format job, which had no build cache, and once per case, about a third
-of a second each, for the image guard's 47 cases in the macOS bash job
-(B575ad). `scripts/ci-tools-bin.sh`, sourced,
-defines `ci_tools_build`, which runs `cargo build --locked -p trovato-ci-tools`
+directly, never through `cargo run`, which ran a Cargo build on every call:
+a compile in the Format job, which had no build cache, and a freshness check
+of about a third of a second on each of the image guard's 47 cases in the
+macOS bash job (B575ad). `scripts/ci-tools-bin.sh`, sourced, defines `ci_tools_build`, which runs `cargo build --locked -p trovato-ci-tools`
 and exports one variable per binary (`CI_CHECK_IMAGE_REGISTRIES`,
 `CI_CHECK_NO_NEW_PYTHON`) holding the path Cargo reports for it, so it is right
 wherever `CARGO_TARGET_DIR` puts the build:
@@ -223,7 +222,9 @@ ci_tools_build
 `scripts/pre-commit-check.sh` and `scripts/ci-scripts-test.sh` build through
 it; the Format job builds in a step of its own, writes the paths to
 `$GITHUB_ENV` and runs each guard in its own step, with a `Swatinem/rust-cache`
-step saved on main like every other. A new binary in the crate gets its
+step saved on main like every other. A failed build leaves every
+`CI_CHECK_` variable unset, so a guard cannot pass by running a path
+inherited from another build or checkout. A new binary in the crate gets its
 variable with no change to the helper. It needs `jq`, which the GitHub runners
 have.
 

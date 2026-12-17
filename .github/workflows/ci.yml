@@ -72,8 +72,8 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt
       # The guards below are Rust binaries (crates/ci-tools), built once in
-      # the next step and then called directly: `cargo run` per guard, with
-      # no cache, compiled the crate in each (B575ad). Saved on main only, as
+      # the next step and then called directly: `cargo run` per guard ran a
+      # Cargo build each time, the first a compile with no cache (B575ad). Saved on main only, as
       # every rust-cache step in this file (see the Build tests job).
       - uses: Swatinem/rust-cache@v2
         with:
@@ -115,21 +115,19 @@ jobs:
     name: Scripts under macOS bash 3.2
     runs-on: macos-latest
     # BUDGET: expected time plus half, to catch a hang. Expected 3.3 minutes:
-    # 184 s on B575ad's pull request, of which 26 s builds the CI tools (half
-    # installing the pinned toolchain, half compiling), and 144 to 195 s on
-    # main before it, as main added script tests; macOS runners vary.
+    # 161 to 184 s on B575ad's pull request, of which 22 to 26 s builds the
+    # CI tools (half installing the pinned toolchain, half compiling), and
+    # 144 to 195 s on main before it, as main added script tests; macOS
+    # runners vary.
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
       - name: Every shell script parses and works under /bin/bash
         run: /bin/bash ./scripts/ci-check-bash32.sh
-      # The image guard's cases in ci-scripts-test.sh run its binary, built
-      # once (scripts/ci-tools-bin.sh, B575ad); built here, in a step of its
-      # own, so its time shows apart from the tests', and the script's own
-      # build finds it fresh. No rust-cache step: measured warm (B575ad), its
-      # restore took longer than the compile it saved, for a 123 MiB entry.
-      - name: Build the CI tools
-        run: /bin/bash -c '. ./scripts/ci-tools-bin.sh && ci_tools_build'
+      # ci-scripts-test.sh builds the CI tools once (scripts/ci-tools-bin.sh,
+      # B575ad) and runs the image guard's cases through the binary. No
+      # rust-cache step: measured warm (B575ad), its restore took longer than
+      # the compile it saved, for a 123 MiB entry.
       - name: Test the timing scripts under /bin/bash
         run: |
           mkdir -p "$RUNNER_TEMP/bash32"
