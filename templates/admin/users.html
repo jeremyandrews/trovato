@@ -38,6 +38,7 @@
                 <tr>
                     <th scope="row">
                         <a id="row-{{ user.id }}" href="/admin/people/{{ user.id }}/edit">{{ user.name }}</a>
+                        {% if user.service_kind %}{{ list::status(label=t(s="Service account"), kind="info") }}{% endif %}
                     </th>
                     <td>{{ user.mail }}</td>
                     <td>
@@ -47,7 +48,7 @@
                     <td>{% if user.is_admin %}{{ t(s="Yes") }}{% else %}{{ t(s="No") }}{% endif %}</td>
                     <td class="operations">
                         {{ list::row_action(href="/admin/people/" ~ user.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ user.id, row_id="row-" ~ user.id) }}
-                        {% if user.id != "00000000-0000-0000-0000-000000000000" %}
+                        {% if not user.service_kind %}
                         {{ list::delete_link(href="/admin/people/" ~ user.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ user.id, row_id="row-" ~ user.id) }}
                         {% endif %}
                     </td>

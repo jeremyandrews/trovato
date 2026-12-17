@@ -216,8 +216,9 @@ impl AuditTrail {
 
     /// Record one content audit row, when `trovato_audit_log` is enabled.
     ///
-    /// `actor` is who acted when the caller knows (a service handed a
-    /// `UserContext`); `None` takes the request's signed-in user. A failed
+    /// `actor` is the account that acted when the caller knows (a service
+    /// handed a `UserContext` passes `Actor::account_id`, `None` for the
+    /// anonymous visitor); `None` takes the request's signed-in user. A failed
     /// write is logged and swallowed: the change it describes has happened.
     pub async fn record(
         &self,
@@ -232,7 +233,7 @@ impl AuditTrail {
             return;
         }
         let request = AuditActor::current();
-        let user_id = actor.filter(|id| !id.is_nil()).or(request.user_id);
+        let user_id = actor.or(request.user_id);
         let entity_id = entity_id.to_string();
         if let Err(e) = inner
             .content

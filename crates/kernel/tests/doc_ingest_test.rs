@@ -292,7 +292,7 @@ impl Env {
     /// principal, the real services), without draining anything else.
     async fn run_job(&self, job: &Value) -> trovato_kernel::tap::DispatchOutcome {
         let state = RequestState::new(
-            UserContext::background(),
+            common::system_context(&self.app.db).await,
             self.app.state.tap_services().clone(),
         );
         self.app
@@ -856,7 +856,7 @@ fn a_host_failure_traps_so_the_queue_retries() {
             .execute(&env.app.db)
             .await
             .unwrap();
-        let state = RequestState::without_services(UserContext::background());
+        let state = RequestState::without_services(UserContext::system_unloaded());
         let outcome = env
             .app
             .state

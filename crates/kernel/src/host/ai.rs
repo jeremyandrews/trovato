@@ -553,8 +553,6 @@ pub fn register_ai_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         return host_errors::ERR_AI_RATE_LIMITED;
                     }
 
-                    let user_id = caller.data().request.user.id;
-                    let is_background = caller.data().request.user.is_background();
 
                     // Send through the kernel's one send path: base URL
                     // check, the caller's budget (a background principal's
@@ -564,11 +562,8 @@ pub fn register_ai_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     // its cost. The epoch deadline cuts plugin CPU; the
                     // provider timeout cuts the HTTP call — both apply, the
                     // tighter wins.
-                    let ai_caller = if is_background {
-                        AiCaller::plugin_background(plugin_name.clone())
-                    } else {
-                        AiCaller::plugin_user(user_id, plugin_name.clone())
-                    };
+                    let ai_caller =
+                        AiCaller::plugin_for(&caller.data().request.user, plugin_name.clone());
                     let ai_response =
                         match send_plugin_request(&ai_svc, &resolved, &request, &ai_caller).await {
                             Ok(response) => response,
@@ -970,7 +965,7 @@ mod tests {
         // Invariant: a background principal whose plugin lacks `ai_background` is
         // denied with the distinct background-denied code — NOT the human
         // permission-denied code, so the two are separable in logs/tests.
-        let bg = UserContext::background();
+        let bg = UserContext::system_unloaded();
         assert!(bg.is_background());
         assert_eq!(
             authorize_ai_request(&bg, false, &AiOperationType::Chat),
@@ -989,7 +984,7 @@ mod tests {
         // Invariant: a background principal whose plugin holds `ai_background`
         // is authorized, without consulting the `use ai` permission plane and
         // regardless of operation type.
-        let bg = UserContext::background();
+        let bg = UserContext::system_unloaded();
         assert_eq!(
             authorize_ai_request(&bg, true, &AiOperationType::Chat),
             Ok(())

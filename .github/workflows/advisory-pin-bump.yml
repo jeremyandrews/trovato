@@ -1,0 +1,220 @@
+name: Advisory Pin Bump
+
+# Moves .cargo/advisory-db-pin to the head of the RustSec advisory database,
+# daily, without a human.
+#
+# Pull requests audit against that pin, with fetching disabled, so an advisory
+# published overnight does not turn every open branch red (scripts/security-audit.sh
+# says why). The price is that every advisory published after the pin is
+# invisible to pull requests until the pin moves. It used to move by hand, and
+# nobody moved it: a pin nine days stale let eight advisories reach `main` with
+# every pull request green. So this workflow moves it.
+#
+# Each run reads the database head, writes it into the pin with today's date,
+# and runs the pinned audit against it, then opens a pull request with the
+# change, or force-pushes the one branch and updates the pull request already
+# open from an earlier day, never a second one. Nothing happens when the pin is
+# already at the head. The pull request itself is scripts/advisory-pin-pr.sh.
+#
+#   - The audit passes: auto merge (squash) is enabled on the pull request, so it
+#     merges itself once its required checks are green, and the advisory issue,
+#     if one is open, is closed. Auto merge is enabled only at the commit this
+#     run audited, and GitHub refuses it if the head has moved; and only a pull request from
+#     this repository's own branch is touched, never a fork's of the same name.
+#   - The audit fails: auto merge is turned off, and confirmed off, before the
+#     failing pin is pushed; the pull request stays open and red, with
+#     the audit output in its body, and the issue "Security audit: live
+#     advisories on main" is opened or commented on, the same issue the daily
+#     live audit (security-audit.yml) files. The pin never moves past a finding;
+#     the cure is upgrading the dependency, after which the next day's bump
+#     passes and merges.
+#
+# THE TOKEN. A pull request opened or pushed with the workflow's GITHUB_TOKEN
+# does not trigger other workflows, so the required checks would never run on
+# the bump and it could never merge. Every write here, the push included, goes
+# through a token minted for the trovato-pin-bump GitHub App (installed on this
+# repository only, with Contents, Pull requests and Issues read and write), from
+# the secrets PIN_BUMP_APP_ID and PIN_BUMP_APP_PRIVATE_KEY. GITHUB_TOKEN is
+# read-only and unused.
+#
+# If this workflow itself breaks, scripts/security-audit.sh is the backstop: it
+# fails every pull request once the pin is more than 7 days old.
+
+on:
+  schedule:
+    # 06:10 UTC daily, off the hour (the most contended minute for scheduled
+    # workflows), and half an hour before the live audit so that a day's finding
+    # is filed by whichever runs first and commented on by the other.
+    - cron: '10 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Two runs at once would race to force-push the same branch.
+  group: advisory-pin-bump
+  cancel-in-progress: false
+
+env:
+  # Kept in lock-step with ci.yml's RUST_TOOLCHAIN and rust-toolchain.toml's
+  # channel; dtolnay/rust-toolchain does not read rust-toolchain.toml.
+  RUST_TOOLCHAIN: "1.97.0"
+  # The one branch every bump is pushed to, so there is one pull request.
+  BUMP_BRANCH: automation/advisory-db-pin
+  ADVISORY_DB_URL: https://github.com/rustsec/advisory-db.git
+  GH_REPO: ${{ github.repository }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  bump:
+    name: Advisory Pin Bump
+    runs-on: ubuntu-latest
+    # Catches a hang only.
+    timeout-minutes: 30
+    steps:
+      - name: Mint the trovato-pin-bump token
+        id: app-token
+        # actions/create-github-app-token v3.4.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          app-id: ${{ secrets.PIN_BUMP_APP_ID }}
+          private-key: ${{ secrets.PIN_BUMP_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          # The push below goes out as the app, so the pull request's checks run.
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Read the advisory database head
+        id: head
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          head="$(git ls-remote "$ADVISORY_DB_URL" HEAD | cut -f1)"
+          if ! [[ "$head" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Could not read the head of $ADVISORY_DB_URL: '$head'" >&2
+            exit 1
+          fi
+          pin="$(grep -oE '^[0-9a-f]{40}$' .cargo/advisory-db-pin | head -n 1 || true)"
+          echo "Pinned: ${pin:-none}"
+          echo "Head:   $head"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          if [ "$pin" = "$head" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+            echo "The pin is already at the advisory database head; nothing to do."
+            # A bump pull request left open would now only move the pin back.
+            ./scripts/advisory-pin-pr.sh close-stale "$head"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.head.outputs.current == 'false'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # Prebuilt binary; see the sqlx-cli note in ci.yml's Test job.
+      - if: steps.head.outputs.current == 'false'
+        name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Move the pin and audit against it
+        id: audit
+        if: steps.head.outputs.current == 'false'
+        env:
+          HEAD_SHA: ${{ steps.head.outputs.head }}
+        run: |
+          ./scripts/advisory-pin-set.sh "$HEAD_SHA" "$(date -u +%F)"
+          # The run must not stop here: a finding has to reach the pull request
+          # and the issue before the run goes red, so the exit code is recorded
+          # and re-raised at the end. This is exactly what a pull request's
+          # Security Audit job will run against the new pin.
+          set +e
+          ./scripts/security-audit.sh 2>&1 | tee audit.log
+          status="${PIPESTATUS[0]}"
+          set -e
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          sed $'s/\033\\[[0-9;?]*[ -\/]*[@-~]//g' audit.log > audit-plain.log
+          if [ "$status" != 0 ]; then
+            ./scripts/security-audit-issue.sh findings audit-plain.log > findings.md
+            cat findings.md
+          fi
+
+      - name: Open or update the bump pull request
+        id: pr
+        if: steps.head.outputs.current == 'false'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          HEAD_SHA: ${{ steps.head.outputs.head }}
+          STATUS: ${{ steps.audit.outputs.status }}
+        run: ./scripts/advisory-pin-pr.sh publish "$HEAD_SHA" "$STATUS"
+
+      - name: Close the advisory issue
+        if: steps.head.outputs.current == 'false' && steps.audit.outputs.status == '0'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          HEAD_SHA: ${{ steps.head.outputs.head }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          ./scripts/security-audit-issue.sh close \
+            "The pinned audit at the advisory database head \`$HEAD_SHA\` passes, and the pin bump #$NUMBER is set to merge. Closing; the next failure files a fresh issue. Run: $RUN_URL"
+
+      - name: Open or update the advisory issue
+        # always(): a failing audit is reported even when publishing the pull
+        # request failed. A status is required, so a run that never got as far
+        # as auditing files nothing here and is red on its own.
+        if: >-
+          always() && steps.head.outputs.current == 'false' &&
+          steps.audit.outputs.status != '' && steps.audit.outputs.status != '0'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          HEAD_SHA: ${{ steps.head.outputs.head }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          {
+            echo "The daily advisory pin bump cannot move \`.cargo/advisory-db-pin\` to the"
+            echo "advisory database head \`$HEAD_SHA\`: the pinned audit against it fails,"
+            echo "and the pin never moves past a failing audit."
+            echo
+            cat findings.md
+            echo
+            if [ -n "$NUMBER" ]; then
+              echo "Bump pull request: #$NUMBER (stays open and red until this is fixed)."
+            else
+              echo "The bump pull request could not be opened or updated; the run says why."
+            fi
+            echo "Run: $RUN_URL"
+            echo
+            echo "**A vulnerable dependency is fixed by upgrading it.** Never merge the"
+            echo "bump past it. If the advisory genuinely does not apply to how Trovato"
+            echo "uses the crate, suppress it in \`.cargo/audit.toml\` with the"
+            echo "justification and a review date, per \`docs/security-audit.md\`."
+            echo
+            echo "<details><summary>Audit output</summary>"
+            echo
+            echo '```'
+            # An issue body is capped at 65536 characters; findings.md is bounded
+            # by scripts/security-audit-issue.sh to leave room for this.
+            tail -c 40000 audit-plain.log
+            echo '```'
+            echo
+            echo "</details>"
+          } > issue-body.md
+          ./scripts/security-audit-issue.sh open issue-body.md
+
+      - name: Fail the run if the audit failed
+        if: >-
+          always() && steps.head.outputs.current == 'false' &&
+          steps.audit.outputs.status != '' && steps.audit.outputs.status != '0'
+        env:
+          STATUS: ${{ steps.audit.outputs.status }}
+        run: |
+          echo "The pinned audit at the new advisory database head exited $STATUS." >&2
+          exit 1

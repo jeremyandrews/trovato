@@ -58,7 +58,7 @@ pub async fn candidates(
         "limit": limit,
         "network_wide": network_wide,
     });
-    let state = RequestState::new(UserContext::background(), services(db, &dispatcher));
+    let state = RequestState::new(UserContext::system_unloaded(), services(db, &dispatcher));
     let outcome = dispatcher
         .dispatch_to_plugin_outcome("tap_ranked_candidates", &request.to_string(), PLUGIN, state)
         .await;

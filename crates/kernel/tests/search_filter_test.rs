@@ -792,7 +792,7 @@ fn host_search_background_needs_the_capability() {
         let denied = search_items(
             app,
             &json!({"query": term}),
-            UserContext::background(),
+            common::system_context(&app.db).await,
             false,
         )
         .await;
@@ -800,7 +800,7 @@ fn host_search_background_needs_the_capability() {
         let allowed = search_items(
             app,
             &json!({"query": term}),
-            UserContext::background(),
+            common::system_context(&app.db).await,
             true,
         )
         .await;

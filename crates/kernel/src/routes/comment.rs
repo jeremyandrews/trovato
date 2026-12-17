@@ -948,7 +948,7 @@ async fn get_comment(
     // its author (who has to see what they posted while it waits), an
     // administrator, and a holder of the moderation permission.
     if comment.status != CommentStatus::Published.as_i16() {
-        let is_author = user.authenticated && user.id == comment.author_id;
+        let is_author = user.is_author(comment.author_id);
         if !is_author && !user.can("administer comments") {
             return Err(not_found());
         }
@@ -1332,7 +1332,7 @@ pub(crate) async fn render_thread(
         if !names.contains_key(&author)
             && let Ok(Some(user)) = state.users().find_by_id(author).await
         {
-            if may_read_profiles && user.is_active() && !user.is_anonymous() {
+            if may_read_profiles && user.is_active() && !user.is_service() {
                 linked.insert(user.id);
             }
             names.insert(author, user.shown_name().to_string());
@@ -1560,7 +1560,7 @@ async fn viewable_comment(
     };
     let target = viewable_item(state, viewer, comment.item_id).await?;
     if comment.status != CommentStatus::Published.as_i16() {
-        let is_author = viewer.authenticated && viewer.id == comment.author_id;
+        let is_author = viewer.is_author(comment.author_id);
         if !is_author && !viewer.can("administer comments") {
             return Err(render_not_found());
         }

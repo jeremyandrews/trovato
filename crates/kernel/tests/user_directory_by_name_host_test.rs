@@ -13,7 +13,6 @@
 mod common;
 
 use sqlx::Connection;
-use trovato_kernel::models::user::ANONYMOUS_USER_ID;
 use trovato_sdk::host_errors;
 use uuid::Uuid;
 
@@ -266,11 +265,11 @@ async fn blocked_and_anonymous_accounts_are_visible_like_load_users() {
         .await
         .expect("an answer");
     let anon_value: serde_json::Value = serde_json::from_str(&anon_json).unwrap();
-    assert_eq!(
-        anon_value["id"],
-        ANONYMOUS_USER_ID.to_string(),
-        "{anon_json}"
-    );
+    let anonymous: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = 'anonymous'")
+        .fetch_one(&mut conn)
+        .await
+        .expect("the anonymous account row");
+    assert_eq!(anon_value["id"], anonymous.to_string(), "{anon_json}");
 }
 
 /// The length is checked before any query, for both calls.

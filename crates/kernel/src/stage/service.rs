@@ -297,7 +297,7 @@ impl StageService {
         .bind(publish_id)
         .bind(stage_id)
         .bind(&stage_label)
-        .bind(actor.map(|u| u.id).filter(|id| !id.is_nil()))
+        .bind(actor.and_then(|u| u.actor().account_id()))
         .bind(started)
         .bind(chrono::Utc::now().timestamp())
         .bind(&fingerprint)
