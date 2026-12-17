@@ -220,11 +220,14 @@ ci_tools_build
 "$CI_CHECK_IMAGE_REGISTRIES"
 ```
 
-`scripts/pre-commit-check.sh` and `scripts/ci-scripts-test.sh` build through
-it; the Format job builds in a step of its own, writes the paths to
+`scripts/pre-commit-check.sh`, `scripts/ci-scripts-test.sh`,
+`scripts/flake-lint.sh` and `scripts/flake-gate.sh` build through it. The
+flake gate job runs the flake scripts three times and restores a cache and unpacks prebuilt tests into `target/` between them, so
+each run checks the build itself (a freshness check after the first). The
+Format job builds in a step of its own, writes the paths to
 `$GITHUB_ENV` and runs each guard in its own step, with a `Swatinem/rust-cache`
 step saved on main like every other. A failed build leaves every
-`CI_CHECK_` variable unset, so a guard cannot pass by running a path
+binary's variable unset, so a guard cannot pass by running a path
 inherited from another build or checkout. A new binary in the crate gets its
 variable with no change to the helper. It needs `jq`, which the GitHub runners
 have.

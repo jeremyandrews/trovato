@@ -2236,16 +2236,16 @@ mkdir -p "$WORK/fakecargo-fail" "$WORK/fakecargo-nobin"
 printf '#!/bin/sh\necho "error: could not compile" >&2\nexit 101\n' > "$WORK/fakecargo-fail/cargo"
 printf '#!/bin/sh\necho %s\n' "'{\"reason\":\"build-finished\",\"success\":true}'" > "$WORK/fakecargo-nobin/cargo"
 chmod +x "$WORK/fakecargo-fail/cargo" "$WORK/fakecargo-nobin/cargo"
-# helper_left_nothing <fake cargo dir>: with both paths inherited, the build
-# must fail and leave neither set.
+# helper_left_nothing <fake cargo dir>: with every path inherited, the build
+# must fail and leave none set.
 helper_left_nothing() {
-  CI_CHECK_IMAGE_REGISTRIES=/usr/bin/true CI_CHECK_NO_NEW_PYTHON=/usr/bin/true PATH="$1:$PATH" \
+  CI_CHECK_IMAGE_REGISTRIES=/usr/bin/true CI_CHECK_NO_NEW_PYTHON=/usr/bin/true FLAKE_GATE=/usr/bin/true FLAKE_LINT=/usr/bin/true PATH="$1:$PATH" \
     bash -c '. "$0/scripts/ci-tools-bin.sh"; if ci_tools_build; then exit 1; fi
-      [ -z "${CI_CHECK_IMAGE_REGISTRIES:-}" ] && [ -z "${CI_CHECK_NO_NEW_PYTHON:-}" ]' "$ROOT"
+      [ -z "${CI_CHECK_IMAGE_REGISTRIES:-}${CI_CHECK_NO_NEW_PYTHON:-}${FLAKE_GATE:-}${FLAKE_LINT:-}" ]' "$ROOT"
 }
 expect "ci-tools-bin: a failed build unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-fail"
 expect "ci-tools-bin: a build naming no binary unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-nobin"
-expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON"
+expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_LINT"
 
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 

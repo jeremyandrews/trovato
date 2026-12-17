@@ -13,5 +13,9 @@
 # FLAKE_GATE_SEED=<n> repeats a failed gate's shuffle order.
 set -euo pipefail
 command -v cargo > /dev/null || { echo "the flake gate needs cargo" >&2; exit 2; }
-exec cargo run --locked --quiet --manifest-path "$(cd "$(dirname "$0")/.." && pwd)/Cargo.toml" \
-    -p trovato-ci-tools --bin flake-gate -- "$@"
+# Built once and run directly (scripts/ci-tools-bin.sh); a failed build
+# exits 101, as `cargo run` did.
+# shellcheck source=scripts/ci-tools-bin.sh
+. "$(dirname "$0")/ci-tools-bin.sh"
+ci_tools_build || exit 101
+exec "$FLAKE_GATE" "$@"
