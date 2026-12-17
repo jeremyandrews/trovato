@@ -371,6 +371,28 @@ struct AppStateInner {
 /// (`middleware::tenant::TenantDirectory::spawn_refresh`).
 const TENANT_DOMAIN_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The rate limits as a server enforces them: each bucket's default, then
+/// `TROVATO_RATE_LIMIT_<BUCKET>` or the `rate_limit.<bucket>` setting,
+/// environment first, and the per-role counts the same way. What
+/// [`AppState`] reads once at start, and `trovato site limits --report`
+/// shows as the install wide budgets. A stored setting that cannot be read
+/// leaves the compiled default.
+pub async fn rate_limit_config_from(db: &PgPool) -> RateLimitConfig {
+    let mut rate_limit_config = RateLimitConfig::default();
+    let stored_limits = load_rate_limit_overrides(db).await;
+    rate_limit_config.apply_overrides(&|key| std::env::var(key).ok(), &|key| {
+        stored_limits
+            .iter()
+            .find(|(stored, _)| stored == key)
+            .map(|(_, value)| value.clone())
+    });
+    let env_limits: Vec<(String, String)> = std::env::vars()
+        .filter(|(key, _)| key.starts_with("TROVATO_RATE_LIMIT_"))
+        .collect();
+    rate_limit_config.apply_role_overrides(&env_limits, &stored_limits);
+    rate_limit_config
+}
+
 /// Read every stored `rate_limit.*` override (the bucket defaults,
 /// `rate_limit.<bucket>`, and the per-role counts, `rate_limit.<bucket>.<role>`)
 /// for the default tenant, as `(key, value)` pairs.
@@ -469,18 +491,7 @@ impl AppState {
         // Per-role counts (`TROVATO_RATE_LIMIT_<BUCKET>__<ROLE>`,
         // `rate_limit.<bucket>.<role>`) are read in the same pass, with the same
         // precedence.
-        let mut rate_limit_config = RateLimitConfig::default();
-        let stored_limits = load_rate_limit_overrides(&db).await;
-        rate_limit_config.apply_overrides(&|key| std::env::var(key).ok(), &|key| {
-            stored_limits
-                .iter()
-                .find(|(stored, _)| stored == key)
-                .map(|(_, value)| value.clone())
-        });
-        let env_limits: Vec<(String, String)> = std::env::vars()
-            .filter(|(key, _)| key.starts_with("TROVATO_RATE_LIMIT_"))
-            .collect();
-        rate_limit_config.apply_role_overrides(&env_limits, &stored_limits);
+        let rate_limit_config = rate_limit_config_from(&db).await;
         // Uploaded files are static assets too, and `FILES_URL` decides where
         // they are served from, so the bucket has to follow it rather than assume
         // the default.
@@ -1571,7 +1582,7 @@ impl AppState {
             db.clone(),
             audit_trail.clone(),
         ));
-        let redirect_cache = Arc::new(services::redirect::RedirectCache::new());
+        let redirect_cache = Arc::new(services::redirect::RedirectCache::installed());
         let redirects = Arc::new(services::redirect::RedirectService::new(
             db.clone(),
             audit_trail.clone(),
@@ -1976,6 +1987,7 @@ impl AppState {
             state.runtime().tenant_resolution,
             crate::middleware::TenantResolution::Host
         ) {
+            tenant_domains.set_env_share(state.runtime().site_cache_share);
             if let Err(e) = tenant_domains.reload_from_db(state.db()).await {
                 warn!(
                     error = %e,
@@ -1987,6 +1999,12 @@ impl AppState {
             tenant_domains
                 .clone()
                 .spawn_refresh(state.db().clone(), TENANT_DOMAIN_REFRESH);
+            // The limit event counts go to Redis once a minute, off the
+            // request path (BG66c); the task ends with the state.
+            let alive = Arc::downgrade(&state.inner);
+            crate::services::limit_events::spawn_flush(state.redis().clone(), move || {
+                alive.strong_count() > 0
+            });
             // Which catalogue plugins each site runs (hosted tenancy part 10).
             // Without it a site would run every plugin, the ones it disabled
             // included, so a failed read stops the start.

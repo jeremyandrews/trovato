@@ -29,6 +29,8 @@ pub mod email_templates;
 pub mod geo;
 pub mod image_style;
 pub mod install;
+pub mod limit_events;
+pub mod limit_report;
 pub mod locale;
 pub mod mail_log;
 pub mod mail_slot;

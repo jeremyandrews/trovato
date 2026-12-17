@@ -498,6 +498,13 @@ pub struct RuntimeConfig {
     /// [`crate::background_fair::DEFAULT_SITE_CAP`].
     pub queue_site_cap: Option<usize>,
 
+    /// Each site's share of the redirect and alias caches, a percentage from
+    /// 1 to 100 (`TROVATO_RATE_LIMIT_SITE_CACHE_SHARE`, `host` mode only,
+    /// BG66c). Set, it wins over the `rate_limit.site_cache_share` setting;
+    /// unset, the setting decides, else
+    /// [`crate::cache::site_share::DEFAULT_SHARE_PERCENT`].
+    pub site_cache_share: Option<u8>,
+
     /// Edge caching headers (B303): `EDGE_CACHE_MAX_AGE`,
     /// `EDGE_CACHE_S_MAXAGE` and `EDGE_CACHE_TAG_HEADER`. See
     /// `crate::middleware::edge_cache`.
@@ -1388,6 +1395,19 @@ impl Config {
                 .map(|raw| raw.trim().parse::<usize>())
                 .transpose()
                 .context("QUEUE_SITE_CONCURRENCY_CAP must be a positive integer")?,
+            site_cache_share: match get(crate::cache::site_share::SHARE_ENV)
+                .filter(|raw| !raw.trim().is_empty())
+            {
+                None => None,
+                Some(raw) => Some(crate::cache::site_share::parse_percent(&raw).with_context(
+                    || {
+                        format!(
+                            "{} must be a percentage from 1 to 100",
+                            crate::cache::site_share::SHARE_ENV
+                        )
+                    },
+                )?),
+            },
             edge_cache: crate::middleware::EdgeCacheConfig::from_lookup(get)?,
             upload_max_file_size: upload_ceiling_from(get)?,
             page_cache: crate::cache::page::PageCacheConfig::from_lookup(get)?,

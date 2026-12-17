@@ -1,0 +1,56 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+{#- The sites that met a limit (routes::admin_network, BG66c), on a hosted
+    network's own host only. Context: rows (services::limit_report::ReportRow),
+    always_hours. Each count cell carries data-kind and data-counts
+    (hour/day/week) for the report's tests. -#}
+
+{% block page_title %}{{ t(s="Site limits") }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Sites that met a limit in the last 7 days, most events in the last 24 hours first. Each count is the hour in progress, the last 24 hours and the last 7 days, from every server. Counts reach this page within a minute.") }}</p>{% endblock page_intro %}
+
+{% block content %}
+<p><a href="/admin/network/sites">{{ t(s="Back to sites") }}</a></p>
+{% if rows %}
+<div class="table-scroll" role="region" aria-labelledby="limits-caption" tabindex="0">
+    <table class="table network-limits">
+        <caption id="limits-caption">{{ t(s="Limit events per site: hour, 24 hours, 7 days") }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Site") }}</th>
+                <th scope="col">{{ t(s="Requests refused") }}</th>
+                <th scope="col">{{ t(s="Writes refused") }}</th>
+                <th scope="col">{{ t(s="Refused per address") }}</th>
+                <th scope="col">{{ t(s="Redirect cache skips") }}</th>
+                <th scope="col">{{ t(s="Alias cache skips") }}</th>
+                <th scope="col">{{ t(s="Limits now, and cache fill on this server") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for row in rows %}
+            <tr data-site="{{ row.machine_name }}">
+                <th scope="row">
+                    <span>{{ row.name }}</span><br><code>{{ row.machine_name }}</code>
+                    {% if row.always_triggering %}<br>{{ list::status(label=t(s="Always triggering"), kind="attention") }}
+                    <small class="limit-line">{{ t(s="Met a limit in {hours} of the last 24 hours", hours=row.hours_triggered) }}</small>{% endif %}
+                    <span class="limit-command">{{ t(s="Change with") }}: <code>{% for part in row.command | split(pat=" --") %}{% if loop.first %}{{ part }}{% else %} <span class="limit-arg">--{{ part }}</span>{% endif %}{% endfor %}</code></span>
+                </th>
+                {% for counts in row.counts %}
+                <td data-kind="{{ counts.kind }}" data-counts="{{ counts.hour }}/{{ counts.day }}/{{ counts.week }}">{{ counts.hour }} · {{ counts.day }} · {{ counts.week }}</td>
+                {% endfor %}
+                <td>
+                    {% if row.requests %}<span class="limit-line">{{ t(s="Requests") }}: {{ row.requests.value }}{% if row.requests.own %} {{ t(s="(own)") }}{% endif %}</span>
+                    <span class="limit-line">{{ t(s="Writes") }}: {{ row.writes.value }}{% if row.writes.own %} {{ t(s="(own)") }}{% endif %}</span>{% else %}<span class="limit-line">{{ t(s="No request budget") }}</span>{% endif %}
+                    <span class="limit-line">{{ t(s="Cache share") }}: {{ row.cache_share.value }}%{% if row.cache_share.own %} {{ t(s="(own)") }}{% endif %}</span>
+                    {% if row.redirect_fill %}<span class="limit-line">{{ t(s="Redirect cache here") }}: {{ row.redirect_fill.held }} / {{ row.redirect_fill.share }}</span>{% endif %}
+                    {% if row.alias_fill %}<span class="limit-line">{{ t(s="Alias cache here") }}: {{ row.alias_fill.held }} / {{ row.alias_fill.share }}</span>{% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+<p>{{ t(s="A site is marked always triggering when it met a limit in at least {hours} of the last 24 hours. Requests and writes are budgets a minute; the cache share is a percentage of each cache. The network host has a cache share and no request budget.", hours=always_hours) }}</p>
+{% else %}
+{{ list::empty(message=t(s="No site met a limit in the last 7 days.")) }}
+{% endif %}
+{% endblock content %}
