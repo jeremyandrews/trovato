@@ -266,7 +266,7 @@ async fn builtin_batch(
         serde_json::to_string(&input).map_err(|_| TranslateError::Failed(FAILED.to_string()))?;
     // No temperature: current Claude models answer 400 to a hard coded one.
     let request = ChatRequest::system_and_user(&system, &input, MAX_ANSWER_TOKENS);
-    let caller = AiCaller::user(user.id, USAGE_SOURCE);
+    let caller = AiCaller::for_context(user, USAGE_SOURCE);
     let completion = match state
         .ai_providers()
         .chat_once(resolved, &caller, &request)

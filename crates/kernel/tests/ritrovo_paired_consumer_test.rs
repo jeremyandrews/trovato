@@ -167,7 +167,7 @@ fn cron_with(pool: PgPool, disp: Arc<TapDispatcher>) -> Arc<CronService> {
 
 fn bg_state(disp: &Arc<TapDispatcher>, pool: PgPool) -> RequestState {
     RequestState::new(
-        UserContext::background(),
+        UserContext::system_unloaded(),
         RequestServices::for_background(pool, None, None, reqwest::Client::new())
             .with_plugin_runtime(disp.runtime().clone()),
     )

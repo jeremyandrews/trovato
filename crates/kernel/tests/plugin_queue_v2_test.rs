@@ -300,7 +300,7 @@ fn enqueue_host_fn_sets_priority_and_delay() {
         // one priority 10 / no delay, one priority 0 / delay 3600.
         let disp = dispatcher();
         let state = RequestState::new(
-            UserContext::background(),
+            UserContext::system_unloaded(),
             RequestServices::for_background(pool.clone(), None, None, reqwest::Client::new())
                 .with_plugin_runtime(disp.runtime().clone()),
         );

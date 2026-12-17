@@ -23,7 +23,6 @@ use axum::routing::get;
 use tower_sessions::Session;
 
 use crate::models::User;
-use crate::models::user::ANONYMOUS_USER_ID;
 use crate::state::AppState;
 use crate::tap::UserContext;
 
@@ -57,7 +56,7 @@ async fn profile_by_id(
     let Ok(id) = uuid::Uuid::parse_str(&id) else {
         return render_not_found();
     };
-    if let Err(refusal) = may_read_profiles(&viewer, id) {
+    if let Err(refusal) = may_read_profiles(&viewer, Some(id)) {
         return refusal;
     }
     let target = state.users().find_by_id(id).await.ok().flatten();
@@ -74,8 +73,8 @@ async fn profile_by_name(
     let target = state.users().find_by_name(&name).await.ok().flatten();
     // The permission is asked before the answer can depend on the account: a
     // viewer without it is refused whether or not the name exists.
-    let own = target.as_ref().is_some_and(|t| t.id == viewer.id);
-    if !own && let Err(refusal) = may_read_profiles(&viewer, ANONYMOUS_USER_ID) {
+    let own = target.as_ref().is_some_and(|t| viewer.is_author(t.id));
+    if !own && let Err(refusal) = may_read_profiles(&viewer, None) {
         return refusal;
     }
     show(&state, &session, &viewer, target).await
@@ -83,8 +82,8 @@ async fn profile_by_name(
 
 /// Whether `viewer` may read profiles at all (their own always).
 #[allow(clippy::result_large_err)]
-fn may_read_profiles(viewer: &UserContext, target: uuid::Uuid) -> Result<(), Response> {
-    if (viewer.authenticated && viewer.id == target)
+fn may_read_profiles(viewer: &UserContext, target: Option<uuid::Uuid>) -> Result<(), Response> {
+    if target.is_some_and(|t| viewer.is_author(t))
         || viewer.is_admin()
         || viewer.has_permission(ACCESS_USER_PROFILES)
         || viewer.has_permission("administer users")
@@ -111,10 +110,10 @@ async fn show(
     viewer: &UserContext,
     target: Option<User>,
 ) -> Response {
-    let Some(target) = target.filter(|t| t.id != ANONYMOUS_USER_ID) else {
+    let Some(target) = target.filter(|t| !t.is_service()) else {
         return render_not_found();
     };
-    let own = viewer.authenticated && viewer.id == target.id;
+    let own = viewer.is_author(target.id);
     let administers = viewer.can("administer users");
     if !target.is_active() && !own && !administers {
         return refuse(viewer);
@@ -129,7 +128,7 @@ async fn render_account(
     viewer: &UserContext,
     target: &User,
 ) -> Response {
-    let own = viewer.authenticated && viewer.id == target.id;
+    let own = viewer.is_author(target.id);
     let administers = viewer.can("administer users");
     let edit_url = if own {
         Some("/user/profile".to_string())

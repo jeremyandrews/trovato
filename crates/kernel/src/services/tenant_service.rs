@@ -200,7 +200,7 @@ async fn adopt_account(tx: &mut sqlx::PgConnection, source: Uuid, tenant: Uuid) 
     use crate::models::tenant::DEFAULT_TENANT_ID;
     let moved = sqlx::query(
         "UPDATE users SET tenant_id = $2 \
-         WHERE id = $1 AND tenant_id = $3 AND NOT is_admin AND id <> $4 \
+         WHERE id = $1 AND tenant_id = $3 AND NOT is_admin AND service_kind IS NULL \
            AND NOT EXISTS (SELECT 1 FROM user_roles WHERE user_id = $1) \
            AND NOT EXISTS (SELECT 1 FROM item WHERE author_id = $1) \
            AND NOT EXISTS (SELECT 1 FROM item_revision WHERE author_id = $1) \
@@ -212,7 +212,6 @@ async fn adopt_account(tx: &mut sqlx::PgConnection, source: Uuid, tenant: Uuid) 
     .bind(source)
     .bind(tenant)
     .bind(DEFAULT_TENANT_ID)
-    .bind(Uuid::nil())
     .execute(&mut *tx)
     .await
     .context("failed to adopt the owner's account")?
@@ -650,7 +649,8 @@ pub struct SiteDomain {
 pub async fn list_sites(pool: &PgPool) -> Result<Vec<SiteSummary>> {
     let sites = sqlx::query_as::<_, (Uuid, String, String, bool, i64)>(
         "SELECT t.id, t.name, t.machine_name, t.status, \
-                (SELECT COUNT(*) FROM user_tenant ut WHERE ut.tenant_id = t.id AND ut.is_active) \
+                (SELECT COUNT(*) FROM user_tenant ut JOIN users u ON u.id = ut.user_id \
+                  WHERE ut.tenant_id = t.id AND ut.is_active AND u.service_kind IS NULL) \
          FROM tenant t WHERE t.id <> $1 ORDER BY t.machine_name",
     )
     .bind(DEFAULT_TENANT_ID)

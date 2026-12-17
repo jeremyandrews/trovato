@@ -102,7 +102,7 @@ async fn create_item(
             CreateItem {
                 item_type: ITEM_TYPE.to_string(),
                 title: format!("{marker} {label}"),
-                author_id: trovato_kernel::models::user::ANONYMOUS_USER_ID,
+                author_id: common::deleted_user_id(&app.db).await,
                 status: Some(1),
                 promote: Some(0),
                 sticky: Some(0),

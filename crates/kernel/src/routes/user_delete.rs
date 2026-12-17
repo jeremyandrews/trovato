@@ -73,7 +73,6 @@ use tracing::{info, warn};
 use crate::audit::{SecurityEvent, SecurityEventKind};
 use crate::content::submission::PostedForm;
 use crate::form::ValidationError;
-use crate::models::user::ANONYMOUS_USER_ID;
 use crate::services::webauthn::{PendingAuthentication, ceremony_expiry, ceremony_is_live};
 use crate::state::AppState;
 
@@ -584,10 +583,9 @@ async fn delete_confirm_submit(
             .await;
         }
     };
-    // The anonymous account is a sentinel and cannot be signed in as, but the
-    // guard is cheap and the consequence of being wrong is a site with no
-    // anonymous author.
-    if user.id == ANONYMOUS_USER_ID {
+    // A service account cannot be signed in as, but the guard is cheap and the
+    // consequence of being wrong is a site with no `deleted user`.
+    if user.is_service() {
         return render_server_error("That account cannot be deleted.");
     }
 

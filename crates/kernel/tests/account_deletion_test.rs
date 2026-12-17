@@ -1220,7 +1220,15 @@ fn deleting_two_thousand_items_preserves_the_bystanders_thread() {
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
-        assert_eq!(thread, (true, String::new(), None, Uuid::nil()));
+        assert_eq!(
+            thread,
+            (
+                true,
+                String::new(),
+                None,
+                common::deleted_user_id(&app.db).await
+            )
+        );
         let child: (Uuid, Uuid, String) =
             sqlx::query_as("SELECT author_id,parent_id,body FROM comment WHERE id=$1")
                 .bind(reply)
@@ -1234,6 +1242,12 @@ fn deleting_two_thousand_items_preserves_the_bystanders_thread() {
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
-        assert_eq!(kept, (Uuid::nil(), "historic title".to_owned()));
+        assert_eq!(
+            kept,
+            (
+                common::deleted_user_id(&app.db).await,
+                "historic title".to_owned()
+            )
+        );
     });
 }

@@ -14,7 +14,7 @@ Two kinds of model of Trovato live here:
 `decide_item_access` in `crates/kernel/src/access/decide.rs` decides whether a
 viewer may view, update or delete an item. It is a pure function of
 `AccessFacts`, a sequence of six steps where the first that decides is the
-answer: the administrator and background bypass, the stage, group rules, the
+answer: the administrator bypass, the stage, group rules, the
 published fast path, the plugins' `tap_item_access` answers, and the site role
 permissions.
 
@@ -41,12 +41,13 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
 3. **Unpublished items** (`unpublished_view`). Viewing an unpublished item is
    never decided by the published fast path, and is allowed exactly when one
    of six steps decides it with its condition holding: the bypass (the
-   administrator or the background principal); a group allow (a governing group
+   administrator); a group allow (a governing group
    grants the view, and the viewer is not anonymous on an Internal stage); a
    plugin grant (some plugin answers `GrantUnpublished`, none denies, and no
    group governs the item; a plain `Grant` does not open an unpublished item); `view any content`, `view any {type}` or `view {type} content`; the
-   signed in author holding `view own content` or `view own {type}`; or the
-   signed in author holding `view own unpublished content`. Proven both ways.
+   signed in author (a signed in person, never the background principal)
+   holding `view own content` or `view own {type}`; or that author holding
+   `view own unpublished content`. Proven both ways.
    The converse is also stated from the facts alone
    (`unpublished_view_allowed_when`): when the facts open one of the six ways in
    and no earlier step closes it, the view is allowed. Its corollary
@@ -64,14 +65,14 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    another group it is in allows them, whether or not the item is itself a
    group (B480). For a view of an item listed in
    at least one group whose type governs `view`, by a viewer who is not the
-   administrator, not the background principal and does not hold `bypass
+   administrator and does not hold `bypass
    group access`: the answer is an allow only when group rules allow it
    through a governing group the item is in, where the viewer is an active
    member or whose type is not private, or when the item is itself a group
    the viewer is an active member of (whose enclosing groups' Deny does not
    reach them). The theorem also states its limits: for an item that is not
    a group, a group whose type does not govern `view` hides nothing; the
-   administrator and the background principal skip group rules (the answer is
+   administrator skips group rules (the answer is
    what it would be with no groups at all); and `bypass group access` gives
    the answer without groups unless a group allows. Its corollary
    (`private_group_content_hidden`): when every governing group holding an

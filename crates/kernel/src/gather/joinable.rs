@@ -52,11 +52,13 @@ pub enum RowScope {
 
 impl RowScope {
     /// The scope as a predicate on `alias`, for `viewer`.
-    pub fn predicate(&self, alias: &str, viewer: Uuid) -> SimpleExpr {
+    pub fn predicate(&self, alias: &str, viewer: Option<Uuid>) -> SimpleExpr {
         match self {
-            RowScope::OwnerIsViewer { column } => {
-                Expr::col((Alias::new(alias), Alias::new(column))).eq(viewer)
-            }
+            RowScope::OwnerIsViewer { column } => match viewer {
+                Some(viewer) => Expr::col((Alias::new(alias), Alias::new(column))).eq(viewer),
+                // A visitor who is not signed in owns nothing.
+                None => sql_false(),
+            },
             RowScope::ColumnIsTrue { column } => {
                 Expr::col((Alias::new(alias), Alias::new(column))).eq(true)
             }

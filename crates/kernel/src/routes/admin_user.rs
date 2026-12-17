@@ -10,7 +10,6 @@ use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::models::role::KERNEL_PERMISSIONS;
 use crate::models::role::well_known::{ANONYMOUS_ROLE_ID, AUTHENTICATED_ROLE_ID};
-use crate::models::user::ANONYMOUS_USER_ID;
 use crate::models::{CreateUser, UpdateUser, User};
 use crate::state::AppState;
 
@@ -1064,6 +1063,15 @@ async fn edit_user_submit(
         return render_forbidden("You may not edit an account holding permissions you do not.");
     }
 
+    // A service account (`system`, `deleted user`) is not edited into a person:
+    // the model refuses to unblock it, give it a password or take its role, and
+    // the form says so before it tries.
+    if existing_user.is_service() {
+        return render_error(
+            "A service account cannot be unblocked, given a password, or have its roles changed.",
+        );
+    }
+
     // Only a superuser may change the superuser flag, in either direction:
     // granting it would make `administer users` a self-escalation, and
     // revoking it would let a delegated user administrator lock the real
@@ -1271,11 +1279,6 @@ async fn deletable_user(
     actor: &User,
     user_id: uuid::Uuid,
 ) -> Result<User, Response> {
-    // Prevent deleting anonymous user
-    if user_id == ANONYMOUS_USER_ID {
-        return Err(render_error("Cannot delete the anonymous user."));
-    }
-
     // Prevent deleting yourself
     if user_id == actor.id {
         return Err(render_error("Cannot delete your own account."));
@@ -1284,6 +1287,12 @@ async fn deletable_user(
     let Some(target_user) = state.users().find_by_id(user_id).await.ok().flatten() else {
         return Err(render_not_found());
     };
+
+    // A service account (`system`, `deleted user`) is not deleted by hand: the
+    // kernel needs it to own background work and kept content.
+    if target_user.is_service() {
+        return Err(render_error("Cannot delete a service account."));
+    }
 
     if !may_act_on(state, actor, &target_user).await {
         tracing::warn!(
@@ -1503,10 +1512,17 @@ async fn cancel_refusal(
     target_id: uuid::Uuid,
 ) -> Result<(User, User), Response> {
     let actor = require_permission(state, session, "administer users").await?;
-    if target_id == ANONYMOUS_USER_ID {
-        return Err(render_not_found());
-    }
-    let Some(target) = state.users().find_by_id(target_id).await.ok().flatten() else {
+    // A service account (`system`, `deleted user`) is not a person who could
+    // be cancelled: blocking it changes nothing, and unpublishing or
+    // reassigning what it holds would undo what the kernel keeps there.
+    let Some(target) = state
+        .users()
+        .find_by_id(target_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|t| !t.is_service())
+    else {
         return Err(render_not_found());
     };
     if !may_act_on(state, &actor, &target).await {

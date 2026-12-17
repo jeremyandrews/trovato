@@ -721,7 +721,7 @@ pub fn run_turn(
             };
             let completion: ChatCompletion = match state
                 .ai_providers()
-                .chat_once(&resolved, &AiCaller::user(user.id, USAGE_PLUGIN), &request)
+                .chat_once(&resolved, &AiCaller::for_context(&user, USAGE_PLUGIN), &request)
                 .await
             {
                 Ok(completion) => completion,

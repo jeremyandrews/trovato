@@ -1354,7 +1354,7 @@ fn plugin_http_to_an_unallowed_loopback_address_is_still_refused() {
         )
         .with_plugin_runtime(dispatcher.runtime().clone());
         let state = trovato_kernel::tap::RequestState::new(
-            trovato_kernel::tap::UserContext::background(),
+            trovato_kernel::tap::UserContext::system_unloaded(),
             services,
         );
         let job = serde_json::json!({"tags": ["site"], "all": false}).to_string();

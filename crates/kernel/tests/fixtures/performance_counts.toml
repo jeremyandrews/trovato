@@ -864,7 +864,7 @@ count = 1
 sql = "with event as (insert into security_audit_log (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) values ($?)) insert into api_tokens (id, user_id, name, token_hash, expires_at, scopes, tools, apply) values ($?) returning *"
 
 ["category.anonymous.cold"]
-queries = 21
+queries = 18
 cache_gets = 23
 cache_misses = 13
 cache_sets = 0
@@ -925,10 +925,6 @@ sql = "select a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.chan
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["category.anonymous.cold".statements."select:users:37216782"]
-count = 3
-sql = "select * from users where id = $?"
-
 ["category.anonymous.cold".statements."select:users:f3c15ad8"]
 count = 1
 sql = "select * from users where id = any($?)"
@@ -938,7 +934,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["category.anonymous.warm"]
-queries = 16
+queries = 13
 cache_gets = 23
 cache_misses = 0
 cache_sets = 0
@@ -982,10 +978,6 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 ["category.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
-
-["category.anonymous.warm".statements."select:users:37216782"]
-count = 3
-sql = "select * from users where id = $?"
 
 ["category.anonymous.warm".statements."set:-:a19f4b64"]
 count = 1
@@ -1166,7 +1158,7 @@ count = 1
 sql = "select * from users where id = $?"
 
 ["feed.anonymous.cold"]
-queries = 12
+queries = 11
 cache_gets = 17
 cache_misses = 10
 cache_sets = 0
@@ -1211,10 +1203,6 @@ sql = "select alias, changed from url_alias where source = $? and stage_id = $? 
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["feed.anonymous.cold".statements."select:users:37216782"]
-count = 1
-sql = "select * from users where id = $?"
-
 ["feed.anonymous.cold".statements."select:users:f3c15ad8"]
 count = 1
 sql = "select * from users where id = any($?)"
@@ -1224,7 +1212,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["feed.anonymous.warm"]
-queries = 9
+queries = 8
 cache_gets = 17
 cache_misses = 0
 cache_sets = 0
@@ -1261,16 +1249,12 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["feed.anonymous.warm".statements."select:users:37216782"]
-count = 1
-sql = "select * from users where id = $?"
-
 ["feed.anonymous.warm".statements."set:-:a19f4b64"]
 count = 1
 sql = "set local statement_timeout = ?"
 
 ["front.anonymous.cold"]
-queries = 17
+queries = 15
 cache_gets = 20
 cache_misses = 12
 cache_sets = 0
@@ -1319,10 +1303,6 @@ sql = "select a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.chan
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["front.anonymous.cold".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["front.anonymous.cold".statements."select:users:f3c15ad8"]
 count = 1
 sql = "select * from users where id = any($?)"
@@ -1332,7 +1312,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["front.anonymous.warm"]
-queries = 14
+queries = 12
 cache_gets = 20
 cache_misses = 0
 cache_sets = 0
@@ -1372,10 +1352,6 @@ sql = "select a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.chan
 ["front.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
-
-["front.anonymous.warm".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
 
 ["front.anonymous.warm".statements."set:-:a19f4b64"]
 count = 1
@@ -1502,7 +1478,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["item.anonymous.cold"]
-queries = 20
+queries = 19
 cache_gets = 13
 cache_misses = 12
 cache_sets = 0
@@ -1552,7 +1528,7 @@ count = 1
 sql = "select alias from url_alias where source = $? and stage_id = $? order by (language = $?) desc, created desc, id desc limit ?"
 
 ["item.anonymous.cold".statements."select:users:37216782"]
-count = 5
+count = 4
 sql = "select * from users where id = $?"
 
 ["item.anonymous.cold".statements."with:comment:68ebaf3a"]
@@ -1560,7 +1536,7 @@ count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth from comment_tree order by sort_path collate "C"'
 
 ["item.anonymous.warm"]
-queries = 12
+queries = 11
 cache_gets = 13
 cache_misses = 0
 cache_sets = 0
@@ -1596,10 +1572,6 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 ["item.anonymous.warm".statements."select:url_alias:d98a1798"]
 count = 1
 sql = "select alias from url_alias where source = $? and stage_id = $? order by (language = $?) desc, created desc, id desc limit ?"
-
-["item.anonymous.warm".statements."select:users:37216782"]
-count = 1
-sql = "select * from users where id = $?"
 
 ["item.anonymous.warm".statements."with:comment:68ebaf3a"]
 count = 1
@@ -1718,7 +1690,7 @@ count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth from comment_tree order by sort_path collate "C"'
 
 ["lens_feed_20.anonymous.cold"]
-queries = 12
+queries = 11
 cache_gets = 17
 cache_misses = 10
 cache_sets = 0
@@ -1763,10 +1735,6 @@ sql = "select alias, changed from url_alias where source = $? and stage_id = $? 
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["lens_feed_20.anonymous.cold".statements."select:users:37216782"]
-count = 1
-sql = "select * from users where id = $?"
-
 ["lens_feed_20.anonymous.cold".statements."select:users:f3c15ad8"]
 count = 1
 sql = "select * from users where id = any($?)"
@@ -1776,7 +1744,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["lens_feed_20.anonymous.warm"]
-queries = 9
+queries = 8
 cache_gets = 17
 cache_misses = 0
 cache_sets = 0
@@ -1813,16 +1781,12 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["lens_feed_20.anonymous.warm".statements."select:users:37216782"]
-count = 1
-sql = "select * from users where id = $?"
-
 ["lens_feed_20.anonymous.warm".statements."set:-:a19f4b64"]
 count = 1
 sql = "set local statement_timeout = ?"
 
 ["lens_feed_5.anonymous.cold"]
-queries = 12
+queries = 11
 cache_gets = 15
 cache_misses = 8
 cache_sets = 0
@@ -1867,10 +1831,6 @@ sql = "select alias, changed from url_alias where source = $? and stage_id = $? 
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["lens_feed_5.anonymous.cold".statements."select:users:37216782"]
-count = 1
-sql = "select * from users where id = $?"
-
 ["lens_feed_5.anonymous.cold".statements."select:users:f3c15ad8"]
 count = 1
 sql = "select * from users where id = any($?)"
@@ -1880,7 +1840,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["lens_feed_5.anonymous.warm"]
-queries = 9
+queries = 8
 cache_gets = 15
 cache_misses = 0
 cache_sets = 0
@@ -1917,16 +1877,12 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["lens_feed_5.anonymous.warm".statements."select:users:37216782"]
-count = 1
-sql = "select * from users where id = $?"
-
 ["lens_feed_5.anonymous.warm".statements."set:-:a19f4b64"]
 count = 1
 sql = "set local statement_timeout = ?"
 
 ["lens_listing_20.anonymous.cold"]
-queries = 16
+queries = 14
 cache_gets = 20
 cache_misses = 12
 cache_sets = 0
@@ -1971,10 +1927,6 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["lens_listing_20.anonymous.cold".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["lens_listing_20.anonymous.cold".statements."select:users:f3c15ad8"]
 count = 1
 sql = "select * from users where id = any($?)"
@@ -1984,7 +1936,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["lens_listing_20.anonymous.warm"]
-queries = 13
+queries = 11
 cache_gets = 20
 cache_misses = 0
 cache_sets = 0
@@ -2021,16 +1973,12 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["lens_listing_20.anonymous.warm".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["lens_listing_20.anonymous.warm".statements."set:-:a19f4b64"]
 count = 1
 sql = "set local statement_timeout = ?"
 
 ["lens_listing_5.anonymous.cold"]
-queries = 16
+queries = 14
 cache_gets = 18
 cache_misses = 10
 cache_sets = 0
@@ -2075,10 +2023,6 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["lens_listing_5.anonymous.cold".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["lens_listing_5.anonymous.cold".statements."select:users:f3c15ad8"]
 count = 1
 sql = "select * from users where id = any($?)"
@@ -2088,7 +2032,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["lens_listing_5.anonymous.warm"]
-queries = 13
+queries = 11
 cache_gets = 18
 cache_misses = 0
 cache_sets = 0
@@ -2125,16 +2069,12 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["lens_listing_5.anonymous.warm".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["lens_listing_5.anonymous.warm".statements."set:-:a19f4b64"]
 count = 1
 sql = "set local statement_timeout = ?"
 
 ["login.anonymous.cold"]
-queries = 11
+queries = 10
 cache_gets = 3
 cache_misses = 3
 cache_sets = 0
@@ -2167,12 +2107,8 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 count = 4
 sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
 
-["login.anonymous.cold".statements."select:users:37216782"]
-count = 1
-sql = "select * from users where id = $?"
-
 ["login.anonymous.warm"]
-queries = 9
+queries = 8
 cache_gets = 3
 cache_misses = 0
 cache_sets = 0
@@ -2197,12 +2133,8 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 count = 4
 sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
 
-["login.anonymous.warm".statements."select:users:37216782"]
-count = 1
-sql = "select * from users where id = $?"
-
 ["media_refs_1.anonymous.cold"]
-queries = 21
+queries = 20
 cache_gets = 14
 cache_misses = 12
 cache_sets = 0
@@ -2264,7 +2196,7 @@ count = 1
 sql = "select alias from url_alias where source = $? and stage_id = $? order by (language = $?) desc, created desc, id desc limit ?"
 
 ["media_refs_1.anonymous.cold".statements."select:users:37216782"]
-count = 2
+count = 1
 sql = "select * from users where id = $?"
 
 ["media_refs_1.anonymous.cold".statements."with:comment:68ebaf3a"]
@@ -2272,7 +2204,7 @@ count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth from comment_tree order by sort_path collate "C"'
 
 ["media_refs_1.anonymous.warm"]
-queries = 15
+queries = 14
 cache_gets = 14
 cache_misses = 0
 cache_sets = 0
@@ -2317,16 +2249,12 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select alias from url_alias where source = $? and stage_id = $? order by (language = $?) desc, created desc, id desc limit ?"
 
-["media_refs_1.anonymous.warm".statements."select:users:37216782"]
-count = 1
-sql = "select * from users where id = $?"
-
 ["media_refs_1.anonymous.warm".statements."with:comment:68ebaf3a"]
 count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth from comment_tree order by sort_path collate "C"'
 
 ["media_refs_10.anonymous.cold"]
-queries = 21
+queries = 20
 cache_gets = 23
 cache_misses = 21
 cache_sets = 0
@@ -2388,7 +2316,7 @@ count = 1
 sql = "select alias from url_alias where source = $? and stage_id = $? order by (language = $?) desc, created desc, id desc limit ?"
 
 ["media_refs_10.anonymous.cold".statements."select:users:37216782"]
-count = 2
+count = 1
 sql = "select * from users where id = $?"
 
 ["media_refs_10.anonymous.cold".statements."with:comment:68ebaf3a"]
@@ -2396,7 +2324,7 @@ count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth from comment_tree order by sort_path collate "C"'
 
 ["media_refs_10.anonymous.warm"]
-queries = 15
+queries = 14
 cache_gets = 23
 cache_misses = 0
 cache_sets = 0
@@ -2440,10 +2368,6 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 ["media_refs_10.anonymous.warm".statements."select:url_alias:d98a1798"]
 count = 1
 sql = "select alias from url_alias where source = $? and stage_id = $? order by (language = $?) desc, created desc, id desc limit ?"
-
-["media_refs_10.anonymous.warm".statements."select:users:37216782"]
-count = 1
-sql = "select * from users where id = $?"
 
 ["media_refs_10.anonymous.warm".statements."with:comment:68ebaf3a"]
 count = 1
@@ -2504,7 +2428,7 @@ count = 1
 sql = "update users set pass = $?, pass_changed = case when $? then users.pass_changed else now() end from (select id, pass <> ? as had_password from users where id = $? for update) as before where users.id = before.id returning before.had_password"
 
 ["promoted_front_10.anonymous.cold"]
-queries = 13
+queries = 11
 cache_gets = 15
 cache_misses = 12
 cache_sets = 0
@@ -2541,16 +2465,12 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["promoted_front_10.anonymous.cold".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["promoted_front_10.anonymous.cold".statements."select:users:f3c15ad8"]
 count = 1
 sql = "select * from users where id = any($?)"
 
 ["promoted_front_10.anonymous.warm"]
-queries = 10
+queries = 8
 cache_gets = 15
 cache_misses = 0
 cache_sets = 0
@@ -2579,12 +2499,8 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["promoted_front_10.anonymous.warm".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["promoted_front_5.anonymous.cold"]
-queries = 13
+queries = 11
 cache_gets = 13
 cache_misses = 10
 cache_sets = 0
@@ -2621,16 +2537,12 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["promoted_front_5.anonymous.cold".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["promoted_front_5.anonymous.cold".statements."select:users:f3c15ad8"]
 count = 1
 sql = "select * from users where id = any($?)"
 
 ["promoted_front_5.anonymous.warm"]
-queries = 10
+queries = 8
 cache_gets = 13
 cache_misses = 0
 cache_sets = 0
@@ -2659,12 +2571,8 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["promoted_front_5.anonymous.warm".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["registration_form.anonymous.post"]
-queries = 23
+queries = 21
 cache_gets = 3
 cache_misses = 0
 cache_sets = 0
@@ -2713,16 +2621,12 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select * from users where lower(name) = lower($?) and tenant_id = $?"
 
-["registration_form.anonymous.post".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["registration_form.anonymous.post".statements."select:users:a3bdc317"]
 count = 1
 sql = "select * from users where lower(mail) = lower($?) and tenant_id = $?"
 
 ["search.anonymous.cold"]
-queries = 18
+queries = 16
 cache_gets = 13
 cache_misses = 7
 cache_sets = 1
@@ -2775,12 +2679,8 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["search.anonymous.cold".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["search.anonymous.warm"]
-queries = 14
+queries = 12
 cache_gets = 13
 cache_misses = 0
 cache_sets = 0
@@ -2820,10 +2720,6 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 ["search.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
-
-["search.anonymous.warm".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
 
 ["search.user.cold"]
 queries = 20
@@ -2980,7 +2876,7 @@ count = 1
 sql = "select * from users where lower(mail) = lower($?) and tenant_id = $?"
 
 ["spread_carousel_20.anonymous.cold"]
-queries = 16
+queries = 14
 cache_gets = 20
 cache_misses = 12
 cache_sets = 0
@@ -3025,10 +2921,6 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["spread_carousel_20.anonymous.cold".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["spread_carousel_20.anonymous.cold".statements."select:users:f3c15ad8"]
 count = 1
 sql = "select * from users where id = any($?)"
@@ -3038,7 +2930,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_carousel_20.anonymous.warm"]
-queries = 13
+queries = 11
 cache_gets = 20
 cache_misses = 0
 cache_sets = 0
@@ -3075,16 +2967,12 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["spread_carousel_20.anonymous.warm".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["spread_carousel_20.anonymous.warm".statements."set:-:a19f4b64"]
 count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_carousel_5.anonymous.cold"]
-queries = 16
+queries = 14
 cache_gets = 18
 cache_misses = 10
 cache_sets = 0
@@ -3129,10 +3017,6 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["spread_carousel_5.anonymous.cold".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["spread_carousel_5.anonymous.cold".statements."select:users:f3c15ad8"]
 count = 1
 sql = "select * from users where id = any($?)"
@@ -3142,7 +3026,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_carousel_5.anonymous.warm"]
-queries = 13
+queries = 11
 cache_gets = 18
 cache_misses = 0
 cache_sets = 0
@@ -3179,16 +3063,12 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["spread_carousel_5.anonymous.warm".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["spread_carousel_5.anonymous.warm".statements."set:-:a19f4b64"]
 count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_gallery_20.anonymous.cold"]
-queries = 17
+queries = 15
 cache_gets = 13
 cache_misses = 5
 cache_sets = 0
@@ -3238,7 +3118,7 @@ count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
 ["spread_gallery_20.anonymous.cold".statements."select:users:37216782"]
-count = 3
+count = 1
 sql = "select * from users where id = $?"
 
 ["spread_gallery_20.anonymous.cold".statements."set:-:a19f4b64"]
@@ -3246,7 +3126,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_gallery_20.anonymous.warm"]
-queries = 14
+queries = 12
 cache_gets = 13
 cache_misses = 0
 cache_sets = 0
@@ -3287,16 +3167,12 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["spread_gallery_20.anonymous.warm".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["spread_gallery_20.anonymous.warm".statements."set:-:a19f4b64"]
 count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_gallery_5.anonymous.cold"]
-queries = 17
+queries = 15
 cache_gets = 13
 cache_misses = 5
 cache_sets = 0
@@ -3346,7 +3222,7 @@ count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
 ["spread_gallery_5.anonymous.cold".statements."select:users:37216782"]
-count = 3
+count = 1
 sql = "select * from users where id = $?"
 
 ["spread_gallery_5.anonymous.cold".statements."set:-:a19f4b64"]
@@ -3354,7 +3230,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_gallery_5.anonymous.warm"]
-queries = 14
+queries = 12
 cache_gets = 13
 cache_misses = 0
 cache_sets = 0
@@ -3395,16 +3271,12 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["spread_gallery_5.anonymous.warm".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["spread_gallery_5.anonymous.warm".statements."set:-:a19f4b64"]
 count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_grid_20.anonymous.cold"]
-queries = 16
+queries = 14
 cache_gets = 20
 cache_misses = 12
 cache_sets = 0
@@ -3449,10 +3321,6 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["spread_grid_20.anonymous.cold".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["spread_grid_20.anonymous.cold".statements."select:users:f3c15ad8"]
 count = 1
 sql = "select * from users where id = any($?)"
@@ -3462,7 +3330,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_grid_20.anonymous.warm"]
-queries = 13
+queries = 11
 cache_gets = 20
 cache_misses = 0
 cache_sets = 0
@@ -3499,16 +3367,12 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["spread_grid_20.anonymous.warm".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["spread_grid_20.anonymous.warm".statements."set:-:a19f4b64"]
 count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_grid_5.anonymous.cold"]
-queries = 16
+queries = 14
 cache_gets = 18
 cache_misses = 10
 cache_sets = 0
@@ -3553,10 +3417,6 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["spread_grid_5.anonymous.cold".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["spread_grid_5.anonymous.cold".statements."select:users:f3c15ad8"]
 count = 1
 sql = "select * from users where id = any($?)"
@@ -3566,7 +3426,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_grid_5.anonymous.warm"]
-queries = 13
+queries = 11
 cache_gets = 18
 cache_misses = 0
 cache_sets = 0
@@ -3603,16 +3463,12 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["spread_grid_5.anonymous.warm".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["spread_grid_5.anonymous.warm".statements."set:-:a19f4b64"]
 count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_table_20.anonymous.cold"]
-queries = 16
+queries = 14
 cache_gets = 20
 cache_misses = 13
 cache_sets = 0
@@ -3657,10 +3513,6 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["spread_table_20.anonymous.cold".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["spread_table_20.anonymous.cold".statements."select:users:f3c15ad8"]
 count = 1
 sql = "select * from users where id = any($?)"
@@ -3670,7 +3522,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_table_20.anonymous.warm"]
-queries = 13
+queries = 11
 cache_gets = 20
 cache_misses = 0
 cache_sets = 0
@@ -3707,16 +3559,12 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["spread_table_20.anonymous.warm".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["spread_table_20.anonymous.warm".statements."set:-:a19f4b64"]
 count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_table_5.anonymous.cold"]
-queries = 16
+queries = 14
 cache_gets = 18
 cache_misses = 11
 cache_sets = 0
@@ -3761,10 +3609,6 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
-["spread_table_5.anonymous.cold".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
-
 ["spread_table_5.anonymous.cold".statements."select:users:f3c15ad8"]
 count = 1
 sql = "select * from users where id = any($?)"
@@ -3774,7 +3618,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_table_5.anonymous.warm"]
-queries = 13
+queries = 11
 cache_gets = 18
 cache_misses = 0
 cache_sets = 0
@@ -3810,10 +3654,6 @@ sql = "select * from tile where region = $? and stage_id = $? and status = ? ord
 ["spread_table_5.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
-
-["spread_table_5.anonymous.warm".statements."select:users:37216782"]
-count = 2
-sql = "select * from users where id = $?"
 
 ["spread_table_5.anonymous.warm".statements."set:-:a19f4b64"]
 count = 1
