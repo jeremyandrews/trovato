@@ -237,12 +237,17 @@ fn without_image_styles_an_image_shows_no_thumbnail() {
     });
 }
 
+static MENU_KEYS: common::SiteLock = common::SiteLock::new("menu_b246_key");
+
 /// A row's key is its machine name when that is a plain slug, and `pos.` with
 /// its place in the list otherwise, so the two never meet: a menu named `2`
 /// and a menu with spaces in its name shown second each keep their own ids.
 #[test]
 fn a_slug_key_and_a_positional_key_never_share_an_id() {
     run_test(async {
+        // The menus are named "2" and "2 B246 Menu" on purpose, so the rows have one name
+        // for the network: one copy at a time.
+        MENU_KEYS.hold().await;
         let app = shared_app().await;
         let cookies = admin(app, "b246menukey").await;
         let spaced = "2 B246 Menu";
