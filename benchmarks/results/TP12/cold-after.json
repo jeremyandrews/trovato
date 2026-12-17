@@ -1,0 +1,33 @@
+{
+  "label": "after",
+  "requests": 200,
+  "concurrency": 1,
+  "cold": true,
+  "signed_in": false,
+  "pages": {
+    "front": {
+      "path": "/",
+      "median_ms": 32.147137,
+      "p99_ms": 40.345231000000005,
+      "runs": [
+        {
+          "median_ms": 32.147137,
+          "p99_ms": 40.345231000000005,
+          "errors": 0
+        }
+      ]
+    },
+    "item": {
+      "path": "/item/a591c6c4-50e5-480f-1005-e982d8a76703",
+      "median_ms": 15.368355000000001,
+      "p99_ms": 21.864447,
+      "runs": [
+        {
+          "median_ms": 15.368355000000001,
+          "p99_ms": 21.864447,
+          "errors": 0
+        }
+      ]
+    }
+  }
+}

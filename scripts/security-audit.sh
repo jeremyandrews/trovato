@@ -18,27 +18,39 @@
 # which is the job that is allowed to go red for reasons outside any branch
 # because no merge is waiting on it.
 #
-#   scripts/security-audit.sh              # pinned; what pull requests run
-#   scripts/security-audit.sh --live       # live fetch; what the daily job runs
+#   scripts/security-audit.sh              # pinned; what pull requests and the daily pin bump run
+#   scripts/security-audit.sh --live       # live fetch; what the daily live audit runs
 #   scripts/security-audit.sh --db PATH    # reuse an advisory-db checkout on disk
 #
-# THE PIN IS A FLOOR, AND IT ROTS. A pin that never moves freezes the floor at
-# the day it was set, and every advisory published afterwards becomes invisible to
-# every pull request. That is the one real risk this whole arrangement introduces,
-# so it is gated rather than trusted: a pin older than $max_pin_age_days fails
-# this script, in CI and locally, with instructions. The pin cannot quietly rot;
-# it can only be moved deliberately, in a reviewed pull request, on a date.
+# THE PIN IS A FLOOR, AND IT MOVES EVERY DAY. Every advisory published after the
+# pin is invisible to every pull request, so a pin that never moves freezes the
+# floor at the day it was set. A pin moved by hand did exactly that: nobody moved
+# it, it went nine days stale, and eight advisories reached `main` with every pull
+# request green. So nobody moves it by hand any more.
+# .github/workflows/advisory-pin-bump.yml reads the advisory database head every
+# day, writes it into the pin (scripts/advisory-pin-set.sh), runs this script
+# against it, and opens a pull request with the change. When this script passes
+# at the new head, that pull request merges itself once its required checks are
+# green; when it fails, the pull request stays open and red and the issue
+# "Security audit: live advisories on main" is opened, so the failure is seen.
+#
+# The backstop, for the day the bump itself breaks, is max_pin_age_days below: a pin
+# older than that fails this script, in CI and locally, unless it is still the
+# advisory database head. A bump that stops running turns every pull request red
+# within a week rather than leaving them quietly blind.
 #
 # A real advisory is fixed by upgrading the dependency, never by moving the pin
-# past it. Moving the pin forward past a finding hides it from pull requests and
-# leaves it live on `main`, where the daily job will keep reporting it and no
-# branch will ever show it again.
+# past it, which is why the bump merges only when this script passes at the new
+# head. Moving the pin forward past a finding does not fix it: it turns every
+# open pull request red for an advisory none of them caused, which is the very
+# thing the pin exists to prevent, while `main` stays vulnerable.
 set -euo pipefail
 
-# The oldest pin this script will audit against. Chosen to match the "Quarterly
-# Review Process" in docs/security-audit.md: the pin bump and the suppression
-# review are the same visit to the same question, so they come due together.
-max_pin_age_days=90
+# The oldest pin this script will audit against. The pin moves daily
+# (.github/workflows/advisory-pin-bump.yml), so a week is several missed days in
+# a row: the bump is broken, or blocked by a finding nobody has fixed, and pull
+# requests should stop being green on a floor that old.
+max_pin_age_days=7
 
 advisory_db_url="https://github.com/rustsec/advisory-db.git"
 
@@ -69,7 +81,7 @@ usage() {
 usage: scripts/security-audit.sh [--live] [--db PATH]
 
   --live      audit against a freshly fetched advisory database, ignoring the
-              pin. What the daily scheduled job runs against main.
+              pin. What the daily live audit runs against main.
   --db PATH   an advisory-db checkout already on disk, which must be at the
               pinned commit. Without this, the script maintains its own under
               advisory-db/ at the repository root, which is gitignored.
@@ -159,22 +171,34 @@ age_days=$((($(date +%s) - pin_epoch) / 86400))
 echo "security-audit: advisory-db pinned at $pin ($pin_date, $age_days days old)"
 
 if [ "$age_days" -gt "$max_pin_age_days" ]; then
-    cat >&2 <<EOF
+    # An old pin that is still the database head is not stale: the database
+    # itself has not moved, so nothing is hidden from pull requests. Without this
+    # a quiet week at RustSec would turn every pull request red for no finding.
+    remote_head="$(git ls-remote "$advisory_db_url" HEAD 2> /dev/null | cut -f1 || true)"
+    if [ "$remote_head" = "$pin" ]; then
+        echo "security-audit: the pin is past the $max_pin_age_days day limit but is still the advisory-db head; nothing is hidden"
+    else
+        cat >&2 <<EOF
 security-audit: the pinned advisory database is $age_days days old, past the
 security-audit: $max_pin_age_days day limit. Every advisory published since
 security-audit: $pin_date is invisible to pull requests until it moves.
 
-Bump it in its own pull request, so raising the floor is a reviewed act with a
-date on it:
+The pin moves daily, by .github/workflows/advisory-pin-bump.yml, so this means
+that workflow has stopped: it is failing, or its pull request is held open by a
+finding (look for the open issue "Security audit: live advisories on main"), or
+its pull request is not merging. Find out which in the Actions tab and fix that.
 
-  git ls-remote $advisory_db_url HEAD
-  \$EDITOR ${pin_file#"$root"/}      # the commit id, and the date you set it
-  ./scripts/security-audit.sh        # see what the newer floor reports
+To see what the newer floor reports locally, or to move the pin by hand in a
+pull request of its own:
+
+  scripts/advisory-pin-set.sh        # the advisory database head, today
+  scripts/security-audit.sh          # see what the newer floor reports
 
 If that turns up a real advisory, fix it by upgrading the dependency, in its own
 pull request, before or alongside the bump. Never move the pin past a finding.
 EOF
-    exit 1
+        exit 1
+    fi
 fi
 
 # --no-fetch is the point: the database does not move under the run, so the same
