@@ -138,7 +138,7 @@ t AS ( \
   FROM stage_item_revision p JOIN m ON m.id = p.item_id \
   JOIN item_revision r ON r.id = p.revision_id \
   UNION ALL \
-  SELECT 'deletion', sd.stage_id, m.id, NULL, NULL, sd.deleted_at, m.title \
+  SELECT 'deletion', sd.stage_id, m.id, NULL, sd.base_revision_id, sd.deleted_at, m.title \
   FROM stage_deletion sd JOIN m ON sd.entity_type = 'item' AND sd.entity_id = m.id::text \
   UNION ALL \
   SELECT 'item', m.stage_id, m.id, NULL, NULL, m.created, m.title \
@@ -368,6 +368,7 @@ fn snapshot_of(
         stage_id: stage,
         ..PublishSnapshot::default()
     };
+    let mut current_of: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
     for r in mine {
         match r.kind.as_str() {
             "revision" => {
@@ -381,17 +382,29 @@ fn snapshot_of(
                         title: r.staged_title.clone(),
                     });
                 }
-                if r.item_stage == LIVE_STAGE_ID {
+                if r.item_stage == LIVE_STAGE_ID && current_of.insert(r.item_id) {
                     snapshot.live.current.push(LiveCurrent {
                         item: r.item_id,
                         revision: r.current_revision,
                     });
                 }
             }
-            "deletion" => snapshot.deletions.push(Deletion::Item {
-                id: r.item_id,
-                deleted_at: r.at,
-            }),
+            "deletion" => {
+                snapshot.deletions.push(Deletion::Item {
+                    id: r.item_id,
+                    deleted_at: r.at,
+                    base: r.base,
+                });
+                // A deletion against a known revision (B432) is checked by
+                // the item's current one, as the publish loads it.
+                if r.base.is_some() && r.item_stage == LIVE_STAGE_ID && current_of.insert(r.item_id)
+                {
+                    snapshot.live.current.push(LiveCurrent {
+                        item: r.item_id,
+                        revision: r.current_revision,
+                    });
+                }
+            }
             _ => snapshot.items.push(StagedItem {
                 id: r.item_id,
                 group: r.group,

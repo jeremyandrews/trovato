@@ -1,6 +1,8 @@
 //! The stage JSON API (B429): list stages, review a stage, publish what was
-//! reviewed, discard an entry. Every route is an adapter over a tool
-//! (`stage_list`, `stage_review`, `stage_publish`, `stage_discard`, B419d);
+//! reviewed, discard an entry, and review and carry out the undo of a
+//! publish (B432). Every route is an adapter over a tool (`stage_list`,
+//! `stage_review`, `stage_publish`, `stage_discard`, B419d;
+//! `undo_stage_publish_review`, `undo_stage_publish`, B432);
 //! the permission, the service calls and the conflict answer live in the
 //! tools and the invoker.
 //!
@@ -62,5 +64,28 @@ pub fn api() -> ApiRoutes {
                 ..ToolBinding::new("stage_discard")
             },
             doc("Remove one entry from the stage, never touching Live (`publish stages`; `X-CSRF-Token`). Body: `{entity}`, e.g. `item:<id>`, `url_alias:<id>`, `menu_link:<id>`, `deletion:item:<id>`. With `preview: true`, only says what would go"),
+        )
+        .tool(
+            Method::GET,
+            "/stage-publishes/{id}/undo-review",
+            ToolBinding {
+                path: &[("id", "publish")],
+                query: &[("overwrite", "overwrite", QueryKind::List)],
+                ..ToolBinding::new("undo_stage_publish_review")
+            },
+            doc("What undoing a publish would change: Live returns to how it was before it for everything it touched, each Live edit since as a conflict, and the fingerprint to undo it (`publish stages`). Changes nothing: until the undo is prepared (POST `undo` with `review: true`) it answers `prepared: false` with what goes back and no review")
+                .query(
+                    "overwrite",
+                    "A conflict to plan with Overwrite (`type:id`); repeatable. Every other conflict is skipped, keeping the Live edit",
+                ),
+        )
+        .tool(
+            Method::POST,
+            "/stage-publishes/{id}/undo",
+            ToolBinding {
+                path: &[("id", "publish")],
+                ..ToolBinding::new("undo_stage_publish")
+            },
+            doc("Undo a publish exactly as reviewed (`publish stages`; `X-CSRF-Token`). Body: `{fingerprint, overwrite: [..]}`, or `{review: true}` to prepare the undo and answer its review without publishing. 409 with the fresh review under `detail` when Live changed since. The undo is itself a publish, recorded and undoable"),
         )
 }
