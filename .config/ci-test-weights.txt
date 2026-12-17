@@ -263,6 +263,7 @@ trovato-kernel::media_alt_text_test 4.4
 trovato-kernel::media_listing_access_test 5.7
 trovato-kernel::mcp_http_test 20.7
 trovato-kernel::menu_admin_test 5.0
+trovato-kernel::menu_route_pattern_test 3.8
 trovato-kernel::menu_tree_test 8.9
 trovato-kernel::metrics_access_test 4.5
 trovato-kernel::nav_landmarks_test 4.7
