@@ -68,8 +68,10 @@
                     return;
                 }
                 var next = new DOMParser().parseFromString(html, "text/html");
+                // Read before the update, which moves the comparison out of next.
+                var said = sentences(next);
                 update(next);
-                speak(sentences(next));
+                speak(said);
             });
     }
 

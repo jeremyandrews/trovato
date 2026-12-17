@@ -103,6 +103,10 @@ export async function keepsTextSpacing(page) {
 
 function spacingFaults() {
   const { tiny, name } = window.a11y;
+  // A sticky box covers whatever scrolls under it, so what it overlaps
+  // follows the scroll position, not the text: it is measured in the flow.
+  const stuck = [...document.body.querySelectorAll('*')].filter((el) => getComputedStyle(el).position === 'sticky');
+  stuck.forEach((el) => el.style.setProperty('position', 'static', 'important'));
   const shown = new Set(
     [...document.body.querySelectorAll('*')].filter(
       (el) => el.checkVisibility() && !tiny(el.getBoundingClientRect()),
@@ -136,6 +140,7 @@ function spacingFaults() {
       }
     });
   }
+  stuck.forEach((el) => el.style.removeProperty('position'));
   return { clipped, overlaps };
 }
 
