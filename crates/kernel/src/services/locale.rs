@@ -21,8 +21,9 @@ pub struct LocaleService {
     cache: DashMap<String, String>,
     /// The languages loaded into the cache, which [`Self::reload`] reads again.
     languages: Arc<parking_lot::RwLock<BTreeSet<String>>>,
-    /// Serializes imports with reloads, so a reload that read the rows just
-    /// before an import cannot put the old strings back over the new ones.
+    /// Serializes imports, reloads and loads, so a reload that read the rows
+    /// just before an import cannot put the old strings back over the new
+    /// ones, and a reload cannot drop the rows a load is putting in.
     writes: Arc<tokio::sync::Mutex<()>>,
     /// Counts translation lookups: a hit when either key finds a translation,
     /// or when the language is loaded and holds none.
@@ -58,6 +59,16 @@ impl LocaleService {
 
     /// Load all translations for a language into the cache.
     pub async fn load_language(&self, language: &str) -> Result<usize> {
+        let _write = self.writes.lock().await;
+        self.load_holding_writes(language).await
+    }
+
+    /// [`Self::load_language`], with `writes` already held. Without it a
+    /// reload between the fetch and the inserts would drop the rows just put
+    /// in (its snapshot of the languages does not name this one yet), and an
+    /// import there could be overwritten by the older rows; either way the
+    /// language would then count as loaded without its strings.
+    async fn load_holding_writes(&self, language: &str) -> Result<usize> {
         // The language counts as loaded only once every row is in the cache:
         // from then on a string it lacks is a known absence, not a gap.
         let rows = self.fetch(language).await?;
@@ -109,7 +120,12 @@ impl LocaleService {
         if self.languages.read().contains(language) {
             return;
         }
-        if let Err(e) = self.load_language(language).await {
+        let _write = self.writes.lock().await;
+        // Another request may have loaded it while this one waited.
+        if self.languages.read().contains(language) {
+            return;
+        }
+        if let Err(e) = self.load_holding_writes(language).await {
             tracing::warn!(error = %e, language, "failed to load locale translations");
         }
     }
@@ -335,6 +351,29 @@ mod tests {
             .insert(cache_key("fr", "", "Search"), "Chercher".to_string());
         assert_eq!(service.translate("Search", "", "fr"), "Chercher");
         assert_eq!(locale_counts(&metrics), (1, 1));
+    }
+
+    /// A load waits for a reload or an import in progress, so neither can
+    /// interleave with its fetch and inserts: here the load would otherwise
+    /// fail against the dead pool within its 500 ms acquire timeout.
+    #[tokio::test]
+    async fn a_load_waits_for_a_reload_or_an_import_in_progress() {
+        let (service, _metrics) = service();
+        let reload = service.writes.lock().await;
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            service.load_language("en"),
+        )
+        .await;
+        assert!(waited.is_err(), "the load went ahead: {waited:?}");
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            service.ensure_loaded("en"),
+        )
+        .await;
+        assert!(waited.is_err(), "ensure_loaded went ahead");
+        drop(reload);
+        assert!(service.load_language("en").await.is_err());
     }
 
     /// A load that fails leaves the language unloaded, so a string the cache
