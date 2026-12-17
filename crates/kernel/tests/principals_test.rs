@@ -656,8 +656,8 @@ fn a_service_account_takes_the_first_free_name() {
     });
 }
 
-/// The `system` role keeps its name and stays, on the network and on a site,
-/// and no person is ever given a site's.
+/// The network `system` role keeps its name and stays, a site's is never
+/// deleted through the site role service, and no person is ever given a site's.
 #[test]
 fn the_system_role_is_never_renamed_deleted_or_assigned_to_a_person() {
     run_test(async {
@@ -697,28 +697,6 @@ fn the_system_role_is_never_renamed_deleted_or_assigned_to_a_person() {
                 .await
                 .is_err()
         );
-        let mut tx = app.db.begin().await.unwrap();
-        assert!(
-            sqlx::query("DELETE FROM roles WHERE tenant_id = $1 AND local_name = 'system'")
-                .bind(tenant)
-                .execute(&mut *tx)
-                .await
-                .is_err(),
-            "the database keeps a site's system role while the site exists"
-        );
-        drop(tx);
-        let mut tx = app.db.begin().await.unwrap();
-        assert!(
-            sqlx::query(
-                "UPDATE roles SET local_name = 'renamed' WHERE tenant_id = $1 AND local_name = 'system'"
-            )
-            .bind(tenant)
-            .execute(&mut *tx)
-            .await
-            .is_err(),
-            "renaming a site's system role"
-        );
-        drop(tx);
         let name = common::username("bg95member");
         app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
             .await;

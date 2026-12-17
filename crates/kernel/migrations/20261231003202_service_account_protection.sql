@@ -1,8 +1,8 @@
 -- BG95: the `system` and `deleted user` accounts are protected where every
 -- path goes through: refuse to unblock them, to give them a password, to clear
 -- their service marker, to take the `system` role from the `system` account,
--- and to rename or delete a `system` role (the network's, or a site's while its
--- site exists). (Deleting an account is refused by `User::delete_row`.) The
+-- and to rename or delete the network `system` role.
+-- (Deleting an account is refused by `User::delete_row`.) The
 -- `system` role's grants stay editable like any role's.
 --
 -- Expand only: the previous release never writes these rows' status, password
@@ -50,9 +50,10 @@ CREATE OR REPLACE TRIGGER user_roles_protect_system_role
     BEFORE DELETE ON user_roles
     FOR EACH ROW EXECUTE FUNCTION protect_system_role_assignment();
 
--- A `system` role keeps its name and stays: background work finds it by name,
--- and the assignment guard above asks for it by name. A site's goes with its
--- site (the site row is gone by the time the cascade reaches the role).
+-- The network `system` role keeps its name and stays: background work finds
+-- it by name, and the assignment guard above asks for it by name. (A site's
+-- `system` role is kept by the site role service, which refuses to delete it
+-- or give it to a person; it goes with its site.)
 -- Configuration import moving the role to the id its file names (its grants
 -- and members go along) says so for its own transaction with
 -- `trovato.role_rekey`.
@@ -65,16 +66,12 @@ BEGIN
         END IF;
         RETURN NEW;
     END IF;
-    IF (OLD.tenant_id IS NULL AND OLD.name = 'system')
-       OR (OLD.tenant_id IS NOT NULL AND OLD.local_name = 'system'
-           AND EXISTS (SELECT 1 FROM tenant t WHERE t.id = OLD.tenant_id)) THEN
+    IF OLD.tenant_id IS NULL AND OLD.name = 'system' THEN
         IF TG_OP = 'DELETE' THEN
             RAISE EXCEPTION 'cannot delete the system role: background work acts with it'
                 USING ERRCODE = 'check_violation';
         END IF;
-        IF NEW.name IS DISTINCT FROM OLD.name
-           OR NEW.local_name IS DISTINCT FROM OLD.local_name
-           OR NEW.tenant_id IS DISTINCT FROM OLD.tenant_id THEN
+        IF NEW.name IS DISTINCT FROM OLD.name OR NEW.tenant_id IS DISTINCT FROM OLD.tenant_id THEN
             RAISE EXCEPTION 'cannot rename the system role: background work finds it by name'
                 USING ERRCODE = 'check_violation';
         END IF;

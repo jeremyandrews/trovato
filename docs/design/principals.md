@@ -96,9 +96,10 @@ the `system` account.
   own `system` account acts under the site role `system`, seeded from the
   network role's grants a site role may hold. A `create <type> content` grant
   for every network content type is kept up to date by triggers on `item_type`
-  (granted when a type is made, taken when it is deleted). A `system` role,
-  the network's or a site's, cannot be renamed or deleted, and a site's is
-  never assigned to a person.
+  (granted when a type is made, taken when it is deleted). The network
+  `system` role cannot be renamed or deleted (configuration import may move it
+  to the id its file names); a site's cannot be deleted from the site's roles
+  and is never assigned to a person.
 - **`deleted user`** owns the content kept from a deleted account: items,
   revisions, comments and files. It replaces "assign to anonymous".
 

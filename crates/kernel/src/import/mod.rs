@@ -633,21 +633,41 @@ pub(crate) fn require_order(created: i64, changed: i64) -> Result<()> {
     Ok(())
 }
 
-/// The author or owner `id` a record names, with the nil id read as the site's
-/// `deleted user` account, as the upgrade migration reads it: an export from
-/// an install before accounts were explicit wrote it for content whose author
-/// was gone (or that configuration import wrote). No row is written with it.
+/// The author or owner `id` a record names, as an account of this site.
+///
+/// The nil id is read as the site's `deleted user` account, as the upgrade
+/// migration reads it: an export from an install before accounts were explicit
+/// wrote it for content whose author was gone (or that configuration import
+/// wrote). Another site's service account is this site's account of the same
+/// kind: service accounts are per site and are not exported, so content moved
+/// between sites keeps what it was (kept, or written by background work). No
+/// row is written with the nil id.
 pub(crate) async fn author_of(run: &mut Run<'_>, id: Uuid) -> Result<Uuid> {
-    if !id.is_nil() {
-        return Ok(id);
+    use crate::models::user::{ServiceKind, User};
+    let kind = if id.is_nil() {
+        Some(ServiceKind::Deleted)
+    } else {
+        let other: Option<String> = sqlx::query_scalar(
+            "SELECT service_kind FROM users WHERE id = $1 AND tenant_id <> $2 \
+             AND service_kind IN ('system', 'deleted')",
+        )
+        .bind(id)
+        .bind(run.tenant)
+        .fetch_optional(&mut *run.tx)
+        .await
+        .context("failed to look up an author")?;
+        match other.as_deref() {
+            Some("system") => Some(ServiceKind::System),
+            Some(_) => Some(ServiceKind::Deleted),
+            None => None,
+        }
+    };
+    match kind {
+        Some(kind) => User::service_account_id(&mut run.tx, run.tenant, kind).await,
+        None => Ok(id),
     }
-    crate::models::user::User::service_account_id(
-        &mut run.tx,
-        run.tenant,
-        crate::models::user::ServiceKind::Deleted,
-    )
-    .await
 }
+
 /// Refuse a user id that is neither stored nor on an earlier line.
 pub(crate) async fn require_user(run: &mut Run<'_>, id: Uuid, what: &str) -> Result<()> {
     // The nil id names no account: an item, revision or file record's is read

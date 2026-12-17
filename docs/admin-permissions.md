@@ -511,8 +511,9 @@ Both accounts are protected in the user model, which every path goes through
 - Neither can be unblocked, given a password, or have its service account
   marker cleared.
 - The `system` role cannot be removed from the `system` account, renamed or
-  deleted. A site's `system` role (`trovato site role ... system`) is edited
-  like the site's other roles but is never assigned to a person.
+  deleted. A site's `system` role is edited like the site's other roles
+  (`trovato site role`), but it cannot be deleted and is never assigned to a
+  person.
 
 The people list shows no delete or block control for them, and an edit attempt
 shows the refusal. The `system` role's grants stay editable like any role's.
