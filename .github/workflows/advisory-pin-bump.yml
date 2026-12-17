@@ -244,7 +244,11 @@ jobs:
           if [ "$STATUS" = 0 ]; then
             # No --delete-branch: the one branch is rebuilt and force-pushed
             # every day, so a merged one left behind costs nothing.
-            gh pr merge "$number" --auto --squash
+            # GitHub refuses to enable auto merge on a pull request that is
+            # already mergeable (its checks green, nothing was pushed today), so
+            # that one is merged now. Branch protection still decides: the app
+            # cannot bypass it, and a direct merge with checks not green fails.
+            gh pr merge "$number" --auto --squash || gh pr merge "$number" --squash
             echo "Auto merge (squash) enabled on #$number."
           fi
 
