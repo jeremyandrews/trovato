@@ -50,7 +50,7 @@ async fn get(app: &TestApp, cookies: &str, path: &str) -> (StatusCode, String) {
         )
         .await;
     let status = response.status();
-    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+    let bytes = to_bytes(response.into_body(), common::GRID_BODY_CAP)
         .await
         .expect("read body");
     (status, String::from_utf8_lossy(&bytes).into_owned())

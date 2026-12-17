@@ -87,7 +87,7 @@ pub async fn shared_app() -> &'static TestApp {
         // separate OS thread (avoiding nested block_on).
         let handle = SHARED_RT.handle().clone();
         std::thread::spawn(move || {
-            handle.block_on(TestApp::build(|_| {}, false, false, shared_pool_size()))
+            handle.block_on(TestApp::build(|_| {}, false, false, SHARED_POOL_SIZE))
         })
         .join()
         .expect("TestApp init thread panicked")
@@ -349,32 +349,26 @@ async fn seed_test_languages(database_url: &str) {
     pool.close().await;
 }
 
+/// The most a test reads of `/admin/people/permissions`. The grid has a box for
+/// every permission of every role in the network, and every content type any
+/// target left behind adds its own permissions, so on a database that has run
+/// other targets the page is megabytes: a cap sized for the page of a fresh
+/// database (4 MiB) made the reader fail on what earlier runs left, and not on
+/// anything it asserts.
+pub const GRID_BODY_CAP: usize = 64 * 1024 * 1024;
+
 /// Pool size for a `TestApp` built directly by a test file (`TestApp::new`,
 /// `with_config`, `for_site`, `with_rate_limits`) rather than through
 /// [`shared_app`]. Several of these may initialize at once (one per libtest
 /// thread); at 25 connections each, four concurrent apps ask Postgres for its
 /// whole default `max_connections` and the rest time out on acquire. An
 /// explicit `DATABASE_MAX_CONNECTIONS` always wins over this default.
-const DIRECT_POOL_SIZE: u32 = 3;
+const DIRECT_POOL_SIZE: u32 = 5;
 
 /// Pool size for the one app [`shared_app`] builds and every other test in the
-/// binary reuses: twice the tests libtest runs at once (its thread count), at
-/// most 25 and at least 8 (`RUST_TEST_THREADS`, else the cores). The pool is opened whole at start, and the gate runs
-/// two copies of a target at once on one server whose `max_connections` is
-/// 100, so a pool of 25 per copy, with the apps and locks the tests add, ran
-/// the server out of connections.
-fn shared_pool_size() -> u32 {
-    let threads = std::env::var("RUST_TEST_THREADS")
-        .ok()
-        .and_then(|n| n.parse::<usize>().ok())
-        .or_else(|| {
-            std::thread::available_parallelism()
-                .ok()
-                .map(std::num::NonZero::get)
-        })
-        .unwrap_or(8);
-    u32::try_from(threads * 2).map_or(25, |n| n.clamp(8, 25))
-}
+/// binary reuses; it serves many tests at once ("tests run 100 tests
+/// concurrently"), so it keeps the larger pool.
+const SHARED_POOL_SIZE: u32 = 25;
 
 impl TestApp {
     /// Create a new test application with full kernel initialization.

@@ -325,7 +325,7 @@ fn the_unused_form_macros_are_gone() {
 // --- Through the app -------------------------------------------------------
 
 async fn body(response: axum::response::Response) -> String {
-    let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+    let bytes = axum::body::to_bytes(response.into_body(), common::GRID_BODY_CAP)
         .await
         .unwrap();
     String::from_utf8_lossy(&bytes).into_owned()

@@ -222,7 +222,7 @@ async fn ensure_types(app: &TestApp) {
 }
 
 async fn body_string(response: axum::response::Response) -> String {
-    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+    let bytes = axum::body::to_bytes(response.into_body(), common::GRID_BODY_CAP)
         .await
         .expect("read body");
     String::from_utf8_lossy(&bytes).to_string()
