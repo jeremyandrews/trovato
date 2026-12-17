@@ -21,7 +21,7 @@ use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
 /// The version of the migration under test.
-const MINE: i64 = 20261231003201;
+const MINE: i64 = 20261231003400;
 const SITE: &str = "11111111-0000-7000-8000-0000000000b1";
 const ACCOUNT: &str = "0193a5a0-0001-7000-8000-000000000001";
 
@@ -126,7 +126,8 @@ async fn run(database: &str) {
          ('22222222-0000-0000-0000-000000000006', 'authenticated-user', now()), \
          ('22222222-0000-0000-0000-000000000007', 'authenticated  user', now()), \
          ('22222222-0000-0000-0000-000000000008', 'authenticated.user', now()), \
-         ('22222222-0000-0000-0000-000000000009', 'anonymous', now())"
+         ('22222222-0000-0000-0000-000000000009', 'anonymous', now()), \
+         ('22222222-0000-0000-0000-00000000000a', 'System', now() - interval '3 day')"
             .to_string(),
         "INSERT INTO role_permissions (role_id, permission) VALUES \
          ('22222222-0000-0000-0000-000000000001', 'edit any content'), \
@@ -258,7 +259,39 @@ async fn run(database: &str) {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(site, ["anonymous", "authenticated"]);
+    assert_eq!(site, ["anonymous", "authenticated", "system"]);
+
+    // The kernel's `system` role keeps the machine name background work finds
+    // it by, even beside an older role whose label slugs the same, and keeps
+    // the guards it had: no rename, no delete.
+    assert_eq!(machine("system"), "system");
+    assert_eq!(machine("System"), "system_2");
+    assert!(
+        sqlx::query(
+            "UPDATE roles SET name = 'Background work' WHERE machine_name = 'system' \
+             AND tenant_id IS NULL"
+        )
+        .execute(&pool)
+        .await
+        .is_err(),
+        "the system role is not renamed"
+    );
+    let system_holder: Option<String> = sqlx::query_scalar(
+        "SELECT u.service_kind FROM user_roles ur JOIN users u ON u.id = ur.user_id \
+           JOIN roles r ON r.id = ur.role_id \
+          WHERE r.machine_name = 'system' AND r.tenant_id IS NULL",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(system_holder.as_deref(), Some("system"));
+    assert!(
+        sqlx::query("DELETE FROM roles WHERE machine_name = 'system' AND tenant_id IS NULL")
+            .execute(&pool)
+            .await
+            .is_err(),
+        "the system role cannot be deleted"
+    );
 
     let site_roles: serde_json::Value =
         sqlx::query_scalar("SELECT config -> 'roles' -> 0 -> 'site_roles' FROM group_type")

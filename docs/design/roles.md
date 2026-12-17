@@ -27,6 +27,12 @@ may change them. Kernel code refers to them only through the constants
 `ANONYMOUS_MACHINE_NAME` and `AUTHENTICATED_MACHINE_NAME` in
 `models::role::well_known`.
 
+The `system` role background work acts with (see `principals.md`) has the
+machine name `system`, on the network and on each site, through the constant
+`SYSTEM_MACHINE_NAME`. The database functions that seed it and grant it a
+new content type find it by machine name. The network `system` role keeps
+the guards it was given: it is neither deleted nor renamed.
+
 Kubernetes and most IAM systems reference a role by a stable key and show a
 display name beside it. This follows them.
 
@@ -90,11 +96,13 @@ rows with `tenant_id IS NULL`.
 
 ## Migration
 
-`20261231003201_incompatible_role_machine_names.sql` adds `machine_name`,
+`20261231003400_incompatible_role_machine_names.sql` adds `machine_name`,
 derives one for every role from its current label (lowercase, every run of
 other characters one underscore, a numeric suffix when two collide, the older
 role keeping the plain name), keeps the current name as the label, and
-rewrites every stored reference in the table above. It is named
+rewrites every stored reference in the table above. The `system` role the
+principals migration seeded gets the machine name `system` before any older
+role whose label slugs the same (that one gets `system_2`). It is named
 `_incompatible_` because the previous release reads labels in those places; see
 `UPGRADING.md`.
 
