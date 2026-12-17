@@ -92,6 +92,12 @@ trovato-kernel::admin_time_test 4.5
 trovato-kernel::admin_timers_test 4.8
 trovato-kernel::admin_translation_test 4.6
 trovato-kernel::admin_webhook_test 9.7
+# BG94: administrator_role_test is its two passes on CI run 49958747996,
+# shard 2 (6.4 s and 5.6 s, runner index 0.982). The migration test has no CI
+# timing yet: two passes of its local 4.6 s, since permission_route_walk_test
+# took about as long locally as one of its CI passes.
+trovato-kernel::administrator_role_migration_test 9.2
+trovato-kernel::administrator_role_test 12.2
 trovato-kernel::agent_guide_test 0.9
 trovato-kernel::ai_assistant_test 17.3
 trovato-kernel::ai_background_principal_test 0.6
