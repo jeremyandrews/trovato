@@ -1117,6 +1117,25 @@ pub const LINKS: &[Link] = &[
             "How each plugin is offered to sites, and the sites it runs on.",
         )
     },
+    Link {
+        at: At::Network,
+        synonyms: &[
+            "limits",
+            "rate limits",
+            "budgets",
+            "cache share",
+            "noisy neighbours",
+            "429",
+        ],
+        icon: Some("gauge"),
+        ..page(
+            Network,
+            "Site limits",
+            "/admin/network/limits",
+            Permission("administer site"),
+            "The sites that keep meeting their request, write or cache limits, and how to change them.",
+        )
+    },
 ];
 
 /// A state a landing tile or dashboard card shows in one sentence: what

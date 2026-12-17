@@ -241,8 +241,12 @@ pub enum RateLimitCaller<'a> {
 }
 
 /// A site's own request and write budgets, each a count a minute (BG66a),
-/// as the operator set them with `trovato site limits`. `None` is the install
-/// wide default, [`RateLimitConfig::site`] or [`RateLimitConfig::site_writes`].
+/// and its share of the redirect and alias caches, a percentage (BG66c), as
+/// the operator set them with `trovato site limits`. `None` is the install
+/// wide default: [`RateLimitConfig::site`], [`RateLimitConfig::site_writes`]
+/// or the install wide share
+/// ([`crate::cache::site_share::SHARE_CONFIG_KEY`]). The network's own
+/// tenant has only a share.
 ///
 /// Stored in the site's `tenant.data` under [`SiteRateLimits::DATA_KEY`] and
 /// loaded with the tenant directory
@@ -256,15 +260,19 @@ pub struct SiteRateLimits {
     /// Writes a minute; `None` for the install wide default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writes: Option<u32>,
+    /// The site's share of each of the redirect and alias caches, a
+    /// percentage from 1 to 100; `None` for the install wide share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_share: Option<u8>,
 }
 
 impl SiteRateLimits {
     /// The key of `tenant.data` the budgets are stored under.
     pub const DATA_KEY: &'static str = "rate_limit";
 
-    /// Whether both budgets are the install wide default.
+    /// Whether the budgets and the share are all the install wide default.
     pub fn is_default(&self) -> bool {
-        self.requests.is_none() && self.writes.is_none()
+        self.requests.is_none() && self.writes.is_none() && self.cache_share.is_none()
     }
 }
 
@@ -632,6 +640,45 @@ impl RateLimitConfig {
     }
 }
 
+/// What [`RateLimiter::check_outcome`] decided, and which bucket refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checked {
+    /// Admitted (or a counter could not be read, which admits).
+    Admitted,
+    /// The client's own bucket (per IP, or per credential presented) refused
+    /// it; `limit` is that bucket's count.
+    Client {
+        /// Seconds until the bucket's window ends.
+        retry_after: u64,
+        /// The count the client had.
+        limit: u32,
+    },
+    /// The site's request budget refused it.
+    Site {
+        /// Seconds until the budget's window ends.
+        retry_after: u64,
+    },
+    /// The site's write budget refused it.
+    SiteWrites {
+        /// Seconds until the budget's window ends.
+        retry_after: u64,
+    },
+}
+
+/// The site a limit event on this request counts for (BG66c): the request's
+/// tenant in `host` mode, a site's own or, on the network host, the
+/// network's. `None` in `default` and `header` mode, where a single site
+/// counts no event.
+pub fn limit_event_site(
+    resolution: crate::middleware::TenantResolution,
+    scope: Option<crate::tenant_scope::Scope>,
+) -> Option<uuid::Uuid> {
+    if resolution != crate::middleware::TenantResolution::Host {
+        return None;
+    }
+    scope.map(|scope| scope.tenant)
+}
+
 /// Rate limiter using Redis for distributed counting.
 #[derive(Clone)]
 pub struct RateLimiter {
@@ -761,10 +808,30 @@ impl RateLimiter {
         caller: RateLimitCaller<'_>,
         site: Option<SiteBudget>,
     ) -> Result<(), u64> {
-        let Some(site) = site else {
-            return self.check_as(category, identifier, caller).await;
-        };
+        match self.check_outcome(category, identifier, caller, site).await {
+            Checked::Admitted => Ok(()),
+            Checked::Client { retry_after, .. }
+            | Checked::Site { retry_after }
+            | Checked::SiteWrites { retry_after } => Err(retry_after),
+        }
+    }
+
+    /// [`RateLimiter::check_as_on_site`], saying which bucket refused: what
+    /// [`check_rate_limit`] counts a limit event by (BG66c).
+    pub async fn check_outcome(
+        &self,
+        category: &str,
+        identifier: &str,
+        caller: RateLimitCaller<'_>,
+        site: Option<SiteBudget>,
+    ) -> Checked {
         let limit = self.config.count_for(category, caller);
+        let Some(site) = site else {
+            return match self.check_at(category, identifier, limit).await {
+                Ok(()) => Checked::Admitted,
+                Err(retry_after) => Checked::Client { retry_after, limit },
+            };
+        };
         let (_, window) = self.get_limit(category);
         let (_, site_window) = self.config.site;
         let (_, writes_window) = self.config.site_writes;
@@ -791,23 +858,26 @@ impl RateLimiter {
         }
         .await;
         match refused {
-            Ok(0) => Ok(()),
-            Ok(1) => Err(window.as_secs()),
-            Ok(by) => {
-                debug!(
-                    site = %site.site,
-                    bucket = if by == 2 { "site" } else { "site_writes" },
-                    "site budget exceeded"
-                );
-                Err(if by == 2 {
-                    site_window.as_secs()
-                } else {
-                    writes_window.as_secs()
-                })
+            Ok(0) => Checked::Admitted,
+            Ok(1) => Checked::Client {
+                retry_after: window.as_secs(),
+                limit,
+            },
+            Ok(2) => {
+                debug!(site = %site.site, bucket = "site", "site budget exceeded");
+                Checked::Site {
+                    retry_after: site_window.as_secs(),
+                }
+            }
+            Ok(_) => {
+                debug!(site = %site.site, bucket = "site_writes", "site budget exceeded");
+                Checked::SiteWrites {
+                    retry_after: writes_window.as_secs(),
+                }
             }
             Err(e) => {
                 warn!(error = %e, "rate limit check failed, allowing request");
-                Ok(())
+                Checked::Admitted
             }
         }
     }
@@ -1185,7 +1255,7 @@ pub async fn check_rate_limit(
     let checked = if credentialed {
         state
             .rate_limiter()
-            .check_as_on_site(
+            .check_outcome(
                 category,
                 &format!("credential:{client_id}"),
                 RateLimitCaller::PresentsCredential,
@@ -1195,15 +1265,42 @@ pub async fn check_rate_limit(
     } else {
         state
             .rate_limiter()
-            .check_as_on_site(category, &client_id, RateLimitCaller::Anonymous, site)
+            .check_outcome(category, &client_id, RateLimitCaller::Anonymous, site)
             .await
     };
 
-    match checked {
-        Ok(()) => next.run(request).await,
-        Err(retry_after) => {
-            crate::routes::api_search::rate_limited_response(request, retry_after).await
+    let retry_after = match checked {
+        Checked::Admitted => return next.run(request).await,
+        Checked::Client { retry_after, .. }
+        | Checked::Site { retry_after }
+        | Checked::SiteWrites { retry_after } => retry_after,
+    };
+    count_limit_event(&state, checked, site);
+    crate::routes::api_search::rate_limited_response(request, retry_after).await
+}
+
+/// Count a refusal as a limit event of the request's site (BG66c): one
+/// atomic add, nothing on a single site. A site budget's refusal counts for
+/// its site; the client's bucket's for the site whose host it was on, the
+/// network's own on the network host.
+fn count_limit_event(state: &AppState, checked: Checked, site: Option<SiteBudget>) {
+    use crate::services::limit_events::{LimitKind, installed};
+    match (checked, site) {
+        (Checked::Site { .. }, Some(budget)) => {
+            installed().record(budget.site, LimitKind::Requests, u64::from(budget.requests));
         }
+        (Checked::SiteWrites { .. }, Some(budget)) => {
+            installed().record(budget.site, LimitKind::Writes, u64::from(budget.writes));
+        }
+        (Checked::Client { limit, .. }, _) => {
+            if let Some(on) = limit_event_site(
+                state.runtime().tenant_resolution,
+                crate::tenant_scope::current(),
+            ) {
+                installed().record(on, LimitKind::Ip, u64::from(limit));
+            }
+        }
+        _ => {}
     }
 }
 

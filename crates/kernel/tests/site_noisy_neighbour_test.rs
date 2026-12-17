@@ -33,7 +33,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, defer_cleanup, run_test};
 use serde_json::json;
-use trovato_kernel::cache::site_share::{SITE_SHARE_DIVISOR, SiteShareCache};
+use trovato_kernel::cache::site_share::{DEFAULT_SHARE_PERCENT, SiteShareCache, share_of};
 use trovato_kernel::gather::GatherQuery;
 use trovato_kernel::middleware::{SiteRateLimits, TenantResolution};
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
@@ -259,6 +259,7 @@ fn a_site_over_its_request_budget_is_refused_and_another_site_is_served() {
         let limits = SiteRateLimits {
             requests: Some(5),
             writes: None,
+            cache_share: None,
         };
         trovato_kernel::services::site_roles::set_rate_limits(&app.db, &name_a, limits)
             .await
@@ -315,6 +316,7 @@ fn a_site_over_its_write_budget_is_refused_writes_and_another_site_is_not() {
         let limits = SiteRateLimits {
             requests: None,
             writes: Some(2),
+            cache_share: None,
         };
         trovato_kernel::services::site_roles::set_rate_limits(&app.db, &name_a, limits)
             .await
@@ -445,6 +447,7 @@ fn the_operator_sets_a_site_budget_from_the_cli() {
         let limits = SiteRateLimits {
             requests: Some(3),
             writes: Some(2),
+            cache_share: None,
         };
         let took = wait_for_limits(app, a, limits).await;
         assert!(took < Duration::from_secs(10), "took {took:?}");
@@ -502,10 +505,12 @@ fn concurrent_changes_to_different_budgets_both_hold() {
             let requests = SiteRateLimits {
                 requests: Some(1_000 + round),
                 writes: None,
+                cache_share: None,
             };
             let writes = SiteRateLimits {
                 requests: None,
                 writes: Some(100 + round),
+                cache_share: None,
             };
             let (a, b) = tokio::join!(
                 trovato_kernel::services::site_roles::update_rate_limits(&app.db, &name, requests),
@@ -521,6 +526,7 @@ fn concurrent_changes_to_different_budgets_both_hold() {
                 SiteRateLimits {
                     requests: Some(1_000 + round),
                     writes: Some(100 + round),
+                    cache_share: None,
                 },
                 "round {round}: both changes hold"
             );
@@ -650,7 +656,11 @@ fn a_flood_of_distinct_paths_leaves_another_sites_alias_entries() {
             "site B caches new paths beside site A's flood"
         );
         assert!(
-            cache.held(a) <= trovato_kernel::middleware::EXACT_ALIAS_CAPACITY / SITE_SHARE_DIVISOR,
+            cache.held(a)
+                <= share_of(
+                    trovato_kernel::middleware::EXACT_ALIAS_CAPACITY,
+                    DEFAULT_SHARE_PERCENT
+                ),
             "site A holds at most its share: {}",
             cache.held(a)
         );

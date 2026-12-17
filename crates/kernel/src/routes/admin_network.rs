@@ -1,5 +1,6 @@
 //! The network administrator's site screens (hosted tenancy part 11, BG4j):
-//! `/admin/network/sites` and `/admin/network/plugins`.
+//! `/admin/network/sites`, `/admin/network/plugins` and, since BG66c, the
+//! limit report at `/admin/network/limits`.
 //!
 //! On a `host` mode network's own host, a network administrator (`administer
 //! site`) lists the sites and creates one, and on a site's page adds, removes
@@ -51,6 +52,8 @@ pub const PERMISSION: &str = "administer site";
 const SITES: &str = "/admin/network/sites";
 /// The plugin policies.
 const PLUGINS: &str = "/admin/network/plugins";
+/// The limit report (BG66c).
+const LIMITS: &str = "/admin/network/limits";
 
 const CREATE_FORM_ID: &str = "network_site_create_form";
 const DOMAIN_FORM_ID: &str = "network_site_domain_form";
@@ -101,6 +104,42 @@ pub fn router() -> Router<AppState> {
             "/admin/network/plugins",
             get(list_plugins).post(save_policies),
         )
+        .route(LIMITS, get(limit_report))
+}
+
+/// GET /admin/network/limits: the sites that met a limit in the last seven
+/// days (BG66c, [`crate::services::limit_report`]). Read only: the counts
+/// from Redis in one pipeline, the names and limits from memory, and this
+/// server's cache fill.
+async fn limit_report(State(state): State<AppState>, session: Session) -> Response {
+    use crate::services::limit_report;
+    let user = match network_admin(&state, &session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let policy = crate::cache::site_share::installed().policy();
+    let redirects = state.redirect_cache().map(AsRef::as_ref);
+    let fill = |site| limit_report::fill_here(redirects, site, &policy);
+    let inputs = limit_report::Inputs {
+        directory: state.tenant_domains(),
+        config: state.rate_limiter().config(),
+        policy: &policy,
+        fill: Some(&fill),
+    };
+    let rows =
+        match limit_report::build(state.redis(), &inputs, chrono::Utc::now().timestamp()).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to read the limit events");
+                return render_server_error("The limit events could not be read.");
+            }
+        };
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+    let mut context = tera::Context::new();
+    context.insert("rows", &rows);
+    context.insert("always_hours", &limit_report::ALWAYS_HOURS);
+    context.insert("path", LIMITS);
+    render_admin_template(&state, &viewer, "admin/network-limits.html", context).await
 }
 
 /// Whether the current request is on the network's own host in `host`
