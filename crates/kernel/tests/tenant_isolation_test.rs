@@ -10601,6 +10601,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/network/sites/{site}"),
     ("GET", "/admin/network/overview"),
     ("GET", "/admin/network/plugins"),
+    ("GET", "/admin/network/limits"),
     ("POST", "/admin/network/sites/{site}/domains"),
     ("POST", "/admin/network/sites/{site}/domains/primary"),
     ("POST", "/admin/network/sites/{site}/domains/remove"),

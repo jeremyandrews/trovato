@@ -487,3 +487,60 @@ site's own types get them for the site's roles. The grid shows a name under
 provider and description; the set is the union. A type named `any`, `own` or
 `content` does not derive `{op} any content` or `{op} own content`, because
 those names are the site wide grants.
+
+## The `system` and `deleted user` accounts
+
+Two accounts exist on every install, and on every site, that nobody signs in as.
+The people list marks them as service accounts and they cannot be deleted.
+
+- **`system`** is who cron, the queue worker, plugin background calls and the
+  command line act as. It holds the `system` role and nothing else: being
+  background grants no access. To change what background work may do, edit the
+  `system` role at `/admin/people/permissions` like any other role. A job that
+  starts failing with "access denied" after you removed a grant needs that grant
+  back. `trovato <command> --as <user>` runs a command as a named person with
+  exactly their access instead.
+- **`deleted user`** owns the content kept from deleted accounts (items,
+  revisions, comments, files), so deleting an account never takes the writing
+  with it and never assigns it to the anonymous visitor.
+
+Both accounts are protected in the user model, which every path goes through
+(the admin screens, the command line and the API), so none can get around it:
+
+- Neither can be deleted or cancelled.
+- Neither can be unblocked, given a password, or have its service account
+  marker cleared.
+- The `system` role cannot be removed from the `system` account, renamed or
+  deleted. A site's `system` role is edited like the site's other roles
+  (`trovato site role`), but it cannot be deleted and is never assigned to a
+  person.
+
+The people list shows no delete or block control for them, and an edit attempt
+shows the refusal. The `system` role's grants stay editable like any role's.
+
+Background work is held to everything a person is: item access, group rules
+(the role holds `bypass group access` by default), the field rules a field
+access plugin applies (grant the plugin's field permission to the `system` role
+for a job that reads or writes such a field), file access for document
+conversion, and retention (an expired item or revision on a site is deleted
+only when that site's `system` role holds `delete any content` or
+`delete revisions`). A grant change reaches running background work at once:
+the permission cache and the cached `system` principal are cleared together.
+
+### Upgrading
+
+The upgrade creates both accounts per site and moves every row that
+was authored by the old nil id: items with no revision (written by configuration
+import) to `system`, everything else to `deleted user`. The `system` role starts
+with exactly what background work needed before, so cron, the queue and plugin
+jobs keep working. If you restricted access in a way that relied on background
+work being unrestricted, grant it to the `system` role explicitly. In
+particular, a field access plugin's governed fields are now decided for
+background work too: grant the plugin's permissions to the `system` role if a
+scheduled job writes them.
+
+The upgrade stops, and changes nothing, if a person holds a role named
+`system` on the network or on a site: that role would otherwise gain what
+background work needs. Rename the role (or take it from those people) and run
+it again. If a person already has the name `system` or `deleted user`, the
+account is named `system (service)` (or `(service 2)`, and so on) instead.

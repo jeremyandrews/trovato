@@ -25,7 +25,7 @@ use sqlx::PgPool;
 use tracing::{info, warn};
 
 use crate::state::AppState;
-use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher, UserContext};
+use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher};
 
 /// How often the pending set is drained and dispatched.
 pub const DRAIN_INTERVAL: Duration = Duration::from_secs(1);
@@ -220,7 +220,10 @@ async fn drain_to_the_end(
 
     let services = RequestServices::for_background(db.clone(), None, None, reqwest::Client::new())
         .with_plugin_runtime(dispatcher.runtime().clone());
-    let request_state = RequestState::new(UserContext::background(), services);
+    let request_state = RequestState::new(
+        crate::services::system_account::context_or_unloaded(db).await,
+        services,
+    );
 
     let mut sent = Pending::default();
     let mut failed = false;

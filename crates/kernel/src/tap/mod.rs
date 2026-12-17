@@ -10,4 +10,6 @@ mod request_state;
 pub use dispatcher::{DispatchOutcome, HandlerOutcome, TapDispatcher, TapResult};
 pub(crate) use dispatcher::{ExportCallError, instantiate_and_call_export};
 pub use registry::{TapHandler, TapRegistry};
-pub use request_state::{RequestServices, RequestState, UserContext, new_field_access_cache};
+pub use request_state::{
+    Actor, RequestServices, RequestState, UserContext, new_field_access_cache,
+};

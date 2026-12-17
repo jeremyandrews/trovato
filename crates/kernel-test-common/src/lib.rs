@@ -1979,3 +1979,24 @@ pub async fn boot_with_plugins_enabled(
         .expect("release the boot lock");
     app
 }
+
+/// The principal of background work as a running site loads it: the `system`
+/// account holding the `system` role's grants.
+pub async fn system_context(pool: &PgPool) -> trovato_kernel::tap::UserContext {
+    trovato_kernel::services::system_account::context(pool)
+        .await
+        .expect("load the system account")
+}
+
+/// The network's `deleted user` account: the author of content kept from a
+/// deleted account.
+pub async fn deleted_user_id(pool: &PgPool) -> Uuid {
+    let mut conn = pool.acquire().await.expect("a connection");
+    trovato_kernel::models::user::User::service_account_id(
+        &mut conn,
+        trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+        trovato_kernel::models::user::ServiceKind::Deleted,
+    )
+    .await
+    .expect("the deleted user account")
+}

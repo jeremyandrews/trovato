@@ -16,8 +16,8 @@ const CACHE_TTL_SECS: i64 = 60;
 /// This is an approximate limit — under concurrent load, the cache may
 /// temporarily exceed this by a small amount due to DashMap's sharded len().
 ///
-/// Each site of a `host` install holds at most a share of it
-/// ([`crate::cache::site_share`], BG66a); a single site and the network host
+/// Each site of a `host` install, the network host included, holds at most a
+/// share of it ([`crate::cache::site_share`], BG66a, BG66c); a single site
 /// may use all of it.
 pub const MAX_CACHE_ENTRIES: usize = 10_000;
 
@@ -34,10 +34,12 @@ struct CachedEntry {
 /// Key is `(tenant, source, language)`, the tenant being the request's site in
 /// `host` mode (`None` outside one, where lookups are not filtered): two sites
 /// may each own the same source, and a site never reads another's entry. The
-/// 10,000 entry cap is one cap for every site, of which each site holds at
-/// most its share (BG66a): one site requesting many distinct paths fills its
-/// own share and then caches nothing more until its entries expire, and every
-/// other site keeps caching.
+/// 10,000 entry cap is one cap for every site, of which each site (the
+/// network host's key included, BG66c) holds at most its share (BG66a): one
+/// site requesting many distinct paths fills its own share and then caches
+/// nothing more until its entries expire, and every other site keeps caching.
+/// The serving cache ([`Self::installed`]) counts each path it skips that way
+/// for the site's limit report.
 pub struct RedirectCache {
     entries: DashMap<(Option<Uuid>, String, String), CachedEntry>,
     /// Each site's count of entries, against its share.
@@ -54,13 +56,50 @@ impl Default for RedirectCache {
 }
 
 impl RedirectCache {
-    /// An empty cache.
+    /// An empty cache under share settings of its own at the default share,
+    /// counting no event: for a cache outside the serving path.
     pub fn new() -> Self {
+        Self::with_shares(crate::cache::site_share::SiteShares::new(
+            MAX_CACHE_ENTRIES as u64,
+        ))
+    }
+
+    /// An empty cache whose shares follow `settings`, counting no event.
+    pub fn with_settings(
+        settings: std::sync::Arc<crate::cache::site_share::ShareSettings>,
+    ) -> Self {
+        Self::with_shares(crate::cache::site_share::SiteShares::with_settings(
+            MAX_CACHE_ENTRIES as u64,
+            settings,
+        ))
+    }
+
+    /// The serving cache: the installed share settings
+    /// ([`crate::cache::site_share::installed`]), each path skipped at a
+    /// site's share counted in [`crate::services::limit_events`].
+    pub fn installed() -> Self {
+        Self::with_shares(crate::cache::site_share::SiteShares::installed(
+            MAX_CACHE_ENTRIES as u64,
+            crate::services::limit_events::LimitKind::RedirectCache,
+        ))
+    }
+
+    fn with_shares(shares: crate::cache::site_share::SiteShares) -> Self {
         Self {
             entries: DashMap::new(),
-            shares: crate::cache::site_share::SiteShares::new(MAX_CACHE_ENTRIES as u64),
+            shares,
             last_sweep: std::sync::atomic::AtomicI64::new(0),
         }
+    }
+
+    /// How many entries `site` holds (0 for a key with no site).
+    pub fn held(&self, site: Option<Uuid>) -> u64 {
+        self.shares.held(site) as u64
+    }
+
+    /// The most entries `site` may hold now (the whole cap for `None`).
+    pub fn share_for(&self, site: Option<Uuid>) -> u64 {
+        self.shares.share_for(site)
     }
 
     /// Look up a redirect for a request: the exact path plus its normalized
@@ -158,8 +197,11 @@ impl RedirectCache {
         Ok(redirect)
     }
 
-    /// Store `redirect` at `key` when the key's site has room in its share
-    /// (a key already there, expired, keeps its place). A site at its share
+    /// Store `redirect` at `key` when the key's site has room in its share.
+    /// A key already there, expired, keeps its place, unless its site holds
+    /// more than its share (the share was lowered): then the expired entry
+    /// leaves instead, so a site over a lowered share comes down to it as
+    /// its entries expire, whichever paths it asks for. A site at its share
     /// first gets its expired entries swept, at most once a second; if it is
     /// still at its share, nothing is stored and its next request for the
     /// path asks the database again.
@@ -168,17 +210,31 @@ impl RedirectCache {
             redirect,
             expires_at: now + CACHE_TTL_SECS,
         };
+        let site = key.0;
         if let Some(mut held) = self.entries.get_mut(&key) {
-            *held = entry;
+            let Some(share) = self.shares.over_share(site) else {
+                *held = entry;
+                return;
+            };
+            drop(held);
+            if self
+                .entries
+                .remove_if(&key, |_, held| held.expires_at <= now)
+                .is_some()
+            {
+                self.shares.release(site);
+            }
+            self.shares.count_skip(site, share);
             return;
         }
-        let site = key.0;
-        if !self.shares.try_take(site) {
+        if let Err(share) = self.shares.take(site) {
             if !self.claim_sweep(now) {
+                self.shares.count_skip(site, share);
                 return;
             }
             self.evict_expired(now);
-            if !self.shares.try_take(site) {
+            if let Err(share) = self.shares.take(site) {
+                self.shares.count_skip(site, share);
                 return;
             }
         }
@@ -773,6 +829,33 @@ mod tests {
     /// The entries `site` holds in `cache`, counted from the map itself.
     fn stored_for(cache: &RedirectCache, site: Option<Uuid>) -> usize {
         cache.entries.iter().filter(|e| e.key().0 == site).count()
+    }
+
+    #[test]
+    fn a_site_over_a_lowered_share_comes_down_as_its_entries_expire() {
+        use crate::cache::site_share::{SharePolicy, ShareSettings, share_of};
+        use std::collections::HashMap;
+        let settings = std::sync::Arc::new(ShareSettings::default());
+        let cache = RedirectCache::with_settings(std::sync::Arc::clone(&settings));
+        let site = Uuid::now_v7();
+        let full = share_of(MAX_CACHE_ENTRIES as u64, 10) as usize;
+        settings.publish(SharePolicy::new(20, HashMap::from([(site, 10)])));
+        let now = 1_000_000;
+        for n in 0..full {
+            cache.store((Some(site), format!("/p{n}"), String::new()), None, now);
+        }
+        assert_eq!(cache.held(Some(site)), full as u64);
+
+        settings.publish(SharePolicy::new(20, HashMap::from([(site, 5)])));
+        let lowered = share_of(MAX_CACHE_ENTRIES as u64, 5);
+        // Every entry has expired and the site asks for each old path again,
+        // with the cache far from full: none is renewed past the new share.
+        let later = now + CACHE_TTL_SECS + 1;
+        for n in 0..full {
+            cache.store((Some(site), format!("/p{n}"), String::new()), None, later);
+        }
+        assert_eq!(cache.held(Some(site)), lowered);
+        assert_eq!(stored_for(&cache, Some(site)), lowered as usize);
     }
 
     #[test]

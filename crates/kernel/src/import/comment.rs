@@ -126,7 +126,11 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
             Some(_) => {}
         }
     }
-    require_user(run, r.author_id, "author_id").await?;
+    // An anonymous visitor's comment records the anonymous author marker, as
+    // the comment form does; every other author is an account of this site.
+    if !r.author_id.is_nil() {
+        require_user(run, r.author_id, "author_id").await?;
+    }
 
     if stored.is_some() {
         sqlx::query(

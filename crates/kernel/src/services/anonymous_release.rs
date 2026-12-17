@@ -232,6 +232,16 @@ pub(crate) async fn release(
     policies: &AnonymousReleasePolicies,
     apply: bool,
 ) -> anyhow::Result<ReleaseCounts> {
+    let tenant: uuid::Uuid = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id = $1")
+        .bind(user)
+        .fetch_one(&mut *conn)
+        .await?;
+    let deleted = crate::models::user::User::service_account_id(
+        conn,
+        tenant,
+        crate::models::user::ServiceKind::Deleted,
+    )
+    .await?;
     let types = TypeSettings::load(conn).await?;
     let providers = policies.snapshot();
     let mut counts = ReleaseCounts::default();
@@ -297,19 +307,19 @@ pub(crate) async fn release(
             continue;
         }
         if !released_items.is_empty() {
-            // The file stays, owned by nobody, when a released item shows it.
+            // The file stays, owned by the `deleted user`, when a released item shows it.
             sqlx::query(
                 "UPDATE file_managed SET owner_id = $2 WHERE owner_id = $1 AND id IN
                    (SELECT file_id FROM file_reference WHERE item_id = ANY($3))",
             )
             .bind(user)
-            .bind(crate::models::user::ANONYMOUS_USER_ID)
+            .bind(deleted)
             .bind(&released_items)
             .execute(&mut *conn)
             .await?;
             sqlx::query("UPDATE item SET author_id = $2 WHERE id = ANY($1)")
                 .bind(&released_items)
-                .bind(crate::models::user::ANONYMOUS_USER_ID)
+                .bind(deleted)
                 .execute(&mut *conn)
                 .await?;
         }
@@ -318,7 +328,7 @@ pub(crate) async fn release(
                 "UPDATE comment SET author_id = $2 WHERE author_id = $1 AND item_id = ANY($3)",
             )
             .bind(user)
-            .bind(crate::models::user::ANONYMOUS_USER_ID)
+            .bind(deleted)
             .bind(&released_comment_items)
             .execute(&mut *conn)
             .await?;

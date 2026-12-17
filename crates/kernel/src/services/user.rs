@@ -18,7 +18,6 @@ use uuid::Uuid;
 use crate::audit::{SecurityEvent, SecurityEventKind};
 use crate::cache::generation::{CacheKind, bump};
 use crate::metrics::{CacheName, Metrics};
-use crate::models::user::ANONYMOUS_USER_ID;
 use crate::models::{CreateUser, UpdateUser, User};
 use crate::routes::helpers::validate_username;
 use crate::services::audit::AuditTrail;
@@ -261,7 +260,12 @@ pub(crate) fn account_change_events(
 
 /// The actor a `UserContext` names, for an audit row: `None` for anonymous.
 fn actor_of(acting_user: &UserContext) -> Option<Uuid> {
-    acting_user.authenticated.then_some(acting_user.id)
+    // A person only: background work and the command line (the `system`
+    // account) are the operator, not a signed in user.
+    match acting_user.actor() {
+        crate::tap::Actor::User(id) => Some(id),
+        _ => None,
+    }
 }
 
 impl UserService {
@@ -391,10 +395,10 @@ impl UserService {
         unique.sort_unstable();
         unique.dedup();
 
-        let found: HashMap<Uuid, String> = match self.find_many(&unique).await {
+        let found: HashMap<Uuid, (String, bool)> = match self.find_many(&unique).await {
             Ok(users) => users
                 .into_iter()
-                .map(|(id, u)| (id, u.shown_name().to_string()))
+                .map(|(id, u)| (id, (u.shown_name().to_string(), u.is_service())))
                 .collect(),
             Err(e) => {
                 tracing::warn!(error = %e, "failed to load author names");
@@ -407,12 +411,12 @@ impl UserService {
             .into_iter()
             .map(|id| {
                 let view = match found.get(&id) {
-                    Some(name) if id != ANONYMOUS_USER_ID => AuthorView {
+                    Some((name, false)) => AuthorView {
                         name: name.clone(),
                         url: may_link.then(|| format!("/user/{id}")),
                     },
                     other => AuthorView {
-                        name: other.cloned().unwrap_or_else(|| {
+                        name: other.map(|(name, _)| name.clone()).unwrap_or_else(|| {
                             crate::models::user::ANONYMOUS_DISPLAY_NAME.to_string()
                         }),
                         url: None,
@@ -856,16 +860,18 @@ impl UserService {
         reassign: bool,
         release: bool,
     ) -> Result<bool> {
-        anyhow::ensure!(!id.is_nil(), "cannot delete anonymous user");
         let mut tx = self.inner.pool.begin().await?;
-        let exists: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+        // A service account (`system`, `deleted user`, the anonymous marker) is
+        // refused by what it is, read with the lock, never by its id.
+        let found: Option<Option<String>> =
+            sqlx::query_scalar("SELECT service_kind FROM users WHERE id=$1 FOR UPDATE")
                 .bind(id)
                 .fetch_optional(&mut *tx)
                 .await?;
-        if exists.is_none() {
+        let Some(service) = found else {
             return Ok(false);
-        }
+        };
+        anyhow::ensure!(service.is_none(), "cannot delete a service account");
         let requests = self
             .inner
             .dispatcher
@@ -1279,6 +1285,7 @@ mod tests {
             data_retention_days: None,
             credential_grant: None,
             underlying_admin: false,
+            service_kind: None,
             pass_changed: None,
             tenant_id: crate::models::tenant::DEFAULT_TENANT_ID,
         }

@@ -9,11 +9,10 @@
 //! `author.url`, only when the viewer may see that profile) in the context.
 //! The shipped item template reads it as `{% if author %}by {{ author.name }}{% endif %}`.
 //!
-//! A deleted account's content is reattributed to the kernel's anonymous
-//! sentinel (`ANONYMOUS_USER_ID`), which has always had its own row
-//! (`20260212000001_create_users.sql`) named `anonymous` — so this never
-//! produces an empty name or a 500, and the sentinel itself never gets a
-//! profile link, permission or not.
+//! A deleted account's content is reattributed to the `deleted user` service
+//! account, a real row named `deleted user`, so this never produces an empty
+//! name or a 500, and the account itself never gets a profile link,
+//! permission or not.
 //!
 //! Requires Postgres + Redis (the shared `TestApp`); runs in CI.
 
@@ -24,7 +23,6 @@ use axum::http::{Request, StatusCode};
 use common::{TestApp, defer_cleanup, run_test, shared_app, user_holding};
 use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::user::ANONYMOUS_USER_ID;
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -191,19 +189,23 @@ fn the_item_page_links_the_profile_when_the_viewer_may_see_it() {
 /// viewer who may otherwise see one, since there is no profile to send them
 /// to.
 #[test]
-fn a_deleted_authors_item_shows_the_anonymous_name_and_never_links() {
+fn a_deleted_authors_item_shows_the_deleted_user_name_and_never_links() {
     run_test(async {
         let app = shared_app().await;
-        let id = item_by(app, ANONYMOUS_USER_ID, "B166 deleted author").await;
+        let deleted = common::deleted_user_id(&app.db).await;
+        let id = item_by(app, deleted, "B166 deleted author").await;
 
         let (_, viewer_cookies) =
             user_holding(app, "b166candeleted", &["access user profiles"]).await;
         let (status, html) = get(app, &viewer_cookies, &format!("/item/{id}")).await;
         assert_eq!(status, StatusCode::OK, "{html}");
-        assert!(html.contains("item__author\">by anonymous<"), "got {html}");
         assert!(
-            !html.contains(&format!("href=\"/user/{ANONYMOUS_USER_ID}\"")),
-            "the sentinel account must never be linked: {html}"
+            html.contains("item__author\">by deleted user<"),
+            "got {html}"
+        );
+        assert!(
+            !html.contains(&format!("href=\"/user/{deleted}\"")),
+            "the deleted user account must never be linked: {html}"
         );
     });
 }

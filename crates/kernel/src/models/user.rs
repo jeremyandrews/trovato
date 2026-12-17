@@ -11,13 +11,36 @@ use uuid::Uuid;
 
 use super::legacy_password;
 
-/// Anonymous user UUID (nil UUID).
-pub const ANONYMOUS_USER_ID: Uuid = Uuid::nil();
+/// The name of the `system` service account, the principal of background work.
+pub const SYSTEM_ACCOUNT_NAME: &str = "system";
+
+/// The name of the `deleted user` service account, which keeps the content of
+/// an account that was deleted.
+pub const DELETED_ACCOUNT_NAME: &str = "deleted user";
+
+/// What a service account is for, as `users.service_kind` stores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceKind {
+    /// The `system` account: cron, the queue worker and plugin background calls
+    /// act as it, holding the `system` role's grants.
+    System,
+    /// The `deleted user` account: owns the content kept from deleted accounts.
+    Deleted,
+}
+
+impl ServiceKind {
+    /// The stored value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ServiceKind::System => "system",
+            ServiceKind::Deleted => "deleted",
+        }
+    }
+}
 
 /// Display name for authored content with no resolvable account: an id that
-/// matches no row at all (the anonymous sentinel itself has one — see
-/// `20260212000001_create_users.sql` — and resolves to its own `name` without
-/// reaching this constant). The one spelling every author-name call site
+/// matches no row at all (the `deleted user` account resolves to its own `name`
+/// without reaching this constant). The one spelling every author-name call site
 /// uses, so a theme never has to guess between this and a template's own
 /// `default()` fallback.
 pub const ANONYMOUS_DISPLAY_NAME: &str = "anonymous";
@@ -43,6 +66,12 @@ pub struct User {
     pub timezone: Option<String>,
     pub language: Option<String>,
     pub data: serde_json::Value,
+
+    /// `Some("system")` or `Some("deleted")` for a service account: one that no
+    /// one signs in as and that holds background work or kept content. `None`
+    /// for a person.
+    #[serde(default)]
+    pub service_kind: Option<String>,
 
     /// The tenant the account belongs to: a site, or the default tenant (the
     /// network itself). An account signs in on its own tenant's host only.
@@ -150,21 +179,57 @@ impl AccountBefore {
 
 impl User {
     /// Whether this account may be seen from the current request: it belongs to
-    /// the request's tenant, or is the anonymous account, which every tenant
-    /// has. Always true outside a `host` mode request. A session naming an
+    /// the request's tenant. Always true outside a `host` mode request. A session naming an
     /// account for which this is false is signed out on that host.
     pub fn in_scope(&self) -> bool {
-        self.id == ANONYMOUS_USER_ID || crate::tenant_scope::admits(self.tenant_id)
+        crate::tenant_scope::admits(self.tenant_id)
     }
 
-    /// Check if this is the anonymous user.
-    pub fn is_anonymous(&self) -> bool {
-        self.id == ANONYMOUS_USER_ID
+    /// Whether this is a service account: `system` or `deleted user`.
+    pub fn is_service(&self) -> bool {
+        self.service_kind.is_some()
     }
 
-    /// Check if this user is active.
+    /// Check if this user is active: unblocked, and a person. A service account
+    /// (`system`, `deleted user`) is never active, so no sign in path accepts it
+    /// even if an administrator unblocks it and sets a password.
     pub fn is_active(&self) -> bool {
-        self.status == 1
+        self.status == 1 && self.service_kind.is_none()
+    }
+
+    /// The id of `tenant`'s service account of `kind`, creating the pair of
+    /// service accounts through `seed_principals` when the tenant has none yet
+    /// (a database from before the migration ran for it).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the database cannot be read or the account cannot be made.
+    pub async fn service_account_id(
+        conn: &mut sqlx::PgConnection,
+        tenant: Uuid,
+        kind: ServiceKind,
+    ) -> Result<Uuid> {
+        let find = "SELECT id FROM users WHERE tenant_id = $1 AND service_kind = $2";
+        if let Some(id) = sqlx::query_scalar::<_, Uuid>(find)
+            .bind(tenant)
+            .bind(kind.as_str())
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to read the service account")?
+        {
+            return Ok(id);
+        }
+        sqlx::query("SELECT seed_principals($1)")
+            .bind(tenant)
+            .execute(&mut *conn)
+            .await
+            .context("failed to create the service accounts")?;
+        sqlx::query_scalar::<_, Uuid>(find)
+            .bind(tenant)
+            .bind(kind.as_str())
+            .fetch_one(&mut *conn)
+            .await
+            .context("the tenant has no service account of this kind")
     }
 
     /// Find a user by ID.
@@ -197,7 +262,7 @@ impl User {
     /// The names of the users among `ids`, in one query.
     ///
     /// An id with no row is absent from the map. Deleted accounts never are:
-    /// account deletion reattributes their content to [`ANONYMOUS_USER_ID`],
+    /// account deletion reattributes their content to the `deleted user` account,
     /// whose row names it.
     pub async fn names_by_ids(
         pool: &PgPool,
@@ -676,11 +741,6 @@ impl User {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
     ) -> Result<bool> {
-        // Prevent deletion of anonymous user
-        if id == ANONYMOUS_USER_ID {
-            anyhow::bail!("cannot delete anonymous user");
-        }
-
         crate::services::user_erasure::plugin_rows(tx, id, &[]).await?;
         crate::services::user_erasure::erase(tx, id, None).await?;
         crate::services::user_erasure::handle_audit(tx, id, None, false).await?;
@@ -691,7 +751,14 @@ impl User {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
     ) -> Result<bool> {
-        anyhow::ensure!(id != ANONYMOUS_USER_ID, "cannot delete anonymous user");
+        let service: Option<String> =
+            sqlx::query_scalar("SELECT service_kind FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&mut **tx)
+                .await
+                .context("failed to read the account")?
+                .flatten();
+        anyhow::ensure!(service.is_none(), "cannot delete a service account");
         let result = sqlx::query("DELETE FROM users WHERE id = $1")
             .bind(id)
             .execute(&mut **tx)
@@ -701,7 +768,7 @@ impl User {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Hand an account's authored rows to the anonymous author, so the account can
+    /// Hand an account's authored rows to the `deleted user` account, so the account can
     /// be deleted without taking the content with it.
     ///
     /// # Why reattribute rather than delete
@@ -710,7 +777,7 @@ impl User {
     /// that vanishes because its author closed their account, damages every other
     /// participant's record of a conversation they took part in. The account, its
     /// credentials, its tokens and its sessions go; the writing stays, under the
-    /// anonymous author the kernel already uses for content with no owner.
+    /// tenant's `deleted user` service account.
     ///
     /// # Why this is a fix and not only a feature
     ///
@@ -721,7 +788,7 @@ impl User {
     /// through the admin screen, which offered the button and reported "Failed to
     /// delete user". Two nullable references (`config_revision.author_id`,
     /// `stage_deletion.deleted_by`) are cleared instead: those record who did an
-    /// administrative act, and attributing that act to the anonymous author would
+    /// administrative act, and attributing that act to the deleted user account would
     /// be a false statement rather than a neutral one.
     ///
     /// # Errors
@@ -732,6 +799,12 @@ impl User {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         user_id: Uuid,
     ) -> Result<()> {
+        let tenant: Uuid = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&mut **tx)
+            .await
+            .context("failed to read the account's tenant")?;
+        let deleted = Self::service_account_id(tx, tenant, ServiceKind::Deleted).await?;
         // Authored content: reattributed, because it is part of the site's record.
         for (table, column) in [
             ("item", "author_id"),
@@ -742,14 +815,14 @@ impl User {
             // Table and column are from this fixed list, never from input.
             let sql = format!("UPDATE {table} SET {column} = $1 WHERE {column} = $2");
             sqlx::query(AssertSqlSafe(sql))
-                .bind(ANONYMOUS_USER_ID)
+                .bind(deleted)
                 .bind(user_id)
                 .execute(&mut **tx)
                 .await
                 .with_context(|| format!("failed to reattribute {table}.{column}"))?;
         }
 
-        // Administrative provenance: cleared, not reattributed. "The anonymous
+        // Administrative provenance: cleared, not reattributed. "The deleted user
         // author published this revision" would be a claim, and a false one.
         for (table, column) in [
             ("config_revision", "author_id"),
@@ -768,16 +841,13 @@ impl User {
 
     /// How many active administrators the site has.
     ///
-    /// The anonymous account is excluded: it is a sentinel, not a person who could
-    /// log in and undo a mistake.
+    /// Service accounts are not administrators and are blocked, so none is counted.
     pub async fn active_admin_count(pool: &PgPool) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM users WHERE is_admin = true AND status = 1 AND id <> $1",
-        )
-        .bind(ANONYMOUS_USER_ID)
-        .fetch_one(pool)
-        .await
-        .context("failed to count active administrators")?;
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_admin = true AND status = 1")
+                .fetch_one(pool)
+                .await
+                .context("failed to count active administrators")?;
 
         Ok(count)
     }
@@ -1030,6 +1100,7 @@ mod tests {
             consent_version: None,
             data_retention_days: None,
             pass_changed: None,
+            service_kind: None,
             tenant_id: crate::models::tenant::DEFAULT_TENANT_ID,
             credential_grant: None,
             underlying_admin: false,
@@ -1088,10 +1159,6 @@ mod tests {
     fn an_unrecognised_hash_does_not_verify() {
         assert!(!user_with("$9$whatever").verify_password("whatever"));
         assert!(!user_with("plaintext").verify_password("plaintext"));
-    }
-    #[test]
-    fn test_anonymous_user_id() {
-        assert_eq!(ANONYMOUS_USER_ID, Uuid::nil());
     }
 
     // SECURITY REGRESSION TEST — Story 27.4 Finding #1: Argon2id with RFC 9106 params

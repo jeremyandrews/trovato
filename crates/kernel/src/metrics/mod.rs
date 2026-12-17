@@ -9,6 +9,8 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::Registry;
 
+use crate::services::limit_events::LimitKind;
+
 /// HTTP request labels.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct HttpLabels {
@@ -37,6 +39,44 @@ pub struct AiFeatureLabels {
 pub struct CacheLabels {
     /// One of the [`CacheName`] label values.
     pub cache: &'static str,
+}
+
+/// Limit event labels (BG66c): which limit a site met. Never the site: the
+/// count of series stays fixed at one per [`LimitKind`] whatever the number
+/// of sites; the per site counts are in the network administrator's report.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct LimitEventLabels {
+    /// `requests`, `writes`, `ip` or `cache`.
+    pub kind: &'static str,
+    /// `redirect` or `alias` for a cache, empty otherwise.
+    pub cache: &'static str,
+}
+
+/// The install wide limit event series, one per [`LimitKind`] in the order of
+/// [`LimitKind::ALL`], and the family every [`Metrics`] registers them in.
+/// Process wide, as the in-process event counts are
+/// ([`crate::services::limit_events::installed`]): counting an event is one
+/// atomic add, with no label hashing.
+static LIMIT_EVENT_SERIES: std::sync::LazyLock<(
+    Family<LimitEventLabels, Counter>,
+    [Counter; LimitKind::ALL.len()],
+)> = std::sync::LazyLock::new(|| {
+    let family = Family::<LimitEventLabels, Counter>::default();
+    let series = LimitKind::ALL.map(|kind| {
+        let (kind, cache) = kind.metric_labels();
+        family
+            .get_or_create(&LimitEventLabels { kind, cache })
+            .clone()
+    });
+    (family, series)
+});
+
+/// Count one limit event of `kind` in the install wide
+/// `trovato_site_limit_events_total` counter: one atomic add.
+pub fn record_limit_event(kind: LimitKind) {
+    if let Some(series) = LIMIT_EVENT_SERIES.1.get(kind as usize) {
+        series.inc();
+    }
 }
 
 /// Every cache the kernel counts hits and misses for.
@@ -354,6 +394,12 @@ impl Metrics {
             rate_limit_rejections.clone(),
         );
 
+        registry.register(
+            "trovato_site_limit_events",
+            "Limit events on a hosted network: requests and writes refused by a site's budget, requests refused by the per IP bucket on a site's host, cache inserts skipped at a site's share",
+            LIMIT_EVENT_SERIES.0.clone(),
+        );
+
         let permission_load_failures = Counter::default();
         registry.register(
             "trovato_permission_load_failures",
@@ -583,9 +629,40 @@ mod tests {
             "file_upload_bytes_total",
             "rate_limit_rejections_total",
             "trovato_permission_load_failures_total",
+            "trovato_site_limit_events_total",
         ] {
             assert!(output.contains(name), "{name} is missing from {output}");
         }
+    }
+
+    /// Every limit event kind has its own series, labelled by kind and cache
+    /// and never by site, and an event counts in its own.
+    #[test]
+    fn limit_events_count_per_kind_without_a_site_label() {
+        let metrics = Metrics::new();
+        let before = |output: &str, series: &str| {
+            output
+                .lines()
+                .find(|line| line.starts_with(series))
+                .and_then(|line| line.rsplit(' ').next())
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let series = "trovato_site_limit_events_total{kind=\"cache\",cache=\"alias\"}";
+        let start = before(&metrics.encode(), series);
+        record_limit_event(LimitKind::AliasCache);
+        let output = metrics.encode();
+        assert!(before(&output, series) > start, "{output}");
+        for kind in LimitKind::ALL {
+            let (kind, cache) = kind.metric_labels();
+            assert!(
+                output.contains(&format!(
+                    "trovato_site_limit_events_total{{kind=\"{kind}\",cache=\"{cache}\"}}"
+                )),
+                "{output}"
+            );
+        }
+        assert!(!output.contains("site=\""), "{output}");
     }
 
     #[test]

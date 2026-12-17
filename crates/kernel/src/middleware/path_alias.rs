@@ -237,10 +237,10 @@ const EXACT_ALIAS_TTL: Duration = Duration::from_secs(300);
 type ExactAliasKey = (String, Uuid, String, String);
 
 /// How many answers the exact alias cache keeps, every site's together. Each site
-/// of a `host` install holds at most a share of it
-/// ([`crate::cache::site_share`], BG66a), so one site asking for many
+/// of a `host` install, the network host included, holds at most a share of it
+/// ([`crate::cache::site_share`], BG66a, BG66c), so one site asking for many
 /// distinct paths under a gather route never pushes another site's answers
-/// out; a single site, and the network host, may use all of it.
+/// out; a single site may use all of it.
 pub const EXACT_ALIAS_CAPACITY: u64 = 10_000;
 
 /// The two candidates stay separate so the viewer's stage access can be
@@ -251,8 +251,23 @@ struct ExactAliases {
     live: Option<AliasMatch>,
 }
 
-static EXACT_ALIASES: LazyLock<SiteShareCache<ExactAliasKey, ExactAliases>> =
-    LazyLock::new(|| SiteShareCache::new(EXACT_ALIAS_CAPACITY, EXACT_ALIAS_TTL));
+static EXACT_ALIASES: LazyLock<SiteShareCache<ExactAliasKey, ExactAliases>> = LazyLock::new(|| {
+    SiteShareCache::installed(
+        EXACT_ALIAS_CAPACITY,
+        EXACT_ALIAS_TTL,
+        crate::services::limit_events::LimitKind::AliasCache,
+    )
+});
+
+/// How many entries `site` holds in this server's exact alias cache, and the
+/// most it may hold now: the fill the network administrator's limit report
+/// shows.
+pub fn exact_alias_fill(site: uuid::Uuid) -> (u64, u64) {
+    (
+        EXACT_ALIASES.held(Some(site)),
+        EXACT_ALIASES.share_for(Some(site)),
+    )
+}
 
 /// Moves on every clear of [`EXACT_ALIASES`]. A lookup notes it before
 /// reading `url_alias` and drops what it stored if it moved meanwhile, so a

@@ -374,7 +374,7 @@ pub fn permission_allows(comment: &Comment, operation: &str, user: &UserContext)
     if user.principal().is_admin() {
         return true;
     }
-    let is_own = user.authenticated && comment.author_id == user.id;
+    let is_own = user.is_author(comment.author_id);
     let moderates = user.has_permission("administer comments");
     match operation {
         "view" => user.has_permission("access content"),

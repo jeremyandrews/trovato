@@ -12,7 +12,7 @@
 //! Two `RequestState` shapes exercise the two authorization planes against the
 //! **same** capability-holding plugin:
 //!
-//! - **Background principal** (`UserContext::background()`): the `ai_background`
+//! - **Background principal** (`UserContext::system_unloaded()`): the `ai_background`
 //!   capability clears authorization, so the call proceeds to provider
 //!   resolution. No provider is configured against the (never-connected) test
 //!   pool, so the host returns `ERR_AI_NO_PROVIDER` — proof that authorization
@@ -90,7 +90,7 @@ fn ai_code(output: &str) -> i64 {
 async fn background_principal_with_capability_passes_authorization() {
     let dispatcher = dispatcher_with_fixture();
     let runtime = dispatcher.runtime().clone();
-    let state = state_with(UserContext::background(), runtime);
+    let state = state_with(UserContext::system_unloaded(), runtime);
 
     let result = dispatcher
         .dispatch_to_plugin("tap_cron", "{}", "test_ai_background", state)

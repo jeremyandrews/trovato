@@ -478,7 +478,7 @@ fn one_call_on_each_path_records_its_real_usage() {
                 "tap_cron",
                 "{}",
                 "test_ai_background",
-                RequestState::new(UserContext::background(), services),
+                RequestState::new(UserContext::system_unloaded(), services),
             )
             .await
             .unwrap();

@@ -339,20 +339,46 @@ async fn a_write_that_changes_no_fields_at_all_decides_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_background_principal_writes_every_field() {
+async fn the_background_principal_writes_only_the_fields_its_role_grants() {
     let items = item_service_with_ref_plugin();
-    // Cron and the queue worker write as nobody — no identity, no permissions
-    // — so every governed field would be denied to them and a scheduled job
-    // re-saving an item would fail. The marker is constructed by no web,
-    // session or auth path, so this is not a channel a user can reach.
-    let out = items
+    let system = |perms: &[&str]| {
+        UserContext::system(
+            uuid::Uuid::now_v7(),
+            perms.iter().map(|s| s.to_string()).collect(),
+        )
+    };
+    // Being background bypasses nothing: the `system` account is held to the
+    // field tier like anyone, so a governed field it was not granted is
+    // refused.
+    items
         .gate_field_writes(
-            &UserContext::background(),
+            &system(&["edit any content"]),
             "person",
             Some(&obj(&[("ssn", "999-99-9999")])),
             Some(&obj(&[("ssn", "123-45-6789")])),
         )
         .await
-        .expect("the background principal is not held to a human permission");
+        .expect_err("the system account without 'view pii' may not write ssn");
+    // Granting the `system` role the field's permission makes it work.
+    let out = items
+        .gate_field_writes(
+            &system(&["edit any content", "view pii"]),
+            "person",
+            Some(&obj(&[("ssn", "999-99-9999")])),
+            Some(&obj(&[("ssn", "123-45-6789")])),
+        )
+        .await
+        .expect("granted through its role");
     assert_eq!(out, Some(obj(&[("ssn", "999-99-9999")])));
+    // And it reads only what it is granted.
+    let d = items
+        .field_access_decisions(
+            &system(&["access content"]),
+            "person",
+            &fields(&["ssn", "bio"]),
+            "view",
+        )
+        .await;
+    assert_eq!(d.get("ssn"), Some(&false));
+    assert_eq!(d.get("bio"), Some(&true));
 }

@@ -231,27 +231,30 @@ fn a_user_who_cannot_view_the_file_is_denied() {
 #[test]
 fn a_background_call_needs_item_background() {
     run_test(async {
-        // Declared: the queue worker may convert any stored file.
+        // Declared: the queue worker, acting as the `system` account, converts
+        // a file its role lets it be served (`access files`).
         let app = capable();
         let (owner, file) = owner_with_docx(app).await;
-        let out = call(app, UserContext::background(), &file.to_string(), "").await;
+        let system = trovato_kernel::services::system_account::context(&app.db)
+            .await
+            .expect("the system account");
+        let out = call(app, system.clone(), &file.to_string(), "").await;
         let ok = out.get("ok").unwrap_or_else(|| panic!("a refusal: {out}"));
         assert!(ok["markdown"].as_str().unwrap().contains("Annual Report"));
-        // A file that does not exist is `not-found` there: no user to protect.
-        let out = call(
-            app,
-            UserContext::background(),
-            &Uuid::now_v7().to_string(),
-            "",
-        )
-        .await;
-        assert_eq!(out["error"], "not-found", "{out}");
+        // Being background reads nothing by itself: a `system` principal whose
+        // role grants nothing may not read another account's file.
+        let out = call(app, UserContext::system_unloaded(), &file.to_string(), "").await;
+        assert_eq!(out["error"], "denied", "{out}");
+        assert_eq!(out["code"], host_errors::ERR_DOC_DENIED);
+        // A file that does not exist is the same answer, as for a request user.
+        let out = call(app, system, &Uuid::now_v7().to_string(), "").await;
+        assert_eq!(out["error"], "denied", "{out}");
         finish(app, owner).await;
 
         // Not declared: the same call is denied.
         let app = without_capability();
         let (owner, file) = owner_with_docx(app).await;
-        let out = call(app, UserContext::background(), &file.to_string(), "").await;
+        let out = call(app, UserContext::system_unloaded(), &file.to_string(), "").await;
         assert_eq!(out["error"], "denied", "{out}");
         assert_eq!(out["code"], host_errors::ERR_DOC_DENIED);
         // A request in the same app still works for the owner.

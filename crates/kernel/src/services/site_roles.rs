@@ -47,6 +47,10 @@ pub const OWNER: &str = "owner";
 pub const AUTHOR: &str = "author";
 /// The site role that moderates comments.
 pub const MODERATOR: &str = "moderator";
+/// The site role its `system` service account acts with: what the site's
+/// background work may do there. Seeded by the database with the site, edited
+/// like any role, and assigned to nobody.
+pub const SYSTEM: &str = "system";
 
 /// What [`OWNER`] holds on its site.
 pub const OWNER_PERMISSIONS: &[&str] = &[
@@ -383,6 +387,8 @@ fn kept_role(name: &str) -> Option<&'static str> {
         Some("every site has it from its creation, and site creation and membership name it")
     } else if is_implicit(name) {
         Some("every site has it: it is what visitors and signed in accounts hold on the site")
+    } else if name == SYSTEM {
+        Some("it is what the site's background work holds, through the site's `system` account")
     } else {
         None
     }
@@ -486,6 +492,9 @@ pub async fn add_member(
     if let Some(role) = roles.iter().find(|r| is_implicit(r)) {
         bail!("{role:?} is held by everyone it names on the site and is assigned to nobody");
     }
+    if roles.contains(&SYSTEM) {
+        bail!("{SYSTEM:?} is what the site's background work holds and is assigned to nobody");
+    }
     let tenant = find_site(pool, machine_name).await?;
     let mut role_ids = Vec::with_capacity(roles.len());
     for role in roles {
@@ -500,7 +509,7 @@ pub async fn add_member(
     // writes use this one id, so a rename meanwhile cannot split them.
     let account: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM users \
-         WHERE id <> '00000000-0000-0000-0000-000000000000' AND tenant_id = $2 \
+         WHERE service_kind IS NULL AND tenant_id = $2 \
            AND (LOWER(name) = LOWER($1) OR (TRIM($1) <> '' AND LOWER(mail) = LOWER($1))) \
          ORDER BY (LOWER(name) = LOWER($1)) DESC LIMIT 1 FOR SHARE",
     )
@@ -583,7 +592,7 @@ pub async fn list_members(pool: &PgPool, tenant: Uuid) -> Result<Vec<Member>> {
          JOIN users u ON u.id = ut.user_id \
          LEFT JOIN user_tenant_role utr ON utr.user_id = ut.user_id AND utr.tenant_id = ut.tenant_id \
          LEFT JOIN roles r ON r.id = utr.role_id \
-         WHERE ut.tenant_id = $1 AND ut.is_active \
+         WHERE ut.tenant_id = $1 AND ut.is_active AND u.service_kind IS NULL \
          GROUP BY u.id, u.name, u.mail ORDER BY u.name",
     )
     .bind(tenant)
@@ -635,14 +644,54 @@ pub async fn set_enabled(pool: &PgPool, machine_name: &str, enabled: bool) -> Re
     Ok(changed)
 }
 
-/// A site's own rate limit budgets (BG66a), as `trovato site limits`
-/// reports them: both `None` when the site has the install wide defaults.
+/// The tenant whose limits `trovato site limits <machine_name>` changes: a
+/// site, or the network itself (its machine name `default`), which has a
+/// cache share and no request or write budget (BG66c).
+///
+/// # Errors
+///
+/// When there is no such tenant, or `limits` gives the network a budget.
+async fn limits_target(
+    pool: &PgPool,
+    machine_name: &str,
+    limits: SiteRateLimits,
+) -> Result<Tenant> {
+    let tenant = Tenant::find_by_machine_name(pool, machine_name)
+        .await?
+        .with_context(|| format!("no such site: {machine_name}"))?;
+    if tenant.id == DEFAULT_TENANT_ID && (limits.requests.is_some() || limits.writes.is_some()) {
+        bail!(
+            "the network has no request or write budget (its host is bounded per address); \
+             only --cache-share applies to it"
+        );
+    }
+    Ok(tenant)
+}
+
+/// Refuse a budget of 0 and a share outside 1 to 100.
+fn check_limits(limits: SiteRateLimits) -> Result<()> {
+    if limits.requests == Some(0) || limits.writes == Some(0) {
+        bail!("a site's budget is at least 1 a minute; leave it out for the install default");
+    }
+    if limits
+        .cache_share
+        .is_some_and(|share| !(1..=100).contains(&share))
+    {
+        bail!("a cache share is a percentage from 1 to 100; leave it out for the install default");
+    }
+    Ok(())
+}
+
+/// A site's own rate limit budgets (BG66a) and cache share (BG66c), as
+/// `trovato site limits` reports them: each `None` when the site has the
+/// install wide default. `default` names the network, which has only a
+/// share.
 ///
 /// # Errors
 ///
 /// When there is no such site, or the read fails.
 pub async fn rate_limits(pool: &PgPool, machine_name: &str) -> Result<SiteRateLimits> {
-    let tenant = find_site(pool, machine_name).await?;
+    let tenant = limits_target(pool, machine_name, SiteRateLimits::default()).await?;
     let stored: Option<serde_json::Value> =
         sqlx::query_scalar("SELECT data -> 'rate_limit' FROM tenant WHERE id = $1")
             .bind(tenant.id)
@@ -654,9 +703,11 @@ pub async fn rate_limits(pool: &PgPool, machine_name: &str) -> Result<SiteRateLi
         .unwrap_or_default())
 }
 
-/// Set a site's own rate limit budgets (BG66a): requests and writes a
-/// minute, each `None` for the install wide default (`rate_limit.site`,
-/// `rate_limit.site_writes`). Both `None` removes the site's own budgets.
+/// Set a site's own rate limit budgets (BG66a) and cache share (BG66c):
+/// requests and writes a minute and a percentage, each `None` for the
+/// install wide default (`rate_limit.site`, `rate_limit.site_writes`,
+/// `rate_limit.site_cache_share`). All `None` removes the site's own. The
+/// network (`default`) takes only a share.
 /// Stored in `tenant.data`, read into every server's tenant directory on the
 /// `TenantDomains` bump this sends, so it holds on every server within the
 /// cache generation poll, and within the directory's refresh period on a
@@ -665,16 +716,15 @@ pub async fn rate_limits(pool: &PgPool, machine_name: &str) -> Result<SiteRateLi
 /// # Errors
 ///
 /// When there is no such site, a count is 0 (which would refuse every
-/// request to the site, its operator's included), or the write fails.
+/// request to the site, its operator's included), a share is outside 1 to
+/// 100, the network is given a budget, or the write fails.
 pub async fn set_rate_limits(
     pool: &PgPool,
     machine_name: &str,
     limits: SiteRateLimits,
 ) -> Result<()> {
-    if limits.requests == Some(0) || limits.writes == Some(0) {
-        bail!("a site's budget is at least 1 a minute; leave it out for the install default");
-    }
-    let tenant = find_site(pool, machine_name).await?;
+    check_limits(limits)?;
+    let tenant = limits_target(pool, machine_name, limits).await?;
     let stored = serde_json::to_value(limits).context("failed to encode the rate limits")?;
     sqlx::query(
         "UPDATE tenant SET data = CASE WHEN $2::jsonb = '{}'::jsonb \
@@ -700,16 +750,15 @@ pub async fn set_rate_limits(
 ///
 /// # Errors
 ///
-/// When there is no such site, a count is 0, or the write fails.
+/// When there is no such site, a count is 0, a share is outside 1 to 100,
+/// the network is given a budget, or the write fails.
 pub async fn update_rate_limits(
     pool: &PgPool,
     machine_name: &str,
     change: SiteRateLimits,
 ) -> Result<SiteRateLimits> {
-    if change.requests == Some(0) || change.writes == Some(0) {
-        bail!("a site's budget is at least 1 a minute; leave it out for the install default");
-    }
-    let tenant = find_site(pool, machine_name).await?;
+    check_limits(change)?;
+    let tenant = limits_target(pool, machine_name, change).await?;
     // Only the fields being set: a `None` is not serialized, so `||` keeps
     // whatever the stored object has for it.
     let patch = serde_json::to_value(change).context("failed to encode the rate limits")?;

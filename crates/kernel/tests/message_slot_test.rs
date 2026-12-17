@@ -887,7 +887,7 @@ async fn fixture_send(
     body: &str,
 ) -> serde_json::Value {
     use trovato_kernel::tap::DispatchOutcome;
-    let state = RequestState::new(UserContext::background(), services);
+    let state = RequestState::new(UserContext::system_unloaded(), services);
     let input = serde_json::json!({"to": to, "body": body}).to_string();
     match dispatcher
         .dispatch_to_plugin_outcome("tap_queue_worker", &input, SENDER_FIXTURE, state)

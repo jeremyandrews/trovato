@@ -12,9 +12,10 @@
 //! In a request the acting user must be able to view the file: the rule the
 //! file route serves it by (a file they uploaded that no item references, a file an item they
 //! may view references, every file for a user who administers files). From
-//! cron or the queue worker there is no user, so the plugin must declare
-//! `item_background`; it then reads any file, as the background principal reads
-//! content. Without it the call is [`host_errors::ERR_DOC_DENIED`]. A file the
+//! cron or the queue worker the plugin must declare `item_background`; the call
+//! is then decided by the same rule for the `system` account, from what its role
+//! grants (`access files`). Without it the call is
+//! [`host_errors::ERR_DOC_DENIED`]. A file the
 //! viewer may not see is `denied`, the same answer for a file that does not
 //! exist for them, so the call does not confirm an id.
 
@@ -67,20 +68,21 @@ async fn convert_file(
     let Some(convert) = services.doc_convert_service() else {
         return Err(host_errors::ERR_NO_SERVICES);
     };
-    if !user.is_background() {
-        let Some(items) = services.item_service() else {
-            return Err(host_errors::ERR_NO_SERVICES);
-        };
-        let viewable = items
-            .servable_files_by_id(&[file_id], |uri| uri.to_string(), user)
-            .await
-            .map_err(|e| {
-                tracing::warn!(error = %e, "doc-convert: access check failed");
-                host_errors::ERR_DOC_DENIED
-            })?;
-        if !viewable.contains_key(&file_id) {
-            return Err(host_errors::ERR_DOC_DENIED);
-        }
+    // Every caller, the background `system` account included, reads only a
+    // file it may be served: its role's `access files`, a referencing item it
+    // may view, or its own unreferenced upload.
+    let Some(items) = services.item_service() else {
+        return Err(host_errors::ERR_NO_SERVICES);
+    };
+    let viewable = items
+        .servable_files_by_id(&[file_id], |uri| uri.to_string(), user)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "doc-convert: access check failed");
+            host_errors::ERR_DOC_DENIED
+        })?;
+    if !viewable.contains_key(&file_id) {
+        return Err(host_errors::ERR_DOC_DENIED);
     }
 
     let conversion = convert
