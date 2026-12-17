@@ -376,7 +376,7 @@ const TENANT_DOMAIN_REFRESH: std::time::Duration = std::time::Duration::from_sec
 /// environment first, and the per-role counts the same way. What
 /// [`AppState`] reads once at start, and `trovato site limits --report`
 /// shows as the install wide budgets. A stored setting that cannot be read
-/// leaves the compiled default (see [`load_rate_limit_overrides`]).
+/// leaves the compiled default.
 pub async fn rate_limit_config_from(db: &PgPool) -> RateLimitConfig {
     let mut rate_limit_config = RateLimitConfig::default();
     let stored_limits = load_rate_limit_overrides(db).await;
