@@ -1436,6 +1436,13 @@ impl DirectConfigStorage {
         .await
         .context("failed to look up the role by name")?;
         if let Some(old) = old {
+            // The move is the same role arriving under its file's id, so the
+            // guard that keeps the `system` role's name and row lets this
+            // transaction rename and remove the old row
+            // (`20261231003202_service_account_protection.sql`).
+            sqlx::query("SELECT set_config('trovato.role_rekey', 'on', true)")
+                .execute(&mut *tx)
+                .await?;
             // Free the name for the row being saved.
             sqlx::query("UPDATE roles SET name = '__rekey_' || id::text WHERE id = $1")
                 .bind(old)

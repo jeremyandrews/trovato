@@ -2383,7 +2383,12 @@ mod tests {
         };
         let mut seen = 0;
         for text in &sources {
-            for (constructor, position) in [("user", 1), ("anonymous", 0), ("kernel", 0)] {
+            for (constructor, position) in [
+                ("user", 1),
+                ("for_context", 1),
+                ("anonymous", 0),
+                ("kernel", 0),
+            ] {
                 let call = format!("AiCaller::{constructor}(");
                 for (at, _) in text.match_indices(&call) {
                     let rest = &text[at + call.len()..];

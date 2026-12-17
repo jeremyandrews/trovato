@@ -633,12 +633,26 @@ pub(crate) fn require_order(created: i64, changed: i64) -> Result<()> {
     Ok(())
 }
 
+/// The author or owner `id` a record names, with the nil id read as the site's
+/// `deleted user` account, as the upgrade migration reads it: an export from
+/// an install before accounts were explicit wrote it for content whose author
+/// was gone (or that configuration import wrote). No row is written with it.
+pub(crate) async fn author_of(run: &mut Run<'_>, id: Uuid) -> Result<Uuid> {
+    if !id.is_nil() {
+        return Ok(id);
+    }
+    crate::models::user::User::service_account_id(
+        &mut run.tx,
+        run.tenant,
+        crate::models::user::ServiceKind::Deleted,
+    )
+    .await
+}
 /// Refuse a user id that is neither stored nor on an earlier line.
 pub(crate) async fn require_user(run: &mut Run<'_>, id: Uuid, what: &str) -> Result<()> {
-    // The nil id names no account: a record from an install before accounts
-    // were explicit names the account that now holds that content instead
-    // (the site's `deleted user` or `system` account). Only an anonymous
-    // comment keeps it, as its author marker (`comment::import_comment`).
+    // The nil id names no account: an item, revision or file record's is read
+    // as the site's `deleted user` first ([`author_of`]), and an anonymous
+    // comment keeps it as its author marker (`comment::import_comment`).
     if id.is_nil() {
         anyhow::bail!(
             "{what} is the nil UUID, which names no account: name a real one (the site's \

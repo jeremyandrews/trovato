@@ -1108,7 +1108,7 @@ fn the_system_account_is_not_the_uploader_of_its_own_files() {
 }
 
 #[test]
-fn the_importer_refuses_the_nil_id_as_an_author() {
+fn the_importer_gives_a_nil_author_to_the_deleted_user() {
     run_test(async {
         let app = shared_app().await;
         app.ensure_conference_type().await;
@@ -1125,17 +1125,26 @@ fn the_importer_refuses_the_nil_id_as_an_author() {
             "author_id": Uuid::nil(), "created": 1_767_225_600i64, "changed": 1_767_225_600i64,
             "fields": {"field_start_date": "2026-05-01", "field_end_date": "2026-05-02"},
         });
-        let error =
-            trovato_kernel::import::import(&app.state, format!("{line}\n").as_bytes(), false)
-                .await
-                .expect_err("a nil author is refused");
-        assert!(format!("{error:#}").contains("nil UUID"), "{error:#}");
-        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE id = $1")
+        trovato_kernel::import::import(&app.state, format!("{line}\n").as_bytes(), false)
+            .await
+            .expect("imported");
+        // Read as the upgrade reads it: the content of an author who is gone.
+        let author: Uuid = sqlx::query_scalar("SELECT author_id FROM item WHERE id = $1")
             .bind(id)
             .fetch_one(&app.db)
             .await
             .unwrap();
-        assert_eq!(stored, 0);
+        assert_eq!(author, service(app, ServiceKind::Deleted).await);
+        let revision_authors: Vec<Uuid> =
+            sqlx::query_scalar("SELECT author_id FROM item_revision WHERE item_id = $1")
+                .bind(id)
+                .fetch_all(&app.db)
+                .await
+                .unwrap();
+        assert!(
+            !revision_authors.contains(&Uuid::nil()),
+            "{revision_authors:?}"
+        );
     });
 }
 

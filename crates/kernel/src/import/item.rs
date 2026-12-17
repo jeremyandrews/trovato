@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use super::record::{ItemRecord, RevisionRecord};
 use super::{
-    Outcome, Run, SiteTable, refuse_other_site, require_flag, require_id, require_language,
-    require_order, require_user,
+    Outcome, Run, SiteTable, author_of, refuse_other_site, require_flag, require_id,
+    require_language, require_order, require_user,
 };
 use crate::content::file_refs::{self, FileReferences};
 use crate::content::item_write::{ItemRow, WriteStage, apply_row_effects};
@@ -131,7 +131,7 @@ async fn check_fields(
 
 /// Import one `item` record: create it, change it with a new revision, or
 /// find it as the record says and leave it.
-pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outcome> {
+pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<Outcome> {
     require_id(r.id, "id")?;
     check_title(run, &r.item_type, &r.title).await?;
     require_order(r.created, r.changed)?;
@@ -143,6 +143,10 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     let sticky = r.sticky.unwrap_or(default_sticky);
     require_flag(promote, "promote")?;
     require_flag(sticky, "sticky")?;
+    r.author_id = author_of(run, r.author_id).await?;
+    if let Some(author) = r.revision_author_id {
+        r.revision_author_id = Some(author_of(run, author).await?);
+    }
     require_user(run, r.author_id, "author_id").await?;
     let revision_author = r.revision_author_id.unwrap_or(r.author_id);
     if revision_author != r.author_id {
@@ -522,7 +526,7 @@ struct StoredRevision {
 
 /// Import one `revision` record: a past revision of an item, written once
 /// and never rewritten.
-pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Result<Outcome> {
+pub(crate) async fn import_revision(run: &mut Run<'_>, mut r: RevisionRecord) -> Result<Outcome> {
     require_id(r.id, "id")?;
     let status = r.status.unwrap_or(1);
     require_flag(status, "status")?;
@@ -584,6 +588,7 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
             r.created
         );
     }
+    r.author_id = author_of(run, r.author_id).await?;
     require_user(run, r.author_id, "author_id").await?;
     // A past revision's file references are not the item's: only the
     // current revision's are recorded, as a form save records them.

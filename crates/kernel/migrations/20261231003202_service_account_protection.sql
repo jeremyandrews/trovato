@@ -53,9 +53,18 @@ CREATE OR REPLACE TRIGGER user_roles_protect_system_role
 -- A `system` role keeps its name and stays: background work finds it by name,
 -- and the assignment guard above asks for it by name. A site's goes with its
 -- site (the site row is gone by the time the cascade reaches the role).
+-- Configuration import moving the role to the id its file names (its grants
+-- and members go along) says so for its own transaction with
+-- `trovato.role_rekey`.
 CREATE OR REPLACE FUNCTION protect_system_role() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+    IF current_setting('trovato.role_rekey', true) IS NOT DISTINCT FROM 'on' THEN
+        IF TG_OP = 'DELETE' THEN
+            RETURN OLD;
+        END IF;
+        RETURN NEW;
+    END IF;
     IF (OLD.tenant_id IS NULL AND OLD.name = 'system')
        OR (OLD.tenant_id IS NOT NULL AND OLD.local_name = 'system'
            AND EXISTS (SELECT 1 FROM tenant t WHERE t.id = OLD.tenant_id)) THEN
