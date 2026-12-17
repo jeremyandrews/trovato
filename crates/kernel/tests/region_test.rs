@@ -6,7 +6,8 @@
 //! The fixture themes are `tests/fixtures/bg101_themes`: `promo` adds the
 //! region `promo` to the standard set and `promoplus` extends `promo` with
 //! `sidebar_third`. Each test places its own tiles and removes them; the
-//! theme choice is site wide, so tests that change it take turns.
+//! theme choice is site wide and the tiles are rows every process on the
+//! database sees, so the tests take turns across processes.
 //!
 //! Requires Postgres + Redis (the shared `TestApp`); runs in CI.
 
@@ -22,7 +23,10 @@ use trovato_kernel::theme::regions::{STANDARD, standard};
 use trovato_kernel::theme::registry;
 use uuid::Uuid;
 
-static THEMES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The fixture regions' tiles are rows every process on the database sees, so
+/// a turn holds across processes (the flake gate runs two at once), not only
+/// against this file's other tests.
+static THEMES: common::SiteLock = common::SiteLock::new("region_test:tiles");
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
@@ -56,10 +60,11 @@ async fn use_theme(app: &'static TestApp, theme: &str) {
     });
 }
 
+/// The switch is in memory and tiles are read on every render (the page cache
+/// is off in a test app), so nothing has to settle before the next test.
 fn restore_stock_on_exit(app: &'static TestApp) {
     defer_cleanup(move || async move {
         app.state.theme().set_active(ActiveThemes::default());
-        common::settle_cache_generations().await;
     });
 }
 
@@ -111,7 +116,7 @@ fn marker(region: &str) -> String {
 fn content_top_and_content_bottom_tiles_render() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(THEMES.lock().await);
+        THEMES.hold().await;
         restore_stock_on_exit(app);
         use_theme(app, "stock").await;
         let (top, bottom) = (marker("contenttop"), marker("contentbottom"));
@@ -133,7 +138,7 @@ fn content_top_and_content_bottom_tiles_render() {
 fn pages_with_their_own_content_draw_the_regions() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(THEMES.lock().await);
+        THEMES.hold().await;
         restore_stock_on_exit(app);
         use_theme(app, "stock").await;
         let mut markers = Vec::new();
@@ -157,7 +162,7 @@ fn pages_with_their_own_content_draw_the_regions() {
 fn every_standard_region_renders_with_its_landmark() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(THEMES.lock().await);
+        THEMES.hold().await;
         restore_stock_on_exit(app);
         use_theme(app, "stock").await;
         let mut markers = Vec::new();
@@ -207,7 +212,7 @@ fn every_standard_region_renders_with_its_landmark() {
 fn an_empty_region_emits_no_markup() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(THEMES.lock().await);
+        THEMES.hold().await;
         restore_stock_on_exit(app);
         use_theme(app, "promoplus").await;
         let page = get(app, "", "/").await;
@@ -226,7 +231,7 @@ fn an_empty_region_emits_no_markup() {
 fn a_child_themes_added_regions_are_offered_and_render() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(THEMES.lock().await);
+        THEMES.hold().await;
         restore_stock_on_exit(app);
         let themes = registry::discover(&[themes_dir()]);
         let plus = themes
@@ -268,7 +273,7 @@ fn a_child_themes_added_regions_are_offered_and_render() {
 fn the_tile_form_lists_the_active_themes_regions() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(THEMES.lock().await);
+        THEMES.hold().await;
         restore_stock_on_exit(app);
         use_theme(app, "stock").await;
         let cookies = admin_cookies(app).await;
@@ -290,7 +295,7 @@ fn the_tile_form_lists_the_active_themes_regions() {
 fn a_tile_survives_a_theme_switch() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(THEMES.lock().await);
+        THEMES.hold().await;
         restore_stock_on_exit(app);
         let m = marker("promo");
         tile_in(app, "promo", &m).await;
