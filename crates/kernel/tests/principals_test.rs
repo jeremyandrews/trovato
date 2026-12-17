@@ -1180,88 +1180,124 @@ async fn name_of(app: &TestApp, id: Uuid) -> String {
         .unwrap()
 }
 
+/// An item for a command to delete, authored by the network's `deleted user`.
+async fn cli_target(app: &TestApp) -> Item {
+    item_by(
+        app,
+        service(app, ServiceKind::Deleted).await,
+        1,
+        "bg95 cli target",
+    )
+    .await
+}
+
+/// The name of a person holding exactly `grants`, removed when the test ends.
+async fn cli_person(app: &TestApp, label: &str, grants: &[&str]) -> String {
+    let id = person(app, label).await;
+    common::grant_via_role(app, id, grants).await;
+    name_of(app, id).await
+}
+
+// Each command line test runs the binary once, so the tests start their
+// processes side by side rather than one after another.
+
 #[test]
-fn a_command_acts_with_the_access_of_the_account_it_names() {
+fn a_command_as_a_person_who_may_not_delete_is_refused() {
     run_test(async {
         let app = shared_app().await;
-        let item = item_by(
-            app,
-            service(app, ServiceKind::Deleted).await,
-            1,
-            "bg95 cli target",
-        )
-        .await;
-        let id = item.id.to_string();
-
-        // A person who may not delete it: refused, and the item stays.
-        let plain = person(app, "bg95plain").await;
-        common::grant_via_role(app, plain, &["access content"]).await;
-        let plain = name_of(app, plain).await;
-        let (code, out) = cli(&["--as", &plain, "item", "delete", &id]).await;
+        let item = cli_target(app).await;
+        let plain = cli_person(app, "bg95plain", &["access content"]).await;
+        let (code, out) = cli(&["--as", &plain, "item", "delete", &item.id.to_string()]).await;
         assert_ne!(code, Some(0), "{out}");
         assert!(item_exists(app, item.id).await, "{out}");
+    });
+}
 
-        // Nor may they act on stages without `publish stages`.
+#[test]
+fn a_command_on_stages_needs_the_named_accounts_publish_stages() {
+    run_test(async {
+        let app = shared_app().await;
+        let plain = cli_person(app, "bg95nostage", &["access content"]).await;
         let (code, out) = cli(&["--as", &plain, "stage", "list"]).await;
         assert_ne!(code, Some(0), "{out}");
         assert!(out.contains("publish stages"), "{out}");
+    });
+}
 
-        // A person who may: deleted.
-        let deleter = person(app, "bg95deleter").await;
-        common::grant_via_role(app, deleter, &["access content", "delete any content"]).await;
-        let deleter = name_of(app, deleter).await;
-        let (code, out) = cli(&["--as", &deleter, "item", "delete", &id]).await;
+#[test]
+fn a_command_as_a_person_who_may_delete_deletes() {
+    run_test(async {
+        let app = shared_app().await;
+        let item = cli_target(app).await;
+        let deleter = cli_person(
+            app,
+            "bg95deleter",
+            &["access content", "delete any content"],
+        )
+        .await;
+        let (code, out) = cli(&["--as", &deleter, "item", "delete", &item.id.to_string()]).await;
         assert_eq!(code, Some(0), "{out}");
         assert!(!item_exists(app, item.id).await, "{out}");
     });
+}
+
+/// A site holding one item authored by its own `deleted user`, whose `system`
+/// role holds no delete grant (the network's `system` role may delete, and
+/// must not reach the site). Returns the site and the item.
+async fn site_item_without_system_delete(app: &TestApp, label: &str) -> (Uuid, Uuid) {
+    app.ensure_conference_type().await;
+    let tenant = site(app, label).await;
+    let author: Uuid = sqlx::query_scalar(
+        "SELECT id FROM users WHERE tenant_id = $1 AND service_kind = 'deleted'",
+    )
+    .bind(tenant)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    let item = Uuid::now_v7();
+    let now = chrono::Utc::now().timestamp();
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, fields, created, changed, \
+         stage_id, item_group_id, tenant_id) \
+         VALUES ($1, 'conference', 'bg95 site item', $2, 1, '{}', $3, $3, $4, $1, $5)",
+    )
+    .bind(item)
+    .bind(author)
+    .bind(now)
+    .bind(trovato_kernel::models::stage::LIVE_STAGE_ID)
+    .bind(tenant)
+    .execute(&app.db)
+    .await
+    .expect("an item on the site");
+    let revoked = sqlx::query(
+        "DELETE FROM role_permissions WHERE permission LIKE 'delete %' \
+         AND role_id = (SELECT id FROM roles WHERE tenant_id = $1 AND local_name = 'system')",
+    )
+    .bind(tenant)
+    .execute(&app.db)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert!(revoked > 0, "the site's system role held a delete grant");
+    (tenant, item)
 }
 
 #[test]
 fn a_command_on_a_sites_item_acts_as_that_sites_system_account() {
     run_test(async {
         let app = shared_app().await;
-        app.ensure_conference_type().await;
-        let tenant = site(app, "cli").await;
-        let author: Uuid = sqlx::query_scalar(
-            "SELECT id FROM users WHERE tenant_id = $1 AND service_kind = 'deleted'",
-        )
-        .bind(tenant)
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
-        let item = Uuid::now_v7();
-        let now = chrono::Utc::now().timestamp();
-        sqlx::query(
-            "INSERT INTO item (id, type, title, author_id, status, fields, created, changed, \
-             stage_id, item_group_id, tenant_id) \
-             VALUES ($1, 'conference', 'bg95 site item', $2, 1, '{}', $3, $3, $4, $1, $5)",
-        )
-        .bind(item)
-        .bind(author)
-        .bind(now)
-        .bind(trovato_kernel::models::stage::LIVE_STAGE_ID)
-        .bind(tenant)
-        .execute(&app.db)
-        .await
-        .expect("an item on the site");
-
-        // The site's own `system` role may not delete; the network's may, and
-        // must not reach the site.
-        let revoked = sqlx::query(
-            "DELETE FROM role_permissions WHERE permission LIKE 'delete %' \
-             AND role_id = (SELECT id FROM roles WHERE tenant_id = $1 AND local_name = 'system')",
-        )
-        .bind(tenant)
-        .execute(&app.db)
-        .await
-        .unwrap()
-        .rows_affected();
-        assert!(revoked > 0, "the site's system role held a delete grant");
+        let (_, item) = site_item_without_system_delete(app, "cli").await;
         let (code, out) = cli(&["item", "delete", &item.to_string()]).await;
         assert_ne!(code, Some(0), "{out}");
         assert!(item_exists(app, item).await, "{out}");
+    });
+}
 
-        // Granted on the site, it works.
+#[test]
+fn a_command_on_a_sites_item_holds_that_sites_system_grants() {
+    run_test(async {
+        let app = shared_app().await;
+        let (tenant, item) = site_item_without_system_delete(app, "cligrant").await;
         sqlx::query(
             "INSERT INTO role_permissions (role_id, permission) \
              SELECT id, 'delete any content' FROM roles WHERE tenant_id = $1 AND local_name = 'system'",
