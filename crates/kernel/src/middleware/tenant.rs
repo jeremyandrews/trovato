@@ -87,6 +87,10 @@ impl TenantResolution {
 #[derive(Default)]
 pub struct TenantDirectory {
     map: parking_lot::RwLock<Arc<Directory>>,
+    /// The install wide cache share from the environment
+    /// ([`crate::cache::site_share::SHARE_ENV`]), which wins over the stored
+    /// setting; set once at start.
+    env_share: parking_lot::RwLock<Option<u8>>,
 }
 
 /// One snapshot of `tenant_domain`, published whole so a reader never sees a
@@ -101,10 +105,16 @@ struct Directory {
     /// The disabled sites (`tenant.status = false`, hosted tenancy part 8),
     /// each with what the gate needs to know about it.
     disabled: HashMap<uuid::Uuid, DisabledSite>,
-    /// Each site's own rate limit budgets, where the operator set any
-    /// (`trovato site limits`, BG66a); a site not here has the install wide
-    /// defaults.
+    /// Each site's own rate limit budgets and cache share, where the
+    /// operator set any (`trovato site limits`, BG66a, BG66c); a site not
+    /// here has the install wide defaults. The network's own share is here
+    /// too, under the default tenant.
     rate_limits: HashMap<uuid::Uuid, crate::middleware::SiteRateLimits>,
+    /// Every routed site's name and machine name, by id: for the limit
+    /// report and the limit warning, never read per request.
+    sites: Arc<HashMap<uuid::Uuid, TenantContext>>,
+    /// The install wide cache share this snapshot was built with.
+    default_share: u8,
 }
 
 /// What [`refuse_on_disabled_site`] knows about one disabled site: who may still
@@ -147,6 +157,27 @@ impl TenantDirectory {
             .get(&tenant)
             .copied()
             .unwrap_or_default()
+    }
+
+    /// The site `tenant`, by id: its name and machine name, while it has a
+    /// domain. A hash lookup and a clone of reference counts.
+    pub fn site(&self, tenant: uuid::Uuid) -> Option<TenantContext> {
+        self.map.read().sites.get(&tenant).cloned()
+    }
+
+    /// The install wide cache share, a percentage, as of the last reload.
+    pub fn default_share(&self) -> u8 {
+        match self.map.read().default_share {
+            0 => crate::cache::site_share::DEFAULT_SHARE_PERCENT,
+            share => share,
+        }
+    }
+
+    /// Set the install wide cache share the environment gives
+    /// ([`crate::cache::site_share::SHARE_ENV`]): it wins over the stored
+    /// setting from the next reload on.
+    pub fn set_env_share(&self, share: Option<u8>) {
+        *self.env_share.write() = share;
     }
 
     /// Whether `tenant` is a disabled site.
@@ -235,6 +266,39 @@ impl TenantDirectory {
                 )
             })
             .collect();
+        // The network's own cache share (BG66c), and the install wide one,
+        // through the statements the models already have: the network has
+        // no domain row to ride the statement above when `NETWORK_HOST` is
+        // its only name.
+        if let Some(network) =
+            crate::models::tenant::Tenant::find_by_id(pool, DEFAULT_TENANT_ID).await?
+            && let Some(limits) = network
+                .data
+                .get(crate::middleware::SiteRateLimits::DATA_KEY)
+        {
+            match serde_json::from_value::<crate::middleware::SiteRateLimits>(limits.clone()) {
+                Ok(limits) if limits.cache_share.is_some() => {
+                    rate_limits.insert(DEFAULT_TENANT_ID, limits);
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "the network's stored limits do not parse; it has the default share"
+                ),
+            }
+        }
+        let stored_share =
+            crate::models::SiteConfig::get(pool, crate::cache::site_share::SHARE_CONFIG_KEY)
+                .await?;
+        let default_share = crate::cache::site_share::effective_default_percent(
+            *self.env_share.read(),
+            stored_share.as_ref(),
+        );
+        let mut sites: HashMap<uuid::Uuid, TenantContext> = HashMap::new();
+        for context in map.values() {
+            sites.entry(context.id).or_insert_with(|| context.clone());
+        }
+        let sites = Arc::new(sites);
         // The disabled sites and their members: few sites, read only on a
         // reload, never per request.
         let disabled_rows = sqlx::query_as::<_, (uuid::Uuid, Option<uuid::Uuid>)>(
@@ -251,17 +315,38 @@ impl TenantDirectory {
                 site.members.insert(member);
             }
         }
+        // Published from this snapshot, after every statement of the
+        // reload has succeeded: a failed reload changes nothing.
+        let policy = crate::cache::site_share::SharePolicy::new(
+            default_share,
+            rate_limits
+                .iter()
+                .filter_map(|(site, limits)| limits.cache_share.map(|share| (*site, share)))
+                .collect(),
+        );
+        let names = Arc::clone(&sites);
         // The old snapshot is taken out under the write lock and dropped after
         // it is released, so readers never wait on freeing every old entry.
-        let old = std::mem::replace(
-            &mut *self.map.write(),
-            Arc::new(Directory {
-                hosts: map,
-                addresses,
-                disabled,
-                rate_limits,
-            }),
-        );
+        // The serving caches' shares and the limit warning's names (BG66c)
+        // are published under the same lock, so two reloads at once cannot
+        // leave the directory from one and the shares from the other.
+        let old = {
+            let mut current = self.map.write();
+            let old = std::mem::replace(
+                &mut *current,
+                Arc::new(Directory {
+                    hosts: map,
+                    addresses,
+                    disabled,
+                    rate_limits,
+                    sites,
+                    default_share,
+                }),
+            );
+            crate::cache::site_share::installed().publish(policy);
+            crate::services::limit_events::installed().set_names(names);
+            old
+        };
         drop(old);
         Ok(())
     }

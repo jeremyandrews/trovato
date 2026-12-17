@@ -1611,21 +1611,18 @@ fn route_page_title(state: &AppState, viewer: &UserContext, path: &str) -> Optio
     (is_page && may_open && !menu.title.is_empty()).then(|| menu.title.clone())
 }
 
-/// The context of a visitor with no session user: the anonymous user row with
+/// The context of a visitor with no session user: the anonymous principal with
 /// the anonymous role's real permissions.
 ///
 /// This is what [`get_user_context`] returns for a request without a login, so a
 /// handler asking "could an anonymous visitor see this too?" gets exactly the
 /// answer an anonymous request would.
 pub async fn anonymous_user_context(state: &AppState) -> UserContext {
-    match crate::models::User::find_by_id(state.db(), Uuid::nil())
-        .await
-        .ok()
-        .flatten()
-    {
-        Some(user) => user_context_for(state, &user).await,
-        None => UserContext::anonymous(),
+    let mut ctx = UserContext::anonymous();
+    if let Ok(permissions) = state.permissions().anonymous_permissions().await {
+        ctx.permissions = permissions.into_iter().collect();
     }
+    ctx
 }
 
 /// The web failure policy for a permission load: **degrade to the deny-all set,

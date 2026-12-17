@@ -34,11 +34,11 @@ theorem decide_eq (f : AccessFacts) : decide_item_access f =
     cases step_published f <;> cases step_plugins f <;> rfl
 
 theorem step_bypass_some {f d} (h : step_bypass f = some d) :
-    d = allow .Bypass ∧ (f.viewer.admin = true ∨ f.viewer.background = true) := by
+    d = allow .Bypass ∧ f.viewer.admin = true := by
   unfold step_bypass at h; split at h <;> simp_all
 
-theorem step_bypass_none {f} : step_bypass f = none ↔ f.viewer.admin = false ∧ f.viewer.background = false := by
-  unfold step_bypass; split <;> rename_i h <;> cases ha : f.viewer.admin <;> cases hb : f.viewer.background <;> simp_all
+theorem step_bypass_none {f} : step_bypass f = none ↔ f.viewer.admin = false := by
+  unfold step_bypass; split <;> rename_i h <;> cases ha : f.viewer.admin <;> simp_all
 
 theorem step_stage_some {f d} (h : step_stage f = some d) :
     d = deny .StageMissing ∨ d = deny .InternalStageAnonymous := by
@@ -110,9 +110,10 @@ def own_grant (f : AccessFacts) : Bool :=
   (ROLE_GRANTS.filter (·.own)).any fun g =>
     has_permission f.viewer (g.permission f.operation f.item.item_type)
 
-/-- The viewer is the signed in author. -/
+/-- The viewer is the signed in author: a signed in person, never the
+background principal. -/
 def is_author (f : AccessFacts) : Prop :=
-  f.viewer.authenticated = true ∧ f.viewer.id = f.item.author_id
+  f.viewer.authenticated = true ∧ f.viewer.background = false ∧ f.viewer.id = f.item.author_id
 
 theorem step_roles_cases (f : AccessFacts) :
     (step_roles f = allow .RoleAny ∧ any_grant f = true)
@@ -126,15 +127,16 @@ theorem step_roles_cases (f : AccessFacts) :
               ∧ has_permission f.viewer VIEW_OWN_UNPUBLISHED = true))) := by
   have e : step_roles f =
       if any_grant f then allow .RoleAny
-      else if f.viewer.authenticated && f.viewer.id == f.item.author_id then
+      else if viewer_is_author f.viewer f.item.author_id then
         if own_grant f then allow .RoleOwn
         else if f.operation == "view" && f.viewer.authenticated && !f.item.published
             && has_permission f.viewer VIEW_OWN_UNPUBLISHED
         then allow .RoleOwnUnpublished
         else deny .NoGrant
       else deny .NoGrant := rfl
-  rw [e]; unfold is_author
+  rw [e]; unfold is_author viewer_is_author
   cases any_grant f <;> cases own_grant f <;> cases f.viewer.authenticated <;>
+    cases f.viewer.background <;>
     cases f.item.published <;> cases has_permission f.viewer VIEW_OWN_UNPUBLISHED <;>
     by_cases h1 : f.viewer.id = f.item.author_id <;> by_cases h2 : f.operation = "view" <;>
     simp [h1, h2, allow, deny]
@@ -182,22 +184,20 @@ theorem exempt_allow (e : Bool) : exempt e .Allow = .Allow := by cases e <;> rfl
 
 theorem exempt_ungoverned (e : Bool) : exempt e .Ungoverned = .Ungoverned := by cases e <;> rfl
 
-/-- The administrator and the background principal skip group rules. -/
+/-- The administrator skips group rules. -/
 theorem group_decision_of_skip {f : AccessFacts}
-    (h : f.viewer.admin = true ∨ f.viewer.background = true) :
-    group_decision f = .Ungoverned := by
-  rcases h with h | h <;> simp [group_decision, h]
+    (h : f.viewer.admin = true) :
+    group_decision f = .Ungoverned := by simp [group_decision, h]
 
-theorem group_decision_eq {f : AccessFacts} (ha : f.viewer.admin = false)
-    (hb : f.viewer.background = false) :
+theorem group_decision_eq {f : AccessFacts} (ha : f.viewer.admin = false) :
     group_decision f = exempt (has_permission f.viewer BYPASS_GROUP_ACCESS) (governed_decision f) := by
-  simp [group_decision, ha, hb]
+  simp [group_decision, ha]
 
 /-- A viewer no exemption reaches gets the governed answer itself. -/
 theorem group_decision_plain {f : AccessFacts} (h : bypasses_groups f.viewer = false) :
     group_decision f = governed_decision f := by
   simp only [bypasses_groups, Bool.or_eq_false_iff] at h
-  rw [group_decision_eq h.1.1 h.1.2, h.2, exempt_false]
+  rw [group_decision_eq h.1, h.2, exempt_false]
 
 theorem group_decision_unreadable {f : AccessFacts} (hu : f.groups = .Unreadable)
     (h : bypasses_groups f.viewer = false) : group_decision f = .Deny := by
@@ -305,7 +305,7 @@ def anonymous (v : ViewerFacts) : Prop :=
 
 /-- Default deny: when no step's grant condition holds, the answer is deny. -/
 theorem default_deny (f : AccessFacts)
-    (no_bypass : f.viewer.admin = false ∧ f.viewer.background = false)
+    (no_bypass : f.viewer.admin = false)
     (no_group_allow : group_decision f ≠ .Allow)
     (no_fast_path : ¬(f.operation = "view" ∧ stage_is_internal f.stage = false
       ∧ f.item.published = true ∧ has_permission f.viewer ACCESS_CONTENT = true))
@@ -341,7 +341,7 @@ theorem anonymous_never_on_internal_stage (f : AccessFacts) (anon : anonymous f.
     (internal : stage_is_internal f.stage = true) :
     decide_item_access f = deny .InternalStageAnonymous := by
   obtain ⟨hauth, hadmin, hbg⟩ := anon
-  have hb : step_bypass f = none := step_bypass_none.mpr ⟨hadmin, hbg⟩
+  have hb : step_bypass f = none := step_bypass_none.mpr hadmin
   have hs : step_stage f = some (deny .InternalStageAnonymous) := by
     unfold step_stage
     cases hst : f.stage with
@@ -357,7 +357,7 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
     (decide_item_access f).step ≠ .PublishedFastPath ∧
     ((decide_item_access f).allowed = true ↔
       ((decide_item_access f).step = .Bypass
-        ∧ (f.viewer.admin = true ∨ f.viewer.background = true))
+        ∧ (f.viewer.admin = true))
       ∨ ((decide_item_access f).step = .GroupAllow
         ∧ group_decision f = .Allow
         ∧ ¬(f.viewer.authenticated = false ∧ stage_is_internal f.stage = true))
@@ -368,11 +368,13 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
           ∨ has_permission f.viewer ("view any " ++ f.item.item_type) = true
           ∨ has_permission f.viewer ("view " ++ f.item.item_type ++ " content") = true))
       ∨ ((decide_item_access f).step = .RoleOwn
-        ∧ f.viewer.authenticated = true ∧ f.viewer.id = f.item.author_id
+        ∧ f.viewer.authenticated = true ∧ f.viewer.background = false
+        ∧ f.viewer.id = f.item.author_id
         ∧ (has_permission f.viewer "view own content" = true
           ∨ has_permission f.viewer ("view own " ++ f.item.item_type) = true))
       ∨ ((decide_item_access f).step = .RoleOwnUnpublished
-        ∧ f.viewer.authenticated = true ∧ f.viewer.id = f.item.author_id
+        ∧ f.viewer.authenticated = true ∧ f.viewer.background = false
+        ∧ f.viewer.id = f.item.author_id
         ∧ has_permission f.viewer VIEW_OWN_UNPUBLISHED = true)) := by
   have cases' := decide_cases f
   constructor
@@ -399,10 +401,10 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
       · right; right; left; rw [hd]
         exact ⟨rfl, (grant_reaches_unpublished unpublished).mp hgr, hdn, step_groups_none hg⟩
     · rw [h] at hallowed ⊢
-      rcases step_roles_cases f with ⟨hr, ha⟩ | ⟨hr, _, ⟨hau, hid⟩, ho⟩ | ⟨hr, _, ⟨hau, hid⟩, _, _, _, hv⟩ | ⟨hr, _⟩
+      rcases step_roles_cases f with ⟨hr, ha⟩ | ⟨hr, _, ⟨hau, hbg, hid⟩, ho⟩ | ⟨hr, _, ⟨hau, hbg, hid⟩, _, _, _, hv⟩ | ⟨hr, _⟩
       · right; right; right; left; rw [hr]; exact ⟨rfl, (any_grant_view view).mp ha⟩
-      · right; right; right; right; left; rw [hr]; exact ⟨rfl, hau, hid, (own_grant_view view).mp ho⟩
-      · right; right; right; right; right; rw [hr]; exact ⟨rfl, hau, hid, hv⟩
+      · right; right; right; right; left; rw [hr]; exact ⟨rfl, hau, hbg, hid, (own_grant_view view).mp ho⟩
+      · right; right; right; right; right; rw [hr]; exact ⟨rfl, hau, hbg, hid, hv⟩
       · rw [hr] at hallowed; simp [deny] at hallowed
   · rintro (⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩) <;> exact allowed_of_step h rfl
 
@@ -452,8 +454,8 @@ theorem step_groups_of_allow {f : AccessFacts} (h : group_decision f = .Allow) :
 theorem unpublished_view_allowed_when (f : AccessFacts) (view : f.operation = "view")
     (unpublished : f.item.published = false)
     (opens :
-      -- Bypass: the administrator or the background principal.
-      (f.viewer.admin = true ∨ f.viewer.background = true)
+      -- Bypass: the administrator.
+      (f.viewer.admin = true)
       ∨ (f.stage ≠ .Missing ∧ ¬(stage_is_internal f.stage = true ∧ f.viewer.authenticated = false)
         -- GroupAllow: a governing group grants the view.
         ∧ (group_decision f = .Allow
@@ -465,7 +467,7 @@ theorem unpublished_view_allowed_when (f : AccessFacts) (view : f.operation = "v
               ∨ has_permission f.viewer ("view any " ++ f.item.item_type) = true
               ∨ has_permission f.viewer ("view " ++ f.item.item_type ++ " content") = true
               -- RoleOwn and RoleOwnUnpublished: the signed in author.
-              ∨ (f.viewer.authenticated = true ∧ f.viewer.id = f.item.author_id
+              ∨ (f.viewer.authenticated = true ∧ f.viewer.background = false ∧ f.viewer.id = f.item.author_id
                 ∧ (has_permission f.viewer "view own content" = true
                   ∨ has_permission f.viewer ("view own " ++ f.item.item_type) = true
                   ∨ has_permission f.viewer VIEW_OWN_UNPUBLISHED = true))))))) :
@@ -473,23 +475,23 @@ theorem unpublished_view_allowed_when (f : AccessFacts) (view : f.operation = "v
   rcases opens with hb | ⟨found, hint, hg | ⟨hu, hnd, hrest⟩⟩
   · rw [decide_eq]
     have : step_bypass f = some (allow .Bypass) := by
-      unfold step_bypass; rcases hb with h | h <;> simp [h]
+      unfold step_bypass; simp [hb]
     rw [this]; rfl
-  · by_cases hb : f.viewer.admin = true ∨ f.viewer.background = true
+  · by_cases hb : f.viewer.admin = true
     · rw [decide_eq]
       have : step_bypass f = some (allow .Bypass) := by
-        unfold step_bypass; rcases hb with h | h <;> simp [h]
+        unfold step_bypass; simp [hb]
       rw [this]; rfl
     · have hbn : step_bypass f = none := step_bypass_none.mpr (by
-        cases ha : f.viewer.admin <;> cases hbg : f.viewer.background <;> simp_all)
+        cases ha : f.viewer.admin <;> simp_all)
       rw [decide_eq, hbn, step_stage_none_of found hint, step_groups_of_allow hg]; rfl
-  · by_cases hb : f.viewer.admin = true ∨ f.viewer.background = true
+  · by_cases hb : f.viewer.admin = true
     · rw [decide_eq]
       have : step_bypass f = some (allow .Bypass) := by
-        unfold step_bypass; rcases hb with h | h <;> simp [h]
+        unfold step_bypass; simp [hb]
       rw [this]; rfl
     · have hbn : step_bypass f = none := step_bypass_none.mpr (by
-        cases ha : f.viewer.admin <;> cases hbg : f.viewer.background <;> simp_all)
+        cases ha : f.viewer.admin <;> simp_all)
       have hpub : step_published f = none :=
         step_published_none_of (fun ⟨_, _, h, _⟩ => by simp [unpublished] at h)
       rw [decide_eq, hbn, step_stage_none_of found hint, step_groups_none_iff.mpr hu, hpub]
@@ -512,11 +514,11 @@ theorem unpublished_view_allowed_when (f : AccessFacts) (view : f.operation = "v
         · rw [h]; rfl
         · rw [h]; rfl
         · exfalso
-          rcases hrest' with h1 | h1 | h1 | ⟨hau, hid, hperm⟩
+          rcases hrest' with h1 | h1 | h1 | ⟨hau, hbg, hid, hperm⟩
           · have := (any_grant_view view).mpr (Or.inl h1); simp_all
           · have := (any_grant_view view).mpr (Or.inr (Or.inl h1)); simp_all
           · have := (any_grant_view view).mpr (Or.inr (Or.inr h1)); simp_all
-          · obtain ⟨ho, hn⟩ := hown ⟨hau, hid⟩
+          · obtain ⟨ho, hn⟩ := hown ⟨hau, hbg, hid⟩
             rcases hperm with h2 | h2 | h2
             · have := (own_grant_view view).mpr (Or.inl h2); simp_all
             · have := (own_grant_view view).mpr (Or.inr h2); simp_all
@@ -531,7 +533,7 @@ theorem plugin_deny_wins (f : AccessFacts) (deny_in : .Deny ∈ f.plugins) :
       ∨ step_stage f = some (decide_item_access f)
       ∨ (group_decision f ≠ .Ungoverned ∧ step_groups f = some (decide_item_access f))
       ∨ (decide_item_access f).step = .PublishedFastPath)
-    ∧ (f.viewer.admin = false → f.viewer.background = false
+    ∧ (f.viewer.admin = false
       → f.stage ≠ .Missing
       → ¬(stage_is_internal f.stage = true ∧ f.viewer.authenticated = false)
       → group_decision f = .Ungoverned
@@ -550,8 +552,8 @@ theorem plugin_deny_wins (f : AccessFacts) (deny_in : .Deny ∈ f.plugins) :
     · right; right; right; right; rw [(step_published_some h).1]; rfl
     · left; rw [hp] at h; exact (Option.some.inj h).symm
     · rw [hp] at hn; cases hn
-  · intro ha hb found hint hg hpub
-    rw [decide_eq, step_bypass_none.mpr ⟨ha, hb⟩, step_stage_none_of found hint,
+  · intro ha found hint hg hpub
+    rw [decide_eq, step_bypass_none.mpr ha, step_stage_none_of found hint,
       step_groups_none_iff.mpr hg, step_published_none_of hpub, hp]
 
 /-! ## Theorem 5: private groups -/
@@ -595,14 +597,14 @@ in allows it to an active member or through a type that is not private,
 or when the item is a group the viewer is an active member of; otherwise
 it is group rules that allow it. This holds whether or not the item is
 itself a group. A type that does not govern view hides nothing, the
-administrator and the background principal skip group rules, and
+administrator skips group rules, and
 `bypass group access` keeps only what a group allows. -/
 theorem private_groups (f : AccessFacts) (view : f.operation = "view")
     (own_type : Option GroupTypeFacts) (own_standing : Standing) (listed : Bool)
     (gs : List GroupStanding)
     (facts : f.groups = .Read own_type own_standing listed gs) :
     -- The rule.
-    ((f.viewer.admin = false → f.viewer.background = false
+    ((f.viewer.admin = false
         → has_permission f.viewer BYPASS_GROUP_ACCESS = false
         → listed = true → (∃ g ∈ gs, governs g.group_type "view" = true)
         → ((decide_item_access f).allowed = true →
@@ -618,9 +620,9 @@ theorem private_groups (f : AccessFacts) (view : f.operation = "view")
     -- govern `view` hides nothing.
     ∧ (own_type = none → (∀ g ∈ gs, governs g.group_type "view" = false)
         → decide_item_access f = decide_item_access { f with groups := .none })
-    -- Limit 2: the administrator and the background principal skip group
+    -- Limit 2: the administrator skips group
     -- rules.
-    ∧ ((f.viewer.admin = true ∨ f.viewer.background = true)
+    ∧ ((f.viewer.admin = true)
         → decide_item_access f = decide_item_access { f with groups := .none })
     -- Limit 3: `bypass group access` drops a group's Deny: unless a group
     -- allows, the answer is the one without groups.
@@ -629,9 +631,9 @@ theorem private_groups (f : AccessFacts) (view : f.operation = "view")
   have none_none : step_groups { f with groups := .none } = none :=
     step_groups_none_iff.mpr (group_decision_no_groups f)
   refine ⟨?_, ?_, ?_, ?_⟩
-  · intro ha hb hbp hl governed
+  · intro ha hbp hl governed
     subst hl
-    have hbyp : bypasses_groups f.viewer = false := by simp [bypasses_groups, ha, hb, hbp]
+    have hbyp : bypasses_groups f.viewer = false := by simp [bypasses_groups, ha, hbp]
     have hgd := group_decision_plain hbyp
     rw [governed_listed view facts] at hgd
     have henc := enclosing_governed (f := f) governed
@@ -690,7 +692,7 @@ a group. -/
 theorem private_group_content_hidden (f : AccessFacts) (view : f.operation = "view")
     (own_type : Option GroupTypeFacts) (own_standing : Standing) (gs : List GroupStanding)
     (facts : f.groups = .Read own_type own_standing true gs)
-    (ha : f.viewer.admin = false) (hb : f.viewer.background = false)
+    (ha : f.viewer.admin = false)
     (hbp : has_permission f.viewer BYPASS_GROUP_ACCESS = false)
     (governed : ∃ g ∈ gs, governs g.group_type "view" = true)
     (all_private : ∀ g ∈ gs, governs g.group_type "view" = true →
@@ -699,7 +701,7 @@ theorem private_group_content_hidden (f : AccessFacts) (view : f.operation = "vi
     (not_own_member : own_type.isSome = true → own_standing.membership ≠ .Active) :
     (decide_item_access f).allowed = false := by
   obtain ⟨rule, _, _, _⟩ := private_groups f view own_type own_standing true gs facts
-  obtain ⟨only_group, _⟩ := rule ha hb hbp rfl governed
+  obtain ⟨only_group, _⟩ := rule ha hbp rfl governed
   cases hallowed : (decide_item_access f).allowed
   · rfl
   · rcases only_group hallowed with ⟨_, g, hg, hgov, _, hact | hpub⟩ | ⟨hsome, hact⟩
@@ -872,8 +874,8 @@ theorem MoreGrants.scope_mono {t : GroupTypeFacts} {s s' : Standing} {p : String
     · exact ⟨hp, Or.inr h⟩
 
 theorem MoreGrants.meets_eq (c : Cond) : meets f' c = meets f c := by
-  have hi := m.item; have ha := m.authenticated; have hid := m.id
-  cases c <;> simp only [meets, hi, ha, hid]
+  have hi := m.item; have ha := m.authenticated; have hid := m.id; have hb := m.background
+  cases c <;> simp only [meets, viewer_is_author, hi, ha, hid, hb]
 
 theorem MoreGrants.allowed_by_mono {t : GroupTypeFacts} {s s' : Standing} {cs : List Clause}
     (hs : s.le s') (h : allowed_by f t s cs = true) : allowed_by f' t s' cs = true := by
@@ -988,19 +990,19 @@ theorem MoreGrants.governed_mono :
 
 /-- More grants keep a group's Allow. -/
 theorem MoreGrants.group_allow (h : group_decision f = .Allow) : group_decision f' = .Allow := by
-  cases ha : f.viewer.admin <;> cases hb : f.viewer.background
-  · rw [group_decision_eq ha hb] at h
-    rw [group_decision_eq (by rw [m.admin, ha]) (by rw [m.background, hb]),
+  cases ha : f.viewer.admin
+  · rw [group_decision_eq ha] at h
+    rw [group_decision_eq (by rw [m.admin, ha]),
       m.governed_mono.1 (exempt_eq_allow h), exempt_allow]
-  all_goals (rw [group_decision_of_skip (by simp [ha, hb])] at h; cases h)
+  all_goals (rw [group_decision_of_skip (by simp [ha])] at h; cases h)
 
 /-- More grants never make a group deny what it left ungoverned: gaining
 `bypass group access` drops a Deny, and keeps an Allow. -/
 theorem MoreGrants.group_ungoverned (h : group_decision f = .Ungoverned) :
     group_decision f' ≠ .Deny := by
-  cases ha : f.viewer.admin <;> cases hb : f.viewer.background
-  · rw [group_decision_eq ha hb] at h
-    rw [group_decision_eq (by rw [m.admin, ha]) (by rw [m.background, hb])]
+  cases ha : f.viewer.admin
+  · rw [group_decision_eq ha] at h
+    rw [group_decision_eq (by rw [m.admin, ha])]
     cases hp : has_permission f.viewer BYPASS_GROUP_ACCESS
     · rw [hp, exempt_false] at h
       have := m.governed_mono.2 (by rw [h]; simp)
@@ -1008,10 +1010,10 @@ theorem MoreGrants.group_ungoverned (h : group_decision f = .Ungoverned) :
       · rw [exempt_false]; exact this
       · exact exempt_true_ne_deny _
     · rw [m.has_mono hp]; exact exempt_true_ne_deny _
-  all_goals (rw [group_decision_of_skip (by simp [m.admin, m.background, ha, hb])]; simp)
+  all_goals (rw [group_decision_of_skip (by simp [m.admin, ha])]; simp)
 
 theorem MoreGrants.bypass_eq : step_bypass f' = step_bypass f := by
-  unfold step_bypass; rw [m.admin, m.background]
+  unfold step_bypass; rw [m.admin]
 
 theorem MoreGrants.stage_eq : step_stage f' = step_stage f := by
   unfold step_stage; rw [m.stage, m.authenticated]
@@ -1055,7 +1057,7 @@ theorem MoreGrants.own_grant_mono (h : own_grant f = true) : own_grant f' = true
 
 theorem MoreGrants.roles_mono (h : (step_roles f).allowed = true) :
     (step_roles f').allowed = true := by
-  have ha : is_author f' ↔ is_author f := by simp [is_author, m.authenticated, m.id, m.item]
+  have ha : is_author f' ↔ is_author f := by simp [is_author, m.authenticated, m.background, m.id, m.item]
   rcases step_roles_cases f with ⟨_, hany⟩ | ⟨_, _, hau, hown⟩ | ⟨_, _, hau, _, hop, hpub, hv⟩ | ⟨hr, _⟩
   · have := m.any_grant_mono hany
     rcases step_roles_cases f' with ⟨hr', _⟩ | ⟨hr', _⟩ | ⟨hr', _⟩ | ⟨_, hn, _⟩
@@ -1207,7 +1209,7 @@ theorem role_floor (t : GroupTypeFacts) (anon v : ViewerFacts) (s : Standing) (p
 
 theorem as_anonymous_meets {f : AccessFacts} {anon : ViewerFacts} (ha : anon.authenticated = false)
     {c : Cond} (h : meets (f.as_anonymous anon) c = true) : meets f c = true := by
-  cases c <;> simp_all [meets, AccessFacts.as_anonymous]
+  cases c <;> simp_all [meets, viewer_is_author, AccessFacts.as_anonymous]
 
 theorem as_anonymous_allowed_by {f : AccessFacts} {anon : ViewerFacts}
     (ha : anon.authenticated = false) {t : GroupTypeFacts} {s : Standing} {cs : List Clause}
@@ -1291,18 +1293,17 @@ A signed in person, a pending, invited or active member never sees less of a
 group or its content than the anonymous visitor does. -/
 theorem group_floor (f : AccessFacts) (anon : ViewerFacts) (ha : anon.authenticated = false)
     (h : group_decision (f.as_anonymous anon) = .Allow) : group_decision f ≠ .Deny := by
-  cases hfa : f.viewer.admin <;> cases hfb : f.viewer.background
-  · rw [group_decision_eq hfa hfb]
-    cases haa : anon.admin <;> cases hab : anon.background
+  cases hfa : f.viewer.admin
+  · rw [group_decision_eq hfa]
+    cases haa : anon.admin
     · have ha' : (f.as_anonymous anon).viewer.admin = false := haa
-      have hb' : (f.as_anonymous anon).viewer.background = false := hab
-      rw [group_decision_eq ha' hb'] at h
+      rw [group_decision_eq ha'] at h
       rw [as_anonymous_governed ha |>.1 (exempt_eq_allow h), exempt_allow]
       simp
     all_goals
       rw [group_decision_of_skip (f := f.as_anonymous anon)
-        (by simp [AccessFacts.as_anonymous, haa, hab])] at h
+        (by simp [AccessFacts.as_anonymous, haa])] at h
       cases h
-  all_goals rw [group_decision_of_skip (by simp [hfa, hfb])]; simp
+  all_goals rw [group_decision_of_skip (by simp [hfa])]; simp
 
 end Trovato.Access

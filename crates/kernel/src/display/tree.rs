@@ -27,6 +27,9 @@ pub struct DisplayTree {
     /// The kernel behaviours its looks and groups need, nested lenses
     /// included: what the page attaches, each once.
     pub behaviours: std::collections::BTreeSet<Behaviour>,
+    /// The item's page builder content holds the page's `<h1>` (a Hero at
+    /// level 1): a lens leaves out its own title heading when it is set.
+    pub page_heading: bool,
 }
 
 /// One item seen through one lens.

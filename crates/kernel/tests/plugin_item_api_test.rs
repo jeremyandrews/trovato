@@ -545,7 +545,7 @@ async fn a_background_call_without_the_capability_is_refused() {
     ] {
         let answer = run(
             &pool,
-            UserContext::background(),
+            common::system_context(&pool).await,
             &items,
             func,
             &payload,
@@ -582,7 +582,7 @@ async fn a_background_call_with_the_capability_acts_with_kernel_authority() {
 
     let answer = run(
         &pool,
-        UserContext::background(),
+        common::system_context(&pool).await,
         &items,
         "get-item",
         &id.to_string(),
@@ -599,7 +599,7 @@ async fn a_background_call_with_the_capability_acts_with_kernel_authority() {
 
     let saved = run(
         &pool,
-        UserContext::background(),
+        common::system_context(&pool).await,
         &items,
         "save-item",
         &json!({"id": id.to_string(), "status": 1}).to_string(),
@@ -723,7 +723,7 @@ async fn an_unbound_item_service_is_its_own_refusal() {
     let services =
         RequestServices::for_background(pool.clone(), None, None, reqwest::Client::new());
     let state = PluginState::with_db_policy(
-        RequestState::new(UserContext::background(), services),
+        RequestState::new(common::system_context(&pool).await, services),
         "item_probe".to_string(),
         Arc::new(DbPolicy::default()),
         ResourceLimits::default(),
@@ -1127,7 +1127,7 @@ async fn a_background_write_with_the_capability_fires_the_taps() {
     let payload = json!({"id": id.to_string(), "title": title, "status": 1}).to_string();
     let answer = run(
         &pool,
-        UserContext::background(),
+        common::system_context(&pool).await,
         &w.items,
         "save-item",
         &payload,

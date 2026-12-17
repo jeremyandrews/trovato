@@ -40,6 +40,14 @@ const CONFIG_KEY_PRICING: &str = "ai_pricing";
 /// that relied on the old, unlimited default.
 pub const DEFAULT_ANONYMOUS_TOKEN_LIMIT: u64 = 100_000;
 
+/// The key the usage log records every anonymous visitor's AI calls under, so
+/// the shared anonymous cap can meter them. A usage bucket, not an account: it
+/// is never compared to learn who is acting ([`AiCaller::for_context`] decides
+/// that from the actor), and no row of `users` is read through it.
+///
+/// [`AiCaller::for_context`]: crate::services::ai_provider::AiCaller::for_context
+pub const ANONYMOUS_USAGE_KEY: Uuid = Uuid::nil();
+
 /// Price of a single model, per 1,000 tokens (P11c / D-44).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelPrice {
@@ -682,22 +690,76 @@ impl AiTokenBudgetService {
     // Budget enforcement
     // -------------------------------------------------------------------------
 
-    /// Check whether a user's token budget allows a request.
+    /// Check whether the anonymous visitors' shared budget allows a request.
+    ///
+    /// Anonymous visitors share one site-level cap: the `anonymous user`
+    /// role's limit for this provider, metered against every call made for an
+    /// anonymous visitor (all recorded under [`ANONYMOUS_USAGE_KEY`]). An
+    /// explicit entry, 0 included, is honored as written; no entry at all gets
+    /// [`DEFAULT_ANONYMOUS_TOKEN_LIMIT`], because nobody has to sign in to
+    /// reach these calls, and a site that never opened the budget screen
+    /// otherwise has no brake at all on anonymous spend. One visitor cannot be
+    /// told from another, so a per-visitor budget would be a per-IP budget,
+    /// which is what the rate limiter is for; this cap bounds the site's spend.
+    pub async fn check_anonymous_budget(
+        &self,
+        pool: &PgPool,
+        provider_id: &str,
+    ) -> Result<BudgetCheckResult> {
+        let config = self.get_config().await?;
+        let configured = config
+            .as_ref()
+            .and_then(|c| c.defaults.get(provider_id))
+            .and_then(|roles| roles.get(ANONYMOUS_ROLE_NAME))
+            .copied();
+        let limit = configured.unwrap_or(DEFAULT_ANONYMOUS_TOKEN_LIMIT);
+        let period = config.as_ref().map_or(BudgetPeriod::Monthly, |c| c.period);
+        let action = config
+            .as_ref()
+            .map_or(BudgetAction::Deny, |c| c.action_on_limit);
+
+        if limit == 0 {
+            return Ok(BudgetCheckResult {
+                allowed: true,
+                remaining: None,
+                limit: 0,
+                used: 0,
+                action,
+            });
+        }
+
+        let since = period.period_start();
+        let used = self
+            .get_usage_for_period(pool, ANONYMOUS_USAGE_KEY, provider_id, since)
+            .await?;
+        Ok(if used >= limit {
+            BudgetCheckResult {
+                allowed: false,
+                remaining: Some(0),
+                limit,
+                used,
+                action,
+            }
+        } else {
+            BudgetCheckResult {
+                allowed: true,
+                remaining: Some(limit - used),
+                limit,
+                used,
+                action,
+            }
+        })
+    }
+
+    /// Check whether a signed in person's token budget allows a request.
     ///
     /// Resolves the effective limit using the budget resolution order:
     /// 1. Per-user override
     /// 2. Per-role default (highest among user's roles)
-    /// 3. Without configuration, anonymous callers share [`DEFAULT_ANONYMOUS_TOKEN_LIMIT`] per provider and period. Other callers have unlimited usage.
+    /// 3. Without configuration, unlimited usage.
     ///
-    /// The nil user id is every anonymous visitor at once: its limit is the
-    /// `anonymous user` role's, a site-level cap on anonymous spend. Unlike
-    /// every other role, an anonymous visitor with no configured limit does
-    /// not fall through to "unlimited": it gets
-    /// [`DEFAULT_ANONYMOUS_TOKEN_LIMIT`], because nobody has to sign in to
-    /// reach these calls, and a site that never opened the budget screen
-    /// otherwise has no brake at all on anonymous spend. An operator who
-    /// configures the anonymous role explicitly, including an explicit `0`,
-    /// still means exactly that: unlimited is a choice, not a default.
+    /// An anonymous visitor is [`Self::check_anonymous_budget`], chosen by who
+    /// is acting, never by an id.
     pub async fn check_budget(
         &self,
         pool: &PgPool,
@@ -705,59 +767,6 @@ impl AiTokenBudgetService {
         provider_id: &str,
     ) -> Result<BudgetCheckResult> {
         let config = self.get_config().await?;
-
-        if user_id.is_nil() {
-            // Anonymous visitors share one site-level cap: the `anonymous
-            // user` role's limit for this provider, metered against every
-            // call made for an anonymous visitor (all recorded under the nil
-            // user id). An explicit entry, 0 included, is honored as written;
-            // no entry at all gets the default cap. One visitor cannot be
-            // told from another, so a per-visitor budget would be a per-IP
-            // budget, which is what the rate limiter is for; this cap bounds
-            // the site's spend.
-            let configured = config
-                .as_ref()
-                .and_then(|c| c.defaults.get(provider_id))
-                .and_then(|roles| roles.get(ANONYMOUS_ROLE_NAME))
-                .copied();
-            let limit = configured.unwrap_or(DEFAULT_ANONYMOUS_TOKEN_LIMIT);
-            let period = config.as_ref().map_or(BudgetPeriod::Monthly, |c| c.period);
-            let action = config
-                .as_ref()
-                .map_or(BudgetAction::Deny, |c| c.action_on_limit);
-
-            if limit == 0 {
-                return Ok(BudgetCheckResult {
-                    allowed: true,
-                    remaining: None,
-                    limit: 0,
-                    used: 0,
-                    action,
-                });
-            }
-
-            let since = period.period_start();
-            let used = self
-                .get_usage_for_period(pool, user_id, provider_id, since)
-                .await?;
-            return Ok(if used >= limit {
-                BudgetCheckResult {
-                    allowed: false,
-                    remaining: Some(0),
-                    limit,
-                    used,
-                    action,
-                }
-            } else {
-                BudgetCheckResult {
-                    allowed: true,
-                    remaining: Some(limit - used),
-                    limit,
-                    used,
-                    action,
-                }
-            });
-        }
 
         let Some(config) = config else {
             return Ok(BudgetCheckResult {

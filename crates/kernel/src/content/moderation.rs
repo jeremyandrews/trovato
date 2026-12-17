@@ -223,9 +223,7 @@ impl ModerationWorkflow {
         // Any transition between the two states may carry the grant, so two
         // transitions with the same endpoints are each usable on their own.
         self.transitions.iter().any(|t| {
-            t.to == to
-                && t.from.iter().any(|f| f == from)
-                && (user.is_background() || user.can(&self.permission(&t.id)))
+            t.to == to && t.from.iter().any(|f| f == from) && user.can(&self.permission(&t.id))
         })
     }
 

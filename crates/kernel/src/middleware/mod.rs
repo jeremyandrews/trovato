@@ -37,10 +37,10 @@ pub use page_cache::page_cache_lookup;
 pub use path_alias::{EXACT_ALIAS_CAPACITY, path_alias_fallback, resolve_path_alias};
 pub use query_profiler::{ServerTimingDetail, track_request_timing};
 pub use rate_limit::{
-    BUCKETS, ClientIp, DEFAULT_STATIC_PREFIXES, RateLimitCaller, RateLimitConfig, RateLimiter,
-    SiteBudget, SiteRateLimits, bucket_config_key, bucket_env_key, categorize_path,
-    categorize_path_with, check_authenticated_rate_limit, check_rate_limit, rate_limit_response,
-    resolve_client_ip, role_config_key, role_env_key, role_key,
+    BUCKETS, Checked, ClientIp, DEFAULT_STATIC_PREFIXES, RateLimitCaller, RateLimitConfig,
+    RateLimiter, SiteBudget, SiteRateLimits, bucket_config_key, bucket_env_key, categorize_path,
+    categorize_path_with, check_authenticated_rate_limit, check_rate_limit, limit_event_site,
+    rate_limit_response, resolve_client_ip, role_config_key, role_env_key, role_key,
 };
 pub use redirect::check_redirect;
 pub use requested_path::{RequestedPath, RequestedPathAndQuery};

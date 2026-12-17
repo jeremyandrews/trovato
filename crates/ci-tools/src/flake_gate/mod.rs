@@ -1,0 +1,447 @@
+//! The flake gate: the tests a change adds or changes prove stable before
+//! merge.
+//!
+//! ```text
+//! ./scripts/flake-gate.sh [--base REF] [--select-only] [--prebuilt MANIFEST]
+//! FLAKE_GATE_SEED=<base seed> ./scripts/flake-gate.sh   # repeat a run's orders
+//! ```
+//!
+//! Selection (by diff against the merge base of HEAD and REF, default
+//! origin/main, working tree included):
+//!
+//! * A test function (`#[test]`, `#[tokio::test]` and every attribute whose
+//!   path ends in `test`) with a changed line between its first attribute and
+//!   its closing brace is selected.
+//! * A changed line in an integration test file outside every test function
+//!   (a helper, a static, a `use`, a macro) selects every test of that file.
+//! * A changed line in a unit test module (`#[cfg(test)] mod`, a file its
+//!   parent declares under `#[cfg(test)]` or by `#[path]` as a test module,
+//!   or a file named `tests.rs` or `*_test(s).rs` under `src/`) outside every
+//!   test function selects every test of that module; a changed item of a
+//!   test only helper module also selects the unit tests of the package that
+//!   use it.
+//! * A file in a subdirectory of a `tests/` directory that targets include as
+//!   a module (`mod agent_guide;`) counts as part of those targets.
+//! * A changed item in a shared test helper (crates/kernel-test-common/src,
+//!   crates/test-utils/src, `tests/common/`, a `tests/` module no target
+//!   includes) selects every test of each integration test file that names
+//!   the item or a helper item that, directly or not, uses it. A changed
+//!   `use` there counts as the names it brings in.
+//! * A changed fixture that is not Rust (a data file under a `tests/`
+//!   directory, anything in a test plugin, plugins/test_*) selects every test
+//!   of each file that names the file, a directory it is in, or the plugin.
+//! * Lines that are only whitespace or comments select nothing; a line of a
+//!   string literal is code. Production code outside test modules selects
+//!   nothing: the gate is about tests. Doc tests, the Playwright specs under
+//!   tests/ and the scripts' own tests are not run by the gate.
+//!
+//! Run: each selected test runs [`RUNS`] (20) times. One run is two processes
+//! at once (lanes A and B) of the binary that holds the test, both on the
+//! same database, Redis and system temporary directory, as two local shard
+//! lanes or two concurrent CI jobs on one machine would be. Each process runs
+//! the selected tests of its target together with the target's other tests
+//! (when the target's weight in .config/ci-test-weights.txt is at most
+//! [`NEIGHBOUR_MAX_WEIGHT`] seconds), at the machine's parallelism
+//! (--test-threads), in a shuffled order (libtest's --shuffle-seed, a seed
+//! per lane and run, all derived from one printed base seed). Any failure in
+//! any process fails the gate, and the gate stops after the run it happened
+//! in, printing the test, the run, the lane, the seed, the command that
+//! reproduces it and the output.
+//!
+//! More than [`SAMPLE_CAP`] selected tests: a seeded sample of
+//! [`SAMPLE_CAP`] runs [`RUNS`] times and the rest [`REDUCED_RUNS`] (5)
+//! times; both lists are printed. No test the selection names runs fewer
+//! than [`REDUCED_RUNS`] times, and a selected test that the binary does not
+//! list fails the gate rather than running zero times. There is no switch
+//! that skips a test or lowers the counts.
+//!
+//! Binaries: with --prebuilt (CI), the manifest `scripts/ci-test-shard.sh`
+//! PREBUILD wrote; the kernel's targets run from the bundle (one process per
+//! target, `--exact` names), the rest from their own binaries. Unit tests,
+//! and every test without --prebuilt, are built here with
+//! `cargo test --no-run`.
+//!
+//! Needs git and cargo for the selection; PostgreSQL and Redis
+//! (DATABASE_URL, REDIS_URL) for a run that selected integration tests.
+//! docs/testing-ci.md, "The flake gate", says how to read a failure.
+//!
+//! The source is read as text, not parsed ([`lex`]), and its regular
+//! expressions are those the gate had when it was Python; where Python's
+//! `re` and the `regex` crate differ (a lookbehind, the empty alternation, a
+//! word character outside ASCII) the code says how it keeps Python's answer.
+
+pub mod lex;
+pub mod pyrandom;
+pub mod run;
+pub mod select;
+
+#[cfg(test)]
+mod tests;
+
+use std::io::Write;
+use std::path::PathBuf;
+
+pub use run::{Binary, Logs, Unit, cargo_build, list_tests, load_weights, plan_units, run_gate};
+pub use select::{Pick, select};
+
+/// How many times each selected test runs.
+pub const RUNS: usize = 20;
+/// How many times a selected test outside the sample runs.
+pub const REDUCED_RUNS: usize = 5;
+/// Past this many selected tests, a sample of this many runs [`RUNS`] times.
+pub const SAMPLE_CAP: usize = 40;
+/// Seconds, the sum of a target's two CI passes (.config/ci-test-weights.txt):
+/// a target at most this heavy runs whole beside its selected tests in every
+/// run; a heavier one runs only its selected tests, so twenty runs of it stay
+/// inside the gate's budget. About ten seconds a pass.
+pub const NEIGHBOUR_MAX_WEIGHT: f64 = 20.0;
+
+/// Why the gate stopped early: an exit code, and a message for stderr.
+#[derive(Debug)]
+pub struct Fail {
+    /// The exit code.
+    pub code: i32,
+    /// Printed to stderr, when there is one.
+    pub message: Option<String>,
+}
+
+impl Fail {
+    /// Exit 1 with `message` on stderr.
+    pub fn msg(message: String) -> Self {
+        Fail {
+            code: 1,
+            message: Some(message),
+        }
+    }
+
+    /// Exit `code`, everything already printed.
+    pub fn code(code: i32) -> Self {
+        Fail {
+            code,
+            message: None,
+        }
+    }
+}
+
+impl From<std::io::Error> for Fail {
+    fn from(e: std::io::Error) -> Self {
+        Fail::msg(format!("flake gate: writing the output: {e}"))
+    }
+}
+
+/// Prints the notes and the selection.
+pub fn print_selection(
+    picks: &[Pick],
+    notes: &[String],
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    for n in notes {
+        writeln!(out, "note: {n}")?;
+    }
+    if picks.is_empty() {
+        writeln!(
+            out,
+            "flake gate: the change adds or changes no test; nothing to run."
+        )?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "flake gate: the change selects {} test(s) or test group(s):",
+        picks.len()
+    )?;
+    for p in picks {
+        let what = if p.test == "*" {
+            "every test"
+        } else {
+            p.test.as_str()
+        };
+        let where_ = if p.kind == "it" {
+            p.target.clone()
+        } else if p.target.is_empty() {
+            "unit tests".to_string()
+        } else {
+            format!("unit tests {}", p.target)
+        };
+        let ign = if p.ignored { " (#[ignore])" } else { "" };
+        writeln!(out, "  {} {where_}: {what}{ign}  [{}]", p.package, p.reason)?;
+    }
+    Ok(())
+}
+
+/// The command line: `--base REF`, `--select-only`, `--prebuilt MANIFEST`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Args {
+    /// The ref the change is measured against (its merge base with HEAD).
+    pub base: String,
+    /// Print the selection and stop.
+    pub select_only: bool,
+    /// Run from the binaries this PREBUILD manifest names.
+    pub prebuilt: Option<String>,
+}
+
+const USAGE: &str = "usage: flake-gate.sh [-h] [--base BASE] [--select-only] [--prebuilt PREBUILT]";
+
+const HELP: &str = "usage: flake-gate.sh [-h] [--base BASE] [--select-only] [--prebuilt PREBUILT]
+
+The flake gate (docs/testing-ci.md, \"The flake gate\").
+
+options:
+  -h, --help           show this help message and exit
+  --base BASE          the ref the change is measured against (its merge base
+                       with HEAD)
+  --select-only        print the selection and stop
+  --prebuilt PREBUILT  run from the binaries this PREBUILD manifest names
+";
+
+/// What parsing the command line decided.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Parsed {
+    /// Run with these arguments.
+    Run(Args),
+    /// Print this to stdout and exit 0 (`--help`).
+    Help,
+    /// Print this to stderr and exit 2.
+    Error(String),
+}
+
+/// Parses the arguments as `argparse` did: `--opt value`, `--opt=value`, and
+/// any unambiguous prefix of an option.
+pub fn parse_args(argv: &[String]) -> Parsed {
+    const LONG: [&str; 4] = ["--base", "--select-only", "--prebuilt", "--help"];
+    let mut args = Args {
+        base: "origin/main".into(),
+        ..Args::default()
+    };
+    let mut i = 0;
+    let err = |m: String| Parsed::Error(format!("{USAGE}\nflake-gate.sh: error: {m}\n"));
+    while i < argv.len() {
+        let a = &argv[i];
+        i += 1;
+        if a == "-h" {
+            return Parsed::Help;
+        }
+        if !a.starts_with("--") || a == "--" {
+            return err(format!(
+                "unrecognized arguments: {}",
+                argv[i - 1..].join(" ")
+            ));
+        }
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) => (f, Some(v.to_string())),
+            None => (a.as_str(), None),
+        };
+        let matches: Vec<&str> = if LONG.contains(&flag) {
+            vec![flag]
+        } else {
+            LONG.iter()
+                .copied()
+                .filter(|l| l.starts_with(flag))
+                .collect()
+        };
+        let opt = match matches.as_slice() {
+            [one] => *one,
+            [] => return err(format!("unrecognized arguments: {a}")),
+            many => {
+                return err(format!(
+                    "ambiguous option: {flag} could match {}",
+                    many.join(", ")
+                ));
+            }
+        };
+        match opt {
+            "--help" => {
+                if let Some(v) = inline {
+                    return err(format!(
+                        "argument -h/--help: ignored explicit argument '{v}'"
+                    ));
+                }
+                return Parsed::Help;
+            }
+            "--select-only" => {
+                if let Some(v) = inline {
+                    return err(format!(
+                        "argument --select-only: ignored explicit argument '{v}'"
+                    ));
+                }
+                args.select_only = true;
+            }
+            _ => {
+                let value = match inline {
+                    Some(v) => v,
+                    None if i < argv.len() && !argv[i].starts_with('-') => {
+                        i += 1;
+                        argv[i - 1].clone()
+                    }
+                    None => return err(format!("argument {opt}: expected one argument")),
+                };
+                if opt == "--base" {
+                    args.base = value;
+                } else {
+                    // An empty manifest path is no manifest, as before.
+                    args.prebuilt = (!value.is_empty()).then_some(value);
+                }
+            }
+        }
+    }
+    Parsed::Run(args)
+}
+
+/// A `FLAKE_GATE_SEED` value as the base seed, or `None` when it is not
+/// one. The last lane's seed is the base plus `2 * RUNS - 1`, so a seed so
+/// large that it would not fit libtest's u64 is refused here, where Python
+/// passed it on and every process failed.
+pub fn parse_seed(value: &str) -> Option<u64> {
+    let s = value.parse::<u64>().ok()?;
+    (value.bytes().all(|b| b.is_ascii_digit()) && s <= u64::MAX - (2 * RUNS as u64 - 1))
+        .then_some(s)
+}
+
+/// The gate, as the command line runs it: returns the exit code.
+pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let args = match parse_args(argv) {
+        Parsed::Run(a) => a,
+        Parsed::Help => {
+            let _ = write!(out, "{HELP}");
+            return 0;
+        }
+        Parsed::Error(m) => {
+            let _ = write!(err, "{m}");
+            return 2;
+        }
+    };
+    match gate(&args, out) {
+        Ok(c) => c,
+        Err(f) => {
+            let _ = out.flush();
+            if let Some(m) = f.message {
+                let _ = writeln!(err, "{m}");
+            }
+            f.code
+        }
+    }
+}
+
+fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
+    let cwd =
+        std::env::current_dir().map_err(|e| Fail::msg(format!("the working directory: {e}")))?;
+    let root = PathBuf::from(select::git(&cwd, &["rev-parse", "--show-toplevel"])?.trim());
+    let merge_base = select::git(&root, &["merge-base", "HEAD", &args.base])?
+        .trim()
+        .to_string();
+    writeln!(
+        out,
+        "flake gate: changes since {} (merge base of HEAD and {}), working tree included",
+        merge_base.chars().take(12).collect::<String>(),
+        args.base
+    )?;
+    let (picks, notes) = select(&root, &merge_base)?;
+    print_selection(&picks, &notes, out)?;
+    if let Some(gh_out) = std::env::var_os("GITHUB_OUTPUT").filter(|v| !v.is_empty()) {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&gh_out)
+            .map_err(|e| Fail::msg(format!("GITHUB_OUTPUT: {e}")))?;
+        writeln!(f, "selected={}", picks.len())?;
+    }
+    if args.select_only || picks.is_empty() {
+        return Ok(0);
+    }
+    let runnable: Vec<Pick> = picks
+        .into_iter()
+        .filter(|p| !(p.ignored && p.test != "*"))
+        .collect();
+    if runnable.is_empty() {
+        writeln!(
+            out,
+            "flake gate: every selected test is #[ignore]; nothing to run."
+        )?;
+        return Ok(0);
+    }
+    if runnable.iter().any(|p| p.kind == "it") {
+        for var in ["DATABASE_URL", "REDIS_URL"] {
+            if std::env::var_os(var).is_none_or(|v| v.is_empty()) {
+                writeln!(
+                    out,
+                    "::error::flake gate: {var} is not set, and the change selects integration tests, which need \
+                     PostgreSQL and Redis (`docker compose up`; AGENTS.md, Commands)"
+                )?;
+                return Ok(1);
+            }
+        }
+    }
+    let seed_env = std::env::var("FLAKE_GATE_SEED").unwrap_or_default();
+    let seed: u64 = if seed_env.is_empty() {
+        use rand::Rng;
+        rand::rngs::OsRng.gen_range(1..(1u64 << 31))
+    } else {
+        match parse_seed(&seed_env) {
+            Some(s) => s,
+            _ => {
+                writeln!(
+                    out,
+                    "::error::flake gate: FLAKE_GATE_SEED must be the base seed a gate printed, a number, not {}",
+                    crate::pystr::repr(&seed_env)
+                )?;
+                return Ok(2);
+            }
+        }
+    };
+    let threads = cpu_count();
+    let mut units = plan_units(
+        &root,
+        &runnable,
+        args.prebuilt.as_deref(),
+        &mut cargo_build,
+        out,
+    )?;
+    if units.is_empty() {
+        writeln!(
+            out,
+            "::error::flake gate: the selection names tests, but none was found to run"
+        )?;
+        return Ok(1);
+    }
+    let mut rerun = vec![
+        "./scripts/flake-gate.sh".to_string(),
+        "--base".into(),
+        args.base.clone(),
+    ];
+    if let Some(p) = &args.prebuilt {
+        rerun.extend(["--prebuilt".into(), p.clone()]);
+    }
+    run_gate(
+        &mut units,
+        seed,
+        threads,
+        &crate::pystr::shlex_join(&rerun),
+        &Logs::from_env(),
+        out,
+    )
+}
+
+/// The machine's online logical CPUs, as Python's `os.cpu_count()` counts
+/// them (`sysconf(_SC_NPROCESSORS_ONLN)`, by `getconf`): not reduced by an
+/// affinity mask or a container's CPU quota, as
+/// `std::thread::available_parallelism` would be. 4 when neither answers.
+fn cpu_count() -> usize {
+    std::process::Command::new("getconf")
+        .arg("_NPROCESSORS_ONLN")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<usize>()
+                .ok()
+        })
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            std::thread::available_parallelism()
+                .ok()
+                .map(std::num::NonZero::get)
+        })
+        .unwrap_or(4)
+}

@@ -26,7 +26,6 @@ use trovato_kernel::gather::{
 };
 use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::user::ANONYMOUS_USER_ID;
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -258,17 +257,23 @@ fn a_row_links_the_author_when_the_viewer_may_see_profiles() {
     });
 }
 
-/// A deleted author's row: the anonymous display name, never a link.
+/// A deleted author's row: the `deleted user` account's name, never a link.
 #[test]
-fn a_row_with_a_deleted_author_shows_the_anonymous_name() {
+fn a_row_with_a_deleted_author_shows_the_deleted_user_name() {
     run_test(async {
         let app = shared_app().await;
         let marker = format!("rowauthor{}", Uuid::now_v7().simple());
-        create_item(app, &marker, "deleted", ANONYMOUS_USER_ID).await;
+        create_item(
+            app,
+            &marker,
+            "deleted",
+            common::deleted_user_id(&app.db).await,
+        )
+        .await;
 
         let rows = gather_rows(app, &marker, Vec::new(), profile_viewer()).await;
         assert_eq!(rows.len(), 1);
-        assert_eq!(author_name(&rows[0]), Some("anonymous"), "got {rows:?}");
+        assert_eq!(author_name(&rows[0]), Some("deleted user"), "got {rows:?}");
         assert_eq!(
             author_url(&rows[0]),
             None,
@@ -285,7 +290,13 @@ fn a_row_without_an_author_id_gets_no_author() {
     run_test(async {
         let app = shared_app().await;
         let marker = format!("rowauthor{}", Uuid::now_v7().simple());
-        create_item(app, &marker, "titleonly", ANONYMOUS_USER_ID).await;
+        create_item(
+            app,
+            &marker,
+            "titleonly",
+            common::deleted_user_id(&app.db).await,
+        )
+        .await;
 
         let rows = gather_rows(
             app,
@@ -326,7 +337,13 @@ fn a_mixed_result_set_resolves_every_row() {
             .expect("author id");
 
         create_item(app, &marker, "real", real_author).await;
-        create_item(app, &marker, "deleted", ANONYMOUS_USER_ID).await;
+        create_item(
+            app,
+            &marker,
+            "deleted",
+            common::deleted_user_id(&app.db).await,
+        )
+        .await;
 
         let rows = gather_rows(app, &marker, Vec::new(), plain_viewer()).await;
         assert_eq!(rows.len(), 2);
@@ -334,7 +351,7 @@ fn a_mixed_result_set_resolves_every_row() {
         let names: Vec<&str> = rows.iter().filter_map(author_name).collect();
         assert_eq!(names.len(), 2, "every row carries an author: {rows:?}");
         assert!(names.contains(&name.as_str()), "got {names:?}");
-        assert!(names.contains(&"anonymous"), "got {names:?}");
+        assert!(names.contains(&"deleted user"), "got {names:?}");
     });
 }
 

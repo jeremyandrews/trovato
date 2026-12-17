@@ -4,9 +4,10 @@
 //! The rule is the same for every principal, anonymous included: nothing is
 //! allowed unless the site configured it. A principal holds the permissions
 //! its roles grant, intersected with its token's scope when it acts through a
-//! token. Two principals bypass the role table: an administrator (the
-//! `users.is_admin` column, dropped by a token that lacks `full`) and the
-//! kernel's background principal. Background is never built from a request.
+//! token. One principal bypasses the role table: an administrator (the
+//! `users.is_admin` column, dropped by a token that lacks `full`). The kernel's
+//! background principal is the `system` service account and holds only what
+//! its role grants. It is never built from a request.
 //!
 //! Everything here is pure: no database, no cache, no clock. The loaders
 //! (`PermissionService`) fetch role grants and hand them in; the request
@@ -77,10 +78,12 @@ pub enum Kind {
         /// The assigned roles.
         roles: BTreeSet<RoleId>,
     },
-    /// The kernel's own cron and queue principal. Holds no permission; its
-    /// authority is [`Principal::bypasses_access`], read by the checks that
-    /// name it. Never built from a request.
-    Background,
+    /// The kernel's own cron and queue principal, the `system` service
+    /// account. It holds what its roles grant and nothing else.
+    System {
+        /// The roles of the service account.
+        roles: BTreeSet<RoleId>,
+    },
 }
 
 /// A principal and, when it acts through a token, the token's scopes.
@@ -122,10 +125,12 @@ impl Principal {
         }
     }
 
-    /// The kernel's background principal.
-    pub fn background() -> Self {
+    /// The kernel's background principal holding `roles`.
+    pub fn system(roles: impl IntoIterator<Item = RoleId>) -> Self {
         Self {
-            kind: Kind::Background,
+            kind: Kind::System {
+                roles: roles.into_iter().collect(),
+            },
             token: None,
         }
     }
@@ -168,7 +173,7 @@ impl Principal {
                 all.remove(&well_known::ANONYMOUS_ROLE_ID);
                 all
             }
-            Kind::Background => BTreeSet::new(),
+            Kind::System { roles } => roles.clone(),
         }
     }
 
@@ -180,13 +185,13 @@ impl Principal {
 
     /// Whether this is the background principal.
     pub fn is_background(&self) -> bool {
-        self.kind == Kind::Background
+        matches!(self.kind, Kind::System { .. })
     }
 
-    /// The two bypasses of the model: an administrator whose token (if any) is
-    /// `full`, and the background principal.
+    /// The one bypass of the model: an administrator whose token (if any) is
+    /// `full`. The background principal has none.
     pub fn bypasses_access(&self) -> bool {
-        self.is_admin() || self.is_background()
+        self.is_admin()
     }
 
     /// The permissions the roles grant this principal, narrowed by the token.
@@ -209,7 +214,7 @@ impl Principal {
     /// The one decision. `granted` is the principal's own role set, already
     /// loaded; the token narrows it, an administrator's flag adds the bypass
     /// (limited to the token's scope when the token lacks `full`), and nothing
-    /// else adds anything. The background principal holds no permission.
+    /// else adds anything. The background principal holds what its roles grant.
     pub fn allows(&self, granted: impl Fn(&str) -> bool, permission: &str) -> bool {
         if self.is_admin() {
             return true;
@@ -218,11 +223,10 @@ impl Principal {
             return false;
         }
         match &self.kind {
-            Kind::Background => false,
             // An administrator through a narrower token holds what the scope
             // grants of everything.
             Kind::Admin { .. } => true,
-            Kind::Anonymous | Kind::User { .. } => granted(permission),
+            Kind::Anonymous | Kind::User { .. } | Kind::System { .. } => granted(permission),
         }
     }
 }
@@ -316,7 +320,7 @@ mod tests {
                 0 => Kind::Anonymous,
                 1 => Kind::User { roles },
                 2 => Kind::Admin { roles },
-                _ => Kind::Background,
+                _ => Kind::System { roles },
             };
             Principal { kind, token }
         })
@@ -418,11 +422,10 @@ mod tests {
         }
 
         #[test]
-        fn only_admin_and_background_bypass(p in principal(), g in grants()) {
+        fn only_admin_bypasses(p in principal(), g in grants()) {
             prop_assert_eq!(
                 p.bypasses_access(),
-                (matches!(p.kind, Kind::Admin { .. }) && (p.token.is_none() || p.ceiling() == Some(Scope::Full)))
-                    || p.kind == Kind::Background
+                matches!(p.kind, Kind::Admin { .. }) && (p.token.is_none() || p.ceiling() == Some(Scope::Full))
             );
             // Without a bypass, `may` is exactly the effective set.
             if !p.bypasses_access() && !matches!(p.kind, Kind::Admin { .. }) {
@@ -430,10 +433,6 @@ mod tests {
                 for perm in POOL {
                     prop_assert_eq!(may(&p, &g, perm), eff.contains(*perm));
                 }
-            }
-            // The background principal holds no permission as such.
-            if p.is_background() {
-                prop_assert!(POOL.iter().all(|perm| !may(&p, &g, perm)));
             }
         }
 

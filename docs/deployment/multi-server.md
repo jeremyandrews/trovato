@@ -164,6 +164,26 @@ each server. In `host` mode each site's own request and write budget is
 counted there too, under `rate:site:<site id>` and `rate:site_writes:<site
 id>`, each expiring with its minute.
 
+In `host` mode each server also counts, per site, the requests and writes
+those budgets refuse, the requests the per address limit refuses on the
+site's host, and the redirect and alias cache entries skipped because the
+site holds its share. It keeps the counts in memory and adds them to Redis
+once a minute, into one hash per hour: `limit_events:<hour>`, the hour the
+events happened in, as Unix seconds divided by 3,600, with a field `<site id>:<kind>` per site and
+kind (`requests`, `writes`, `ip`, `redirect_cache`, `alias_cache`). Every
+server adds into the same hash, so the counts are the network's; each hash
+expires nine days after its hour began. Counts are written at least once: a
+flush whose reply is lost after Redis applied it is written again, so such a
+minute can count twice. The network administrator's report
+reads the last seven days of them (see
+[hosted tenancy](hosted-tenancy.md#when-a-site-keeps-hitting-its-limit)). A
+server that stops loses at most its last minute of counts; one that cannot
+reach Redis keeps them for its next try.
+
+The cache shares themselves are per server: each server's redirect and alias
+caches are its own, so a share bounds what one site holds on each server, and
+the report's fill column is the server that rendered the page.
+
 ## What stays per server, on purpose
 
 **AI circuit breakers.** Each server has its own breaker for each kind of AI

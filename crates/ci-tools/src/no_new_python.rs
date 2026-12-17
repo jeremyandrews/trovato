@@ -33,18 +33,6 @@ pub const ALLOWED_PYTHON: &[(&str, &str)] = &[
         "the B248 search timing harness, run by hand against a seeded site",
     ),
     (
-        "scripts/flake_gate.py",
-        "the flake gate's selection and runner; a port to Rust is its own piece of work",
-    ),
-    (
-        "scripts/flake_gate_test.py",
-        "the flake gate's and flake lint's tests, which go with them",
-    ),
-    (
-        "scripts/flake_lint.py",
-        "the flake lint; a port to Rust is its own piece of work",
-    ),
-    (
         "scripts/lean-case-count.py",
         "the Lean workflow's case count guard, run where no Rust toolchain is set up",
     ),
@@ -148,12 +136,12 @@ mod tests {
     fn a_stale_entry_fails() {
         let tracked: Vec<&str> = allowed()
             .into_iter()
-            .filter(|p| *p != "scripts/flake_lint.py")
+            .filter(|p| *p != "assets/brand/gen_final.py")
             .collect();
         assert_eq!(
             findings(tracked),
             [
-                "ALLOWED_PYTHON names scripts/flake_lint.py, which is not tracked any more: remove it"
+                "ALLOWED_PYTHON names assets/brand/gen_final.py, which is not tracked any more: remove it"
             ]
         );
     }

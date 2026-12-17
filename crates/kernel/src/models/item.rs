@@ -827,17 +827,18 @@ impl Item {
         .context("failed to find expired items")
     }
 
-    /// `(item id, revision id)` of past revisions whose own retention window
-    /// has passed at `now`, at most `limit`, leaving out `skip`. A revision that is its item's
-    /// current one, or a stage's pending one, is never listed.
+    /// `(item id, revision id, the item's site)` of past revisions whose own
+    /// retention window has passed at `now`, at most `limit`, leaving out `skip`.
+    /// A revision that is its item's current one, or a stage's pending one, is
+    /// never listed.
     pub async fn expired_revisions(
         pool: &PgPool,
         now: i64,
         limit: i64,
         skip: &[Uuid],
-    ) -> Result<Vec<(Uuid, Uuid)>> {
+    ) -> Result<Vec<(Uuid, Uuid, Uuid)>> {
         sqlx::query_as(
-            "SELECT r.item_id, r.id FROM item_revision r \
+            "SELECT r.item_id, r.id, i.tenant_id FROM item_revision r \
              JOIN item i ON i.id = r.item_id \
              WHERE r.retention_days IS NOT NULL \
                AND r.created + r.retention_days::bigint * 86400 <= $1 \

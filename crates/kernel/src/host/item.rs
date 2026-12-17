@@ -19,12 +19,12 @@
 //!   A denied read is indistinguishable from a missing item and writes `null`,
 //!   so the error cannot be used to confirm that a draft exists. A denied write
 //!   returns [`host_errors::ERR_ITEM_ACCESS_DENIED`].
-//! - **Background**: cron and the queue worker, under the kernel-internal
-//!   background principal, which carries no identity and holds no permissions.
-//!   A plugin that needs kernel authority there declares `item_background =
-//!   true`; the call then goes to the service as the background principal,
-//!   which passes the access decision and both write gates. Without it the call
-//!   returns [`host_errors::ERR_ITEM_BACKGROUND_DENIED`].
+//! - **Background**: cron and the queue worker, acting as the `system` service
+//!   account. A plugin that reads or writes items there declares
+//!   `item_background = true`; the call then goes to the service as that
+//!   account, decided like any other: item access, the field tier and both
+//!   write gates, from what the `system` role grants. Without the capability
+//!   the call returns [`host_errors::ERR_ITEM_BACKGROUND_DENIED`].
 //!
 //! # What a write does
 //!
@@ -70,28 +70,23 @@ use crate::tap::UserContext;
 ///
 /// A request-scoped call acts as the user the plugin is handling the request
 /// for, anonymous included, because that is whose authority the plugin is
-/// borrowing. A background call has no such user, so it acts with kernel
-/// authority only if the plugin declared that it needs to, and is refused
-/// otherwise.
+/// borrowing. A background call has no such user, so it acts as the `system`
+/// account, holding its role's grants, only if the plugin declared that it
+/// needs to, and is refused otherwise.
 enum Acting {
     /// Decide as this user. Owned, because the `Caller` borrow does not
     /// survive the awaits that follow.
     As(Box<UserContext>),
-    /// Kernel authority: a background call from a plugin holding
-    /// `item_background`. Reads skip the decision; writes go to the service as
-    /// the background principal.
-    Kernel,
     /// Refuse: a background call from a plugin without the capability.
     BackgroundDenied,
 }
 
 impl Acting {
-    /// The user a write is made as: the requesting user, or the background
-    /// principal for kernel authority. `None` for a refused call.
+    /// The user a write is made as: the requesting user, or the `system`
+    /// account in the background. `None` for a refused call.
     fn writer(&self) -> Option<UserContext> {
         match self {
             Self::As(user) => Some((**user).clone()),
-            Self::Kernel => Some(UserContext::background()),
             Self::BackgroundDenied => None,
         }
     }
@@ -105,7 +100,9 @@ fn acting_for(state: &PluginState) -> Acting {
         return Acting::As(Box::new(user.clone()));
     }
     if state.item_background {
-        Acting::Kernel
+        // The `system` account, holding what its role grants: the capability
+        // says the plugin may ask, the role says what the account may do.
+        Acting::As(Box::new(user.clone()))
     } else {
         Acting::BackgroundDenied
     }
@@ -224,7 +221,6 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     // id that does not exist.
                     let item = match &acting {
                         Acting::BackgroundDenied => return host_errors::ERR_ITEM_BACKGROUND_DENIED,
-                        Acting::Kernel => loaded,
                         Acting::As(user) => match loaded {
                             None => None,
                             Some(item) => {
@@ -559,7 +555,6 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     // not allowed to see.
                     let visible = match &acting {
                         Acting::BackgroundDenied => return host_errors::ERR_ITEM_BACKGROUND_DENIED,
-                        Acting::Kernel => fetched,
                         Acting::As(user) => {
                             let items = match decide_with(
                                 &caller.data().plugin_name,
@@ -635,7 +630,6 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     }
                     let user = match acting_for(caller.data()) {
                         Acting::BackgroundDenied => return host_errors::ERR_ITEM_BACKGROUND_DENIED,
-                        Acting::Kernel => UserContext::background(),
                         Acting::As(user) => *user,
                     };
                     let items = match service_of(caller.data(), "visible-items") {
@@ -712,7 +706,6 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let acting = acting_for(caller.data());
                     let user = match &acting {
                         Acting::BackgroundDenied => return host_errors::ERR_ITEM_BACKGROUND_DENIED,
-                        Acting::Kernel => UserContext::background(),
                         Acting::As(user) => {
                             // `/search` refuses a viewer without both
                             // permissions; so does this.

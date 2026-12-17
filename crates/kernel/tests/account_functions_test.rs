@@ -469,7 +469,7 @@ fn an_administrator_cancels_an_account_by_each_method() {
             .unwrap();
         assert_eq!(item_status, 1, "content kept as it was");
 
-        // Delete and reassign to Anonymous.
+        // Delete and reassign to the `deleted user` account.
         let (giver, _) = member(app, "b156-giver", &[]).await;
         let given = item_by(app, giver, 1).await;
         cancel(app, &admin_cookies, giver, "reassign").await;
@@ -478,7 +478,11 @@ fn an_administrator_cancels_an_account_by_each_method() {
             .fetch_one(&app.db)
             .await
             .unwrap();
-        assert_eq!(author, Uuid::nil(), "the content belongs to Anonymous");
+        assert_eq!(
+            author,
+            common::deleted_user_id(&app.db).await,
+            "the content belongs to the deleted user account"
+        );
         assert!(app.state.users().find_by_id(giver).await.unwrap().is_none());
 
         // Delete with the content.
@@ -659,5 +663,56 @@ fn a_blocked_accounts_page_answers_403_with_the_login_form() {
             get(app, "/users/b481-nobody-at-all", &reader).await.status,
             StatusCode::NOT_FOUND
         );
+    });
+}
+
+/// A service account (`system`, `deleted user`) is not a person to cancel:
+/// the page and every method are not found, and nothing it holds changes.
+#[test]
+fn a_service_account_cannot_be_cancelled() {
+    run_test(async {
+        let app = shared_app().await;
+        let (_, admin_cookies) = admin(app, "bg95-canceller").await;
+        // A real form of the same session, for a well formed submission.
+        let (person, _) = member(app, "bg95-cancel-form", &[]).await;
+        let form = get(app, &format!("/user/{person}/cancel"), &admin_cookies).await;
+        assert_eq!(form.status, StatusCode::OK, "{}", form.body);
+        let fields = common::form_fields(&form.body, "user_cancel_form");
+        for kind in ["system", "deleted"] {
+            let account: Uuid = sqlx::query_scalar(
+                "SELECT id FROM users WHERE tenant_id = $1 AND service_kind = $2",
+            )
+            .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+            .bind(kind)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            let kept = item_by(app, account, 1).await;
+            let page = get(app, &format!("/user/{account}/cancel"), &admin_cookies).await;
+            assert_eq!(page.status, StatusCode::NOT_FOUND, "{kind}");
+            for method in ["block_unpublish", "reassign", "delete"] {
+                let answer = post_form(
+                    app,
+                    &format!("/user/{account}/cancel"),
+                    &admin_cookies,
+                    format!("{fields}&method={method}"),
+                    &test_ip_for("bg95-cancel"),
+                )
+                .await;
+                assert_eq!(answer.status, StatusCode::NOT_FOUND, "{kind} {method}");
+            }
+            let status: i16 = sqlx::query_scalar("SELECT status FROM item WHERE id = $1")
+                .bind(kept)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+            assert_eq!(status, 1, "{kind}'s item stays published");
+            let account_status: i16 = sqlx::query_scalar("SELECT status FROM users WHERE id = $1")
+                .bind(account)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+            assert_eq!(account_status, 0, "{kind} stays blocked");
+        }
     });
 }

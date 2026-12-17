@@ -1,0 +1,21 @@
+{
+  "label": "before-1",
+  "requests": 200,
+  "concurrency": 1,
+  "cold": true,
+  "signed_in": true,
+  "pages": {
+    "admin": {
+      "path": "/admin/content",
+      "median_ms": 28.901646,
+      "p99_ms": 47.709524,
+      "runs": [
+        {
+          "median_ms": 28.901646,
+          "p99_ms": 47.709524,
+          "errors": 0
+        }
+      ]
+    }
+  }
+}

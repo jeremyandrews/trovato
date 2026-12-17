@@ -15,7 +15,7 @@
 
 use super::types::{FilterOperator, QueryDefinition, QueryFilter};
 use crate::services::ai_provider::{AiCaller, AiProviderService, KernelAiSource};
-use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher, UserContext};
+use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -242,7 +242,10 @@ impl SemanticProvider {
             network_wide,
         })
         .ok()?;
-        let state = RequestState::new(UserContext::background(), services.clone());
+        let state = RequestState::new(
+            crate::services::system_account::context_or_unloaded(&services.db).await,
+            services.clone(),
+        );
         let output = match dispatcher
             .dispatch_to_plugin_outcome(RANKED_CANDIDATES_TAP, &request, &self.name, state)
             .await

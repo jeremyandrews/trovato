@@ -2,17 +2,24 @@
 //! checks and tools go here rather than into a script, so the compiler checks
 //! their types before they run.
 //!
-//! Each check is a binary of this crate, run from the repository root as
-//! `cargo run --locked --quiet -p trovato-ci-tools --bin <name> -- [ARGS]`:
+//! Each check is a binary of this crate, built once per job by
+//! `scripts/ci-tools-bin.sh` and then called directly (`CI_CHECK_<NAME>`
+//! names its path), never through `cargo run`, which builds on every call:
 //!
 //! * `ci-check-image-registries`: no container image from Docker Hub where a
 //!   mirror exists ([`image_registries`]).
 //! * `ci-check-no-new-python`: no tracked Python file outside the allowlist
 //!   ([`no_new_python`]).
+//! * `flake-gate`: the tests a change adds or changes run 20 times in two
+//!   shuffled lanes before it merges ([`flake_gate`]).
+//! * `flake-lint`: no test skips where CI would report it green
+//!   ([`flake_lint`]).
 //!
 //! Nothing here ships: the crate is not a default member, and no release
 //! build or image builds it.
 
+pub mod flake_gate;
+pub mod flake_lint;
 pub mod image_registries;
 pub mod no_new_python;
 pub mod paths;

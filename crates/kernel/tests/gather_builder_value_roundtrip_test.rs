@@ -554,13 +554,7 @@ async fn ensure_article_type(app: &TestApp) {
 }
 
 async fn article(app: &TestApp, title: &str, fields: Value) -> Uuid {
-    article_by(
-        app,
-        title,
-        fields,
-        trovato_kernel::models::user::ANONYMOUS_USER_ID,
-    )
-    .await
+    article_by(app, title, fields, common::deleted_user_id(&app.db).await).await
 }
 
 async fn article_by(app: &TestApp, title: &str, fields: Value, author: Uuid) -> Uuid {

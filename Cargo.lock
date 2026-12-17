@@ -7187,7 +7187,11 @@ dependencies = [
 name = "trovato-ci-tools"
 version = "0.107.0"
 dependencies = [
+ "rand 0.8.8",
  "regex",
+ "serde_json",
+ "tempfile",
+ "toml 0.8.23",
 ]
 
 [[package]]

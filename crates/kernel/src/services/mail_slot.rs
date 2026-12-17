@@ -25,7 +25,7 @@ use trovato_sdk::types::{
 use crate::circuit_breaker::{BreakerConfig, CircuitBreaker, CircuitBreakerError};
 use crate::services::mail_transport::{MailTransport, OutgoingMail, TransportError};
 use crate::slots::{self, Step};
-use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher, UserContext};
+use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher};
 
 /// The request a slot provider receives for `mail`.
 pub fn slot_request(mail: &OutgoingMail) -> MailTransportRequest {
@@ -82,7 +82,10 @@ impl PluginMailTransport {
 
     /// One call to the plugin. Errors here are what the breaker counts.
     async fn call(&self, input: &str) -> Result<MailTransportResponse, TransportError> {
-        let state = RequestState::new(UserContext::background(), self.services.clone());
+        let state = RequestState::new(
+            crate::services::system_account::context_or_unloaded(&self.services.db).await,
+            self.services.clone(),
+        );
         let tap = slots::slot(slots::MAIL_TRANSPORT)
             .map(|s| s.tap)
             .unwrap_or("tap_slot_mail_transport");

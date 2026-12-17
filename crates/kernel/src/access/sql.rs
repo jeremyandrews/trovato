@@ -41,7 +41,7 @@ impl Grants {
         // (B378): the anonymous visitor is nobody's author.
         for grant in ROLE_GRANTS
             .iter()
-            .filter(|g| !g.own || viewer.authenticated)
+            .filter(|g| !g.own || viewer.signed_in_person())
         {
             for permission in &viewer.permissions {
                 match (grant.granted_types(op, permission), grant.own) {
@@ -72,7 +72,9 @@ impl Grants {
 /// published rows.
 pub fn roles_may_grant(viewer: &ViewerFacts, op: &str) -> bool {
     !Grants::of(viewer, op).is_empty()
-        || (op == "view" && viewer.authenticated && has_permission(viewer, VIEW_OWN_UNPUBLISHED))
+        || (op == "view"
+            && viewer.signed_in_person()
+            && has_permission(viewer, VIEW_OWN_UNPUBLISHED))
 }
 
 /// A parenthesized `IN` list of `values`, each inlined and escaped by the
@@ -184,7 +186,7 @@ pub fn site_rule_sql(
             list(&grants.own_types)
         ));
     }
-    if op == "view" && viewer.authenticated && has_permission(viewer, VIEW_OWN_UNPUBLISHED) {
+    if op == "view" && viewer.signed_in_person() && has_permission(viewer, VIEW_OWN_UNPUBLISHED) {
         reads_author = true;
         allowed.push(format!(
             "(item.author_id = {author_param} AND item.status <> 1)"
