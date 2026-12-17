@@ -45,7 +45,7 @@ pub fn is_py_space(c: char) -> bool {
 }
 
 /// Python's `re` word character (`\w` on a `str` pattern) for one character.
-fn is_py_word(c: char) -> bool {
+pub(crate) fn is_py_word(c: char) -> bool {
     let mut buf = [0u8; 4];
     PY_WORD.is_match(c.encode_utf8(&mut buf))
 }
@@ -243,6 +243,29 @@ pub fn repr(s: &str) -> String {
     }
     out.push(quote);
     out
+}
+
+static SHLEX_UNSAFE: LazyLock<Regex> = LazyLock::new(|| re(r"[^A-Za-z0-9_@%+=:,./-]"));
+
+/// Python's `shlex.quote()`: the word as it is when no shell would change
+/// it, else in single quotes.
+pub fn shlex_quote(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_string();
+    }
+    if !SHLEX_UNSAFE.is_match(s) {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+/// Python's `shlex.join()`.
+pub fn shlex_join<S: AsRef<str>>(words: &[S]) -> String {
+    words
+        .iter()
+        .map(|w| shlex_quote(w.as_ref()))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Why [`shlex_split`] gave up, as Python's `shlex` words it.
