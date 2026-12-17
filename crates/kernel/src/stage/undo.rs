@@ -239,7 +239,9 @@ pub(crate) async fn deletion_before(
         (ITEM, Some(id)) => {
             let Some(row) = row_json(conn, Table::Item, id).await? else {
                 // Not there to delete: nothing to bring back.
-                return Ok(Some(json!({ "change": "deleted", "entity": ITEM, "gone": true })));
+                return Ok(Some(
+                    json!({ "change": "deleted", "entity": ITEM, "gone": true }),
+                ));
             };
             let revisions: Vec<Value> = sqlx::query_scalar(
                 "SELECT to_jsonb(r) FROM item_revision r WHERE r.item_id = $1 ORDER BY r.created, r.id",
@@ -510,13 +512,22 @@ async fn insert_row(
         .bind(on_stage(row, target.stage_id))
         .execute(&mut *conn)
         .await
-        .with_context(|| format!("failed to put a {} row back on the undo stage", table.name()))?;
+        .with_context(|| {
+            format!(
+                "failed to put a {} row back on the undo stage",
+                table.name()
+            )
+        })?;
     Ok(())
 }
 
 /// Insert menu link rows on `target`'s stage, parents before children; a
 /// parent that is nowhere any more leaves the link at the top level.
-async fn insert_links(conn: &mut PgConnection, target: &RestoreTarget, links: &[Value]) -> Result<()> {
+async fn insert_links(
+    conn: &mut PgConnection,
+    target: &RestoreTarget,
+    links: &[Value],
+) -> Result<()> {
     let ids: Vec<Uuid> = links.iter().filter_map(|l| uuid_at(l, "id")).collect();
     let mut pending: Vec<Value> = links.to_vec();
     let mut inserted: Vec<Uuid> = Vec::new();
@@ -595,7 +606,10 @@ async fn restore_item_row(
         return Err(refused(format!(
             "The deleted item \u{201c}{}\u{201d} exists again, so this publish cannot be undone. \
              Nothing was changed.",
-            before.get("title").and_then(Value::as_str).unwrap_or_default()
+            before
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
         )));
     }
     let current = uuid_at(row, "current_revision_id");
@@ -661,8 +675,7 @@ async fn restore_item_row(
         crate::content::item_write::WriteStage::Row,
     )
     .await?;
-    crate::content::file_refs::sync_item_file_references_for(conn, id, &item_type, &fields)
-        .await?;
+    crate::content::file_refs::sync_item_file_references_for(conn, id, &item_type, &fields).await?;
     for alias in before
         .get("aliases")
         .and_then(Value::as_array)
@@ -760,8 +773,16 @@ impl UndoCounts {
             parts.push(format!(
                 "{} {} to {} earlier version",
                 n(self.items_returned, "item", "items"),
-                if self.items_returned == 1 { "returns" } else { "return" },
-                if self.items_returned == 1 { "its" } else { "their" },
+                if self.items_returned == 1 {
+                    "returns"
+                } else {
+                    "return"
+                },
+                if self.items_returned == 1 {
+                    "its"
+                } else {
+                    "their"
+                },
             ));
         }
         if self.items_removed > 0 {
@@ -807,7 +828,11 @@ impl UndoCounts {
             parts.push(format!(
                 "{} {} removed",
                 n(self.aliases_removed, "new URL alias", "new URL aliases"),
-                if self.aliases_removed == 1 { "is" } else { "are" }
+                if self.aliases_removed == 1 {
+                    "is"
+                } else {
+                    "are"
+                }
             ));
         }
         if self.links_removed > 0 {
@@ -820,15 +845,31 @@ impl UndoCounts {
         if self.aliases_restored > 0 {
             parts.push(format!(
                 "{} {} back",
-                n(self.aliases_restored, "deleted URL alias", "deleted URL aliases"),
-                if self.aliases_restored == 1 { "comes" } else { "come" }
+                n(
+                    self.aliases_restored,
+                    "deleted URL alias",
+                    "deleted URL aliases"
+                ),
+                if self.aliases_restored == 1 {
+                    "comes"
+                } else {
+                    "come"
+                }
             ));
         }
         if self.links_restored > 0 {
             parts.push(format!(
                 "{} {} back",
-                n(self.links_restored, "deleted menu link", "deleted menu links"),
-                if self.links_restored == 1 { "comes" } else { "come" }
+                n(
+                    self.links_restored,
+                    "deleted menu link",
+                    "deleted menu links"
+                ),
+                if self.links_restored == 1 {
+                    "comes"
+                } else {
+                    "come"
+                }
             ));
         }
         if self.other > 0 {
@@ -1004,7 +1045,9 @@ impl super::StageService {
                     .await?
                     .is_some()
             {
-                tx.rollback().await.context("failed to end the undo build")?;
+                tx.rollback()
+                    .await
+                    .context("failed to end the undo build")?;
                 return Ok(Some(other));
             }
             restore_entries(&mut tx, &target, &record.undo).await?;
@@ -1014,7 +1057,9 @@ impl super::StageService {
                 .execute(&mut *tx)
                 .await
                 .context("failed to record the undo's stage")?;
-            tx.commit().await.context("failed to commit the undo build")?;
+            tx.commit()
+                .await
+                .context("failed to commit the undo build")?;
             Ok(None)
         }
         .await;

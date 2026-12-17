@@ -482,7 +482,15 @@ async fn seed(pool: &PgPool, owned: &Owned, prefix: &str) -> Seed {
     let tag = Uuid::now_v7().simple().to_string();
 
     let changed = insert_item(pool, LIVE_STAGE_ID, author, "B432 changed, before", at).await;
-    add_pending(pool, stage.id, changed, author, "B432 changed, after", at + 10).await;
+    add_pending(
+        pool,
+        stage.id,
+        changed,
+        author,
+        "B432 changed, after",
+        at + 10,
+    )
+    .await;
 
     let created = insert_item(pool, stage.id, author, "B432 created", at + 20).await;
 
@@ -490,8 +498,20 @@ async fn seed(pool: &PgPool, owned: &Owned, prefix: &str) -> Seed {
     // A second revision, so the deleted item comes back with its history.
     add_revision(pool, deleted, author, "B432 deleted", "second", at + 5).await;
     let deleted_alias = format!("/b432-deleted-{tag}");
-    insert_alias(pool, LIVE_STAGE_ID, &format!("/item/{deleted}"), &deleted_alias).await;
-    insert_link(pool, LIVE_STAGE_ID, &format!("/item/{deleted}"), "B432 deleted link").await;
+    insert_alias(
+        pool,
+        LIVE_STAGE_ID,
+        &format!("/item/{deleted}"),
+        &deleted_alias,
+    )
+    .await;
+    insert_link(
+        pool,
+        LIVE_STAGE_ID,
+        &format!("/item/{deleted}"),
+        "B432 deleted link",
+    )
+    .await;
     record_deletion(pool, stage.id, "item", deleted, at + 30).await;
 
     let old_path = format!("/b432-old-{tag}");
@@ -652,7 +672,15 @@ fn a_later_live_edit_is_a_conflict_skip_keeps_it_and_overwrite_restores() {
         for overwrite in [false, true] {
             let stage = create_stage(&app.db, &owned, "b432ed").await;
             let item = insert_item(&app.db, LIVE_STAGE_ID, author, "B432 edit, before", at).await;
-            add_pending(&app.db, stage.id, item, author, "B432 edit, published", at + 1).await;
+            add_pending(
+                &app.db,
+                stage.id,
+                item,
+                author,
+                "B432 edit, published",
+                at + 1,
+            )
+            .await;
             let published = owned.publish(publish(app, &cookies, stage.id).await);
             assert_eq!(
                 current_title(&app.db, item).await.as_deref(),
@@ -667,7 +695,10 @@ fn a_later_live_edit_is_a_conflict_skip_keeps_it_and_overwrite_restores() {
                 .and_then(|c| c.iter().find(|c| c["entity_key"] == key.as_str()))
                 .unwrap_or_else(|| panic!("the later edit is a conflict: {review}"));
             assert_eq!(conflict["code"], "live_modified", "{conflict}");
-            assert_eq!(conflict["choice"], "skip", "Skip is the default: {conflict}");
+            assert_eq!(
+                conflict["choice"], "skip",
+                "Skip is the default: {conflict}"
+            );
 
             let chosen: Vec<String> = if overwrite { vec![key.clone()] } else { vec![] };
             let review = undo_review(app, &cookies, published, &chosen).await;
@@ -702,7 +733,15 @@ fn a_stale_undo_review_is_refused_and_changes_nothing() {
         let at = chrono::Utc::now().timestamp() - 600;
         let stage = create_stage(&app.db, &owned, "b432st").await;
         let item = insert_item(&app.db, LIVE_STAGE_ID, author, "B432 stale, before", at).await;
-        add_pending(&app.db, stage.id, item, author, "B432 stale, published", at + 1).await;
+        add_pending(
+            &app.db,
+            stage.id,
+            item,
+            author,
+            "B432 stale, published",
+            at + 1,
+        )
+        .await;
         let published = owned.publish(publish(app, &cookies, stage.id).await);
 
         let review = undo_review(app, &cookies, published, &[]).await;
@@ -735,7 +774,15 @@ fn undo_needs_publish_stages() {
         let at = chrono::Utc::now().timestamp() - 600;
         let stage = create_stage(&app.db, &owned, "b432pe").await;
         let item = insert_item(&app.db, LIVE_STAGE_ID, author, "B432 perm, before", at).await;
-        add_pending(&app.db, stage.id, item, author, "B432 perm, published", at + 1).await;
+        add_pending(
+            &app.db,
+            stage.id,
+            item,
+            author,
+            "B432 perm, published",
+            at + 1,
+        )
+        .await;
         let published = owned.publish(publish(app, &cookies, stage.id).await);
 
         let (_, reader) = common::user_holding(app, "b432rd", &["use stages"]).await;
@@ -780,5 +827,243 @@ fn a_publish_whose_stage_was_deleted_is_undone() {
         );
         owned.publish(undo_clean(app, &cookies, published).await);
         assert_eq!(live_snapshot(&app.db, &seed).await, before);
+    });
+}
+
+// =============================================================================
+// The screens
+// =============================================================================
+
+fn html_unescape(value: &str) -> String {
+    value
+        .replace("&#x2F;", "/")
+        .replace("&#x27;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+async fn page(app: &TestApp, cookies: &str, path: &str) -> (StatusCode, String) {
+    let response = app
+        .request_with_cookies(Request::get(path).body(Body::empty()).unwrap(), cookies)
+        .await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, html_unescape(&String::from_utf8_lossy(&bytes)))
+}
+
+/// Every hidden input and checked radio of the form `form_id` on `html`.
+fn posted_fields(html: &str, form_id: &str) -> Vec<(String, String)> {
+    let form = common::form_in(html, form_id)
+        .unwrap_or_else(|| panic!("the page must carry the form {form_id}: {html}"));
+    let attr = |tag: &str, name: &str| -> Option<String> {
+        let needle = format!(" {name}=\"");
+        let at = tag.find(&needle)? + needle.len();
+        let end = tag[at..].find('"')? + at;
+        Some(tag[at..end].to_string())
+    };
+    let mut out = Vec::new();
+    let mut rest = form;
+    while let Some(at) = rest.find("<input") {
+        let tail = &rest[at..];
+        let end = tail.find('>').map_or(tail.len(), |e| e + 1);
+        let tag = &tail[..end];
+        rest = &tail[end..];
+        let kind = attr(tag, "type").unwrap_or_else(|| "text".into());
+        let Some(name) = attr(tag, "name") else {
+            continue;
+        };
+        let value = attr(tag, "value").unwrap_or_else(|| "on".into());
+        if kind == "hidden" || ((kind == "radio" || kind == "checkbox") && tag.contains(" checked"))
+        {
+            out.push((name, html_unescape(&value)));
+        }
+    }
+    out
+}
+
+async fn post_form(
+    app: &TestApp,
+    cookies: &str,
+    path: &str,
+    fields: &[(String, String)],
+) -> axum::response::Response {
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(fields.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .finish();
+    app.request_with_cookies(
+        Request::post(path)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap(),
+        cookies,
+    )
+    .await
+}
+
+/// The result page offers the undo; its confirm page says in sentences what
+/// goes back and has one button; the undo lands on its own result page,
+/// which offers undo again; the original says it was undone, and its undo
+/// page links the undo instead of offering a second one.
+#[test]
+fn the_screens_undo_a_publish_in_one_step_when_clean() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let seed = seed(&app.db, &owned, "b432sc").await;
+        let cookies = publisher(app).await;
+        let before = live_snapshot(&app.db, &seed).await;
+        let published = owned.publish(publish(app, &cookies, seed.stage).await);
+        let base = "/admin/content/stages";
+        let result = format!("{base}/{}/publishes/{published}", seed.stage);
+        let undo_path = format!("{result}/undo");
+
+        let (status, html) = page(app, &cookies, &result).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains(&format!("href=\"{undo_path}\"")), "{html}");
+        assert!(html.contains("Undo this publish"), "{html}");
+        let (_, review_html) = page(app, &cookies, &format!("{base}/{}", seed.stage)).await;
+        assert!(
+            review_html.contains(&format!("href=\"{undo_path}\"")),
+            "the publish history offers the undo: {review_html}"
+        );
+
+        let (status, html) = page(app, &cookies, &undo_path).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(
+            html.contains(
+                "1 item returns to its earlier version, 1 new item is removed, 1 deleted item and its alias and its menu link come back"
+            ),
+            "the confirm page says what goes back: {html}"
+        );
+        assert!(
+            html.contains("Nothing changed on Live since the publish."),
+            "{html}"
+        );
+        let form = common::form_in(&html, "stage_undo_form").expect("the undo form");
+        assert_eq!(
+            form.matches("type=\"submit\"").count(),
+            1,
+            "one button: {form}"
+        );
+        assert!(form.contains("Undo publish"), "{form}");
+        assert!(
+            !form.contains("type=\"radio\""),
+            "no decision when clean: {form}"
+        );
+
+        let fields = posted_fields(&html, "stage_undo_form");
+        let response = post_form(app, &cookies, &undo_path, &fields).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let landed = response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let undone: Uuid = landed
+            .rsplit('/')
+            .next()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .unwrap_or_else(|| panic!("lands on the undo's result page: {landed}"));
+        owned.publish(undone);
+        assert_eq!(live_snapshot(&app.db, &seed).await, before);
+
+        let (status, html) = page(app, &cookies, &landed).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(
+            html.contains(&format!("href=\"{landed}/undo\"")),
+            "the undo offers undo: {html}"
+        );
+        assert!(
+            html.contains("This publish undid an earlier one."),
+            "{html}"
+        );
+
+        let (_, html) = page(app, &cookies, &result).await;
+        assert!(html.contains("This publish was undone."), "{html}");
+        assert!(
+            html.contains(&format!("href=\"{landed}\"")),
+            "links the undo: {html}"
+        );
+        assert!(!html.contains(&format!("href=\"{undo_path}\"")), "{html}");
+        let (status, html) = page(app, &cookies, &undo_path).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains("was undone already"), "{html}");
+        assert!(html.contains(&format!("href=\"{landed}\"")), "{html}");
+        assert!(
+            common::form_in(&html, "stage_undo_form").is_none(),
+            "{html}"
+        );
+    });
+}
+
+/// With a Live edit since the publish, the confirm page asks it as the
+/// review page asks a conflict, Skip chosen, Overwrite saying what is lost;
+/// choosing Overwrite on the page restores the item.
+#[test]
+fn the_confirm_page_asks_a_later_live_edit_with_skip_by_default() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app).await;
+        let author = create_user(&app.db, "b432cf").await;
+        let at = chrono::Utc::now().timestamp() - 600;
+        let stage = create_stage(&app.db, &owned, "b432cf").await;
+        let item = insert_item(&app.db, LIVE_STAGE_ID, author, "B432 page, before", at).await;
+        add_pending(
+            &app.db,
+            stage.id,
+            item,
+            author,
+            "B432 page, published",
+            at + 1,
+        )
+        .await;
+        let published = owned.publish(publish(app, &cookies, stage.id).await);
+        add_revision(&app.db, item, author, "B432 page, later", "later", at + 2).await;
+
+        let undo_path = format!(
+            "/admin/content/stages/{}/publishes/{published}/undo",
+            stage.id
+        );
+        let (status, html) = page(app, &cookies, &undo_path).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let name = format!("decision:item:{item}");
+        let fields = posted_fields(&html, "stage_undo_form");
+        assert!(
+            fields.contains(&(name.clone(), "skip".to_string())),
+            "Skip is chosen: {fields:?}"
+        );
+        assert!(
+            html.contains("Overwrite: "),
+            "Overwrite says what is lost: {html}"
+        );
+        let mut fields: Vec<(String, String)> =
+            fields.into_iter().filter(|(k, _)| *k != name).collect();
+        fields.push((name, "overwrite".to_string()));
+        let response = post_form(app, &cookies, &undo_path, &fields).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let landed = response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        if let Some(id) = landed
+            .rsplit('/')
+            .next()
+            .and_then(|s| Uuid::parse_str(s).ok())
+        {
+            owned.publish(id);
+        }
+        assert_eq!(
+            current_title(&app.db, item).await.as_deref(),
+            Some("B432 page, before"),
+            "Overwrite restores the item: landed on {landed}"
+        );
     });
 }
