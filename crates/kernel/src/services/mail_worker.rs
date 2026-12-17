@@ -30,10 +30,10 @@ use crate::services::email::{
 };
 use crate::services::mail_transport::{MailTransport, OutgoingMail, TransportError};
 
-/// The mail claim of a `host` mode install draining every blog, in turns
-/// across blogs (`$1` resource, `$2` blogs to visit, `$3` rows per blog, `$4`
+/// The mail claim of a `host` mode install draining every site, in turns
+/// across sites (`$1` resource, `$2` sites to visit, `$3` rows per site, `$4`
 /// rows in all, `$5` bulk allowed, `$6` priorities, `$7` lease seconds, `$8`
-/// this worker). A blog's rows keep today's order. Public so a test and the
+/// this worker). A site's rows keep today's order. Public so a test and the
 /// benchmark run exactly this statement.
 pub const MAIL_CLAIM_FAIR_SQL: &str = crate::fair_claim!(
     table: "mail_outbox",
@@ -62,10 +62,10 @@ const BACKOFF_BASE_SECS: i64 = 30;
 const BACKOFF_CAP_SECS: i64 = 3600;
 /// How long a limit count is trusted before it is counted again.
 const LIMIT_REFRESH: Duration = Duration::from_secs(5);
-/// How long a blog over a limit is left out of claims before it is checked
+/// How long a site over a limit is left out of claims before it is checked
 /// again.
 const HOLD_FOR: Duration = Duration::from_secs(60);
-/// How long a blog's `From` name and `Reply-To` are cached.
+/// How long a site's `From` name and `Reply-To` are cached.
 const SENDER_TTL: Duration = Duration::from_secs(60);
 
 /// Which messages a worker takes.
@@ -84,7 +84,7 @@ pub enum Lane {
 pub enum DrainScope {
     /// Every row.
     All,
-    /// One blog's rows.
+    /// One site's rows.
     Tenant(Uuid),
     /// Rows to these addresses (compared lower-cased).
     Recipients(Vec<String>),
@@ -101,7 +101,7 @@ pub struct DrainStats {
     pub failed: u64,
     /// Not sent: the address is suppressed.
     pub suppressed: u64,
-    /// Put back because the blog or the network is over a limit.
+    /// Put back because the site or the network is over a limit.
     pub held: u64,
     /// Put back unsent because the worker was asked to stop.
     pub released: u64,
@@ -142,12 +142,12 @@ struct Claimed {
     suppressed: Option<String>,
 }
 
-/// A blog's `From` name and `Reply-To`.
+/// A site's `From` name and `Reply-To`.
 #[derive(Debug, Clone)]
 struct Sender {
     from_name: Option<String>,
     reply_to: Option<String>,
-    /// The blog's `mail_limits` overrides, if any.
+    /// The site's `mail_limits` overrides, if any.
     limits: Option<serde_json::Value>,
 }
 
@@ -285,7 +285,7 @@ impl MailWorker {
     }
 
     /// Claim due rows for this lane and scope, skipping rows another worker
-    /// holds. A blog over a limit has its waiting rows pushed past the hold
+    /// holds. A site over a limit has its waiting rows pushed past the hold
     /// ([`Self::hold_rest`]), so they are simply not due.
     async fn claim(&self) -> Result<Vec<Claimed>> {
         let network_full = self.network_bulk_full().await?;
@@ -367,10 +367,10 @@ impl MailWorker {
         Ok(rows)
     }
 
-    /// [`Self::claim`] for a `host` mode install draining every blog: the
-    /// blogs with due mail take turns, at most [`crate::background_fair::blog_cap`]
+    /// [`Self::claim`] for a `host` mode install draining every site: the
+    /// sites with due mail take turns, at most [`crate::background_fair::site_cap`]
     /// rows of one while another has some, and a second claim fills what the
-    /// blogs visited could not. A blog's own rows keep today's order: priority,
+    /// sites visited could not. A site's own rows keep today's order: priority,
     /// then when each became due.
     async fn claim_fair(
         &self,
@@ -430,7 +430,7 @@ impl MailWorker {
         Ok(count >= limit)
     }
 
-    /// Split a claimed batch into what may be sent now and, per blog and kind
+    /// Split a claimed batch into what may be sent now and, per site and kind
     /// over a limit, the ids to put back with the reason.
     #[allow(clippy::type_complexity)]
     async fn apply_limits(
@@ -492,7 +492,7 @@ impl MailWorker {
         )
     }
 
-    /// Hold the rest of a blog's waiting mail of `kind` for [`HOLD_FOR`]: push
+    /// Hold the rest of a site's waiting mail of `kind` for [`HOLD_FOR`]: push
     /// it past the hold with the reason, so no worker in any process claims it
     /// until the window may have room again. Nothing is dropped.
     async fn hold_rest(&self, (tenant, kind): &(Uuid, String), reason: &str) {
@@ -509,11 +509,11 @@ impl MailWorker {
         .execute(&self.pool)
         .await;
         if let Err(e) = result {
-            warn!(worker = %self.name, error = %e, "failed to hold a blog's waiting mail");
+            warn!(worker = %self.name, error = %e, "failed to hold a site's waiting mail");
         }
     }
 
-    /// How many more messages of `kind` the blog may send now, and the reason
+    /// How many more messages of `kind` the site may send now, and the reason
     /// to give when that is none; `None` when no limit applies.
     async fn allowance(&self, (tenant, kind): &(Uuid, String)) -> Result<Option<(i64, String)>> {
         let overrides = self.sender(*tenant).await.limits;
@@ -526,14 +526,14 @@ impl MailWorker {
         };
         let (hourly, daily) = if kind == "bulk" {
             (
-                read("hourly", self.config.blog_hourly_limit),
-                read("daily", self.config.blog_daily_limit),
+                read("hourly", self.config.site_hourly_limit),
+                read("daily", self.config.site_daily_limit),
             )
         } else {
             (
                 read(
                     "transactional_hourly",
-                    self.config.blog_transactional_hourly_limit,
+                    self.config.site_transactional_hourly_limit,
                 ),
                 0,
             )
@@ -561,7 +561,7 @@ impl MailWorker {
                 .bind(if daily > 0 { 24_i32 } else { 1_i32 })
                 .fetch_one(&self.pool)
                 .await
-                .context("failed to count a blog's mail")?;
+                .context("failed to count a site's mail")?;
                 self.limits
                     .lock()
                     .counts
@@ -574,11 +574,11 @@ impl MailWorker {
         let mut reason = String::new();
         if hourly > 0 {
             left = hourly - hour;
-            reason = format!("held: this blog's hourly {kind} mail limit ({hourly}) is reached");
+            reason = format!("held: this site's hourly {kind} mail limit ({hourly}) is reached");
         }
         if daily > 0 && daily - day < left {
             left = daily - day;
-            reason = format!("held: this blog's daily {kind} mail limit ({daily}) is reached");
+            reason = format!("held: this site's daily {kind} mail limit ({daily}) is reached");
         }
         Ok(Some((left, reason)))
     }
@@ -735,7 +735,7 @@ impl MailWorker {
         Ok(())
     }
 
-    /// Build the message: the blog's sender, the minted secret, the decoded
+    /// Build the message: the site's sender, the minted secret, the decoded
     /// attachments.
     async fn outgoing(&self, row: &Claimed) -> Result<OutgoingMail, TransportError> {
         let sender = self.sender(row.tenant_id).await;
@@ -790,7 +790,7 @@ impl MailWorker {
         })
     }
 
-    /// The blog's `From` name and `Reply-To`, cached for a minute.
+    /// The site's `From` name and `Reply-To`, cached for a minute.
     async fn sender(&self, tenant: Uuid) -> Sender {
         if let Some((at, sender)) = self.senders.lock().get(&tenant)
             && at.elapsed() < SENDER_TTL
@@ -1001,15 +1001,15 @@ pub async fn purge(pool: &PgPool, config: &MailConfig, batch: i64) -> Result<(u6
 }
 
 // ---------------------------------------------------------------------------
-// Operator settings (B341): one blog's limits, and the suppression list
+// Operator settings (B341): one site's limits, and the suppression list
 // ---------------------------------------------------------------------------
 
-/// One blog's own sending limits, overriding the network's
-/// `MAIL_BLOG_*_LIMIT` defaults for that blog. Stored as `mail_limits` in the
-/// blog's `tenant.data`, which the workers read (`allowance`). A field left
+/// One site's own sending limits, overriding the network's
+/// `MAIL_SITE_*_LIMIT` defaults for that site. Stored as `mail_limits` in the
+/// site's `tenant.data`, which the workers read (`allowance`). A field left
 /// out takes the network default; 0 means no limit.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BlogMailLimits {
+pub struct SiteMailLimits {
     /// Bulk mail per hour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hourly: Option<u32>,
@@ -1021,24 +1021,24 @@ pub struct BlogMailLimits {
     pub transactional_hourly: Option<u32>,
 }
 
-impl BlogMailLimits {
+impl SiteMailLimits {
     /// Whether every limit takes the network default.
     pub fn is_empty(&self) -> bool {
         self.hourly.is_none() && self.daily.is_none() && self.transactional_hourly.is_none()
     }
 }
 
-/// The blog `tenant`'s own limits, each key read as the workers read it
+/// The site `tenant`'s own limits, each key read as the workers read it
 /// (`allowance`): a whole number, a negative one as 0, anything else as not
 /// set. So a value written by hand before B341 shows, and merges, as what is
 /// enforced, rather than being dropped whole for one key that is off.
-pub async fn blog_mail_limits(pool: &PgPool, tenant: Uuid) -> Result<BlogMailLimits> {
+pub async fn site_mail_limits(pool: &PgPool, tenant: Uuid) -> Result<SiteMailLimits> {
     let value: Option<serde_json::Value> =
         sqlx::query_scalar("SELECT data->'mail_limits' FROM tenant WHERE id = $1")
             .bind(tenant)
             .fetch_optional(pool)
             .await
-            .context("failed to read the blog's mail limits")?
+            .context("failed to read the site's mail limits")?
             .flatten();
     let read = |key: &str| {
         value
@@ -1047,21 +1047,21 @@ pub async fn blog_mail_limits(pool: &PgPool, tenant: Uuid) -> Result<BlogMailLim
             .and_then(serde_json::Value::as_i64)
             .map(|n| u32::try_from(n.max(0)).unwrap_or(u32::MAX))
     };
-    Ok(BlogMailLimits {
+    Ok(SiteMailLimits {
         hourly: read("hourly"),
         daily: read("daily"),
         transactional_hourly: read("transactional_hourly"),
     })
 }
 
-/// Save the blog `tenant`'s own limits, the one write path for
-/// `trovato mail limits`. Empty limits remove the key, so the blog takes the
+/// Save the site `tenant`'s own limits, the one write path for
+/// `trovato mail limits`. Empty limits remove the key, so the site takes the
 /// network defaults again. The rest of `tenant.data` is left as it is.
 /// Workers pick the change up within their sender cache's refresh.
-pub async fn set_blog_mail_limits(
+pub async fn set_site_mail_limits(
     pool: &PgPool,
     tenant: Uuid,
-    limits: &BlogMailLimits,
+    limits: &SiteMailLimits,
 ) -> Result<()> {
     let value = if limits.is_empty() {
         None
@@ -1078,10 +1078,10 @@ pub async fn set_blog_mail_limits(
     .bind(value)
     .execute(pool)
     .await
-    .context("failed to save the blog's mail limits")?
+    .context("failed to save the site's mail limits")?
     .rows_affected();
     if updated == 0 {
-        anyhow::bail!("no blog with id {tenant}");
+        anyhow::bail!("no site with id {tenant}");
     }
     Ok(())
 }
@@ -1125,7 +1125,7 @@ pub enum Suppressed {
     Already,
 }
 
-/// Stop all mail to `address` from every blog, as a hard bounce does: the
+/// Stop all mail to `address` from every site, as a hard bounce does: the
 /// one write path for `trovato mail suppress`. `detail` is the operator's
 /// note (a ticket number, who asked). An entry for a complaint, which stops
 /// bulk mail only, becomes a manual one, which stops everything.

@@ -23,6 +23,8 @@ label = "Role / Title"
 name = "imageUrl"
 type = "url"
 label = "Avatar Image URL"
+# The speaker's name sits beside it, so the photo adds nothing for a screen reader.
+decorative = true
 
 [[fields]]
 name = "sourceUrl"

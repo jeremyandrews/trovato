@@ -1,0 +1,51 @@
+//! Repository checks that CI and the local gate run, written in Rust: new
+//! checks and tools go here rather than into a script, so the compiler checks
+//! their types before they run.
+//!
+//! Each check is a binary of this crate, built once per job by
+//! `scripts/ci-tools-bin.sh` and then called directly (`CI_CHECK_<NAME>`
+//! names its path), never through `cargo run`, which builds on every call:
+//!
+//! * `ci-check-image-registries`: no container image from Docker Hub where a
+//!   mirror exists ([`image_registries`]).
+//! * `ci-check-no-new-python`: no tracked Python file outside the allowlist
+//!   ([`no_new_python`]).
+//! * `flake-gate`: the tests a change adds or changes run 20 times in two
+//!   shuffled lanes before it merges ([`flake_gate`]).
+//! * `flake-lint`: no test skips where CI would report it green
+//!   ([`flake_lint`]).
+//!
+//! Nothing here ships: the crate is not a default member, and no release
+//! build or image builds it.
+
+pub mod flake_gate;
+pub mod flake_lint;
+pub mod image_registries;
+pub mod no_new_python;
+pub mod paths;
+pub mod pystr;
+
+/// A GitHub Actions error annotation for `message`, escaped as the runner
+/// reads workflow command data (`%`, carriage return and newline), so a file
+/// name holding a newline cannot start a workflow command of its own.
+pub fn error_line(message: &str) -> String {
+    let escaped = message
+        .replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A");
+    format!("::error::{escaped}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_annotation_cannot_start_another_command() {
+        assert_eq!(
+            error_line("a\n::warning::b.py: 100% new\r"),
+            "::error::a%0A::warning::b.py: 100%25 new%0D"
+        );
+        assert_eq!(error_line("reg.yml:1: x"), "::error::reg.yml:1: x");
+    }
+}

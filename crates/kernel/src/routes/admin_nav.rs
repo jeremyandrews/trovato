@@ -41,7 +41,7 @@ pub enum Group {
     Configuration,
     Reports,
     /// A hosted network's own screens: on the network host only
-    /// ([`At::Network`]), so a single site and a blog never show it.
+    /// ([`At::Network`]), so a single site and a site never show it.
     Network,
 }
 
@@ -139,7 +139,7 @@ pub const GROUPS: &[GroupInfo] = &[
         group: Group::Network,
         slug: "network",
         title: "Network",
-        description: "The blogs this network hosts, their addresses and members, and which plugins each may run.",
+        description: "The sites this network hosts, their addresses and members, and which plugins each may run.",
         icon: "globe",
     },
 ];
@@ -235,12 +235,12 @@ impl Gate {
 /// `host` mode only: no scope is a single site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum At {
-    /// On every host: a single site, the network host and a blog's host.
+    /// On every host: a single site, the network host and a site's host.
     Anywhere,
     /// On the network host in `host` mode only.
     Network,
-    /// On a blog's own host in `host` mode only.
-    Blog,
+    /// On a site's own host in `host` mode only.
+    Site,
 }
 
 /// Where the current request is, as [`At::on`] asks.
@@ -248,7 +248,7 @@ pub enum At {
 enum Here {
     Single,
     Network,
-    Blog,
+    Site,
 }
 
 impl Here {
@@ -256,7 +256,7 @@ impl Here {
         match crate::tenant_scope::current() {
             None => Self::Single,
             Some(scope) if scope.network_host => Self::Network,
-            Some(_) => Self::Blog,
+            Some(_) => Self::Site,
         }
     }
 }
@@ -266,7 +266,7 @@ impl At {
     fn on(self, here: Here) -> bool {
         matches!(
             (self, here),
-            (At::Anywhere, _) | (At::Network, Here::Network) | (At::Blog, Here::Blog)
+            (At::Anywhere, _) | (At::Network, Here::Network) | (At::Site, Here::Site)
         )
     }
 }
@@ -362,6 +362,8 @@ const COMMENTS: &str = "trovato_comments";
 const CATEGORIES: &str = "trovato_categories";
 /// The redirects plugin, as [`COMMENTS`].
 const REDIRECTS: &str = "trovato_redirects";
+/// The webhooks plugin, as [`COMMENTS`].
+const WEBHOOKS: &str = "trovato_webhooks";
 /// The audit log plugin, as [`COMMENTS`].
 const AUDIT_LOG: &str = "trovato_audit_log";
 
@@ -769,17 +771,17 @@ pub const LINKS: &[Link] = &[
     },
     // --- Configuration ---
     Link {
-        at: At::Blog,
+        at: At::Site,
         icon: Some("plug"),
         synonyms: &[
             "plugins", "features", "turn on", "turn off", "enable", "disable",
         ],
         ..page(
             Configuration,
-            "Blog plugins",
+            "Site plugins",
             "/admin/config/plugins",
-            Permission("administer blog plugins"),
-            "Turn on or off the optional plugins this blog is offered.",
+            Permission("administer site plugins"),
+            "Turn on or off the optional plugins this site is offered.",
         )
     },
     Link {
@@ -884,6 +886,23 @@ pub const LINKS: &[Link] = &[
             "/admin/config/redirects",
             Permission("view redirects"),
             "Old addresses that send visitors on to where the page lives now.",
+        )
+    },
+    Link {
+        plugin: Some(WEBHOOKS),
+        synonyms: &[
+            "callbacks",
+            "notifications",
+            "events",
+            "integration",
+            "signature",
+        ],
+        ..page(
+            Configuration,
+            "Webhooks",
+            "/admin/config/webhooks",
+            Permission("administer webhooks"),
+            "Addresses that are sent a signed message when content, comments or users change.",
         )
     },
     Link {
@@ -1041,13 +1060,13 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
-        synonyms: &["email", "my blog mail", "bounces", "undelivered"],
+        synonyms: &["email", "my site mail", "bounces", "undelivered"],
         ..page(
             Reports,
-            "Blog mail",
+            "Site mail",
             "/admin/mail",
-            Permission("view own blog mail"),
-            "The mail this blog sent: whether each message was sent, bounced or stopped.",
+            Permission("view own site mail"),
+            "The mail this site sent: whether each message was sent, bounced or stopped.",
         )
     },
     Link {
@@ -1070,32 +1089,32 @@ pub const LINKS: &[Link] = &[
             "domains",
             "hostnames",
             "members",
-            "new blog",
+            "new site",
         ],
         ..page(
             Network,
-            "Blogs",
-            "/admin/network/blogs",
+            "Sites",
+            "/admin/network/sites",
             Permission("administer site"),
-            "The blogs on this network: create one, and manage its addresses, members and plugins.",
+            "The sites on this network: create one, and manage its addresses, members and plugins.",
         )
     },
     Link {
         at: At::Network,
         synonyms: &[
-            "plugins per blog",
+            "plugins per site",
             "policy",
-            "blog choice",
+            "site choice",
             "required",
             "assign",
         ],
         icon: Some("plug"),
         ..page(
             Network,
-            "Plugins per blog",
+            "Plugins per site",
             "/admin/network/plugins",
             Permission("administer site"),
-            "How each plugin is offered to blogs, and the blogs it runs on.",
+            "How each plugin is offered to sites, and the sites it runs on.",
         )
     },
 ];
@@ -1192,7 +1211,7 @@ pub async fn status_line_at(
             if !viewer.can(super::admin_content::EDIT_ANY_CONTENT) {
                 return None;
             }
-            // This request's blog's items (hosted tenancy part 2).
+            // This request's site's items (hosted tenancy part 2).
             let n = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
                 "SELECT COUNT(*) FROM item WHERE status = 0{}",
                 crate::tenant_scope::sql_filter("tenant_id")
@@ -2195,12 +2214,12 @@ pub async fn insert_context(
     context.insert("admin_search_form", &search_form);
     context.insert("admin_palette_form", &palette_form);
     // The site name and the AI switch (B409b) in one statement: every admin
-    // page carries the banner while any AI is off. On a blog's own host the
-    // name is the blog's own when it has one (BG52a), listed after the
+    // page carries the banner while any AI is off. On a site's own host the
+    // name is the site's own when it has one (BG52a), listed after the
     // network's so it wins; the AI switch is always the network's.
     let rows: Result<Vec<(String, serde_json::Value)>, sqlx::Error> =
-        match crate::tenant_scope::blog_host_tenant() {
-            Some(blog) => {
+        match crate::tenant_scope::site_host_tenant() {
+            Some(site) => {
                 sqlx::query_as(
                     "SELECT key, value FROM site_config WHERE (tenant_id = $1 \
                      AND key IN ('site_name', 'ai_switch')) \
@@ -2208,7 +2227,7 @@ pub async fn insert_context(
                      ORDER BY tenant_id = $2",
                 )
                 .bind(crate::models::tenant::DEFAULT_TENANT_ID)
-                .bind(blog)
+                .bind(site)
                 .fetch_all(state.db())
                 .await
             }
@@ -2224,7 +2243,7 @@ pub async fn insert_context(
         };
     let (site_name, ai_switch) = match rows {
         Ok(rows) => {
-            // The last row of a key wins: a blog's own name follows the
+            // The last row of a key wins: a site's own name follows the
             // network's.
             let value = |key: &str| {
                 rows.iter()
@@ -3198,9 +3217,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_network_screens_exist_on_the_network_host_only() {
-        for href in ["/admin/network/blogs", "/admin/network/plugins"] {
+        for href in ["/admin/network/sites", "/admin/network/plugins"] {
             assert!(on_host(true, || offers(href)).await, "{href}: network host");
-            assert!(!on_host(false, || offers(href)).await, "{href}: a blog");
+            assert!(!on_host(false, || offers(href)).await, "{href}: a site");
             assert!(!offers(href), "{href}: a single site");
         }
         let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
@@ -3223,7 +3242,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_blog_plugin_page_exists_on_a_blog_only() {
+    async fn the_site_plugin_page_exists_on_a_site_only() {
         let href = "/admin/config/plugins";
         assert!(on_host(false, || offers(href)).await);
         assert!(!on_host(true, || offers(href)).await);

@@ -378,7 +378,7 @@ along `base`. The gap token names are fixed for every theme, so a default
 that names one is valid in every theme; `static/css/base.css` defines
 `--gap-none` to `--gap-xl` as the stock widths times `--space-scale`. A
 theme's own `[gap_scale]` widths are read and checked but not yet written
-into the per blog sheet (`theme::tokens::gap_custom_properties` is ready for
+into the per site sheet (`theme::tokens::gap_custom_properties` is ready for
 it); until a later run compiles them, a theme that changes a width sets the
 custom property in its own stylesheet.
 
@@ -424,6 +424,7 @@ look implements them:
 | List | `list_label`, `list_key`, `list_chips` | The allowed value's label, its key, or chips. |
 | File | `file_link`, `file_table`, `media_player` | Link with size and type; a table of files; an `<audio>` or `<video>` player with controls, autoplay only when muted, captions from a sibling file when present. |
 | File (image), several values | `image_carousel`, `image_gallery` | The `carousel` and `gallery` spreads drawn over one field's values, with their settings and behaviours. |
+| File (media) | `media_figure` | An image as a `<figure>` whose `<figcaption>` holds a caption field (through its text format) and a credit field, with an alt text field for the `alt`; any other file as a link with its size. |
 | File (image) | `image`, `image_background`, `image_url` | Image set; link to the item, the file or a lightbox; `loading` lazy or eager; `fetchpriority`; caption from a chosen field; as a background (with the image's alt text as a visually hidden caption when not decorative); the URL only. |
 | RecordReference | `reference_label`, `reference_lens`, `reference_id`, `reference_chips` | Linked or plain label; rendered through a chosen lens; the id; chips. |
 | CategoryReference | `category_label`, `category_link`, `category_chip`, `category_trail` | Label, linked label, chip, the hierarchy trail from the root. |

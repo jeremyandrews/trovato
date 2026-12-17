@@ -18,6 +18,11 @@ use trovato_kernel::middleware::not_found_log;
 use trovato_kernel::models::CreateItem;
 use uuid::Uuid;
 
+/// `clear_resolved` removes every resolved entry in the database, so the two
+/// tests that call it and then count what it removed must not overlap: one
+/// would remove the entry the other is about to count.
+static CLEAR_RESOLVED: common::SiteLock = common::SiteLock::new("not_found_clear_resolved");
+
 /// A tiny router: the 404 log layer wrapping a fallback that always answers
 /// 404, exactly as it sits directly outside `check_redirect` in `main.rs`.
 /// `ResolvedLanguage` is set on the request directly rather than through
@@ -464,6 +469,7 @@ fn creating_a_redirect_clears_the_matching_404_entry() {
 #[test]
 fn clear_resolved_removes_entries_a_live_alias_or_item_now_answers_for() {
     run_test(async {
+        CLEAR_RESOLVED.hold().await;
         let app = shared_app().await;
 
         let alias_path = unique_path("b306aliasclear");
@@ -512,6 +518,7 @@ fn clear_resolved_removes_entries_a_live_alias_or_item_now_answers_for() {
 #[test]
 fn clear_resolved_removes_an_entry_an_existing_items_item_uuid_now_answers_for() {
     run_test(async {
+        CLEAR_RESOLVED.hold().await;
         let app = shared_app().await;
         let item_id = app
             .state
@@ -637,10 +644,10 @@ async fn tenant_row(app: &TestApp, tenant: Uuid, path: &str) -> Option<(i64, Opt
     .unwrap()
 }
 
-/// Two blogs requesting the same missing path keep their own counters and
-/// referrers, and clearing one blog's entry leaves the other's.
+/// Two sites requesting the same missing path keep their own counters and
+/// referrers, and clearing one site's entry leaves the other's.
 #[test]
-fn two_blogs_keep_separate_entries_for_the_same_path() {
+fn two_sites_keep_separate_entries_for_the_same_path() {
     run_test(async {
         let app = shared_app().await;
         let path = unique_path("b306tenant");
@@ -667,7 +674,7 @@ fn two_blogs_keep_separate_entries_for_the_same_path() {
             Some((2, Some("https://b.example/two".to_string())))
         );
 
-        // A redirect written outside a blog scope clears the default
+        // A redirect written outside a site scope clears the default
         // tenant's entry only.
         not_found_log::delete_one(&app.db, &path, "en")
             .await

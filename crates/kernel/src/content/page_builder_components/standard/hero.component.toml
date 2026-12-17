@@ -4,6 +4,8 @@ label = "Hero Section"
 category = "content"
 description = "A large heading with an optional subtitle, image and call to action."
 classes = ["pb-bg--light", "pb-bg--dark", "pb-bg--brand"]
+# The one component that may be the page's level 1 heading (headingLevel = 1).
+page_heading = true
 
 [[fields]]
 name = "title"

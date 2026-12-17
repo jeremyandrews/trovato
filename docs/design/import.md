@@ -276,7 +276,10 @@ one of `outsider`, `insider`, `individual`). The type is checked as the admin
 screen checks it: names, permissions, creator roles, cardinality of at least 1,
 no group type listed as content, no content type dropped while items of it are
 still in its groups. The item type of the same name must exist already, so a
-port imports the site's content types (`trovato config import`) first. A stored
+port imports the site's content types (`trovato config import`) first. In a run
+for a site (`trovato import --site`) that is one of the site's own content
+types (`site_item_type`) or one of the network's; in a run for the main site,
+one of the network's. A stored
 type that differs is changed to what the record says; one that is the same is
 unchanged.
 
@@ -333,7 +336,7 @@ of zero. Servers drop their copy of the group types and the grants computed from
 them when the import commits. A rerun of the same file reports every record
 unchanged. No plugin tap fires and no invitation or approval mail is sent.
 
-A `grouptype` record belongs to the site the run is for: the network's type in a run for the network's own site, one blog's type in a run for that blog. A name is one owner's, so a blog run refuses the name of a network type.
+A `grouptype` record belongs to the site the run is for: the network's type in a run for the main site, one site's type in a run for that site. A name is one owner's, so a site run refuses the name of a network type.
 A type record that lowers `max_members` or a cardinality below what is stored,
 or drops a content type still in use, fails on its line. `trovato export groups`
 reads everything from one database snapshot and logs on standard error, so its
@@ -376,10 +379,10 @@ A rerun reports every record unchanged; one changed `parent`, `book` or
 **What is checked.** Each refusal names its line, and as for every record
 nothing is written.
 
-- `trovato_book` must be enabled on the site the run is for (the blog, with
-  `--blog`).
+- `trovato_book` must be enabled on the site the run is for (the site, with
+  `--site`).
 - `item`, `book` and `parent` must be items of that site, stored or on an
-  earlier line. An item of another blog is refused.
+  earlier line. An item of another site is refused.
 - A root (`item` equal to `book`) has no `parent`. A page of another item with
   no `parent` is a top level page of its book, as the place screen writes it
   for a blank parent.
@@ -396,7 +399,7 @@ page's children go to its parent, and removing a root removes the whole book. A
 `delete` of the item itself does the same first, so no page is left under a
 page that is gone. An item in no outline is unchanged.
 
-**Export.** `trovato export books [--blog <blog>] [--output <file>]` writes the
+**Export.** `trovato export books [--site <site>] [--output <file>]` writes the
 `item` record of every Live page, then the `book_page` records, each book from
 its root down, siblings by weight. A page whose parent or book root is not a
 Live item of the site is left out, so the file never names an item it does not
@@ -729,20 +732,20 @@ load, a fresh install). A job no server claims within 30 seconds while no
 server is present is withdrawn and imported in process. Whichever path ran,
 the database ends the same (`import_job_test.rs` compares the rows): the
 command runs its own import in the same tenant scope the server's job would
-run in, the network's own site's when no blog is named.
+run in, the main site's when no site is named.
 
-**Tenants.** A job carries its tenant (`--blog <machine_name>`, the network's
-own site otherwise) and runs in that tenant's scope. Since B458 the importer
+**Tenants.** A job carries its tenant (`--site <machine_name>`, the main
+site otherwise) and runs in that tenant's scope. Since B458 the importer
 reads and writes only the run's site: an `item`, `revision`, `comment`,
-`tile` or `file` record, or a `delete` of any kind, naming an id another blog
+`tile` or `file` record, or a `delete` of any kind, naming an id another site
 holds fails with "belongs to another site", new rows are stored with the run's
 tenant, and `user` records create, update and delete
-the run's own accounts only: a run for one blog writes that blog's accounts, a
-run for the network's own site writes the default tenant's, and an id held by
+the run's own accounts only: a run for one site writes that site's accounts, a
+run for the main site writes the default tenant's, and an id held by
 another tenant fails naming it. Names and addresses are unique within the run's
-tenant, a blog account is made a member of its blog, and `roles` name the blog's
-own roles in a blog run. A file loads a whole blog: its accounts, then its content
-authored by them (`account_tenant_test.rs`). `trovato export users --blog` writes the accounts back. `import_job` is a protected table no plugin may
+tenant, a site account is made a member of its site, and `roles` name the site's
+own roles in a site run. A file loads a whole site: its accounts, then its content
+authored by them (`account_tenant_test.rs`). `trovato export users --site` writes the accounts back. `import_job` is a protected table no plugin may
 name and no gather may read: a row in it is an import the server runs as the
 operator, with the power to choose ids and dates.
 
@@ -768,13 +771,13 @@ machine; the import's speed did not change and is not this section's subject.
 
 ### Why this is the multi tenant answer
 
-A hosted network serves many blogs from a few server processes. If each blog's
+A hosted network serves many sites from a few server processes. If each site's
 import were a process of its own, every import would pay the whole floor, and
 a container sized for its server would fail the first large import; sizing
 every container for two floors wastes the second one all the time it is not
 importing. Inside the server, the floor is paid once per server process, no
-matter how many blogs import, and the per tenant rule keeps two imports of one
-blog from contending while imports of different blogs run on different
+matter how many sites import, and the per tenant rule keeps two imports of one
+site from contending while imports of different sites run on different
 servers. A site the size of KernelTrap (about 3,600 items and 15,000 comments,
 roughly half the measured file) adds a few MiB to a server of about 117 MiB,
 well inside a 320 MiB container.
@@ -866,7 +869,7 @@ Running servers have dropped their cached copies; the next request reads the dat
 | tile | `TileService::create` (`services/tile.rs`) | `Tile::create` (`models/tile.rs`, pool) | routes: machine name, config, visibility; unique `(machine_name, stage_id)` | audit | `now_v7()`, `created`/`changed` now |
 | user | `UserService::create_with_status_and_mail` (`services/user.rs`), `trovato user create` | `User::insert_hashed` (`models/user.rs`, any executor) | `new_account_problems` (`routes/admin_user.rs`): name, mail, password policy, name and mail taken | `tap_user_register`, audit | `now_v7()`, `created` the database default |
 | file (upload) | `FileService::upload` (`file/service.rs`) | `FileService::store`, pool, own id | size, MIME allowlist, magic bytes, extension (`validate_file`) | none | `Uuid::now_v7()`, `created`/`changed` now, `Temporary` |
-| book_page | `trovato_book` create and place screens (`plugins/trovato_book`), through `execute-raw` | `import/book.rs`, the plugin's same upsert on the import's transaction | the plugin's rules: root is its own book, parent in the same book, no cycle; items of the site | none | none; the table's trigger stores the item's blog |
+| book_page | `trovato_book` create and place screens (`plugins/trovato_book`), through `execute-raw` | `import/book.rs`, the plugin's same upsert on the import's transaction | the plugin's rules: root is its own book, parent in the same book, no cycle; items of the site | none | none; the table's trigger stores the item's site |
 
 `trovato config import` (`config_storage/yaml.rs::import_config`) is the
 pattern this follows: an operator command that checks the whole set first,

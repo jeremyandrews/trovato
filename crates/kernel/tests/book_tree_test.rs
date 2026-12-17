@@ -550,11 +550,12 @@ fn an_invisible_page_is_not_linked_to_a_reader_who_cannot_see_it() {
             .execute(&app.db)
             .await
             .unwrap();
+        // A direct write does not drop the item cache, and the book screens the
+        // setup posted to have now read the item through `visible-items`.
+        app.state.items().invalidate(hidden);
 
-        // The plugin renders the tree from its own rows and cannot apply the kernel's
-        // access filter, so this asserts what is actually true today rather than what
-        // the design would want: the link is present, and following it as a reader
-        // who cannot see the page yields a 404 rather than the page.
+        // Following the link to the unpublished page as a reader who cannot see it
+        // yields a 404 rather than the page.
         let reader = plain_reader(app).await;
         let response = app
             .request_with_cookies(
@@ -627,6 +628,82 @@ fn placing_a_page_under_its_own_descendant_is_refused() {
         );
 
         // The root still has no parent.
+        let parent: Option<Uuid> =
+            sqlx::query_scalar("SELECT parent_item_id FROM book_page WHERE item_id = $1")
+                .bind(root)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(parent, None, "the refused placement must not have applied");
+
+        drop_book(app, root).await;
+    });
+}
+
+/// A placement is checked against the whole stored hierarchy, not the viewer's
+/// filtered view of it: a book manager who cannot open a descendant must still
+/// be refused when they put its ancestor under it.
+#[test]
+fn placing_a_page_under_a_hidden_descendant_is_refused() {
+    common::run_test(async {
+        let app = app();
+        let admin = book_admin(app).await;
+
+        let root = seed_item(app, "Hidden Cycle Root").await;
+        let child = seed_item(app, "Hidden Cycle Child").await;
+        post_with_csrf(
+            app,
+            &admin,
+            "/admin/structure/books/create",
+            &[("item_id", &root.to_string())],
+        )
+        .await;
+        post_with_csrf(
+            app,
+            &admin,
+            &format!("/admin/structure/books/{root}/place"),
+            &[
+                ("item_id", &child.to_string()),
+                ("parent_item_id", &root.to_string()),
+                ("weight", "0"),
+            ],
+        )
+        .await;
+        sqlx::query("UPDATE item SET status = 0 WHERE id = $1")
+            .bind(child)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(child);
+
+        // A manager who holds only the book permission cannot open the child.
+        let name = format!("bookmgr_{}", Uuid::now_v7().simple());
+        app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
+            .await;
+        let manager = app.login(&name, "test-password-123").await;
+        let user: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+            .bind(&name)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        grant_permission(app, user, "administer books").await;
+
+        let response = post_with_csrf(
+            app,
+            &manager,
+            &format!("/admin/structure/books/{root}/place"),
+            &[
+                ("item_id", &root.to_string()),
+                ("parent_item_id", &child.to_string()),
+                ("weight", "0"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a cycle through a page the manager cannot open is still refused"
+        );
         let parent: Option<Uuid> =
             sqlx::query_scalar("SELECT parent_item_id FROM book_page WHERE item_id = $1")
                 .bind(root)

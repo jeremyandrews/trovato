@@ -16,19 +16,19 @@ names:
 The root has `"book"` equal to its own `item` and no `parent`. Then:
 
 ```sh
-trovato import --blog <blog> outline.ndjson
+trovato import --site <site> outline.ndjson
 ```
 
-`trovato_book` must be enabled on that blog (`trovato plugin enable`, or
-`trovato blog plugin`). A file with an outline it cannot place is refused on the
+`trovato_book` must be enabled on that site (`trovato plugin enable`, or
+`trovato site plugin`). A file with an outline it cannot place is refused on the
 line of the record, and nothing is written. Running the same file again changes
 nothing, and a changed `weight` or `parent` is an update.
 
 ## Moving a book between installs
 
 ```sh
-trovato export books --blog <blog> --output outline.ndjson
-trovato import --blog <other-blog> outline.ndjson
+trovato export books --site <site> --output outline.ndjson
+trovato import --site <other-site> outline.ndjson
 ```
 
 The file holds each page's item and its place, so it imports into a site with

@@ -799,11 +799,21 @@ async fn run_message(
     };
 
     let provider_id = resolved.config.id.clone();
-    match state
-        .ai_budgets()
-        .check_budget(state.db(), user.id, &provider_id)
-        .await
-    {
+    let budget = match user.actor() {
+        crate::tap::Actor::Anonymous => {
+            state
+                .ai_budgets()
+                .check_anonymous_budget(state.db(), &provider_id)
+                .await
+        }
+        crate::tap::Actor::User(id) | crate::tap::Actor::System(id) => {
+            state
+                .ai_budgets()
+                .check_budget(state.db(), id, &provider_id)
+                .await
+        }
+    };
+    match budget {
         Ok(result) if !result.allowed => match result.action {
             BudgetAction::Deny | BudgetAction::Queue => {
                 tracing::warn!(
@@ -862,7 +872,7 @@ async fn run_message(
     let guidance = site_guidance(&state, &user, &conversation.scope).await;
 
     // Polled by the server after the request's tenant scope has ended: the
-    // turn's tool calls keep the request's blog (hosted tenancy part 2).
+    // turn's tool calls keep the request's site (hosted tenancy part 2).
     let stream = crate::tenant_scope::scoped_stream(run_turn(
         state.clone(),
         TurnRequest {

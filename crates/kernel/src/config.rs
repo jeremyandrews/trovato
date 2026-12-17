@@ -468,6 +468,10 @@ pub struct RuntimeConfig {
     /// relative path against.
     pub site_url: String,
 
+    /// `SITE_URL_ALIASES`, normalised: host names (lower case, no port) whose
+    /// requests are answered with a `301` to the same path on `SITE_URL`.
+    pub site_url_aliases: Vec<String>,
+
     /// D-26 over-fetch and backfill bounds for access-filtered gather pages.
     pub gather_access: crate::gather::GatherAccessConfig,
 
@@ -489,10 +493,10 @@ pub struct RuntimeConfig {
     /// precedence `UPDATE_CHECK` gives the environment over a site setting.
     pub cron_interval_override: Option<u64>,
 
-    /// The most rows of one blog a background claim takes while another blog
-    /// has ready rows (`QUEUE_BLOG_CONCURRENCY_CAP`, `host` mode only). Unset:
-    /// [`crate::background_fair::DEFAULT_BLOG_CAP`].
-    pub queue_blog_cap: Option<usize>,
+    /// The most rows of one site a background claim takes while another site
+    /// has ready rows (`QUEUE_SITE_CONCURRENCY_CAP`, `host` mode only). Unset:
+    /// [`crate::background_fair::DEFAULT_SITE_CAP`].
+    pub queue_site_cap: Option<usize>,
 
     /// Edge caching headers (B303): `EDGE_CACHE_MAX_AGE`,
     /// `EDGE_CACHE_S_MAXAGE` and `EDGE_CACHE_TAG_HEADER`. See
@@ -634,6 +638,14 @@ pub struct Config {
     /// Public site URL for constructing links in emails.
     pub site_url: String,
 
+    /// `SITE_URL_ALIASES`: comma separated host names (no scheme) that used to
+    /// be the site's address. A request whose `Host` is one of them gets a `301`
+    /// to the same path and query on `SITE_URL`'s origin, except the health
+    /// probes, the ACME challenge and the WebAuthn related origins document.
+    /// Startup refuses an alias equal to the `SITE_URL` host (a redirect loop).
+    /// Empty by default: no redirect.
+    pub site_url_aliases: Vec<String>,
+
     /// `WEBAUTHN_RP_ID`: the WebAuthn relying party id passkeys are bound to.
     ///
     /// Unset means the host of `SITE_URL`, which is what the kernel always
@@ -764,13 +776,13 @@ pub struct MailConfig {
     pub body_retention_days: i64,
     /// Days a finished message is kept at all (`MAIL_LOG_RETENTION_DAYS`, 90).
     pub log_retention_days: i64,
-    /// Bulk messages per blog per hour (`MAIL_BLOG_HOURLY_LIMIT`, 1000).
-    pub blog_hourly_limit: i64,
-    /// Bulk messages per blog per 24 hours (`MAIL_BLOG_DAILY_LIMIT`, 5000).
-    pub blog_daily_limit: i64,
-    /// Transactional messages per blog per hour
-    /// (`MAIL_BLOG_TRANSACTIONAL_HOURLY_LIMIT`, 500).
-    pub blog_transactional_hourly_limit: i64,
+    /// Bulk messages per site per hour (`MAIL_SITE_HOURLY_LIMIT`, 1000).
+    pub site_hourly_limit: i64,
+    /// Bulk messages per site per 24 hours (`MAIL_SITE_DAILY_LIMIT`, 5000).
+    pub site_daily_limit: i64,
+    /// Transactional messages per site per hour
+    /// (`MAIL_SITE_TRANSACTIONAL_HOURLY_LIMIT`, 500).
+    pub site_transactional_hourly_limit: i64,
     /// Bulk messages for the whole network per hour
     /// (`MAIL_NETWORK_HOURLY_LIMIT`, 20000).
     pub network_hourly_limit: i64,
@@ -785,7 +797,7 @@ pub struct MailConfig {
 /// queued: a looping plugin costs real money for every message it sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageConfig {
-    /// Messages one blog may queue per 24 hours (`MESSAGE_DAILY_LIMIT`, 200).
+    /// Messages one site may queue per 24 hours (`MESSAGE_DAILY_LIMIT`, 200).
     pub daily_limit: i64,
     /// Messages to one recipient per hour (`MESSAGE_RECIPIENT_HOURLY_LIMIT`, 5).
     pub recipient_hourly_limit: i64,
@@ -854,9 +866,9 @@ impl MailConfig {
             batch: i64::from(parse_positive_or(lookup, "MAIL_BATCH", 10)),
             body_retention_days: count("MAIL_BODY_RETENTION_DAYS", 7),
             log_retention_days: count("MAIL_LOG_RETENTION_DAYS", 90).max(1),
-            blog_hourly_limit: count("MAIL_BLOG_HOURLY_LIMIT", 1000),
-            blog_daily_limit: count("MAIL_BLOG_DAILY_LIMIT", 5000),
-            blog_transactional_hourly_limit: count("MAIL_BLOG_TRANSACTIONAL_HOURLY_LIMIT", 500),
+            site_hourly_limit: count("MAIL_SITE_HOURLY_LIMIT", 1000),
+            site_daily_limit: count("MAIL_SITE_DAILY_LIMIT", 5000),
+            site_transactional_hourly_limit: count("MAIL_SITE_TRANSACTIONAL_HOURLY_LIMIT", 500),
             network_hourly_limit: count("MAIL_NETWORK_HOURLY_LIMIT", 20000),
             webhook_signing_key: lookup("MAIL_WEBHOOK_SIGNING_KEY")
                 .map(|k| k.trim().to_string())
@@ -913,6 +925,34 @@ const RETIRED_CRON_KEY: &str = "default-cron-key";
 /// the retired example value, the key otherwise.
 pub(crate) fn resolve_cron_key(raw: Option<String>) -> Option<String> {
     raw.filter(|key| !key.is_empty() && key != RETIRED_CRON_KEY)
+}
+
+/// Parse `SITE_URL_ALIASES`: comma separated host names, lower cased, port and
+/// trailing dot stripped. A scheme, a path or an alias equal to the `SITE_URL`
+/// host is a hard error naming the variable: the last would redirect forever.
+pub(crate) fn parse_site_url_aliases(raw: &str, site_url: &str) -> Result<Vec<String>> {
+    let site_host = url::Url::parse(site_url)
+        .ok()
+        .and_then(|u| u.host_str().and_then(crate::models::tenant::normalize_host));
+    let mut out: Vec<String> = Vec::new();
+    for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        if entry.contains("://") || entry.contains('/') {
+            anyhow::bail!(
+                "SITE_URL_ALIASES: '{entry}' must be a bare host name, with no scheme or path"
+            );
+        }
+        let host = crate::models::tenant::normalize_host(entry)
+            .ok_or_else(|| anyhow::anyhow!("SITE_URL_ALIASES: '{entry}' is not a host name"))?;
+        if site_host.as_deref() == Some(host.as_str()) {
+            anyhow::bail!(
+                "SITE_URL_ALIASES: '{entry}' is the host of SITE_URL; redirecting it would loop"
+            );
+        }
+        if !out.contains(&host) {
+            out.push(host);
+        }
+    }
+    Ok(out)
 }
 
 /// Resolve `COOKIE_SECURE`, refusing a combination that cannot be right.
@@ -1159,6 +1199,11 @@ impl Config {
 
         let site_url = get("SITE_URL").unwrap_or_else(|| format!("http://localhost:{port}"));
 
+        let site_url_aliases = parse_site_url_aliases(
+            get("SITE_URL_ALIASES").as_deref().unwrap_or_default(),
+            &site_url,
+        )?;
+
         // The WebAuthn relying party. A wrong value is a hard error naming the
         // variable: a quietly dropped one would strand every registered passkey.
         let webauthn_rp_id = get("WEBAUTHN_RP_ID")
@@ -1319,6 +1364,7 @@ impl Config {
             )
             .max(1),
             site_url: site_url.clone(),
+            site_url_aliases: site_url_aliases.clone(),
             gather_access: crate::gather::GatherAccessConfig::from_lookup(get),
             // 30 days.
             search_expand_cache_ttl: parse_or(get, "CACHE_TTL_SEARCH_EXPAND", 2_592_000),
@@ -1337,11 +1383,11 @@ impl Config {
                 .map(|raw| raw.trim().parse::<u64>())
                 .transpose()
                 .context("CRON_INTERVAL_SECS must be a valid non-negative integer")?,
-            queue_blog_cap: get("QUEUE_BLOG_CONCURRENCY_CAP")
+            queue_site_cap: get("QUEUE_SITE_CONCURRENCY_CAP")
                 .filter(|raw| !raw.trim().is_empty())
                 .map(|raw| raw.trim().parse::<usize>())
                 .transpose()
-                .context("QUEUE_BLOG_CONCURRENCY_CAP must be a positive integer")?,
+                .context("QUEUE_SITE_CONCURRENCY_CAP must be a positive integer")?,
             edge_cache: crate::middleware::EdgeCacheConfig::from_lookup(get)?,
             upload_max_file_size: upload_ceiling_from(get)?,
             page_cache: crate::cache::page::PageCacheConfig::from_lookup(get)?,
@@ -1372,6 +1418,7 @@ impl Config {
             slots,
             geocode_cache_days,
             site_url,
+            site_url_aliases,
             webauthn_rp_id,
             webauthn_related_origins,
             gather_max_page_size,
@@ -2092,6 +2139,46 @@ mod config_tests {
         let config = with_db(&[("SITE_URL", "https://example.com")]);
         assert_eq!(config.webauthn_rp_id, None);
         assert!(config.webauthn_related_origins.is_empty());
+    }
+
+    #[test]
+    fn site_url_aliases_are_normalised_and_default_empty() {
+        assert!(with_db(&[]).site_url_aliases.is_empty());
+        let config = with_db(&[
+            ("SITE_URL", "https://new.example.test"),
+            (
+                "SITE_URL_ALIASES",
+                " Old.Example.Test:8443 , other.example.test,old.example.test",
+            ),
+        ]);
+        assert_eq!(
+            config.site_url_aliases,
+            vec!["old.example.test", "other.example.test"]
+        );
+    }
+
+    #[test]
+    fn site_url_alias_equal_to_the_site_host_fails_startup() {
+        let err = config_from(&[
+            ("DATABASE_URL", "postgres://localhost/x"),
+            ("SITE_URL", "https://new.example.test."),
+            ("SITE_URL_ALIASES", "new.example.test"),
+        ])
+        .expect_err("a trailing dot must not hide a looping alias");
+        assert!(err.to_string().contains("SITE_URL_ALIASES"), "{err}");
+        let err = config_from(&[
+            ("DATABASE_URL", "postgres://localhost/x"),
+            ("SITE_URL", "https://new.example.test"),
+            ("SITE_URL_ALIASES", "NEW.example.test"),
+        ])
+        .expect_err("a looping alias must fail startup");
+        assert!(err.to_string().contains("SITE_URL_ALIASES"), "{err}");
+        let err = config_from(&[
+            ("DATABASE_URL", "postgres://localhost/x"),
+            ("SITE_URL_ALIASES", "https://old.example.test"),
+        ])
+        .expect_err("a scheme must fail startup");
+        assert!(err.to_string().contains("SITE_URL_ALIASES"), "{err}");
     }
 
     #[test]

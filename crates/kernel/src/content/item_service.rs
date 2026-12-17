@@ -146,8 +146,8 @@ struct ItemServiceInner {
     dispatcher: Arc<TapDispatcher>,
     /// Services template for tap dispatch — cloned per invocation.
     tap_services: RequestServices,
-    /// Keyed by id alone and shared by every blog, so each entry carries the
-    /// blog its item belongs to and every read checks it (hosted tenancy
+    /// Keyed by id alone and shared by every site, so each entry carries the
+    /// site its item belongs to and every read checks it (hosted tenancy
     /// part 2).
     cache: Cache<Uuid, (Arc<Item>, Uuid)>,
     /// Cached field access decisions keyed by "perm_hash:item_type:field_name:operation".
@@ -685,7 +685,7 @@ struct ManagedFileRefs {
     filemime: String,
     filesize: i64,
     alt_text: Option<String>,
-    /// The blog the file belongs to: a file of another blog is never served,
+    /// The site the file belongs to: a file of another site is never served,
     /// listed or attached, and answers as a missing file does.
     tenant_id: Uuid,
     item_ids: Vec<Uuid>,
@@ -795,7 +795,7 @@ impl ItemService {
                 cache: Cache::builder()
                     .max_capacity(MAX_CAPACITY)
                     .time_to_live(ttl)
-                    // One blog's entries are dropped by `clear_local_tenant`.
+                    // One site's entries are dropped by `clear_local_tenant`.
                     .support_invalidation_closures()
                     .build(),
                 field_access_cache,
@@ -880,7 +880,7 @@ impl ItemService {
         details: serde_json::Value,
     ) {
         if let Some(audit) = self.inner.audit.get() {
-            let actor = user.filter(|u| u.authenticated).map(|u| u.id);
+            let actor = user.and_then(|u| u.actor().account_id());
             audit.record(action, "item", id, actor, details).await;
         }
     }
@@ -1476,7 +1476,7 @@ impl ItemService {
             Some(fields),
             previous,
             None,
-            &UserContext::background(),
+            &crate::services::system_account::context_or_unloaded(&self.inner.pool).await,
         )
         .await?;
         self.validate_owned_terms(item_type, Some(fields), previous)
@@ -1519,10 +1519,10 @@ impl ItemService {
         // second connection from the pool could wait on a saturated one.
         let known: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM item_type WHERE type = $1) \
-                 OR EXISTS(SELECT 1 FROM blog_item_type WHERE type = $1 AND tenant_id = $2)",
+                 OR EXISTS(SELECT 1 FROM site_item_type WHERE type = $1 AND tenant_id = $2)",
         )
         .bind(to)
-        .bind(crate::tenant_scope::blog_host_tenant())
+        .bind(crate::tenant_scope::site_host_tenant())
         .fetch_one(&mut **tx)
         .await
         .context("failed to check item type existence")?;
@@ -1796,11 +1796,11 @@ impl ItemService {
 
     /// The cached copy of item `id`, counted as an item cache hit or miss.
     ///
-    /// The cache is keyed by id alone and shared by every blog, so a cached
-    /// item of another blog than the request's is no item at all here, as
+    /// The cache is keyed by id alone and shared by every site, so a cached
+    /// item of another site than the request's is no item at all here, as
     /// [`Item::find_by_id`] has it (hosted tenancy part 2).
     ///
-    /// `None` is a miss; `Some(None)` is a hit on another blog's item, which
+    /// `None` is a miss; `Some(None)` is a hit on another site's item, which
     /// is settled here without a database read, so asking again and again
     /// for a known foreign id costs no more than a hit.
     fn cached_item(&self, id: Uuid) -> Option<Option<Item>> {
@@ -1820,7 +1820,7 @@ impl ItemService {
             return Ok(cached);
         }
 
-        // Load from database, with its blog, which the cache keeps.
+        // Load from database, with its site, which the cache keeps.
         let Some((item, tenant)) = Item::find_by_id_with_tenant(&self.inner.pool, id).await? else {
             return Ok(None);
         };
@@ -1828,7 +1828,7 @@ impl ItemService {
             .cache
             .insert(id, (Arc::new(item.clone()), tenant));
         if !crate::tenant_scope::admits(tenant) {
-            // Another blog's item does not exist in this request's blog.
+            // Another site's item does not exist in this request's site.
             return Ok(None);
         }
         crate::edge_cache::tags::record_item(id);
@@ -1840,7 +1840,7 @@ impl ItemService {
     /// once: [`Self::load`] for a batch. The ones in the item cache cost no
     /// query and the rest load in one, which fills the cache, so a page
     /// pointing at many items pays one statement cold and none warm, however
-    /// many it points at. An id naming no item, or another blog's item, is
+    /// many it points at. An id naming no item, or another site's item, is
     /// left out. Access is the caller's to decide.
     pub async fn load_many(&self, ids: &[Uuid]) -> Result<Vec<Item>> {
         let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
@@ -1971,7 +1971,7 @@ impl ItemService {
     async fn load_with_overlay_row(&self, id: Uuid, stage_ids: &[Uuid]) -> Result<Option<Item>> {
         // Check cache first (cache is stage-agnostic — items have single stage_id)
         match self.cached_item(id) {
-            // Another blog's item: nothing to read.
+            // Another site's item: nothing to read.
             Some(None) => return Ok(None),
             // Verify the item's stage is in our overlay list
             Some(Some(item)) if stage_ids.contains(&item.stage_id) => {
@@ -1987,7 +1987,7 @@ impl ItemService {
         };
 
         // Only return if the item is in one of the visible stages, and of
-        // this request's blog.
+        // this request's site.
         if stage_ids.contains(&item.stage_id) {
             self.inner
                 .cache
@@ -2212,8 +2212,8 @@ impl ItemService {
 
     /// Whether `user` may write a translation of `item`: `edit` access on it,
     /// or [`TRANSLATE_CONTENT`] and `view` access, the rule the admin
-    /// translation screens apply. The background principal passes, as it does
-    /// [`Self::check_access`].
+    /// translation screens apply. The background principal is decided the same
+    /// way, from its role's grants.
     pub async fn may_translate(&self, item: &Item, user: &UserContext) -> bool {
         if self.check_access(item, "edit", user).await.unwrap_or(false) {
             return true;
@@ -2319,10 +2319,10 @@ impl ItemService {
         .await
         .context("failed to list item translations")?;
 
-        // The background principal reads with kernel authority, as `get-item`
-        // does for it: no field tier. Every other viewer gets one decision per
-        // distinct (type, group context), each row decided as its own item.
-        if !user.is_background() {
+        // One decision per distinct (type, group context), each row decided as
+        // its own item. The background principal too: it reads the fields its
+        // role grants, like anyone.
+        {
             let asked: Vec<(Uuid, String, Vec<String>)> = rows
                 .iter()
                 .map(|row| {
@@ -3031,7 +3031,7 @@ impl ItemService {
             // A group item takes its memberships with it (the delete
             // trigger): the grants computed with its type are dropped
             // (B298b).
-            // Whatever blog the delete runs on (the CLI, the network host):
+            // Whatever site the delete runs on (the CLI, the network host):
             // every owner's type of that name, read from this server's copy.
             // Only the owners of a type of that name are retired.
             if let Ok(owners) = self.inner.groups.owners_of(&item.item_type).await {
@@ -3101,23 +3101,22 @@ impl ItemService {
     /// not make an item unsaveable.
     ///
     /// One query for the whole set of files the write names, and one for the
-    /// items that already reference them. Administrators and the kernel
-    /// background principal pass, as they do every other write gate. Config
-    /// import does not come through here: it is operator trusted and has no
-    /// acting user (see `config_storage::direct`).
+    /// items that already reference them. Administrators pass, as they do every
+    /// other write gate; the background principal is decided like anyone, from
+    /// its role's grants. Config import does not come through here: it writes
+    /// as the `system` account (see `config_storage::direct`).
     async fn authorize_new_file_references(
         &self,
         item_id: Option<Uuid>,
         refs: &FileReferences,
         user: &UserContext,
     ) -> Result<()> {
-        if user.is_admin() || user.is_background() || (refs.uris.is_empty() && refs.ids.is_empty())
-        {
+        if user.is_admin() || (refs.uris.is_empty() && refs.ids.is_empty()) {
             return Ok(());
         }
-        // A file of another blog is a file that does not exist here: it is
+        // A file of another site is a file that does not exist here: it is
         // neither refused nor attached (`sync_item_file_references` skips it),
-        // so a write answers the same whichever blog owns the file.
+        // so a write answers the same whichever site owns the file.
         let files: Vec<ManagedFileRefs> = self
             .managed_file_refs(&refs.uris, &refs.ids)
             .await?
@@ -3166,7 +3165,7 @@ impl ItemService {
         files: &[ManagedFileRefs],
         viewer: &UserContext,
     ) -> Result<std::collections::HashSet<Uuid>> {
-        // A file of another blog is never servable, to anyone.
+        // A file of another site is never servable, to anyone.
         let files: Vec<&ManagedFileRefs> = files
             .iter()
             .filter(|f| crate::tenant_scope::admits(f.tenant_id))
@@ -3188,7 +3187,7 @@ impl ItemService {
             .iter()
             .filter(|f| {
                 if f.item_ids.is_empty() {
-                    viewer.authenticated && viewer.id == f.owner_id
+                    viewer.is_author(f.owner_id)
                 } else {
                     f.item_ids.iter().any(|id| viewable.contains(id))
                 }
@@ -3490,9 +3489,9 @@ impl ItemService {
     /// that the per page check in [`Self::filter_search_results`] decides
     /// those rows (and logs each one it drops).
     ///
-    /// - An administrator or the background principal bypasses every rule,
-    ///   as the check's first step does: every status, on every requested
-    ///   stage.
+    /// - An administrator bypasses every rule, as the check's first step
+    ///   does: every status, on every requested stage. The background principal
+    ///   is not an administrator and gets the site rule below.
     /// - Anyone else gets the site rule, [`crate::access::sql::site_rule_sql`],
     ///   built from the same table of role grants the check reads: a
     ///   published item on a stage that is not Internal with `access
@@ -3551,7 +3550,7 @@ impl ItemService {
     ) -> crate::search::SearchVisibility {
         use crate::search::SearchVisibility;
 
-        if viewer.is_admin() || viewer.is_background() {
+        if viewer.is_admin() {
             return SearchVisibility {
                 admin_bypass: true,
                 stage_ids: requested_stage_ids.to_vec(),
@@ -3638,7 +3637,8 @@ impl ItemService {
     /// The rule is [`crate::access::decide_item_access`], a pure function
     /// (B401); this gathers its facts ([`Self::access_facts`]) and returns
     /// its answer. Its steps, in order:
-    /// 1. Admin and background-principal bypass (always allowed)
+    /// 1. Admin bypass (always allowed); the background principal is decided
+    ///    by the steps below, from its role's grants
     /// 2. Stage visibility — anonymous users are denied on internal stages
     /// 3. Group rules — an item a group type governs is decided by them alone
     /// 4. Published fast-path — public-stage + published + "access content"
@@ -4226,7 +4226,7 @@ impl ItemService {
     ) -> (Option<Uuid>, String) {
         let perm_hash = Self::perm_hash(user);
         let authenticated = u8::from(user.authenticated);
-        // Per blog: a plugin's field rules may read its per blog variables
+        // Per site: a plugin's field rules may read its per site variables
         // (hosted tenancy part 4).
         (
             crate::tenant_scope::tenant(),
@@ -4262,8 +4262,8 @@ impl ItemService {
     /// The field access blocks of the items `ids` for `user` (B485b): the
     /// groups holding each item and the viewer's roles there, read in one
     /// query. Empty when the decision cannot depend on them (an administrator,
-    /// who bypasses field access, the background principal, which holds no
-    /// group standing, or no plugin answering the tap), so a caller reads a missing id as "no block needed".
+    /// who bypasses field access, or no plugin answering the tap), so a caller
+    /// reads a missing id as "no block needed".
     ///
     /// Unreadable group facts give every item a block with no groups: a rule
     /// that needs a group role then denies, as item access denies governed
@@ -4289,11 +4289,7 @@ impl ItemService {
     where
         E: sqlx::PgExecutor<'e>,
     {
-        if ids.is_empty()
-            || user.is_admin()
-            || user.is_background()
-            || !self.field_access_is_decided()
-        {
+        if ids.is_empty() || user.is_admin() || !self.field_access_is_decided() {
             return HashMap::new();
         }
         match self.inner.groups.field_blocks(db, ids, user).await {
@@ -4325,7 +4321,7 @@ impl ItemService {
         group_id: Uuid,
         user: &UserContext,
     ) -> Option<FieldAccessItem> {
-        if user.is_admin() || user.is_background() || !self.field_access_is_decided() {
+        if user.is_admin() || !self.field_access_is_decided() {
             return None;
         }
         match self
@@ -4457,14 +4453,14 @@ impl ItemService {
         }
 
         // Split into cache hits (resolved now) and misses (need a dispatch).
-        // Read before the dispatch, the epoch of the plugins each blog runs
-        // (`plugin::blog_plugins`, hosted tenancy part 10) leads the block
-        // part of every key: a decision made by the plugins a blog ran before
+        // Read before the dispatch, the epoch of the plugins each site runs
+        // (`plugin::site_plugins`, hosted tenancy part 10) leads the block
+        // part of every key: a decision made by the plugins a site ran before
         // a switch is never read after it, even one cached while the switch
         // was being applied.
         let block_digest = format!(
             "{}:{}",
-            crate::plugin::blog_plugins::epoch(),
+            crate::plugin::site_plugins::epoch(),
             Self::block_digest(item)
         );
         let mut missing: Vec<String> = Vec::new();
@@ -4666,14 +4662,6 @@ impl ItemService {
         stored: Option<&serde_json::Value>,
         item: Option<&FieldAccessItem>,
     ) -> Result<Option<serde_json::Value>, WriteDenied> {
-        // The kernel-internal background principal (P11c / D-40) writes as
-        // nobody: it carries no human identity and holds no permissions, so
-        // every governed field would be denied to it and a cron job re-saving
-        // an item would fail. It is also constructed by no web, session or auth
-        // path, so this is not a channel a user can reach.
-        if user.is_background() {
-            return Ok(submitted.cloned());
-        }
         let Some(submitted) = submitted else {
             return Ok(None);
         };
@@ -4764,10 +4752,9 @@ impl ItemService {
         stored: Option<i16>,
     ) -> Result<Option<i16>, WriteDenied> {
         // `can` is the administrator bypass plus the role grant, spelled once.
-        // The background principal passes for the reason given in
-        // [`Self::gate_field_writes`]: it holds no permissions at all, and cron
-        // and the queue worker publish on the site's behalf, not a user's.
-        if user.is_background() || user.can(PUBLISH_CONTENT) {
+        // The background principal publishes through the `system` role's
+        // `publish content`, like anyone else.
+        if user.can(PUBLISH_CONTENT) {
             return Ok(submitted);
         }
         match stored {
@@ -4788,15 +4775,14 @@ impl ItemService {
     /// `submitted` values are what the caller asked for (`None` = leave it);
     /// `stored` is the item's current pair, `None` on a create. A holder of
     /// [`PUBLISH_CONTENT`] or [`ADMINISTER_CONTENT`] may set either; anyone
-    /// else is refused any change, and on a create anything but off. The
-    /// background principal passes, as at [`Self::gate_publish`].
+    /// else is refused any change, and on a create anything but off.
     pub fn gate_promotion(
         user: &UserContext,
         promote: Option<i16>,
         sticky: Option<i16>,
         stored: Option<(i16, i16)>,
     ) -> Result<(), WriteDenied> {
-        if user.is_background() || user.can(PUBLISH_CONTENT) || user.can(ADMINISTER_CONTENT) {
+        if user.can(PUBLISH_CONTENT) || user.can(ADMINISTER_CONTENT) {
             return Ok(());
         }
         let (was_promote, was_sticky) = stored.unwrap_or((0, 0));
@@ -4814,8 +4800,7 @@ impl ItemService {
     /// `author_id` and `created` are what the caller asked for (`None` = leave
     /// it); `stored` is the item's current pair, `None` on a create, where any
     /// value at all is a change: the create path passes an author only when
-    /// it is not the creator. Only a holder of [`ADMINISTER_CONTENT`] (or the
-    /// background principal) may change either; asking for the value already
+    /// it is not the creator. Only a holder of [`ADMINISTER_CONTENT`] may change either; asking for the value already
     /// stored is no change.
     pub fn gate_authoring(
         user: &UserContext,
@@ -4823,7 +4808,7 @@ impl ItemService {
         created: Option<i64>,
         stored: Option<(Uuid, i64)>,
     ) -> Result<(), WriteDenied> {
-        if user.is_background() || user.can(ADMINISTER_CONTENT) {
+        if user.can(ADMINISTER_CONTENT) {
             return Ok(());
         }
         let changes = match stored {
@@ -4843,8 +4828,7 @@ impl ItemService {
     /// Decide whether a write may set an item's retention window: `requested`
     /// is what the caller asks for, `stored` the item's current window
     /// (`None` on a create, where nothing is stored). Asking for what is
-    /// already stored is no change. A holder of [`SET_ITEM_RETENTION`] (or the
-    /// background principal) may set it; anyone else is refused any change.
+    /// already stored is no change. A holder of [`SET_ITEM_RETENTION`] may set it; anyone else is refused any change.
     /// A window outside `1..=`[`MAX_RETENTION_DAYS`] is refused for all.
     pub fn gate_retention(
         user: &UserContext,
@@ -4858,7 +4842,7 @@ impl ItemService {
             (1..=MAX_RETENTION_DAYS).contains(&days),
             "retention must be between 1 and {MAX_RETENTION_DAYS} days"
         );
-        if Some(days) == stored || user.is_background() || user.can(SET_ITEM_RETENTION) {
+        if Some(days) == stored || user.can(SET_ITEM_RETENTION) {
             Ok(())
         } else {
             Err(WriteDenied::Retention.into())
@@ -4905,7 +4889,7 @@ impl ItemService {
         }
         match retention_days {
             Some(_) => Self::gate_retention(user, retention_days, existing.retention_days)?,
-            None if user.is_background() || user.can(SET_ITEM_RETENTION) => {}
+            None if user.can(SET_ITEM_RETENTION) => {}
             None => return Err(WriteDenied::Retention.into()),
         }
         Item::set_retention(&self.inner.pool, id, retention_days).await?;
@@ -4921,10 +4905,12 @@ impl ItemService {
     }
 
     /// Delete what has outlived its retention window at `now` (a Unix
-    /// timestamp): expired items, each through [`Self::delete`] as the
-    /// background principal so taps, aliases, the search index and
-    /// caches behave as for a manual delete, then expired past revisions. An
-    /// item's current revision is never deleted by this. At most
+    /// timestamp): expired items, each through [`Self::delete`] as its site's
+    /// `system` account so taps, aliases, the search index and caches behave as
+    /// for a manual delete, then expired past revisions, each only when that
+    /// account may delete it ([`Self::may_delete_revisions`]). What the role
+    /// does not grant stays, and is tried again next run. An item's current
+    /// revision is never deleted by this. At most
     /// `RETENTION_ROUNDS` batches of `RETENTION_BATCH` items and as many batches of
     /// revisions per call; the cron task runs again.
     ///
@@ -4933,8 +4919,11 @@ impl ItemService {
     /// Fails when the expiry cannot be read. An item that cannot be deleted is
     /// logged and left for the next run.
     pub async fn enforce_retention(&self, now: i64) -> Result<RetentionOutcome> {
-        let background = UserContext::background();
         let mut outcome = RetentionOutcome::default();
+        // Each site's `system` account, holding its own role's grants, built
+        // once for the run: the run touches as many sites as it touches, not
+        // as many items.
+        let mut systems: HashMap<Uuid, UserContext> = HashMap::new();
         // A few batches a run. What could not be deleted is left out of the
         // next batch, so an item that cannot be deleted does not hold the
         // rest back.
@@ -4959,11 +4948,12 @@ impl ItemService {
                         continue;
                     }
                 }
-                // In the item's own blog, so what the delete takes with it
-                // (menu links by path) stays that blog's.
-                let blog = Some(tenant).filter(|t| *t != crate::models::tenant::DEFAULT_TENANT_ID);
-                let deleted =
-                    crate::tenant_scope::for_job(blog, self.delete(id, &background)).await;
+                // In the item's own site, so what the delete takes with it
+                // (menu links by path) stays that site's, and as that site's
+                // `system` account.
+                let site = Some(tenant).filter(|t| *t != crate::models::tenant::DEFAULT_TENANT_ID);
+                let system = self.retention_principal(&mut systems, tenant).await;
+                let deleted = crate::tenant_scope::for_job(site, self.delete(id, &system)).await;
                 match deleted {
                     Ok(true) => outcome.items += 1,
                     Ok(false) => failed.push(id),
@@ -4982,7 +4972,30 @@ impl ItemService {
             if batch.is_empty() {
                 break;
             }
-            for (item_id, revision_id) in batch {
+            for (item_id, revision_id, tenant) in batch {
+                // Decided like any revision delete: the site's `system` role
+                // must hold `delete revisions` and delete access on the item.
+                let site = Some(tenant).filter(|t| *t != crate::models::tenant::DEFAULT_TENANT_ID);
+                let system = self.retention_principal(&mut systems, tenant).await;
+                let allowed = crate::tenant_scope::for_job(site, async {
+                    match self.load(item_id).await? {
+                        Some(item) => self.may_delete_revisions(&item, &system).await,
+                        None => Ok(false),
+                    }
+                })
+                .await;
+                match allowed {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        failed_revisions.push(revision_id);
+                        continue;
+                    }
+                    Err(error) => {
+                        warn!(%item_id, %revision_id, %error, "retention: revision access not decided");
+                        failed_revisions.push(revision_id);
+                        continue;
+                    }
+                }
                 match Item::delete_revision(&self.inner.pool, item_id, revision_id).await {
                     Ok(true) => {
                         outcome.revisions += 1;
@@ -4990,7 +5003,7 @@ impl ItemService {
                         self.audit(
                             "delete_revision",
                             item_id,
-                            Some(&background),
+                            Some(&system),
                             serde_json::json!({ "revision_id": revision_id, "reason": "retention" }),
                         )
                         .await;
@@ -5006,13 +5019,32 @@ impl ItemService {
         Ok(outcome)
     }
 
+    /// The `system` principal of `tenant` for a retention run, built in that
+    /// site's scope the first time the run meets the site.
+    async fn retention_principal(
+        &self,
+        systems: &mut HashMap<Uuid, UserContext>,
+        tenant: Uuid,
+    ) -> UserContext {
+        if let Some(system) = systems.get(&tenant) {
+            return system.clone();
+        }
+        let site = Some(tenant).filter(|t| *t != crate::models::tenant::DEFAULT_TENANT_ID);
+        let system = crate::tenant_scope::for_job(
+            site,
+            crate::services::system_account::context_or_unloaded(&self.inner.pool),
+        )
+        .await;
+        systems.insert(tenant, system.clone());
+        system
+    }
+
     /// Decide whether a write may set an item's own comment override
-    /// (B239). Only a holder of [`SET_ITEM_COMMENT_STATUS`] (or the
-    /// background principal) may; unlike [`Self::gate_promotion`] this asks
+    /// (B239). Only a holder of [`SET_ITEM_COMMENT_STATUS`] may; unlike [`Self::gate_promotion`] this asks
     /// nothing about what changed, because [`Self::set_comment_mode`] is
     /// only ever called when the caller is asking to change it.
     pub fn gate_comment_mode(user: &UserContext) -> Result<(), WriteDenied> {
-        if user.is_background() || user.can(SET_ITEM_COMMENT_STATUS) {
+        if user.can(SET_ITEM_COMMENT_STATUS) {
             Ok(())
         } else {
             Err(WriteDenied::CommentMode)
@@ -5203,7 +5235,7 @@ impl ItemService {
             .iter()
             .filter(|item| item.stage_id != LIVE_STAGE_ID)
             .count();
-        let stages = if off_live > 1 && !(user.is_admin() || user.is_background()) {
+        let stages = if off_live > 1 && !user.is_admin() {
             match self.stage_view().await {
                 Ok(view) => Some(view),
                 Err(e) => {
@@ -5328,7 +5360,7 @@ impl ItemService {
         let group = self.listing_group_predicate(viewer, None).await;
         let items =
             Item::list_published_in_groups(&self.inner.pool, group.as_ref(), limit, 0).await?;
-        if viewer.is_background() || viewer.can("access content") {
+        if viewer.can("access content") {
             return Ok(items);
         }
         let page_len = items.len();
@@ -5353,6 +5385,7 @@ impl ItemService {
         title_like: Option<&str>,
         language: Option<&str>,
         translations: bool,
+        changed_in: Option<Uuid>,
         order_by: &str,
         limit: i64,
         offset: i64,
@@ -5364,6 +5397,7 @@ impl ItemService {
             title_like,
             language,
             translations,
+            changed_in,
             order_by,
             limit,
             offset,
@@ -5674,7 +5708,8 @@ impl ItemService {
     pub(crate) async fn grouping_changed(&self, item_id: Uuid, event_json: &str) {
         self.invalidate(item_id);
         self.group_event(event_json).await;
-        let background = UserContext::background();
+        let background =
+            crate::services::system_account::context_or_unloaded(&self.inner.pool).await;
         match self.load(item_id).await {
             Ok(Some(item)) => match serde_json::to_string(&item) {
                 Ok(json) => {
@@ -5691,7 +5726,8 @@ impl ItemService {
     /// Dispatch `tap_group_relationship` (B298a) with `event_json`: a
     /// notification, its answers unread.
     pub(crate) async fn group_event(&self, event_json: &str) {
-        let state = self.tap_state(&UserContext::background());
+        let system = crate::services::system_account::context_or_unloaded(&self.inner.pool).await;
+        let state = self.tap_state(&system);
         self.inner
             .dispatcher
             .dispatch("tap_group_relationship", event_json, state)
@@ -5699,13 +5735,13 @@ impl ItemService {
     }
 
     /// Invalidate a cached item, here and on every other server (which clear
-    /// that blog's items, or every blog's when the blog is not known). Call it
+    /// that site's items, or every site's when the site is not known). Call it
     /// after the write commits.
     pub fn invalidate(&self, id: Uuid) {
-        // The blog the item belongs to: the cached entry's, else the blog the
-        // write ran in. Outside a blog's request (a command, a job with no
-        // blog) on a server that does not hold the item it cannot be told,
-        // and every blog's entries go, as before.
+        // The site the item belongs to: the cached entry's, else the site the
+        // write ran in. Outside a site's request (a command, a job with no
+        // site) on a server that does not hold the item it cannot be told,
+        // and every site's entries go, as before.
         let tenant = self
             .inner
             .cache
@@ -5735,7 +5771,7 @@ impl ItemService {
         self.inner.cache.invalidate_all();
     }
 
-    /// Clear this server's cached items of one blog, and no other blog's:
+    /// Clear this server's cached items of one site, and no other site's:
     /// what another server's [`bump_tenant`] does here.
     pub fn clear_local_tenant(&self, tenant: Uuid) {
         // Infallible: the cache is built with invalidation closures.
@@ -5764,13 +5800,13 @@ impl ItemService {
     /// The workflow half: a transition from `from` to `to` whose permission the
     /// user holds. The other half, that the user may edit the item (a plugin's
     /// Deny included), is the caller's, decided before this is asked. An
-    /// administrator, or the kernel background principal, may move any item to
-    /// any stage that exists. A stage that does not exist is never a target.
+    /// administrator may move any item to any stage that exists. A stage that
+    /// does not exist is never a target.
     fn may_move(&self, view: &StageView, from: Uuid, to: Uuid, user: &UserContext) -> bool {
         if view.stage(to).is_none() {
             return false;
         }
-        if user.is_admin() || user.is_background() {
+        if user.is_admin() {
             return true;
         }
         view.workflow().allows(from, to, user)
@@ -6666,16 +6702,25 @@ mod tests {
     }
 
     #[test]
-    fn the_background_principal_publishes_and_is_not_asked_for_a_permission() {
-        // Cron and the queue worker write as nobody: no human identity, no
-        // permissions at all. Holding them to a human permission plane would
-        // mean a scheduled job could not publish what it was scheduled to
-        // publish. The marker is constructed by no web, session or auth path.
-        let bg = UserContext::background();
-        assert!(!bg.can(PUBLISH_CONTENT), "it holds no permissions");
-        assert_eq!(ItemService::gate_publish(&bg, Some(1), None), Ok(Some(1)));
+    fn the_background_principal_publishes_only_when_its_role_grants_it() {
+        // Cron and the queue worker act as the `system` account. Being
+        // background bypasses nothing: a scheduled job publishes what it was
+        // scheduled to publish because the `system` role holds `publish
+        // content`, and an operator who removes the grant stops it.
+        let account = Uuid::now_v7();
+        let bare = UserContext::system(account, Vec::new());
+        assert!(bare.is_background());
         assert_eq!(
-            ItemService::gate_publish(&bg, Some(0), Some(1)),
+            ItemService::gate_publish(&bare, Some(1), None),
+            Err(WriteDenied::Publish)
+        );
+        let granted = UserContext::system(account, vec![PUBLISH_CONTENT.to_string()]);
+        assert_eq!(
+            ItemService::gate_publish(&granted, Some(1), None),
+            Ok(Some(1))
+        );
+        assert_eq!(
+            ItemService::gate_publish(&granted, Some(0), Some(1)),
             Ok(Some(0))
         );
     }

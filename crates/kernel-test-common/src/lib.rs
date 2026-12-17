@@ -23,7 +23,10 @@ pub mod perf;
 pub mod plugin_copy;
 pub mod search_index;
 pub mod semantic;
+pub mod site_lock;
 pub mod smtp_sink;
+
+pub use site_lock::SiteLock;
 
 use axum::Router;
 use axum::body::Body;
@@ -923,10 +926,10 @@ impl TestApp {
             .await;
     }
 
-    /// Put the account `name` on the blog served on `host`, when `host` is a
-    /// blog's own: an account belongs to one tenant and signs in on its host
-    /// only, so a test that signs an account in on a blog's host first makes
-    /// it that blog's. A network host, an unknown host and a single site
+    /// Put the account `name` on the site served on `host`, when `host` is a
+    /// site's own: an account belongs to one tenant and signs in on its host
+    /// only, so a test that signs an account in on a site's host first makes
+    /// it that site's. A network host, an unknown host and a single site
     /// leave the account where it is. Call it before the account is
     /// referenced by anything (membership, authored rows).
     pub async fn put_account_on_host(&self, name: &str, host: &str) {
@@ -936,8 +939,8 @@ impl TestApp {
         if tenant.id == trovato_kernel::models::tenant::DEFAULT_TENANT_ID {
             return;
         }
-        // A blog that holds an account of that name already (the copy a second
-        // blog made for a shared owner) gets the password of the one that has
+        // A site that holds an account of that name already (the copy a second
+        // site made for a shared owner) gets the password of the one that has
         // it, and nothing moves.
         sqlx::query(
             "UPDATE users u SET pass = other.pass FROM \
@@ -948,7 +951,7 @@ impl TestApp {
         .bind(tenant.id)
         .execute(&self.db)
         .await
-        .expect("Failed to give the blog's account a password");
+        .expect("Failed to give the site's account a password");
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM users WHERE LOWER(name) = LOWER($1) AND tenant_id = $2)",
         )
@@ -956,11 +959,11 @@ impl TestApp {
         .bind(tenant.id)
         .fetch_one(&self.db)
         .await
-        .expect("Failed to look up the blog's account");
+        .expect("Failed to look up the site's account");
         if exists {
             return;
         }
-        // A network account moves to the blog, keeping its id.
+        // A network account moves to the site, keeping its id.
         let moved = sqlx::query(
             "UPDATE users SET tenant_id = $2 WHERE LOWER(name) = LOWER($1) AND tenant_id = $3",
         )
@@ -969,13 +972,13 @@ impl TestApp {
         .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
         .execute(&self.db)
         .await
-        .expect("Failed to put the test account on the blog")
+        .expect("Failed to put the test account on the site")
         .rows_affected();
         if moved > 0 {
             return;
         }
-        // One of another blog's: the person signs in here too, as a second
-        // account of this blog with the same name and password.
+        // One of another site's: the person signs in here too, as a second
+        // account of this site with the same name and password.
         sqlx::query(
             "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
              SELECT gen_random_uuid(), name, pass, '', 1, $2 FROM users \
@@ -986,12 +989,12 @@ impl TestApp {
         .bind(tenant.id)
         .execute(&self.db)
         .await
-        .expect("Failed to copy the test account onto the blog");
+        .expect("Failed to copy the test account onto the site");
     }
 
-    /// Make the network account `user_id` an account of the blog `tenant`: the
-    /// account a test then makes a member of that blog or signs in on its
-    /// host. Only a network account moves; one already on a blog stays.
+    /// Make the network account `user_id` an account of the site `tenant`: the
+    /// account a test then makes a member of that site or signs in on its
+    /// host. Only a network account moves; one already on a site stays.
     pub async fn put_account_on_tenant(&self, user_id: Uuid, tenant: Uuid) {
         if tenant == trovato_kernel::models::tenant::DEFAULT_TENANT_ID {
             return;
@@ -1002,7 +1005,7 @@ impl TestApp {
             .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
             .execute(&self.db)
             .await
-            .expect("Failed to put the test account on the blog");
+            .expect("Failed to put the test account on the site");
         sqlx::query("DELETE FROM user_tenant WHERE user_id = $1 AND tenant_id <> $2")
             .bind(user_id)
             .bind(tenant)
@@ -1012,11 +1015,11 @@ impl TestApp {
     }
 
     /// An account of `tenant` standing for `source`, for rows a test writes on
-    /// a blog: content names an author of its own tenant, so a test that wrote
-    /// a blog's item as a network account has the blog hold a copy of it (same
+    /// a site: content names an author of its own tenant, so a test that wrote
+    /// a site's item as a network account has the site hold a copy of it (same
     /// name, no address, no password), made once and found again by its
     /// derived id. `source` itself when it already belongs to `tenant`, and
-    /// for the anonymous account. The copy goes with the blog's rows
+    /// for the anonymous account. The copy goes with the site's rows
     /// (`DELETE FROM users WHERE tenant_id = ...`).
     pub async fn account_on(&self, tenant: Uuid, source: Uuid) -> Uuid {
         if source.is_nil() {
@@ -1030,7 +1033,7 @@ impl TestApp {
         if home.is_none_or(|home| home == tenant) {
             return source;
         }
-        let id = trovato_kernel::services::tenant_service::blog_account_id(tenant, source);
+        let id = trovato_kernel::services::tenant_service::site_account_id(tenant, source);
         sqlx::query(
             "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
              SELECT $1, name, '', '', 1, $2 FROM users WHERE id = $3 ON CONFLICT DO NOTHING",
@@ -1040,8 +1043,8 @@ impl TestApp {
         .bind(source)
         .execute(&self.db)
         .await
-        .expect("Failed to copy the test account onto the blog");
-        // The blog may hold an account of that name already (one a test signed
+        .expect("Failed to copy the test account onto the site");
+        // The site may hold an account of that name already (one a test signed
         // in on its host): that one stands for `source` there.
         sqlx::query_scalar(
             "SELECT u.id FROM users u JOIN users s ON LOWER(s.name) = LOWER(u.name) \
@@ -1051,7 +1054,7 @@ impl TestApp {
         .bind(source)
         .fetch_one(&self.db)
         .await
-        .expect("Failed to find the test account on the blog")
+        .expect("Failed to find the test account on the site")
     }
 
     /// Ensure a plugin is installed in the DB and enabled in-memory.
@@ -1646,7 +1649,7 @@ impl TestApp {
             .drain()
             .await
             .expect("drain the outbox");
-        // Held means the blog's hourly limit was reached, which on a
+        // Held means the site's hourly limit was reached, which on a
         // long-lived local database can follow many suite runs in one hour.
         // Say so here rather than as a confusing sink assertion later.
         assert_eq!(
@@ -1881,4 +1884,119 @@ impl Drop for Served {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+// ======================================================================}
+
+// Taking turns on the invitation sweep
+// =============================================================================
+
+/// Holds the database wide lock that serializes tests which lapse invitations
+/// and then watch a sweep delete them. Dropping it closes the connection that
+/// holds the session lock, which releases it.
+pub struct SweepTurn {
+    _conn: sqlx::PgConnection,
+}
+
+/// Wait for this test's turn at the invitation sweep.
+///
+/// The sweep covers every site's lapsed invitations, and the flake gate runs
+/// two processes against one database: without a turn, the other process's
+/// cron run deletes this test's invitations and emits their events where this
+/// process cannot see them. The lock lives on a detached connection so a
+/// failing test cannot leave it on a pooled one.
+pub async fn sweep_turn(db: &PgPool) -> SweepTurn {
+    let mut conn = db.acquire().await.expect("a connection").detach();
+    sqlx::query("SELECT pg_advisory_lock(5990001)")
+        .execute(&mut conn)
+        .await
+        .expect("the sweep lock");
+    SweepTurn { _conn: conn }
+}
+
+/// The advisory lock suites take around enabling a fixture plugin for a boot.
+const BOOT_PLUGIN_LOCK: i64 = 0x0040_0000_0001;
+
+/// Build a test app with `plugins` enabled for its boot, then put their
+/// status back as it was.
+///
+/// `AppState` loads only the plugins the database lists as enabled when it is
+/// built, so a plugin enabled afterwards (`ensure_plugin_enabled`) is on but
+/// is not in the plugin runtime. Boots take one advisory lock, so no two
+/// see each other's change.
+pub async fn boot_with_plugins_enabled(
+    plugins: &[&str],
+    customize: impl FnOnce(&mut Config),
+) -> TestApp {
+    trovato_test_utils::env::load_dotenv();
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    ensure_database_migrated(&url).await;
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to enable plugins for the boot");
+    let mut lock = pool.acquire().await.expect("acquire the boot lock");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(BOOT_PLUGIN_LOCK)
+        .execute(&mut *lock)
+        .await
+        .expect("take the boot lock");
+    let mut before = Vec::new();
+    for name in plugins {
+        let status: Option<i16> =
+            sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
+                .bind(name)
+                .fetch_optional(&pool)
+                .await
+                .expect("read plugin status");
+        before.push((*name, status));
+        trovato_kernel::plugin::status::install_plugin(&pool, name, "1.0.0")
+            .await
+            .expect("enable the plugin for the boot");
+    }
+    let app = TestApp::with_config(customize).await;
+    for (name, status) in before {
+        match status {
+            Some(status) => {
+                sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
+                    .bind(status)
+                    .bind(name)
+                    .execute(&pool)
+                    .await
+            }
+            None => {
+                sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                    .bind(name)
+                    .execute(&pool)
+                    .await
+            }
+        }
+        .expect("put the plugin status back");
+    }
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(BOOT_PLUGIN_LOCK)
+        .execute(&mut *lock)
+        .await
+        .expect("release the boot lock");
+    app
+}
+
+/// The principal of background work as a running site loads it: the `system`
+/// account holding the `system` role's grants.
+pub async fn system_context(pool: &PgPool) -> trovato_kernel::tap::UserContext {
+    trovato_kernel::services::system_account::context(pool)
+        .await
+        .expect("load the system account")
+}
+
+/// The network's `deleted user` account: the author of content kept from a
+/// deleted account.
+pub async fn deleted_user_id(pool: &PgPool) -> Uuid {
+    let mut conn = pool.acquire().await.expect("a connection");
+    trovato_kernel::models::user::User::service_account_id(
+        &mut conn,
+        trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+        trovato_kernel::models::user::ServiceKind::Deleted,
+    )
+    .await
+    .expect("the deleted user account")
 }

@@ -2,7 +2,8 @@
 //!
 //! Converts Editor.js block JSON into semantic HTML:
 //! - Paragraph, heading, image, list, quote, code, delimiter, embed
-//! - Code blocks use `syntect` for syntax highlighting (24.6)
+//! - Code blocks use `syntect` for syntax highlighting (24.6), as classed
+//!   tokens (`code_block`)
 //! - Embed blocks enforce a URL whitelist for iframe rendering (24.7)
 
 use serde_json::Value;
@@ -28,8 +29,11 @@ fn is_safe_url(url: &str) -> bool {
 // Pre-loaded syntect resources (Finding 13: avoid reloading per call).
 static SYNTAX_SET: LazyLock<syntect::parsing::SyntaxSet> =
     LazyLock::new(syntect::parsing::SyntaxSet::load_defaults_newlines);
-static THEME_SET: LazyLock<syntect::highlighting::ThemeSet> =
-    LazyLock::new(syntect::highlighting::ThemeSet::load_defaults);
+
+/// What every highlighted token's classes start with: `tok-` and one atom of
+/// its syntect scope each. `static/css/base.css` maps them to the palette's
+/// code token colours (`docs/design/themes.md`, "Code token colours").
+pub(crate) const TOKEN_CLASS_PREFIX: &str = "tok-";
 
 /// Render an array of Editor.js blocks into a single HTML string.
 ///
@@ -159,64 +163,82 @@ fn render_quote(data: &Value) -> String {
     }
 }
 
-/// Render a code block with syntax highlighting via `syntect` (Epic 24.6).
+/// Render a code block (Epic 24.6) through [`code_block`].
 /// Data: `{ "code": "...", "language": "rust" }`
-///
-/// Uses the "InspiredGitHub" theme with a fallback to "base16-ocean.dark".
-/// If the language is unknown or not specified, the code is rendered as
-/// HTML-escaped plain text.
-///
-/// # Panics
-///
-/// Panics if syntect ships without any built-in themes. The function tries
-/// "InspiredGitHub" then "base16-ocean.dark"; both are included in the
-/// default `ThemeSet::load_defaults()`.
 fn render_code(data: &Value) -> String {
     let code = data.get("code").and_then(|v| v.as_str()).unwrap_or("");
-    let lang = data
-        .get("language")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
+    let language = data.get("language").and_then(|v| v.as_str()).unwrap_or("");
+    code_block(code, language)
+}
 
-    if lang.is_empty() {
-        return format!("<pre><code>{}</code></pre>", html_escape(code));
-    }
+/// A code block as the kernel draws one, for the block editor's code block
+/// and Markdown's fenced code alike: `<pre><code>`, highlighted as `tok-`
+/// classed spans when syntect knows the language. The block is named by a
+/// `language-<name>` class only when syntect knows `language`, lowercased,
+/// and it is a name ([`crate::theme::is_language_name`]), so the class is
+/// one of syntect's own names, never an arbitrary string a writer typed.
+/// Otherwise the code is escaped plain text. Never an inline style: the
+/// colours are the palette's.
+pub(crate) fn code_block(code: &str, language: &str) -> String {
+    draw_code_block(code, language, true)
+}
 
-    // Attempt syntax highlighting (using pre-loaded statics)
-    let ss = &*SYNTAX_SET;
-    let ts = &*THEME_SET;
+/// [`code_block`] without the highlighting: the same `<pre><code>` and
+/// language class around escaped plain text, for code past a highlighting
+/// budget.
+pub(crate) fn plain_code_block(code: &str, language: &str) -> String {
+    draw_code_block(code, language, false)
+}
 
-    let syntax = ss
-        .find_syntax_by_token(lang)
-        .or_else(|| ss.find_syntax_by_name(lang));
+/// Whether syntect knows the language `name` names, by file extension or
+/// name, ignoring case.
+pub(crate) fn is_known_language(name: &str) -> bool {
+    syntax_for(name).is_some()
+}
 
-    let Some(syntax) = syntax else {
-        // Unknown language — fall back to plain escaped text
-        return format!("<pre><code>{}</code></pre>", html_escape(code));
+fn draw_code_block(code: &str, language: &str, highlighted: bool) -> String {
+    let name = language.trim().to_ascii_lowercase();
+    let syntax = syntax_for(&name);
+    let class = match syntax {
+        Some(_) if crate::theme::is_language_name(&name) => {
+            format!(" class=\"language-{name}\"")
+        }
+        _ => String::new(),
     };
+    let body = syntax
+        .filter(|_| highlighted)
+        .and_then(|syntax| highlight(code, syntax))
+        .unwrap_or_else(|| html_escape(code));
+    format!("<pre><code{class}>{body}</code></pre>")
+}
 
-    // syntect ships built-in themes; falls back through known names
-    #[allow(clippy::expect_used)]
-    let theme = ts
-        .themes
-        .get("InspiredGitHub")
-        .or_else(|| ts.themes.get("base16-ocean.dark"))
-        .expect("syntect must ship at least one default theme");
-
-    match syntect::html::highlighted_html_for_string(code, ss, syntax, theme) {
-        Ok(highlighted) => {
-            format!(
-                "<pre><code class=\"language-{}\">{}</code></pre>",
-                html_escape(lang),
-                highlighted
-            )
-        }
-        Err(_) => {
-            // Highlighting failed — fall back to escaped plain text
-            format!("<pre><code>{}</code></pre>", html_escape(code))
-        }
+/// The syntax syntect has for `language`, by token (a file extension or the
+/// lowercased name) and then by exact name.
+fn syntax_for(language: &str) -> Option<&'static syntect::parsing::SyntaxReference> {
+    if language.is_empty() {
+        return None;
     }
+    let syntaxes = &*SYNTAX_SET;
+    syntaxes
+        .find_syntax_by_token(language)
+        .or_else(|| syntaxes.find_syntax_by_name(language))
+}
+
+/// `code` as classed token spans, or `None` when syntect cannot parse it.
+fn highlight(code: &str, syntax: &syntect::parsing::SyntaxReference) -> Option<String> {
+    use syntect::html::{ClassStyle, ClassedHTMLGenerator};
+
+    let mut html = ClassedHTMLGenerator::new_with_class_style(
+        syntax,
+        &SYNTAX_SET,
+        ClassStyle::SpacedPrefixed {
+            prefix: TOKEN_CLASS_PREFIX,
+        },
+    );
+    for line in syntect::util::LinesWithEndings::from(code) {
+        html.parse_html_for_line_which_includes_newline(line).ok()?;
+    }
+    Some(html.finalize())
 }
 
 /// Render a delimiter block as a horizontal rule.
@@ -545,6 +567,45 @@ mod tests {
         assert!(
             html.contains("<pre><code>some code here</code></pre>"),
             "Expected plain fallback, got: {html}"
+        );
+    }
+
+    /// A language that is not a name never reaches the class attribute: the
+    /// block editor's output is not sanitized after this.
+    #[test]
+    fn a_language_that_is_not_a_name_names_no_class() {
+        for language in [r#"x" onmouseover="a"#, "RUST\"><script>", "a b"] {
+            let html = render_blocks(&[json!({
+                "type": "code",
+                "data": { "code": "x", "language": language }
+            })]);
+            assert_eq!(html, "<pre><code>x</code></pre>", "{language}");
+        }
+    }
+
+    /// The language class is one of syntect's names, never a string a
+    /// writer typed: a well formed name syntect does not know names no
+    /// class, and a known one is named in lower case.
+    #[test]
+    fn only_a_language_syntect_knows_names_a_class() {
+        for (language, expected) in [
+            ("nosuchlang", "<pre><code>a &lt; b</code></pre>"),
+            ("my-own-class", "<pre><code>a &lt; b</code></pre>"),
+            ("toml", "<pre><code>a &lt; b</code></pre>"),
+        ] {
+            assert_eq!(code_block("a < b", language), expected, "{language}");
+            assert_eq!(plain_code_block("a < b", language), expected, "{language}");
+        }
+        for language in ["Rust", "rs", " rust ", "diff"] {
+            let html = code_block("fn f() {}", language);
+            assert!(
+                html.starts_with(r#"<pre><code class="language-"#) && html.contains("tok-"),
+                "{language}: {html}"
+            );
+        }
+        assert_eq!(
+            plain_code_block("fn f() {}", "Rust"),
+            r#"<pre><code class="language-rust">fn f() {}</code></pre>"#
         );
     }
 

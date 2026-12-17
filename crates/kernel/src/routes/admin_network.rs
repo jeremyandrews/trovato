@@ -1,22 +1,22 @@
-//! The network administrator's blog screens (hosted tenancy part 11, BG4j):
-//! `/admin/network/blogs` and `/admin/network/plugins`.
+//! The network administrator's site screens (hosted tenancy part 11, BG4j):
+//! `/admin/network/sites` and `/admin/network/plugins`.
 //!
 //! On a `host` mode network's own host, a network administrator (`administer
-//! site`) lists the blogs and creates one, and on a blog's page adds, removes
+//! site`) lists the sites and creates one, and on a site's page adds, removes
 //! and makes primary its domains, adds and removes its members with their
-//! blog roles, disables and enables it, and assigns the catalogue plugins a
-//! blog may run. The plugins page sets each catalogue plugin's blog policy and
-//! shows the blogs it runs on. See `docs/design/hosted-tenancy.md`, "Creating
-//! a blog", "Disabling a blog", "Roles" and "Plugins per blog".
+//! site roles, disables and enables it, and assigns the catalogue plugins a
+//! site may run. The plugins page sets each catalogue plugin's site policy and
+//! shows the sites it runs on. See `docs/design/hosted-tenancy.md`, "Creating
+//! a site", "Disabling a site", "Roles" and "Plugins per site".
 //!
-//! Every change goes through the services the CLI (`trovato blog`, `trovato
+//! Every change goes through the services the CLI (`trovato site`, `trovato
 //! plugin policy`) calls: [`crate::services::tenant_service`],
-//! [`crate::services::blog_roles`] and [`crate::plugin::blog_plugins`], each of
+//! [`crate::services::site_roles`] and [`crate::plugin::site_plugins`], each of
 //! which bumps the generations it affects, so every server applies it at
 //! once, with no restart.
 //!
 //! The screens exist only on the network host in `host` mode: on a single
-//! site and on a blog's own host every route answers the not found page, as
+//! site and on a site's own host every route answers the not found page, as
 //! a path nothing serves does. Every form goes through the forms pipeline,
 //! which checks its token.
 
@@ -33,8 +33,8 @@ use crate::i18n::UiMessage;
 use crate::middleware::TenantResolution;
 use crate::models::User;
 use crate::models::tenant::{Tenant, TenantDomain};
-use crate::plugin::blog_plugins::{self, BlogPolicy};
-use crate::services::blog_roles;
+use crate::plugin::site_plugins::{self, SitePolicy};
+use crate::services::site_roles;
 use crate::services::tenant_service::{self, Refusal};
 use crate::state::AppState;
 
@@ -47,17 +47,17 @@ use super::helpers::{
 /// What every route here takes: the network administrator's permission.
 pub const PERMISSION: &str = "administer site";
 
-/// The blog list.
-const BLOGS: &str = "/admin/network/blogs";
+/// The site list.
+const SITES: &str = "/admin/network/sites";
 /// The plugin policies.
 const PLUGINS: &str = "/admin/network/plugins";
 
-const CREATE_FORM_ID: &str = "network_blog_create_form";
-const DOMAIN_FORM_ID: &str = "network_blog_domain_form";
-const MEMBER_FORM_ID: &str = "network_blog_member_form";
-/// The form every row button of a blog's page belongs to: each names it
+const CREATE_FORM_ID: &str = "network_site_create_form";
+const DOMAIN_FORM_ID: &str = "network_site_domain_form";
+const MEMBER_FORM_ID: &str = "network_site_member_form";
+/// The form every row button of a site's page belongs to: each names it
 /// with the `form` attribute and posts to its own action with `formaction`.
-const ACTIONS_FORM_ID: &str = "network_blog_actions_form";
+const ACTIONS_FORM_ID: &str = "network_site_actions_form";
 const POLICY_FORM_ID: &str = "network_plugin_policy_form";
 
 /// The prefix of each plugin's policy select on the plugins page.
@@ -72,29 +72,29 @@ const WAS_FIELD: &str = "was-";
 /// The routes. Every one answers the not found page off the network host.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/admin/network/blogs", get(list_blogs).post(create_blog))
-        .route("/admin/network/blogs/{blog}", get(show_blog))
-        .route("/admin/network/blogs/{blog}/domains", post(add_domain))
+        .route("/admin/network/sites", get(list_sites).post(create_site))
+        .route("/admin/network/sites/{site}", get(show_site))
+        .route("/admin/network/sites/{site}/domains", post(add_domain))
         .route(
-            "/admin/network/blogs/{blog}/domains/primary",
+            "/admin/network/sites/{site}/domains/primary",
             post(set_primary_domain),
         )
         .route(
-            "/admin/network/blogs/{blog}/domains/remove",
+            "/admin/network/sites/{site}/domains/remove",
             post(remove_domain),
         )
-        .route("/admin/network/blogs/{blog}/members", post(add_member))
+        .route("/admin/network/sites/{site}/members", post(add_member))
         .route(
-            "/admin/network/blogs/{blog}/members/remove",
+            "/admin/network/sites/{site}/members/remove",
             post(remove_member),
         )
-        .route("/admin/network/blogs/{blog}/status", post(set_status))
+        .route("/admin/network/sites/{site}/status", post(set_status))
         .route(
-            "/admin/network/blogs/{blog}/plugins/assign",
+            "/admin/network/sites/{site}/plugins/assign",
             post(assign_plugin),
         )
         .route(
-            "/admin/network/blogs/{blog}/plugins/unassign",
+            "/admin/network/sites/{site}/plugins/unassign",
             post(unassign_plugin),
         )
         .route(
@@ -120,23 +120,23 @@ async fn network_admin(state: &AppState, session: &Session) -> Result<User, Resp
     require_permission(state, session, PERMISSION).await
 }
 
-/// The blog `machine_name`, or the not found page when no blog has the name
-/// (the default tenant is the network itself, never a blog here). A failed
-/// lookup is a server error, not a missing blog.
-async fn blog_or_404(state: &AppState, machine_name: &str) -> Result<Tenant, Response> {
+/// The site `machine_name`, or the not found page when no site has the name
+/// (the default tenant is the network itself, never a site here). A failed
+/// lookup is a server error, not a missing site.
+async fn site_or_404(state: &AppState, machine_name: &str) -> Result<Tenant, Response> {
     match Tenant::find_by_machine_name(state.db(), machine_name).await {
         Ok(Some(tenant)) if tenant.id != crate::models::DEFAULT_TENANT_ID => Ok(tenant),
         Ok(_) => Err(render_not_found()),
         Err(e) => {
-            tracing::error!(error = %e, blog = %machine_name, "failed to load a blog");
-            Err(render_server_error("The blog could not be loaded."))
+            tracing::error!(error = %e, site = %machine_name, "failed to load a site");
+            Err(render_server_error("The site could not be loaded."))
         }
     }
 }
 
-/// The address of the blog `machine_name`'s page.
-fn blog_path(machine_name: &str) -> String {
-    format!("{BLOGS}/{machine_name}")
+/// The address of the site `machine_name`'s page.
+fn site_path(machine_name: &str) -> String {
+    format!("{SITES}/{machine_name}")
 }
 
 /// A posted field, trimmed.
@@ -144,7 +144,7 @@ fn field(posted: &PostedForm, name: &str) -> String {
     posted.get(name).unwrap_or_default().trim().to_string()
 }
 
-/// The message the screens show for `refusal`: what `trovato blog domain`
+/// The message the screens show for `refusal`: what `trovato site domain`
 /// prints for one, so the CLI and the screen refuse alike.
 pub fn refusal_message(refusal: &Refusal) -> String {
     refusal_error(refusal, "hostname").message
@@ -159,7 +159,7 @@ fn refusal_error(refusal: &Refusal, domain_field: &str) -> ValidationError {
         ),
         Refusal::MachineNameUnderscore(_) => ValidationError::field(
             "machine_name",
-            "The machine name names the blog's address, so it may not contain _. Use - instead.",
+            "The machine name names the site's address, so it may not contain _. Use - instead.",
         ),
         Refusal::MachineNameReserved(_) => ValidationError::field(
             "machine_name",
@@ -167,31 +167,31 @@ fn refusal_error(refusal: &Refusal, domain_field: &str) -> ValidationError {
         ),
         Refusal::MachineNameTaken(_) => ValidationError::field(
             "machine_name",
-            "A blog with this machine name already exists.",
+            "A site with this machine name already exists.",
         ),
         Refusal::NetworkHost(_) => ValidationError::field(
             "machine_name",
-            "This machine name would make the blog's address the network's own host.",
+            "This machine name would make the site's address the network's own host.",
         ),
         Refusal::HostnameInvalid(_) => {
-            ValidationError::field(domain_field, "Enter a hostname, such as blog.example.org.")
+            ValidationError::field(domain_field, "Enter a hostname, such as site.example.org.")
         }
         Refusal::HostnameReserved { .. } | Refusal::CustomDomainReserved(_) => {
             ValidationError::field(
                 domain_field,
-                "This domain is reserved: it is the base domain or under it, the network host, or a special use name.",
+                "This domain is reserved: it is the base domain or under it, the main site's host name, or a special use name.",
             )
         }
         Refusal::HostnameTaken { .. } => {
-            ValidationError::field(domain_field, "A blog already answers on this domain.")
+            ValidationError::field(domain_field, "A site already answers on this domain.")
         }
-        Refusal::NotADomainOfBlog { .. } => {
-            ValidationError::form("That domain is not one of this blog's domains.")
+        Refusal::NotADomainOfSite { .. } => {
+            ValidationError::form("That domain is not one of this site's domains.")
         }
         Refusal::PrimaryDomain(_) => ValidationError::form(
             "The primary domain cannot be removed. Make another domain primary first.",
         ),
-        Refusal::NoSuchBlog(_) => ValidationError::form("No blog has this machine name."),
+        Refusal::NoSuchSite(_) => ValidationError::form("No site has this machine name."),
         Refusal::NoSuchUser(_) => {
             ValidationError::field("owner", "No account has this username or email address.")
         }
@@ -200,17 +200,17 @@ fn refusal_error(refusal: &Refusal, domain_field: &str) -> ValidationError {
 }
 
 /// How a policy is named on the screens.
-fn policy_label(policy: BlogPolicy) -> &'static str {
+fn policy_label(policy: SitePolicy) -> &'static str {
     match policy {
-        BlogPolicy::BlogChoice => "Each blog chooses",
-        BlogPolicy::Required => "Required on every blog",
-        BlogPolicy::NetworkOnly => "Network only",
-        BlogPolicy::OperatorAssigned => "Assigned by the network",
+        SitePolicy::SiteChoice => "Each site chooses",
+        SitePolicy::Required => "Required on every site",
+        SitePolicy::NetworkOnly => "Network only",
+        SitePolicy::OperatorAssigned => "Assigned by the network",
     }
 }
 
 // =============================================================================
-// The blog list and creating a blog
+// The site list and creating a site
 // =============================================================================
 
 /// What the create form shows: what was posted, or nothing yet.
@@ -225,13 +225,13 @@ struct CreateValues {
 
 fn create_form(values: &CreateValues) -> crate::form::Form {
     crate::form::Form::new(CREATE_FORM_ID)
-        .action(BLOGS)
+        .action(SITES)
         .element(
             "machine_name",
             FormElement::textfield()
                 .title("Machine name")
                 .description(
-                    "Lowercase letters, digits and -. It names the blog's address under the base domain, and cannot be changed later.",
+                    "Lowercase letters, digits and -. It names the site's address under the base domain, and cannot be changed later.",
                 )
                 .default_value(values.machine_name.clone())
                 .max_length(63)
@@ -252,7 +252,7 @@ fn create_form(values: &CreateValues) -> crate::form::Form {
             FormElement::textfield()
                 .title("Owner's username")
                 .description(
-                    "The username of the blog's owner. The blog gets its own account of this name, holding the blog's owner role; it has no password until one is set with `trovato user reset-password --blog`.",
+                    "The username of the site's owner. The site gets its own account of this name, holding the site's owner role; it has no password until one is set with `trovato user reset-password --site`.",
                 )
                 .default_value(values.owner.clone())
                 .max_length(254)
@@ -263,7 +263,7 @@ fn create_form(values: &CreateValues) -> crate::form::Form {
             "owner_mail",
             FormElement::textfield()
                 .title("Owner's email address")
-                .description("Optional. The owner account's address on this blog.")
+                .description("Optional. The owner account's address on this site.")
                 .default_value(values.owner_mail.clone())
                 .max_length(254)
                 .weight(2),
@@ -273,18 +273,18 @@ fn create_form(values: &CreateValues) -> crate::form::Form {
             FormElement::textfield()
                 .title("Custom domain")
                 .description(
-                    "Optional. A further domain the blog answers on, such as blog.example.org, besides its address under the base domain.",
+                    "Optional. A further domain the site answers on, such as site.example.org, besides its address under the base domain.",
                 )
                 .default_value(values.domain.clone())
                 .max_length(255)
                 .weight(3),
         )
-        .element("op", FormElement::submit("Create blog").weight(10))
+        .element("op", FormElement::submit("Create site").weight(10))
 }
 
-/// One blog as the list shows it.
+/// One site as the list shows it.
 #[derive(Debug, Serialize)]
-struct BlogRow {
+struct SiteRow {
     name: String,
     machine_name: String,
     enabled: bool,
@@ -299,21 +299,21 @@ async fn render_list(
     values: &CreateValues,
     errors: &[ValidationError],
 ) -> Response {
-    let blogs = match tenant_service::list_blogs(state.db()).await {
-        Ok(blogs) => blogs,
+    let sites = match tenant_service::list_sites(state.db()).await {
+        Ok(sites) => sites,
         Err(e) => {
-            tracing::error!(error = %e, "failed to list the blogs");
-            return render_server_error("The blogs could not be loaded.");
+            tracing::error!(error = %e, "failed to list the sites");
+            return render_server_error("The sites could not be loaded.");
         }
     };
-    let rows: Vec<BlogRow> = blogs
+    let rows: Vec<SiteRow> = sites
         .iter()
-        .map(|blog| BlogRow {
-            name: blog.name.clone(),
-            machine_name: blog.machine_name.clone(),
-            enabled: blog.enabled,
-            primary_domain: blog.primary_domain().map(str::to_string),
-            members: blog.members,
+        .map(|site| SiteRow {
+            name: site.name.clone(),
+            machine_name: site.machine_name.clone(),
+            enabled: site.enabled,
+            primary_domain: site.primary_domain().map(str::to_string),
+            members: site.members,
         })
         .collect();
     let form_html =
@@ -323,15 +323,15 @@ async fn render_list(
         };
     let viewer = super::helpers::user_context_for(state, user).await;
     let mut context = tera::Context::new();
-    context.insert("blogs", &rows);
+    context.insert("sites", &rows);
     context.insert("create_form", &form_html);
     context.insert("base_domain", &state.runtime().base_domain);
-    context.insert("path", BLOGS);
-    render_admin_template(state, &viewer, "admin/network-blogs.html", context).await
+    context.insert("path", SITES);
+    render_admin_template(state, &viewer, "admin/network-sites.html", context).await
 }
 
-/// GET /admin/network/blogs
-async fn list_blogs(State(state): State<AppState>, session: Session) -> Response {
+/// GET /admin/network/sites
+async fn list_sites(State(state): State<AppState>, session: Session) -> Response {
     let user = match network_admin(&state, &session).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
@@ -339,8 +339,8 @@ async fn list_blogs(State(state): State<AppState>, session: Session) -> Response
     render_list(&state, &session, &user, &CreateValues::default(), &[]).await
 }
 
-/// POST /admin/network/blogs: create a blog.
-async fn create_blog(
+/// POST /admin/network/sites: create a site.
+async fn create_site(
     State(state): State<AppState>,
     session: Session,
     Form(pairs): Form<Vec<(String, String)>>,
@@ -378,8 +378,8 @@ async fn create_blog(
             )),
             Ok(None) => {}
             Err(e) => {
-                tracing::error!(error = %e, "failed to look up a blog");
-                return render_server_error("The blog could not be created.");
+                tracing::error!(error = %e, "failed to look up a site");
+                return render_server_error("The site could not be created.");
             }
         }
     }
@@ -414,7 +414,7 @@ async fn create_blog(
                 Ok(None) => domain = Some(hostname),
                 Err(e) => {
                     tracing::error!(error = %e, "failed to look up a domain");
-                    return render_server_error("The blog could not be created.");
+                    return render_server_error("The site could not be created.");
                 }
             },
             Err(refusal) => errors.push(refusal_error(&refusal, "domain")),
@@ -427,7 +427,7 @@ async fn create_blog(
             Err(Ok(errors)) => return render_list(&state, &session, &user, &values, &errors).await,
             Err(Err(response)) => return response,
         };
-    match tenant_service::create_blog_with_new_owner(
+    match tenant_service::create_site_with_new_owner(
         state.db(),
         &values.name,
         &values.machine_name,
@@ -443,18 +443,18 @@ async fn create_blog(
             tracing::info!(
                 log_type = "config",
                 user_id = %user.id,
-                blog = %created.tenant.machine_name,
-                "blog created"
+                site = %created.tenant.machine_name,
+                "site created"
             );
             state.permissions().invalidate_all();
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             flash::set(
                 &session,
                 flash::Level::Status,
-                UiMessage::new("The blog {name} has been created.").arg("name", &values.name),
+                UiMessage::new("The site {name} has been created.").arg("name", &values.name),
             )
             .await;
-            Redirect::to(&blog_path(&created.tenant.machine_name)).into_response()
+            Redirect::to(&site_path(&created.tenant.machine_name)).into_response()
         }
         Err(e) => match e.downcast_ref::<Refusal>() {
             // Taken meanwhile by another request.
@@ -463,26 +463,26 @@ async fn create_blog(
                 render_list(&state, &session, &user, &values, &errors).await
             }
             None => {
-                tracing::error!(error = %e, "failed to create a blog");
-                render_server_error("The blog could not be created.")
+                tracing::error!(error = %e, "failed to create a site");
+                render_server_error("The site could not be created.")
             }
         },
     }
 }
 
 // =============================================================================
-// One blog: domains, members, state and plugins
+// One site: domains, members, state and plugins
 // =============================================================================
 
 fn domain_form(machine_name: &str, value: &str) -> crate::form::Form {
     crate::form::Form::new(DOMAIN_FORM_ID)
-        .action(format!("{}/domains", blog_path(machine_name)))
+        .action(format!("{}/domains", site_path(machine_name)))
         .element(
             "hostname",
             FormElement::textfield()
                 .title("Domain")
                 .description(
-                    "A hostname the blog answers on as well, such as blog.example.org. Point its DNS at the network first.",
+                    "A hostname the site answers on as well, such as site.example.org. Point its DNS at the network first.",
                 )
                 .default_value(value.to_string())
                 .max_length(255)
@@ -501,7 +501,7 @@ struct MemberValues {
 
 fn member_form(machine_name: &str, roles: &[String], values: &MemberValues) -> crate::form::Form {
     crate::form::Form::new(MEMBER_FORM_ID)
-        .action(format!("{}/members", blog_path(machine_name)))
+        .action(format!("{}/members", site_path(machine_name)))
         .element(
             "account",
             FormElement::textfield()
@@ -515,8 +515,8 @@ fn member_form(machine_name: &str, roles: &[String], values: &MemberValues) -> c
         .element(
             "roles",
             FormElement::checkboxes(roles.iter().map(|r| (r.clone(), r.clone())).collect())
-                .title("Roles on this blog")
-                .description("The member holds each role chosen, on this blog only.")
+                .title("Roles on this site")
+                .description("The member holds each role chosen, on this site only.")
                 .default_value(serde_json::json!(values.roles))
                 .data_options()
                 .required()
@@ -525,7 +525,7 @@ fn member_form(machine_name: &str, roles: &[String], values: &MemberValues) -> c
         .element("op", FormElement::submit("Add member").weight(10))
 }
 
-/// One member as the blog's page shows them.
+/// One member as the site's page shows them.
 #[derive(Debug, Serialize)]
 struct MemberRow {
     user_id: String,
@@ -534,67 +534,67 @@ struct MemberRow {
     roles: Vec<String>,
 }
 
-/// One catalogue plugin a blog may be given, as the blog's page shows it.
+/// One catalogue plugin a site may be given, as the site's page shows it.
 #[derive(Debug, Serialize)]
-struct BlogPluginRow {
+struct SitePluginRow {
     name: String,
     policy: &'static str,
     runs: bool,
 }
 
-/// One domain as the blog's page shows it.
+/// One domain as the site's page shows it.
 #[derive(Debug, Serialize)]
 struct DomainRow {
     hostname: String,
     is_primary: bool,
 }
 
-/// The errors and values of the blog page's two forms, when one is shown
+/// The errors and values of the site page's two forms, when one is shown
 /// again.
 #[derive(Debug, Default)]
-struct BlogForms<'a> {
+struct SiteForms<'a> {
     domain: &'a str,
     domain_errors: &'a [ValidationError],
     member: MemberValues,
     member_errors: &'a [ValidationError],
 }
 
-async fn render_blog(
+async fn render_site(
     state: &AppState,
     session: &Session,
     user: &User,
-    blog: &Tenant,
-    forms: BlogForms<'_>,
+    site: &Tenant,
+    forms: SiteForms<'_>,
 ) -> Response {
     let db = state.db();
     let loaded = async {
         anyhow::Ok((
-            tenant_service::domains_of(db, blog.id).await?,
-            blog_roles::list_members(db, blog.id).await?,
-            blog_roles::list_roles(db, blog.id).await?,
+            tenant_service::domains_of(db, site.id).await?,
+            site_roles::list_members(db, site.id).await?,
+            site_roles::list_roles(db, site.id).await?,
         ))
     }
     .await;
     let (domains, members, mut roles) = match loaded {
         Ok(loaded) => loaded,
         Err(e) => {
-            tracing::error!(error = %e, blog = %blog.machine_name, "failed to load a blog");
-            return render_server_error("The blog could not be loaded.");
+            tracing::error!(error = %e, site = %site.machine_name, "failed to load a site");
+            return render_server_error("The site could not be loaded.");
         }
     };
     // Everyone holds the implicit roles; nobody is assigned them.
-    roles.retain(|role| !blog_roles::is_implicit(role));
-    let mut plugins: Vec<BlogPluginRow> = state
+    roles.retain(|role| !site_roles::is_implicit(role));
+    let mut plugins: Vec<SitePluginRow> = state
         .network_enabled_plugins()
         .into_iter()
         .filter_map(|name| {
-            let policy = blog_plugins::policy_of(&name);
+            let policy = site_plugins::policy_of(&name);
             matches!(
                 policy,
-                BlogPolicy::BlogChoice | BlogPolicy::OperatorAssigned
+                SitePolicy::SiteChoice | SitePolicy::OperatorAssigned
             )
-            .then(|| BlogPluginRow {
-                runs: blog_plugins::active_on(blog.id, &name),
+            .then(|| SitePluginRow {
+                runs: site_plugins::active_on(site.id, &name),
                 name,
                 policy: policy_label(policy),
             })
@@ -602,12 +602,12 @@ async fn render_blog(
         .collect();
     plugins.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let path = blog_path(&blog.machine_name);
+    let path = site_path(&site.machine_name);
     let domain_html = match admin_form::render(
         state,
         session,
         user,
-        domain_form(&blog.machine_name, forms.domain),
+        domain_form(&site.machine_name, forms.domain),
         forms.domain_errors,
     )
     .await
@@ -619,7 +619,7 @@ async fn render_blog(
         state,
         session,
         user,
-        member_form(&blog.machine_name, &roles, &forms.member),
+        member_form(&site.machine_name, &roles, &forms.member),
         forms.member_errors,
     )
     .await
@@ -642,9 +642,11 @@ async fn render_blog(
 
     let viewer = super::helpers::user_context_for(state, user).await;
     let mut context = tera::Context::new();
-    context.insert("blog_name", &blog.name);
-    context.insert("machine_name", &blog.machine_name);
-    context.insert("enabled", &blog.status);
+    // Not `site_name`: that is the main site's name, which every admin
+    // page's title ends with.
+    context.insert("managed_name", &site.name);
+    context.insert("machine_name", &site.machine_name);
+    context.insert("enabled", &site.status);
     context.insert(
         "domains",
         &domains
@@ -672,13 +674,13 @@ async fn render_blog(
     context.insert("member_form", &member_html);
     context.insert("actions_form", &actions_html);
     context.insert("actions_form_id", ACTIONS_FORM_ID);
-    context.insert("blog_path", &path);
+    context.insert("site_path", &path);
     context.insert("path", &path);
-    render_admin_template(state, &viewer, "admin/network-blog.html", context).await
+    render_admin_template(state, &viewer, "admin/network-site.html", context).await
 }
 
-/// GET /admin/network/blogs/{blog}
-async fn show_blog(
+/// GET /admin/network/sites/{site}
+async fn show_site(
     State(state): State<AppState>,
     session: Session,
     Path(machine_name): Path<String>,
@@ -687,14 +689,14 @@ async fn show_blog(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let blog = match blog_or_404(&state, &machine_name).await {
-        Ok(blog) => blog,
+    let site = match site_or_404(&state, &machine_name).await {
+        Ok(site) => site,
         Err(response) => return response,
     };
-    render_blog(&state, &session, &user, &blog, BlogForms::default()).await
+    render_site(&state, &session, &user, &site, SiteForms::default()).await
 }
 
-/// POST /admin/network/blogs/{blog}/domains: add a domain.
+/// POST /admin/network/sites/{site}/domains: add a domain.
 async fn add_domain(
     State(state): State<AppState>,
     session: Session,
@@ -705,8 +707,8 @@ async fn add_domain(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let blog = match blog_or_404(&state, &machine_name).await {
-        Ok(blog) => blog,
+    let site = match site_or_404(&state, &machine_name).await {
+        Ok(site) => site,
         Err(response) => return response,
     };
     let posted = PostedForm(pairs);
@@ -736,14 +738,14 @@ async fn add_domain(
         }
     }
     let show_again = |errors: Vec<ValidationError>| {
-        let (state, session, user, blog, hostname) = (&state, &session, &user, &blog, &hostname);
+        let (state, session, user, site, hostname) = (&state, &session, &user, &site, &hostname);
         async move {
-            let forms = BlogForms {
+            let forms = SiteForms {
                 domain: hostname,
                 domain_errors: &errors,
-                ..BlogForms::default()
+                ..SiteForms::default()
             };
-            render_blog(state, session, user, blog, forms).await
+            render_site(state, session, user, site, forms).await
         }
     };
     let form_state =
@@ -754,7 +756,7 @@ async fn add_domain(
         };
     match tenant_service::add_domain(
         state.db(),
-        &blog.machine_name,
+        &site.machine_name,
         &hostname,
         base_domain,
         network_host,
@@ -762,7 +764,7 @@ async fn add_domain(
     .await
     {
         Ok(added) => {
-            tracing::info!(log_type = "config", user_id = %user.id, blog = %blog.machine_name, domain = %added, "blog domain added");
+            tracing::info!(log_type = "config", user_id = %user.id, site = %site.machine_name, domain = %added, "site domain added");
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             flash::set(
                 &session,
@@ -770,7 +772,7 @@ async fn add_domain(
                 UiMessage::new("The domain {domain} has been added.").arg("domain", &added),
             )
             .await;
-            Redirect::to(&blog_path(&blog.machine_name)).into_response()
+            Redirect::to(&site_path(&site.machine_name)).into_response()
         }
         Err(e) => match e.downcast_ref::<Refusal>() {
             Some(refusal) => show_again(vec![refusal_error(refusal, "hostname")]).await,
@@ -782,8 +784,8 @@ async fn add_domain(
     }
 }
 
-/// Check a submission of the blog page's row buttons, for the blog named in
-/// the address: the network administrator, the blog, and the form's state.
+/// Check a submission of the site page's row buttons, for the site named in
+/// the address: the network administrator, the site, and the form's state.
 async fn row_action(
     state: &AppState,
     session: &Session,
@@ -791,22 +793,22 @@ async fn row_action(
     posted: &PostedForm,
 ) -> Result<(User, Tenant, crate::form::FormState), Response> {
     let user = network_admin(state, session).await?;
-    let blog = blog_or_404(state, machine_name).await?;
+    let site = site_or_404(state, machine_name).await?;
     match admin_form::check(state, session, &user, posted, ACTIONS_FORM_ID, Vec::new()).await {
-        Ok(form_state) => Ok((user, blog, form_state)),
+        Ok(form_state) => Ok((user, site, form_state)),
         Err(Ok(errors)) => Err(admin_form::refused(&errors)),
         Err(Err(response)) => Err(response),
     }
 }
 
-/// After a row action: the outcome as a status message, back to the blog's
+/// After a row action: the outcome as a status message, back to the site's
 /// page.
-async fn back_to_blog(session: &Session, machine_name: &str, message: UiMessage) -> Response {
+async fn back_to_site(session: &Session, machine_name: &str, message: UiMessage) -> Response {
     flash::set(session, flash::Level::Status, message).await;
-    Redirect::to(&blog_path(machine_name)).into_response()
+    Redirect::to(&site_path(machine_name)).into_response()
 }
 
-/// The refusal of a row action as an error message on the blog's page, or
+/// The refusal of a row action as an error message on the site's page, or
 /// the server error page for a failure.
 async fn row_refused(
     session: &Session,
@@ -817,7 +819,7 @@ async fn row_refused(
     match e.downcast_ref::<Refusal>() {
         Some(refusal) => {
             let message = refusal_error(refusal, "hostname").message;
-            back_to_blog(session, machine_name, UiMessage::new(message).error()).await
+            back_to_site(session, machine_name, UiMessage::new(message).error()).await
         }
         None => {
             tracing::error!(error = %e, "{failure}");
@@ -826,7 +828,7 @@ async fn row_refused(
     }
 }
 
-/// POST /admin/network/blogs/{blog}/domains/primary: make a domain primary.
+/// POST /admin/network/sites/{site}/domains/primary: make a domain primary.
 async fn set_primary_domain(
     State(state): State<AppState>,
     session: Session,
@@ -834,20 +836,20 @@ async fn set_primary_domain(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let (user, blog, form_state) = match row_action(&state, &session, &machine_name, &posted).await
+    let (user, site, form_state) = match row_action(&state, &session, &machine_name, &posted).await
     {
         Ok(checked) => checked,
         Err(response) => return response,
     };
     let hostname = field(&posted, "hostname");
-    match tenant_service::set_primary_domain(state.db(), &blog.machine_name, &hostname).await {
+    match tenant_service::set_primary_domain(state.db(), &site.machine_name, &hostname).await {
         Ok(_) => {
-            tracing::info!(log_type = "config", user_id = %user.id, blog = %blog.machine_name, domain = %hostname, "blog primary domain set");
+            tracing::info!(log_type = "config", user_id = %user.id, site = %site.machine_name, domain = %hostname, "site primary domain set");
             admin_form::submitted(&state, &user, &form_state, &posted).await;
-            back_to_blog(
+            back_to_site(
                 &session,
-                &blog.machine_name,
-                UiMessage::new("{domain} is now the blog's primary domain.")
+                &site.machine_name,
+                UiMessage::new("{domain} is now the site's primary domain.")
                     .arg("domain", &hostname),
             )
             .await
@@ -855,7 +857,7 @@ async fn set_primary_domain(
         Err(e) => {
             row_refused(
                 &session,
-                &blog.machine_name,
+                &site.machine_name,
                 &e,
                 "The primary domain could not be changed.",
             )
@@ -864,7 +866,7 @@ async fn set_primary_domain(
     }
 }
 
-/// POST /admin/network/blogs/{blog}/domains/remove: remove a domain.
+/// POST /admin/network/sites/{site}/domains/remove: remove a domain.
 async fn remove_domain(
     State(state): State<AppState>,
     session: Session,
@@ -872,19 +874,19 @@ async fn remove_domain(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let (user, blog, form_state) = match row_action(&state, &session, &machine_name, &posted).await
+    let (user, site, form_state) = match row_action(&state, &session, &machine_name, &posted).await
     {
         Ok(checked) => checked,
         Err(response) => return response,
     };
     let hostname = field(&posted, "hostname");
-    match tenant_service::remove_domain(state.db(), &blog.machine_name, &hostname).await {
+    match tenant_service::remove_domain(state.db(), &site.machine_name, &hostname).await {
         Ok(removed) => {
-            tracing::info!(log_type = "config", user_id = %user.id, blog = %blog.machine_name, domain = %removed, "blog domain removed");
+            tracing::info!(log_type = "config", user_id = %user.id, site = %site.machine_name, domain = %removed, "site domain removed");
             admin_form::submitted(&state, &user, &form_state, &posted).await;
-            back_to_blog(
+            back_to_site(
                 &session,
-                &blog.machine_name,
+                &site.machine_name,
                 UiMessage::new("The domain {domain} has been removed.").arg("domain", &removed),
             )
             .await
@@ -892,7 +894,7 @@ async fn remove_domain(
         Err(e) => {
             row_refused(
                 &session,
-                &blog.machine_name,
+                &site.machine_name,
                 &e,
                 "The domain could not be removed.",
             )
@@ -901,10 +903,10 @@ async fn remove_domain(
     }
 }
 
-/// POST /admin/network/blogs/{blog}/members: add a member.
+/// POST /admin/network/sites/{site}/members: add a member.
 ///
 /// Answers the same whether or not an account has the name given
-/// ([`blog_roles::add_member`]): the same status, the same message.
+/// ([`site_roles::add_member`]): the same status, the same message.
 async fn add_member(
     State(state): State<AppState>,
     session: Session,
@@ -915,8 +917,8 @@ async fn add_member(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let blog = match blog_or_404(&state, &machine_name).await {
-        Ok(blog) => blog,
+    let site = match site_or_404(&state, &machine_name).await {
+        Ok(site) => site,
         Err(response) => return response,
     };
     let posted = PostedForm(pairs);
@@ -928,13 +930,13 @@ async fn add_member(
             .map(str::to_string)
             .collect(),
     };
-    let roles = match blog_roles::list_roles(state.db(), blog.id).await {
+    let roles = match site_roles::list_roles(state.db(), site.id).await {
         Ok(mut roles) => {
-            roles.retain(|role| !blog_roles::is_implicit(role));
+            roles.retain(|role| !site_roles::is_implicit(role));
             roles
         }
         Err(e) => {
-            tracing::error!(error = %e, "failed to list a blog's roles");
+            tracing::error!(error = %e, "failed to list a site's roles");
             return render_server_error("The member could not be added.");
         }
     };
@@ -950,43 +952,43 @@ async fn add_member(
     } else if values.roles.iter().any(|r| !roles.contains(r)) {
         errors.push(ValidationError::field(
             "roles",
-            "Choose only roles of this blog.",
+            "Choose only roles of this site.",
         ));
     }
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, MEMBER_FORM_ID, errors).await {
             Ok(form_state) => form_state,
             Err(Ok(errors)) => {
-                let forms = BlogForms {
+                let forms = SiteForms {
                     member: values,
                     member_errors: &errors,
-                    ..BlogForms::default()
+                    ..SiteForms::default()
                 };
-                return render_blog(&state, &session, &user, &blog, forms).await;
+                return render_site(&state, &session, &user, &site, forms).await;
             }
             Err(Err(response)) => return response,
         };
     let chosen: Vec<&str> = values.roles.iter().map(String::as_str).collect();
     if let Err(e) =
-        blog_roles::add_member(state.db(), &blog.machine_name, &values.account, &chosen).await
+        site_roles::add_member(state.db(), &site.machine_name, &values.account, &chosen).await
     {
-        tracing::error!(error = %e, "failed to add a blog member");
+        tracing::error!(error = %e, "failed to add a site member");
         return render_server_error("The member could not be added.");
     }
     state.permissions().invalidate_all();
-    tracing::info!(log_type = "config", user_id = %user.id, blog = %blog.machine_name, "blog member added");
+    tracing::info!(log_type = "config", user_id = %user.id, site = %site.machine_name, "site member added");
     admin_form::submitted(&state, &user, &form_state, &posted).await;
-    back_to_blog(
+    back_to_site(
         &session,
-        &blog.machine_name,
+        &site.machine_name,
         UiMessage::new(
-            "If an account has that username or email address, it is now a member of this blog with the roles chosen.",
+            "If an account has that username or email address, it is now a member of this site with the roles chosen.",
         ),
     )
     .await
 }
 
-/// POST /admin/network/blogs/{blog}/members/remove: remove a member.
+/// POST /admin/network/sites/{site}/members/remove: remove a member.
 async fn remove_member(
     State(state): State<AppState>,
     session: Session,
@@ -994,35 +996,35 @@ async fn remove_member(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let (user, blog, form_state) = match row_action(&state, &session, &machine_name, &posted).await
+    let (user, site, form_state) = match row_action(&state, &session, &machine_name, &posted).await
     {
         Ok(checked) => checked,
         Err(response) => return response,
     };
     let Ok(member) = field(&posted, "user_id").parse::<uuid::Uuid>() else {
-        return back_to_blog(
+        return back_to_site(
             &session,
-            &blog.machine_name,
-            UiMessage::new("That account is not a member of this blog.").error(),
+            &site.machine_name,
+            UiMessage::new("That account is not a member of this site.").error(),
         )
         .await;
     };
-    match blog_roles::remove_member(state.db(), &blog.machine_name, member).await {
+    match site_roles::remove_member(state.db(), &site.machine_name, member).await {
         Ok(removed) => {
             state.permissions().invalidate_all();
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             let message = if removed {
-                tracing::info!(log_type = "config", user_id = %user.id, blog = %blog.machine_name, member = %member, "blog member removed");
-                UiMessage::new("The member has been removed from this blog.")
+                tracing::info!(log_type = "config", user_id = %user.id, site = %site.machine_name, member = %member, "site member removed");
+                UiMessage::new("The member has been removed from this site.")
             } else {
-                UiMessage::new("That account is not a member of this blog.").error()
+                UiMessage::new("That account is not a member of this site.").error()
             };
-            back_to_blog(&session, &blog.machine_name, message).await
+            back_to_site(&session, &site.machine_name, message).await
         }
         Err(e) => {
             row_refused(
                 &session,
-                &blog.machine_name,
+                &site.machine_name,
                 &e,
                 "The member could not be removed.",
             )
@@ -1031,8 +1033,8 @@ async fn remove_member(
     }
 }
 
-/// POST /admin/network/blogs/{blog}/status: disable (`enabled=0`) or enable
-/// (`enabled=1`) the blog.
+/// POST /admin/network/sites/{site}/status: disable (`enabled=0`) or enable
+/// (`enabled=1`) the site.
 async fn set_status(
     State(state): State<AppState>,
     session: Session,
@@ -1040,7 +1042,7 @@ async fn set_status(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let (user, blog, form_state) = match row_action(&state, &session, &machine_name, &posted).await
+    let (user, site, form_state) = match row_action(&state, &session, &machine_name, &posted).await
     {
         Ok(checked) => checked,
         Err(response) => return response,
@@ -1050,38 +1052,38 @@ async fn set_status(
         "1" => true,
         "0" => false,
         _ => {
-            return back_to_blog(
+            return back_to_site(
                 &session,
-                &blog.machine_name,
-                UiMessage::new("Choose to enable or disable the blog.").error(),
+                &site.machine_name,
+                UiMessage::new("Choose to enable or disable the site.").error(),
             )
             .await;
         }
     };
-    match blog_roles::set_enabled(state.db(), &blog.machine_name, enabled).await {
+    match site_roles::set_enabled(state.db(), &site.machine_name, enabled).await {
         Ok(_) => {
-            tracing::info!(log_type = "config", user_id = %user.id, blog = %blog.machine_name, enabled, "blog state changed");
+            tracing::info!(log_type = "config", user_id = %user.id, site = %site.machine_name, enabled, "site state changed");
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             let message = if enabled {
-                "The blog has been enabled."
+                "The site has been enabled."
             } else {
-                "The blog has been disabled: it answers only its own members."
+                "The site has been disabled: it answers only its own members."
             };
-            back_to_blog(&session, &blog.machine_name, UiMessage::new(message)).await
+            back_to_site(&session, &site.machine_name, UiMessage::new(message)).await
         }
         Err(e) => {
             row_refused(
                 &session,
-                &blog.machine_name,
+                &site.machine_name,
                 &e,
-                "The blog's state could not be changed.",
+                "The site's state could not be changed.",
             )
             .await
         }
     }
 }
 
-/// Assign (`enabled`) or unassign a catalogue plugin on a blog.
+/// Assign (`enabled`) or unassign a catalogue plugin on a site.
 async fn switch_plugin(
     state: &AppState,
     session: &Session,
@@ -1089,22 +1091,22 @@ async fn switch_plugin(
     posted: PostedForm,
     enabled: bool,
 ) -> Response {
-    let (user, blog, form_state) = match row_action(state, session, machine_name, &posted).await {
+    let (user, site, form_state) = match row_action(state, session, machine_name, &posted).await {
         Ok(checked) => checked,
         Err(response) => return response,
     };
     let plugin = field(&posted, "plugin");
     let assignable = state.is_network_enabled(&plugin)
         && matches!(
-            blog_plugins::policy_of(&plugin),
-            BlogPolicy::BlogChoice | BlogPolicy::OperatorAssigned
+            site_plugins::policy_of(&plugin),
+            SitePolicy::SiteChoice | SitePolicy::OperatorAssigned
         );
     if !assignable {
-        return back_to_blog(
+        return back_to_site(
             session,
-            &blog.machine_name,
+            &site.machine_name,
             UiMessage::new(
-                "That plugin cannot be assigned to a blog: it is not enabled on the network, or its policy is required or network only.",
+                "That plugin cannot be assigned to a site: it is not enabled on the network, or its policy is required or network only.",
             )
             .error(),
         )
@@ -1112,25 +1114,25 @@ async fn switch_plugin(
     }
     let switched = if enabled {
         let menus: Vec<_> = state.menu_registry().all().cloned().collect();
-        blog_plugins::enable_for_blog(
+        site_plugins::enable_for_site(
             state.db(),
-            &blog.machine_name,
+            &site.machine_name,
             &plugin,
             &menus,
             &state.plugin_route_skips(),
         )
         .await
     } else {
-        blog_plugins::set_for_blog(state.db(), &blog.machine_name, &plugin, false).await
+        site_plugins::set_for_site(state.db(), &site.machine_name, &plugin, false).await
     };
     if let Err(e) = &switched
-        && let Some(taken) = e.downcast_ref::<blog_plugins::RouteShapeTaken>()
+        && let Some(taken) = e.downcast_ref::<site_plugins::RouteShapeTaken>()
     {
-        return back_to_blog(
+        return back_to_site(
             session,
-            &blog.machine_name,
+            &site.machine_name,
             UiMessage::new(
-                "{plugin} cannot run on this blog: {other} already serves {route} here. Unassign {other} from this blog first.",
+                "{plugin} cannot run on this site: {other} already serves {route} here. Unassign {other} from this site first.",
             )
             .arg("plugin", &plugin)
             .arg("other", &taken.other)
@@ -1141,23 +1143,23 @@ async fn switch_plugin(
     }
     match switched {
         Ok(_) => {
-            tracing::info!(log_type = "config", user_id = %user.id, blog = %blog.machine_name, plugin = %plugin, enabled, "blog plugin switched");
+            tracing::info!(log_type = "config", user_id = %user.id, site = %site.machine_name, plugin = %plugin, enabled, "site plugin switched");
             admin_form::submitted(state, &user, &form_state, &posted).await;
             let message = if enabled {
-                UiMessage::new("{plugin} now runs on this blog.")
+                UiMessage::new("{plugin} now runs on this site.")
             } else {
-                UiMessage::new("{plugin} no longer runs on this blog.")
+                UiMessage::new("{plugin} no longer runs on this site.")
             };
-            back_to_blog(session, &blog.machine_name, message.arg("plugin", &plugin)).await
+            back_to_site(session, &site.machine_name, message.arg("plugin", &plugin)).await
         }
         Err(e) => {
-            tracing::error!(error = %e, "failed to switch a plugin on a blog");
-            render_server_error("The plugin could not be changed on this blog.")
+            tracing::error!(error = %e, "failed to switch a plugin on a site");
+            render_server_error("The plugin could not be changed on this site.")
         }
     }
 }
 
-/// POST /admin/network/blogs/{blog}/plugins/assign
+/// POST /admin/network/sites/{site}/plugins/assign
 async fn assign_plugin(
     State(state): State<AppState>,
     session: Session,
@@ -1167,7 +1169,7 @@ async fn assign_plugin(
     switch_plugin(&state, &session, &machine_name, PostedForm(pairs), true).await
 }
 
-/// POST /admin/network/blogs/{blog}/plugins/unassign
+/// POST /admin/network/sites/{site}/plugins/unassign
 async fn unassign_plugin(
     State(state): State<AppState>,
     session: Session,
@@ -1186,13 +1188,13 @@ async fn unassign_plugin(
 struct PolicyRow {
     name: String,
     policy: &'static str,
-    /// `every`, `none`, or `listed` (then `blogs`).
+    /// `every`, `none`, or `listed` (then `sites`).
     reach: &'static str,
-    blogs: Vec<String>,
+    sites: Vec<String>,
 }
 
-fn policy_form(plugins: &[(String, BlogPolicy)]) -> crate::form::Form {
-    let options: Vec<(String, String)> = BlogPolicy::ALL
+fn policy_form(plugins: &[(String, SitePolicy)]) -> crate::form::Form {
+    let options: Vec<(String, String)> = SitePolicy::ALL
         .iter()
         .map(|p| (p.as_str().to_string(), policy_label(*p).to_string()))
         .collect();
@@ -1215,12 +1217,12 @@ fn policy_form(plugins: &[(String, BlogPolicy)]) -> crate::form::Form {
 }
 
 /// The catalogue plugins enabled network wide, by name, with their policies.
-fn catalogue(state: &AppState) -> Vec<(String, BlogPolicy)> {
-    let mut plugins: Vec<(String, BlogPolicy)> = state
+fn catalogue(state: &AppState) -> Vec<(String, SitePolicy)> {
+    let mut plugins: Vec<(String, SitePolicy)> = state
         .network_enabled_plugins()
         .into_iter()
         .map(|name| {
-            let policy = blog_plugins::policy_of(&name);
+            let policy = site_plugins::policy_of(&name);
             (name, policy)
         })
         .collect();
@@ -1235,35 +1237,35 @@ async fn render_plugins(
     errors: &[ValidationError],
 ) -> Response {
     let plugins = catalogue(state);
-    let blogs = match tenant_service::list_blogs(state.db()).await {
-        Ok(blogs) => blogs,
+    let sites = match tenant_service::list_sites(state.db()).await {
+        Ok(sites) => sites,
         Err(e) => {
-            tracing::error!(error = %e, "failed to list the blogs");
-            return render_server_error("The blogs could not be loaded.");
+            tracing::error!(error = %e, "failed to list the sites");
+            return render_server_error("The sites could not be loaded.");
         }
     };
     let names: std::collections::HashMap<uuid::Uuid, String> =
-        blogs.into_iter().map(|b| (b.id, b.machine_name)).collect();
+        sites.into_iter().map(|b| (b.id, b.machine_name)).collect();
     let rows: Vec<PolicyRow> = plugins
         .iter()
         .map(|(name, policy)| {
-            let (reach, blogs) = match policy {
-                BlogPolicy::Required => ("every", Vec::new()),
-                BlogPolicy::NetworkOnly => ("none", Vec::new()),
-                BlogPolicy::BlogChoice | BlogPolicy::OperatorAssigned => {
-                    let mut blogs: Vec<String> = blog_plugins::blogs_running(name)
+            let (reach, sites) = match policy {
+                SitePolicy::Required => ("every", Vec::new()),
+                SitePolicy::NetworkOnly => ("none", Vec::new()),
+                SitePolicy::SiteChoice | SitePolicy::OperatorAssigned => {
+                    let mut sites: Vec<String> = site_plugins::sites_running(name)
                         .into_iter()
                         .filter_map(|id| names.get(&id).cloned())
                         .collect();
-                    blogs.sort();
-                    ("listed", blogs)
+                    sites.sort();
+                    ("listed", sites)
                 }
             };
             PolicyRow {
                 name: name.clone(),
                 policy: policy_label(*policy),
                 reach,
-                blogs,
+                sites,
             }
         })
         .collect();
@@ -1317,11 +1319,11 @@ async fn save_policies(
         // the policy in force.
         let was = posted
             .get(&format!("{WAS_FIELD}{plugin}"))
-            .and_then(BlogPolicy::parse)
-            .unwrap_or_else(|| blog_plugins::policy_of(plugin));
-        match BlogPolicy::parse(value) {
+            .and_then(SitePolicy::parse)
+            .unwrap_or_else(|| site_plugins::policy_of(plugin));
+        match SitePolicy::parse(value) {
             Some(policy) if policy != was => {
-                changes.push(blog_plugins::PolicyChange {
+                changes.push(site_plugins::PolicyChange {
                     plugin: plugin.to_string(),
                     was,
                     policy,
@@ -1337,11 +1339,11 @@ async fn save_policies(
             Err(Ok(errors)) => return render_plugins(&state, &session, &user, &errors).await,
             Err(Err(response)) => return response,
         };
-    match blog_plugins::set_policies(state.db(), &changes).await {
+    match site_plugins::set_policies(state.db(), &changes).await {
         Ok(_) => {}
         Err(e) => {
-            if let Some(blog_plugins::PoliciesRefusal::Stale(plugins)) =
-                e.downcast_ref::<blog_plugins::PoliciesRefusal>()
+            if let Some(site_plugins::PoliciesRefusal::Stale(plugins)) =
+                e.downcast_ref::<site_plugins::PoliciesRefusal>()
             {
                 let errors: Vec<ValidationError> = plugins
                     .iter()
@@ -1355,12 +1357,12 @@ async fn save_policies(
                     .collect();
                 return render_plugins(&state, &session, &user, &errors).await;
             }
-            tracing::error!(error = %e, "failed to set the plugins' blog policies");
+            tracing::error!(error = %e, "failed to set the plugins' site policies");
             return render_server_error("The policies could not be saved. None was changed.");
         }
     }
     for change in &changes {
-        tracing::info!(log_type = "config", user_id = %user.id, plugin = %change.plugin, policy = %change.policy, "plugin blog policy set");
+        tracing::info!(log_type = "config", user_id = %user.id, plugin = %change.plugin, policy = %change.policy, "plugin site policy set");
     }
     admin_form::submitted(&state, &user, &form_state, &posted).await;
     flash::set(
@@ -1372,8 +1374,8 @@ async fn save_policies(
     Redirect::to(PLUGINS).into_response()
 }
 
-/// The one statement behind the dashboard counts: blogs, disabled blogs and
-/// blog domains, none counting the network's own tenant. Built with SeaQuery,
+/// The one statement behind the dashboard counts: sites, disabled sites and
+/// site domains, none counting the network's own tenant. Built with SeaQuery,
 /// which quotes the tenant id it inlines.
 fn counts_sql() -> String {
     use sea_query::{Alias, Expr, Func, PostgresQueryBuilder, Query, SimpleExpr};
@@ -1403,9 +1405,9 @@ fn counts_sql() -> String {
         .to_string(PostgresQueryBuilder)
 }
 
-/// The Network card's lines on the network host's dashboard: how many blogs
+/// The Network card's lines on the network host's dashboard: how many sites
 /// there are, how many of them are disabled, how many addresses route to a
-/// blog, and how many plugins are offered to blogs.
+/// site, and how many plugins are offered to sites.
 ///
 /// The three database counts are one statement; the plugins are counted from
 /// the policies held in memory. `None` when the statement fails, which the
@@ -1413,31 +1415,31 @@ fn counts_sql() -> String {
 pub async fn dashboard_lines(state: &AppState) -> Option<Vec<super::admin_nav::StatusLine>> {
     use super::admin_nav::StatusLine;
     let sql = counts_sql();
-    let (blogs, disabled, domains): (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let (sites, disabled, domains): (i64, i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .fetch_one(state.db())
         .await
-        .map_err(|e| tracing::warn!(error = %e, "failed to count the network's blogs"))
+        .map_err(|e| tracing::warn!(error = %e, "failed to count the network's sites"))
         .ok()?;
-    // Offered to blogs: what a blog's own roles are shown, as
-    // `blog_plugins::offered_to` lists it.
+    // Offered to sites: what a site's own roles are shown, as
+    // `site_plugins::offered_to` lists it.
     let offered = state
         .network_enabled_plugins()
         .iter()
         .filter(|plugin| {
             matches!(
-                blog_plugins::policy_of(plugin),
-                BlogPolicy::BlogChoice | BlogPolicy::Required
+                site_plugins::policy_of(plugin),
+                SitePolicy::SiteChoice | SitePolicy::Required
             )
         })
         .count() as i64;
     let line = |message: UiMessage, waiting: bool| StatusLine { message, waiting };
     Some(vec![
         line(
-            UiMessage::new("{count} blog").plural("{count} blogs", blogs),
+            UiMessage::new("{count} site").plural("{count} sites", sites),
             false,
         ),
         line(
-            UiMessage::new("{count} blog disabled").plural("{count} blogs disabled", disabled),
+            UiMessage::new("{count} site disabled").plural("{count} sites disabled", disabled),
             false,
         ),
         line(
@@ -1445,8 +1447,8 @@ pub async fn dashboard_lines(state: &AppState) -> Option<Vec<super::admin_nav::S
             false,
         ),
         line(
-            UiMessage::new("{count} plugin offered to blogs")
-                .plural("{count} plugins offered to blogs", offered),
+            UiMessage::new("{count} plugin offered to sites")
+                .plural("{count} plugins offered to sites", offered),
             false,
         ),
     ])
@@ -1468,7 +1470,7 @@ mod tests {
             (
                 Refusal::HostnameReserved {
                     hostname: "a".into(),
-                    blog: "b".into(),
+                    site: "b".into(),
                 },
                 Some("hostname"),
             ),
@@ -1486,7 +1488,7 @@ mod tests {
         for (refusal, field) in cases {
             let error = refusal_error(&refusal, "hostname");
             assert_eq!(error.field.as_deref(), field, "{refusal:?}");
-            // A fixed sentence, never the hostname or the other blog's name.
+            // A fixed sentence, never the hostname or the other site's name.
             assert!(!error.message.contains(" b "), "{refusal:?}");
         }
     }
@@ -1494,7 +1496,7 @@ mod tests {
     #[test]
     fn every_policy_has_its_own_label() {
         let labels: std::collections::HashSet<&str> =
-            BlogPolicy::ALL.iter().map(|p| policy_label(*p)).collect();
-        assert_eq!(labels.len(), BlogPolicy::ALL.len());
+            SitePolicy::ALL.iter().map(|p| policy_label(*p)).collect();
+        assert_eq!(labels.len(), SitePolicy::ALL.len());
     }
 }

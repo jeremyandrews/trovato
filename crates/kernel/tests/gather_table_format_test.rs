@@ -27,7 +27,6 @@ use trovato_kernel::gather::{
 };
 use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
 /// Query ids are per test rather than per file: both cases register a query
@@ -91,7 +90,7 @@ async fn ensure_queries(app: &TestApp, declared_id: &str, star_id: &str) -> Stri
                 language: Some("en".to_string()),
                 log: Some("gather table format test".to_string()),
             },
-            &UserContext::background(),
+            &common::system_context(&app.db).await,
         )
         .await
         .expect("create the probe conference");

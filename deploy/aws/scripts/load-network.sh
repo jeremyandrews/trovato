@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Load a hosted network's content into its running site, from this checkout
 # (README, A hosted network): the network's landing config, then optionally
-# trovato.rs as a blog of the network. Everything runs inside the site's
+# trovato.rs as a site of the network. Everything runs inside the site's
 # server pod with `kubectl -n <site> exec`; nothing is built
 # or mounted, and no secret is created.
 #
@@ -11,13 +11,14 @@
 # 1. `trovato config import` of deploy/network-site/config, staged in /tmp of
 #    the server by a tar pipe.
 # 2. With --trovato-rs: deploy/hosted/sites/trovato-rs/setup.sh, with
-#    TROVATO_EXEC set to the same prefix. The blog's owner is a new account
-#    of the blog, made by `blog create` with no password; the command that
+#    TROVATO_EXEC set to the same prefix. The site's owner is a new account
+#    of the site, made by `site create` with no password; the command that
 #    sets one is printed at the end. The network's own administrator is made
 #    by `trovato install` (README, A hosted network), not by this script.
 #
-# Safe to run again. A plugin the image does not carry (trovato_site) is
-# reported at the end, not built: PLUGINS_DIR on AWS is the image's catalogue.
+# Safe to run again. A plugin the image does not carry is reported at the
+# end, not built: PLUGINS_DIR on AWS is what the image holds, and
+# build-network-image.sh is what puts the catalogue (trovato_site) in it.
 # Needs kubectl and a site that add-site.sh has deployed.
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
@@ -76,12 +77,12 @@ if [[ "$status" -ne 0 ]]; then
     if grep -q '^setup.sh: done, except for' "$PRIVATE_DIR/setup.err"; then
         echo "load-network.sh: setup.sh finished all it could; the plugins and config it lists above are incomplete" >&2
     else
-        echo "load-network.sh: setup.sh stopped early with status $status; the blog was not fully set up (see above)" >&2
+        echo "load-network.sh: setup.sh stopped early with status $status; the site was not fully set up (see above)" >&2
     fi
     exit "$status"
 fi
 echo "load-network.sh: done."
-echo "The blog's owner '$owner' is a new account of the blog, with no password. Set one (typed here, not shown), then restart the servers to load a newly installed plugin:"
+echo "The site's owner '$owner' is a new account of the site, with no password. Set one (typed here, not shown), then restart the servers to load a newly installed plugin:"
 # shellcheck disable=SC2016 # the single quotes keep $PW literal: the owner runs this text
-printf '  read -rs -p "Password: " PW; echo; printf "%%s\n" "$PW" | kubectl --context %s -n %s exec -i deploy/trovato -- %s user reset-password %s --blog trovato-rs; unset PW\n' "$KUBE_CONTEXT" "$site" "$BIN" "$owner"
+printf '  read -rs -p "Password: " PW; echo; printf "%%s\n" "$PW" | kubectl --context %s -n %s exec -i deploy/trovato -- %s user reset-password %s --site trovato-rs; unset PW\n' "$KUBE_CONTEXT" "$site" "$BIN" "$owner"
 echo "  kubectl --context $KUBE_CONTEXT -n $site rollout restart deployment/trovato"

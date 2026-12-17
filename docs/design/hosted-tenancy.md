@@ -1,32 +1,32 @@
-# Hosted Tenancy: One Install, Many Blogs by Host Name
+# Hosted Tenancy: One Install, Many Sites by Host Name
 
 **Status:** Parts 1 to 11 are built (see "What was built" at the end). Since
-BG57 (2026-12-12) the design's rule is that every blog is self contained and
+BG57 (2026-12-12) the design's rule is that every site is self contained and
 can move to another install; "The self contained rule" states it, the
 Inventory classifies every table, file area, setting and registry against
 it, "Violations" lists what `main` still does against it, and "Self
-contained part plan" is the work that closes them, ending with a blog moved
+contained part plan" is the work that closes them, ending with a site moved
 between two installs in CI.
 **Read against:** `origin/main` at `62ea92f3` for the BG57 inventory (every
 violation rechecked in the code at that commit), brought up to date at
-`8a094275` for what BG56 (accounts per blog) landed; parts 1 to 11 were read
+`8a094275` for what BG56 (accounts per site) landed; parts 1 to 11 were read
 against the commits their own sections name. Informed by
 [bottega-needs.md](bottega-needs.md) rows BL-129 to BL-134.
 
 ## Goal
 
-One Trovato process serves many blogs, each chosen by the request's host name,
+One Trovato process serves many sites, each chosen by the request's host name,
 with content, settings, aliases, comments, files, caches and roles isolated
-per blog, new blogs created without a restart, and a single-site install
-behaving exactly as it does today. Every blog is self contained: its rows,
+per site, new sites created without a restart, and a single-site install
+behaving exactly as it does today. Every site is self contained: its rows,
 files and settings can leave one install and arrive on another with nothing
-else, so blogs move between installs as they grow and load is balanced. Out
+else, so sites move between installs as they grow and load is balanced. Out
 of scope: signup and billing (BG5), members-only posts, newsletters, abuse
 handling, self-service custom domains.
 
 ## The self contained rule
 
-**The rule.** A blog is self contained when its rows, files and settings can
+**The rule.** A site is self contained when its rows, files and settings can
 be exported from one install and imported into another install of the same
 kernel version with nothing else, ids unchanged, and serve identically. Every
 table, file path, setting, cache, job, route and registry is judged by that
@@ -34,37 +34,37 @@ test.
 
 **Two kinds of thing, no third.**
 
-- **The blog's data:** everything a visitor or a member of the blog can see
-  or change, and everything the blog's content references. Its items and
+- **The site's data:** everything a visitor or a member of the site can see
+  or change, and everything the site's content references. Its items and
   revisions, comments, categories and tags, aliases, redirects, menus, tiles,
   gathers, item types, text formats, categories and stages, group types and
   groups, roles and grants, accounts (BG56), files, settings, domains, the
-  plugins it runs and their per blog rows, and its own look (a child theme of
+  plugins it runs and their per site rows, and its own look (a child theme of
   an installed base theme).
 - **The operator's install:** kernel code, plugin code (the catalogue) and
   the definitions that code ships (see "Catalogue definitions, templates and
-  a blog's own"), installed base themes as code, the job queue's machinery,
-  the operator accounts of the network site, the install wide access rule
+  a site's own"), installed base themes as code, the job queue's machinery,
+  the operator accounts of the main site, the install wide access rule
   blocklist, and infrastructure settings (`DATABASE_URL`, `REDIS_URL`,
   `SITE_URL`, `NETWORK_HOST`, mail transport, file store, `ENCRYPTION_KEY`).
 
-"Shared definitions a blog inherits live" is not a kind: this design removes
-it. A blog never reads a row the operator can change on the network and
-expect the change to show on the blog, and a blog never depends on a row of
+"Shared definitions a site inherits live" is not a kind: this design removes
+it. A site never reads a row the operator can change on the network and
+expect the change to show on the site, and a site never depends on a row of
 the network that another install might hold differently.
 
 **What changed on 2026-12-12, and why.** Until then this design split the
-install into "shared across the whole network" and "per blog": accounts,
+install into "shared across the whole network" and "per site": accounts,
 sessions and network roles were global, and item types, gathers, text
 formats, categories, stages, group types and search settings were network
-rows every blog inherited, with a blog allowed definitions of its own beside
+rows every site inherited, with a site allowed definitions of its own beside
 them (parts 8 and 9). That kept rows few and one account working on every
-blog. Jeremy ruled on 2026-12-12 that blogs move between base installs as
-they grow and load is balanced, so each blog must be fully self contained,
-accounts included. A blog that uses an inherited definition cannot be lifted
+site. Jeremy ruled on 2026-12-12 that sites move between base installs as
+they grow and load is balanced, so each site must be fully self contained,
+accounts included. A site that uses an inherited definition cannot be lifted
 out: the target install's definition of that name may differ or not exist.
 The sections below that still describe inheritance (Roles, WebAuthn and
-login, Uniqueness per blog, Per-blog settings, the part sections) are
+login, Uniqueness per site, Per-site settings, the part sections) are
 amended at their head; the part sections are kept as the history of what was
 built.
 
@@ -93,7 +93,7 @@ addition the prompt did not call out:
 - `docs/design/bottega-needs.md` exists (an audit from an earlier docs-only
   run). Its tenancy rows (BL-129 "what tenancy means for the plugin contract
   and stored data", BL-130 "own address", BL-131 "own theme", BL-132 "roles
-  per blog", BL-133 "create without restart", BL-134 "routes/feeds without
+  per site", BL-133 "create without restart", BL-134 "routes/feeds without
   restart") are the backlog rows this design closes. This doc is written to
   answer BL-129 specifically, since the audit named it the one gap that must
   be settled before 1.0.
@@ -130,165 +130,165 @@ ships). The nine tables of the test plugins under `plugins/test_*`
 fixtures, never on an install, and are not counted; the guard of part S3
 names them as fixtures so it still covers every table a migration creates.
 
-**Kinds.** *blog*: every row is one blog's data. *operator*: the install's
-own, never exported. *both*: the blog's rows are its data, the network's
-rows (`tenant_id` `NULL` or the network's own site) are the operator's.
-"Export by" says how a move finds a blog's rows: its own `tenant_id`, a join
+**Kinds.** *site*: every row is one site's data. *operator*: the install's
+own, never exported. *both*: the site's rows are its data, the network's
+rows (`tenant_id` `NULL` or the main site) are the operator's.
+"Export by" says how a move finds a site's rows: its own `tenant_id`, a join
 to a row that has one (`via item`, `via user`, `via role`, `via group`,
 `via stage`), `rebuilt` (derived, built again on the target), `not
 exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
-a blog's own"). "Violation" names the entry under "Violations" below.
+a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 116 tables: 83 blog, 17 both, 16 operator (114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
+**Counts.** 116 tables: 83 site, 17 both, 16 operator (114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
 
 ### Tables
 
-| Table | Kind | Names its blog today by | Export by | Violation | Note |
+| Table | Kind | Names its site today by | Export by | Violation | Note |
 |---|---|---|---|---|---|
 | `access_rule` | operator | none | - | - | install wide blocklist (decision 2) |
 | `account_audit_key` | operator | none | - | - | one secret row for the erasure ledger |
-| `admin_preference` | blog | `user_id` | via user | - | a person's admin screen preferences |
-| `ai_conversation` | blog | `tenant_id` | `tenant_id` | - | part 6 |
-| `ai_proposal` | blog | `conversation_id` | via conversation | - | follows its conversation |
-| `ai_usage_log` | blog | none | via user | V29 | AI spend; budgets read it |
-| `api_tokens` | blog | `user_id` | via user | - | moves with its account |
-| `audit_log` | blog | none (`NETWORK_ONLY_TABLES`) | `tenant_id` | V29 | plugin `trovato_audit_log` |
-| `background_turn` | operator | none | - | - | which blog the last background claim served, per resource (BG66b) |
-| `blog_item_type` | blog | `tenant_id` | `tenant_id` | V7 | no-shadow trigger |
-| `blog_text_format` | blog | `tenant_id` | `tenant_id` | V8 | no-shadow trigger |
-| `book_page` | blog | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_book`; raw SQL open |
+| `admin_preference` | site | `user_id` | via user | - | a person's admin screen preferences |
+| `ai_conversation` | site | `tenant_id` | `tenant_id` | - | part 6 |
+| `ai_proposal` | site | `conversation_id` | via conversation | - | follows its conversation |
+| `ai_usage_log` | site | none | via user | V29 | AI spend; budgets read it |
+| `api_tokens` | site | `user_id` | via user | - | moves with its account |
+| `audit_log` | site | none (`NETWORK_ONLY_TABLES`) | `tenant_id` | V29 | plugin `trovato_audit_log` |
+| `background_turn` | operator | none | - | - | which site the last background claim served, per resource (BG66b) |
+| `site_item_type` | site | `tenant_id` | `tenant_id` | V7 | no-shadow trigger |
+| `site_text_format` | site | `tenant_id` | `tenant_id` | V8 | no-shadow trigger |
+| `book_page` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_book`; raw SQL open |
 | `category` | both | `tenant_id`; network rows shared | `tenant_id` | V11 | `id` is the install wide primary key |
-| `category_tag` | both | `tenant_id`; stages shared | `tenant_id` | V12 | stage tags read by every blog |
-| `category_tag_hierarchy` | blog | `tenant_id` | `tenant_id` | - | part 2 |
-| `comment` | blog | `tenant_id` | `tenant_id` | - | part 2 |
+| `category_tag` | both | `tenant_id`; stages shared | `tenant_id` | V12 | stage tags read by every site |
+| `category_tag_hierarchy` | site | `tenant_id` | `tenant_id` | - | part 2 |
+| `comment` | site | `tenant_id` | `tenant_id` | - | part 2 |
 | `config_revision` | both | `tenant_id` | `tenant_id` | - | settings revisions |
-| `config_stage_association` | blog | `stage_id` | via stage | V12 | no `tenant_id` |
-| `config_translation` | blog | none | `tenant_id` | V18 | plugin `trovato_config_translation` |
+| `config_stage_association` | site | `stage_id` | via stage | V12 | no `tenant_id` |
+| `config_translation` | site | none | `tenant_id` | V18 | plugin `trovato_config_translation` |
 | `data_export_job` | both | `tenant_id` (nullable) | not exported | - | expired before a move; archives under `data-export/` |
-| `doc_ingest_mapping` | blog | none | `tenant_id` | V26 | plugin `trovato_doc_ingest`; keyed by item type |
-| `doc_ingest_status` | blog | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_doc_ingest` |
-| `editing_lock` | blog | `tenant_id` (trigger) | not exported | - | plugin `trovato_content_locking`; transient |
-| `email_verification_tokens` | blog | `user_id` | not exported | - | transient; reissued |
-| `erased_account` | blog | `user_id` of a deleted account | `tenant_id` (to add) | V3 | the account row is gone, so its blog is not known |
-| `external_identity` | blog | `tenant_id` | `tenant_id` | V26 | plugin `trovato_oidc_login`; not declared in `blog_tables` |
-| `file_managed` | both | `tenant_id`; `uri` prefix | `tenant_id` + prefix | V20 | network site files have no prefix |
-| `file_reference` | blog | `tenant_id` | `tenant_id` | - | part 3 |
+| `doc_ingest_mapping` | site | none | `tenant_id` | V26 | plugin `trovato_doc_ingest`; keyed by item type |
+| `doc_ingest_status` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_doc_ingest` |
+| `editing_lock` | site | `tenant_id` (trigger) | not exported | - | plugin `trovato_content_locking`; transient |
+| `email_verification_tokens` | site | `user_id` | not exported | - | transient; reissued |
+| `erased_account` | site | `user_id` of a deleted account | `tenant_id` (to add) | V3 | the account row is gone, so its site is not known |
+| `external_identity` | site | `tenant_id` | `tenant_id` | V26 | plugin `trovato_oidc_login`; not declared in `site_tables` |
+| `file_managed` | both | `tenant_id`; `uri` prefix | `tenant_id` + prefix | V20 | main site files have no prefix |
+| `file_reference` | site | `tenant_id` | `tenant_id` | - | part 3 |
 | `form_state_cache` | operator | none | - | - | transient form state |
 | `gather_query` | both | `tenant_id`; NULL shared | `tenant_id` | V9 | `query_id` install wide key |
 | `geocode_cache` | operator | none | - | - | provider answer cache |
-| `group_membership_role` | blog | group | via group | - | no `tenant_id`; refused to plugins |
-| `group_relationship` | blog | `tenant_id` | `tenant_id` | - | part 7 |
-| `group_stats` | blog | group | via group | - | derived counts |
+| `group_membership_role` | site | group | via group | - | no `tenant_id`; refused to plugins |
+| `group_relationship` | site | `tenant_id` | `tenant_id` | - | part 7 |
+| `group_stats` | site | group | via group | - | derived counts |
 | `group_type` | both | `tenant_id`; NULL network | `tenant_id` | V13 | network types read live |
-| `image_style` | blog | none | `tenant_id` | V26 | plugin `trovato_image_styles` |
-| `import_job` | blog | `tenant_id` | not exported | - | job history; transient |
-| `item` | blog | `tenant_id` | `tenant_id` | - | part 2 |
-| `item_accessibility` | blog | `item_id` | via item | - | derived |
-| `item_counter` | blog | `item_id` | via item | - | view counts |
-| `item_embed_status` | blog | none | via item | V26 | plugin `trovato_semantic` |
-| `item_embed_state` | blog | none | via item | V26 | plugin `trovato_semantic`; replaced `item_embed_status` for the plugin bookkeeping (S3 found it missing) |
-| `item_embeddings` | blog | `tenant_id` | `tenant_id` | - | derived; rebuildable |
-| `item_field_index` | blog | `item_id` | rebuilt | - | derived field index |
-| `item_reference` | blog | `tenant_id` | `tenant_id` | - | written by item saves |
-| `item_revision` | blog | `tenant_id` | `tenant_id` | - | part 2 |
-| `item_translation` | blog | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_content_translation` |
-| `item_type` | operator | none (catalogue) | catalogue hash | V7 | read live by every blog |
-| `item_unique` | blog | `tenant_id` | `tenant_id` | - | unique field claims |
+| `image_style` | site | none | `tenant_id` | V26 | plugin `trovato_image_styles` |
+| `import_job` | site | `tenant_id` | not exported | - | job history; transient |
+| `item` | site | `tenant_id` | `tenant_id` | - | part 2 |
+| `item_accessibility` | site | `item_id` | via item | - | derived |
+| `item_counter` | site | `item_id` | via item | - | view counts |
+| `item_embed_status` | site | none | via item | V26 | plugin `trovato_semantic` |
+| `item_embed_state` | site | none | via item | V26 | plugin `trovato_semantic`; replaced `item_embed_status` for the plugin bookkeeping (S3 found it missing) |
+| `item_embeddings` | site | `tenant_id` | `tenant_id` | - | derived; rebuildable |
+| `item_field_index` | site | `item_id` | rebuilt | - | derived field index |
+| `item_reference` | site | `tenant_id` | `tenant_id` | - | written by item saves |
+| `item_revision` | site | `tenant_id` | `tenant_id` | - | part 2 |
+| `item_translation` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_content_translation` |
+| `item_type` | operator | none (catalogue) | catalogue hash | V7 | read live by every site |
+| `item_unique` | site | `tenant_id` | `tenant_id` | - | unique field claims |
 | `language` | both | none | `tenant_id` | V18 | one language set per install |
-| `lens_config` | blog | none | `tenant_id` | V15 | keyed by type name |
+| `lens_config` | site | none | `tenant_id` | V15 | keyed by type name |
 | `locale_string` | both | none | `tenant_id` | V18 | plugin `trovato_locale` |
 | `mail_outbox` | both | `tenant_id` | not exported | - | drained before a move |
 | `mail_suppression` | operator | none | - | - | deliverability, by address |
-| `menu_link` | blog | `tenant_id` | `tenant_id` | - | part 3 |
+| `menu_link` | site | `tenant_id` | `tenant_id` | - | part 3 |
 | `message_outbox` | both | `tenant_id` | not exported | - | drained before a move |
-| `not_found_log` | blog | `tenant_id` | `tenant_id` | - | B585 |
-| `oauth_client` | blog | none | `tenant_id` | V26 | plugin `trovato_oauth2` |
-| `pagefind_index_status` | blog | none | rebuilt | V16 | plugin `trovato_search` |
-| `password_reset_tokens` | blog | `user_id` | not exported | - | transient |
+| `not_found_log` | site | `tenant_id` | `tenant_id` | - | B585 |
+| `oauth_client` | site | none | `tenant_id` | V26 | plugin `trovato_oauth2` |
+| `pagefind_index_status` | site | none | rebuilt | V16 | plugin `trovato_search` |
+| `password_reset_tokens` | site | `user_id` | not exported | - | transient |
 | `pending_file_erasure` | operator | none | - | - | storage retry queue |
-| `plugin_blog_policy` | operator | none | - | - | catalogue policy |
+| `plugin_site_policy` | operator | none | - | - | catalogue policy |
 | `plugin_migration` | operator | none | - | - | plugin schema versions |
 | `plugin_permission` | operator | none | - | - | declared by plugin code |
 | `plugin_queue` | both | `tenant_id`; NULL network | not exported | - | drained before a move |
 | `plugin_status` | operator | none | - | - | catalogue enablement |
-| `plugin_tenant` | blog | `tenant_id` | `tenant_id` | - | which plugins the blog runs |
-| `recovery_codes` | blog | `user_id` | via user | - | account recovery |
-| `recovery_email_challenges` | blog | `user_id` | not exported | - | transient |
-| `record_event` | blog | none | - | - | reference plugin `trovato_record_ref`, off by default |
-| `record_leak` | blog | none | - | - | reference plugin `trovato_record_ref`, off by default |
-| `record_legacy` | blog | none | - | - | reference plugin `trovato_record_ref`, off by default |
-| `redirect` | blog | `tenant_id` | `tenant_id` | - | plugin `trovato_redirects`; part 3 |
-| `role_permissions` | both | role | via role | V5 | network roles' grants reach blogs |
-| `roles` | both | `tenant_id`; NULL network | `tenant_id` | V5 | the network's implicit roles' network only grants reach blogs |
+| `plugin_tenant` | site | `tenant_id` | `tenant_id` | - | which plugins the site runs |
+| `recovery_codes` | site | `user_id` | via user | - | account recovery |
+| `recovery_email_challenges` | site | `user_id` | not exported | - | transient |
+| `record_event` | site | none | - | - | reference plugin `trovato_record_ref`, off by default |
+| `record_leak` | site | none | - | - | reference plugin `trovato_record_ref`, off by default |
+| `record_legacy` | site | none | - | - | reference plugin `trovato_record_ref`, off by default |
+| `redirect` | site | `tenant_id` | `tenant_id` | - | plugin `trovato_redirects`; part 3 |
+| `role_permissions` | both | role | via role | V5 | network roles' grants reach sites |
+| `roles` | both | `tenant_id`; NULL network | `tenant_id` | V5 | the network's implicit roles' network only grants reach sites |
 | `scheduled_timer` | both | none | `tenant_id` | V27 | unique per (owner, name) |
-| `search_chunk` | blog | none | rebuilt | V16 | static index ledger |
-| `search_daily` | blog | `tenant_id` | `tenant_id` | - | part 6 |
-| `search_field_config` | blog | none | `tenant_id` | V14 | keyed by bundle, FK `item_type(type)` |
-| `search_index_file` | blog | none | rebuilt | V16 | static index ledger |
-| `search_index_queue` | blog | none | rebuilt | V16 | static index queue |
-| `search_index_state` | blog | none | rebuilt | V16 | static index ledger |
-| `search_page` | blog | none | rebuilt | V16 | static index ledger |
-| `search_page_terms` | blog | none | rebuilt | V16 | static index ledger |
-| `search_query_daily` | blog | `tenant_id` | `tenant_id` | - | part 6 |
+| `search_chunk` | site | none | rebuilt | V16 | static index ledger |
+| `search_daily` | site | `tenant_id` | `tenant_id` | - | part 6 |
+| `search_field_config` | site | none | `tenant_id` | V14 | keyed by bundle, FK `item_type(type)` |
+| `search_index_file` | site | none | rebuilt | V16 | static index ledger |
+| `search_index_queue` | site | none | rebuilt | V16 | static index queue |
+| `search_index_state` | site | none | rebuilt | V16 | static index ledger |
+| `search_page` | site | none | rebuilt | V16 | static index ledger |
+| `search_page_terms` | site | none | rebuilt | V16 | static index ledger |
+| `search_query_daily` | site | `tenant_id` | `tenant_id` | - | part 6 |
 | `security_audit_log` | operator | none | - | - | operator log; kept on the source |
 | `site_config` | both | `tenant_id`; falls back to network | `tenant_id` | V19 | network rows hold infrastructure |
-| `stage_config` | blog | stage tag | via stage | V12 | no `tenant_id` |
-| `stage_deletion` | blog | `stage_id` | via stage | V12 | no `tenant_id` |
-| `stage_item_revision` | blog | item, stage | via item | V12 | no `tenant_id` |
-| `stage_publish` | blog | `stage_id` | via stage | V12 | no `tenant_id` |
-| `stage_published_revision` | blog | item, stage | via item | V12 | no `tenant_id` |
-| `stage_retired_copy_translation` | blog | item | via item | V12 | no `tenant_id` |
+| `stage_config` | site | stage tag | via stage | V12 | no `tenant_id` |
+| `stage_deletion` | site | `stage_id` | via stage | V12 | no `tenant_id` |
+| `stage_item_revision` | site | item, stage | via item | V12 | no `tenant_id` |
+| `stage_publish` | site | `stage_id` | via stage | V12 | no `tenant_id` |
+| `stage_published_revision` | site | item, stage | via item | V12 | no `tenant_id` |
+| `stage_retired_copy_translation` | site | item | via item | V12 | no `tenant_id` |
 | `system_log` | operator | none | - | - | operator log; kept on the source |
-| `tenant` | blog | `id` | `id` | - | the blog itself |
-| `tenant_domain` | blog | `tenant_id` | `tenant_id` | - | domains travel; DNS moves |
-| `text_format` | operator | none (catalogue) | catalogue hash | V8 | read live by every blog |
-| `tile` | blog | `tenant_id` | `tenant_id` | V10 | `machine_name` install wide |
-| `tool_invocation` | blog | none | via user | V29 | assistant tool calls |
-| `tool_proposal` | blog | `tenant_id` | `tenant_id` | - | part 6 |
-| `url_alias` | blog | `tenant_id` | `tenant_id` | - | part 3 |
-| `user_mail_preference` | blog | `user_id` | via user | - | opt outs travel |
-| `user_recovery_codes` | blog | `user_id` | via user, rehashed | V31 | HMAC keyed from `ENCRYPTION_KEY` |
+| `tenant` | site | `id` | `id` | - | the site itself |
+| `tenant_domain` | site | `tenant_id` | `tenant_id` | - | domains travel; DNS moves |
+| `text_format` | operator | none (catalogue) | catalogue hash | V8 | read live by every site |
+| `tile` | site | `tenant_id` | `tenant_id` | V10 | `machine_name` install wide |
+| `tool_invocation` | site | none | via user | V29 | assistant tool calls |
+| `tool_proposal` | site | `tenant_id` | `tenant_id` | - | part 6 |
+| `url_alias` | site | `tenant_id` | `tenant_id` | - | part 3 |
+| `user_mail_preference` | site | `user_id` | via user | - | opt outs travel |
+| `user_recovery_codes` | site | `user_id` | via user, rehashed | V31 | HMAC keyed from `ENCRYPTION_KEY` |
 | `user_roles` | operator | none | - | - | network assignments; default tenant accounts only (BG56) |
-| `user_subscriptions` | blog | `user_id` | via user | - | item subscriptions |
-| `user_tenant` | blog | `tenant_id` | `tenant_id` | - | membership of the account's own blog (BG56) |
-| `user_tenant_role` | blog | `tenant_id` | `tenant_id` | - | blog assignments |
-| `user_totp` | blog | `user_id` | via user, resealed | V31 | sealed under `ENCRYPTION_KEY` |
+| `user_subscriptions` | site | `user_id` | via user | - | item subscriptions |
+| `user_tenant` | site | `tenant_id` | `tenant_id` | - | membership of the account's own site (BG56) |
+| `user_tenant_role` | site | `tenant_id` | `tenant_id` | - | site assignments |
+| `user_totp` | site | `user_id` | via user, resealed | V31 | sealed under `ENCRYPTION_KEY` |
 | `users` | both | `tenant_id` (BG56) | `tenant_id` | - | network rows are operators |
-| `vote` | blog | none | via item or comment | V17 | no `tenant_id` |
-| `vote_aggregate` | blog | none | via item or comment | V17 | no `tenant_id` |
-| `vote_kind` | blog | none | `tenant_id` | V17 | install wide definitions |
-| `vote_reaction_count` | blog | none | via item or comment | V17 | no `tenant_id` |
-| `webauthn_credentials` | blog | `user_id` | via user | - | `rp_id` names the host |
-| `webhook` | blog | none | `tenant_id` | V26 | plugin `trovato_webhooks` |
-| `webhook_delivery` | blog | none | `tenant_id` | V26 | plugin `trovato_webhooks` |
+| `vote` | site | none | via item or comment | V17 | no `tenant_id` |
+| `vote_aggregate` | site | none | via item or comment | V17 | no `tenant_id` |
+| `vote_kind` | site | none | `tenant_id` | V17 | install wide definitions |
+| `vote_reaction_count` | site | none | via item or comment | V17 | no `tenant_id` |
+| `webauthn_credentials` | site | `user_id` | via user | - | `rp_id` names the host |
+| `webhook` | site | none | `tenant_id` | V26 | plugin `trovato_webhooks` |
+| `webhook_delivery` | site | none | `tenant_id` | V26 | plugin `trovato_webhooks` |
 
 Network rows that are code shipped (`item_type` and `text_format` rows the
 kernel and plugins seed, the gathers they seed, the `stages` category's
-`live` stage) are the catalogue, read by a blog only by identity and hash;
+`live` stage) are the catalogue, read by a site only by identity and hash;
 network rows an operator wrote are templates, and the network's categories
-and plugin seeded roles are copied into each blog. No blog reads a network
+and plugin seeded roles are copied into each site. No site reads a network
 row an operator can change once parts S4 to S11 land.
 
 ### File areas
 
 | Area | Where | Kind | Today | Violation |
 |---|---|---|---|---|
-| Uploaded files | `UPLOADS_DIR` (local) or `S3_BUCKET`/`S3_PREFIX`; `file/service.rs` `new_storage_uri` | blog | `local://{blog id, simple}/YYYY/MM/{uuid}_{name}` for an upload on a blog; the network site's files have no prefix | V20 |
-| Files an import places | `import/file.rs` `import_file` | blog | `local://{record.path}`: the record chooses the path, no blog prefix enforced (KernelTrap's `kt/...`) | V20, V23 |
-| Files a config import places | `config_storage/direct.rs` `save_file` | blog | path generated under the prefix, but the export does not carry the URI, so a reimport gets new paths | V20 |
-| Image style derivatives | `services/image_style.rs` `derivative_uri` | blog (rebuilt) | `local://styles/<style>/<path>`: the style directory comes before the blog prefix | V21 |
+| Uploaded files | `UPLOADS_DIR` (local) or `S3_BUCKET`/`S3_PREFIX`; `file/service.rs` `new_storage_uri` | site | `local://{site id, simple}/YYYY/MM/{uuid}_{name}` for an upload on a site; the main site's files have no prefix | V20 |
+| Files an import places | `import/file.rs` `import_file` | site | `local://{record.path}`: the record chooses the path, no site prefix enforced (KernelTrap's `kt/...`) | V20, V23 |
+| Files a config import places | `config_storage/direct.rs` `save_file` | site | path generated under the prefix, but the export does not carry the URI, so a reimport gets new paths | V20 |
+| Image style derivatives | `services/image_style.rs` `derivative_uri` | site (rebuilt) | `local://styles/<style>/<path>`: the style directory comes before the site prefix | V21 |
 | Unmanaged files | `routes/file.rs` `serve_uploaded_file`, `config.rs` `serve_unmanaged_files` | operator | a stored path with no `file_managed` row is served on every host when `SERVE_UNMANAGED_FILES` is on | V22 |
-| Base themes | `THEMES_DIR`, `theme/registry.rs` | operator | installed theme code, chosen per blog (`theme/choice.rs` `ThemeMap`) | - |
-| A blog's own look | none | blog | only settings (`theme_settings.*`, compiled to `/_theme/{sha}.css`); no blog owned templates or assets | V24 |
+| Base themes | `THEMES_DIR`, `theme/registry.rs` | operator | installed theme code, chosen per site (`theme/choice.rs` `ThemeMap`) | - |
+| A site's own look | none | site | only settings (`theme_settings.*`, compiled to `/_theme/{sha}.css`); no site owned templates or assets | V24 |
 | Stock templates | `TEMPLATES_DIR`, plugin `templates/`, `theme/engine.rs` `ThemeEngine` | operator | one Tera set for the install | V24 |
 | Static files | `STATIC_DIR`, `routes/static_files.rs` `serve_static` | operator | one tree for the install; plugin files filtered by `active_here` | V24 |
-| Members' data exports | `services/data_export.rs` (`local://data-export/{random}/part-N.zip`) | blog (not exported) | outside the blog's prefix; a move expires the blog's export jobs and their archives first (S28) | - |
+| Members' data exports | `services/data_export.rs` (`local://data-export/{random}/part-N.zip`) | site (not exported) | outside the site's prefix; a move expires the site's export jobs and their archives first (S28) | - |
 | Plugin code | `PLUGINS_DIR` | operator | the catalogue | - |
-| Static search index | `PAGEFIND_OUTPUT_DIR` | blog (rebuilt) | one bundle; off in `host` mode | V16 |
+| Static search index | `PAGEFIND_OUTPUT_DIR` | site (rebuilt) | one bundle; off in `host` mode | V16 |
 | Data directory | `DATA_DIR` | operator | writable scratch | - |
 
 ### Settings
@@ -296,33 +296,33 @@ row an operator can change once parts S4 to S11 land.
 Every value `config.rs` reads (`Config::from_settings`, `RuntimeConfig`,
 `file_storage_from`, `PluginConfig`, `MailConfig`, `MessageConfig`) is
 operator install: they are environment, not rows, and no move carries them.
-Those that change what a blog serves or where its data lives are the ones a
+Those that change what a site serves or where its data lives are the ones a
 move has to plan for:
 
-| Setting | Kind | What it means for a blog | Violation |
+| Setting | Kind | What it means for a site | Violation |
 |---|---|---|---|
 | `SITE_URL` | operator | account mail links, the WebAuthn relying party and the form action origin are built from it on every host | V30 |
 | `WEBAUTHN_RP_ID`, `WEBAUTHN_RELATED_ORIGINS` | operator | passkeys answer for the network's host only | V30 |
-| `TEMPLATES_DIR`, `THEMES_DIR`, `STATIC_DIR` | operator | one set for every blog; a blog's own look cannot live here | V24 |
-| `UPLOADS_DIR`, `FILES_URL`, `FILE_STORAGE`, `S3_*` | operator | where a blog's prefix lives; a move copies the prefix between stores | - |
+| `TEMPLATES_DIR`, `THEMES_DIR`, `STATIC_DIR` | operator | one set for every site; a site's own look cannot live here | V24 |
+| `UPLOADS_DIR`, `FILES_URL`, `FILE_STORAGE`, `S3_*` | operator | where a site's prefix lives; a move copies the prefix between stores | - |
 | `SERVE_UNMANAGED_FILES` | operator | serves unregistered paths on every host | V22 |
 | `ENCRYPTION_KEY` | operator | seals TOTP secrets (`secret_box.rs`, `models/user_totp.rs`); another install cannot open them | V31 |
-| `JWT_SECRET` | operator | signs OAuth tokens; a moved blog's OAuth clients issue new tokens | - |
-| `SMTP_*`, `SLOT_MAIL_TRANSPORT*`, `MESSAGE_SENDER` | operator | transport; the blog's name is the sender name since BG52a | - |
-| `TENANT_RESOLUTION_METHOD`, `NETWORK_HOST`, `BASE_DOMAIN`, `DOMAIN_CHECK_SECRET` | operator | routing; a blog's domains are rows (`tenant_domain`) and move | - |
-| `GATHER_MAX_PAGE_SIZE` | operator | caps every gather's page; a target with a lower cap pages a moved blog's gathers differently, so the export's manifest records it and the import refuses a lower one | - |
+| `JWT_SECRET` | operator | signs OAuth tokens; a moved site's OAuth clients issue new tokens | - |
+| `SMTP_*`, `SLOT_MAIL_TRANSPORT*`, `MESSAGE_SENDER` | operator | transport; the site's name is the sender name since BG52a | - |
+| `TENANT_RESOLUTION_METHOD`, `NETWORK_HOST`, `BASE_DOMAIN`, `DOMAIN_CHECK_SECRET` | operator | routing; a site's domains are rows (`tenant_domain`) and move | - |
+| `GATHER_MAX_PAGE_SIZE` | operator | caps every gather's page; a target with a lower cap pages a moved site's gathers differently, so the export's manifest records it and the import refuses a lower one | - |
 | `CRON_*`, `TIMER_*`, `MAIL_*`, `MESSAGE_*` limits, `CACHE_TTL*`, `PLUGIN_*` limits, rate limits | operator | shared budgets: see "Noisy neighbours" | - |
 
-`site_config` rows are the other settings. The network site's rows are
+`site_config` rows are the other settings. The main site's rows are
 operator install (they include the infrastructure keys that live in the
-database: mail, cron interval, timer settings, search settings). A blog's
+database: mail, cron interval, timer settings, search settings). A site's
 rows are its data. The violation is the fallback: `SiteConfig::get_for_tenant`
-(`models/site_config.rs`) answers the network's row when the blog has none,
+(`models/site_config.rs`) answers the network's row when the site has none,
 and its callers (`host/variables.rs`, `routes/external_login.rs`,
 `services/doc_convert.rs`, `services/mail_worker.rs`) read the network's
 value live; `gather/gather_service.rs` `site_items_per_page` reads
 `items_per_page` with `SiteConfig::get` (the network's row) into one cached
-value for every blog; registration (`RegistrationMode::load`, `user_registration`,
+value for every site; registration (`RegistrationMode::load`, `user_registration`,
 `notify_admin_on_register` in `routes/auth.rs`) and comment settings
 (`comment_default_status`, `comment_trust_threshold`,
 `comment_notify_authors` in `models/comment.rs`) read the network's row only
@@ -330,37 +330,37 @@ value for every blog; registration (`RegistrationMode::load`, `user_registration
 
 ### Caches and registries
 
-| Item | file and symbol | Kind | Per blog today | Violation |
+| Item | file and symbol | Kind | Per site today | Violation |
 |---|---|---|---|---|
-| Content types | `content/type_registry.rs` `ContentTypeRegistry` | both | network types plus each blog's own (`blog_types`, keyed `(blog, name)`) | V7 |
-| Text formats | `content/text_format.rs` `REGISTRY` | both | network formats plus `by_blog` | V8 |
-| Gather definitions | `gather/gather_service.rs` `queries`, `owners` | both | one map keyed by `query_id`; shared (`NULL`) rows served on every blog by `owner_admits` | V9 |
-| Gather distinct values, outbound aliases | `gather/gather_service.rs` | blog | keyed `(blog, key)` | - |
-| Live routes | `routes/live.rs` `RouteSet`, `FeedAudiences` | blog | one router per blog that owns gathers, one shared | V9 |
-| Categories and tags | `gather/category_service.rs` | blog | keyed `(blog, category)`; reads the network's categories through `sql_filter_shared` | V11 |
-| Permission cache | `permissions.rs` `user_cache` | blog | keyed `(blog, user)`; on a blog, the network's implicit roles' network only grants too | V5 |
+| Content types | `content/type_registry.rs` `ContentTypeRegistry` | both | network types plus each site's own (`site_types`, keyed `(site, name)`) | V7 |
+| Text formats | `content/text_format.rs` `REGISTRY` | both | network formats plus `by_site` | V8 |
+| Gather definitions | `gather/gather_service.rs` `queries`, `owners` | both | one map keyed by `query_id`; shared (`NULL`) rows served on every site by `owner_admits` | V9 |
+| Gather distinct values, outbound aliases | `gather/gather_service.rs` | site | keyed `(site, key)` | - |
+| Live routes | `routes/live.rs` `RouteSet`, `FeedAudiences` | site | one router per site that owns gathers, one shared | V9 |
+| Categories and tags | `gather/category_service.rs` | site | keyed `(site, category)`; reads the network's categories through `sql_filter_shared` | V11 |
+| Permission cache | `permissions.rs` `user_cache` | site | keyed `(site, user)`; on a site, the network's implicit roles' network only grants too | V5 |
 | Users | `services/user.rs` cache | both | by account id; each account is one tenant's since BG56 | - |
-| Items | `content/item_service.rs` cache | blog | by item id, checked against the blog | - |
-| URL aliases, redirects, navigation | `middleware/path_alias.rs` `EXACT_ALIASES`, `services/redirect.rs` `RedirectCache`, menu cache | blog | keyed by blog | - |
-| Front page | `routes/front.rs` `FrontPageConfig` | blog | per blog since BG52a | - |
-| Page cache, L2 Redis keys | `cache/page.rs` `entry_key`, `cache/mod.rs` `tenant_stage_key` | blog | keyed by blog | - |
-| Theme choice, theme sheets | `theme/choice.rs` `ThemeMap`, `theme/sheet.rs` | blog | per blog | - |
-| Domain directory | `middleware/tenant.rs` `TenantDirectory` | blog | host to blog; addresses, disabled blogs | - |
-| Plugins per blog | `plugin/blog_plugins.rs` `SNAPSHOT` | blog | per blog policy and switches | - |
-| Tap registry, menu registry, field kinds, gather extensions | `tap/registry.rs` `TapRegistry`, `menu/registry.rs` `MenuRegistry`, `content/field_kinds.rs` `FieldKinds`, `gather/extension.rs` `GatherExtensionRegistry` | operator | built from the catalogue, filtered per blog by `active_here` | - |
-| Declared permissions | `plugin/permission_registry.rs` `PluginPermissionRegistry` | operator | not filtered per blog | V28 |
-| Assistant scopes | `assistant/registry.rs` `AssistantRegistry` | operator | not filtered per blog | V28 |
+| Items | `content/item_service.rs` cache | site | by item id, checked against the site | - |
+| URL aliases, redirects, navigation | `middleware/path_alias.rs` `EXACT_ALIASES`, `services/redirect.rs` `RedirectCache`, menu cache | site | keyed by site | - |
+| Front page | `routes/front.rs` `FrontPageConfig` | site | per site since BG52a | - |
+| Page cache, L2 Redis keys | `cache/page.rs` `entry_key`, `cache/mod.rs` `tenant_stage_key` | site | keyed by site | - |
+| Theme choice, theme sheets | `theme/choice.rs` `ThemeMap`, `theme/sheet.rs` | site | per site | - |
+| Domain directory | `middleware/tenant.rs` `TenantDirectory` | site | host to site; addresses, disabled sites | - |
+| Plugins per site | `plugin/site_plugins.rs` `SNAPSHOT` | site | per site policy and switches | - |
+| Tap registry, menu registry, field kinds, gather extensions | `tap/registry.rs` `TapRegistry`, `menu/registry.rs` `MenuRegistry`, `content/field_kinds.rs` `FieldKinds`, `gather/extension.rs` `GatherExtensionRegistry` | operator | built from the catalogue, filtered per site by `active_here` | - |
+| Declared permissions | `plugin/permission_registry.rs` `PluginPermissionRegistry` | operator | not filtered per site | V28 |
+| Assistant scopes | `assistant/registry.rs` `AssistantRegistry` | operator | not filtered per site | V28 |
 | Page builder components | `content/page_builder_components.rs` `ComponentRegistry` | operator | built from plugins enabled at startup, not filtered | V28 |
-| Plugin tools, admin navigation | `tools/plugin.rs` `PluginTools`, `plugin/admin_nav_registry.rs` `AdminNavRegistry` | operator | not filtered per blog | V28 |
-| Record types | `content/record_type.rs` `RecordTypeRegistry` | operator | not filtered per blog | V28 |
-| API description | `state.rs` `openapi` (built from every menu; rebuilt by `set_plugin_route_skips` with the shared skips), served by `routes/api_v1.rs` `openapi_spec` | operator | one document for every host: it lists routes of plugins a blog does not run | V28 |
-| Page size | `gather/gather_service.rs` `site_page_size` | blog | one cached value, the network's | V19 |
-| Plugin templates | `theme/engine.rs` `ThemeEngine.tera` | operator | every plugin's templates loaded for every blog | V28 |
-| Image styles | `services/image_style.rs` `load_style` | blog | install wide (`image_style` has no `tenant_id`) | V26 |
-| Translations, languages | `services/locale.rs` `LocaleService`, `middleware/language.rs` `LanguageSet` | blog | install wide; `prefix_default` from the network's row | V18 |
+| Plugin tools, admin navigation | `tools/plugin.rs` `PluginTools`, `plugin/admin_nav_registry.rs` `AdminNavRegistry` | operator | not filtered per site | V28 |
+| Record types | `content/record_type.rs` `RecordTypeRegistry` | operator | not filtered per site | V28 |
+| API description | `state.rs` `openapi` (built from every menu; rebuilt by `set_plugin_route_skips` with the shared skips), served by `routes/api_v1.rs` `openapi_spec` | operator | one document for every host: it lists routes of plugins a site does not run | V28 |
+| Page size | `gather/gather_service.rs` `site_page_size` | site | one cached value, the network's | V19 |
+| Plugin templates | `theme/engine.rs` `ThemeEngine.tera` | operator | every plugin's templates loaded for every site | V28 |
+| Image styles | `services/image_style.rs` `load_style` | site | install wide (`image_style` has no `tenant_id`) | V26 |
+| Translations, languages | `services/locale.rs` `LocaleService`, `middleware/language.rs` `LanguageSet` | site | install wide; `prefix_default` from the network's row | V18 |
 | WebAuthn relying party | `state.rs` `webauthn`, `services/webauthn.rs` `build_webauthn_with` | operator | built once from `SITE_URL` | V30 |
 | Form action origin | `content/filter.rs` `SITE_ORIGIN` | operator | a `OnceLock` from `SITE_URL` | V30 |
-| OAuth | `services/oauth.rs` `OAuthService` | blog | one signing secret, clients install wide | V26 |
+| OAuth | `services/oauth.rs` `OAuthService` | site | one signing secret, clients install wide | V26 |
 | Cron and timers | `cron/mod.rs` `CronService`, `timer/mod.rs` `TimerService` | operator | one cycle for the install | V27 |
 
 ### Routers
@@ -368,14 +368,14 @@ value for every blog; registration (`RegistrationMode::load`, `user_registration
 `routes/mod.rs` `kernel_router` and `gated_plugin_routes`, `main.rs`'s app
 assembly, `api_v1::router`, `file::router`, `static_files::router` and the
 other `router()` modules are operator install: the same routes on every
-host, each answering from the request's blog. `routes/live.rs`
+host, each answering from the request's site. `routes/live.rs`
 `build_set`/`build_router` builds the dynamic routes (gathers through
 `routes/gather_routes.rs` `build_gather_route_router`, feeds through
 `routes/feed.rs` `build_feed_router`, plugin routes through
 `routes/plugin_api.rs` `build_plugin_routes`, owned vocabularies through
-`routes/owned_vocabulary.rs` `router`) per audience: one router per blog
-that owns gathers and one for the shared gathers every other blog falls
-back to (V9). After S7 a blog's router holds its own gathers and the
+`routes/owned_vocabulary.rs` `router`) per audience: one router per site
+that owns gathers and one for the shared gathers every other site falls
+back to (V9). After S7 a site's router holds its own gathers and the
 catalogue's, and no operator written gather reaches it.
 
 ### Redis
@@ -384,20 +384,20 @@ Sessions (`session.rs` `create_session_layer`, keyed by session id, and
 `services/session_registry.rs` `user_sessions:{user}`) are one store for the
 install, and since BG56 a session answers only on its account's own tenant
 (V2, closed); they are never exported (a
-moved blog's people sign in again). Rate limit buckets, login lockout, OAuth
+moved site's people sign in again). Rate limit buckets, login lockout, OAuth
 codes, batches, mail webhook tokens, the cron lock and the cache generations
 (`cache:gen`) are operator install and shared (see "Noisy neighbours"). The
-plugin cache (`plugin:{blog}:...`), the group grants cache
-(`group:grants:blog:{blog}:...`) and the page and L2 caches are per blog and
+plugin cache (`plugin:{site}:...`), the group grants cache
+(`group:grants:site:{site}:...`) and the page and L2 caches are per site and
 rebuilt, never exported.
 
 ### Background work
 
-| Item | file and symbol | Carries its blog | Violation |
+| Item | file and symbol | Carries its site | Violation |
 |---|---|---|---|
 | Queued jobs | `plugin_queue`, `host/queue.rs`, worker under `tenant_scope::for_job` | yes (`NULL` network wide) | - |
-| Plugin timers | `scheduled_timer`, `timer/mod.rs` | yes (`tenant_id`, `NULL` network wide); fires under the blog's scope. The name is still unique per `(owner, name)` install wide until the key gains the blog (a later release, expand then contract) | V27 (key only) |
-| `tap_cron` | `cron/mod.rs` `run_tap_cron_per_blog`: in `host` mode once per blog on the blog's scope, each inside its own time budget | yes | - |
+| Plugin timers | `scheduled_timer`, `timer/mod.rs` | yes (`tenant_id`, `NULL` network wide); fires under the site's scope. The name is still unique per `(owner, name)` install wide until the key gains the site (a later release, expand then contract) | V27 (key only) |
+| `tap_cron` | `cron/mod.rs` `run_tap_cron_per_site`: in `host` mode once per site on the site's scope, each inside its own time budget | yes | - |
 | Kernel cron tasks | `cron/mod.rs` `CronService` | per task; one cycle and one lock | - |
 | Mail and message outboxes | `mail_outbox`, `message_outbox`, `services/mail_worker.rs` | yes | - |
 | Search index queue | `search_index_queue` | no (static index off in `host` mode) | V16 |
@@ -413,73 +413,73 @@ within each group by what breaks a move.
 
 - **V1. Accounts are install wide. Closed by BG56** (`8a094275`, migration
   `20261231002300_user_tenant.sql`): every account has a tenant, names and
-  addresses are unique within it, and `import --blog` takes `user` records.
+  addresses are unique within it, and `import --site` takes `user` records.
   What `main` did before: `users` had no `tenant_id`;
   `idx_users_name_unique` and `idx_users_mail_unique` are install wide
   (`20260223000004_username_case_insensitive.sql`,
   `20260223000005_email_case_insensitive.sql`); `models/user.rs`
   `find_by_name` and `find_by_mail` read every account; `import/user.rs`
-  `require_network` refused `user` records for a blog. Part S1 (BG56).
-- **V2. Sessions were not bound to a blog. Closed by BG56:** a session whose
+  `require_network` refused `user` records for a site. Part S1 (BG56).
+- **V2. Sessions were not bound to a site. Closed by BG56:** a session whose
   account belongs to another tenant is signed out on that host. Part S1
-  (BG56). Sessions are still never exported: a moved blog's people sign in
+  (BG56). Sessions are still never exported: a moved site's people sign in
   again.
-- **V3. The erasure ledger cannot name its blog.** Account data keyed by
+- **V3. The erasure ledger cannot name its site.** Account data keyed by
   user (`api_tokens`, `webauthn_credentials`, `user_totp`,
   `user_recovery_codes`, `recovery_codes`, `user_mail_preference`,
   `user_subscriptions`, `admin_preference`) follows its account since BG56
   and is exported through it. `erased_account` cannot be: it holds only the
   deleted account's `user_id` and `erased_at`
   (`20261231001800_erased_account.sql`), and `models/user.rs` deletes the
-  `users` row, so nothing says which blog the erasure was on. It needs the
-  account's tenant recorded when the account is erased, so a moved blog
+  `users` row, so nothing says which site the erasure was on. It needs the
+  account's tenant recorded when the account is erased, so a moved site
   keeps replaying its own erasures on a restored backup. Part S26.
-- **V4. Network assignments applied on every blog. Closed by BG56:**
+- **V4. Network assignments applied on every site. Closed by BG56:**
   `models/role.rs` `Role::get_user_permissions` still reads `user_roles` with
-  no blog filter, and `permissions.rs` still honours `users.is_admin`, but
+  no site filter, and `permissions.rs` still honours `users.is_admin`, but
   since BG56 only default tenant accounts hold either (triggers on
-  `user_roles`), and they do not sign in on a blog's host. Part S1 (BG56);
-  S2 asserts it on a blog host.
-- **V5. The network's implicit roles still grant on blogs.**
-  `Role::blog_anonymous_permissions` and `implicit_grant_holds_on_blog`
+  `user_roles`), and they do not sign in on a site's host. Part S1 (BG56);
+  S2 asserts it on a site host.
+- **V5. The network's implicit roles still grant on sites.**
+  `Role::site_anonymous_permissions` and `implicit_grant_holds_on_site`
   (`models/role.rs`) add the network `anonymous user` and `authenticated
   user` roles' network only grants (`NETWORK_ONLY_PERMISSIONS`, `use ai`) on
-  every blog, read live. Part S2.
+  every site, read live. Part S2.
 - **V6. Network roles seeded by plugins** (`category_admin`,
   `comment_moderator`, `media_admin`, `oauth_admin`, `redirect_admin`) exist
-  only network wide; a blog has no copy to assign. Part S4.
+  only network wide; a site has no copy to assign. Part S4.
 
-**Definitions a blog reads from the network**
+**Definitions a site reads from the network**
 
 - **V7. Item types.** `ContentTypeRegistry::cached_type` and
   `models/item_type.rs` `FIND_VISIBLE_SQL` answer the network's type when the
-  blog has none; the triggers `blog_item_type_no_shadow` and
+  site has none; the triggers `site_item_type_no_shadow` and
   `item_type_no_shadow` (migration `20261231001000_blog_item_type.sql`)
-  refuse a blog type with a network type's name (KernelTrap's `blog` became
+  refuse a site type with a network type's name (KernelTrap's `blog` became
   `kt_blog`); `item_type_known` lets an item use a network type;
-  `config_storage/yaml.rs` `narrow_to_blog` skips a network held definition
-  as "inherited" rather than giving the blog its own. Part S5.
-- **V8. Text formats.** `content/text_format.rs` gives a blog the network's
-  formats plus its own; `blog_text_format_no_shadow` and
+  `config_storage/yaml.rs` `narrow_to_site` skips a network held definition
+  as "inherited" rather than giving the site its own. Part S5.
+- **V8. Text formats.** `content/text_format.rs` gives a site the network's
+  formats plus its own; `site_text_format_no_shadow` and
   `text_format_no_shadow` (`20261231001100_blog_text_format.sql`) refuse the
   name. Part S6.
 - **V9. Shared gathers.** `gather_query.tenant_id` `NULL` is shared;
   `gather/gather_service.rs` `owner_admits` (`is_none_or`) serves it on every
-  blog; the network host edits a shared gather in place, changing every blog
+  site; the main site edits a shared gather in place, changing every site
   at once. Part S7.
-- **V10. Install wide keys on blog rows.** `gather_query.query_id` and
-  `tile.machine_name` are unique across the install, so a moved blog's
-  gather or tile collides with a target blog's of the same name. Part S7.
+- **V10. Install wide keys on site rows.** `gather_query.query_id` and
+  `tile.machine_name` are unique across the install, so a moved site's
+  gather or tile collides with a target site's of the same name. Part S7.
 - **V11. Categories.** `tenant_scope::sql_filter_shared`, called from
   `models/category.rs` (`find`, `list`, `owners`, `list_owned`, `exists`, the
-  tag insert), gives every blog the network's categories (`tags`,
+  tag insert), gives every site the network's categories (`tags`,
   `topics`); `category.id` is the install wide primary key
-  (`20260212000006`), so a blog's tags hang off a network row. Part S8.
+  (`20260212000006`), so a site's tags hang off a network row. Part S8.
 - **V12. Stages.** `tenant_scope::sql_filter_tag` (called from
   `models/category.rs`, `content/owned_vocabulary.rs`,
   `content/field_values.rs`) and `models/stage.rs` (`find_by_id`,
   `find_by_machine_name`, `list_all`) read the `stages` category for every
-  blog; `stage_config`, `stage_deletion`, `stage_publish`,
+  site; `stage_config`, `stage_deletion`, `stage_publish`,
   `stage_item_revision`, `stage_published_revision`,
   `stage_retired_copy_translation` and `config_stage_association` have no
   `tenant_id`. Part S9.
@@ -488,10 +488,10 @@ within each group by what breaks a move.
   BG52c and BG65).
 - **V14. Search field configurations.** `search_field_config` is keyed
   `(bundle, field_name)` with `bundle REFERENCES item_type(type)`, so a
-  blog's own type can have none, and `config import --blog` refuses them
-  (`config_storage/blog.rs` `network_only`). Part S11.
+  site's own type can have none, and `config import --site` refuses them
+  (`config_storage/site.rs` `network_only`). Part S11.
 - **V15. Display lenses.** `lens_config` is keyed `(item_type, lens)` with
-  no blog (`display/store.rs`); two blogs with a type of one name share rows.
+  no site (`display/store.rs`); two sites with a type of one name share rows.
   Part S11.
 - **V16. Static search index.** One Pagefind bundle and one ledger
   (`search_page`, `search_page_terms`, `search_index_*`, `search_chunk`,
@@ -499,9 +499,9 @@ within each group by what breaks a move.
   (BG70).
 - **V17. Votes.** `vote_kind` is install wide (`votes/kinds.rs`); `vote`,
   `vote_aggregate` and `vote_reaction_count` have no `tenant_id`, and a vote's
-  target is an item or a comment (`target_type`), so a move finds a blog's
+  target is an item or a comment (`target_type`), so a move finds a site's
   votes through either (as `services/data_export.rs` does) until they name
-  their blog. Part S13.
+  their site. Part S13.
 - **V18. Languages and translations.** `language`, `locale_string`
   (`trovato_locale`) and `config_translation` (`trovato_config_translation`)
   are install wide; `middleware/language.rs` `LanguageSet` is one set and
@@ -513,51 +513,51 @@ within each group by what breaks a move.
 
 **Files and look**
 
-- **V20. A blog's files need not live under its prefix.** `import/file.rs`
+- **V20. A site's files need not live under its prefix.** `import/file.rs`
   `import_file` stores `local://{record.path}`; `config_storage/direct.rs`
   `save_file` loses the stored URI on export. Part S16.
 - **V21. Derivatives outside the prefix.** `services/image_style.rs`
   `derivative_uri` writes `styles/<style>/<path>`. Part S16.
 - **V22. Unmanaged files answer on every host.** `routes/file.rs`
   `serve_uploaded_file` serves a path with no `file_managed` row on any host
-  when `SERVE_UNMANAGED_FILES` is on, so a file placed for one blog answers
-  on every blog until registered. Part S16.
-- **V23. Existing files outside their blog's prefix** (KernelTrap's `kt/...`
+  when `SERVE_UNMANAGED_FILES` is on, so a file placed for one site answers
+  on every site until registered. Part S16.
+- **V23. Existing files outside their site's prefix** (KernelTrap's `kt/...`
   and every file a hosted move imported by path). Part S17.
-- **V24. A blog cannot carry its own look.** Templates and assets come only
+- **V24. A site cannot carry its own look.** Templates and assets come only
   from `TEMPLATES_DIR`, `THEMES_DIR`, `STATIC_DIR` and plugins
   (`theme/engine.rs`, `theme/registry.rs`, `routes/static_files.rs`); the
   planned child themes (BG30d, BG31c, BG32c, BG33c, BG34c, BG35c, TV3c) would
-  have to be installed on any install a blog moves to. Parts S18 and S19.
+  have to be installed on any install a site moves to. Parts S18 and S19.
 
 **Plugins, logs and links**
 
 - **V25. Raw plugin SQL** over the trigger stamped tables (`book_page`,
   `item_translation`, `editing_lock`, `doc_ingest_status`) is not scoped,
   and `host/db.rs` `scoping_for` leaves an undeclared plugin table
-  `Scoping::Open` on a blog host. Part S20 (BG54b).
-- **V26. Plugin tables holding blog data without a blog:** `oauth_client`,
+  `Scoping::Open` on a site host. Part S20 (BG54b).
+- **V26. Plugin tables holding site data without a site:** `oauth_client`,
   `webhook`, `webhook_delivery`, `image_style`, `doc_ingest_mapping`,
   `item_embed_status`, `item_embed_state`, and `external_identity` (has `tenant_id`, not
-  declared in `blog_tables`). Part S21.
+  declared in `site_tables`). Part S21.
 - **V27. Plugin timers and `tap_cron` are network wide.**
   `scheduled_timer` (`20261211000001_create_scheduled_timer.sql`) is unique
-  per `(owner, name)` with no blog; `cron/mod.rs` dispatches `tap_cron` once
+  per `(owner, name)` with no site; `cron/mod.rs` dispatches `tap_cron` once
   with a background context. Part S22 (BG66b) closed it: a timer carries its
-  blog and `tap_cron` runs per blog; only the install wide `(owner, name)` key
+  site and `tap_cron` runs per site; only the install wide `(owner, name)` key
   stays until a later release.
-- **V28. Startup registries are not per blog** (see "Caches and
+- **V28. Startup registries are not per site** (see "Caches and
   registries": declared permissions, assistant scopes, page builder
   components, plugin tools, admin navigation, record types, plugin
   templates, and the API description `routes/api_v1.rs` serves). Part S25
   (BG50's list).
-- **V29. Logs without a blog.** `audit_log` (`trovato_audit_log`, kept off
-  blog hosts by `tenant_scope::NETWORK_ONLY_TABLES`), `ai_usage_log` and
-  `tool_invocation` have no `tenant_id`, so a blog's audit trail and AI spend
+- **V29. Logs without a site.** `audit_log` (`trovato_audit_log`, kept off
+  site hosts by `tenant_scope::NETWORK_ONLY_TABLES`), `ai_usage_log` and
+  `tool_invocation` have no `tenant_id`, so a site's audit trail and AI spend
   cannot move with it. `system_log` and `security_audit_log` stay operator
   logs. Part S26.
 - **V30. Links and origins from `SITE_URL`.** Account mail links
-  (`routes/password_reset.rs`, `routes/auth.rs`) name the blog's own address
+  (`routes/password_reset.rs`, `routes/auth.rs`) name the site's own address
   since BG56 (`AppState::base_url`). Still open: the WebAuthn relying party
   (`services/webauthn.rs` `build_webauthn_with`) and the form action origin
   (`content/filter.rs` `SITE_ORIGIN`, `site_relative_action`). Part S27
@@ -573,23 +573,23 @@ within each group by what breaks a move.
   hash cannot be recomputed without the code. Part S27 keys each account's
   recovery code hashes with a random per account key, stored sealed, so the
   key moves like the TOTP secret; part S29 reseals both on export.
-- **V32. No way to move a blog.** `trovato blog` (`BlogAction` in
+- **V32. No way to move a site.** `trovato site` (`SiteAction` in
   `main.rs`) has `create`, `member`, `role`, `domain`, `disable`, `enable`
   and `plugin`; no read only window, export, import or delete.
-  `trovato config export --blog` leaves out roles, stages, lenses, search
+  `trovato config export --site` leaves out roles, stages, lenses, search
   configurations, vote kinds, accounts, comments, groups and logs, and
-  remaps nothing; it is a site's configuration, not a blog. Parts S28 to S30.
+  remaps nothing; it is a site's configuration, not the whole site. Parts S28 to S30.
 
-## Catalogue definitions, templates and a blog's own
+## Catalogue definitions, templates and a site's own
 
 Decision 3 of BG57 makes the network's item types, gathers, text formats,
 categories (the vocabularies, with `stages`), group types, roles and search field
-configurations templates, copied into a blog and owned by it, never read
+configurations templates, copied into a site and owned by it, never read
 live. BG57 measured what that costs before choosing how.
 
 **Today's network defaults.** A fresh install at `62ea92f3` (`trovato
 install`, the in tree plugins built with `ci-build-plugins.sh`, 16 enabled)
-and the Studio hosted network (10 blogs, kernel `a050b15`, counted read
+and the Studio hosted network (10 sites, kernel `a050b15`, counted read
 only) hold the same network definitions: 4 item types (`page` from the
 kernel, `blog`, `landing_page`, `media` from plugins), 4 text formats (all
 the kernel's), 17 shared gathers (8 `core.*` from the kernel, 9 seeded by
@@ -597,41 +597,41 @@ plugins: `blog_listing`, `scheduled_items`, `media_browser` and six admin
 lists), 3 categories (`tags`, `topics`, `stages`) with 1 stage tag
 (`live`) and its `stage_config` row, 7 network roles of which 5 are not the
 implicit ones (16 grants among those 5), 1 display lens, and no group type,
-search field configuration or vote kind. Copied whole into a blog that is
+search field configuration or vote kind. Copied whole into a site that is
 52 rows.
 
 **Rows and storage, measured.** In a scratch PostgreSQL 16 database, those
-52 rows were copied per blog into tables of the same shape keyed by
+52 rows were copied per site into tables of the same shape keyed by
 `(tenant_id, key)` (scratch only; nothing in the repository):
 
-| Blogs | Rows | Table and index size | of which gathers |
+| Sites | Rows | Table and index size | of which gathers |
 |---|---|---|---|
 | 1,000 | 52,000 | 21.5 MiB (22,536,192 bytes) | 13.4 MiB |
 | 10,000 | 520,000 | 211 MiB (221,429,760 bytes) | 134 MiB |
 
-That is about 22 KB a blog on disk, which is acceptable: one KernelTrap
-sized blog's items alone are thousands of rows.
+That is about 22 KB a site on disk, which is acceptable: one KernelTrap
+sized site's items alone are thousands of rows.
 
 **Memory, measured.** Storage is not where it hurts. Every server loads every
-gather definition (`GatherService::queries`) and every blog's item types
-(`ContentTypeRegistry`) at start. The same scratch install with 10,000 blogs
+gather definition (`GatherService::queries`) and every site's item types
+(`ContentTypeRegistry`) at start. The same scratch install with 10,000 sites
 (`tenant` and `tenant_domain` rows, the implicit roles their trigger seeds),
 `host` mode, a debug build, measured as the resident size after the server
-first answered and 200 blogs' front pages were served:
+first answered and 200 sites' front pages were served:
 
-| Copies in `gather_query` and `blog_item_type` | Resident size | First answer after start |
+| Copies in `gather_query` and `site_item_type` | Resident size | First answer after start |
 |---|---|---|
 | none (today) | 236 to 239 MiB | 1.7 s |
-| for 1,000 blogs (17,000 gathers, 4,000 types) | 341 MiB | 3.5 s |
-| for 10,000 blogs, gathers only (170,000) | 1,093 MiB | 9.2 s |
-| for 10,000 blogs, gathers and types (40,000) | 1,155 MiB | not timed |
+| for 1,000 sites (17,000 gathers, 4,000 types) | 341 MiB | 3.5 s |
+| for 10,000 sites, gathers only (170,000) | 1,093 MiB | 9.2 s |
+| for 10,000 sites, gathers and types (40,000) | 1,155 MiB | not timed |
 
-About 88 KiB a blog for the gathers and 6.4 KiB for the types, on every
-server, before any blog's router holds them (the copies sat at paths the
+About 88 KiB a site for the gathers and 6.4 KiB for the types, on every
+server, before any site's router holds them (the copies sat at paths the
 shared gathers serve, so `routes::live` refused to route them and logged
 it: the figure is the definitions alone). Copying the code shipped
-definitions into every blog would cost about 0.9 GiB per server at 10,000
-blogs and multiply start time by five. That is not acceptable.
+definitions into every site would cost about 0.9 GiB per server at 10,000
+sites and multiply start time by five. That is not acceptable.
 
 **The decision: three kinds of definition.**
 
@@ -640,118 +640,118 @@ blogs and multiply start time by five. That is not acceptable.
    `LIVE_STAGE_ID`) and each plugin's (the types and gathers its migrations
    or taps seed). They are operator install, like the code
    itself. Each is identified by its owner (kernel or plugin), its id and the
-   SHA-256 of its canonical JSON, recorded when the code seeds it. A blog
+   SHA-256 of its canonical JSON, recorded when the code seeds it. A site
    reads them live, by that identity, because the same kernel and plugin
    versions ship the same bytes on every install: the move's version rule
-   (see "Moving a blog") already requires the target to run them. They are
-   immutable on an install: an edit on the network host writes the network
-   site's own copy (its blog row on the default tenant), never the catalogue
-   row, so no operator edit reaches a blog.
-2. **A blog's own definitions** are rows with the blog's `tenant_id`, keyed
-   `(tenant_id, id)`. A blog may own a definition with a catalogue
+   (see "Moving a site") already requires the target to run them. They are
+   immutable on an install: an edit on the main site writes the main
+   site's own copy (its own row on the default tenant), never the catalogue
+   row, so no operator edit reaches a site.
+2. **A site's own definitions** are rows with the site's `tenant_id`, keyed
+   `(tenant_id, id)`. A site may own a definition with a catalogue
    definition's id, and its own wins on its host (copy on write: the first
-   edit of a catalogue definition on a blog stores the blog's copy). The
+   edit of a catalogue definition on a site stores the site's copy). The
    no-shadow triggers go.
 3. **Templates** are definitions an operator wrote on the network (not
-   shipped by code). They are copied into a blog when it is created, or on
-   `trovato blog adopt-template <blog> <kind> <id>`, and the copy records
-   the template's kind, id and hash it came from. No blog reads a template
+   shipped by code). They are copied into a site when it is created, or on
+   `trovato site adopt-template <site> <kind> <id>`, and the copy records
+   the template's kind, id and hash it came from. No site reads a template
    live. Today's defaults hold no template. The categories `tags`, `topics`
    and `stages` (the `live` stage itself stays the kernel's) and the five
-   plugin seeded network roles are cheap and blogs edit them (add tags and
-   stages, change grants), so they are copied into every blog at creation as
+   plugin seeded network roles are cheap and sites edit them (add tags and
+   stages, change grants), so they are copied into every site at creation as
    its own rows rather than read from the catalogue: 3 categories and 5 roles
    with 16 grants, none of them loaded at start.
 
-So a new blog costs 24 copied rows (about 5 KB, no memory at start). The
-copies land with the parts that make each key per blog, never before: the
-five roles with S4 (a blog role's storage name already carries its blog),
+So a new site costs 24 copied rows (about 5 KB, no memory at start). The
+copies land with the parts that make each key per site, never before: the
+five roles with S4 (a site role's storage name already carries its site),
 the three categories with S8 (until then `category.id` is the install wide
-key), and the network host's copy of an edited catalogue definition with the
+key), and the main site's copy of an edited catalogue definition with the
 part for its kind (S5 item types, S6 formats, S7 gathers), which drops that
 kind's no-shadow rule. A
-blog's export records which catalogue definitions its content uses with
+site's export records which catalogue definitions its content uses with
 their hashes, and an import refuses when the target's catalogue holds a
-different hash. A blog never reads anything the operator can change from a
+different hash. A site never reads anything the operator can change from a
 screen. The rejected alternatives: copying every definition (the memory
-above); loading a blog's definitions on demand (a statement on a cold
+above); loading a site's definitions on demand (a statement on a cold
 request, and every server still converges on holding them all); an
 immutable template table referenced by hash for operator written templates
 too (adds a table and a garbage collector for what today is zero rows).
 
-## Files per blog
+## Files per site
 
-Every blog's files live under one prefix in the file store, the blog's id in
-its simple form (`local://{blog}/...`, `{S3_PREFIX}/{blog}/...`), so a move
+Every site's files live under one prefix in the file store, the site's id in
+its simple form (`local://{site}/...`, `{S3_PREFIX}/{site}/...`), so a move
 copies one prefix. Part 3 already stores uploads there; S16 makes it true of
 every path that writes a file:
 
 - An import `file` record's path is stored under the prefix
-  (`{blog}/{record.path}`), and the record's own path is kept as the file's
+  (`{site}/{record.path}`), and the record's own path is kept as the file's
   public path (below), so the URLs the imported content names keep working.
 - Image style derivatives go under the original's prefix:
-  `{blog}/styles/<style>/<rest>`, and so are removed with it.
-- `trovato config export --blog` carries each file's stored URI and public
+  `{site}/styles/<style>/<rest>`, and so are removed with it.
+- `trovato config export --site` carries each file's stored URI and public
   path; import keeps them.
 - `SERVE_UNMANAGED_FILES` answers only on `NETWORK_HOST` in `host` mode (and
-  on a single site as today). A blog host serves only files with a
+  on a single site as today). A site host serves only files with a
   `file_managed` row of its own.
 
 **Public path apart from storage key.** `file_managed` gains a nullable
 `public_path`: the URL path the file is served at when it differs from its
 storage key. Serving (`routes/file.rs`) looks a request up by public path
-within the request's blog, then by storage key, so two blogs may each serve
-`/files/kt/logo.png` and the bytes stay under each blog's prefix. `NULL`
+within the request's site, then by storage key, so two sites may each serve
+`/files/kt/logo.png` and the bytes stay under each site's prefix. `NULL`
 keeps today's behaviour, so a single site changes nothing.
 
-**Migrating existing files (S17).** `trovato files relocate --blog <blog>
-[--dry-run]` finds the blog's `file_managed` rows whose URI is not under its
-prefix, copies each object to `{blog}/{old key}`, checks the copy's SHA-256,
+**Migrating existing files (S17).** `trovato files relocate --site <site>
+[--dry-run]` finds the site's `file_managed` rows whose URI is not under its
+prefix, copies each object to `{site}/{old key}`, checks the copy's SHA-256,
 then in one transaction per batch sets `uri` to the new key and
 `public_path` to the old URL path, and deletes the old object only after
 the commit (through the existing `pending_file_erasure` retry queue, so a
 storage failure retries rather than losing bytes). Derivatives are not
-copied; they are rebuilt. Rerunning finds nothing to do. The network site's
-own files stay where they are: the network site is the operator's and does
+copied; they are rebuilt. Rerunning finds nothing to do. The main site's
+own files stay where they are: the main site is the operator's and does
 not move. On the Studio hosted install this covers KernelTrap, jibnotes,
-rudere, the groups blog, umami, AgriturismoPuro, travel and trovato-rs,
+rudere, the groups site, umami, AgriturismoPuro, travel and trovato-rs,
 whose moves imported files by path.
 
-## A blog's own look
+## A site's own look
 
-A blog's look is a child theme of an installed base theme: its settings
+A site's look is a child theme of an installed base theme: its settings
 (today), plus templates that override the base theme's and assets
-(stylesheets, images, fonts). **Decision: the child theme is the blog's
+(stylesheets, images, fonts). **Decision: the child theme is the site's
 data.** Its manifest (`theme.toml`: name, base theme and the base theme's
-version) is a row, `blog_theme`, keyed by blog; its templates and assets are
-files under the blog's prefix (`{blog}/theme/templates/...`,
-`{blog}/theme/static/...`), stored and checked like any upload: MIME
-allowlist, size ceiling, SHA-256 recorded. It moves with the blog's files
+version) is a row, `site_theme`, keyed by site; its templates and assets are
+files under the site's prefix (`{site}/theme/templates/...`,
+`{site}/theme/static/...`), stored and checked like any upload: MIME
+allowlist, size ceiling, SHA-256 recorded. It moves with the site's files
 and rows and needs nothing on the target but the base theme, which is
 operator install and named with its version in the export's manifest
 (import refuses when the target lacks it or has another version).
 
 - **Who writes it.** Until 1.0 only the operator loads a child theme:
-  `trovato blog theme load <blog> <dir>` and `trovato blog theme export`.
-  A blog's owner keeps theme settings only. Opening template upload to owners
+  `trovato site theme load <site> <dir>` and `trovato site theme export`.
+  A site's owner keeps theme settings only. Opening template upload to owners
   is a later decision (below).
 - **What a template may do.** Checked when loaded: only names the base
   theme has (an override, never a new route or page); `extends`, `include`
-  and `import` resolve only within the blog's own set and its base theme;
+  and `import` resolve only within the site's own set and its base theme;
   every `| safe` carries a `{# SAFE: reason #}` comment, as the repository's
   own templates must; Tera's parse must succeed. A template that fails any
   check refuses the whole load.
-- **Rendering.** A blog with a child theme renders with a Tera instance of
+- **Rendering.** A site with a child theme renders with a Tera instance of
   its own, built on first use from the base theme's templates plus the
-  blog's overrides, cached keyed by blog and the set's content hash in one
+  site's overrides, cached keyed by site and the set's content hash in one
   process wide cache bounded by entries and by an estimate of their bytes
   (a setting), least recently used first out, so a server's memory for
-  child themes stays bounded however many themed blogs it serves; an
-  evicted blog's theme is built again on its next request. S19 measures one
-  instance's size and the rebuild time at 1,000 themed blogs. The blog's templates are never added to the shared
-  `ThemeEngine`, so no template of one blog can be reached, included or
+  child themes stays bounded however many themed sites it serves; an
+  evicted site's theme is built again on its next request. S19 measures one
+  instance's size and the rebuild time at 1,000 themed sites. The site's templates are never added to the shared
+  `ThemeEngine`, so no template of one site can be reached, included or
   extended from another. Assets are served at `/_theme/{hash}/{path}` on the
-  blog's own host only, with the immutable cache headers the stylesheet
+  site's own host only, with the immutable cache headers the stylesheet
   already uses.
 
 **Trust trade off.** Storing templates as data is what lets the look move
@@ -759,84 +759,85 @@ with nothing else: the alternative (a theme package installed on the
 install, recorded in the export, import refused when the target lacks it)
 keeps every child theme operator code, vetted by the operator, but makes a
 move depend on installing that package on the target first, which is the
-"something else" the rule forbids, and it puts one blog's theme on disk
-beside every other blog's. The cost of data is that a template is close to
-code: it prints whatever its render context holds (only the blog's own
+"something else" the rule forbids, and it puts one site's theme on disk
+beside every other site's. The cost of data is that a template is close to
+code: it prints whatever its render context holds (only the site's own
 request), it can loop (render time), and `| safe` can put script on the
-blog's own pages (the content security policy limits what runs). With the
+site's own pages (the content security policy limits what runs). With the
 operator as the only writer that is the trust the install already gives its
-base themes. Letting a blog's owner upload templates needs a render time
-budget per blog and the `| safe` check enforced, and is not part of this
+base themes. Letting a site's owner upload templates needs a render time
+budget per site and the `| safe` check enforced, and is not part of this
 plan.
 
-## Moving a blog
+## Moving a site
 
 The move is the operator's, run from the CLI on both installs. The commands
 (BG58 named the same; these are the design's):
 
-1. `trovato blog freeze <blog>` on the source starts the read only window,
-   in two steps. First it closes the blog to new work: every request is
+1. `trovato site freeze <site>` on the source starts the read only window,
+   in two steps. First it closes the site to new work: every request is
    served from what is stored, every write (a form post, an API write, a sign
    in that would write, a plugin write) answers `503` with `Retry-After` and
    a plain message, and nothing new is queued, mailed or scheduled for the
-   blog. Then it drains: the blog's jobs already queued or running, its timers
+   site. Then it drains: the site's jobs already queued or running, its timers
    already due and its outboxes run to the end (a job that fails is dead
    lettered as usual and listed), its members' data export jobs are expired
-   with their archives, and only then are the blog's workers, timers and
-   `tap_cron` paused and the blog marked frozen. The command waits for the
-   drain and reports what ran and what was dead lettered. `trovato blog thaw
-   <blog>` ends the window.
-2. `trovato blog export <blog> --out <dir>` refuses unless the blog is
+   with their archives, and only then are the site's workers, timers and
+   `tap_cron` paused and the site marked frozen. The command waits for the
+   drain and reports what ran and what was dead lettered. `trovato site thaw
+   <site>` ends the window.
+2. `trovato site export <site> --out <dir>` refuses unless the site is
    frozen (which means drained: its queues and outboxes are empty). It
    writes `manifest.json`
    (format version, kernel version, newest kernel migration applied, each
-   plugin the blog runs with its version and newest migration, the catalogue
-   definitions the blog uses with their hashes, the base theme and its
+   plugin the site runs with its version and newest migration, the catalogue
+   definitions the site uses with their hashes, the base theme and its
    version, `GATHER_MAX_PAGE_SIZE`, the effective plugin set (every plugin
-   that runs on the blog, by policy and the blog's rows), the blog's id,
+   that runs on the site, by policy and the site's rows), the site's id,
    machine name and domains, per table row counts and
-   SHA-256, per file SHA-256), one JSON Lines file per blog data table of
+   SHA-256, per file SHA-256), one JSON Lines file per site data table of
    the Inventory in its order, each in primary key order (two exports of an
-   unchanged blog differ only in the timestamp and in the resealed secrets,
+   unchanged site differ only in the timestamp and in the resealed secrets,
    whose envelopes are drawn fresh each time and are left out of the
    comparison: the manifest checksums the plaintext's SHA-256 for them, not
-   the envelope), the blog's files under its
-   prefix, and its plugins' rows from every table they declare per blog.
+   the envelope), the site's files under its
+   prefix, and its plugins' rows from every table they declare per site.
    Rows the Inventory marks "not exported" and every operator row are left
    out; so are sessions. A sealed secret (V31) is opened and sealed again
    under a transfer key the operator passes (`--transfer-key-file`), never
-   written in the clear; so is each account's recovery code key (S27). While any table the Inventory lists as blog data
-   cannot yet be read for one blog (a part below not landed), the export
-   refuses and names it, rather than move part of a blog.
+   written in the clear; so is each account's recovery code key (S27). While any table the Inventory lists as site data
+   cannot yet be read for one site (a part below not landed), the export
+   refuses and names it, rather than move part of a site.
 3. Copy the directory to the target (an object store copy of one prefix on
-   AWS: `aws s3 sync` of `{S3_PREFIX}/{blog}`).
-4. `trovato blog import <dir> [--transfer-key-file]` on the target checks the
+   AWS: `aws s3 sync` of `{S3_PREFIX}/{site}`).
+4. `trovato site import <dir> [--transfer-key-file]` on the target checks the
    manifest first: the same kernel version and newest migration, every plugin
-   the blog runs present at the same version, the same effective plugin set
-   (each plugin's policy on the target, with the blog's `plugin_tenant` rows,
+   the site runs present at the same version, the same effective plugin set
+   (each plugin's policy on the target, with the site's `plugin_tenant` rows,
    must run exactly the plugins the manifest lists: a plugin `required` on
-   the target that the blog did not run, or one `network_only` there that it
+   the target that the site did not run, or one `network_only` there that it
    did, refuses), every catalogue hash and the base theme present, a
    `GATHER_MAX_PAGE_SIZE` no lower, every checksum matching, and no
    collision: each row is checked against every unique key of its table on
    the target, `tenant_id` included where the key has it, so a row collides
-   only where it would be refused (the blog's own `tags` category does not
-   collide with another blog's; its id, an item's id or an account's does).
+   only where it would be refused (the site's own `tags` category does not
+   collide with another site's; its id, an item's id or an account's does).
    All collisions are listed. The child theme is put through the same checks
-   `trovato blog theme load` makes, and the import is operator run, which is
-   the theme loader's trust. The target's file prefix for the blog must hold
+   `trovato site theme load` makes, and the import is operator run, which is
+   the theme loader's trust. The target's file prefix for the site must hold
    no object: the import refuses otherwise, stores each file with an
    exclusive create, and on failure removes only the objects it created.
-   Then it writes every row in one transaction, creates the blog disabled,
+   Then it writes every row in one transaction, creates the site disabled,
    checks counts and checksums against the manifest, and leaves it disabled.
    A failure leaves the target as it was.
-5. `trovato blog enable <blog>` on the target; point the domains' DNS (or
-   the ingress) at the target; the custom domains' certificates are issued
+5. `trovato site enable <site>` on the target; point the domains' DNS (or
+   the ingress) at the target (at fleet scale the router's map instead, with
+   no DNS change: [fleet.md](fleet.md), decision 2); the custom domains' certificates are issued
    there on demand as for any new domain.
-6. `trovato blog moved <blog>` on the source: every request on its domains
+6. `trovato site moved <site>` on the source: every request on its domains
    answers `503` "this site is moving" until DNS has turned over.
-7. After a grace period, `trovato blog delete <blog>` on the source removes
-   every blog data row of the Inventory and the blog's file prefix.
+7. After a grace period, `trovato site delete <site>` on the source removes
+   every site data row of the Inventory and the site's file prefix.
 
 **Version rule.** Export and import run the same kernel version, the same
 newest migration and the same plugin versions; otherwise the import refuses
@@ -845,72 +846,72 @@ and names both. To move between versions, upgrade the source install first
 importer that migrates an older export forward is not planned: it would have
 to replay data migrations on rows outside a database.
 
-**Not the same as config import.** `trovato config import --blog` (BG43a,
-and BG43b's two copies) starts a blog from a site's configuration: copy
-semantics, a site's definitions written into a blog, ids remapped when two
-blogs load one directory. It stays, for new blogs and site moves onto the
+**Not the same as config import.** `trovato config import --site` (BG43a,
+and BG43b's two copies) starts a hosted site from a single site's configuration: copy
+semantics, a single site's definitions written into a hosted site, ids remapped when two
+sites load one directory. It stays, for new sites and single site moves onto the
 network. A move keeps every id and refuses a collision; it never remaps.
 
 ## Background fairness
 
-The rule: in `host` mode nothing one blog puts into background work (queued
+The rule: in `host` mode nothing one site puts into background work (queued
 jobs, timers, mail, text messages, imports, its plugins' `tap_cron` time) may
-delay another blog's background work beyond a stated bound. A resource either
-takes turns across blogs or needs none; each is below.
+delay another site's background work beyond a stated bound. A resource either
+takes turns across sites or needs none; each is below.
 
 **How a claim takes turns.** `crates/kernel/src/background_fair.rs`
-(`fair_claim!`). A claim visits the blogs that have ready rows in rotation and
-takes at most the per blog cap of each blog's rows, then a second claim fills
-what the visited blogs could not, so one blog with work uses every slot. Where
+(`fair_claim!`). A claim visits the sites that have ready rows in rotation and
+takes at most the per site cap of each site's rows, then a second claim fills
+what the visited sites could not, so one site with work uses every slot. Where
 the rotation stands is one row per resource in `background_turn`
 (`queue:{plugin}:{queue}`, `timers`, `mail`, `message`), read and advanced in
 the claim's own statement, so every server sees it and a claim costs no extra
-statement. Blogs are found by a loose index scan, one probe per blog, never a
-read of a blog's backlog (EXPLAIN in the pull request). Within a blog the order
+statement. Sites are found by a loose index scan, one probe per site, never a
+read of a site's backlog (EXPLAIN in the pull request). Within a site the order
 is today's. `MATERIALIZED` and `LIMIT $4` keep the B371 guard: a claim of N takes
 at most N rows. A single site (`default` and `header` mode) never calls any of it
 and runs the claims it always ran.
 
-**The bound.** With every blog's ready rows served in rotation, a blog with a
-ready row waits at most as many claims as there are blogs with ready rows
-(divided by the blogs one claim visits: `ceil(limit / cap)`), whatever any other
-blog has queued.
+**The bound.** With every site's ready rows served in rotation, a site with a
+ready row waits at most as many claims as there are sites with ready rows
+(divided by the sites one claim visits: `ceil(limit / cap)`), whatever any other
+site has queued.
 
 | Resource | Claim | Turn taking |
 |---|---|---|
-| Plugin queue | `QUEUE_CLAIM_FAIR_SQL` | blogs in rotation, cap per blog per claim (default 2 of the queue's 4) |
-| Plugin timers | `CLAIM_FAIR_SQL` (`timer/mod.rs`) | the same; a timer carries the blog that set it and fires under its scope |
-| Mail | `MAIL_CLAIM_FAIR_SQL` | the same, per lane and priority inside a blog |
+| Plugin queue | `QUEUE_CLAIM_FAIR_SQL` | sites in rotation, cap per site per claim (default 2 of the queue's 4) |
+| Plugin timers | `CLAIM_FAIR_SQL` (`timer/mod.rs`) | the same; a timer carries the site that set it and fires under its scope |
+| Mail | `MAIL_CLAIM_FAIR_SQL` | the same, per lane and priority inside a site |
 | Text messages | `MESSAGE_CLAIM_FAIR_SQL` | the same |
-| Imports | `import::job::claim` | the next blog after the one served last, in blog order, then its oldest job; one import runs per blog already; a single site and the network host keep oldest first |
-| `tap_cron` | `cron/tap_turns.rs` | each blog on its own scope inside `BLOG_BUDGET` (30 s); the tick starts no blog after `TICK_BUDGET` (120 s); the blogs skipped, then those cut off, go first on the next tick (kept in Redis, `cron:tap_cron_resume`); `tap_cron:TIMEOUT` (150 s) stays as the last guard |
+| Imports | `import::job::claim` | the next site after the one served last, in site order, then its oldest job; one import runs per site already; a single site and the main site keep oldest first |
+| `tap_cron` | `cron/tap_turns.rs` | each site on its own scope inside `SITE_BUDGET` (30 s); the tick starts no site after `TICK_BUDGET` (120 s); the sites skipped, then those cut off, go first on the next tick (kept in Redis, `cron:tap_cron_resume`); `tap_cron:TIMEOUT` (150 s) stays as the last guard |
 
 How `tap_cron` ran on `main`: once for the install, to every plugin enabled
-network wide, with the background principal and no blog scope, under one
-timeout. It still does outside `host` mode. In `host` mode each blog's tick
-dispatches only the plugins that blog runs (`blog_plugins::active_here`), on the
-blog's own scope; the network's own blog runs as the network host. A plugin
-that kept install wide state in `tap_cron` therefore runs once per blog that
+network wide, with the background principal and no site scope, under one
+timeout. It still does outside `host` mode. In `host` mode each site's tick
+dispatches only the plugins that site runs (`site_plugins::active_here`), on the
+site's own scope; the main site runs with `network_host` set. A plugin
+that kept install wide state in `tap_cron` therefore runs once per site that
 runs it; that is the V27 change.
 
-A blog skipped by one tick runs first in the next, so every blog runs at least
-once in two ticks, provided the blogs a tick skips fit in the next: with the
-defaults four blogs that use their whole budget fill a tick.
+A site skipped by one tick runs first in the next, so every site runs at least
+once in two ticks, provided the sites a tick skips fit in the next: with the
+defaults four sites that use their whole budget fill a tick.
 
-**The per blog cap.** `QUEUE_BLOG_CONCURRENCY_CAP` (default 2, at least 1). A
-claim of the queue's width of 4 visits two blogs and takes two rows of each; when
-only one blog has work it takes all four. A claim of width 2 gives each of two
-blogs one row: the cap never exceeds the width less one, so no blog holds every
+**The per site cap.** `QUEUE_SITE_CONCURRENCY_CAP` (default 2, at least 1). A
+claim of the queue's width of 4 visits two sites and takes two rows of each; when
+only one site has work it takes all four. A claim of width 2 gives each of two
+sites one row: the cap never exceeds the width less one, so no site holds every
 slot of a claim while another has ready rows. The cap bounds one claim, not the
 work already running on other servers. The default is half the queue's cap: in
-the scenario below at 2 blog B is served by the first claim at width 4, and a
-flooding blog still fills half of every claim. A cap of 1 was not measured
+the scenario below at 2 site B is served by the first claim at width 4, and a
+flooding site still fills half of every claim. A cap of 1 was not measured
 separately; the default is a choice, and the key is the knob.
 
 **Measured** (`crates/kernel/tests/background_fairness_test.rs`, scenario in
 `crates/kernel-test-common/src/background_flood.rs`, reusable by the capacity
-load test BG64). Blog A queues 50,000 plugin queue rows, 5,000 timers, 2,000
-account mails and 2,000 text messages; blog B queues one of each, its mail a
+load test BG64). Site A queues 50,000 plugin queue rows, 5,000 timers, 2,000
+account mails and 2,000 text messages; site B queues one of each, its mail a
 password reset, all newer. Counted in claims, never time:
 
 | | before (oldest first) | after |
@@ -922,41 +923,150 @@ password reset, all newer. Counted in claims, never time:
 | Messages, claims of 1 | claim 2,001 | claim 2 |
 | Imports, A with three queued | B after A's three | B after A's first |
 
-**Exports** (`services/data_export.rs`) take turns across blogs the same way, one job
-per claim, in blog order after the blog served last.
+**Exports** (`services/data_export.rs`) take turns across sites the same way, one job
+per claim, in site order after the site served last.
 
 **Left as they were, and why.** `file/service.rs` (erasure retry, 64 oldest),
 `gather/field_index.rs` (one build or drop request per field index, bounded by
 the declared gathers), `group/flows.rs` (invitation expiry) and
 `tools/proposals.rs` (expired proposals): sweeps of rows already due that run no
-plugin code, are bounded per pass and have no per blog queue to flood.
+plugin code, are bounded per pass and have no per site queue to flood.
 
 **Stated limit.** `scheduled_timer` stays unique per `(owner, name)` install wide
 this release, because the previous release's `ON CONFLICT (owner, name)` needs
-it (expand then contract). A second blog setting a timer of a name another blog
+it (expand then contract). A second site setting a timer of a name another site
 holds is refused (`ERR_TIMER_INVALID`) rather than replacing it; the key becomes
 `(tenant_id, owner, name)` in a later release.
 
 ## Noisy neighbours
 
-The second test, beside "can it move": can one blog's load degrade another?
+The second test, beside "can it move": can one site's load degrade another?
 The operator's install is shared by design, so every shared resource needs a
-budget per blog or a reason it does not.
+budget per site or a reason it does not.
 
-| Shared resource | file and symbol | Budget per blog | Part |
+| Shared resource | file and symbol | Budget per site | Part |
 |---|---|---|---|
-| Cron cycle and lock, kernel cron tasks | `cron/mod.rs` `CronService` | one cycle for all: each kernel task is install wide and bounded by `CRON_TASK_TIMEOUT_SECS`; no blog's data decides how long it runs | - |
-| Job claims | `plugin_queue`, `cron/mod.rs` `claim_queue_fair` | turns across blogs, at most `QUEUE_BLOG_CONCURRENCY_CAP` (2) rows of a blog in a claim while another blog has ready rows | - |
-| Plugin timers, `tap_cron`, mail, messages, imports | `timer/mod.rs`, `cron/mod.rs`, `services/mail_worker.rs`, `services/message.rs`, `import/job.rs` | turns across blogs; `tap_cron` a time budget per blog (see "Background fairness") | - |
-| Rate limits | Redis buckets per IP and per user | none | S23 (BG66a) |
-| Redirect cache and the other bounded caches | `services/redirect.rs` (10,000 entries), moka caches | shared capacity | S23 (BG66a) |
-| Router rebuild on a gather save | `routes/live.rs` `build_set` | rebuilds every blog's routers | S23 (BG66a) |
-| Cache generations | `cache/generation.rs` `CacheKind::bump` | a write clears a kind for every blog | S24 (BG62) |
-| Plugin snapshot reload | `plugin/blog_plugins.rs` (every minute, whole) | whole reread per server | S25 |
-| AI spend | `ai_usage_log` (no blog, V29) | network budget only | S26 |
-| Mail and messages | `MAIL_*`, `MESSAGE_*` limits | per blog limits exist | - |
-| Static index builds | one bundle (V16) | to be per blog | S12 (BG70) |
-| Database pool | `DATABASE_MAX_CONNECTIONS` | none | measured by BG64; a blog on its own database is BG63, after 1.0 |
+| Cron cycle and lock, kernel cron tasks | `cron/mod.rs` `CronService` | one cycle for all: each kernel task is install wide and bounded by `CRON_TASK_TIMEOUT_SECS`; no site's data decides how long it runs | - |
+| Job claims | `plugin_queue`, `cron/mod.rs` `claim_queue_fair` | turns across sites, at most `QUEUE_SITE_CONCURRENCY_CAP` (2) rows of a site in a claim while another site has ready rows | - |
+| Plugin timers, `tap_cron`, mail, messages, imports | `timer/mod.rs`, `cron/mod.rs`, `services/mail_worker.rs`, `services/message.rs`, `import/job.rs` | turns across sites; `tap_cron` a time budget per site (see "Background fairness") | - |
+| Rate limits | `middleware/rate_limit.rs` `check_rate_limit`, Redis `rate:site:<site>` and `rate:site_writes:<site>` | 30,000 requests and 1,200 writes a minute per site by default (`rate_limit.site`, `rate_limit.site_writes`), the operator's own per site with `trovato site limits`; the per IP and per user buckets unchanged | built (BG66a) |
+| Redirect cache and exact alias cache | `services/redirect.rs` `RedirectCache`, `middleware/path_alias.rs` `EXACT_ALIASES` | one 10,000 entry cap each, of which a site holds at most a fifth (`cache/site_share.rs`) | built (BG66a) |
+| The other in process caches | `permissions.rs` `user_cache`, `content/item_service.rs` (items, field access), `gather/` (queries, categories, distinct values, outbound aliases), `content/type_registry.rs`, `menu/navigation.rs`, `routes/front.rs` | none: each is keyed by what a site owns (its accounts, items, types, fields, gathers, menus, one front page), which no flood of requests creates and which grows only through the site's write budget | - |
+| Shared page cache | `cache/page.rs` (Redis) | keyed by site and path, stores only pages that exist, bounded by Redis's own memory policy rather than a count | - |
+| Router rebuild on a gather save | `routes/live.rs` `LiveRoutes::rebuild` | builds the saving site's router only; a shared gather, a plugin's routes or a vocabulary owner still build every one | built (BG66a) |
+| Cache generations | `cache/generation.rs` `CacheKind::bump` | a write clears a kind for every site | S24 (BG62) |
+| Plugin snapshot reload | `plugin/site_plugins.rs` (every minute, whole) | whole reread per server | S25 |
+| AI spend | `ai_usage_log` (no site, V29) | network budget only | S26 |
+| Mail and messages | `MAIL_*`, `MESSAGE_*` limits | per site limits exist | - |
+| Static index builds | one bundle (V16) | to be per site | S12 (BG70) |
+| Database pool | `DATABASE_MAX_CONNECTIONS` | none | measured by BG64; a site on its own database is BG63, after 1.0 |
+
+### One site cannot starve another on the request path (BG66a)
+
+The rule: in `host` mode nothing one site does through ordinary requests
+(reads, writes, saves of its own definitions) degrades another site beyond
+what the shared hardware itself costs.
+
+**A budget per site.** Every request a site's own host answers, but a static
+file (bounded per IP by the `static` bucket) and a probe, counts in the site's
+request budget; every write (any method but `GET`, `HEAD` and `OPTIONS`) in
+its write budget as well. The count is in Redis, so it holds across servers,
+and it is taken in the same script as the per IP bucket: no extra round trip,
+no SQL. The per IP bucket is counted first, and a request it refuses does not
+count against the site, so one address over its own limit cannot spend its
+site's budget for every other visitor. A site over its budget gets the
+ordinary `429` with `Retry-After` on its own host; no other site's counter
+moves. The defaults, 30,000 requests a minute (500 a second, five times an
+estimated 100 page views a second of a site at the top of a large news
+aggregator) and 1,200 writes a minute (20 a second, sustained, far above a busy
+site's comments, sign ins, form posts and search beacons), are meant never to
+be met by a busy real site, only by a flood; an operator sets them install wide as `rate_limit.site` and
+`rate_limit.site_writes` (or `TROVATO_RATE_LIMIT_SITE` and
+`TROVATO_RATE_LIMIT_SITE_WRITES`), and per site with `trovato site limits`,
+stored in `tenant.data` and read into every server's tenant directory on the
+bump the command sends (within a second; within the directory's minute refresh
+on a server that missed the bump). The network host and a single site have no
+site budget.
+
+The per IP bucket stays the client's own across every host, as it was: an
+address that floods one site spends that address's allowance, and its next
+request to any host is refused once the allowance is gone, whatever the
+other site's budget. What the site budget adds is that a flood from many
+addresses at one site stops at that site's budget, and that no request to
+one site moves another site's counter. Visitors sharing an address (one
+office behind one NAT) share its allowance on every host, as before.
+
+**A share of each cache per site.** The redirect cache and the exact alias
+cache are keyed by site and path and capped at 10,000 entries for the whole
+install. Each site now holds at most a fifth of the cap; a site at its share
+caches nothing more until its own entries expire (the redirect cache sweeps
+expired entries at most once a second for a site at its share), so a flood of
+distinct paths costs the flooding site its own cache misses and nobody else
+anything. It takes five sites flooding at once to fill the cap. A single site
+(no site in the key) and the network host keep the whole cap, with the same
+eviction as before, so their hit rate and memory do not change. Chosen over a
+cache per active site under a global cap: one cache keeps memory at the cap
+whatever the number of sites, and a share keeps a busy site's entries rather
+than evicting them; the price is that a site whose working set outgrows a
+fifth of the cap caches only part of it, each miss costing the one indexed
+lookup it cost before the cache. Measured on the redirect cache with the two
+site test below: with no share the quiet site's hit rate fell from 0.80 to
+0.46 beside the flood; with the share it stays at 0.80.
+
+What a share bounds is one flooding site, not the cap itself: a flood takes
+at most a fifth, so the other sites keep at least four fifths whatever one
+site does. The cap is still one cap. When the other sites' own working sets
+already hold more than four fifths of it (many sites, each well below its
+share), a flood's fifth takes places they would otherwise have used: the
+redirect cache then caches no new path for anyone until entries expire
+(within 60 seconds), and the alias cache admits a new entry only over a
+less often used one (moka's frequency based admission, which keeps entries
+read more than once ahead of a flood's paths read once). Each such miss
+costs the one indexed lookup it cost before the cache, not a refusal. A
+redirect cache full of live entries is swept for expired ones at most once a
+second, so a flood of distinct paths against it never makes each request a
+pass over the whole cache. When that many sites are active on one server
+the cap is the setting to raise; a share sized to the number of active sites
+is left for when a measurement shows the cap too small.
+
+**A gather save rebuilds its own site's router.** The live routes keep a
+fingerprint of what every router holds (the shared gathers, the plugins' menu
+entries, the vocabulary owners) and one of each site's own gathers. A change
+to one site's gathers builds that site's router and keeps every other one; a
+change to anything every router holds builds them all, and a single site has
+one router, rebuilt as before. A site saving its gathers in a loop pays only
+for its own router and its own feed plan (`RouteBuildCounts` counts each
+build); every save still hashes every gather to find what changed, a pass
+that serializes each definition and builds nothing. A save also keeps
+in memory the timestamps and plugin it stored, so the reload its own bump
+starts reads back the same gather and builds nothing again; before, every
+save built every router twice, once for the save and once for the reload.
+
+**Measured.** `crates/kernel/tests/site_noisy_neighbour_test.rs`,
+`a_quiet_site_beside_a_flood_keeps_its_hit_rate_and_latency`: two sites, one
+flooding (20,000 distinct paths through the redirect cache interleaved with
+the quiet site's rounds, four concurrent loops of requests for distinct
+missing paths on its host, one of them writes, and a gather save every
+20 ms), one at ordinary load (a sliding set of 40 paths, eight replaced a
+round, and its pages requested in turn). On the Mac Studio, debug build,
+three runs:
+
+| Quiet site | Alone | Beside the flood |
+|---|---|---|
+| Redirect cache hit rate | 0.800 | 0.800 (0.460 with no share) |
+| Median page latency | 4.0 to 4.1 ms | 6.5 to 7.0 ms |
+| 90th percentile | 7.2 to 11.1 ms | 8.8 to 9.7 ms |
+
+The flood runs in the same process on the same cores, and the latency that
+remains is most likely that (the measurement records elapsed time, not CPU
+time or lock waits, so this is not profiled). On a CI runner with a second
+copy of the test beside it (the flake gate) the medians were 16 to 19 ms
+alone and 89 to 95 ms beside the flood, the hit rate 0.800 in both. The
+test's bounds: the hit rate within 2 points of alone, the median within ten
+times alone plus 100 ms, generous so a loaded runner cannot fail it; every
+page of the quiet site answers beside the flood with the status it answers
+alone (a refusal or an error fails the test), and the flood's requests are
+answered without a server error and its saves made.
 
 ## Self contained part plan
 
@@ -965,43 +1075,43 @@ of agent work (the six already written as prompts keep their own size).
 Every part keeps a single site (`default` and `header` modes) exactly as it
 is, adds no statement to the anonymous read path (`performance_test`), and
 ships each migration expand only unless it says otherwise. Every part that
-makes a table blog data adds it to the export list S3 introduces, so the
+makes a table site data adds it to the export list S3 introduces, so the
 export (S29) refuses less with each one. "Overlaps" names the in flight or
 written work it continues, replaces or must merge beside.
 
 | Part | Goal | Files | Depends on | Size | Overlaps |
 |---|---|---|---|---|---|
-| S1 | Every account belongs to one tenant: names unique per tenant, sessions per tenant, operators on the network, `import --blog` takes `user` records, existing installs split shared accounts (V1, V2, V3) | `models/user.rs`, `import/user.rs`, `session.rs`, migrations | - | landed | is BG56, merged as `8a094275` |
-| S2 | The network's implicit roles grant nothing on a blog: a network only permission the operator allows a blog (`use ai`) is granted by the operator to the blog's own role, and a test asserts that no network assignment or `is_admin` reaches a blog host (V5) | `models/role.rs` (`blog_anonymous_permissions`, `implicit_grant_holds_on_blog`), `permissions.rs`, a migration seeding the operator allowed grants into each blog's implicit roles | S1 | 1 h | builds on BG52b; BG56 decision 5 |
-| S3 | The Inventory as code: `tenant_scope` lists every table as blog, both or operator with its export key, and a test fails when a migration creates a table no list names; `NETWORK_ONLY_TABLES` and the per blog lists derive from it | `tenant_scope.rs`, new test | - | 1 h | - |
-| S4 | Catalogue and templates: code seeded definitions recorded with owner, id and SHA-256; template copies recorded with their origin; `create_blog` copies the plugin seeded network roles (whose blog storage names are already per blog) and operator written templates of kinds already keyed per blog; `trovato blog adopt-template` (V6). Copies of other kinds land with the part that keys them per blog | `services/tenant_service.rs` `create_blog`, gather, type and format seeding paths, new `trovato blog adopt-template`, migration | S3 | under 2 h | BG52c (role grants) |
-| S5 | Item types: a blog may own a type with a catalogue type's id and its own wins; the no-shadow triggers and `item_type_known`'s network fallback go for blogs; copy on write on a blog's first edit; `narrow_to_blog` stores the blog's own instead of skipping "inherited"; network written types become templates; the network host's edit of a catalogue type writes the network site's own copy (V7) | migration replacing `blog_item_type_no_shadow`, `content/type_registry.rs`, `models/item_type.rs`, `config_storage/yaml.rs` | S4 | under 2 h | BG4l's "Left for later"; unblocks KernelTrap's `blog` name |
-| S6 | Text formats, the same way, with the network host's edit writing its own copy (V8) | migration replacing `blog_text_format_no_shadow`, `content/text_format.rs` | S4 | 1 h | - |
-| S7 | Gathers and tiles keyed per blog: `gather_query` and `tile` keys gain `tenant_id`; a blog's gather may take a catalogue gather's id; operator written shared gathers serve only on the network host; the registry keyed `(blog, id)`; the network host's edit of a catalogue gather writes its own copy (V9, V10) | migrations, `gather/gather_service.rs` (`owner_admits`, `queries`), `routes/live.rs`, tile model, `config_storage` | S4 | under 2 h | builds on BG55; beside BG66a's router rebuild |
-| S8 | Categories per blog: `category` keyed `(tenant_id, id)`; each existing blog gets its own copy of every network category it holds tags in, and its tags are moved onto it; `create_blog` copies the `tags`, `topics` and `stages` categories into each new blog; `sql_filter_shared` removed (V11) | migration, `models/category.rs`, `content/owned_vocabulary.rs`, `gather/category_service.rs` | S4 | under 2 h | - |
-| S9 | Stages per blog: the `live` stage stays the kernel's constant; every other stage, its `stage_config` and the stage tables name their blog; `sql_filter_tag` removed (V12) | migration, `models/stage.rs`, `tenant_scope.rs`, stage publish paths | S8 | under 2 h | BG11 stage parts (merge beside) |
-| S10 | Group types are blog data: network group types become templates, `group/service.rs` stops reading `tenant_id IS NULL`, the blog owner administers them (V13) | migration, `group/service.rs`, `group_type_no_shadow` | S5 | 1.5 h | BG65 (owner administers group types), BG52c (group types from a blog's own types) |
-| S11 | Search field configurations and display lenses keyed by blog and type (V14, V15); `config import --blog` takes both | migrations, `display/store.rs`, search config readers, `config_storage/blog.rs` | S5 | 1.5 h | - |
-| S12 | Each blog's own static search index (V16) | as its prompt says | S11 | written prompt | is BG70 |
-| S13 | Votes: `vote_kind` per blog, `vote`, `vote_aggregate`, `vote_reaction_count` name their blog, taken from the item or comment they target (V17) | migration, `votes/` | S4 | 1 h | - |
-| S14 | Languages and translations per blog: a blog's language set, `locale_string` and `config_translation` declared per blog, `LanguageSet` per blog (V18) | migration, `models/language.rs`, `middleware/language.rs`, `services/locale.rs`, `trovato_locale` and `trovato_config_translation` manifests | S4, S20 | under 2 h | - |
-| S15 | Settings without a network fallback: a blog's settings are its own rows, copied at creation; registration and comment settings per blog; a plugin variable a blog has not set reads the plugin's default, not the network's row; the gather page size (`site_items_per_page`) cached per blog (V19) | `models/site_config.rs` `get_for_tenant`, `routes/auth.rs`, `models/comment.rs`, `host/variables.rs`, `gather/gather_service.rs` | S4 | 1.5 h | continues BG52a |
-| S16 | Every file under its blog's prefix: import paths, derivatives, `public_path`, the URI kept by config export, unmanaged files on the network host only (V20, V21, V22) | `import/file.rs`, `services/image_style.rs`, `routes/file.rs`, `config_storage/direct.rs`, migration | S3 | 1.5 h | BG60 (public uploads without references) |
-| S17 | `trovato files relocate --blog` for existing files (V23) | new CLI, `file/service.rs` | S16 | 1.5 h | the hosted moves' imported files |
-| S18 | A blog's child theme stored as its data: `blog_theme`, files under `{blog}/theme/`, load checks, `trovato blog theme load` and `export` (V24) | migration, `theme/`, new CLI | S16 | under 2 h | the child theme lines BG30d, BG31c to BG35c, TV3c |
-| S19 | Rendering a blog's child theme with its own Tera instance and serving its assets on its host only (V24) | `theme/engine.rs`, `routes/static_files.rs`, `theme/sheet.rs` | S18 | under 2 h | - |
-| S20 | Raw plugin SQL scoped per blog (V25) | as its prompt says | BG54a | written prompt | is BG54b |
-| S21 | Plugin tables that hold blog data declared per blog: `oauth_client`, `webhook`, `webhook_delivery`, `image_style`, `doc_ingest_mapping`, `item_embed_status` and `item_embed_state` (with a backfill by item), `external_identity`, `audit_log` (V26) | those plugins' manifests and migrations | S20 | under 2 h | BG54a's "Left for later" |
-| S22 | Plugin timers and `tap_cron` per blog, and background fairness per blog (V27) | as its prompt says | - | landed | is BG66b |
-| S23 | Request path fairness per blog | as its prompt says | - | written prompt | is BG66a |
-| S24 | Cache invalidation per blog | as its prompt says | - | written prompt | is BG62 |
-| S25 | Startup registries filtered per blog, and the plugin snapshot reloaded by change rather than whole every minute; the API description built and served per blog from the routes that blog serves (V28) | `plugin/permission_registry.rs`, `assistant/registry.rs`, `content/page_builder_components.rs`, `tools/plugin.rs`, `plugin/admin_nav_registry.rs`, `content/record_type.rs`, `theme/engine.rs`, `plugin/blog_plugins.rs`, `state.rs` `openapi`, `routes/api_v1.rs` | - | 1.5 h | replaces BG50's list; beside BG68 (merged); the per blog route choice of BG53 (merged) decides which plugin route the description lists |
-| S26 | Logs and usage per blog: `audit_log`, `ai_usage_log`, `tool_invocation` name their blog; a blog's owner reads its own audit trail; AI budgets per blog; `erased_account` records the erased account's tenant (V29, V3) | migrations, `trovato_audit_log`, `services/ai_token_budget.rs`, `tenant_scope.rs` | S1 | 1.5 h | - |
-| S27 | Links, origins and account secrets per blog: the form action origin per blog; passkeys as BG40 decides, rewritten for accounts per blog (mail links landed with BG56); each account's recovery code hashes keyed by a random per account key stored sealed, so a move can carry them (V30, V31) | `content/filter.rs`, `services/totp.rs`, `models/user_recovery_code.rs`, a migration (existing codes keep verifying under the install key until the account next makes codes), with BG40 | S1 | 1.5 h | BG40 (its prompt assumes network wide accounts); BG39's mail links landed with BG56 |
-| S28 | Read only window and the blog's end: `trovato blog freeze` (close to new work, drain queued and running jobs, due timers and outboxes, expire members' data exports, then pause), `thaw`, `moved`, `delete` (V32) | `middleware/tenant.rs` (beside `refuse_on_disabled_blog`), `services/tenant_service.rs`, `main.rs`, cron and queue pause | S3 | under 2 h | BG58 decisions 6 and 7 |
-| S29 | `trovato blog export`: manifest (with the effective plugin set and `GATHER_MAX_PAGE_SIZE`), rows in Inventory order, files, plugin rows, theme, resealed secrets and recovery code keys; refuses a table not yet per blog (V31, V32) | new `blog_move` module, `main.rs` | S1, S3, S16, S27, S28 | under 2 h | BG58 decisions 1 to 3 |
-| S30 | `trovato blog import`: manifest checks (versions, effective plugin set, catalogue hashes, page size cap), collisions per unique key with `tenant_id`, the theme's load checks, an empty target prefix and exclusive creates, one transaction, created disabled, verified (V32) | `blog_move`, `main.rs` | S29 | under 2 h | BG58 decisions 3 to 5 |
-| S31 | A blog moved between two installs in CI with different `ENCRYPTION_KEY`s: a test blog with items in two languages, comments and votes on both, accounts with passwords, a passkey, TOTP and unused recovery codes, roles, groups, gathers, menus, aliases, redirects, files, a plugin's per blog rows and a child theme; frozen (with a queued job that drains), exported from install A, imported into install B (two databases, two Redis prefixes, two file roots; B already holds another blog with the same category ids), enabled; sampled pages match byte for byte but for per request values; on B an account signs in with its old password, its TOTP code and an old recovery code; files serve with the same checksums; gathers return the same rows; then A marks the blog moved (its hosts answer the moving page) and deletes it, leaving no row or object of it; the other blog on each install is untouched throughout | new integration test, `ci.yml` if it needs its own job | every part above | under 2 h | BG58 decision 8 |
+| S1 | Every account belongs to one tenant: names unique per tenant, sessions per tenant, operators on the network, `import --site` takes `user` records, existing installs split shared accounts (V1, V2, V3) | `models/user.rs`, `import/user.rs`, `session.rs`, migrations | - | landed | is BG56, merged as `8a094275` |
+| S2 | The network's implicit roles grant nothing on a site: a network only permission the operator allows a site (`use ai`) is granted by the operator to the site's own role, and a test asserts that no network assignment or `is_admin` reaches a site host (V5) | `models/role.rs` (`site_anonymous_permissions`, `implicit_grant_holds_on_site`), `permissions.rs`, a migration seeding the operator allowed grants into each site's implicit roles | S1 | 1 h | builds on BG52b; BG56 decision 5 |
+| S3 | The Inventory as code: `tenant_scope` lists every table as site, both or operator with its export key, and a test fails when a migration creates a table no list names; `NETWORK_ONLY_TABLES` and the per site lists derive from it | `tenant_scope.rs`, new test | - | 1 h | - |
+| S4 | Catalogue and templates: code seeded definitions recorded with owner, id and SHA-256; template copies recorded with their origin; `create_site` copies the plugin seeded network roles (whose site storage names are already per site) and operator written templates of kinds already keyed per site; `trovato site adopt-template` (V6). Copies of other kinds land with the part that keys them per site | `services/tenant_service.rs` `create_site`, gather, type and format seeding paths, new `trovato site adopt-template`, migration | S3 | under 2 h | BG52c (role grants) |
+| S5 | Item types: a site may own a type with a catalogue type's id and its own wins; the no-shadow triggers and `item_type_known`'s network fallback go for sites; copy on write on a site's first edit; `narrow_to_site` stores the site's own instead of skipping "inherited"; network written types become templates; the main site's edit of a catalogue type writes the main site's own copy (V7) | migration replacing `site_item_type_no_shadow`, `content/type_registry.rs`, `models/item_type.rs`, `config_storage/yaml.rs` | S4 | under 2 h | BG4l's "Left for later"; unblocks KernelTrap's `blog` name |
+| S6 | Text formats, the same way, with the main site's edit writing its own copy (V8) | migration replacing `site_text_format_no_shadow`, `content/text_format.rs` | S4 | 1 h | - |
+| S7 | Gathers and tiles keyed per site: `gather_query` and `tile` keys gain `tenant_id`; a site's gather may take a catalogue gather's id; operator written shared gathers serve only on the main site; the registry keyed `(site, id)`; the main site's edit of a catalogue gather writes its own copy (V9, V10) | migrations, `gather/gather_service.rs` (`owner_admits`, `queries`), `routes/live.rs`, tile model, `config_storage` | S4 | under 2 h | builds on BG55; beside BG66a's router rebuild |
+| S8 | Categories per site: `category` keyed `(tenant_id, id)`; each existing site gets its own copy of every network category it holds tags in, and its tags are moved onto it; `create_site` copies the `tags`, `topics` and `stages` categories into each new site; `sql_filter_shared` removed (V11) | migration, `models/category.rs`, `content/owned_vocabulary.rs`, `gather/category_service.rs` | S4 | under 2 h | - |
+| S9 | Stages per site: the `live` stage stays the kernel's constant; every other stage, its `stage_config` and the stage tables name their site; `sql_filter_tag` removed (V12) | migration, `models/stage.rs`, `tenant_scope.rs`, stage publish paths | S8 | under 2 h | BG11 stage parts (merge beside) |
+| S10 | Group types are site data: network group types become templates, `group/service.rs` stops reading `tenant_id IS NULL`, the site owner administers them (V13) | migration, `group/service.rs`, `group_type_no_shadow` | S5 | 1.5 h | BG65 (owner administers group types), BG52c (group types from a site's own types) |
+| S11 | Search field configurations and display lenses keyed by site and type (V14, V15); `config import --site` takes both | migrations, `display/store.rs`, search config readers, `config_storage/site.rs` | S5 | 1.5 h | - |
+| S12 | Each site's own static search index (V16) | as its prompt says | S11 | written prompt | is BG70 |
+| S13 | Votes: `vote_kind` per site, `vote`, `vote_aggregate`, `vote_reaction_count` name their site, taken from the item or comment they target (V17) | migration, `votes/` | S4 | 1 h | - |
+| S14 | Languages and translations per site: a site's language set, `locale_string` and `config_translation` declared per site, `LanguageSet` per site (V18) | migration, `models/language.rs`, `middleware/language.rs`, `services/locale.rs`, `trovato_locale` and `trovato_config_translation` manifests | S4, S20 | under 2 h | - |
+| S15 | Settings without a network fallback: a site's settings are its own rows, copied at creation; registration and comment settings per site; a plugin variable a site has not set reads the plugin's default, not the network's row; the gather page size (`site_items_per_page`) cached per site (V19) | `models/site_config.rs` `get_for_tenant`, `routes/auth.rs`, `models/comment.rs`, `host/variables.rs`, `gather/gather_service.rs` | S4 | 1.5 h | continues BG52a |
+| S16 | Every file under its site's prefix: import paths, derivatives, `public_path`, the URI kept by config export, unmanaged files on the main site only (V20, V21, V22) | `import/file.rs`, `services/image_style.rs`, `routes/file.rs`, `config_storage/direct.rs`, migration | S3 | 1.5 h | BG60 (public uploads without references) |
+| S17 | `trovato files relocate --site` for existing files (V23) | new CLI, `file/service.rs` | S16 | 1.5 h | the hosted moves' imported files |
+| S18 | A site's child theme stored as its data: `site_theme`, files under `{site}/theme/`, load checks, `trovato site theme load` and `export` (V24) | migration, `theme/`, new CLI | S16 | under 2 h | the child theme lines BG30d, BG31c to BG35c, TV3c |
+| S19 | Rendering a site's child theme with its own Tera instance and serving its assets on its host only (V24) | `theme/engine.rs`, `routes/static_files.rs`, `theme/sheet.rs` | S18 | under 2 h | - |
+| S20 | Raw plugin SQL scoped per site (V25) | as its prompt says | BG54a | written prompt | is BG54b |
+| S21 | Plugin tables that hold site data declared per site: `oauth_client`, `webhook`, `webhook_delivery`, `image_style`, `doc_ingest_mapping`, `item_embed_status` and `item_embed_state` (with a backfill by item), `external_identity`, `audit_log` (V26) | those plugins' manifests and migrations | S20 | under 2 h | BG54a's "Left for later" |
+| S22 | Plugin timers and `tap_cron` per site, and background fairness per site (V27) | as its prompt says | - | landed | is BG66b |
+| S23 | Request path fairness per site | as its prompt says | - | written prompt | is BG66a |
+| S24 | Cache invalidation per site | as its prompt says | - | written prompt | is BG62 |
+| S25 | Startup registries filtered per site, and the plugin snapshot reloaded by change rather than whole every minute; the API description built and served per site from the routes that site serves (V28) | `plugin/permission_registry.rs`, `assistant/registry.rs`, `content/page_builder_components.rs`, `tools/plugin.rs`, `plugin/admin_nav_registry.rs`, `content/record_type.rs`, `theme/engine.rs`, `plugin/site_plugins.rs`, `state.rs` `openapi`, `routes/api_v1.rs` | - | 1.5 h | replaces BG50's list; beside BG68 (merged); the per site route choice of BG53 (merged) decides which plugin route the description lists |
+| S26 | Logs and usage per site: `audit_log`, `ai_usage_log`, `tool_invocation` name their site; a site's owner reads its own audit trail; AI budgets per site; `erased_account` records the erased account's tenant (V29, V3) | migrations, `trovato_audit_log`, `services/ai_token_budget.rs`, `tenant_scope.rs` | S1 | 1.5 h | - |
+| S27 | Links, origins and account secrets per site: the form action origin per site; passkeys as BG40 decides, rewritten for accounts per site (mail links landed with BG56); each account's recovery code hashes keyed by a random per account key stored sealed, so a move can carry them (V30, V31) | `content/filter.rs`, `services/totp.rs`, `models/user_recovery_code.rs`, a migration (existing codes keep verifying under the install key until the account next makes codes), with BG40 | S1 | 1.5 h | BG40 (its prompt assumes network wide accounts); BG39's mail links landed with BG56 |
+| S28 | Read only window and the site's end: `trovato site freeze` (close to new work, drain queued and running jobs, due timers and outboxes, expire members' data exports, then pause), `thaw`, `moved`, `delete` (V32) | `middleware/tenant.rs` (beside `refuse_on_disabled_site`), `services/tenant_service.rs`, `main.rs`, cron and queue pause | S3 | under 2 h | BG58 decisions 6 and 7 |
+| S29 | `trovato site export`: manifest (with the effective plugin set and `GATHER_MAX_PAGE_SIZE`), rows in Inventory order, files, plugin rows, theme, resealed secrets and recovery code keys; refuses a table not yet per site (V31, V32) | new `site_move` module, `main.rs` | S1, S3, S16, S27, S28 | under 2 h | BG58 decisions 1 to 3 |
+| S30 | `trovato site import`: manifest checks (versions, effective plugin set, catalogue hashes, page size cap), collisions per unique key with `tenant_id`, the theme's load checks, an empty target prefix and exclusive creates, one transaction, created disabled, verified (V32) | `site_move`, `main.rs` | S29 | under 2 h | BG58 decisions 3 to 5 |
+| S31 | A site moved between two installs in CI with different `ENCRYPTION_KEY`s: a test site with items in two languages, comments and votes on both, accounts with passwords, a passkey, TOTP and unused recovery codes, roles, groups, gathers, menus, aliases, redirects, files, a plugin's per site rows and a child theme; frozen (with a queued job that drains), exported from install A, imported into install B (two databases, two Redis prefixes, two file roots; B already holds another site with the same category ids), enabled; sampled pages match byte for byte but for per request values; on B an account signs in with its old password, its TOTP code and an old recovery code; files serve with the same checksums; gathers return the same rows; then A marks the site moved (its hosts answer the moving page) and deletes it, leaving no row or object of it; the other site on each install is untouched throughout | new integration test, `ci.yml` if it needs its own job | every part above | under 2 h | BG58 decision 8 |
 
 **Size.** 31 parts: 25 new prompts of about 42 hours of agent work in all,
 each estimated under two hours (S2 to S11, S13 to S19, S21, S25 to S31), and
@@ -1013,20 +1123,23 @@ S28 to S31, more than two hours; it is replaced by those four parts.
 **Order.** S1 has landed. S2, S3, S20, S22, S23, S24, S25 and S27 can start now. S4 opens the
 definitions (S5 to S15). S16 opens files and the look (S17 to S19). The move
 (S28 to S30) can be built as soon as S3, S16, S27 and S28 land: until the
-other parts land, the export names the blog data it cannot yet read and
+other parts land, the export names the site data it cannot yet read and
 refuses. S31 is last.
 
-**What else this touches.** BG69 (blog renamed to site everywhere) runs
+**What else this touches.** BG69 (site as the word for a hosted site everywhere) runs
 after these parts or renames every prompt still unrun when it lands. BG64
-(capacity load test) waits on S31 and BG66b. BG63 (a blog on its own
+(capacity load test) waits on S31 and BG66b. Moving sites between many
+installs at scale (the registry, routing, placement, rebalancing and fleet
+upgrades) is [fleet.md](fleet.md), whose parts F13 to F15 and F20 wait on
+S28 to S31. BG63 (a site on its own
 database) stays after 1.0; the export and import here are the step it
 would reuse.
 
 ## What S3 built
 
-`crates/kernel/src/tenant_scope/inventory.rs` holds the `### Tables` table as code: `TABLES` names every table a kernel or in tree plugin migration creates with its kind (`Blog`, `Both`, `Operator`, `Fixture`), its export key, its violation and which hand kept list it is in, and `EXPORT_ORDER` lists the 100 blog and both tables parents first. Counts: 83 blog, 17 both, 16 operator, 9 fixture. One correction: `item_embed_state` was missing here (the design counted 82 blog). `item.current_revision_id` and `item_revision.item_id` reference each other, so the order writes `item` first and `DEFERRED_REFERENCES` names that one edge.
+`crates/kernel/src/tenant_scope/inventory.rs` holds the `### Tables` table as code: `TABLES` names every table a kernel or in tree plugin migration creates with its kind (`Site`, `Both`, `Operator`, `Fixture`), its export key, its violation and which hand kept list it is in, and `EXPORT_ORDER` lists the 100 site and both tables parents first. Counts: 83 site, 17 both, 16 operator, 9 fixture. One correction: `item_embed_state` was missing here (the design counted 82 site). `item.current_revision_id` and `item_revision.item_id` reference each other, so the order writes `item` first and `DEFERRED_REFERENCES` names that one edge.
 
-The guard is a unit test that scans every `CREATE TABLE` in `crates/kernel/migrations/` and `plugins/*/migrations/` (minus tables a later migration drops, renames followed). It needs no database, so it covers `item_embeddings` and the plugins whose migrations a scratch `trovato migrate` does not run. It fails naming each table the registry lacks or names without a migration. `PER_BLOG_TABLES`, `BLOG_TAGGED_TABLES`, `PLUGIN_BLOG_TABLES`, `KERNEL_WRITTEN_TABLES` and `NETWORK_ONLY_TABLES` stay constants (the callers use them as slices); a test checks each against the registry flags, so none can drift. Deriving them is left for the part that makes a table per blog and changes its list.
+The guard is a unit test that scans every `CREATE TABLE` in `crates/kernel/migrations/` and `plugins/*/migrations/` (minus tables a later migration drops, renames followed). It needs no database, so it covers `item_embeddings` and the plugins whose migrations a scratch `trovato migrate` does not run. It fails naming each table the registry lacks or names without a migration. `PER_SITE_TABLES`, `SITE_TAGGED_TABLES`, `PLUGIN_SITE_TABLES`, `KERNEL_WRITTEN_TABLES` and `NETWORK_ONLY_TABLES` stay constants (the callers use them as slices); a test checks each against the registry flags, so none can drift. Deriving them is left for the part that makes a table per site and changes its list.
 
 ## Design decisions
 
@@ -1049,7 +1162,7 @@ A new `TenantResolution::Host` variant, alongside the existing `Default` and
 - Looks the normalised host up in an in-memory `HashMap<String, TenantContext>`
   built at startup from the `tenant_domain` table (below) and refreshed
   through a new `CacheKind::TenantDomains` generation bump whenever a domain
-  or blog changes — never a database query per request. The map is held in
+  or site changes — never a database query per request. The map is held in
   an `ArcSwap<HashMap<String, TenantContext>>` on `AppState`'s runtime
   config, so a refresh swaps a new map in without a lock on the read path.
 - Unknown host → `404` with no tenant inserted into request extensions at
@@ -1059,9 +1172,9 @@ A new `TenantResolution::Host` variant, alongside the existing `Default` and
   a marker that short-circuits the router (an `Err` response built directly
   in the middleware, same pattern as `check_installation`'s early return).
 - Exempt from host resolution, checked by exact path prefix before the host
-  lookup runs at all: the configured network host (see "A configured network
+  lookup runs at all: the main site's configured host (see "The main site's
   host" below), `/health`, and the certificate-authorization endpoint (see
-  "TLS" below). These see `TenantContext::default_tenant()` (network host) or
+  "TLS" below). These see `TenantContext::default_tenant()` (the main site) or
   no tenant context (the cert endpoint, which answers from the map directly
   and never reaches a handler that needs one).
 - `Header` mode keeps its current doc comment plus an explicit line: proxy-only,
@@ -1096,28 +1209,28 @@ CREATE UNIQUE INDEX uq_tenant_domain_primary ON tenant_domain(tenant_id) WHERE i
 IDNA-folded) so the in-memory map is a direct `HashMap` lookup with no
 per-request normalisation beyond the request's own `Host` header.
 
-Creating a blog under the base domain (`BASE_DOMAIN` setting, e.g.
+Creating a site under the base domain (`BASE_DOMAIN` setting, e.g.
 `trovato.site`) inserts one `tenant_domain` row at creation time —
 `{machine_name}.{BASE_DOMAIN}` — with `is_primary = true`; no separate
 provisioning step, no DNS work (wildcard DNS already points `*.trovato.site`
 at the install). A custom domain is a second `tenant_domain` row, added only
-by a network administrator (CLI or admin screen — see "Creating a blog"),
-never by a blog owner — this keeps self-service domain proof (DNS TXT
+by a network administrator (CLI or admin screen — see "Creating a site"),
+never by a site owner — this keeps self-service domain proof (DNS TXT
 verification) out of scope as the prompt directs, as a clearly named backlog
 item rather than a half-built feature.
 
 A custom domain is refused at insert time, in the service function both the
 CLI and the admin screen call through, if it equals the base domain, is a
 subdomain of it, or matches a reserved-host list (`www`, `admin`, the
-configured network host, `localhost`, any RFC 6761 special-use name). This
+main site's configured host, `localhost`, any RFC 6761 special-use name). This
 check lives in one function so there is one place to extend the reserved list.
-**Amended in BG44:** the default blog alone may take the `BASE_DOMAIN` apex
-itself, through `trovato blog domain add default {BASE_DOMAIN}`
-(`tenant_service::add_domain`), so the network's own front page answers
-there as well as on `NETWORK_HOST`; the domain stays out of the default
-blog's address, which remains `SITE_URL`.
+**Amended in BG44:** the main site alone may take the `BASE_DOMAIN` apex
+itself, through `trovato site domain add default {BASE_DOMAIN}`
+(`tenant_service::add_domain`), so the main site's front page answers
+there as well as on `NETWORK_HOST`; the domain stays out of the main
+site's address, which remains `SITE_URL`.
 
-### A configured network host
+### The main site's host
 
 A `NETWORK_HOST` setting (env var, read at startup like `SITE_URL`) names the
 one host that serves signup, network administration, and incoming webhooks —
@@ -1155,52 +1268,52 @@ in `crates/kernel`. Two cases, both documented in the operator guide
 The guide states plainly: set `TRUSTED_PROXIES` to the proxy's address, or
 every per-IP rate limit bucket collapses onto the proxy's one IP.
 
-### Cache invalidation per blog
+### Cache invalidation per site
 
 **Amended by BG57.** Unchanged in what it caches; two lines below no
 longer hold under the self contained rule: sessions are per tenant with
 accounts since BG56, and the whole kind generation bump is reopened as
-per blog invalidation (S24, BG62, on Jeremy's ruling of 2026-12-12 that one
-blog's writes never clear another blog's cache).
+per site invalidation (S24, BG62, on Jeremy's ruling of 2026-12-12 that one
+site's writes never clear another site's cache).
 
-Every cache key that is per-blog data gains a tenant component so a write on
-blog A's generation bump, or Redis key, never touches blog B's entries:
+Every cache key that is per-site data gains a tenant component so a write on
+site A's generation bump, or Redis key, never touches site B's entries:
 
 - In-process moka caches (`permissions.rs` `user_cache`, the item, field
   access, gather, category and navigation caches): key type becomes
   `(Uuid, Uuid)` (tenant_id, existing key) rather than growing a second cache
   per tenant — one cache, tenant-qualified keys, so memory scales with active
-  working set rather than with blog count times cache capacity.
+  working set rather than with site count times cache capacity.
 - `RedirectCache` (`services/redirect.rs`): key becomes
   `(Uuid, String, String)` (tenant_id, path, language); the existing
-  10,000-entry cap is shared across all blogs (an LRU-style eviction, not a
-  per-blog slice) — acceptable because a redirect miss costs one indexed
-  database query, not a page failure.
-- A write on one blog invalidates that blog's entries only: `bump_tenant`
-  (`cache/generation.rs`) sends the blog and the kind as an entry in a Redis
-  stream, and every server drops that blog's entries of the kind and no
-  other's. A write that is not one blog's, an operator action on the network
+  10,000-entry cap is one cap for all sites, of which each site holds at most
+  a fifth (BG66a, see "Noisy neighbours"), so one site's distinct paths never
+  keep another's out.
+- A write on one site invalidates that site's entries only: `bump_tenant`
+  (`cache/generation.rs`) sends the site and the kind as an entry in a Redis
+  stream, and every server drops that site's entries of the kind and no
+  other's. A write that is not one site's, an operator action on the network
   host, a catalogue or template change, a Redis reset, still clears the whole
   kind. The mechanism, the kinds converted and the numbers are in
-  [Invalidation per blog](cache-invalidation.md#invalidation-per-blog).
+  [Invalidation per site](cache-invalidation.md#invalidation-per-site).
   History: until 2026-12-12 this section kept the whole-kind bump, on the
-  argument that a generation per blog would cost a locked map read on every
+  argument that a generation per site would cost a locked map read on every
   cache read; the measurement (a hit rate of about 1% with one write in ten
-  reads across 1,000 blogs) showed that choice cost more, and the stream needs
+  reads across 1,000 sites) showed that choice cost more, and the stream needs
   no read on the hot path.
 - Redis-backed state (sessions, rate limit buckets): sessions are
-  user-scoped, not blog-scoped, by the "WebAuthn and login" decision below,
-  so they need no tenant key. Rate limit buckets stay per-IP/per-user,
-  unchanged — a blog does not get its own rate-limit budget in this design;
-  abuse handling is explicitly a later run.
+  user-scoped, not site-scoped, by the "WebAuthn and login" decision below,
+  so they need no tenant key. Rate limit buckets stay per-IP/per-user, and
+  each site's own host also counts in a request and a write budget of the
+  site's (BG66a, see "Noisy neighbours").
 
-### Per-blog settings
+### Per-site settings
 
-**Amended by BG57.** A blog's settings are its own rows, and none falls
+**Amended by BG57.** A site's settings are its own rows, and none falls
 back to the network's: the fallback in `SiteConfig::get_for_tenant` and
 the network only registration and comment settings are violation V19, closed
-by part S15 (BG52a already gave a blog its name, slogan, front page and
-plugin variables). The network site's own rows stay the operator's,
+by part S15 (BG52a already gave a site its name, slogan, front page and
+plugin variables). The main site's own rows stay the operator's,
 including the infrastructure keys stored in the database. The `env:` rule
 below is unchanged.
 
@@ -1224,57 +1337,57 @@ settings are bit-for-bit unchanged after migrating.
 `env:`/`literal:` resolution (`get_resolved`, `site_config.rs:207`) applies
 only when reading for the default tenant — `get_resolved_for_tenant` for a
 non-default tenant returns the stored string unresolved, even if it happens
-to start with `env:`, so a blog owner's literal text is never treated as a
-secret reference and a blog role can never read an environment variable by
-typing the right prefix into a per-blog field. (This matches "a per blog
+to start with `env:`, so a site owner's literal text is never treated as a
+secret reference and a site role can never read an environment variable by
+typing the right prefix into a per-site field. (This matches "a per site
 `env:` value is returned literally" in Verification.)
 
-Blog roles may write only an explicit allowlist of per-blog keys — site
+Site roles may write only an explicit allowlist of per-site keys — site
 name, slogan, front-page gather choice, theme choice among installed
-themes, per-blog `SITE_URL` override (see below), comment defaults. A
+themes, per-site `SITE_URL` override (see below), comment defaults. A
 network-only key (`user_registration`, upload MIME allowlist, comment trust
 threshold defaults, rate-limit overrides, anything security-relevant) is
 always read through `SiteConfig::get`/`get_resolved` (default tenant, both
-unchanged signatures) regardless of what a blog's own row might hold — the
+unchanged signatures) regardless of what a site's own row might hold — the
 read path for those specific keys never calls `get_for_tenant` at all, so a
-blog row for a network-only key cannot override anything even if one exists
+site row for a network-only key cannot override anything even if one exists
 (and the write-side allowlist means one normally cannot exist, but the read
 side does not trust that invariant alone).
 
-Per-blog `SITE_URL`: derived at request time from the resolved tenant's
+Per-site `SITE_URL`: derived at request time from the resolved tenant's
 primary `tenant_domain` row (`https://{hostname}`), not stored as a
 `site_config` value — this avoids a second source of truth that could drift
 from `tenant_domain`. Feeds, sitemap, and canonical-link helpers that
 currently read `state.runtime().site_url` take a tenant-scoped accessor that
-falls back to the process-wide `SITE_URL` (the network host's own address)
+falls back to the process-wide `SITE_URL` (the main site's own address)
 only when no domain row exists yet (practically: during the tenant's own
 admin session before its first domain is attached, which cannot happen under
-this design since domain creation is part of blog creation).
+this design since domain creation is part of site creation).
 
 **Amended in part 5 (BG4g).** Built as `AppState::base_url`: the scheme,
 and a port when `SITE_URL` names one, come from `SITE_URL`, not a fixed
 `https`, so a development network on `http://localhost:3000` links its
-blogs as `http://{hostname}:3000`. A blog with no primary row uses its
+sites as `http://{hostname}:3000`. A site with no primary row uses its
 first domain (oldest, then by name) rather than `SITE_URL`; `SITE_URL` is
 left only for a tenant with no domain at all. The map is the resolution
 directory's, filled by the same statement.
 
-### WebAuthn and login across blogs
+### WebAuthn and login across sites
 
-An account belongs to one blog (BG56), and so do its sessions and its
+An account belongs to one site (BG56), and so do its sessions and its
 passkeys: a session is signed out on any other host, and a passkey is looked
-up among the blog's own accounts. (This section was written when accounts
+up among the site's own accounts. (This section was written when accounts
 were network wide; the relying party below is unchanged and is BG40's.) The existing
 WebAuthn relying party is built once from the process-wide `SITE_URL`
 (`state.rs:1121-1128`) and stays that way: the RP ID is the network's
-registrable domain (e.g. `trovato.site`), not a per-blog subdomain, because a
+registrable domain (e.g. `trovato.site`), not a per-site subdomain, because a
 WebAuthn credential's RP ID must be a registrable domain suffix of every
 origin it is used from — binding credentials to the network's base domain,
-rather than to whichever blog a user first registered on, is what lets the
-same passkey work when that user later visits a different blog on a
+rather than to whichever site a user first registered on, is what lets the
+same passkey work when that user later visits a different site on a
 different subdomain of the same base domain. A custom domain cannot
 participate in the same RP ID (a different eTLD), so a user signing in on a
-blog's custom domain authenticates against the network host (redirect
+site's custom domain authenticates against the main site (redirect
 through the existing session flow) rather than registering a second,
 domain-bound credential — documented as a known limitation, not fixed here,
 since WebAuthn's origin binding makes "one passkey, any domain" impossible
@@ -1283,8 +1396,8 @@ without a cross-origin ceremony this run does not build.
 **Amended in part 5 (BG4g): the code binds passkeys to `SITE_URL`'s own
 host, not to the base domain.** `services/webauthn.rs` `build_webauthn`
 takes the RP ID from `SITE_URL`'s host (`trovato.site` when the network is at the apex, not
-a blog host) and the origin from `SITE_URL` exactly, without
-`allow_subdomains`. So a passkey ceremony on any blog host, under the base
+a site host) and the origin from `SITE_URL` exactly, without
+`allow_subdomains`. So a passkey ceremony on any site host, under the base
 domain or not, fails the origin check, and passkeys work on the network
 host only. The relying party stays the network's, as decided; widening it
 (an RP ID of the base domain with subdomains allowed) changes which
@@ -1294,9 +1407,9 @@ part. The operator guide says so.
 ### Plugins
 
 
-**Amended by BG57.** A plugin variable a blog has not set reads the
+**Amended by BG57.** A plugin variable a site has not set reads the
 plugin's own default, not the network's row (S15). Queued jobs keep their
-blog; timers and `tap_cron` become per blog (S22, BG66b).
+site; timers and `tap_cron` become per site (S22, BG66b).
 No change to any existing SDK function signature (the frozen-API constraint).
 Tenant reaches plugin code through additive fields only:
 - `host/cache.rs` key format grows an optional tenant segment:
@@ -1313,7 +1426,7 @@ Tenant reaches plugin code through additive fields only:
 - Queue/cron jobs (`cron::ClaimedJob`, `services/embed_index::EmbedJobPayload`):
   gain an additive `tenant_id: Option<Uuid>` field, `None` meaning
   network-wide (today's only case). A job enqueued from a tenant-scoped
-  request path carries that tenant; a job's handler that touches per-blog
+  request path carries that tenant; a job's handler that touches per-site
   data reads it back and scopes its work, the same pattern `FileService`
   already has with `upload`/`upload_for_tenant`.
 - `db_policy.rs`'s `PROTECTED_TABLES` blocklist is unaffected; it already
@@ -1333,63 +1446,63 @@ Tenant reaches plugin code through additive fields only:
   passing, is the safer order — named here as explicit follow-up work, not
   silently deferred.
 
-### Plugins per blog
+### Plugins per site
 
-Plugin code is shared as a catalogue, and enablement is per blog. The
+Plugin code is shared as a catalogue, and enablement is per site. The
 operator installs, upgrades and removes plugin code and enables or disables a
-plugin network wide (`plugin_status`, unchanged); in `host` mode each blog
-then runs a catalogue plugin by the plugin's policy (`plugin_blog_policy`, no
-row meaning `required`) and, for `blog_choice` and `operator_assigned`, the
-blog's own row in `plugin_tenant`:
+plugin network wide (`plugin_status`, unchanged); in `host` mode each site
+then runs a catalogue plugin by the plugin's policy (`plugin_site_policy`, no
+row meaning `required`) and, for `site_choice` and `operator_assigned`, the
+site's own row in `plugin_tenant`:
 
-- `required`: every blog runs it; none can switch it off. The default, so
-  every existing plugin keeps running on every blog after the upgrade.
-- `blog_choice`: a blog runs it once the blog enables it; the seeded owner
-  role holds `administer blog plugins` for that.
-- `network_only`: no blog's own host runs it, and no blog is offered it.
-- `operator_assigned`: only the blogs the operator enabled it for run it
-  (`trovato blog plugin enable`), and no blog's own roles list, enable or
-  disable it, even where it runs. For one site's own plugin. Each per blog
-  row records whether the operator or the blog stored it, and only the
-  operator's rows count here: a row a blog's owner stored while the plugin
-  was `blog_choice` does not keep it running once the operator makes it
+- `required`: every site runs it; none can switch it off. The default, so
+  every existing plugin keeps running on every site after the upgrade.
+- `site_choice`: a site runs it once the site enables it; the seeded owner
+  role holds `administer site plugins` for that.
+- `network_only`: no site's own host runs it, and no site is offered it.
+- `operator_assigned`: only the sites the operator enabled it for run it
+  (`trovato site plugin enable`), and no site's own roles list, enable or
+  disable it, even where it runs. For one site's own plugin. Each per site
+  row records whether the operator or the site stored it, and only the
+  operator's rows count here: a row a site's owner stored while the plugin
+  was `site_choice` does not keep it running once the operator makes it
   `operator_assigned`.
 
 A switch is decided and stored under a share lock on the plugin's policy
-row, and a policy change takes that row's update lock, so a blog's switch
+row, and a policy change takes that row's update lock, so a site's switch
 decided on a policy the operator is replacing either finishes before the
 change or waits for it and then decides on the new policy.
 
-Where it is switched. The operator's screens are `/admin/network/blogs` and
-`/admin/network/plugins`, in the admin's Network group, on the network host
-only (`administer site`). A blog's own roles use `/admin/config/plugins`, in
-Configuration on the blog's own host only (`administer blog plugins`). Each
+Where it is switched. The operator's screens are `/admin/network/sites` and
+`/admin/network/plugins`, in the admin's Network group, on the main site
+only (`administer site`). A site's own roles use `/admin/config/plugins`, in
+Configuration on the site's own host only (`administer site plugins`). Each
 page exists on one kind of host: a registry entry says where (`At`), read
 from the request's tenant scope, so the sidebar, the dashboard, the landing
 pages, admin search and "Who can do this?" list a page exactly where its route
-answers, and the other hosts answer the not found page. The blog's page lists
-the `blog_choice` plugins with a switch and the `required` ones as on and
+answers, and the other hosts answer the not found page. The site's page lists
+the `site_choice` plugins with a switch and the `required` ones as on and
 locked, and never names a `network_only` or `operator_assigned` plugin: a post
 naming one is refused with the words an unknown plugin gets. Every switch is
 `set_by_member`, so a policy the operator changed after the page was drawn
 refuses that plugin under the lock above. Turning a plugin off asks first and
-says that the blog's pages and tiles stop while its data stays.
+says that the site's pages and tiles stop while its data stays.
 
-Two new tables rather than a wider `plugin_status`: the per blog rows and the
+Two new tables rather than a wider `plugin_status`: the per site rows and the
 policy touch none of `plugin_status`'s readers (the plugin admin, the CLI, the
 config export and import, the migration runner, startup), whose statements
 pinning its columns stay byte identical. Only `host` mode reads them.
 
-The decision is one in memory function, `plugin::blog_plugins::active_here`,
+The decision is one in memory function, `plugin::site_plugins::active_here`,
 answered from a snapshot loaded at startup in `host` mode and rebuilt on a
-`CacheKind::BlogPlugins` bump (and every minute, bounding a missed bump), so
+`CacheKind::SitePlugins` bump (and every minute, bounding a missed bump), so
 no request runs a query for it. Reloads run one at a time, so the last to
 finish holds what was stored last. Outside a `host` mode request (a single
 site, `header` mode, the CLI, a network wide job) it answers yes for
-everything enabled network wide, so nothing there changes. On a blog's host, and in a
+everything enabled network wide, so nothing there changes. On a site's host, and in a
 job enqueued from it, these ask it: the tap registry hands out no handler of
-a plugin the blog does not run (taps, form alteration, cron and queue work
-for the blog, field access and item access), the plugin gates and plugin
+a plugin the site does not run (taps, form alteration, cron and queue work
+for the site, field access and item access), the plugin gates and plugin
 served routes answer the not found page a path nothing serves answers, and
 the plugin's menu entries, local tasks, seeded gathers, gather filters,
 relationships and sorts, field kinds, static files, `plugin-api`
@@ -1397,14 +1510,14 @@ invocations and audit rows are absent, as are the OAuth, image style and
 locale services of those plugins. Cached field access answers carry the
 snapshot's epoch, so none made before a switch is read after it, and a
 change queues a purge of every page the edge cache holds, since a cached
-page may carry what the plugin rendered and pages carry no blog tag.
+page may carry what the plugin rendered and pages carry no site tag.
 
-**Amended in BG52b: the network host.** Part 10 answered yes for every
-plugin on the network host too, so a plugin the operator assigned to one blog
-(one site's own plugin) also ran, and served its routes, on the network's
-host. The network host now decides like a blog's host, for the network's own
-blog (the default tenant): a `blog_choice` or `operator_assigned` plugin runs
-there only when it is enabled for that blog (`trovato blog plugin enable
+**Amended in BG52b: the main site.** Part 10 answered yes for every
+plugin on the main site too, so a plugin the operator assigned to one site
+(one site's own plugin) also ran, and served its routes, on the main
+site. The main site now decides like a hosted site, for the default
+tenant: a `site_choice` or `operator_assigned` plugin runs
+there only when it is enabled for that site (`trovato site plugin enable
 default <plugin>`), while a `required` plugin runs there as everywhere and a
 `network_only` plugin runs there because that is where it belongs. The same
 `active_here` and `here` answer it, from the same snapshot, so the network
@@ -1414,7 +1527,7 @@ host still runs no query for it.
 V28, closed by parts S22 (BG66b) and S25.
 
 Not yet asked, and listed under "Left for later" in part 10: plugin timers,
-which are network wide (one per owner and name, with no blog, as part 4
+which are network wide (one per owner and name, with no site, as part 4
 left them); a plugin's network wide `tap_cron`; and the registries built
 once at startup from the network's plugins (assistant scopes, page builder
 components, declared permissions, plugin template directories), though
@@ -1423,73 +1536,73 @@ registered are stored definitions and stay, as they do when a plugin is
 disabled network wide.
 
 A plugin's migrations run once per install: the code is shared, its data is
-per blog. A disabled plugin's stored data on a blog stays where it is. Plugin
-cache keys, variables and jobs are already per blog (part 4). A plugin owned
-table holding one blog's content names its blog in `tenant_id`, stored by a
+per site. A disabled plugin's stored data on a site stays where it is. Plugin
+cache keys, variables and jobs are already per site (part 4). A plugin owned
+table holding one site's content names its site in `tenant_id`, stored by a
 trigger from the item the row is about (`book_page`, `item_translation`,
 `editing_lock`, `doc_ingest_status`; `redirect` since part 3). The owning
 plugin reads and writes those rows by item id, so its SQL over them is
-scoped to the blog on a blog host (`tenant_scope::PLUGIN_BLOG_TABLES`), and the trigger
-stores each row on its item's blog. Structured calls over them are filtered
-by blog since BG54a, and raw SQL since BG54b; see "Plugin storage per blog" below.
+scoped to the site on a site host (`tenant_scope::PLUGIN_SITE_TABLES`), and the trigger
+stores each row on its item's site. Structured calls over them are filtered
+by site since BG54a, and raw SQL since BG54b; see "Plugin storage per site" below.
 
-Blog uploaded plugin code (tier 2) is after 1.0. Catalogue code is vetted by
+Site uploaded plugin code (tier 2) is after 1.0. Catalogue code is vetted by
 the operator, which is why `raw_sql` and the per plugin table allowlist in
-`plugin/db_policy.rs` are acceptable for it. Code a blog uploads would need
-more: no raw SQL at all; database access the host scopes to the blog (every
-structured read filtered by the blog, every write storing it, unique keys
-that include it); fuel metering on, so one blog's plugin cannot spend
-another's CPU; and its migrations namespaced per blog or refused, since a
-shared table created by one blog's code is a channel to every other blog.
+`plugin/db_policy.rs` are acceptable for it. Code a site uploads would need
+more: no raw SQL at all; database access the host scopes to the site (every
+structured read filtered by the site, every write storing it, unique keys
+that include it); fuel metering on, so one site's plugin cannot spend
+another's CPU; and its migrations namespaced per site or refused, since a
+shared table created by one site's code is a channel to every other site.
 
-### Plugin storage per blog
+### Plugin storage per site
 
-BG54a. Hosted tenancy part 2 refused, on a blog's own host, every plugin
-statement that named a per blog table, because plugin SQL names no blog
-and would read or change every blog's rows. Catalogue plugins are vetted by
+BG54a. Hosted tenancy part 2 refused, on a site's own host, every plugin
+statement that named a per site table, because plugin SQL names no site
+and would read or change every site's rows. Catalogue plugins are vetted by
 the operator, which is why `raw_sql` and the per plugin table allowlist are
-acceptable for them; what they lacked on a blog host was scoping. The host
+acceptable for them; what they lacked on a site host was scoping. The host
 now scopes the structured calls itself, so a plugin written with no notion
-of blogs reads and writes only the request's blog there.
+of sites reads and writes only the request's site there.
 
-**What is scoped.** On a blog's own host (`tenant_scope::on_blog_host()`,
-which a job enqueued from a blog runs on too), a structured call (`select`,
+**What is scoped.** On a site's own host (`tenant_scope::on_site_host()`,
+which a job enqueued from a site runs on too), a structured call (`select`,
 `insert`, `insert-many`, `update`, `delete`, `upsert`, and every op of
 `batch`, which runs through the same statement builders) on any of these
-tables is filtered and stamped by the request's blog instead of refused:
-`tenant_scope::PER_BLOG_TABLES`, `tenant_scope::BLOG_TAGGED_TABLES`,
-`tenant_scope::PLUGIN_BLOG_TABLES`, and every table a loaded plugin declares
-per blog (below). Off a blog host (the network host, `header` mode, a single
+tables is filtered and stamped by the request's site instead of refused:
+`tenant_scope::PER_SITE_TABLES`, `tenant_scope::SITE_TAGGED_TABLES`,
+`tenant_scope::PLUGIN_SITE_TABLES`, and every table a loaded plugin declares
+per site (below). Off a site host (the main site, `header` mode, a single
 site, the CLI, a network wide job) nothing changes. The allowlist
 (`db_tables`, `DbPolicy::check_table`) and the protected tables with their
 owner exemptions keep every refusal they had. The kernel's own claims and
 references (`item_unique`, `item_reference`), written only by the kernel's
-item writes, stay refused on a blog host, as does a scoped table that has no
+item writes, stay refused on a site host, as does a scoped table that has no
 `tenant_id` column (`group_membership_role`): fail closed.
 
 **Filtered and stamped.** Whether a table's `tenant_id` may be `NULL` is read
 from the catalog, once per table per process (`host::table_shape`):
 
-- A read adds `tenant_id = '<blog>'` to the statement's conditions. Where
+- A read adds `tenant_id = '<site>'` to the statement's conditions. Where
   `NULL` means network wide (`group_type`, `gather_query`, `plugin_queue`
-  and the other `BLOG_TAGGED_TABLES` whose column is nullable), it adds
-  `(tenant_id = '<blog>' OR tenant_id IS NULL)`: the network's rows are
-  every blog's to read. Only the kernel's tables say so: a declared plugin
+  and the other `SITE_TAGGED_TABLES` whose column is nullable), it adds
+  `(tenant_id = '<site>' OR tenant_id IS NULL)`: the network's rows are
+  every site's to read. Only the kernel's tables say so: a declared plugin
   table whose `tenant_id` may be `NULL` keeps its `NULL` rows from every
-  blog.
-- An insert (and every row of `insert-many`) stores `tenant_id = '<blog>'`,
+  site.
+- An insert (and every row of `insert-many`) stores `tenant_id = '<site>'`,
   whatever the plugin sent; a different value is overridden and logged.
-- An update or delete adds `tenant_id = '<blog>'` to its conditions, with no
-  `OR tenant_id IS NULL`, so a network row is never written from a blog's
+- An update or delete adds `tenant_id = '<site>'` to its conditions, with no
+  `OR tenant_id IS NULL`, so a network row is never written from a site's
   host: the write changes nothing, and a guarded `batch` op is refused with
   `ERR_DB_GUARD_UNMATCHED`. An update (or an upsert's update list) that names
   `tenant_id` is refused with `ERR_PARAM_DESERIALIZE`.
-- An upsert stores the blog as an insert does; its conflict target gains
+- An upsert stores the site as an insert does; its conflict target gains
   `tenant_id` when the table's unique key is the target plus `tenant_id`;
-  and its `DO UPDATE` carries `WHERE <table>.tenant_id = '<blog>'`, so a
-  conflict with another blog's or the network's row updates nothing.
+  and its `DO UPDATE` carries `WHERE <table>.tenant_id = '<site>'`, so a
+  conflict with another site's or the network's row updates nothing.
 
-The blog is inlined as `tenant_scope::sql_filter` inlines it, a printed
+The site is inlined as `tenant_scope::sql_filter` inlines it, a printed
 `Uuid`, never taken from plugin input. A text value bound for a column that
 is not text (a `uuid`, a number, `jsonb`) is cast to the column's type,
 `$n::uuid`, read from the same catalog shape: before, such a statement
@@ -1497,30 +1610,30 @@ failed (`uuid = text`), which is why `trovato_spam`'s verdict write by
 comment id never landed anywhere; a statement that ran before runs with the
 same text.
 
-**Plugin tables declared per blog.** A new optional manifest key,
-`[capabilities] blog_tables`, lists the plugin's own tables whose rows each
-belong to one blog. Adding a key is allowed by the frozen contract; no
+**Plugin tables declared per site.** A new optional manifest key,
+`[capabilities] site_tables`, lists the plugin's own tables whose rows each
+belong to one site. Adding a key is allowed by the frozen contract; no
 existing key changes. Each listed table must also be in `db_tables`, be a
 valid identifier in lowercase (the kernel's DDL names it unquoted, where
-PostgreSQL folds `Item` to the kernel's `item`) and not be a kernel table (a per blog, blog tagged,
+PostgreSQL folds `Item` to the kernel's `item`) and not be a kernel table (a per site, site tagged,
 network only or protected table), checked when the manifest loads, and must
 be created by the plugin's own migrations, checked when they run. After the
 plugin's migrations, on every start, the kernel makes each declared table
-per blog (`plugin::blog_tables::make_per_blog`), in the migration runner's
+per site (`plugin::site_tables::make_per_site`), in the migration runner's
 transaction and logged per table, reading the catalog first so a table
-already per blog takes no lock:
+already per site takes no lock:
 
 - `tenant_id UUID NOT NULL DEFAULT '<network tenant>'` (the kernel's
   `DEFAULT_TENANT_ID`) when the table has none, so every existing row, and
   every row of a single site, is the network's, as before;
 - every unique constraint and unique index that does not have `tenant_id`
   among its key columns (an `INCLUDE` column makes nothing unique), rebuilt from its own definition with `tenant_id` first, so two
-  blogs may each hold a row of one key. A primary key is the row's identity
+  sites may each hold a row of one key. A primary key is the row's identity
   and stays as it is (a plugin keys rows by a generated id or by an item's,
-  which no two blogs share), as does a unique key a foreign key depends on;
+  which no two sites share), as does a unique key a foreign key depends on;
 - an index that leads with `tenant_id`, unless a widened key already does.
 
-Off a blog host a structured upsert whose target was a widened key finds it
+Off a site host a structured upsert whose target was a widened key finds it
 the same way (`ON CONFLICT (tenant_id, slug)`, the row's `tenant_id` the
 network's), so a single site's upsert keeps working after the key widens.
 A plugin's own raw SQL naming a widened key in `ON CONFLICT` must name
@@ -1530,32 +1643,32 @@ the old key, cannot run against the widened table: such a declaration ships
 in a release that is not served beside the one before it. No in tree plugin
 declares such a table.
 
-**Gathers and `query.run`.** On a blog's own host a gather, and a plugin's
+**Gathers and `query.run`.** On a site's own host a gather, and a plugin's
 `query.run`, over a declared table, as the base or a join, lists the
-request's blog's rows only, as over the kernel's per blog tables
-(`tenant_scope::gathers_per_blog`). Off a blog's host they read it as
+request's site's rows only, as over the kernel's per site tables
+(`tenant_scope::gathers_per_site`). Off a site's host they read it as
 before.
 
-**The four plugin blog content tables** (`book_page`, `item_translation`,
+**The four plugin site content tables** (`book_page`, `item_translation`,
 `editing_lock`, `doc_ingest_status`) stay trigger stamped: their triggers
-store the item's blog whatever writes the row. Their plugins declare them in
-`blog_tables` too, so one rule covers every table; the helper finds the
+store the item's site whatever writes the row. Their plugins declare them in
+`site_tables` too, so one rule covers every table; the helper finds the
 column there and adds the index. Structured calls over them are now filtered
-by blog. A structured write to one of them on a blog host that names an
-item the blog does not hold (or none) is refused with
-`ERR_ITEM_ACCESS_DENIED`: the trigger would store that item's blog, putting
-the row on another blog. Raw SQL over them stayed open on a blog host in BG54a, as
+by site. A structured write to one of them on a site host that names an
+item the site does not hold (or none) is refused with
+`ERR_ITEM_ACCESS_DENIED`: the trigger would store that item's site, putting
+the row on another site. Raw SQL over them stayed open on a site host in BG54a, as
 part 10 left it, because their plugins write them by raw SQL (the book's
 outline, the document ingest's status on every item save); BG54b scopes it,
 below.
 
-**Raw SQL (BG54b).** On a blog's own host `query-raw` and `execute-raw` are
+**Raw SQL (BG54b).** On a site's own host `query-raw` and `execute-raw` are
 parsed with the guard's parser (`host/sql_guard.rs`) and rewritten by
-`host/sql_scope.rs`; the printed statement is what runs. Off a blog host the
+`host/sql_scope.rs`; the printed statement is what runs. Off a site host the
 statement runs unchanged, byte for byte. The scoped tables are the same set
-BG54a scopes for structured calls: `PER_BLOG_TABLES`, `BLOG_TAGGED_TABLES`,
-`PLUGIN_BLOG_TABLES` and every table a loaded plugin declares in `blog_tables`.
-Every instance of one gains its blog predicate, by its alias (or its name):
+BG54a scopes for structured calls: `PER_SITE_TABLES`, `SITE_TAGGED_TABLES`,
+`PLUGIN_SITE_TABLES` and every table a loaded plugin declares in `site_tables`.
+Every instance of one gains its site predicate, by its alias (or its name):
 
 - in the `WHERE` of the `SELECT`, `UPDATE` or `DELETE` that names it in `FROM`,
   `USING` or an inner join;
@@ -1564,25 +1677,25 @@ Every instance of one gains its blog predicate, by its alias (or its name):
   its `ON`);
 - in every subquery, CTE, `UNION` branch and `EXISTS`, each on its own.
 
-A `BLOG_TAGGED_TABLES` read takes `(t.tenant_id = <blog> OR t.tenant_id IS
-NULL)`, the network's rows being every blog's; its writes, and every other
-scoped table, `t.tenant_id = <blog>`. The blog is a printed `Uuid` literal,
+A `SITE_TAGGED_TABLES` read takes `(t.tenant_id = <site> OR t.tenant_id IS
+NULL)`, the network's rows being every site's; its writes, and every other
+scoped table, `t.tenant_id = <site>`. The site is a printed `Uuid` literal,
 never plugin input.
 
 Writes. An `INSERT` into a scoped table gains a `tenant_id` column set to the
-blog, replacing a value the plugin supplied (logged as a warning); `INSERT ...
+site, replacing a value the plugin supplied (logged as a warning); `INSERT ...
 SELECT` has its `SELECT` scoped too, and needs a column list. `ON CONFLICT` must
 name a target, and the target gains `tenant_id` (a widened key of a declared
 table); the four trigger stamped tables are keyed by their item, so their target
 is left as written. An `UPDATE` that sets `tenant_id` is refused. A trigger
-stores the blog of the item a row of those four names, whatever the statement
+stores the site of the item a row of those four names, whatever the statement
 says, so before the statement commits the host checks that no row it wrote is
-another blog's, and rolls back and refuses with `item-access-denied` if one is
-(a book page or a conversion status for another blog's item).
+another site's, and rolls back and refuses with `item-access-denied` if one is
+(a book page or a conversion status for another site's item).
 
 **Refused shapes.** The rewriter fails closed: a shape it cannot scope is refused
 with `table-not-declared` and logged with the statement and the reason, never
-run unscoped. The guard rejects `TABLE x` first, with `ddl-rejected`. The rewriter refuses `ts_stat` (SQL text in a string), `item_search_vector` (reads items inside the database), `group_stats`, `group_membership_role` (no blog column) and `audit_log` (the network only);
+run unscoped. The guard rejects `TABLE x` first, with `ddl-rejected`. The rewriter refuses `ts_stat` (SQL text in a string), `item_search_vector` (reads items inside the database), `group_stats`, `group_membership_role` (no site column) and `audit_log` (the network only);
 a column alias list or an aliased join over a scoped table; a scoped
 table used as a function; a `FULL JOIN`, or an outer join with `USING` or
 `NATURAL`, over a scoped table; an `INSERT` with no column list, `DEFAULT
@@ -1594,81 +1707,81 @@ table named only through a view is not seen: no kernel view covers a scoped
 table. A plugin whose raw read is refused may fall back to a structured call, as
 `trovato_book` does for its outline reads, which join `item`.
 
-**Operator backfill.** A hosted operator whose plugin ran on one blog before
-it declared its tables moves the network's rows onto that blog:
-`trovato plugin blog-tables <plugin> --assign <blog>` sets `tenant_id` to
-the blog on every row of the plugin's declared tables that holds the
+**Operator backfill.** A hosted operator whose plugin ran on one site before
+it declared its tables moves the network's rows onto that site:
+`trovato plugin site-tables <plugin> --assign <site>` sets `tenant_id` to
+the site on every row of the plugin's declared tables that holds the
 network tenant, in one transaction, and prints the count per table;
 `--dry-run` makes the same moves, counts them and rolls back. It refuses
 unless the plugin is `operator_assigned` and the operator's own rows enable
-it on exactly that blog (a member's row runs nothing under that policy),
-because only then are all its rows that blog's; it holds the policy row
+it on exactly that site (a member's row runs nothing under that policy),
+because only then are all its rows that site's; it holds the policy row
 exclusively until it commits, so no switch lands meanwhile. A trigger
 stamped table keeps what its trigger stores, and a row the trigger keeps on
 the network is not counted as moved.
 
 **Left for later** (since BG57: S21 declares the remaining
-plugin tables that hold blog data, S22 and S25 take timers, `tap_cron` and
+plugin tables that hold site data, S22 and S25 take timers, `tap_cron` and
 the registries). Plugin
 timers, a plugin's network wide `tap_cron`, the startup registries, and the
 config export of plugin policy (follow ups named in part 10). Uploaded
-plugin code per blog, fuel metering and namespaced migrations (tier 2,
+plugin code per site, fuel metering and namespaced migrations (tier 2,
 after 1.0). `item_embed_status` (`trovato_semantic`), keyed by item but
-with no `tenant_id`, is not declared: its blog scoped jobs would stop seeing
+with no `tenant_id`, is not declared: its site scoped jobs would stop seeing
 the network's existing rows until a backfill by item, which the operator
 command does not do.
 
-### Uniqueness per blog
+### Uniqueness per site
 
-**Amended by BG57.** Gathers are no longer shared. A blog's gathers are its
+**Amended by BG57.** Gathers are no longer shared. A site's gathers are its
 own rows keyed `(tenant_id, query_id)`, a catalogue gather (shipped by the
 kernel or a plugin) is read by its identity and hash and may be shadowed by
-the blog's own copy, and a gather an operator writes on the network serves
-the network host only or is copied into blogs as a template (S7; see
-"Catalogue definitions, templates and a blog's own"). Tile machine names
-become unique per blog too. The amendments below are the history of parts 2,
+the site's own copy, and a gather an operator writes on the network serves
+the main site only or is copied into sites as a template (S7; see
+"Catalogue definitions, templates and a site's own"). Tile machine names
+become unique per site too. The amendments below are the history of parts 2,
 5 and 9.
 
 - `url_alias`: unique constraint becomes `(tenant_id, alias, language, stage_id)`.
 - `redirect`: gains `tenant_id` (its own migration, once it exists — see
   recheck above) and its lookup key becomes tenant-qualified the same way.
-- Gather queries: **shared**, not per-blog, chosen because it is the smaller
-  change — a blog-specific listing is expressed as a shared query's existing
+- Gather queries: **shared**, not per-site, chosen because it is the smaller
+  change — a site-specific listing is expressed as a shared query's existing
   tenant-scoped *filter* (every gather already takes a `WHERE` set; adding
   "scope to the request's tenant" is one more implicit filter clause applied
   by `GatherService`, rather than a second copy of every query definition per
-  blog). This reuses `GatherQueryBuilder::with_tenant` (previously dead code)
+  site). This reuses `GatherQueryBuilder::with_tenant` (previously dead code)
   as exactly this implicit filter's implementation.
 
   **Amended in part 2 (BG4d): the filter is the default, not an opt in.** In
-  `host` mode every gather over a per blog table (one that carries
+  `host` mode every gather over a per site table (one that carries
   `tenant_id`: `item`, `item_revision`, `comment`, `category`,
   `category_tag`, `category_tag_hierarchy`, `url_alias`, `menu_link`, `tile`,
-  `file_managed`, listed once in `tenant_scope::PER_BLOG_TABLES`) is filtered
-  to the request's blog. A definition opts out only with an explicit
-  `"network_wide": true`, and such a gather is served on the configured
-  network host only: on a blog's own host `GatherService::get_query` and
+  `file_managed`, listed once in `tenant_scope::PER_SITE_TABLES`) is filtered
+  to the request's site. A definition opts out only with an explicit
+  `"network_wide": true`, and such a gather is served on the main
+  site only: on a site's own host `GatherService::get_query` and
   every path lookup answer as if it did not exist, and if one is executed
   there anyway it is filtered like any other. The earlier wording
   (`scope: "tenant"` opts a query in) defaulted open: a definition someone
-  forgot to flag listed every blog's content on every blog, the exact leak
+  forgot to flag listed every site's content on every site, the exact leak
   this design exists to prevent, and nothing would ever notice the missing
   flag. Defaulting closed turns the same mistake into a listing that shows
-  only the blog's own rows, which is visible and harmless, and makes the
-  one deliberate cross blog listing (the network front page) say so in its
+  only the site's own rows, which is visible and harmless, and makes the
+  one deliberate cross site listing (the main site's front page) say so in its
   definition. In `default` mode nothing changes: no scope exists, so no
   filter is added and `network_wide` is ignored.
 
-  **Amended in part 5 (BG4g): a blog may own a gather.** "A gather route
-  and a feed added on a blog serve there and never on another" needs a
-  definition that belongs to one blog, so `gather_query` gains a nullable
+  **Amended in part 5 (BG4g): a site may own a gather.** "A gather route
+  and a feed added on a site serve there and never on another" needs a
+  definition that belongs to one site, so `gather_query` gains a nullable
   `tenant_id` (migration `20261227000100`, expand only: `NULL` is shared,
   and every existing row and every row an older binary writes stays
-  shared). A gather first saved on a blog's own host stores the blog; one
-  saved anywhere else is shared. Query ids stay globally unique. A blog's
+  shared). A gather first saved on a site's own host stores the site; one
+  saved anywhere else is shared. Query ids stay globally unique. A site's
   own gather is invisible on every other host (`GatherService::get_query`,
   `list_queries`, path lookups and tag routes), its routes and feed are in
-  that blog's router only, and a save or delete from a host that does not
+  that site's router only, and a save or delete from a host that does not
   see it changes nothing. The owner is kept beside the definition in
   `GatherService`, not in `GatherQuery`, so config files, the API and every
   plugin see the definition unchanged.
@@ -1682,130 +1795,130 @@ become unique per blog too. The amendments below are the history of parts 2,
   once at check time, not per request — this check runs only on a write, not
   on every read). `check_redirect` (`middleware/redirect.rs:30-38`) gains
   `/user` to its skip list, closing the exact phishing hole the prompt
-  names: a blog owner's redirect can no longer shadow `/user/login`.
+  names: a site owner's redirect can no longer shadow `/user/login`.
 
 ### Roles
 
 **Amended by BG57.** Accounts are BG56's, as landed (the bullet "An account
-belongs to one tenant" below). One thing below still changes: on a blog's
-host a user's effective roles are the blog's own only, their assignments on
-the blog plus the blog's `authenticated user` (or, signed out, its
+belongs to one tenant" below). One thing below still changes: on a site's
+host a user's effective roles are the site's own only, their assignments on
+the site plus the site's `authenticated user` (or, signed out, its
 `anonymous user`). Since BG56 no network assignment and no `users.is_admin`
-reaches a blog host, because only network accounts hold them and they do not
+reaches a site host, because only network accounts hold them and they do not
 sign in there; the network's implicit roles still add the network only
-grants they hold (`use ai`) on every blog (V5). Part S2 ends that: a network
-only permission the operator lets a blog use is granted by the operator to
-that blog's own role, so it moves with the blog. Operators act on a blog
-from the network host and the CLI. The network's plugin seeded roles are
-copied into each blog at creation (S4).
+grants they hold (`use ai`) on every site (V5). Part S2 ends that: a network
+only permission the operator lets a site use is granted by the operator to
+that site's own role, so it moves with the site. Operators act on a site
+from the main site and the CLI. The network's plugin seeded roles are
+copied into each site at creation (S4).
 
 **Replaced in part 8 (BG4i).** The first version of this section planned a
 fixed `role` column (`owner`, `author`, `moderator`) on `user_tenant`, checked
 beside every permission check. Jeremy ruled against it on 2026-12-02: it is a
 second role system beside the one every permission check and group type
 already use, and a group type, which maps site roles by name, could never
-name it, so a group could not say "authors of this blog" and a blog owner
-could never bypass group rules on their own blog. There is one role system,
-with roles and assignments optionally scoped to a blog:
+name it, so a group could not say "authors of this site" and a site owner
+could never bypass group rules on their own site. There is one role system,
+with roles and assignments optionally scoped to a site:
 
-- **An account belongs to one tenant (BG56).** `users.tenant_id` names a blog
-  or the default tenant (the network's own site). An account signs in on its
+- **An account belongs to one tenant (BG56).** `users.tenant_id` names a site
+  or the default tenant (the main site). An account signs in on its
   own tenant's host only, a session from another host is signed out there, and
   a name or an address is unique within a tenant, not across the install: two
-  blogs may each have a `jeremy`, and they are two accounts. Every id stays a
-  UUID and a blog's accounts point only at rows of that blog, so a blog can
+  sites may each have a `jeremy`, and they are two accounts. Every id stays a
+  UUID and a site's accounts point only at rows of that site, so a site can
   move to another install with its accounts. The network's administrators
   (`users.is_admin`, roles assigned network wide in `user_roles`) are default
-  tenant accounts: they administer blogs from the network host and the CLI,
-  and do not sign in on a blog's host. A blog's people hold its roles through
+  tenant accounts: they administer sites from the main site and the CLI,
+  and do not sign in on a site's host. A site's people hold its roles through
   `user_tenant_role`. Triggers keep it so: a network role is assigned to a
-  default tenant account only, a membership or blog role to an account of that
-  blog only, and an item, revision or comment names an author of its own
+  default tenant account only, a membership or site role to an account of that
+  site only, and an item, revision or comment names an author of its own
   tenant (the anonymous account excepted). This replaces the first design,
   which left `users` global.
 - A role is the network's (`roles.tenant_id` NULL, every row before part 8)
-  or one blog's own. A blog's role is an ordinary role: `role_permissions`
-  rows, the same permission names, the same checks. Its name on the blog is
+  or one site's own. A site's role is an ordinary role: `role_permissions`
+  rows, the same permission names, the same checks. Its name on the site is
   `roles.local_name`; `roles.name` holds `<local_name>@<tenant id>` as a
   storage key, because `roles (name)` is the key every plugin migration's
   `ON CONFLICT (name)` names and must stay unique (a key of name per tenant,
-  as first planned, breaks every such migration). Each blog's names are
-  unique among its own; two blogs each have an `author`.
+  as first planned, breaks every such migration). Each site's names are
+  unique among its own; two sites each have an `author`.
 - An assignment is network wide (`user_roles`, unchanged, every row before
-  part 8) or on one blog (`user_tenant_role (user_id, tenant_id, role_id)`,
-  which needs the user's `user_tenant` membership and goes with it). A blog
-  role is assigned on its own blog only and never network wide; two triggers
-  refuse either, whatever writes the row, and only a blog's own roles are
+  part 8) or on one site (`user_tenant_role (user_id, tenant_id, role_id)`,
+  which needs the user's `user_tenant` membership and goes with it). A site
+  role is assigned on its own site only and never network wide; two triggers
+  refuse either, whatever writes the row, and only a site's own roles are
   assigned on it (a network role is the network's, assigned network wide).
-  Blogs created before part 8 get the seeded roles from the migration, and
-  their members, each the blog's creator, hold `owner`. Keeping blog assignments out of `user_roles` (rather
+  Sites created before part 8 get the seeded roles from the migration, and
+  their members, each the site's creator, hold `owner`. Keeping site assignments out of `user_roles` (rather
   than widening its key with a nullable `tenant_id`) means every path that
-  is not on a blog, a single site above all, reads exactly the statements it
-  always did, and the previous release never sees a blog assignment.
+  is not on a site, a single site above all, reads exactly the statements it
+  always did, and the previous release never sees a site assignment.
 - **Effective roles.** A user's roles on a request are their network wide
-  assignments plus their assignments on the request's blog, nothing else.
-  `PermissionService` loads both into the one cache entry per (blog, user)
+  assignments plus their assignments on the request's site, nothing else.
+  `PermissionService` loads both into the one cache entry per (site, user)
   it already keeps (part 4), invalidated by the same `Permissions`
   generation, so a warm request costs no query and the anonymous read path
   never queries for roles at all. Every permission check (item access,
   Gather, comments, `tap_item_access` plugins through the context they are
   given) reads the context built from that entry, and so does the group
   rule: its `site_roles` are the context's role names and `bypass group
-  access` its permission, so group types map to blog roles by name with no
-  change to the group rule. Outside a blog (a single site, the network host,
+  access` its permission, so group types map to site roles by name with no
+  change to the group rule. Outside a site (a single site, the main site,
   the CLI) nothing beyond the network wide assignments is read. Network
   settings that name roles (the per-user rate limit) read the network wide
-  roles alone, so a blog role named like a network role is never mistaken
+  roles alone, so a site role named like a network role is never mistaken
   for it there.
-- **The implicit roles are the blog's own (BG52b).** On a blog's own host
-  a visitor who is not signed in holds the blog's `anonymous user` role and
-  every signed in account its `authenticated user` role, two ordinary blog roles assigned to
-  nobody, in place of the network's roles of those names. So a blog decides
+- **The implicit roles are the site's own (BG52b).** On a site's own host
+  a visitor who is not signed in holds the site's `anonymous user` role and
+  every signed in account its `authenticated user` role, two ordinary site roles assigned to
+  nobody, in place of the network's roles of those names. So a site decides
   what outsiders may do on it: taking `access content` from both closes its
   published items (the access rule's step 4 opens a published item to anyone
-  holding `access content`, and on this blog nobody outside its roles does)
-  without touching any other blog. A network only permission cannot be held
-  by a blog role, so the network's two roles still grant those (`use ai`) on
-  every blog; only what a blog role may hold moves. An account's own network
-  roles still apply on every blog, and `is_admin` is unchanged. The blog's
+  holding `access content`, and on this site nobody outside its roles does)
+  without touching any other site. A network only permission cannot be held
+  by a site role, so the network's two roles still grant those (`use ai`) on
+  every site; only what a site role may hold moves. An account's own network
+  roles still apply on every site, and `is_admin` is unchanged. The site's
   `authenticated user` role is read in the statement that reads the
-  account's assignments on the blog, and its `anonymous user` role in the
+  account's assignments on the site, and its `anonymous user` role in the
   one statement that read the network's for the anonymous visitor, so a load
   costs the statements it always did and a warm request none; the cache key
-  stays (blog, user). The network host, `header` mode and a single site read
+  stays (site, user). The main site, `header` mode and a single site read
   the network's two roles exactly as before. The database seeds both
-  whenever a row is inserted into `tenant` (a trigger, so a blog the
+  whenever a row is inserted into `tenant` (a trigger, so a site the
   previous release creates during a rolling upgrade gets them too), each
   holding what the network's role of that name grants at that moment that a
-  blog role may hold, so the blog behaves as before until a grant is removed
-  (`services::blog_roles::remove_permissions`, which also purges the edge
+  site role may hold, so the site behaves as before until a grant is removed
+  (`services::site_roles::remove_permissions`, which also purges the edge
   cache). The migration `20261231002100_blog_implicit_roles` adds the
-  trigger and seeds every existing blog the same way. A role of either name
-  a blog already had is kept and added to, and from the upgrade on it is
-  held by everyone on the blog's host, no longer by its members alone. A
-  network role holding the storage name a blog role needs
-  (`anonymous user@<blog id>`) stops the insert with an error rather than
-  leaving the blog without the role.
-- **Seeded roles.** `trovato blog create` seeds `owner` (everything on the
-  blog's content, its categories, comments, redirects and groups, `bypass
-  group access`, `administer blog members`; not `administer group types`,
-  which is network only until item types are per blog, because saving a
+  trigger and seeds every existing site the same way. A role of either name
+  a site already had is kept and added to, and from the upgrade on it is
+  held by everyone on the site's host, no longer by its members alone. A
+  network role holding the storage name a site role needs
+  (`anonymous user@<site id>`) stops the insert with an error rather than
+  leaving the site without the role.
+- **Seeded roles.** `trovato site create` seeds `owner` (everything on the
+  site's content, its categories, comments, redirects and groups, `bypass
+  group access`, `administer site members`; not `administer group types`,
+  which is network only until item types are per site, because saving a
   group type creates its item type), `author` (create
   content, edit and delete and publish their own, comments) and `moderator`
-  (moderate comments), and assigns `owner` to the owner. A blog adds its own
-  roles, or permissions to one, through `services::blog_roles::add_role`.
-- **Network only permissions.** No blog role ever reaches the network's
+  (moderate comments), and assigns `owner` to the owner. A site adds its own
+  roles, or permissions to one, through `services::site_roles::add_role`.
+- **Network only permissions.** No site role ever reaches the network's
   shared definitions (item types, gathers and text formats, plugins, access
   rules, stages), the network's accounts, an unfiltered text format, or
   theme and template editing, whatever it is named:
   `models::role::NETWORK_ONLY_PERMISSIONS` (and every `use <format>` beyond
-  a short allowlist) is refused when granted to a blog role and dropped from
-  what any assignment on a blog grants when it is read.
-- **Members.** `services::blog_roles::add_member` adds an account by its
-  exact username or email with one or more of the blog's roles; it answers
+  a short allowlist) is refused when granted to a site role and dropped from
+  what any assignment on a site grants when it is read.
+- **Members.** `services::site_roles::add_member` adds an account by its
+  exact username or email with one or more of the site's roles; it answers
   the same, from the same statements, whether or not the account exists.
-  `list_members` reads the blog's `user_tenant` rows, never the network's
-  account list. A blog role cannot reach `/admin/people` or any account
+  `list_members` reads the site's `user_tenant` rows, never the network's
+  account list. A site role cannot reach `/admin/people` or any account
   search (`administer users` and `access user profiles` are network only).
 
 ### Startup-only routers
@@ -1837,17 +1950,17 @@ fingerprint of the definitions skips a rebuild when nothing changed. The
 dynamic routes moved out of the kernel router into its fallback: a kernel
 route now wins over a gather route at the same path, where the merge used
 to panic at boot, and an overlap among the dynamic routes keeps the
-previous set and logs the error instead of panicking. Per blog: see
-"Uniqueness per blog" for the blog's own gathers each blog's router adds.
+previous set and logs the error instead of panicking. Per site: see
+"Uniqueness per site" for the site's own gathers each site's router adds.
 
-### Disabling a blog
+### Disabling a site
 
 A `tenant.status = false` row (column already exists) makes the host-mode
 resolver still match the hostname (so the tenant is still identified,
 not 404) but the route layer returns `503` with a plain "not available" page
-for any request whose session does not belong to that blog's owner/author
+for any request whose session does not belong to that site's owner/author
 set — checked once, right after tenant resolution, before any content
-lookup. The blog's own members can still log in and read (not list
+lookup. The site's own members can still log in and read (not list
 publicly) their content, per the prompt's explicit requirement, by checking
 `user_tenant` membership for the authenticated session before the 503
 short-circuit applies. This is the one path billing pauses and abuse
@@ -1856,7 +1969,7 @@ plus the one gate, no new column, no new state machine, so a later run adds
 a *reason* field without changing this gate's shape.
 
 **Built in part 8 (BG4i).** The gate is
-`middleware::tenant::refuse_on_disabled_blog`, called first by the
+`middleware::tenant::refuse_on_disabled_site`, called first by the
 maintenance layer (`check_maintenance`), which already answers a site wide
 503: inside the session layer (it reads the session's user) and outside
 every handler, before any content lookup. Tenant resolution runs outside
@@ -1864,46 +1977,46 @@ the session layer, so the gate cannot sit right beside it; a layer of its
 own was tried and pushed a deep test's future past its stack in debug
 builds, so it shares the maintenance layer, which costs no layer of its own.
 It reads the domain directory only: a reload loads the disabled
-blogs and their active members with the hostnames, so the gate costs no
+sites and their active members with the hostnames, so the gate costs no
 query, and a disable, enable or membership change bumps
 `CacheKind::TenantDomains`. A member is any active `user_tenant` row of the
-blog, whatever their roles. Exactly the sign in routes (`/user/login`,
+site, whatever their roles. Exactly the sign in routes (`/user/login`,
 `/user/login/json`, the passkey login pair, an external provider's start and
 callback), sign out and `/static/` stay reachable, or a member could never
-sign in on the blog's own host, where its session cookie lives; never a
+sign in on the site's own host, where its session cookie lives; never a
 prefix, so nothing else stored under them (an owner's redirect) answers.
 These are account routes, which no redirect or alias may take. Every other path
-answers a bare `503` "not available" (never `410`), not drawn in the blog's
-theme. Each disabled blog's entry is a struct, so a reason is one more
+answers a bare `503` "not available" (never `410`), not drawn in the site's
+theme. Each disabled site's entry is a struct, so a reason is one more
 field.
 
-### Creating a blog
+### Creating a site
 
-**Amended by BG57.** Creating a blog also copies the templates and the
+**Amended by BG57.** Creating a site also copies the templates and the
 plugin seeded roles into it (S4) and the network's categories (S8). Its
-owner is an account of the new blog (BG56).
+owner is an account of the new site (BG56).
 
-One service function, `TenantService::create_blog(machine_name, owner_user_id,
+One service function, `TenantService::create_site(machine_name, owner_user_id,
 custom_domain: Option<String>)`, called from both:
-- `trovato blog create <machine_name> --owner <user> [--domain <host>]` (CLI,
+- `trovato site create <machine_name> --owner <user> [--domain <host>]` (CLI,
   new subcommand).
-- A new admin screen (`/admin/network/blogs`, site-wide-administrator only).
+- A new admin screen (`/admin/network/sites`, site-wide-administrator only).
 
 Both go through the same function so there is exactly one code path that
 inserts the `tenant` row, the `tenant_domain` row(s), the `user_tenant` row
-for the owner, the blog's seeded roles and the owner's `owner` assignment
+for the owner, the site's seeded roles and the owner's `owner` assignment
 (part 8: `user_tenant_role`, not a column), and bumps the
 `CacheKind::TenantDomains` generation (and `CacheKind::Gather` if the new
-blog needs its own feed route) — "live without a restart" falls out of
+site needs its own feed route) — "live without a restart" falls out of
 reusing the generation-bump/rebuild mechanism above rather than being a
 separate guarantee to maintain.
 
 ### Signup (after 1.0)
 
-Signup lives on the network host and is by invite. An invite request form at
+Signup lives on the main site and is by invite. An invite request form at
 `/invite` comes first; signup itself follows after 1.0 and ends in
-`create_blog` with the new account as the blog's owner. `/invite` and
-`/signup` are kept free on the network host for them: on `main` at BG44
+`create_site` with the new account as the site's owner. `/invite` and
+`/signup` are kept free on the main site for them: on `main` at BG44
 nothing routes either (the only near names are the groups plugin's
 `/group/{id}/invite` and account registration at `/user/register`). Until
 then the network front page's "Request an invite" link
@@ -1912,8 +2025,8 @@ over. Nothing for this is built yet: no form, route, table or setting.
 
 ## What this design chose not to build (named explicitly)
 
-**Amended by BG57.** Two of these are reversed: per blog custom themes are
-built as a blog's own child theme stored as its data (S18, S19), and per
+**Amended by BG57.** Two of these are reversed: per site custom themes are
+built as a site's own child theme stored as its data (S18, S19), and per
 tenant cache invalidation is reopened (S24, BG62).
 
 - Self-service custom domains with DNS proof — backlog, per the prompt.
@@ -1923,9 +2036,8 @@ tenant cache invalidation is reopened (S24, BG62).
   default change at once.
 - A second WebAuthn ceremony for custom domains — documented limitation.
 - A per-tenant row cap or quota enforcement — abuse handling is out of scope
-  for this run by the prompt's own text; the `RedirectCache`'s shared
-  10,000-entry cap is the one place this design accepts a shared resource
-  without a per-blog carve-out, and says so.
+  for this run by the prompt's own text. (The `RedirectCache`'s cap, once
+  shared without a per-site carve-out, gives each site a share since BG66a.)
 
 None of the above breaks the frozen plugin API (all SDK-facing changes are
 additive fields) or weakens an existing security check, so this design
@@ -1933,58 +2045,58 @@ proceeds to the size-check split below rather than stopping to report.
 
 ## Size check / parts
 
-**BG57.** Parts 1 to 11 below are built. The work that makes every blog self
+**BG57.** Parts 1 to 11 below are built. The work that makes every site self
 contained is the "Self contained part plan" (S1 to S31) near the top of this
 document.
 
-The work runs as eleven parts (first planned as eight; groups, per blog
-definitions and per blog plugins were split out as their own parts). Part 1
+The work runs as eleven parts (first planned as eight; groups, per site
+definitions and per site plugins were split out as their own parts). Part 1
 is on `main`; the others follow it in order, each standing alone behind
 `TENANT_RESOLUTION_METHOD=host`.
 
-1. **Resolution, domains and per-blog settings** (landed, BG4c):
+1. **Resolution, domains and per-site settings** (landed, BG4c):
    `TenantResolution::Host`, the `tenant_domain` table, service and CLI
    create, the `site_config` composite key migration, the reserved-path
    check, `/user` added to `check_redirect`'s skip list, the
-   configured-network-host exemption and the certificate-authorization
+   main site host exemption and the certificate-authorization
    endpoint. No cache-key or role change. A single-site install's
    behaviour changes in one place only, the reserved paths: a new redirect
    or alias at a kernel path is refused, and a stored redirect from `/user`
    or `/user/...` is no longer followed (narrowed by B426 to the kernel's
-   account routes). Per-blog `SITE_URL`, first planned
-   here, moved to part 5. Per-blog settings are stored and readable;
-   rendering a blog's own site name and slogan waits for part 5, which
-   makes page building read the request's blog.
-2. **Items, revisions, comments, categories and gathers scoped by blog, with
+   account routes). Per-site `SITE_URL`, first planned
+   here, moved to part 5. Per-site settings are stored and readable;
+   rendering a site's own name and slogan waits for part 5, which
+   makes page building read the request's site.
+2. **Items, revisions, comments, categories and gathers scoped by site, with
    the isolation test suite** (landed, BG4d; see "What part 2 built").
-3. Aliases, redirects, files, menu links and tiles scoped by blog.
+3. Aliases, redirects, files, menu links and tiles scoped by site.
 4. In-process and Redis caches, plugin cache keys and variables, queue and
-   cron jobs scoped by blog.
-5. Per-blog site address, feeds, sitemap, canonical links and the
+   cron jobs scoped by site.
+5. Per-site address, feeds, sitemap, canonical links and the
    startup-built routers.
-6. Search and its tables scoped by blog (landed, BG4h; see "What part 6 built").
-7. Groups per blog (landed, BG4k; see "What part 7 built").
-8. Blog roles, group role mapping to them, per blog `bypass group access`
-   and disabling a blog (landed, BG4i; see "What part 8 built").
+6. Search and its tables scoped by site (landed, BG4h; see "What part 6 built").
+7. Groups per site (landed, BG4k; see "What part 7 built").
+8. Site roles, group role mapping to them, per site `bypass group access`
+   and disabling a site (landed, BG4i; see "What part 8 built").
 9. The admin screen, the route coverage test, screenshots and the benchmark
    (landed, BG4j, titled part 11; see "What part 11 built").
-10. Per blog item types, gather definitions and text formats (BG4l).
-11. Per blog plugin enabling (landed, BG4m, titled part 10 because it
+10. Per site item types, gather definitions and text formats (BG4l).
+11. Per site plugin enabling (landed, BG4m, titled part 10 because it
     landed before BG4j; see "What part 10 built").
 
 ## What this run built
 
 The BG4-2 run produced this design doc and the inventory, and built no code.
-BG4b built part 1 (resolution, domains and per-blog settings) against
+BG4b built part 1 (resolution, domains and per-site settings) against
 `origin/main` at `44458dcd`, after re-verifying every fact in "Problem
 statement recheck" (every tenancy-relevant path, `site_config.rs`,
 `middleware/tenant.rs`, `middleware/redirect.rs`, `tenant.rs` and
 `plugins/trovato_redirects/`, was unchanged since the recheck, so it held
 without amendment). BG4c merged that work onto current `main`, renamed its
 two migrations to sort after `main`'s newest, added the two tests part 1
-still owed (a blog's `env:NAME` setting is returned literally; a redirect or
+still owed (a site's `env:NAME` setting is returned literally; a redirect or
 alias source of `/it/user/login` or `/search` is refused at write time) and
-landed it. Per-blog `SITE_URL`, first planned for part 1, moved to part 5.
+landed it. Per-site `SITE_URL`, first planned for part 1, moved to part 5.
 Part 2 has since landed (see "What part 2 built (BG4d)"); parts 3 to 8 are
 not started; see "Left for a follow-up part" at the end.
 
@@ -2041,7 +2153,7 @@ not started; see "Left for a follow-up part" at the end.
   redirect from any other path under `/user/`, such as an imported
   `/user/1`, is served again and may be written, and the importer refuses
   an account route too.
-- `services::tenant_service::create_blog`, and `trovato blog create
+- `services::tenant_service::create_site`, and `trovato site create
   <machine_name> --owner <user> [--domain <host>]` calling it, live without
   a restart, by reusing the existing cache-generation-bump mechanism
   (`bump_from_cli`, the same pattern `user role-add` already uses).
@@ -2052,8 +2164,8 @@ not started; see "Left for a follow-up part" at the end.
   unit tests, `services::tenant_service`'s machine-name validation, and a new
   integration suite, `crates/kernel/tests/tenant_host_resolution_test.rs`:
   unknown host → 404 before the route runs, a missing `Host` header → 404,
-  the configured network host passes with no `tenant_domain` row at all, a
-  seeded blog hostname resolves (and survives uppercasing, a trailing dot,
+  the main site's configured host passes with no `tenant_domain` row at all, a
+  seeded site hostname resolves (and survives uppercasing, a trailing dot,
   and an explicit port), and removing a domain plus bumping the generation
   closes it again. `/metrics` is the probe throughout: not exempt from host
   resolution (unlike `/health`), and a deterministic `200` for a loopback
@@ -2061,7 +2173,7 @@ not started; see "Left for a follow-up part" at the end.
   is exactly what each case tests. BG4c added: a browser on an unknown host
   gets the same bare `404` (never the network's themed error page), only
   `/_tenant/domain-allowed` is exempt (not all of `/_tenant/`), reserved
-  blog names and custom domains are refused, a blog's `env:` value comes
+  site names and custom domains are refused, a site's `env:` value comes
   back literally, and a reserved redirect or alias source is refused at
   write time (service, item form and admin form) while `/user/login` still
   serves its login page.
@@ -2082,10 +2194,10 @@ not started; see "Left for a follow-up part" at the end.
 
 - **Parts 2 to 8**, listed in "Size check / parts" above. Part 2 has since
   landed (below); until parts 3 to 8 land, the tables and caches they name
-  are still shared across every blog on one install. The operator guide
+  are still shared across every site on one install. The operator guide
   (`docs/deployment/hosted-tenancy.md`) says this plainly, so `host` mode is
   not mistaken for a finished isolation guarantee. The CLI is the only way
-  to create a blog until part 8 adds the admin screen.
+  to create a site until part 8 adds the admin screen.
 - **`idna`/punycode round-trip edge cases** beyond `url::Host::parse`'s own
   behaviour (deliberately not re-tested here: that crate's own test suite
   covers IDNA normalisation; this run tests only that the kernel calls it and
@@ -2094,15 +2206,15 @@ not started; see "Left for a follow-up part" at the end.
 ## What part 2 built (BG4d)
 
 Re-verified against `main` first: `models/item.rs` never read `tenant_id`,
-every insert landed on the default blog through the column default, and
+every insert landed on the main site through the column default, and
 `GatherQueryBuilder::with_tenant` still had no caller, as the run prompt
 said. One fact differed: `category_tag_hierarchy` had no `tenant_id`, and
 this part adds it (migration `20261220000201`, existing rows on the default
 tenant).
 
-**How the request's blog reaches the models.** `resolve_tenant` runs every
+**How the request's site reaches the models.** `resolve_tenant` runs every
 `host` mode request inside a `tenant_scope::Scope` (a tokio task local
-holding the resolved tenant and whether the host is the network host), and
+holding the resolved tenant and whether the host is the main site's), and
 the item, revision, comment and category models and the gather service read
 it from there. Threading a tenant argument through every one of the few
 hundred callers, and through the frozen plugin API, was the alternative; the
@@ -2116,62 +2228,62 @@ gives jobs a tenant.
 - **Reads** filter by the scope inside the statement that already runs (an
   extra `AND tenant_id = '...'` condition, the UUID written into the text
   since it cannot carry request input), so no query is added. A point load
-  of another blog's item, revision, comment, vocabulary or tag answers "not
+  of another site's item, revision, comment, vocabulary or tag answers "not
   found", and so does every route built on it (page, JSON API, edit form and
   save, revision list, preview and revert, comment list, post, edit and
   permalink, tag and vocabulary API).
-- **Writes** store the request's blog: an item through its insert, a
+- **Writes** store the request's site: an item through its insert, a
   revision, comment or hierarchy row through its parent's `tenant_id` in the
-  same statement, so a revision of a blog item made by cron still lands on
-  that blog. Updates and deletes carry the same filter, so even a caller
-  that skipped the load cannot touch another blog's row.
+  same statement, so a revision of a site item made by cron still lands on
+  that site. Updates and deletes carry the same filter, so even a caller
+  that skipped the load cannot touch another site's row.
 - **Vocabularies and stages.** A vocabulary (`category`) of the default
-  tenant is shared by every blog, like an item type; one created on a blog
-  is that blog's alone, and only the owning blog can edit or delete it. Tags
-  are always per blog, except the workflow stages (tags of the `stages`
-  vocabulary), which every blog shares.
+  tenant is shared by every site, like an item type; one created on a site
+  is that site's alone, and only the owning site can edit or delete it. Tags
+  are always per site, except the workflow stages (tags of the `stages`
+  vocabulary), which every site shares.
 - **Caches keyed by id alone** were the one place a filter in SQL was not
-  enough: the item cache now keeps each item's blog beside it and checks it
+  enough: the item cache now keeps each item's site beside it and checks it
   on every read, and the category service's vocabulary and tag list caches
-  key by blog in `host` mode (unchanged keys outside it).
+  key by site in `host` mode (unchanged keys outside it).
 
-- **Gathers** over a per blog table add the request's blog to the base
-  table and to every join onto another per blog table (the join condition,
-  not the `WHERE`, so a left join to another blog's row comes back empty
+- **Gathers** over a per site table add the request's site to the base
+  table and to every join onto another per site table (the join condition,
+  not the `WHERE`, so a left join to another site's row comes back empty
   rather than dropping the row). A gather over the network's `audit_log`,
-  which has no `tenant_id` yet and records every blog's titles, is not
-  served on a blog host at all, and nor is `/admin/reports/audit`.
+  which has no `tenant_id` yet and records every site's titles, is not
+  served on a site host at all, and nor is `/admin/reports/audit`.
   `GET /api/v1/query/{id}/execute` now answers `404` for a gather it does
   not know, or one not served on this host, as `GET /api/v1/query/{id}`
   already did (it answered `500` before).
-- **Network wide writes refused on a blog host:** publishing a stage, and
+- **Network wide writes refused on a site host:** publishing a stage, and
   creating, renaming or deleting a stage or a tag of the `stages`
-  vocabulary, run from the network host only, since they move or change
-  every blog's content at once. A new tag is checked against a vocabulary
-  the blog can see in the same insert, and a parent must be a tag of the
-  same blog.
-- **Joins from a shared base table** (a redirect, a record) onto a per blog
-  table reach the request's blog's rows only (and the network's
-  vocabularies and the workflow stages, which every blog sees). A
-  `network_wide` definition run directly on a blog host, not through the
+  vocabulary, run from the main site only, since they move or change
+  every site's content at once. A new tag is checked against a vocabulary
+  the site can see in the same insert, and a parent must be a tag of the
+  same site.
+- **Joins from a shared base table** (a redirect, a record) onto a per site
+  table reach the request's site's rows only (and the network's
+  vocabularies and the workflow stages, which every site sees). A
+  `network_wide` definition run directly on a site host, not through the
   registry, is refused as an unknown gather would be.
-- **Shared things a blog sees but does not own** (the network's
-  vocabularies, the workflow stages): an update from a blog host changes
+- **Shared things a site sees but does not own** (the network's
+  vocabularies, the workflow stages): an update from a site host changes
   nothing and reports nothing updated, a stage cannot be re-parented there,
-  and expanding a tag for a gather filter walks only the blog's own tree. A
-  parent that does not exist or is another blog's is refused and the
+  and expanding a tag for a gather filter walks only the site's own tree. A
+  parent that does not exist or is another site's is refused and the
   hierarchy left as it was (in every mode). A comment or forward revision is
-  written only on an item the request's blog can see.
-- **Plugin SQL** names no tenant, so the kernel adds the blog: on a blog host a
-  plugin's structured call and raw statement over a per blog table are scoped
-  to the blog (BG54a, BG54b; they were refused with `table-not-declared` until
+  written only on an item the request's site can see.
+- **Plugin SQL** names no tenant, so the kernel adds the site: on a site host a
+  plugin's structured call and raw statement over a per site table are scoped
+  to the site (BG54a, BG54b; they were refused with `table-not-declared` until
   then).
-  Default mode, cron, the CLI and the network host are unchanged.
-- **Caches:** a cached item of another blog answers "not found" without a
-  database read. A tag write still clears every blog's tag lists: the
+  Default mode, cron, the CLI and the main site are unchanged.
+- **Caches:** a cached item of another site answers "not found" without a
+  database read. A tag write still clears every site's tag lists: the
   cache generation bump that tells the other servers clears the whole kind
-  everywhere, the writing server included, so per blog invalidation needs
-  per blog generations (caches are part 4).
+  everywhere, the writing server included, so per site invalidation needs
+  per site generations (caches are part 4).
 - **Work that outlives the request handler** keeps the scope: the
   assistant's streamed reply (`tenant_scope::scoped_stream`) re-enters it on
   every poll, since the body is polled after the middleware returned.
@@ -2179,12 +2291,12 @@ gives jobs a tenant.
 **Left for later parts, named:** URL aliases, redirects, files, menus and
 tiles (part 3, built: see "What part 3 built"); caches, plugin storage (`host/db.rs` raw SQL from plugins,
 including the in-tree `trovato_book`, `trovato_series` and
-`trovato_scheduled_publishing`, refused on a blog host until then) and jobs
+`trovato_scheduled_publishing`, refused on a site host until then) and jobs
 (part 4); feeds, the sitemap and
 the startup-built routers (part 5); search (part 6); roles (part 7). Record
 gathers over plugin tables (which carry no `tenant_id`) are not filtered,
 the audit log gains a `tenant_id` only in a later part, and stage publishing
-per blog is not built (it is refused on a blog host instead); all are listed
+per site is not built (it is refused on a site host instead); all are listed
 in the pull request as open findings.
 
 
@@ -2198,24 +2310,24 @@ Re-verified against `main` first. The recheck matched the design for
 - `FileService::upload` passed `None` as the tenant and so stored no tenant
   at all: `store` never wrote `file_managed.tenant_id` (every file stayed on
   the default tenant through the column default) and used the tenant only to
-  pick the storage URI prefix. It now stores the request's blog.
+  pick the storage URI prefix. It now stores the request's site.
 - `file_managed` rows with no matching row were served as "unmanaged" files,
-  so simply filtering the row lookup by blog would have turned another
-  blog's file into an unmanaged one and served it. The access check
-  (`ItemService::file_access`) still finds the row, whatever blog it is on,
-  and answers `Denied` for a blog the request is not on, which every serving
+  so simply filtering the row lookup by site would have turned another
+  site's file into an unmanaged one and served it. The access check
+  (`ItemService::file_access`) still finds the row, whatever site it is on,
+  and answers `Denied` for a site the request is not on, which every serving
   route already turns into the same `404` a missing file gets.
 - `menu_link` had one unique index on `(path, menu_name, stage_id)` that
-  two blogs would collide on; `tile` has no uniqueness over its machine name
+  two sites would collide on; `tile` has no uniqueness over its machine name
   (the index was dropped with its column when stages moved to tags).
 
 **What changed.**
 
 - `url_alias`: migration `20261225000101` makes the unique key
   `(tenant_id, alias, language, stage_id)`. Every read, update and delete
-  in `models/url_alias.rs` carries the request's blog in the statement that
+  in `models/url_alias.rs` carries the request's site in the statement that
   already ran (no statement added), a create stores it, and `pathauto`'s
-  "is this alias taken" check looks at the blog's own aliases. Config
+  "is this alias taken" check looks at the site's own aliases. Config
   import's `ON CONFLICT` names the new key, and so do the two plugin seeds
   (`trovato_media`, `trovato_blog`) that named the old one.
 - `redirect` (the `trovato_redirects` plugin): its migration `004` adds
@@ -2226,47 +2338,47 @@ Re-verified against `main` first. The recheck matched the design for
   re-keys a colliding row; a redirect written twice with one source and
   language is refused now, where it was stored behind the newer one).
   `RedirectCache` is keyed
-  `(tenant_id, source, language)`; the 10,000 entry cap is still one cap
-  for every blog.
+  `(tenant_id, source, language)`; the 10,000 entry cap is one cap for
+  every site, of which each holds at most a fifth since BG66a.
 - Files: migration `20261225000102` adds `file_reference.tenant_id`
   (backfilled from the item; a stored reference from an item to a file of
-  another blog is deleted, and the media listing counts only items of the
-  file's own blog as vouching for it). Reads, listings, counts, updates and deletes of
-  `file_managed` filter by blog; a file of another blog is never servable,
+  another site is deleted, and the media listing counts only items of the
+  file's own site as vouching for it). Reads, listings, counts, updates and deletes of
+  `file_managed` filter by site; a file of another site is never servable,
   not even to an administrator. A write that names one (by path or by a
   File field id) is not refused, since a refusal would tell the writer the
   file exists: the reference insert skips it, as it skips a file that does
   not exist, and the write's permission check treats it as absent. The
-  accessibility report and the menu list counts read the blog's own rows
+  accessibility report and the menu list counts read the site's own rows
   only.
-- Menu links and tiles: reads and writes filter by blog; migration
+- Menu links and tiles: reads and writes filter by site; migration
   `20261225000103` makes the menu link key `(tenant_id, path, menu_name,
-  stage_id)`; the config menu cache is keyed by blog.
-- Writes that run on the network host or outside any blog (stage publish
-  and discard, config import, the CLI) keep each row on the blog it is on,
-  never the writer's: a file reference takes its item's blog (and only a
-  file of that blog), a stage's menu link deletes reach any blog's link,
-  as its alias statements always did, a stored file keeps the blog of the
+  stage_id)`; the config menu cache is keyed by site.
+- Writes that run on the main site or outside any site (stage publish
+  and discard, config import, the CLI) keep each row on the site it is on,
+  never the writer's: a file reference takes its item's site (and only a
+  file of that site), a stage's menu link deletes reach any site's link,
+  as its alias statements always did, a stored file keeps the site of the
   row it updates, and config import saves an alias already stored under its
-  id on that alias's blog. A redirect row exported before redirects named a
-  blog re-keys against the default blog's row.
+  id on that alias's site. A redirect row exported before redirects named a
+  site re-keys against the main site's row.
 - The redirect and menu caches are keyed by the request's scope (`None`
-  outside one), so an unfiltered lookup never fills the network host's
-  entry. A redirect source and language the blog already has is answered
+  outside one), so an unfiltered lookup never fills the main site's
+  entry. A redirect source and language the site already has is answered
   on the admin form as a form error, from the write's own unique constraint
   (no lookup first).
-- An alias path is one blog's: a stage publish that deletes an item deletes
-  the menu links to its aliases on the item's blog only, and clearing an
-  item's aliases on its stage clears that blog's.
+- An alias path is one site's: a stage publish that deletes an item deletes
+  the menu links to its aliases on the item's site only, and clearing an
+  item's aliases on its stage clears that site's.
 
 **Left for the startup router part.** `MenuRegistry` is built once at
-startup from the plugins' menu declarations, with no blog; it holds the
-network's own routes and nothing per blog, so it needed no change. Blog menu
-links are read per request from `menu_link` through the (now blog keyed)
+startup from the plugins' menu declarations, with no site; it holds the
+network's own routes and nothing per site, so it needed no change. Site menu
+links are read per request from `menu_link` through the (now site keyed)
 cache. Routers a plugin builds at startup remain the network's. Also not
 done here, by the task's scope: the sitemap's own `url_alias` read, the stage
 publish statements over `url_alias` and `menu_link`, and the nightly
-temporary file cleanup run across every blog's rows by design (it has no
+temporary file cleanup run across every site's rows by design (it has no
 request).
 
 ## What part 4 built (BG4f)
@@ -2294,51 +2406,51 @@ these places, and the code was followed:
 - In-process caches are keyed `(Option<tenant>, existing key)`, the tenant
   being `tenant_scope::tenant()` (`None` outside a `host` request, so a
   single site uses one key per entry as before): the permission cache
-  (`invalidate_user` now drops every blog's entry of the user), the field
-  access cache (a plugin's field rules may read its per blog variables), the
+  (`invalidate_user` now drops every site's entry of the user), the field
+  access cache (a plugin's field rules may read its per site variables), the
   category and tag list caches, the gather distinct values cache and the
   gather outbound alias cache, which part 3 had left keyed by query id
-  alone while the alias it caches is per blog. `CacheKind::bump` stays a
+  alone while the alias it caches is per site. `CacheKind::bump` stays a
   whole kind bump, as designed.
 - The plugin cache keys and tags are `plugin:{tenant}:{plugin}:{bin}:{key}`
-  on a blog and today's `plugin:{plugin}:{bin}:{key}` on the default tenant
+  on a site and today's `plugin:{plugin}:{bin}:{key}` on the default tenant
   and outside a scope (`host::plugin_cache_key`, unit tested byte for
   byte). Plugin variables are read with `SiteConfig::get_for_tenant` and
   written with `set_for_tenant` for `tenant_scope::write_tenant()`, so the
   default tenant runs the same single statement as before.
 - Jobs: migration `20261225000104` adds `plugin_queue.tenant_id` (nullable,
-  `NULL` network wide, cascading on blog delete) and
+  `NULL` network wide, cascading on site delete) and
   `config_revision.tenant_id` (existing rows on the default tenant). The
-  one job insert stores `tenant_scope::job_tenant()`: the request's blog,
-  or `NULL` on the network host and outside a scope. `EmbedJobPayload`
+  one job insert stores `tenant_scope::job_tenant()`: the request's site,
+  or `NULL` on the main site and outside a scope. `EmbedJobPayload`
   gains `tenant_id: Option<Uuid>`, left out of the payload when `None`.
   The claim returns the row's tenant in `ClaimedJob`, and both the plugin
   worker dispatch and the native embed job run inside
-  `tenant_scope::for_job`, the blog's scope, so every model read and write
-  and every plugin host call the job makes is that blog's.
+  `tenant_scope::for_job`, the site's scope, so every model read and write
+  and every plugin host call the job makes is that site's.
 - `config_revision` reads in the stage snapshot are limited, inside a
-  `host` request, to revisions of the request's blog; outside one the
+  `host` request, to revisions of the request's site; outside one the
   statements are unchanged.
-- `SiteConfig::get_for_tenant` reads a blog's value with the network's as
-  fallback in one statement (the blog's row ordered first), so a plugin
-  variable a blog inherits costs what it costs a single site, which keeps
+- `SiteConfig::get_for_tenant` reads a site's value with the network's as
+  fallback in one statement (the site's row ordered first), so a plugin
+  variable a site inherits costs what it costs a single site, which keeps
   its own single key statement.
-- `plugin_queue` and `config_revision` name their blog but are no plugin's
-  to read by blog: a plugin's own SQL over them is refused on a blog host
-  (`tenant_scope::BLOG_TAGGED_TABLES`), as over the per blog tables. The
+- `plugin_queue` and `config_revision` name their site but are no plugin's
+  to read by site: a plugin's own SQL over them is refused on a site host
+  (`tenant_scope::SITE_TAGGED_TABLES`), as over the per site tables. The
   dead-letter queue endpoints list, requeue and delete only the request's
-  blog's jobs on a blog's own host; the network host and a single site see
+  site's jobs on a site's own host; the main site and a single site see
   every job, as before.
 
-**Left for later.** Plugin timers stay network wide: making them per blog
+**Left for later.** Plugin timers stay network wide: making them per site
 means replacing their `(owner, name)` unique constraint, which the
 previous release's `ON CONFLICT (owner, name)` needs, so it is an expand in
-one release and a contract in the next. A queued blog job claimed by a
+one release and a contract in the next. A queued site job claimed by a
 server still on the previous release (a rolling deploy, a rollback) runs
 network wide. `tap_cron` and the kernel's own cron tasks run
 network wide, and the search index queue is the search part's. (Imports
-and the CLI wrote to the default blog then; the content importer takes
-`--blog` since B458, and config import and export since BG43a.)
+and the CLI wrote to the main site then; the content importer takes
+`--site` since B458, and config import and export since BG43a.)
 
 ## What part 5 built (BG4g)
 
@@ -2348,58 +2460,58 @@ these places, and the code was followed (each amended above):
 - The domain directory is a `parking_lot::RwLock`, not an `ArcSwap`; the
   router swap uses the same.
 - The WebAuthn relying party is `SITE_URL`'s host with an exact origin, so
-  passkeys work on the network host only.
-- Gather definitions are shared, so a route a blog adds could not be that
-  blog's alone without an owner: `gather_query.tenant_id` is added.
-- The sitemap listed every blog's items and aliases: its two statements
-  now carry the request's blog filter (nothing outside a `host` scope, so a
+  passkeys work on the main site only.
+- Gather definitions are shared, so a route a site adds could not be that
+  site's alone without an owner: `gather_query.tenant_id` is added.
+- The sitemap listed every site's items and aliases: its two statements
+  now carry the request's site filter (nothing outside a `host` scope, so a
   single site's statements are unchanged).
 - `SITE_URL` reaches absolute URLs through `RuntimeConfig::site_url` and the
   mail service's copy of it. The inventory, each marked:
 
 | Use | File, function | Scope |
 |---|---|---|
-| Feed channel, self and entry links | `routes/feed.rs` `serve_feed` | per blog |
-| Sitemap `<loc>` and alternates | `routes/sitemap.rs` `sitemap_xml` | per blog |
-| `robots.txt` `Sitemap:` line | `routes/sitemap.rs` `robots_txt` | per blog |
-| `/llms.txt` | `routes/sitemap.rs` `llms_txt` | per blog, its own `llms_txt` only |
-| Item page canonical and Open Graph links | `routes/item.rs` (`PageMeta::for_item`) | per blog |
-| Front page canonical link | `routes/helpers.rs` (`PageMeta::for_path`) | per blog |
-| Comment notice item link | `routes/comment.rs` `comment_mail_context` | per blog |
-| Group invitation links | `group/flows.rs` `group_url`, `my_groups_url` | per blog (BG39) |
-| Account verification, password reset, account admin mail | `routes/auth.rs`, `routes/password_reset.rs`, `routes/admin_user.rs` | per blog, address resolved at send (BG39) |
-| Plugin mail unsubscribe link and footer | `host/mail.rs` | per blog (BG39); the token stays network wide |
+| Feed channel, self and entry links | `routes/feed.rs` `serve_feed` | per site |
+| Sitemap `<loc>` and alternates | `routes/sitemap.rs` `sitemap_xml` | per site |
+| `robots.txt` `Sitemap:` line | `routes/sitemap.rs` `robots_txt` | per site |
+| `/llms.txt` | `routes/sitemap.rs` `llms_txt` | per site, its own `llms_txt` only |
+| Item page canonical and Open Graph links | `routes/item.rs` (`PageMeta::for_item`) | per site |
+| Front page canonical link | `routes/helpers.rs` (`PageMeta::for_path`) | per site |
+| Comment notice item link | `routes/comment.rs` `comment_mail_context` | per site |
+| Group invitation links | `group/flows.rs` `group_url`, `my_groups_url` | per site (BG39) |
+| Account verification, password reset, account admin mail | `routes/auth.rs`, `routes/password_reset.rs`, `routes/admin_user.rs` | per site, address resolved at send (BG39) |
+| Plugin mail unsubscribe link and footer | `host/mail.rs` | per site (BG39); the token stays network wide |
 | WebAuthn relying party | `state.rs` (`build_webauthn`) | network wide |
-| Form action origin kept by `full_html` | `content/filter.rs` `set_site_origin` | network wide: the filter is a process wide function with no directory or blog at hand, so on a blog an absolute action to its own address is dropped (the safe side); BG39 decided to leave it |
+| Form action origin kept by `full_html` | `content/filter.rs` `set_site_origin` | network wide: the filter is a process wide function with no directory or site at hand, so on a site an absolute action to its own address is dropped (the safe side); BG39 decided to leave it |
 | Boot warning for an unusable `SITE_URL` | `main.rs` (`SiteProblems::log`) | network wide |
 
-**What changed.** `AppState::base_url` gives the request's blog its
+**What changed.** `AppState::base_url` gives the request's site its
 address from the in-memory directory (`TenantDirectory::address_of`, filled
-by the one statement that fills the host map), and every per blog use above
-reads it; outside a `host` scope and on the network host it is `SITE_URL`
+by the one statement that fills the host map), and every per site use above
+reads it; outside a `host` scope and on the main site it is `SITE_URL`
 with any trailing slash dropped, exactly what the feeds and sitemap used.
 The four startup routers are `routes::live`, rebuilt and swapped as
-amended above, with one router per blog that owns a gather. Blogs may own
+amended above, with one router per site that owns a gather. Sites may own
 gathers (`gather_query.tenant_id`).
 
-A blog's own gather whose routes collide with another route in its blog's
+A site's own gather whose routes collide with another route in its site's
 router is left out of that router and logged; it never stops another
-audience's routes from building, nor the server from starting. A blog's own
+audience's routes from building, nor the server from starting. A site's own
 gather that asks for a path a shared gather serves (a route, a feed, its
-Atom path) is left out the same way, so a blog never takes over a shared
-route on its host. In `host` mode no router holds two blogs' own gathers.
+Atom path) is left out the same way, so a site never takes over a shared
+route on its host. In `host` mode no router holds two sites' own gathers.
 The checks that refuse a feed path before a gather is saved (the admin form
 and `trovato config import`) compare by the same split
 (`gather::GatherAudiences`, which `routes::live` builds its audiences from):
-a blog's own gather only with the shared gathers and that blog's own, a
-shared gather with every gather, since it is served on every blog (BG55). So
-two blogs may each declare `/rss.xml`, and each serves its own feed there.
-The owner compared by is the one the save stores: on a host, the blog the
-form is saved on (or shared on the network host), whatever id is named,
+a site's own gather only with the shared gathers and that site's own, a
+shared gather with every gather, since it is served on every site (BG55). So
+two sites may each declare `/rss.xml`, and each serves its own feed there.
+The owner compared by is the one the save stores: on a host, the site the
+form is saved on (or shared on the main site), whatever id is named,
 since a write to a gather another owner holds is refused; for an import, a
-stored gather's own owner, otherwise the `--blog` blog or shared. Config
+stored gather's own owner, otherwise the site `--site` names, or shared. Config
 import learns the mode from the install's `TENANT_RESOLUTION_METHOD`, not from
-`--blog`. Outside `host` mode every gather is compared with every other.
+`--site`. Outside `host` mode every gather is compared with every other.
 The feed autodiscovery links and the plan argument pages advertise from
 (`AppState::feeds`) are settled per audience from the same gathers and
 swapped in with the routers, where they used to be settled once at
@@ -2408,10 +2520,10 @@ it matched (`routes::live::LiveRoute`), which the request metrics and trace
 span read, since outside the kernel router it is only the fallback. The
 domain directory publishes its host map and its address map as one
 snapshot. `gather_query` joins the tables a plugin's own SQL is refused
-over on a blog host (`tenant_scope::BLOG_TAGGED_TABLES`).
+over on a site host (`tenant_scope::SITE_TAGGED_TABLES`).
 
 **Left for later.** Group invitation mail and the `full_html` form action
-origin still name the network. Passkeys on blog hosts. Two blogs cannot
+origin still name the network. Passkeys on site hosts. Two sites cannot
 each own a gather with the same query id. Because the live routes sit in
 the kernel router's fallback: a kernel route with a parameter now answers a
 path a static gather or plugin route used to win (`/users/featured`), a
@@ -2419,9 +2531,8 @@ live route at a kernel path with another method gets the kernel's `405`
 (putting both in one router would move every kernel route behind the
 fallback, where `check_redirect`'s `/user` guard no longer sees the
 matched route), and a language prefixed path reaches a gather route before an alias of the
-same path. A gather save rebuilds every blog's router on the request; at
-many blogs owning gathers, rebuilding only the changed blog's router would
-cap that.
+same path. A gather save rebuilds only the saving site's router since
+BG66a; a shared gather's save still rebuilds every one.
 
 ## What part 6 built (BG4h)
 
@@ -2440,7 +2551,7 @@ these places, and the code was followed:
   change queue that are each one per install, and serves it at
   `/static/pagefind/` to every host.
 - `ai_conversation` has a partial unique index, one open conversation per
-  person per scope, that two blogs would collide on; and the proposals a
+  person per scope, that two sites would collide on; and the proposals a
   conversation or a tool call makes (`tool_proposal`) are a table of their
   own, listed at `/admin/proposals`, which the inventory above did not name.
 - `item_embeddings` exists only where pgvector is installed.
@@ -2448,52 +2559,52 @@ these places, and the code was followed:
 **What changed.**
 
 - Search: the whole search predicate, the plugin granted rows included, and
-  the plugin region statement carry the request's blog filter (`AND
-  item.tenant_id = ...`, nothing outside a `host` scope). A search on a blog
-  finds, counts and pages that blog's items only, by keyword or prefix, on
+  the plugin region statement carry the request's site filter (`AND
+  item.tenant_id = ...`, nothing outside a `host` scope). A search on a site
+  finds, counts and pages that site's items only, by keyword or prefix, on
   the search page, the JSON search, the AI chat's retrieval and the search
   tool. The filter rides on the statements that already run, and Postgres
   combines the existing `idx_item_tenant_id` with the search GIN index in a
   `BitmapAnd`, so no index was added to `item`.
 - Embeddings: migration `20261228000102` adds `item_embeddings.tenant_id`
-  (existing rows take their item's blog) and an index on `(tenant_id,
-  model)`. A stored embedding takes its item's blog in the same statement;
+  (existing rows take their item's site) and an index on `(tenant_id,
+  model)`. A stored embedding takes its item's site in the same statement;
   the similarity search (the semantic gather filter) ranks the request's
-  blog's embeddings only, and the network host's own, except for a network
-  wide gather there, which ranks every blog's before its `LIMIT`. The embedding status counts and the backfill at
-  `/admin/embed` cover the blog's own items.
+  site's embeddings only, and the main site's own, except for a network
+  wide gather there, which ranks every site's before its `LIMIT`. The embedding status counts and the backfill at
+  `/admin/embed` cover the site's own items.
 - Statistics: migration `20261228000100` (`_incompatible_`: the previous
   release's flush names the old keys) keys `search_query_daily` by
   `(tenant_id, day, query)` and `search_daily` by `(tenant_id, day)`. A
-  search is counted in memory under the request's blog and flushed with it;
+  search is counted in memory under the request's site and flushed with it;
   a follow-up classification carries its request's scope to the classifier
-  task. `/admin/reports/search` reports the request's blog's rows only (the
-  network host its own). The AI query expansion cache is keyed by blog too,
-  so a hit never tells one blog what another blog's visitors searched for.
+  task. `/admin/reports/search` reports the request's site's rows only (the
+  main site its own). The AI query expansion cache is keyed by site too,
+  so a hit never tells one site what another site's visitors searched for.
 - Conversations: migration `20261228000101` adds `ai_conversation.tenant_id`
   and makes the open conversation index `(tenant_id, user_id, scope,
   scope_id)`; migration `20261228000103` adds `tool_proposal.tenant_id`. A
-  conversation and a proposal are stored on the request's blog, and read,
+  conversation and a proposal are stored on the request's site, and read,
   listed, continued and decided there only. The chat's history in a session
-  is kept under a per blog key.
+  is kept under a per site key.
 - The static index is **off in `host` mode**, as the run allowed when a per
-  blog bundle could not be built within this part: making it per blog means
+  site bundle could not be built within this part: making it per site means
   a ledger, chunk plan, term cache, change queue and output directory per
-  blog and a build job per blog. Cron does not build it (a warning at
+  site and a build job per site. Cron does not build it (a warning at
   startup says why), nothing under `/static/pagefind/` is served on any
   host, and the search page renders the server's results without starting
   the browser search. A single site keeps it as before.
-- The search tables join `tenant_scope::BLOG_TAGGED_TABLES`, so a plugin's
-  own SQL over them is refused on a blog host.
+- The search tables join `tenant_scope::SITE_TAGGED_TABLES`, so a plugin's
+  own SQL over them is refused on a site host.
 
-**Left for later.** A static index per blog, as above. The search settings
+**Left for later.** A static index per site, as above. The search settings
 (type boosts, analytics on or off, retention, the AI settings) stay the
 network's. In `host` mode cron empties the search index change queue
 rather than draining it, and requests a full rebuild for an install that
 later leaves `host` mode. The browser search's facet filters go with the
 static index; the server search has none.
-The MCP server binary runs its tools outside any blog scope. `reindex_bundle`
-recomputes every blog's items of a type, as types are shared.
+The MCP server binary runs its tools outside any site scope. `reindex_bundle`
+recomputes every site's items of a type, as types are shared.
 
 ## What part 7 built (BG4k)
 
@@ -2507,7 +2618,7 @@ places, and the code was followed:
   it as well as `group/service.rs`.
 - The importer writes no group rows: nothing under `crates/kernel/src/import/`
   names a group table or the group service, so there was no importer path
-  to hold to a blog.
+  to hold to a site.
 - The in-tree `trovato_groups` plugin reads `group_type`, `group_relationship`
   and `group_stats` with its own SQL for the public directory, a group's
   content tab and its counts.
@@ -2517,64 +2628,64 @@ places, and the code was followed:
 - Migration `20261231000100` (`_incompatible_`: the previous release's
   group type save names the old key as its `ON CONFLICT` arbiter) adds
   `group_type.tenant_id` (NULL is a network type, every existing row; a
-  blog's own type names it, and goes when the blog is deleted), replaces the
+  site's own type names it, and goes when the site is deleted), replaces the
   `machine_name` key with two partial unique indexes (the network's names,
-  and each blog's), and adds a trigger refusing a blog type that shadows a
-  network name or a network type that takes a blog's name, under a lock per
+  and each site's), and adds a trigger refusing a site type that shadows a
+  network name or a network type that takes a site's name, under a lock per
   name. It adds `group_relationship.tenant_id` (`NOT NULL`, the default
-  tenant by default; existing rows take their group item's blog), removes
-  any stored link of a group to an item on another blog (the item stays,
+  tenant by default; existing rows take their group item's site), removes
+  any stored link of a group to an item on another site (the item stays,
   outside the group, and the group's count follows), adds a trigger that
-  refuses a relationship not on its group's blog or a grouped item not on
+  refuses a relationship not on its group's site or a grouped item not on
   it, whatever writes the row, and an index on `(tenant_id, target_id,
   group_id)` for memberships.
 - Types: `GroupRules` holds every stored type with its owner and builds the
-  set each blog sees (the network's and its own) the first time the blog
-  asks; the network host, a single site and work outside a blog see the
+  set each site sees (the network's and its own) the first time the site
+  asks; the main site, a single site and work outside a site see the
   network's alone. A write about a locked group reads the set of the group's
-  own blog, whatever the current scope. `save_type` stores the request's
-  blog (none on the network host or outside a request) and refuses a name
-  the other side holds; a network type is checked against every blog's
-  types, since every blog sees it (it may not hold any blog's groups as its
-  content); `delete_type` on a blog deletes only its own. One rule
-  (`group::rules::visible_to`) says which types a blog sees, wherever the
+  own site, whatever the current scope. `save_type` stores the request's
+  site (none on the main site or outside a request) and refuses a name
+  the other side holds; a network type is checked against every site's
+  types, since every site sees it (it may not hold any site's groups as its
+  content); `delete_type` on a site deletes only its own. One rule
+  (`group::rules::visible_to`) says which types a site sees, wherever the
   types are read.
-- The one check: every group write locks the group with the request's blog
-  filter (`GroupService::lock_group_on_blog`), so another blog's group is
+- The one check: every group write locks the group with the request's site
+  filter (`GroupService::lock_group_on_site`), so another site's group is
   `NotAGroup`, as a missing one is; an item put in a group must be on the
-  group's blog (`NoItem` otherwise, as a missing item); an item created into
-  a group (`create_content_as`) must be on the group's blog; and every
-  relationship is stored with its group's blog. Members are accounts of that blog (a
+  group's site (`NoItem` otherwise, as a missing item); an item created into
+  a group (`create_content_as`) must be on the group's site; and every
+  relationship is stored with its group's site. Members are accounts of that site (a
   member named by id from another tenant is refused as a missing user), and the
-  relationship is the group's blog's.
+  relationship is the group's site's.
 - Reads: `stats`, `membership`, `individual_roles`, `groups_of_item`,
-  `standing`, `members` and `groups_of_user` carry the request's blog
-  filter; `list_types` and `get_type` show the blog's set.
-- Caches: a grant entry on a blog is keyed
-  `group:grants:blog:{blog}:{user}:...`, and computed from the viewer's
-  memberships of that blog's groups only; a blog type's epoch is
-  `group:grants:epoch:blog:{blog}:type:{name}`. A network type's epoch and
-  every key outside a blog are the keys they always were, so a single
+  `standing`, `members` and `groups_of_user` carry the request's site
+  filter; `list_types` and `get_type` show the site's set.
+- Caches: a grant entry on a site is keyed
+  `group:grants:site:{site}:{user}:...`, and computed from the viewer's
+  memberships of that site's groups only; a site type's epoch is
+  `group:grants:epoch:site:{site}:type:{name}`. A network type's epoch and
+  every key outside a site are the keys they always were, so a single
   site's cache is unchanged. The user epoch stays one per user: it is
-  replaced by a membership change on any blog, which retires that user's
-  entries on every blog, never fewer.
+  replaced by a membership change on any site, which retires that user's
+  entries on every site, never fewer.
 - Order: in Gather (both the page and the count query) and in every search
-  statement the blog filter now comes before the group predicate (the
-  sitemap's already did). The blog filter is the wall and group rules only
-  narrow what it admits, so a query that fails closed on the blog never
-  depends on a group rule to hide another blog's rows.
-- The group tables join `tenant_scope::BLOG_TAGGED_TABLES`, so a plugin's
-  own SQL over them is refused on a blog host. The `trovato_groups`
+  statement the site filter now comes before the group predicate (the
+  sitemap's already did). The site filter is the wall and group rules only
+  narrow what it admits, so a query that fails closed on the site never
+  depends on a group rule to hide another site's rows.
+- The group tables join `tenant_scope::SITE_TAGGED_TABLES`, so a plugin's
+  own SQL over them is refused on a site host. The `trovato_groups`
   directory lists the network's types only.
 
 **Left for later.** Group roles still map from the network's roles, and
-`bypass group access` is the network's, until blog roles (BG4i). The
+`bypass group access` is the network's, until site roles (BG4i). The
 `trovato_groups` plugin's directory, content tab and counts read the group
-tables with their own SQL, which is now refused on a blog host, so on a blog
+tables with their own SQL, which is now refused on a site host, so on a site
 those three show nothing until the plugin reads them through host calls
 (the member pages, joining and group type administration go through
-`group-api` and work). `tap_group_relationship` carries no blog field; it
-runs inside the request's scope. Outside a blog scope in `host` mode (the CLI, a network
+`group-api` and work). `tap_group_relationship` carries no site field; it
+runs inside the request's scope. Outside a site scope in `host` mode (the CLI, a network
 wide job) the item check and predicate see the network's types only.
 
 ## What part 8 built (BG4i)
@@ -2583,39 +2694,39 @@ Re-verified against `main` first (`b5356190` was the check of 2026-12-02;
 `51629ba3` the recheck). The recheck differed from the plan in these places,
 and the code was followed:
 
-- `PermissionService`'s cache was already keyed by (blog, user) since part
-  4, so effective roles needed no new cache, only a second source on a blog.
+- `PermissionService`'s cache was already keyed by (site, user) since part
+  4, so effective roles needed no new cache, only a second source on a site.
 - `roles (name)` is the `ON CONFLICT` arbiter of every plugin migration that
   seeds a role (`trovato_comments`, `trovato_media`, `trovato_categories`,
   `trovato_redirects`, `trovato_oauth2`, `trovato_image_styles`, `goose`)
   and of the test fixture, so the planned "unique name per tenant" key would
-  have broken them; the key stays and a blog role's `name` is a storage key.
+  have broken them; the key stays and a site role's `name` is a storage key.
 - `performance_test` pins the text of the three statements that load an
-  authenticated user's roles, so assignments on a blog went to a table of
+  authenticated user's roles, so assignments on a site went to a table of
   their own instead of a `tenant_id` on `user_roles`, which leaves those
   statements, and a single site, untouched.
-- No permission gates a blog's own settings yet (the settings screens ask for
+- No permission gates a site's own settings yet (the settings screens ask for
   `administer site`, which is network only); the owner's allowlisted
   settings arrive with the admin screens (BG4j).
 
 **What changed.** Migration `20261231000500` (expand only) adds
 `roles.tenant_id`, `roles.local_name` and `user_tenant_role`, with the two
-triggers above. `services::blog_roles` seeds, adds roles, adds, lists and
-removes members, and disables and enables a blog; `trovato blog member`,
-`role`, `disable` and `enable` call it. `PermissionService` adds the blog's
-assignments to the network's on a blog (one statement on a cold entry), and
+triggers above. `services::site_roles` seeds, adds roles, adds, lists and
+removes members, and disables and enables a site; `trovato site member`,
+`role`, `disable` and `enable` call it. `PermissionService` adds the site's
+assignments to the network's on a site (one statement on a cold entry), and
 keeps the network wide role names apart for the rate limit. The network's
 role lookups (`Role::list`, `find_by_name`, `find_by_id`, update, delete, and
-the config export and import) see network roles only, so a blog's role never
+the config export and import) see network roles only, so a site's role never
 becomes a config entity or appears on the network's role screens. The gate
-is `middleware::tenant::refuse_on_disabled_blog`, run first by the maintenance layer.
+is `middleware::tenant::refuse_on_disabled_site`, run first by the maintenance layer.
 
 **Left for later.** The admin screens for members, roles and disabling
 (BG4j). Adding a member by name is an operator or owner action with no
 invitation, so the member list shows the account once it is added; an
 invitation flow is out of scope. A network setting that names a role (a
 tile's role list, the field access reference plugin's role rules) matches a
-blog role of the same name on that blog; the rate limit and upload limits
+site role of the same name on that site; the rate limit and upload limits
 read network roles only.
 
 ## What part 9 built (BG4l)
@@ -2624,21 +2735,21 @@ Re-verified against `main` first. The recheck differed from the plan in
 these places, and the code was followed:
 
 - `gather_query` already had `tenant_id` (part 5), but its key stays
-  `query_id` alone, and its save let a blog's host update a shared (network)
-  gather and delete one. That is a blog role editing a network definition, so
-  the save and the delete now touch a shared gather from the network host or
-  a job only. Two blogs owning a gather of one `query_id` is not built (the
+  `query_id` alone, and its save let a site's host update a shared (network)
+  gather and delete one. That is a site role editing a network definition, so
+  the save and the delete now touch a shared gather from the main site or
+  a job only. Two sites owning a gather of one `query_id` is not built (the
   registry, the routes built from it and the feed addresses key on the id);
   see "Left for later".
 - `item_type (type)` and `text_format (format)` are the `ON CONFLICT`
   arbiters of the previous release, of every plugin registration and of
   several test fixtures, so, as with roles in part 8, the existing keys
-  stay. A blog's own definition is a row of a table of its own,
-  `blog_item_type` and `blog_text_format`, keyed `(tenant_id, name)`, and the
+  stay. A site's own definition is a row of a table of its own,
+  `site_item_type` and `site_text_format`, keyed `(tenant_id, name)`, and the
   existing tables stay exactly the network's.
-- `item.type` named `item_type(type)` as a foreign key, which a blog's type
+- `item.type` named `item_type(type)` as a foreign key, which a site's type
   cannot satisfy; it is replaced by triggers with the same meaning (an item's
-  type is a network type or its own blog's; a type that items use is not
+  type is a network type or its own site's; a type that items use is not
   deleted).
 - The kernel has no per type tables for field storage; fields live in the
   type's `settings` JSON, so they follow the type. `search_field_config` (read
@@ -2646,42 +2757,42 @@ these places, and the code was followed:
   by type name alone and were not widened; see "Left for later".
 
 **What changed.** Migration `20261231001000` (expand only) creates
-`blog_item_type`, the shadowing triggers (a blog's type never takes a network
-name, a network type never takes a blog's, under a lock per name), replaces
-the `item.type` foreign key with triggers, and gives every existing blog's
-owner role `administer blog item types`, `administer blog gathers` and
-`administer blog text formats`. Migration `20261231001100` creates
-`blog_text_format`, whose `filter` the database limits to `escape` and `html`,
-so no write of any kind stores an unfiltered blog format, with the same
+`site_item_type`, the shadowing triggers (a site's type never takes a network
+name, a network type never takes a site's, under a lock per name), replaces
+the `item.type` foreign key with triggers, and gives every existing site's
+owner role `administer site item types`, `administer site gathers` and
+`administer site text formats`. Migration `20261231001100` creates
+`site_text_format`, whose `filter` the database limits to `escape` and `html`,
+so no write of any kind stores an unfiltered site format, with the same
 shadowing triggers.
 
 - Models and registries resolve per request, from memory, through
-  `tenant_scope::blog_host_tenant`: `ContentTypeRegistry` holds a second cache
-  keyed `(blog, name)` beside the network's and answers the blog's own type
-  first, then the network's; the text format registry builds each blog's set
+  `tenant_scope::site_host_tenant`: `ContentTypeRegistry` holds a second cache
+  keyed `(site, name)` beside the network's and answers the site's own type
+  first, then the network's; the text format registry builds each site's set
   (network plus own) once when the formats load. Both are refilled by their
   writes, the existing generation bump and the periodic reload, so no query is
-  added on the read path. On a blog's host a write always goes to the blog's
+  added on the read path. On a site's host a write always goes to the site's
   own table, so a network type or format is never found there to edit.
-- Permissions: `administer blog item types`, `administer blog gathers` and
-  `administer blog text formats`, held by every blog's `owner` role and
-  network only in no sense: they are blog permissions. The admin screens
-  require `administer site` (`administer text formats` for formats) on the network host and a single site, and the
-  blog permission on a blog's host, where a definition that is not the
-  blog's own answers `404` as a missing one. `use <format>` for a format a
-  blog owns is the one `use ...` permission outside the network's list that a
-  blog role may hold, and only on that blog.
-- Single sites (`default` and `header` modes) and the network host see
+- Permissions: `administer site item types`, `administer site gathers` and
+  `administer site text formats`, held by every site's `owner` role and
+  network only in no sense: they are site permissions. The admin screens
+  require `administer site` (`administer text formats` for formats) on the main site and a single site, and the
+  site permission on a site's host, where a definition that is not the
+  site's own answers `404` as a missing one. `use <format>` for a format a
+  site owns is the one `use ...` permission outside the network's list that a
+  site role may hold, and only on that site.
+- Single sites (`default` and `header` modes) and the main site see
   the network's tables alone; nothing changed for them.
 
-**Left for later.** The same `query_id` on two blogs; a record kind for item
-types in the importer (an import into a blog uses the blog's own types, and
-a blog's own types are created at its admin screens or through its scope);
+**Left for later.** The same `query_id` on two sites; a record kind for item
+types in the importer (an import into a site uses the site's own types, and
+a site's own types are created at its admin screens or through its scope);
 `lens_config`, `search_field_config` and the static index job, which read the
 network's types only; pathauto patterns and display settings keyed by type
-name read the blog's own `site_config`, which is already per blog. A blog's
+name read the site's own `site_config`, which is already per site. A site's
 own roles for a format are granted by the network operator
-(`trovato blog role add`) until the admin screens for roles on a blog
+(`trovato site role add`) until the admin screens for roles on a site
 arrive (BG4j).
 
 ## What part 10 built (BG4m)
@@ -2697,37 +2808,37 @@ code was followed:
   but the set itself (`AppState::enabled_plugins`) is a runtime set that the
   plugin gates, plugin served routes, owned vocabulary routes and the admin
   navigation already read per request. Filtering that set and the tap
-  registry by the request's blog reached nearly every place at once.
+  registry by the request's site reached nearly every place at once.
 - Part 4 scoped plugin cache keys, variables and jobs, but no plugin owned
   table: only `redirect` (the plugin's own migration `004`, part 3) and the
   per user `external_identity` carried `tenant_id`. `book_page`,
-  `item_translation`, `editing_lock` and `doc_ingest_status` hold one blog's
+  `item_translation`, `editing_lock` and `doc_ingest_status` hold one site's
   content without it; each plugin gains a migration adding it.
   `doc_ingest_mapping` and `config_translation` hold definitions and
-  configuration, not blog content, and stay network tables; see "Left for
+  configuration, not site content, and stay network tables; see "Left for
   later".
-- `plugin/db_policy.rs` is unchanged but for `plugin_blog_policy` and
+- `plugin/db_policy.rs` is unchanged but for `plugin_site_policy` and
   `plugin_tenant` joining the protected tables.
 
 **What changed.** Migration `20261231001300` (expand only) creates
-`plugin_blog_policy` and `plugin_tenant` and gives every existing blog's
-owner role `administer blog plugins`. `plugin::blog_plugins` holds the
+`plugin_site_policy` and `plugin_tenant` and gives every existing site's
+owner role `administer site plugins`. `plugin::site_plugins` holds the
 snapshot, `active_here`, and the services: `set_policy` (`trovato plugin
-policy`), `set_for_blog` (`trovato blog plugin enable|disable`, the
-operator's, and the only way an `operator_assigned` plugin reaches a blog),
-`set_by_member` (a blog role with `administer blog plugins` on its own blog,
-`blog_choice` only) and `offered_to` (what a blog's roles see:
-`blog_choice` and `required`, never `network_only` or
+policy`), `set_for_site` (`trovato site plugin enable|disable`, the
+operator's, and the only way an `operator_assigned` plugin reaches a site),
+`set_by_member` (a site role with `administer site plugins` on its own site,
+`site_choice` only) and `offered_to` (what a site's roles see:
+`site_choice` and `required`, never `network_only` or
 `operator_assigned`). `plugin_tenant.set_by` keeps the operator's rows apart
-from a blog's, and only the operator's run an `operator_assigned` plugin.
+from a site's, and only the operator's run an `operator_assigned` plugin.
 `TapRegistry::get_handlers`, `has_tap` and `handler_count` (the last two
-reading the blog's plugins once and copying no handler),
+reading the site's plugins once and copying no handler),
 `AppState::is_plugin_enabled` and `enabled_plugins`, the menu registry's
 navigation and local tasks, `GatherService::serves`, the gather extension
 registry's filters, relationships and sorts, field kinds, plugin static
 files, `plugin-api` `invoke` and `plugin-exists`, and the audit trail ask
 `active_here`. The plugin gates, `/api` plugin routes and plugin served
-routes answer a plugin the blog does not run with the site's not found page,
+routes answer a plugin the site does not run with the site's not found page,
 so it cannot be told from an absent route.
 
 Plugins that declare one route shape (BG53): two plugins may declare one
@@ -2737,62 +2848,62 @@ method and path shape under different parameter names (`/group/:id`,
 registers one route per shape whose handler chooses per request
 (`SharedRoute::choose`): the first of them, in registry order (plugin weight,
 then name), that `AppState::is_plugin_enabled` (so `active_here`) admits.
-On a blog's own host that is the one the blog runs; off one it is the first
+On a site's own host that is the one the site runs; off one it is the first
 enabled network wide. Each is handed the parameters under the names it
 declared. A route of one plugin reads nothing new per request. Two of them
-running on one blog are served by the first and logged once per blog and
-shape; `blog_plugins::enable_for_blog`, which `trovato blog plugin enable`
+running on one site are served by the first and logged once per site and
+shape; `site_plugins::enable_for_site`, which `trovato site plugin enable`
 and the network screen's assign call, refuses that state before any write.
 A plugin route the kernel answers (a `KernelProbe` of the kernel routes,
 which runs no handler) or that axum refuses beside the gather, feed and
 owned vocabulary routes is skipped and logged once, and listed by `trovato
 plugin list`, so no plugin input can fail a router build. Four plugin migrations add
-`tenant_id` with a trigger taking the item's blog; the `editing_lock` one
+`tenant_id` with a trigger taking the item's site; the `editing_lock` one
 finds the item by its primary key and skips the lookup when a renewal leaves
 the locked entity alone.
 
-**Left for later.** The blog's plugin screen (with the admin screens,
+**Left for later.** The site's plugin screen (with the admin screens,
 BG4j), which calls `offered_to` and `set_by_member`. Scoping plugin storage in
-the host is "Plugin storage per blog" (BG54a, structured calls; BG54b, raw
-SQL). `doc_ingest_mapping` per blog item type and
-`config_translation` per blog configuration. A plugin's network wide
-`tap_cron` still runs once, unscoped; a plugin that should do per blog cron
-work enqueues per blog jobs. Plugin timers stay network wide (one per owner
-and name, with no blog), for the reason part 4 gives. The registries built
+the host is "Plugin storage per site" (BG54a, structured calls; BG54b, raw
+SQL). `doc_ingest_mapping` per site item type and
+`config_translation` per site configuration. A plugin's network wide
+`tap_cron` still runs once, unscoped; a plugin that should do per site cron
+work enqueues per site jobs. Plugin timers stay network wide (one per owner
+and name, with no site), for the reason part 4 gives. The registries built
 at startup (assistant scopes, page builder components, declared
-permissions, plugin template directories) are not filtered per blog, though
+permissions, plugin template directories) are not filtered per site, though
 every tap behind them is. The config export and import carry no policy or
-per blog row. Dependencies between catalogue plugins are not checked per
-blog: enabling a plugin on a blog does not enable what it depends on. A job
-queued on a blog before the blog disabled its plugin fails as one for an
+per site row. Dependencies between catalogue plugins are not checked per
+site: enabling a plugin on a site does not enable what it depends on. A job
+queued on a site before the site disabled its plugin fails as one for an
 absent plugin and is dead lettered rather than kept. A plugin chosen for a
-slot can be given a policy other than `required`. A blog created by the
+slot can be given a policy other than `required`. A site created by the
 previous release during the rollout has an owner role without `administer
-blog plugins`. The edge cache purge on a change is network wide, since pages
-carry no blog tag. The snapshot is read again in full every minute on every
+site plugins`. The edge cache purge on a change is network wide, since pages
+carry no site tag. The snapshot is read again in full every minute on every
 server.
 
 ## What part 11 built (BG4j)
 
 Titled part 11 because it landed after parts 9 and 10. Re-verified against
 `main` first: every service the screen needed existed except three, which
-were added beside the others (removing a blog's domain and making one
-primary in `services::tenant_service`, and `blog_plugins::blogs_running`,
-read from the snapshot), and `tenant_service::create_blog` now names the
+were added beside the others (removing a site's domain and making one
+primary in `services::tenant_service`, and `site_plugins::sites_running`,
+read from the snapshot), and `tenant_service::create_site` now names the
 field a refusal is about, so the screen can show it beside that field.
 
-**The admin screen.** `routes::admin_network`, at `/admin/network/blogs`,
-`/admin/network/blogs/{blog}` and `/admin/network/plugins`, for a holder of
-`administer site` on the network host in `host` mode. On a blog's host and
+**The admin screen.** `routes::admin_network`, at `/admin/network/sites`,
+`/admin/network/sites/{site}` and `/admin/network/plugins`, for a holder of
+`administer site` on the main site in `host` mode. On a site's host and
 on a single site every route is the site's not found page, for everyone, so
 the screen cannot be told from a path nothing serves; the dashboard links to
-it on the network host only. A network administrator lists the blogs,
+it on the main site only. A network administrator lists the sites,
 creates one (machine name, display name, owner by exact username or email,
-an optional custom domain), adds and removes a blog's domains and makes one
+an optional custom domain), adds and removes a site's domains and makes one
 primary, adds members by exact username or email with one or more of the
-blog's roles and removes them, disables and enables the blog, assigns and
-unassigns each catalogue plugin a blog runs only when assigned, and sets
-each catalogue plugin's policy, seeing the blogs it runs on. Every change
+site's roles and removes them, disables and enables the site, assigns and
+unassigns each catalogue plugin a site runs only when assigned, and sets
+each catalogue plugin's policy, seeing the sites it runs on. Every change
 goes through the services the CLI calls, so it applies at once on every
 server. Every form is a kernel form, with its token checked, its errors
 listed at the top and tied to their fields. The member form answers with
@@ -2821,16 +2932,16 @@ feeds (with their arguments) from the gathers. It found 280 of 344 paths
 with no row, then, keyed by method, 130 more routes (the form handlers
 behind pages that had a `GET` row, and the routes of plugins the app does
 not enable). Each now has one in `ROUTE_ROWS`: a read asked by the network
-administrator on blog A with blog B's ids in the path, a write by A's own
+administrator on site A with site B's ids in the path, a write by A's own
 owner, as its form posts it with the session's token (refused for every
 network page and action). The kernel forms that act on B's comment or
 category by id are also posted by the network administrator with the form
-A renders for its own (token and build id), so only the blog filter stands
+A renders for its own (token and build id), so only the site filter stands
 between the handler and B: each answers `404`, B is unchanged, and the
-same form approves A's own comment. None leaked; none was changed. On the way, two things blog hosts did differently from a single
-site were fixed: a blog's pages showed the network's site name and slogan,
-never the blog's own (`SiteConfig::all_shown_here`, still one statement),
-and an item type lookup on a blog's host ran two statements where a single
+same form approves A's own comment. None leaked; none was changed. On the way, two things site hosts did differently from a single
+site were fixed: a site's pages showed the network's site name and slogan,
+never the site's own (`SiteConfig::all_shown_here`, still one statement),
+and an item type lookup on a site's host ran two statements where a single
 site runs one (`ItemType::find_visible`, now one).
 
 **Measured.** On an Apple silicon Mac Studio, one
@@ -2862,234 +2973,297 @@ from a separate checkout's `templates/` and `static/`, measured 11.1 and 20.1
 ms; served from one directory the builds agree, so that gap was the
 directory, not the code.)
 
-In `host` mode, with 1,000 blogs routed (`a_thousand_blogs_cost_no_statement_per_request`,
+In `host` mode, with 1,000 sites routed (`a_thousand_sites_cost_no_statement_per_request`,
 which runs in CI): a warm anonymous item page runs 11 statements on a single
-site, 11 on the first of the 1,000 blogs and 11 on the last, each the same
-statement but for the blog's filter; a blog's front page runs 9 to the single
+site, 11 on the first of the 1,000 sites and 11 on the last, each the same
+statement but for the site's filter; a site's front page runs 9 to the single
 site's 10 (no network gather fills it). Host mode adds no statement per
-request and none per blog. The benchmark beside it,
-`measure_a_thousand_blogs` (`cargo test --test tenant_isolation_test --
+request and none per site. The benchmark beside it,
+`measure_a_thousand_sites` (`cargo test --test tenant_isolation_test --
 --ignored --nocapture`, minutes, run by hand), gave the hit rates under
-"Cache invalidation per blog" and the memory: the process grew 0.7 to 0.9
-KiB a blog for routing (the domain directory), and 14.6 to 24.5 KiB a blog
-once each blog's one post had been read (cached item, its rendering and
+"Cache invalidation per site" and the memory: the process grew 0.7 to 0.9
+KiB a site for routing (the domain directory), and 14.6 to 24.5 KiB a site
+once each site's one post had been read (cached item, its rendering and
 permissions), over five runs. These are the test process's resident size:
-the first sample is taken once the test's own lists of the blogs exist,
+the first sample is taken once the test's own lists of the sites exist,
 but the server and the test share one process, so the figures are rough.
 
 **Screenshots** (`docs/images/bg4/`), taken with headless Chromium and
 `docs/tutorial/images/screenshot.mjs`, which now takes `--base` and a base
 per shot, against a release build in `host` mode with `localhost` as the
-network host and base domain and the theme demo blogs (`trovato generate
+main site's host and base domain and the theme demo sites (`trovato generate
 --demo themes`) moved to `a.localhost`, `b.localhost` and `c.localhost`:
-the blog list, the create form refusing a bad machine name and an unknown
-owner, a blog's domains and members, each blog's front page, a post and a
-full page, the disable action and the disabled blog's `503`. axe-core
+the site list, the create form refusing a bad machine name and an unknown
+owner, a site's domains and members, each site's front page, a post and a
+full page, the disable action and the disabled site's `503`. axe-core
 found no serious or critical violation on any once two stock theme colors
 were darkened to meet AA (comment dates and the comment sign in link) and the
-disabled blog's bare page gained a language and a title.
+disabled site's bare page gained a language and a title.
+BG69 retook the four network screens and the disabled site's `503` against
+four new sites (`harbour`, `kitchen`, `north` and a disabled `annex`) once
+the screens said site; the front pages and posts were left as taken.
 
 ## What was built
 
 One line per part, in the order they landed:
 
 - BG4c, part 1: `host` resolution by the request's host name, the
-  `tenant_domain` table and its service and CLI, per blog settings, the
-  network host and the certificate check endpoint.
+  `tenant_domain` table and its service and CLI, per site settings, the
+  main site's host and the certificate check endpoint.
 - BG4d, part 2: items, revisions, comments, categories and gathers scoped
-  by blog, and the isolation suite.
+  by site, and the isolation suite.
 - BG4e, part 3: aliases, redirects, files, menu links and tiles scoped by
-  blog.
+  site.
 - BG4f, part 4: in process and Redis caches, plugin cache keys and
-  variables, queue and cron jobs scoped by blog.
-- BG4g, part 5: each blog's own address, feeds, sitemap and canonical
+  variables, queue and cron jobs scoped by site.
+- BG4g, part 5: each site's own address, feeds, sitemap and canonical
   links, and the routers rebuilt while the server runs.
-- BG4h, part 6: search and its tables scoped by blog.
-- BG4k, part 7: groups per blog.
-- BG4i, part 8: blog roles, membership, group roles mapped to them, and
-  disabling a blog.
-- BG4l, part 9: per blog item types, gather definitions and text formats.
-- BG4m, part 10: per blog plugin enabling and the catalogue policies.
+- BG4h, part 6: search and its tables scoped by site.
+- BG4k, part 7: groups per site.
+- BG4i, part 8: site roles, membership, group roles mapped to them, and
+  disabling a site.
+- BG4l, part 9: per site item types, gather definitions and text formats.
+- BG4m, part 10: per site plugin enabling and the catalogue policies.
 - BG4j, part 11: the network administrator's admin screen, the route
   coverage test, the screenshots and the benchmark.
 
 What remains, as backlog:
 
-- Blog owners adding their own custom domains, with DNS proof of control.
-- Plugin code uploaded by a blog (today the operator installs every
-  plugin; a blog only enables what the catalogue offers it).
+- Site owners adding their own custom domains, with DNS proof of control.
+- Plugin code uploaded by a site (today the operator installs every
+  plugin; a site only enables what the catalogue offers it).
 - Per tenant cache generations: the benchmark above shows a write on any
-  blog empties every blog's cached entries of its kind, so on a busy
-  network the cache holds less than it would for any one blog alone.
-- The blog's own plugin screen, which calls `offered_to` and
+  site empties every site's cached entries of its kind, so on a busy
+  network the cache holds less than it would for any one site alone.
+- The site's own plugin screen, which calls `offered_to` and
   `set_by_member` (part 10 built the services; nothing renders them yet),
   and a navigation entry for the network screens.
 - Everything each part lists under its own "Left for later".
 
-## What BG43a built: config import and export into one blog
+## What BG43a built: config import and export into one site
 
 Re-verified against `main` (`25a06850`) first. The facts the plan named
 held, with these differences, and the code was followed:
 
-- BG4l left item types and text formats writing to `blog_item_type` and
-  `blog_text_format` whenever a write runs in a blog's scope, and categories,
+- BG4l left item types and text formats writing to `site_item_type` and
+  `site_text_format` whenever a write runs in a site's scope, and categories,
   tags, aliases and files already took `tenant_scope::write_tenant()`. The
   config storage's own SQL for items, tiles, menu links, tags and gathers
-  named no blog, so those rows took the column default (the network's).
-- The content importer's `--blog` (B458) built its scope in `main.rs`; that
-  lookup is now `tenant_scope::of_blog`, shared by `trovato import` and
+  named no site, so those rows took the column default (the network's).
+- The content importer's `--site` (B458) built its scope in `main.rs`; that
+  lookup is now `tenant_scope::of_site`, shared by `trovato import` and
   `trovato config`.
 
-**What changed.** `trovato config import <dir> --blog <machine_name>` and
-`trovato config export <dir> --blog <machine_name>` run the whole command in
-the blog's scope (`network_host: false`), and the config storage reads and
-writes the scope's tenant. Without `--blog` nothing changed.
+**What changed.** `trovato config import <dir> --site <machine_name>` and
+`trovato config export <dir> --site <machine_name>` run the whole command in
+the site's scope (`network_host: false`), and the config storage reads and
+writes the scope's tenant. Without `--site` nothing changed.
 
 | Config entity type | Class | Read and written by |
 |---|---|---|
-| `plugin_status` | network only (a blog's plugins: `trovato blog plugin enable`) | `plugin_config::save_status` |
-| `variable` | per blog for a blog's own settings (`config_storage::blog::variable_not_per_blog`; widened by BG52a, below), else network only | `direct.rs` variable helpers, `SiteConfig::set_for_tenant` |
+| `plugin_status` | network only (a site's plugins: `trovato site plugin enable`) | `plugin_config::save_status` |
+| `variable` | per site for a site's own settings (`config_storage::site::variable_not_per_site`; widened by BG52a, below), else network only | `direct.rs` variable helpers, `SiteConfig::set_for_tenant` |
 | `language` | network only | `Language::upsert` |
-| `text_format` | per blog (`blog_text_format`) | `content::text_format::save` |
-| `role` | network only (a blog's own roles: `trovato blog role add`) | `direct.rs` `save_role` |
-| `item_type` | per blog (`blog_item_type`), fields in its settings | `ItemType::upsert` |
+| `text_format` | per site (`site_text_format`) | `content::text_format::save` |
+| `role` | network only (a site's own roles: `trovato site role add`) | `direct.rs` `save_role` |
+| `item_type` | per site (`site_item_type`), fields in its settings | `ItemType::upsert` |
 | `lens` | network only (keyed by type name) | `display::store::save` |
 | `vote_kind` | network only | `votes::kinds::save` |
-| `category`, `tag` | per blog | `Category::create`/`update`, `direct.rs` `save_tag` |
+| `category`, `tag` | per site | `Category::create`/`update`, `direct.rs` `save_tag` |
 | `search_field_config` | network only (keyed by type name) | `direct.rs` |
-| `gather_query` | per blog (`tenant_id`; `NULL` is shared) | `direct.rs` `save_gather_query` |
+| `gather_query` | per site (`tenant_id`; `NULL` is shared) | `direct.rs` `save_gather_query` |
 | `stage` | network only | `direct.rs` `save_stage` |
-| `url_alias` | per blog | `direct.rs` `save_url_alias` |
-| `file` | per blog, bytes under the blog's prefix | `FileService::store_within_ceiling` |
-| `item` | per blog | `direct.rs` `save_item` |
-| `item_translation` | per blog, its item's (by trigger) | `direct.rs` `save_item_translation` |
-| `tile`, `menu_link` | per blog | `direct.rs` |
-| a plugin config table | per blog when it has `tenant_id` (`redirect`), else network only | `plugin_config::save_row` |
+| `url_alias` | per site | `direct.rs` `save_url_alias` |
+| `file` | per site, bytes under the site's prefix | `FileService::store_within_ceiling` |
+| `item` | per site | `direct.rs` `save_item` |
+| `item_translation` | per site, its item's (by trigger) | `direct.rs` `save_item_translation` |
+| `tile`, `menu_link` | per site | `direct.rs` |
+| a plugin config table | per site when it has `tenant_id` (`redirect`), else network only | `plugin_config::save_row` |
 
-The class is decided once, in `config_storage::blog`. Under `--blog`:
+The class is decided once, in `config_storage::site`. Under `--site`:
 
 - **Skipped.** A file of a network only type, a variable that is not a
-  blog's own setting, and a row of a plugin table without `tenant_id` are
+  site's own setting, and a row of a plugin table without `tenant_id` are
   skipped before validation, each with one warning naming the file and the
   reason, counted as `skipped`; nothing is written for them anywhere. `env:`
-  values are never resolved for a blog (the secret variables are network
+  values are never resolved for a site (the secret variables are network
   only).
 - **Inherited.** A file whose id the network holds, stored exactly as the
   file says (a built in text format, a `stages` tag, a gather a plugin
-  seeded), is what every blog inherits already: skipped with a warning and
-  counted as `skipped`. So a whole single site export loads into a blog,
+  seeded), is what every site inherits already: skipped with a warning and
+  counted as `skipped`. So a whole single site export loads into a hosted site,
   writing only what is the site's own.
-- **Refused.** Any other file whose id or key is stored on another blog or
-  on the network (for item types and formats, which are keyed per blog,
+- **Refused.** Any other file whose id or key is stored on another site or
+  on the network (for item types and formats, which are keyed per site,
   only a network row of the name counts), a menu link whose parent is not
-  the blog's, and a tile whose machine name (unique across every blog)
-  another blog or the network holds, fail validation, so the import writes
+  the site's, and a tile whose machine name (unique across every site)
+  another site or the network holds, fail validation, so the import writes
   nothing, exits nonzero and names every such file: the rule the content
-  importer's `refuse_other_site` applies. A text format's blog rules (never
+  importer's `refuse_other_site` applies. A text format's site rules (never
   unfiltered) are checked after this narrowing.
 - **Unchanged.** An entity stored exactly as its file says is not written
-  and is counted as `unchanged`, so importing a blog's own export reports
+  and is counted as `unchanged`, so importing a site's own export reports
   no change.
-- Validation reads a blog's own item types too, so an item of one is
+- Validation reads a site's own item types too, so an item of one is
   checked against its fields.
-- **Export** lists each type and keeps the rows stored on the blog: a
-  network type, format or gather the blog only inherits is not exported,
-  nor is a network only type, nor a variable that is not a blog's own
+- **Export** lists each type and keeps the rows stored on the site: a
+  network type, format or gather the site only inherits is not exported,
+  nor is a network only type, nor a variable that is not a site's own
   setting (warned).
 - The cache bump and the search index rebuild after an import stay whole:
   the cache generations and the static index are network wide.
 
-`--blog` naming the network's own site, or no blog, is refused before
-anything is written, schema preparation included. An import into a blog
+`--site` naming the main site, or no site, is refused before
+anything is written, schema preparation included. An import into a site
 runs no plugin migrations (a server's boot runs them for the network),
 resolves no `env:` value, and knows a plugin row by the key in its body,
 the one it is written under, whatever the file is named. The storage's own
 upserts of items, tiles, menu links and gathers update nothing another
-blog or the network holds under `--blog`, which holds against two imports
+site or the network holds under `--site`, which holds against two imports
 running at once, not only the import's own check. A network only file is
 skipped unread, so a malformed one stops nothing.
 
-**Left for later (BG43b).** Loading one config directory into two blogs as
-two copies, with ids remapped; until then the second import is refused on
-the first one's ids. A plugin enabled for a blog only (not on the network)
+**Left for later.** A plugin enabled for a site only (not on the network)
 has its config table read by an export only when the network enables it.
 
-## What BG52a built: a blog's own name, slogan, front page and plugin settings
+## What BG43b built: one config directory into several sites
 
-Re-verified against `main` (`e046af7e`) first. `variable_not_per_blog`
-refused every key `SiteConfig::blog_role_may_write` did not allow (the theme
-choice and theme settings), so `config import --blog` skipped a blog's
+Re-verified against `main` (`d8310ca7`) first. BG43a was on `main` and
+remapped nothing: every id another site held was refused. Items, aliases,
+menu links, tiles, files and tags have globally unique UUID keys (`item.id`
+is global, part 4), so two sites cannot hold one directory's ids. The
+references to those ids are not columns of their own: an alias source and a
+menu link path are `/item/<uuid>`, the front page is the same text in a
+variable, and item fields, tile and gather settings and plugin rows hold
+ids as JSON strings.
+
+**The rule.** Under `--site`, `remap_ids` (`config_storage/yaml.rs`) runs
+once, after the files are read and before they are checked against what the
+sites hold. For each of `item`, `url_alias`, `file`, `menu_link`, `tag` and
+`tile` it asks `site::holders` which ids of the set another site holds. Those,
+and the ids the site already holds a copy of (the other site may have
+dropped the original since), get a new id: a UUIDv5 of the target site's id
+and the old id, so a rerun gives the same copy. An id that is free or already the site's
+keeps its id, so a site's own export imports back unchanged and the first
+import of a directory keeps the source's ids. An id the network holds is
+decided as in BG43a (inherited, or refused). A translation is keyed by its
+item's id and follows it. Item types and text formats are keyed by a name that is
+already per site, so they are never remapped.
+
+**The reference kinds**, each rewritten by `rewrite_ids` from the one table:
+
+| Where | How it is written |
+|---|---|
+| the entity's own id | `id`, `item_id` of a translation |
+| alias source, menu link path | `/item/<uuid>` text |
+| menu link parent, tag parents | `parent_id`, `parents` |
+| `site_front_page` and any variable | a string value |
+| item and translation fields (item, file and tag references, links, bodies) | any string value, whole or inside a path or HTML |
+| tile `config` and `visibility` | any string value |
+| gather `definition` and `display` | any string value |
+| plugin config rows | any string value |
+
+A UUID anywhere inside a string, in its hyphenated or 32 digit form, is
+replaced when the table has it, wherever the string is (a URL or quoted text
+included). An object
+key that names a remapped id is refused with the file named and nothing
+written, as is a gather that no longer parses after the rewrite. A `/item/<id>` path (an alias source, a menu link path, a variable) that names
+an item another site holds and the set does not carry is refused with the file
+named and nothing written. Other references to an id outside the set (a
+field value) are left as written: the import cannot know which copy was
+meant.
+
+**Reported.** The summary and `--dry-run` print `remapped <type> ids: <n>`
+for each type, even when the rerun then changes nothing.
+
+**Not remapped.** A category's machine name, a tile's machine name and a
+gather's `query_id` are names, not ids, and no site may hold another site's:
+a directory that holds them still stops the second import, naming the file.
+A directory meant for several sites puts its tags under the network's
+categories or leaves those three out. A tag with a `slug` under one category
+loads into one site only, because the slug index is unique per category across
+sites. A plugin table row with a UUID key (a redirect) is not remapped and
+still stops the second import. The content importer (`trovato
+import`) is unchanged and keeps refusing another site's ids
+(`refuse_other_site`); the extractor already namespaces its ids with
+`--site-key`.
+
+## What BG52a built: a site's own name, slogan, front page and plugin settings
+
+Re-verified against `main` (`e046af7e`) first. `variable_not_per_site`
+refused every key `SiteConfig::site_role_may_write` did not allow (the theme
+choice and theme settings), so `config import --site` skipped a site's
 name, slogan, front page and every plugin variable; `SiteConfig::site_name`
 read the default tenant's row; and the front page path was one cached value
-for the whole install, so every blog's `/` tried the network's front page
+for the whole install, so every site's `/` tried the network's front page
 first (the BG44 note in `docs/deployment/hosted-tenancy.md`, superseded
 here).
 
-**What a blog's config holds.** A blog holds its own row of:
+**What a site's config holds.** A site holds its own row of:
 
 - `site_name`, `site_slogan` and `site_front_page`
-  (`models::site_config::BLOG_CONFIG_KEYS`);
-- the theme choice and theme settings (what a blog role may write,
-  `SiteConfig::blog_role_may_write`, unchanged);
-- every `plugin.<plugin>.<key>` variable of a plugin the blog runs: enabled
-  on the network (`plugin_status`) and running on the blog under its blog
-  policy (`plugin::blog_plugins::active_on`, read fresh for the command). A
+  (`models::site_config::SITE_CONFIG_KEYS`);
+- the theme choice and theme settings (what a site role may write,
+  `SiteConfig::site_role_may_write`, unchanged);
+- every `plugin.<plugin>.<key>` variable of a plugin the site runs: enabled
+  on the network (`plugin_status`) and running on the site under its site
+  policy (`plugin::site_plugins::active_on`, read fresh for the command). A
   variable of any other plugin is skipped with a warning naming the plugin.
 
 Every other variable stays the network's and is skipped with the existing
 warning, and so does a plugin's secret (`SECRET_VARIABLE_KEYS`), even of a
-plugin the blog runs: a config set carries a secret only as an `env:`
-reference, never resolved for a blog, and the import's secret check reads
-the network's row. `BLOG_CONFIG_KEYS` is an import and export rule, not a write right:
-a blog role still writes only the theme keys from a screen, because a
-blog's name and front page are set by the network for now (a blog owner's
+plugin the site runs: a config set carries a secret only as an `env:`
+reference, never resolved for a site, and the import's secret check reads
+the network's row. `SITE_CONFIG_KEYS` is an import and export rule, not a write right:
+a site role still writes only the theme keys from a screen, because a
+site's name and front page are set by the network for now (a site owner's
 screen for them is a later part). An export writes the same set, so it
 imports back with nothing changed.
 
-**Name and slogan.** Pages already showed a blog's own name and slogan
+**Name and slogan.** Pages already showed a site's own name and slogan
 (`SiteConfig::all_shown_here`, part 11). Every other reader of the name now
 goes through `SiteConfig::site_name_here` (and `site_slogan_here`): the
 maintenance page, the admin banner, mail built by a request (password
 reset, registration, email change, account deletion, an account created by
 an administrator, comment notices, account recovery, a plugin's mail
 footer), AI search expansion, sentiment classification, the chat
-assistant's prompt and the user data export. On a blog's own host, or in a
-job of a blog, the blog's own row when it has one, else the network's;
+assistant's prompt and the user data export. On a site's own host, or in a
+job of a site, the site's own row when it has one, else the network's;
 everywhere else exactly the statement `SiteConfig::site_name` runs, so a
-single site and the network host cost what they did. `SiteConfig::site_name`
+single site and the main site cost what they did. `SiteConfig::site_name`
 and `site_slogan` stay the network's own, for the network's settings form
 and boot.
 
-**Mail.** A message queued with no blog named (`NewMail`) is queued for the
-blog of the current scope (`tenant_scope::write_tenant`), not the network,
-so the mail worker's sender (`From` name) is the blog's own name. A route
+**Mail.** A message queued with no site named (`NewMail`) is queued for the
+site of the current scope (`tenant_scope::write_tenant`), not the network,
+so the mail worker's sender (`From` name) is the site's own name. A route
 that queues its mail from a spawned task carries the request's scope into
 it.
 
-**Front page per blog.** `with_front_page` still wraps the whole
+**Front page per site.** `with_front_page` still wraps the whole
 application, outside `resolve_tenant`, because the rewrite must happen
 before routing. It asks the tenant middleware's own resolver
-(`middleware::tenant::blog_of_host`, the `TenantDirectory` lookup
-`resolve_tenant` makes, no second table) which blog the `Host` names. On a
-blog's own host the path is the blog's own `site_front_page`, read with
-`SiteConfig::get_own_for_tenant`; with none, the blog's `/` is the stock
-front page, its own promoted items, and never the network's front page. The
-network host, a single site and `header` mode read the network's value as
-before. `FrontPageConfig` caches the path per blog (`None` is the network)
-in a bounded `moka` cache (the per blog capacity rule of the content type
-registry, `MAX_BLOG_CAPACITY`), cleared whole by the `SiteConfig`
+(`middleware::tenant::site_of_host`, the `TenantDirectory` lookup
+`resolve_tenant` makes, no second table) which site the `Host` names. On a
+site's own host the path is the site's own `site_front_page`, read with
+`SiteConfig::get_own_for_tenant`; with none, the site's `/` is the stock
+front page, its own promoted items, and never the main site's front page. The
+main site, a single site and `header` mode read the network's value as
+before. `FrontPageConfig` caches the path per site (`None` is the network)
+in a bounded `moka` cache (the per site capacity rule of the content type
+registry, `MAX_SITE_CAPACITY`), cleared whole by the `SiteConfig`
 generation bump, with the same one minute bound on staleness; a warm hit
 costs no statement. A read that started before a clear is not cached, so
 a value read before a write never outlives the write's clear; a broken
-front page is logged once per blog and path. Moving the rewrite inside the tenant layer was rejected
+front page is logged once per site and path. Moving the rewrite inside the tenant layer was rejected
 as the larger change: axum picks the route before any layer runs.
 
 
-## What BG39 built: account and group mail links name their blog
+## What BG39 built: account and group mail links name their site
 
 Re-verified against `main` first. `routes/auth.rs`, `routes/password_reset.rs`
-and `routes/admin_user.rs` already read the blog's address from
-`AppState::base_url`, which returns the blog's primary domain from the
+and `routes/admin_user.rs` already read the site's address from
+`AppState::base_url`, which returns the site's primary domain from the
 in-memory directory (never the requesting host), so the owner's own domain is
 used whenever it is primary. What still named `SITE_URL` were the group
 invitation links, the plugin mail unsubscribe link and footer, and, more
@@ -3097,7 +3271,7 @@ subtly, every link in mail that waits in the outbox: it was written at queue
 time, so a domain made primary meanwhile was not the one it carried.
 
 **What changed.** `EmailService` holds the domain directory
-(`set_domains`) and builds a link's start with `link_base`: inside a blog's
+(`set_domains`) and builds a link's start with `link_base`: inside a site's
 scope it is `BLOG_URL_MARKER`, and everywhere else (single site, network
 host, no scope) exactly `SITE_URL` without
 a trailing slash, so a single site's queued rows and sent mail are byte for
@@ -3106,18 +3280,18 @@ the HTML body and the `List-Unsubscribe` URL, with the primary domain of the
 row's `tenant_id` read from the directory at the moment of sending, as it
 mints a one time secret at that moment. The tenant already rides on the
 outbox row (`mail_outbox.tenant_id`, from `write_tenant()` at queue time, so a
-job queued under `tenant_scope::for_job` carries its blog); no payload field
+job queued under `tenant_scope::for_job` carries its site); no payload field
 was added. `AppState::mail_base_url` is `link_base` for the account mail
 routes. The mail log shows the marker as `[the blog's address]`. The
-site name was already per blog (`SiteConfig::site_name_here`, request or
-job). The CLI, which has no scope, mails `SITE_URL` as before (`trovato user reset-password` sends no mail). A blog the directory does not know at queue time still gets its marker, and the worker falls back to `SITE_URL` if it is still unknown at send. The worker replaces the marker only in a blog's mail, so a single site's mail is never rewritten.
+site name was already per site (`SiteConfig::site_name_here`, request or
+job). The CLI, which has no scope, mails `SITE_URL` as before (`trovato user reset-password` sends no mail). A site the directory does not know at queue time still gets its marker, and the worker falls back to `SITE_URL` if it is still unknown at send. The worker replaces the marker only in a site's mail, so a single site's mail is never rewritten.
 
 **Form action origin.** `content/filter.rs` `set_site_origin` stays network
 wide. The `full_html` filter is a pure function over a text, run from
 templates, saves and jobs alike, with a process wide `OnceLock` origin and no
 handle on the directory; giving it one would make every filter call read the
-current blog from a task local it may not run under. The cost of leaving it
-is on the safe side: on a blog, an absolute form action to the blog's own
+current site from a task local it may not run under. The cost of leaving it
+is on the safe side: on a site, an absolute form action to the site's own
 address is dropped like any other absolute action, where a path (what the
 editor should write) is kept.
 
@@ -3125,16 +3299,16 @@ editor should write) is kept.
 
 | Use | Scope after BG39 |
 |---|---|
-| Verification link and "new registration" notice (`routes/auth.rs` `do_register`) | per blog, resolved at send |
-| Email change confirmation (`routes/auth.rs` `profile_update`) | per blog, resolved at send |
-| Password reset (`routes/password_reset.rs`) | per blog, resolved at send |
-| Administrator created account mail (`routes/admin_user.rs`) | per blog, resolved at send |
-| Account deletion notice (`routes/user_delete.rs`) | names the blog (`site_name_here`), carries no link |
-| Plugin mail to a user: footer and unsubscribe URL (`host/mail.rs`) | per blog, resolved at send |
-| Plugin mail to an address: footer (`host/mail.rs`) | per blog, resolved at send |
-| Group join request, approval and invitation links (`group/flows.rs`) | per blog, resolved at send |
-| Comment notice item link (`routes/comment.rs`) | per blog, resolved at send |
-| Data export notice (`services/data_export.rs`) | per blog, resolved at send |
-| `From` name and `Reply-To` (`services/mail_worker.rs` `sender`) | per blog (BG52a) |
+| Verification link and "new registration" notice (`routes/auth.rs` `do_register`) | per site, resolved at send |
+| Email change confirmation (`routes/auth.rs` `profile_update`) | per site, resolved at send |
+| Password reset (`routes/password_reset.rs`) | per site, resolved at send |
+| Administrator created account mail (`routes/admin_user.rs`) | per site, resolved at send |
+| Account deletion notice (`routes/user_delete.rs`) | names the site (`site_name_here`), carries no link |
+| Plugin mail to a user: footer and unsubscribe URL (`host/mail.rs`) | per site, resolved at send |
+| Plugin mail to an address: footer (`host/mail.rs`) | per site, resolved at send |
+| Group join request, approval and invitation links (`group/flows.rs`) | per site, resolved at send |
+| Comment notice item link (`routes/comment.rs`) | per site, resolved at send |
+| Data export notice (`services/data_export.rs`) | per site, resolved at send |
+| `From` name and `Reply-To` (`services/mail_worker.rs` `sender`) | per site (BG52a) |
 | WebAuthn relying party (`state.rs` `build_webauthn`) | network wide: passkeys, out of scope |
 | Form action origin kept by `full_html` | network wide, see above |

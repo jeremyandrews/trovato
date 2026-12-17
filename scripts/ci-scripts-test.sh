@@ -11,15 +11,17 @@
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
 # (scripts/ci-check-no-gha-cache-to.sh), the image contents check
 # (scripts/ci-check-image-contents.sh), the Docker Hub image guard
-# (scripts/ci-check-image-registries.py), the Coverage shard script
+# (crates/ci-tools, run as its binary), the Coverage shard script
 # (scripts/ci-coverage-shard.sh) and its watchdog (scripts/ci-watchdog.sh), the Test job's step conditions, the
 # test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
 # docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
 # and the import memory script's database handling (scripts/import-memory.sh)
-# and the bash 3.2 check (scripts/ci-check-bash32.sh). Fed
+# and the bash 3.2 check (scripts/ci-check-bash32.sh), and the advisory issue
+# (scripts/security-audit-issue.sh) and pin bump pull request
+# (scripts/advisory-pin-pr.sh), against a stand-in `gh`. Fed
 # made-up cargo output, reports,
-# workflows and Dockerfiles, so it needs no database and builds nothing; it
-# runs in a second.
+# workflows and Dockerfiles, so it needs no database and builds only the
+# image guard's small binary (crates/ci-tools); it runs in seconds.
 #
 #   ./scripts/ci-scripts-test.sh
 set -euo pipefail
@@ -959,14 +961,14 @@ STUB
 chmod +x "$WORK/dep/bin/kubectl"
 # No real waits: a Job that never finishes fails in a moment, not 15 minutes.
 printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/dep/bin/sleep"; chmod +x "$WORK/dep/bin/sleep"
-mkdir -p "$WORK/dep/sites/blog" "$WORK/dep/state"
-printf 'kind: Job\nmetadata:\n  name: migrate-${RELEASE}\nspec:\n  image: ${IMAGE}\n' > "$WORK/dep/sites/blog/migrate-job.yaml.template"
-printf 'kind: Deployment\n        image: old\n' > "$WORK/dep/sites/blog/50-deployment.yaml"
+mkdir -p "$WORK/dep/sites/site" "$WORK/dep/state"
+printf 'kind: Job\nmetadata:\n  name: migrate-${RELEASE}\nspec:\n  image: ${IMAGE}\n' > "$WORK/dep/sites/site/migrate-job.yaml.template"
+printf 'kind: Deployment\n        image: old\n' > "$WORK/dep/sites/site/50-deployment.yaml"
 V1="registry.example/trovato@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 V2="registry.example/trovato@sha256:2222222222222222222222222222222222222222222222222222222222222222"
 V3="registry.example/trovato@sha256:3333333333333333333333333333333333333333333333333333333333333333"
 dep() { PATH="$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" SITES_DIR="$WORK/dep/sites" TMPDIR="$WORK" "$ROOT/deploy/aws/scripts/$1" "${@:2}"; }
-restart() { PATH="$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" kubectl --context trovato -n blog rollout restart deployment/trovato; }
+restart() { PATH="$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" kubectl --context trovato -n site rollout restart deployment/trovato; }
 dep_state() { # dep_state <name>: the image, the recorded previous image, the log
   { printf 'image: %s\n' "$(cat "$WORK/dep/state/image" 2>/dev/null || true)"
     printf 'previous: %s\n' "$(cat "$WORK/dep/state/previous" 2>/dev/null || true)"
@@ -974,42 +976,42 @@ dep_state() { # dep_state <name>: the image, the recorded previous image, the lo
   : > "$WORK/dep/state/log"
 }
 
-expect "deploy: a rollback before any deploy fails" 1 dep rollback.sh blog
-expect "deploy: the first release of a site" 0 dep deploy.sh blog "$V1"
+expect "deploy: a rollback before any deploy fails" 1 dep rollback.sh site
+expect "deploy: the first release of a site" 0 dep deploy.sh site "$V1"
 dep_state first
 expect "deploy: the first release migrates, then applies the Deployment" 0 before "$WORK/dep/first" "log: applied job migrate-111111111111" "log: applied deployment"
 has "deploy: the first release runs its image" "$WORK/dep/first" "image: $V1"
-has "deploy: the manifest names the image" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V1"
-expect "deploy: with no earlier release, rollback fails" 1 dep rollback.sh blog
-expect "deploy: a second release" 0 dep deploy.sh blog "$V2"
+has "deploy: the manifest names the image" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V1"
+expect "deploy: with no earlier release, rollback fails" 1 dep rollback.sh site
+expect "deploy: a second release" 0 dep deploy.sh site "$V2"
 dep_state second
 expect "deploy: the second release migrates, then sets the image" 0 before "$WORK/dep/second" "log: applied job migrate-222222222222" "log: set image $V2"
 has "deploy: the second release runs its image" "$WORK/dep/second" "image: $V2"
 has "deploy: the release it replaced is recorded" "$WORK/dep/second" "previous: $V1"
 
 touch "$WORK/dep/state/fail"
-expect "deploy: a release whose migration fails fails" 1 dep deploy.sh blog "$V3"
+expect "deploy: a release whose migration fails fails" 1 dep deploy.sh site "$V3"
 dep_state failed
 has "deploy: a failed migration leaves the running image" "$WORK/dep/failed" "image: $V2"
 expect "deploy: a failed migration sets no image" 1 grep -q "set image" "$WORK/dep/failed"
-has "deploy: a failed migration leaves the manifest" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V2"
+has "deploy: a failed migration leaves the manifest" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V2"
 rm "$WORK/dep/state/fail"
-expect "deploy: the same release again, once the migration is fixed" 0 dep deploy.sh blog "$V3"
+expect "deploy: the same release again, once the migration is fixed" 0 dep deploy.sh site "$V3"
 dep_state retried
 expect "deploy: the retry deletes the failed Job and runs it again" 0 before "$WORK/dep/retried" "log: deleted job migrate-333333333333" "log: applied job migrate-333333333333"
 has "deploy: the retry runs its image" "$WORK/dep/retried" "image: $V3"
-expect "deploy: the running release again" 0 dep deploy.sh blog "$V3"
+expect "deploy: the running release again" 0 dep deploy.sh site "$V3"
 dep_state same
 has "deploy: keeps the release before as the way back" "$WORK/dep/same" "previous: $V2"
 touch "$WORK/dep/state/unreachable"
-expect "deploy: a cluster it cannot ask fails" 1 dep deploy.sh blog "$V2"
+expect "deploy: a cluster it cannot ask fails" 1 dep deploy.sh site "$V2"
 dep_state unreachable
 has "deploy: and leaves the running image" "$WORK/dep/unreachable" "image: $V3"
 has "deploy: and the way back" "$WORK/dep/unreachable" "previous: $V2"
 expect "deploy: and applies nothing" 1 grep -q "applied deployment" "$WORK/dep/unreachable"
 rm "$WORK/dep/state/unreachable"
 touch "$WORK/dep/state/stuck"
-expect "deploy: a rollout that does not finish fails" 1 dep deploy.sh blog "$V3"
+expect "deploy: a rollout that does not finish fails" 1 dep deploy.sh site "$V3"
 rm "$WORK/dep/state/stuck"
 
 # add-site.sh run again on a site with servers: another image is refused
@@ -1018,7 +1020,7 @@ mkdir -p "$WORK/add/bin"
 for c in tofu aws; do printf '#!/usr/bin/env bash\necho "%s $*" >> "$DEP_STATE/log"\nexit 1\n' "$c" > "$WORK/add/bin/$c"; chmod +x "$WORK/add/bin/$c"; done
 add_site() { PATH="$WORK/add/bin:$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" SITES_DIR="$WORK/dep/sites" TMPDIR="$WORK" "$ROOT/deploy/aws/scripts/add-site.sh" "$@"; }
 : > "$WORK/dep/state/log"
-expect "add-site: again with another image fails" 1 add_site blog "$V1"
+expect "add-site: again with another image fails" 1 add_site site "$V1"
 dep_state add
 has "add-site: and the site keeps its release" "$WORK/dep/add" "image: $V3"
 expect "add-site: and nothing else is called" 1 grep -qE "log: (tofu|aws|applied|set image)" "$WORK/dep/add"
@@ -1027,40 +1029,40 @@ expect "add-site: and nothing else is called" 1 grep -qE "log: (tofu|aws|applied
 # revision before is the same release: rollback must go to the release
 # before, which `rollout undo` would not.
 expect "deploy: a restart" 0 restart
-expect "deploy: rollback after a restart" 0 dep rollback.sh blog
+expect "deploy: rollback after a restart" 0 dep rollback.sh site
 dep_state back
 has "deploy: rollback runs the release before" "$WORK/dep/back" "image: $V2"
 has "deploy: rollback records the release it left" "$WORK/dep/back" "previous: $V3"
-has "deploy: rollback updates the manifest" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V2"
-expect "deploy: rollback to a named release" 0 dep rollback.sh blog "$V1"
+has "deploy: rollback updates the manifest" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V2"
+expect "deploy: rollback to a named release" 0 dep rollback.sh site "$V1"
 dep_state named
 has "deploy: the named release runs" "$WORK/dep/named" "image: $V1"
-expect "deploy: a rollback to the running release is refused" 1 dep rollback.sh blog "$V1"
+expect "deploy: a rollback to the running release is refused" 1 dep rollback.sh site "$V1"
 # A rollback whose rollout times out, then run again: it finishes that
 # rollback (the release it left becomes the way back, the manifest follows)
 # and never goes forward to the release it was leaving.
-expect "deploy: a release to roll back from" 0 dep deploy.sh blog "$V3"
+expect "deploy: a release to roll back from" 0 dep deploy.sh site "$V3"
 touch "$WORK/dep/state/stuck"
-expect "deploy: a rollback that times out fails" 1 dep rollback.sh blog
+expect "deploy: a rollback that times out fails" 1 dep rollback.sh site
 dep_state stuck
 has "deploy: until it is up, the release it left is not the way back" "$WORK/dep/stuck" "previous: $V1"
-has "deploy: and the manifest still names the release it left" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V3"
+has "deploy: and the manifest still names the release it left" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V3"
 rm "$WORK/dep/state/stuck"
-expect "deploy: running it again finishes the rollback" 0 dep rollback.sh blog
+expect "deploy: running it again finishes the rollback" 0 dep rollback.sh site
 dep_state finished
 has "deploy: still on the release before, not a roll forward" "$WORK/dep/finished" "image: $V1"
 expect "deploy: and sets no image" 1 grep -q "set image" "$WORK/dep/finished"
 has "deploy: the release it left is now the way back" "$WORK/dep/finished" "previous: $V3"
-has "deploy: and the manifest follows" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V1"
-expect "deploy: a third run is refused" 1 dep rollback.sh blog "$V1"
+has "deploy: and the manifest follows" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V1"
+expect "deploy: a third run is refused" 1 dep rollback.sh site "$V1"
 touch "$WORK/dep/state/stuck"
-dep rollback.sh blog >/dev/null 2>&1 || true
+dep rollback.sh site >/dev/null 2>&1 || true
 rm "$WORK/dep/state/stuck"
 has "deploy: a stopped rollback is marked" "$WORK/dep/state/from" "$V1"
-expect "deploy: a deploy after it" 0 dep deploy.sh blog "$V2"
+expect "deploy: a deploy after it" 0 dep deploy.sh site "$V2"
 expect "deploy: ends that rollback" 1 test -e "$WORK/dep/state/from"
-expect "deploy: a tag instead of a digest is refused" 1 dep deploy.sh blog registry.example/trovato:latest
-expect "deploy: a rollback to a tag is refused" 1 dep rollback.sh blog registry.example/trovato:latest
+expect "deploy: a tag instead of a digest is refused" 1 dep deploy.sh site registry.example/trovato:latest
+expect "deploy: a rollback to a tag is refused" 1 dep rollback.sh site registry.example/trovato:latest
 
 # ── deploy/aws/scripts/lib.sh check_site (BG16b) ────────────────────────────
 site_name() { ( TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && check_site "$1" ); }
@@ -1074,17 +1076,17 @@ expect "site: a hyphen inside passes" 0 site_name trovato-rs
 expect "site: two characters fail" 1 site_name ab
 expect "site: twenty-one characters fail" 1 site_name abcdefghij0123456789x
 expect "site: a trailing hyphen fails" 1 site_name trovato-
-expect "site: a leading digit fails" 1 site_name 1blog
-expect "site: upper case fails" 1 site_name Blog
+expect "site: a leading digit fails" 1 site_name 1site
+expect "site: upper case fails" 1 site_name Site
 expect "site: the dba namespace is refused" 1 site_name trovato-dba
 expect "site: the shared secrets' name is refused" 1 site_name shared
 expect "site: a kube- namespace is refused" 1 site_name kube-system
 expect "site: external-secrets is refused" 1 site_name external-secrets
 expect "site: default is refused" 1 site_name default
 expect "site: dba is refused" 1 site_name dba
-expect "site: an aws- name is refused" 1 site_name aws-blog
-expect "site: an eks- name is refused" 1 site_name eks-blog
-expect "site: an amazon- name is refused" 1 site_name amazon-blog
+expect "site: an aws- name is refused" 1 site_name aws-site
+expect "site: an eks- name is refused" 1 site_name eks-site
+expect "site: an amazon- name is refused" 1 site_name amazon-site
 expect "site: postgres is refused" 1 site_name postgres
 expect "site: template1 is refused" 1 site_name template1
 expect "site: rdsadmin is refused" 1 site_name rdsadmin
@@ -2148,11 +2150,19 @@ temp_case "temp guard: a Uuid in a block comment fails" 1 'let d = std::env::tem
 temp_case "temp guard: a fixed path in a block comment passes" 0 '/* std::env::temp_dir().join("fixed"); */'
 temp_case "temp guard: a variable named temp_dir passes" 0 'let p = temp_dir.join("x");'
 
-# ── ci-check-image-registries.py (B575g) ─────────────────────────────────────
+# ── ci-check-image-registries (B575g, in Rust since B575u) ──────────────────
+# The cases are also the crate's unit tests (crates/ci-tools); here they run
+# through the binary, end to end. Built once, here, through
+# scripts/ci-tools-bin.sh, so every case runs what this tree builds wherever
+# Cargo is configured to put it, and none pays for `cargo run` (B575ad).
 
-reg() { printf '%s\n' "$1" > "$WORK/reg.yml"; "$ROOT/scripts/ci-check-image-registries.py" "$WORK/reg.yml"; }
-expect "registries: the repository passes" 0 "$ROOT/scripts/ci-check-image-registries.py"
-expect "registries: a missing file fails" 1 "$ROOT/scripts/ci-check-image-registries.py" "$WORK/no-such-file.yml"
+# shellcheck source=scripts/ci-tools-bin.sh
+. "$ROOT/scripts/ci-tools-bin.sh"
+ci_tools_build
+reg_bin() { "$CI_CHECK_IMAGE_REGISTRIES" "$@"; }
+reg() { printf '%s\n' "$1" > "$WORK/reg.yml"; reg_bin "$WORK/reg.yml"; }
+expect "registries: the repository passes" 0 reg_bin
+expect "registries: a missing file fails" 1 reg_bin "$WORK/no-such-file.yml"
 expect "registries: a bare official image fails" 1 reg '        image: postgres:16'
 expect "registries: a quoted one fails" 1 reg '        image: "redis:7"'
 expect "registries: a tagless one fails" 1 reg '        image: redis'
@@ -2219,6 +2229,26 @@ expect "registries: a comment passes" 0 reg '        # image: postgres:16 was he
 expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
 expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name "$NAME" "$IMAGE" server /data'
 
+# ── ci-tools-bin.sh (B575ad) ────────────────────────────────────────────────
+# A failed build, or one that names no binary, leaves no CI_CHECK_ path
+# behind, even one the caller inherited from another build or checkout, so a
+# guard can never pass by running a stale binary. A fake cargo on PATH.
+
+mkdir -p "$WORK/fakecargo-fail" "$WORK/fakecargo-nobin"
+printf '#!/bin/sh\necho "error: could not compile" >&2\nexit 101\n' > "$WORK/fakecargo-fail/cargo"
+printf '#!/bin/sh\necho %s\n' "'{\"reason\":\"build-finished\",\"success\":true}'" > "$WORK/fakecargo-nobin/cargo"
+chmod +x "$WORK/fakecargo-fail/cargo" "$WORK/fakecargo-nobin/cargo"
+# helper_left_nothing <fake cargo dir>: with every path inherited, the build
+# must fail and leave none set.
+helper_left_nothing() {
+  CI_CHECK_IMAGE_REGISTRIES=/usr/bin/true CI_CHECK_NO_NEW_PYTHON=/usr/bin/true FLAKE_GATE=/usr/bin/true FLAKE_LINT=/usr/bin/true PATH="$1:$PATH" \
+    bash -c '. "$0/scripts/ci-tools-bin.sh"; if ci_tools_build; then exit 1; fi
+      [ -z "${CI_CHECK_IMAGE_REGISTRIES:-}${CI_CHECK_NO_NEW_PYTHON:-}${FLAKE_GATE:-}${FLAKE_LINT:-}" ]' "$ROOT"
+}
+expect "ci-tools-bin: a failed build unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-fail"
+expect "ci-tools-bin: a build naming no binary unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-nobin"
+expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_LINT"
+
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 
 B32="$ROOT/scripts/ci-check-bash32.sh"
@@ -2283,6 +2313,398 @@ if /bin/bash -c '[ "${BASH_VERSINFO[0]}" -lt 4 ]'; then
   printf '#!/usr/bin/env bash\nx=$(case a in\n  ("a") echo hit ;;\nesac)\n' > "$WORK/b32/scripts/unrun.sh"
   expect "bash 3.2: and its \"(\" form passes" 0 "$B32" "$WORK/b32"
 fi
+
+# ── ci-wait-prebuilt.sh (B575y) ──────────────────────────────────────────────
+# The wait for Build tests' artifact, against a fake gh that answers each API
+# path from canned replies (<kind>.<n> for its nth call, else <kind>) and a
+# sleep that returns at once. The two shards that failed (runs 49330675401
+# and 49135439857, docs/design/ci-flakes-2026-12/b575y-cause.md) read the
+# artifact as expired the second Build tests' upload finished.
+
+mkdir -p "$WORK/wait/bin"
+cat > "$WORK/wait/bin/gh" <<'FAKE'
+#!/usr/bin/env bash
+# gh api PATH [--jq FILTER]: the next canned reply for PATH's kind.
+set -u
+[ "$1" = api ] || exit 2
+path=$2
+shift 2
+filter=.
+while [ $# -gt 0 ]; do
+  if [ "$1" = --jq ]; then filter=$2; shift 2; else shift; fi
+done
+case "$path" in
+  (*/artifacts\?name=prebuilt-tests) kind=artifacts ;;
+  (*/attempts/*/jobs*) kind=jobs ;;
+  (*/workflows/ci.yml/runs*) kind=runs ;;
+  (*) kind=run ;;
+esac
+n=$(($(cat "$WAIT_FAKE/$kind.calls" 2> /dev/null || echo 0) + 1))
+echo "$n" > "$WAIT_FAKE/$kind.calls"
+reply="$WAIT_FAKE/$kind.$n"
+[ -e "$reply" ] || reply="$WAIT_FAKE/$kind"
+if [ "$(cat "$reply")" = FAIL ]; then
+  echo "gh: Server Error (HTTP 502)" >&2
+  exit 1
+fi
+jq -r "$filter" < "$reply"
+FAKE
+# Returns at once; a wait that never ends fails after 300 polls instead. At
+# call WAIT_TERM_AT it sends the script the signal of the step's timeout.
+cat > "$WORK/wait/bin/sleep" <<'FAKE'
+#!/usr/bin/env bash
+n=$(($(cat "$WAIT_FAKE/sleep.calls" 2> /dev/null || echo 0) + 1))
+echo "$n" > "$WAIT_FAKE/sleep.calls"
+if [ "$n" = "${WAIT_TERM_AT:-}" ]; then kill -TERM "$PPID"; fi
+[ "$n" -le 300 ]
+FAKE
+chmod +x "$WORK/wait/bin/gh" "$WORK/wait/bin/sleep"
+
+NONE='{"total_count":0,"artifacts":[]}'
+READY='{"total_count":1,"artifacts":[{"id":5,"name":"prebuilt-tests","expired":false,"created_at":"2026-12-14T16:16:45Z","updated_at":"2026-12-14T16:16:51Z","expires_at":"2099-12-15T16:16:51Z"}]}'
+PAST='{"total_count":1,"artifacts":[{"id":5,"name":"prebuilt-tests","expired":true,"created_at":"2020-12-14T16:16:45Z","updated_at":"2020-12-14T16:16:51Z","expires_at":"2020-12-15T16:16:51Z"}]}'
+# Counted, not yet listed: the upload's finalize has made the artifact but the
+# list does not show it yet.
+COUNTED='{"total_count":1,"artifacts":[]}'
+# Listed but not finished: expired is set and expires_at not yet.
+UNFINISHED='{"total_count":1,"artifacts":[{"id":5,"name":"prebuilt-tests","expired":true,"created_at":"2026-12-14T16:16:45Z","updated_at":"2026-12-14T16:16:45Z","expires_at":null}]}'
+# Listed, not expired, but with no expires_at: not shown finished.
+NO_EXPIRY='{"total_count":1,"artifacts":[{"id":5,"name":"prebuilt-tests","expired":false,"created_at":"2026-12-14T16:16:45Z","updated_at":"2026-12-14T16:16:45Z","expires_at":null}]}'
+RUNNING='{"jobs":[{"name":"Build tests","conclusion":null}]}'
+SUCCEEDED='{"jobs":[{"name":"Build tests","conclusion":"success"}]}'
+FAILED='{"jobs":[{"name":"Build tests","conclusion":"failure"}]}'
+
+# wait_scenario <name>: a fresh directory of replies; Build tests running.
+wait_scenario() {
+  WAIT_DIR="$WORK/wait/$1"
+  rm -rf "$WAIT_DIR"
+  mkdir -p "$WAIT_DIR"
+  echo "$NONE" > "$WAIT_DIR/artifacts"
+  echo "$RUNNING" > "$WAIT_DIR/jobs"
+  echo '{"run_attempt":1}' > "$WAIT_DIR/run"
+  echo '{"workflow_runs":[{"id":77}]}' > "$WAIT_DIR/runs"
+  : > "$WAIT_DIR/output"
+}
+wait_prebuilt() {
+  env PATH="$WORK/wait/bin:$PATH" WAIT_FAKE="$WAIT_DIR" WAIT_TERM_AT="${TERM_AT:-}" GITHUB_REPOSITORY=o/r GITHUB_OUTPUT="$WAIT_DIR/output" \
+    "$ROOT/scripts/ci-wait-prebuilt.sh" "$@"
+}
+# says <name> <text>: the last command's output must contain the text.
+says() {
+  if grep -qF -- "$2" "$WORK/out"; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     got:    /' "$WORK/out"; fi
+}
+calls() { cat "$WAIT_DIR/$1.calls" 2> /dev/null || echo 0; }
+
+wait_scenario ready
+echo "$NONE" > "$WAIT_DIR/artifacts.1"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: the artifact once listed and usable ends the wait" 0 wait_prebuilt 7 1
+has "wait: it writes the run id" "$WAIT_DIR/output" "run_id=7"
+
+wait_scenario counted
+echo "$COUNTED" > "$WAIT_DIR/artifacts.1"
+echo "$COUNTED" > "$WAIT_DIR/artifacts.2"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: an artifact counted but not yet listed is waited for, not expired" 0 wait_prebuilt 7 1
+if [ "$(calls artifacts)" = 3 ]; then pass "wait: and finds it on the third poll"; else fail "wait: and finds it on the third poll ($(calls artifacts))"; fi
+
+wait_scenario unfinished
+echo "$UNFINISHED" > "$WAIT_DIR/artifacts.1"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: an artifact listed with no expires_at yet is waited for, not expired" 0 wait_prebuilt 7 1
+if [ "$(calls artifacts)" = 2 ]; then pass "wait: and finds it on the second poll"; else fail "wait: and finds it on the second poll ($(calls artifacts))"; fi
+
+wait_scenario no-expiry
+echo "$NO_EXPIRY" > "$WAIT_DIR/artifacts.1"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: an artifact listed not expired but with no expires_at is waited for, not ready" 0 wait_prebuilt 7 1
+if [ "$(calls artifacts)" = 2 ]; then pass "wait: and is ready on the second poll"; else fail "wait: and is ready on the second poll ($(calls artifacts))"; fi
+
+wait_scenario api-fails
+echo FAIL > "$WAIT_DIR/artifacts.1"
+echo FAIL > "$WAIT_DIR/jobs.1"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: a failed artifacts call is retried on the next poll" 0 wait_prebuilt 7 1
+
+wait_scenario jobs-fail
+echo FAIL > "$WAIT_DIR/jobs.1"
+echo "$FAILED" > "$WAIT_DIR/jobs"
+expect "wait: a failed job list call is retried at the next check" 1 wait_prebuilt 7 1
+says "wait: which then sees Build tests fail" "::error::Build tests ended failure in run 7"
+if [ "$(calls jobs)" = 2 ]; then pass "wait: on the second job list call"; else fail "wait: on the second job list call ($(calls jobs))"; fi
+
+wait_scenario past
+echo "$PAST" > "$WAIT_DIR/artifacts"
+expect "wait: an artifact past its expires_at fails" 1 wait_prebuilt 7 1
+says "wait: and says it has expired" "::error::Build tests' prebuilt-tests artifact of run 7 has expired"
+
+wait_scenario build-failed
+echo "$FAILED" > "$WAIT_DIR/jobs"
+expect "wait: Build tests ending in failure fails the wait" 1 wait_prebuilt 7 1
+says "wait: and names Build tests' conclusion" "::error::Build tests ended failure in run 7"
+if [ "$(calls artifacts)" -le 3 ]; then pass "wait: at its first job list check"; else fail "wait: at its first job list check ($(calls artifacts) artifact polls)"; fi
+
+wait_scenario timeout
+TERM_AT=5
+expect "wait: the step's timeout ends the wait with an error" 1 wait_prebuilt 7 1
+TERM_AT=
+says "wait: saying what it last saw" "::error::the wait for run 7's prebuilt-tests artifact reached the step's timeout; the last listing read none and Build tests was not finished"
+
+wait_scenario removed
+echo "$SUCCEEDED" > "$WAIT_DIR/jobs"
+TERM_AT=12
+expect "wait: Build tests succeeded and no artifact listed keeps waiting to the timeout" 1 wait_prebuilt 7 1
+TERM_AT=
+says "wait: then says the artifact was removed" "Build tests succeeded but the artifact is not listed, so it has been removed (it is kept a day); re-run all"
+if [ "$(calls artifacts)" = 12 ]; then pass "wait: not before the timeout"; else fail "wait: not before the timeout ($(calls artifacts) artifact polls)"; fi
+
+wait_scenario listing-lags
+echo "$SUCCEEDED" > "$WAIT_DIR/jobs"
+echo "$READY" > "$WAIT_DIR/artifacts.4"
+expect "wait: Build tests succeeded and its artifact listed a poll later ends the wait" 0 wait_prebuilt 7 1
+
+wait_scenario sha-no-run
+echo '{"workflow_runs":[]}' > "$WAIT_DIR/runs"
+expect "wait: --sha with no CI run of the commit in 10 minutes fails" 1 wait_prebuilt --sha abc123 pull_request
+says "wait: and says there is no CI run" "::error::no CI run (ci.yml) of abc123 for pull_request after 10 minutes"
+if [ "$(calls runs)" = 30 ]; then pass "wait: after 30 polls"; else fail "wait: after 30 polls ($(calls runs))"; fi
+
+wait_scenario sha-build-failed
+echo "$FAILED" > "$WAIT_DIR/jobs"
+expect "wait: --sha stops when Build tests of the run's latest attempt fails" 1 wait_prebuilt --sha abc123 pull_request
+says "wait: and names its conclusion" "::error::Build tests ended failure in run 77"
+if [ "$(calls run)" -ge 1 ]; then pass "wait: having asked for the latest attempt"; else fail "wait: having asked for the latest attempt"; fi
+
+wait_scenario sha
+echo '{"workflow_runs":[]}' > "$WAIT_DIR/runs.1"
+echo FAIL > "$WAIT_DIR/runs.2"
+echo "$COUNTED" > "$WAIT_DIR/artifacts.1"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: --sha finds the run, then its artifact" 0 wait_prebuilt --sha abc123 pull_request
+has "wait: and writes that run's id" "$WAIT_DIR/output" "run_id=77"
+
+# ── security-audit-issue.sh ──────────────────────────────────────────────────
+
+# A stand-in `gh` for the advisory issue and the pin bump pull request. State in
+# $GHS: `issues` (open issue numbers, one a line), `prs` (the JSON `gh pr list`
+# answers), `auto` (true or false: auto merge on the pull request), and flags
+# `fail-list`, `fail-disable`, `disable-noop` and `race` (an issue number
+# another run files at the moment this one does). Every call goes to `log`.
+mkdir -p "$WORK/ghbin"
+cat > "$WORK/ghbin/gh" <<'GH'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "gh $*" >> "$GHS/log"
+jqarg=""; prev=""
+for a in "$@"; do [ "$prev" = --jq ] && jqarg=$a; prev=$a; done
+filter() { if [ -n "$jqarg" ]; then jq -r "$jqarg"; else cat; fi; }
+case "$1 $2" in
+  "label create") exit 1 ;;
+  "issue list")
+    [ ! -e "$GHS/fail-list" ] || { echo "HTTP 401: Bad credentials" >&2; exit 1; }
+    touch "$GHS/issues"
+    jq -R 'select(length > 0) | {number: tonumber}' "$GHS/issues" | jq -s . | filter ;;
+  "issue create")
+    if [ -e "$GHS/race" ]; then cat "$GHS/race" >> "$GHS/issues"; fi
+    n=$(( $(sort -n "$GHS/issues" | tail -n 1) + 1 ))
+    echo "$n" >> "$GHS/issues"; echo "https://github.com/o/r/issues/$n" ;;
+  "issue close")
+    grep -vx "$3" "$GHS/issues" > "$GHS/issues.new" || true
+    mv "$GHS/issues.new" "$GHS/issues" ;;
+  "issue comment"|"issue edit"|"pr edit"|"pr close") ;;
+  "pr list") filter < "$GHS/prs" ;;
+  "pr view")
+    if [ "$(cat "$GHS/auto")" = true ]; then echo '{"autoMergeRequest":{"mergeMethod":"SQUASH"}}'; else echo '{"autoMergeRequest":null}'; fi | filter ;;
+  "pr create") echo "https://github.com/o/r/pull/42" ;;
+  "pr merge")
+    case " $* " in
+      *" --disable-auto "*)
+        [ ! -e "$GHS/fail-disable" ] || exit 1
+        [ -e "$GHS/disable-noop" ] || echo false > "$GHS/auto" ;;
+      *" --auto "*) echo true > "$GHS/auto" ;;
+    esac ;;
+  "api "*) echo 123 ;;
+  *) echo "unexpected gh $*" >&2; exit 1 ;;
+esac
+GH
+chmod +x "$WORK/ghbin/gh"
+GHS=""
+gh_state() { # gh_state <name>: a fresh state directory, in GHS
+  GHS="$WORK/ghs/$1"; rm -rf "$GHS"; mkdir -p "$GHS"; : > "$GHS/log"; : > "$GHS/issues"
+  echo '[]' > "$GHS/prs"; echo false > "$GHS/auto"
+}
+sai() { PATH="$WORK/ghbin:$PATH" GHS="$GHS" "$ROOT/scripts/security-audit-issue.sh" "$@"; }
+logged() { # logged <name> <text>: the stand-in gh was called with exactly the text
+  if grep -qxF -- "gh $2" "$GHS/log"; then pass "$1"; else fail "$1"; echo "     wanted: gh $2"; sed 's/^/     got:    /' "$GHS/log"; fi
+}
+not_logged() { # not_logged <name> <pattern>: no call matches the extended regex
+  if grep -qE -- "$2" "$GHS/log"; then fail "$1"; sed 's/^/     got:    /' "$GHS/log"; else pass "$1"; fi
+}
+
+E=$'\033'
+cat > "$WORK/audit-raw.log" <<EOF2
+${E}[0m${E}[0m${E}[1m${E}[31mCrate:    ${E}[0m lettre
+${E}[0m${E}[0m${E}[1m${E}[31mVersion:  ${E}[0m 0.11.1
+${E}[0m${E}[0m${E}[1m${E}[31mTitle:    ${E}[0m SMTP command injection
+${E}[0m${E}[0m${E}[1m${E}[31mID:       ${E}[0m RUSTSEC-2026-0649
+${E}[0m${E}[0m${E}[1m${E}[31mSeverity: ${E}[0m 7.5 (high)
+${E}[0m${E}[0m${E}[1m${E}[31mSolution: ${E}[0m Upgrade to >=0.11.2
+
+Crate:     paste
+Version:   1.0.15
+Warning:   unmaintained
+ID:        RUSTSEC-2024-0436
+
+error: 1 vulnerability found!
+EOF2
+expect "issue: findings of a coloured log" 0 sai findings "$WORK/audit-raw.log"
+has "issue: names the vulnerability, from a log cargo coloured" "$WORK/out" '- **RUSTSEC-2026-0649** in `lettre`, severity 7.5 (high). Upgrade to >=0.11.2'
+has "issue: and counts it" "$WORK/out" '**The audit reports 1 vulnerable dependency finding(s) on `main`:**'
+if grep -q RUSTSEC-2024-0436 "$WORK/out"; then fail "issue: an unmaintained warning is not a finding"; else pass "issue: an unmaintained warning is not a finding"; fi
+
+printf 'security-audit: could not fetch https://github.com/rustsec/advisory-db.git\n' > "$WORK/audit-broken.log"
+expect "issue: findings of a broken audit" 0 sai findings "$WORK/audit-broken.log"
+has "issue: a broken audit is not reported as a vulnerability" "$WORK/out" "**The audit failed without reporting a vulnerability.** It did not run to"
+if grep -q "vulnerable dependency finding" "$WORK/out"; then fail "issue: and claims no vulnerable dependency"; else pass "issue: and claims no vulnerable dependency"; fi
+
+: > "$WORK/audit-many.log"
+for i in $(seq 1 60); do
+  printf 'Crate:     c%s\nID:        RUSTSEC-2026-%04d\nSolution:  %s\n\n' "$i" "$i" "$(printf 'x%.0s' $(seq 1 400))" >> "$WORK/audit-many.log"
+done
+expect "issue: findings of 60 vulnerabilities" 0 sai findings "$WORK/audit-many.log"
+if [ "$(grep -c '^- \*\*RUSTSEC' "$WORK/out")" = 50 ]; then pass "issue: names at most 50"; else fail "issue: names at most 50 ($(grep -c '^- \*\*RUSTSEC' "$WORK/out"))"; fi
+has "issue: and says how many more" "$WORK/out" "- and 10 more; the audit output lists them all."
+if [ "$(awk '{ if (length($0) > m) m = length($0) } END { print m }' "$WORK/out")" -le 300 ]; then pass "issue: no line longer than 300"; else fail "issue: no line longer than 300"; fi
+
+echo "body" > "$WORK/issue-body.md"
+gh_state open-none
+expect "issue: open with none open" 0 sai open "$WORK/issue-body.md"
+has "issue: files one" "$GHS/issues" "1"
+logged "issue: under its title and label" "issue create --title Security audit: live advisories on main --label security-audit --body-file $WORK/issue-body.md"
+
+gh_state open-one
+echo 5 > "$GHS/issues"
+expect "issue: open with one open" 0 sai open "$WORK/issue-body.md"
+logged "issue: comments on it" "issue comment 5 --body-file $WORK/issue-body.md"
+not_logged "issue: and files none" "issue create"
+
+gh_state open-two
+printf '9\n4\n' > "$GHS/issues"
+expect "issue: open with two open" 0 sai open "$WORK/issue-body.md"
+logged "issue: comments on the oldest" "issue comment 4 --body-file $WORK/issue-body.md"
+has "issue: and closes the newer as its duplicate" "$GHS/issues" "4"
+if [ "$(wc -l < "$GHS/issues" | tr -d ' ')" = 1 ]; then pass "issue: leaving one open"; else fail "issue: leaving one open"; fi
+
+gh_state open-race
+echo 3 > "$GHS/race"
+expect "issue: open racing another run's filing" 0 sai open "$WORK/issue-body.md"
+if [ "$(cat "$GHS/issues")" = 3 ]; then pass "issue: one issue open after the race, the other run's"; else fail "issue: one issue open after the race ($(tr '\n' ' ' < "$GHS/issues"))"; fi
+logged "issue: which gets this run's body" "issue comment 3 --body-file $WORK/issue-body.md"
+logged "issue: and this run's issue is closed as its duplicate" "issue close 4 --reason not planned --comment Duplicate of #3."
+
+gh_state close-fail
+echo 5 > "$GHS/issues"; touch "$GHS/fail-list"
+expect "issue: close fails when the lookup fails" 1 sai close "clean"
+if grep -q "no advisory issue open" "$WORK/out"; then fail "issue: and does not say none is open"; else pass "issue: and does not say none is open"; fi
+
+gh_state close-two
+printf '4\n9\n' > "$GHS/issues"
+expect "issue: close with two open" 0 sai close "clean"
+if [ ! -s "$GHS/issues" ]; then pass "issue: closes both"; else fail "issue: closes both"; fi
+
+gh_state close-none
+expect "issue: close with none open" 0 sai close "clean"
+has "issue: says none is open" "$WORK/out" "security-audit-issue: no advisory issue open."
+
+# ── advisory-pin-pr.sh ───────────────────────────────────────────────────────
+
+PIN_OLD=1111111111111111111111111111111111111111
+PIN_NEW=2222222222222222222222222222222222222222
+PR_REMOTE="$WORK/pin/remote.git"
+mkdir -p "$WORK/pin"
+git init -q --bare -b main "$PR_REMOTE"
+git init -q -b main "$WORK/pin/seed"
+mkdir -p "$WORK/pin/seed/.cargo"
+printf '# commentary\n#\n%s\n' "$PIN_OLD" > "$WORK/pin/seed/.cargo/advisory-db-pin"
+git -C "$WORK/pin/seed" add .cargo
+git -C "$WORK/pin/seed" -c user.name=t -c user.email=t@t commit -q -m seed
+git -C "$WORK/pin/seed" push -q "$PR_REMOTE" main
+pin_checkout() { # pin_checkout <name>: a clone of main with the pin moved to PIN_NEW, in PINWT
+  PINWT="$WORK/pin/$1"; rm -rf "$PINWT"
+  git clone -q "file://$PR_REMOTE" "$PINWT"
+  printf '# commentary\n#\n%s\n' "$PIN_NEW" > "$PINWT/.cargo/advisory-db-pin"
+  printf 'findings\n' > "$PINWT/findings.md"; printf 'log\n' > "$PINWT/audit-plain.log"
+}
+pinpr() { (cd "$PINWT" && PATH="$WORK/ghbin:$PATH" GHS="$GHS" BUMP_BRANCH=automation/advisory-db-pin \
+  ADVISORY_DB_URL=https://example.invalid/advisory-db.git RUN_URL=https://example.invalid/run \
+  APP_SLUG=trovato-pin-bump GITHUB_OUTPUT="$GHS/output" "$ROOT/scripts/advisory-pin-pr.sh" "$@"); }
+branch_sha() { git -C "$PR_REMOTE" rev-parse --verify --quiet refs/heads/automation/advisory-db-pin || true; }
+OWN_PR='[{"number":7,"isCrossRepository":false}]'
+FORK_PR='[{"number":8,"isCrossRepository":true}]'
+
+git -C "$PR_REMOTE" update-ref -d refs/heads/automation/advisory-db-pin 2> /dev/null || true
+gh_state pr-new; pin_checkout pr-new
+expect "pin pr: a passing pin with no pull request" 0 pinpr publish "$PIN_NEW" 0
+logged "pin pr: opens one" "pr create --base main --head automation/advisory-db-pin --title Advisory database pin to ${PIN_NEW:0:12} ($(date -u +%F)) --body-file pr-body.md"
+logged "pin pr: and sets it to merge at the pushed commit" "pr merge 42 --auto --squash --match-head-commit $(branch_sha)"
+has "pin pr: and reports its number" "$GHS/output" "number=42"
+PUSHED=$(branch_sha)
+
+gh_state pr-same; pin_checkout pr-same; echo "$OWN_PR" > "$GHS/prs"
+expect "pin pr: the same pin again on the same main" 0 pinpr publish "$PIN_NEW" 0
+if [ "$(branch_sha)" = "$PUSHED" ]; then pass "pin pr: is not pushed again"; else fail "pin pr: is not pushed again"; fi
+logged "pin pr: updates the open pull request" "pr edit 7 --title Advisory database pin to ${PIN_NEW:0:12} ($(date -u +%F)) --body-file pr-body.md"
+logged "pin pr: and sets it to merge at the commit already there" "pr merge 7 --auto --squash --match-head-commit $PUSHED"
+
+# Someone adds a file to the bump branch: same pin, same parent, more in it.
+git clone -q "file://$PR_REMOTE" "$WORK/pin/extra"
+git -C "$WORK/pin/extra" checkout -q automation/advisory-db-pin
+echo extra > "$WORK/pin/extra/extra.txt"
+git -C "$WORK/pin/extra" add extra.txt
+git -C "$WORK/pin/extra" -c user.name=t -c user.email=t@t commit -q --amend -m extra
+git -C "$WORK/pin/extra" push -q --force origin automation/advisory-db-pin
+EXTRA=$(branch_sha)
+gh_state pr-extra; pin_checkout pr-extra; echo "$OWN_PR" > "$GHS/prs"
+expect "pin pr: a branch with more than the pin in it" 0 pinpr publish "$PIN_NEW" 0
+if [ "$(branch_sha)" != "$EXTRA" ] && ! git -C "$PR_REMOTE" cat-file -e "$(branch_sha):extra.txt" 2> /dev/null; then
+  pass "pin pr: is replaced by the audited change"; else fail "pin pr: is replaced by the audited change"; fi
+not_logged "pin pr: and is never set to merge at the commit with more in it" "match-head-commit $EXTRA"
+logged "pin pr: only at the audited one" "pr merge 7 --auto --squash --match-head-commit $(branch_sha)"
+
+gh_state pr-fork; pin_checkout pr-fork; echo "$FORK_PR" > "$GHS/prs"
+expect "pin pr: a fork's pull request from a branch of the same name" 0 pinpr publish "$PIN_NEW" 0
+not_logged "pin pr: is never edited or merged" "pr (edit|merge) 8"
+logged "pin pr: this repository's own is opened instead" "pr merge 42 --auto --squash --match-head-commit $(branch_sha)"
+
+gh_state pr-stale-fork; echo "$FORK_PR" > "$GHS/prs"
+expect "pin pr: close-stale with only a fork's pull request" 0 pinpr close-stale "$PIN_NEW"
+not_logged "pin pr: closes nothing" "pr close"
+gh_state pr-stale; echo "$OWN_PR" > "$GHS/prs"
+expect "pin pr: close-stale with the bump open" 0 pinpr close-stale "$PIN_NEW"
+logged "pin pr: closes it" "pr close 7 --delete-branch --comment \`main\` already pins the advisory database head \`$PIN_NEW\`. Closing."
+
+# A failing pin on a pull request a passing day set to merge.
+PIN_NEW=3333333333333333333333333333333333333333
+BEFORE=$(branch_sha)
+gh_state pr-fail-disable; pin_checkout pr-fail-disable; echo "$OWN_PR" > "$GHS/prs"; echo true > "$GHS/auto"; touch "$GHS/fail-disable"
+expect "pin pr: a failing pin when auto merge cannot be turned off" 1 pinpr publish "$PIN_NEW" 1
+if [ "$(branch_sha)" = "$BEFORE" ]; then pass "pin pr: is not pushed"; else fail "pin pr: is not pushed"; fi
+
+gh_state pr-fail-noop; pin_checkout pr-fail-noop; echo "$OWN_PR" > "$GHS/prs"; echo true > "$GHS/auto"; touch "$GHS/disable-noop"
+expect "pin pr: a failing pin when auto merge stays on after turning it off" 1 pinpr publish "$PIN_NEW" 1
+if [ "$(branch_sha)" = "$BEFORE" ]; then pass "pin pr: is not pushed either"; else fail "pin pr: is not pushed either"; fi
+
+gh_state pr-fail; pin_checkout pr-fail; echo "$OWN_PR" > "$GHS/prs"; echo true > "$GHS/auto"
+expect "pin pr: a failing pin on a pull request set to merge" 0 pinpr publish "$PIN_NEW" 1
+logged "pin pr: turns auto merge off" "pr merge 7 --disable-auto"
+has "pin pr: and it is off" "$GHS/auto" "false"
+if git -C "$PR_REMOTE" show "$(branch_sha):.cargo/advisory-db-pin" | grep -qx "$PIN_NEW"; then pass "pin pr: then pushes the failing pin"; else fail "pin pr: then pushes the failing pin"; fi
+not_logged "pin pr: and never sets it to merge" "pr merge 7 --(auto|squash)"
+if grep -qxF findings "$PINWT/pr-body.md"; then pass "pin pr: the findings are in its body"; else fail "pin pr: the findings are in its body"; fi
+
+gh_state pr-fail-off; pin_checkout pr-fail-off; echo "$OWN_PR" > "$GHS/prs"
+expect "pin pr: a failing pin with auto merge already off" 0 pinpr publish "$PIN_NEW" 1
+not_logged "pin pr: does not touch merging" "pr merge"
 
 echo
 if [ "$FAILS" -ne 0 ]; then

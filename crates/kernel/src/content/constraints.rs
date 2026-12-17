@@ -11,7 +11,7 @@
 //! | `min`, `max` | `Integer`, `Float`, `Date` (compared as dates) | inclusive bounds |
 //! | `pattern` | `Text`, `Email`, `Telephone`, `Link` | a `regex` expression, anchored, at most 1 KB |
 //! | `allowed_values` | `Text`, `Integer` | the value is one of a list |
-//! | `unique` | `Text`, `Email`, `Integer`, `Link`, `Telephone`, `Date` | no other item of the type on the blog holds the value ([`crate::content::unique`]) |
+//! | `unique` | `Text`, `Email`, `Integer`, `Link`, `Telephone`, `Date` | no other item of the type on the site holds the value ([`crate::content::unique`]) |
 //!
 //! `unique` is not judged here: the database judges it when the claims are
 //! written ([`crate::content::item_write::apply_row_effects`]); its setting is

@@ -13,7 +13,7 @@ use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use super::rules::{GroupDecision, GroupRules, load_types, parse_type, scope_blog};
+use super::rules::{GroupDecision, GroupRules, load_types, parse_type, scope_site};
 use super::types::{GroupType, GroupTypeError, MemberState, RoleScope};
 use crate::cache::generation::{CacheKind, bump};
 use crate::content::{ContentTypeRegistry, ItemService};
@@ -68,10 +68,10 @@ pub enum GroupError {
     InviteExpired,
     #[error("no user matches '{0}'")]
     UnknownUserName(String),
-    #[error("group type '{0}' is the network's, so a blog cannot save or delete it")]
+    #[error("group type '{0}' is the network's, so a site cannot save or delete it")]
     NetworkType(String),
-    #[error("group type '{0}' is owned by a blog, so the network cannot take its name")]
-    BlogType(String),
+    #[error("group type '{0}' is owned by a site, so the network cannot take its name")]
+    SiteType(String),
     #[error("user {0} is not a member of the group")]
     NotMember(Uuid),
     #[error("'{0}' is not an individual role of this group type")]
@@ -121,7 +121,14 @@ pub struct GroupService {
     pub(super) items: Arc<ItemService>,
     content_types: Arc<ContentTypeRegistry>,
     pub(super) email: std::sync::OnceLock<Arc<crate::services::email::EmailService>>,
+    /// Sees every membership event with the tenant scope it ran in; set only
+    /// by tests.
+    probe: std::sync::OnceLock<EventProbe>,
 }
+
+/// What a test watches membership events with: the event's JSON and the
+/// tenant the event ran in (`None` outside a scope).
+pub type EventProbe = Arc<dyn Fn(&str, Option<Uuid>) + Send + Sync>;
 
 impl GroupService {
     /// A service over `items`, whose rule source it shares.
@@ -137,7 +144,15 @@ impl GroupService {
             items,
             content_types,
             email: std::sync::OnceLock::new(),
+            probe: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Watch every membership event, with the tenant it ran in. A test seam:
+    /// nothing in the kernel sets it.
+    #[doc(hidden)]
+    pub fn set_event_probe(&self, probe: EventProbe) {
+        let _ = self.probe.set(probe);
     }
 
     /// Give the service the mail queue its flows notify through.
@@ -183,10 +198,10 @@ impl GroupService {
     // Group types
     // -----------------------------------------------------------------------
 
-    /// Every group type the current request's blog sees: the network's
-    /// and, on a blog, its own (hosted tenancy part 7).
+    /// Every group type the current request's site sees: the network's
+    /// and, on a site, its own (hosted tenancy part 7).
     pub async fn list_types(&self) -> Result<Vec<GroupType>> {
-        let mut types = visible_types(load_types(&self.pool).await?, scope_blog());
+        let mut types = visible_types(load_types(&self.pool).await?, scope_site());
         types.sort_by(|a, b| a.machine_name.cmp(&b.machine_name));
         Ok(types)
     }
@@ -203,11 +218,11 @@ impl GroupService {
     /// when it drops a content type whose items are still in its groups (they
     /// would leave group rules silently).
     ///
-    /// Saved on a blog's own host, the type is that blog's: refused when the
+    /// Saved on a site's own host, the type is that site's: refused when the
     /// network has a type of that name. Saved anywhere else, it is a network
-    /// type every blog sees: refused when a blog owns a type of that name.
+    /// type every site sees: refused when a site owns a type of that name.
     pub async fn save_type(&self, group_type: &GroupType) -> Result<()> {
-        let owner = scope_blog();
+        let owner = scope_site();
         let stored = load_types(&self.pool).await?;
         match owner {
             Some(_)
@@ -221,13 +236,13 @@ impl GroupService {
                 .iter()
                 .any(|(o, t)| o.is_some() && t.machine_name == group_type.machine_name) =>
             {
-                return Err(GroupError::BlogType(group_type.machine_name.clone()).into());
+                return Err(GroupError::SiteType(group_type.machine_name.clone()).into());
             }
             _ => {}
         }
-        // A network type is seen by every blog, so it is checked against
-        // every blog's types: it must not nest with any of them. A blog's
-        // own type is checked against what that blog sees.
+        // A network type is seen by every site, so it is checked against
+        // every site's types: it must not nest with any of them. A site's
+        // own type is checked against what that site sees.
         let existing: Vec<GroupType> = if owner.is_none() {
             stored.into_iter().map(|(_, t)| t).collect()
         } else {
@@ -324,7 +339,7 @@ impl GroupService {
             }
         }
         let at = now();
-        // One arbiter per owner: the network's names, or the blog's.
+        // One arbiter per owner: the network's names, or the site's.
         let upsert = if owner.is_some() {
             "INSERT INTO group_type (machine_name, label, config, created, changed, tenant_id) \
              VALUES ($1, $2, $3, $4, $4, $5) \
@@ -366,11 +381,11 @@ impl GroupService {
     /// transaction: their items fall back to site access. The item type is
     /// left for the administrator to delete.
     ///
-    /// On a blog's own host only the blog's own type of that name is
-    /// deleted, with its groups' relationships on that blog; a network type
+    /// On a site's own host only the site's own type of that name is
+    /// deleted, with its groups' relationships on that site; a network type
     /// is refused there. Elsewhere the network's type is deleted.
     pub async fn delete_type(&self, name: &str) -> Result<bool> {
-        let owner = scope_blog();
+        let owner = scope_site();
         let stored = load_types(&self.pool).await?;
         if owner.is_some()
             && stored
@@ -448,8 +463,21 @@ impl GroupService {
             .get(group_type)
             .cloned()
             .ok_or_else(|| GroupError::UnknownType(group_type.to_string()))?;
-        let member = (t.creator_membership && creator.authenticated && !creator.id.is_nil())
-            .then_some(creator.id);
+        // Only a person is made a member: a context that is not a signed in person, or
+        // that acts as a service account (a hand built context that names the
+        // legacy anonymous row, say), has no membership to give. An id that names no
+        // account at all still fails the membership's foreign key, so the group is
+        // not created.
+        // Asked only when the type would make the creator a member at all.
+        let person = t.creator_membership
+            && matches!(creator.actor(), crate::tap::Actor::User(_))
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND service_kind IS NOT NULL)",
+            )
+            .bind(creator.id)
+            .fetch_one(&self.pool)
+            .await?;
+        let member = (t.creator_membership && person).then_some(creator.id);
         let mut roles = t.creator_roles.clone();
         roles.sort();
         roles.dedup();
@@ -498,17 +526,17 @@ impl GroupService {
         tx: &mut Transaction<'_, Postgres>,
         group_id: Uuid,
     ) -> Result<(Item, GroupType)> {
-        let (item, t, _) = self.lock_group_on_blog(tx, group_id).await?;
+        let (item, t, _) = self.lock_group_on_site(tx, group_id).await?;
         Ok((item, t))
     }
 
-    /// [`Self::lock_group`] with the group's blog: the one check every group
-    /// write makes (hosted tenancy part 7). Another blog's group is not a
+    /// [`Self::lock_group`] with the group's site: the one check every group
+    /// write makes (hosted tenancy part 7). Another site's group is not a
     /// group here, exactly as a missing one is not, and its type is the one
-    /// the group's own blog sees, whatever the current scope. Everything the
+    /// the group's own site sees, whatever the current scope. Everything the
     /// write then adds (an item, a member's relationship) is held to this
-    /// blog.
-    pub(super) async fn lock_group_on_blog(
+    /// site.
+    pub(super) async fn lock_group_on_site(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         group_id: Uuid,
@@ -541,7 +569,7 @@ impl GroupService {
     }
 
     /// A group's counts.
-    /// Another blog's group has none here.
+    /// Another site's group has none here.
     pub async fn stats(&self, group_id: Uuid) -> Result<Option<GroupStats>> {
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT s.group_id, s.member_count, s.content_count, s.last_activity \
@@ -562,10 +590,10 @@ impl GroupService {
     /// a group item, and past the content type's cardinality.
     pub async fn add_content(&self, group_id: Uuid, item_id: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let (group, _, tenant) = self.lock_group_on_blog(&mut tx, group_id).await?;
+        let (group, _, tenant) = self.lock_group_on_site(&mut tx, group_id).await?;
         // Locking the item serializes two additions of it, so cardinality
-        // holds under concurrency. Only an item on the group's own blog can
-        // join it: another blog's is refused as a missing one is.
+        // holds under concurrency. Only an item on the group's own site can
+        // join it: another site's is refused as a missing one is.
         let item_type: Option<String> =
             sqlx::query_scalar("SELECT type FROM item WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
                 .bind(item_id)
@@ -940,6 +968,9 @@ impl GroupService {
             roles,
         };
         let json = serde_json::to_string(&payload).unwrap_or_default();
+        if let Some(probe) = self.probe.get() {
+            probe(&json, crate::tenant_scope::tenant());
+        }
         // What the member may see changed; the group's page is one of those
         // things for every cache keyed on it.
         crate::edge_cache::purge([crate::edge_cache::tags::item_tag(group.id)]);
@@ -1055,7 +1086,7 @@ pub(super) async fn insert_member(
     state: MemberState,
 ) -> Result<Uuid> {
     let id = Uuid::now_v7();
-    // The membership is the group's blog's, whatever blog the member uses
+    // The membership is the group's site's, whatever site the member uses
     // (readers join groups): its `tenant_id` is the group item's.
     sqlx::query(
         "INSERT INTO group_relationship \
@@ -1102,12 +1133,12 @@ pub(super) async fn bump_stats(
     Ok(())
 }
 
-/// The types among `stored` that `blog` sees: the network's and, on a blog,
-/// the blog's own.
-fn visible_types(stored: Vec<(Option<Uuid>, GroupType)>, blog: Option<Uuid>) -> Vec<GroupType> {
+/// The types among `stored` that `site` sees: the network's and, on a site,
+/// the site's own.
+fn visible_types(stored: Vec<(Option<Uuid>, GroupType)>, site: Option<Uuid>) -> Vec<GroupType> {
     stored
         .into_iter()
-        .filter(|(owner, _)| super::rules::visible_to(*owner, blog))
+        .filter(|(owner, _)| super::rules::visible_to(*owner, site))
         .map(|(_, t)| t)
         .collect()
 }

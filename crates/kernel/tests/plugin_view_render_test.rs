@@ -54,9 +54,39 @@ static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .expect("build test runtime")
 });
 
+/// Ids of the items this process's tests made, removed when each test ends.
+static OWN: Mutex<Vec<Uuid>> = Mutex::new(Vec::new());
+
+fn own(id: Uuid) {
+    OWN.lock().unwrap_or_else(|p| p.into_inner()).push(id);
+}
+
+/// A series title no other test or process shares: the suite runs twice, and
+/// two processes at once, against one database.
+fn unique_series() -> String {
+    format!("{SERIES} {}", Uuid::now_v7().simple())
+}
+
 fn serial<F: std::future::Future<Output = ()>>(body: F) {
     let _guard = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    RT.block_on(body);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| RT.block_on(body)));
+    RT.block_on(async {
+        let ids: Vec<Uuid> = std::mem::take(&mut *OWN.lock().unwrap_or_else(|p| p.into_inner()));
+        if ids.is_empty() {
+            return;
+        }
+        let pool = PgPool::connect(&database_url())
+            .await
+            .expect("connect to remove the seeded items");
+        sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+            .bind(&ids)
+            .execute(&pool)
+            .await
+            .expect("remove the seeded items");
+    });
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 static DISPATCHER: OnceLock<Arc<TapDispatcher>> = OnceLock::new();
@@ -92,11 +122,17 @@ fn dispatcher() -> Arc<TapDispatcher> {
         .clone()
 }
 
-async fn fresh_pool() -> PgPool {
+/// The database the tests and their cleanup both use.
+fn database_url() -> String {
     trovato_test_utils::env::load_dotenv();
-    let url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:5432/trovato".to_string());
-    let pool = PgPool::connect(&url).await.expect("connect test DB");
+    std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:5432/trovato".to_string())
+}
+
+async fn fresh_pool() -> PgPool {
+    let pool = PgPool::connect(&database_url())
+        .await
+        .expect("connect test DB");
     trovato_kernel::db::run_migrations(&pool)
         .await
         .expect("run kernel migrations");
@@ -128,13 +164,17 @@ fn item_service(pool: &PgPool) -> Arc<ItemService> {
     let services =
         RequestServices::for_background(pool.clone(), None, None, reqwest::Client::new())
             .with_plugin_runtime(disp.runtime().clone());
-    Arc::new(ItemService::new(
+    let items = Arc::new(ItemService::new(
         pool.clone(),
         disp,
-        services,
+        services.clone(),
         Duration::from_secs(60),
         Default::default(),
-    ))
+    ));
+    // As `AppState` does: the tap services reach the item service, which the
+    // series plugin's `visible-items` call decides with (B435).
+    services.set_item_service(&items);
+    items
 }
 
 async fn any_user(pool: &PgPool) -> Uuid {
@@ -145,7 +185,7 @@ async fn any_user(pool: &PgPool) -> Uuid {
 }
 
 /// Seed a published blog post in the series, `created` ordering the sequence.
-async fn seed_post(pool: &PgPool, title: &str, created: i64) -> Uuid {
+async fn seed_post(pool: &PgPool, series: &str, title: &str, created: i64) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO item (id, type, title, fields, status, author_id, stage_id, \
@@ -154,21 +194,15 @@ async fn seed_post(pool: &PgPool, title: &str, created: i64) -> Uuid {
     )
     .bind(id)
     .bind(title)
-    .bind(serde_json::json!({"field_series_title": SERIES}))
+    .bind(serde_json::json!({"field_series_title": series}))
     .bind(any_user(pool).await)
     .bind(Uuid::parse_str(LIVE_STAGE).unwrap())
     .bind(created)
     .execute(pool)
     .await
     .unwrap();
+    own(id);
     id
-}
-
-async fn reset(pool: &PgPool) {
-    sqlx::query("DELETE FROM item WHERE type = 'blog'")
-        .execute(pool)
-        .await
-        .unwrap();
 }
 
 /// The finding, closed: a blog post in a series renders navigation **markup**,
@@ -177,12 +211,12 @@ async fn reset(pool: &PgPool) {
 fn a_series_post_renders_navigation_markup_on_the_page() {
     serial(async {
         let pool = fresh_pool().await;
-        reset(&pool).await;
+        let series = unique_series();
 
         let base = chrono::Utc::now().timestamp();
-        let first = seed_post(&pool, "Part one", base).await;
-        let middle = seed_post(&pool, "Part <two> & \"more\"", base + 1).await;
-        let last = seed_post(&pool, "Part three", base + 2).await;
+        let first = seed_post(&pool, &series, "Part one", base).await;
+        let middle = seed_post(&pool, &series, "Part <two> & \"more\"", base + 1).await;
+        let last = seed_post(&pool, &series, "Part three", base + 2).await;
 
         let items = item_service(&pool);
         let user = UserContext::authenticated(any_user(&pool).await, vec!["access content".into()]);
@@ -240,11 +274,11 @@ fn a_series_post_renders_navigation_markup_on_the_page() {
 fn the_first_and_last_posts_each_carry_one_link() {
     serial(async {
         let pool = fresh_pool().await;
-        reset(&pool).await;
+        let series = unique_series();
 
         let base = chrono::Utc::now().timestamp();
-        let first = seed_post(&pool, "Opener", base).await;
-        let last = seed_post(&pool, "Closer", base + 1).await;
+        let first = seed_post(&pool, &series, "Opener", base).await;
+        let last = seed_post(&pool, &series, "Closer", base + 1).await;
 
         let items = item_service(&pool);
         let user = UserContext::authenticated(any_user(&pool).await, vec!["access content".into()]);
@@ -282,7 +316,6 @@ fn the_first_and_last_posts_each_carry_one_link() {
 fn a_post_outside_a_series_contributes_no_fragment() {
     serial(async {
         let pool = fresh_pool().await;
-        reset(&pool).await;
 
         let id = Uuid::now_v7();
         sqlx::query(
@@ -297,6 +330,7 @@ fn a_post_outside_a_series_contributes_no_fragment() {
         .execute(&pool)
         .await
         .unwrap();
+        own(id);
 
         let items = item_service(&pool);
         let user = UserContext::authenticated(any_user(&pool).await, vec!["access content".into()]);

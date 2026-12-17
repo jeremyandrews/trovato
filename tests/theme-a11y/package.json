@@ -1,0 +1,14 @@
+{
+  "name": "trovato-theme-a11y",
+  "private": true,
+  "description": "The Theme accessibility job: each shipped theme on the demo content, every palette, light and dark, checked with axe, for reflow, off origin requests, structure and its performance budget. See docs/design/themes.md.",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@playwright/test": "1.65.1",
+    "pngjs": "7.0.0"
+  }
+}

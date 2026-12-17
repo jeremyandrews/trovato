@@ -66,6 +66,22 @@
     --rule: #eee;
     --rule-strong: #ddd;
 
+    /* Highlighted code's token colours (docs/design/themes.md, "Code token
+       colours"), each 4.5:1 on the stock page and card greys and on the
+       darkest point of theme.css's background mesh
+       (#ecedfa, where its first gradient's centre lies over the faint third,
+       whatever the viewport's size). A palette's sheet sets
+       --code-l, --code-c, --code-keyword and --code-comment for each mode. */
+    --code-l: 0.5213;
+    --code-c: 0.1038;
+    --code-keyword: oklch(0.5389 0.12 277.1173);
+    --code-string: oklch(var(--code-l) var(--code-c) 145);
+    --code-constant: oklch(var(--code-l) var(--code-c) 300);
+    --code-function: oklch(var(--code-l) var(--code-c) 230);
+    --code-type: oklch(var(--code-l) var(--code-c) 75);
+    --code-comment: color-mix(in oklab, var(--gray-900) 58.42%, var(--gray-50));
+    --code-punctuation: var(--gray-900);
+
     /* Controls, the skip link and the hero lens's fill, each its own
        property so a theme's palette can hold it to its contrast
        (docs/design/themes.md, "Colour and contrast"); by default the
@@ -98,9 +114,9 @@
     --transition-fast: 150ms cubic-bezier(0.4, 0, 0.2, 1);
     --transition: 200ms cubic-bezier(0.4, 0, 0.2, 1);
 
-    /* Type and spacing: the defaults of the per blog sheet
+    /* Type and spacing: the defaults of the per site sheet
        (/_theme/<sha256>.css, docs/design/themes.md, "Compilation (part (c))"),
-       which sets them from the blog's theme settings. No rule here reads
+       which sets them from the site's theme settings. No rule here reads
        them; a theme's own sheet does. The compiler's test holds these to the
        kernel defaults it compiles. */
     --text-scale: 1;
@@ -302,10 +318,39 @@ a {
     font-size: 1.1rem;
 }
 
-/* Focus indicators for keyboard navigation */
+/* Focus indicators for keyboard navigation: 3px, since a 2px ring round a
+   rounded button covers less than the button's own 2px perimeter. The
+   margin keeps the whole ring on screen when Tab scrolls to a control. */
 :focus-visible {
-    outline: 2px solid var(--primary);
+    outline: 3px solid var(--primary);
     outline-offset: 2px;
+    scroll-margin-block: 1rem;
+}
+
+/* A disabled control says so by more than its colour. The browser draws a
+   native checkbox or radio disabled itself. */
+:is(button, input:not([type="checkbox"], [type="radio"]), select, textarea):disabled {
+    outline: 0.0625rem dashed currentColor;
+    outline-offset: -0.25rem;
+}
+
+/* Forced colours drop every fill, so a button needs an edge of its own;
+   important, since every component sheet sets its own border. */
+@media (forced-colors: active) {
+    button {
+        border: 0.0625rem solid ButtonText !important;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+        animation-duration: 0.01s !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01s !important;
+        scroll-behavior: auto !important;
+    }
 }
 
 /* Visually hidden but accessible to screen readers. `.sr-only` is the
@@ -704,6 +749,8 @@ a {
 }
 
 .login-form__forgot {
+    display: inline-block;
+    min-block-size: 1.5rem;
     color: var(--primary);
     font-weight: 500;
     font-size: 0.8125rem;
@@ -1008,6 +1055,29 @@ pre {
     max-width: 100%;
     overflow-x: auto;
 }
+
+/* Highlighted code: syntect scopes, one tok- class per scope atom, to the
+   seven token roles, in this one place, and only inside a code block.
+   Where a span matches two roles of equal weight the later wins, so a
+   string's quotes take the string colour and a comment's markers the
+   comment colour. */
+pre .tok-punctuation { color: var(--code-punctuation); }
+pre .tok-keyword,
+pre .tok-storage { color: var(--code-keyword); }
+pre .tok-entity.tok-name.tok-function,
+pre .tok-support.tok-function,
+pre .tok-support.tok-macro { color: var(--code-function); }
+pre .tok-entity.tok-name.tok-type,
+pre .tok-entity.tok-name.tok-class,
+pre .tok-entity.tok-name.tok-struct,
+pre .tok-entity.tok-name.tok-enum,
+pre .tok-entity.tok-name.tok-trait,
+pre .tok-entity.tok-other.tok-inherited-class,
+pre .tok-support.tok-type,
+pre .tok-support.tok-class { color: var(--code-type); }
+pre .tok-constant { color: var(--code-constant); }
+pre .tok-string { color: var(--code-string); }
+pre .tok-comment { color: var(--code-comment); }
 
 /* ═══════════════════════════════════════════════════════════════
    COMMENT DEPTH
@@ -1756,4 +1826,42 @@ main.error-fallback {
     margin: 100px auto;
     text-align: center;
     font-family: sans-serif;
+}
+
+/* The stage preview banner (B431): on every front end page while a signed in
+   editor previews a stage. The sentence says it; the colours repeat it. */
+.stage-preview {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1.25rem;
+    padding: 0.5rem 1rem;
+    background: var(--message-warn-bg);
+    border-block-end: 2px solid var(--message-warn-border);
+    color: var(--gray-900, #111);
+    font-size: 0.9375rem;
+}
+
+.stage-preview__text {
+    margin: 0;
+    font-weight: 600;
+}
+
+.stage-preview__switch,
+.stage-preview__switch .form-actions {
+    margin: 0;
+    padding: 0;
+    border: 0;
+}
+
+.stage-preview__switch button {
+    min-block-size: 1.5rem;
+    padding: 0.25rem 0.75rem;
+    font: inherit;
+    cursor: pointer;
+}
+
+.stage-preview__review {
+    color: inherit;
+    text-decoration: underline;
 }

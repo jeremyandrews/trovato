@@ -166,20 +166,40 @@ pub fn for_template(
 
 tokio::task_local! {
     /// The session of the request being handled, for a render that is not
-    /// handed it ([`super::helpers::render_admin_template`]). Set for every
-    /// request by [`crate::middleware::scope_theme`].
-    static REQUEST_SESSION: Option<Session>;
+    /// handed it ([`super::helpers::render_admin_template`]), and the
+    /// address of that request when it is a GET (its path and query), the
+    /// page a stage switch returns to (`routes::stage_ui`). Set for every
+    /// request by [`crate::middleware::scope_theme`]: one scope for both, as
+    /// every scope a request runs in adds to its future's depth.
+    static REQUEST_SESSION: (Option<Session>, Option<String>);
 }
 
 /// Run `f`, a request, with its session (if it has one) where
-/// `take_for_request` finds it.
-pub async fn scope_request<F: std::future::Future>(session: Option<Session>, f: F) -> F::Output {
-    REQUEST_SESSION.scope(session, f).await
+/// `take_for_request` finds it, and `target`, its path and query when it is
+/// a GET, where `request_target` does.
+pub async fn scope_request<F: std::future::Future>(
+    session: Option<Session>,
+    target: Option<String>,
+    f: F,
+) -> F::Output {
+    REQUEST_SESSION.scope((session, target), f).await
 }
 
 /// The session of the request being handled, outside a request none.
 pub(crate) fn request_session() -> Option<Session> {
-    REQUEST_SESSION.try_with(Clone::clone).ok().flatten()
+    REQUEST_SESSION
+        .try_with(|(session, _)| session.clone())
+        .ok()
+        .flatten()
+}
+
+/// The path and query of the GET request being handled; `None` outside a
+/// request or for any other method.
+pub(crate) fn request_target() -> Option<String> {
+    REQUEST_SESSION
+        .try_with(|(_, target)| target.clone())
+        .ok()
+        .flatten()
 }
 
 /// [`take_into`] for the session of the request being handled; nothing

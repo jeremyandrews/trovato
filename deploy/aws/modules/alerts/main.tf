@@ -21,8 +21,13 @@
 # management account's access role, stopping a trail and GuardDuty findings do
 # not filter on who made the call and page for service roles too.
 #
-# What pages: root use; any use at all of the SES SMTP user's key against an
-# AWS API (it is for SMTP only), read-only calls included; any change by
+# What pages: root, once per console visit: the sign-in (a failed one too),
+# every change root makes, and a read-only call by root that did not come from
+# a console session (root has no access keys, so that is a stranger); a
+# read-only call from a console session pages nothing, the sign-in having
+# announced the session, and the trail keeps every call; any use at all of the
+# SES SMTP user's key against an AWS API (it is for SMTP only), read-only calls
+# included; any change by
 # anyone but an operator (the admins' Identity Center role, the bootstrap
 # role, Identity Center's own provisioning) or a service linked role, to IAM, cluster access, Identity
 # Center, the organization's policies, CloudTrail, a backup vault, a KMS key
@@ -116,18 +121,49 @@ locals {
   # calls that change something.
   all_page_rules = merge(
     {
-      root-activity = {
+      # Root pages on what matters, once per console visit: the sign-in (a
+      # failed one too), every change root makes, and a read that did not
+      # come from a console session (root has no access keys). A read from a
+      # console session pages nothing: the sign-in announced the session and
+      # the trail keeps every call.
+      root-sign-in = {
         scope       = "any"
         all_events  = true
-        description = "The root user signed in or called an API"
+        kind        = "signin"
+        description = "A root user sign-in attempt to the console (success or failure)"
         pattern = jsonencode({
-          detail-type = ["AWS Console Sign In via CloudTrail", "AWS API Call via CloudTrail"]
+          detail-type = ["AWS Console Sign In via CloudTrail"]
           detail      = { userIdentity = { type = ["Root"] } }
+        })
+      }
+      root-change = {
+        scope       = "any"
+        all_events  = false
+        kind        = "api"
+        description = "The root user changed something"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail"]
+          detail      = { userIdentity = { type = ["Root"] } }
+        })
+      }
+      root-read-outside-console = {
+        scope       = "any"
+        all_events  = true
+        kind        = "api"
+        description = "The root user read through an API outside a console session"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail"]
+          detail = {
+            userIdentity                 = { type = ["Root"] }
+            readOnly                     = [true]
+            sessionCredentialFromConsole = [{ exists = false }]
+          }
         })
       }
       smtp-key-used-on-an-api = {
         scope       = "any"
         all_events  = true
+        kind        = "smtp"
         description = "The SES SMTP user's key was used against an AWS API"
         pattern = jsonencode({
           detail-type = ["AWS API Call via CloudTrail", "AWS Console Sign In via CloudTrail"]
@@ -137,6 +173,7 @@ locals {
       access-role-changed = {
         scope       = "global"
         all_events  = false
+        kind        = "api"
         description = "The role the management account reaches this account through changed (by anyone)"
         pattern = jsonencode({
           source      = ["aws.iam"]
@@ -150,6 +187,7 @@ locals {
       trail-stopped = {
         scope       = "regional"
         all_events  = false
+        kind        = "api"
         description = "A trail was stopped or deleted (by anyone)"
         pattern = jsonencode({
           source      = ["aws.cloudtrail"]
@@ -160,6 +198,7 @@ locals {
       guardduty-high = {
         scope       = "guardduty"
         all_events  = false
+        kind        = "guardduty"
         description = "GuardDuty finding of high or critical severity"
         pattern = jsonencode({
           source      = ["aws.guardduty"]
@@ -172,6 +211,7 @@ locals {
       for k, w in local.watched : "${k}-by-other" => {
         scope       = w.scope
         all_events  = false
+        kind        = "api"
         description = "${w.description} by a principal that is neither an operator nor an AWS service linked role"
         pattern = jsonencode({
           detail-type = ["AWS API Call via CloudTrail"]
@@ -186,6 +226,7 @@ locals {
       guardduty-medium = {
         scope       = "guardduty"
         all_events  = false
+        kind        = "guardduty"
         description = "GuardDuty finding of medium severity"
         pattern = jsonencode({
           source      = ["aws.guardduty"]
@@ -198,6 +239,7 @@ locals {
       for k, w in local.watched : "${k}-by-operator" => {
         scope       = w.scope
         all_events  = false
+        kind        = "api"
         description = "${w.description} by an operator (expected during an apply)"
         pattern = jsonencode({
           detail-type = ["AWS API Call via CloudTrail"]
@@ -209,6 +251,122 @@ locals {
 
   page_rules    = { for k, r in local.all_page_rules : k => r if contains(local.scopes, r.scope) }
   morning_rules = { for k, r in local.all_morning_rules : k => r if contains(local.scopes, r.scope) }
+
+  # What an alert says (BG107): plain text, one short sentence first, then
+  # labelled lines and a link to the full event, never the event's JSON. One
+  # template per kind of event, attached to a target by its rule's `kind`. Each
+  # line is in double quotes, which is how EventBridge writes a multi-line text
+  # (https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-transform-target-input.html).
+  # A path that is not in the event leaves its variable out of the output, so a
+  # missing value reads as an empty one ("MFA: ") and the first line of each
+  # template uses only fields every event of its kind has. The rule's description
+  # replaces @RULE@ in each target, because the event does not carry it.
+  cloudtrail_link = "https://<region>.console.aws.amazon.com/cloudtrailv2/home?region=<region>#/events/<event_id>"
+  cloudtrail_paths = {
+    account       = "$.account"
+    region        = "$.region"
+    time          = "$.time"
+    event_source  = "$.detail.eventSource"
+    event_name    = "$.detail.eventName"
+    event_id      = "$.detail.eventID"
+    identity_type = "$.detail.userIdentity.type"
+    who           = "$.detail.userIdentity.arn"
+    source_ip     = "$.detail.sourceIPAddress"
+  }
+  alert_templates = {
+    api = {
+      paths = merge(local.cloudtrail_paths, {
+        read_only = "$.detail.readOnly"
+        mfa       = "$.detail.userIdentity.sessionContext.attributes.mfaAuthenticated"
+      })
+      lines = [
+        "<event_source> <event_name> by <identity_type> <who> in <account>, <region>.",
+        "rule: @RULE@",
+        "account: <account>",
+        "region: <region>",
+        "who: <who>",
+        "event: <event_source> <event_name>",
+        "read only: <read_only>",
+        "source IP: <source_ip>",
+        "MFA: <mfa>",
+        "time (UTC): <time>",
+        "event id: <event_id>",
+        local.cloudtrail_link,
+      ]
+    }
+    # The SMTP user's rule sees API calls and console sign-ins; a path an event
+    # does not carry is empty, so one template reads both.
+    smtp = {
+      paths = merge(local.cloudtrail_paths, {
+        read_only = "$.detail.readOnly"
+        result    = "$.detail.responseElements.ConsoleLogin"
+        mfa       = "$.detail.userIdentity.sessionContext.attributes.mfaAuthenticated"
+        mfa_login = "$.detail.additionalEventData.MFAUsed"
+      })
+      lines = [
+        "<event_source> <event_name> by <identity_type> <who> in <account>, <region>.",
+        "rule: @RULE@",
+        "account: <account>",
+        "region: <region>",
+        "who: <who>",
+        "event: <event_source> <event_name>",
+        "read only: <read_only>",
+        "sign-in result: <result>",
+        "source IP: <source_ip>",
+        "MFA: <mfa><mfa_login>",
+        "time (UTC): <time>",
+        "event id: <event_id>",
+        local.cloudtrail_link,
+      ]
+    }
+    signin = {
+      paths = merge(local.cloudtrail_paths, {
+        result = "$.detail.responseElements.ConsoleLogin"
+        mfa    = "$.detail.additionalEventData.MFAUsed"
+      })
+      lines = [
+        "Root user sign-in attempt to the Trovato console, result <result>, account <account>.",
+        "rule: @RULE@",
+        "result: <result>",
+        "account: <account>",
+        "region: <region>",
+        "who: <who>",
+        "event: <event_source> <event_name>",
+        "source IP: <source_ip>",
+        "MFA: <mfa>",
+        "time (UTC): <time>",
+        "event id: <event_id>",
+        local.cloudtrail_link,
+      ]
+    }
+    guardduty = {
+      paths = {
+        account    = "$.account"
+        region     = "$.region"
+        time       = "$.time"
+        title      = "$.detail.title"
+        severity   = "$.detail.severity"
+        type       = "$.detail.type"
+        finding_id = "$.detail.id"
+      }
+      lines = [
+        "GuardDuty finding, severity <severity>: <title>",
+        "rule: @RULE@",
+        "title: <title>",
+        "severity: <severity>",
+        "type: <type>",
+        "account: <account>",
+        "region: <region>",
+        "finding id: <finding_id>",
+        "time (UTC): <time>",
+        "https://<region>.console.aws.amazon.com/guardduty/home?region=<region>#/findings?macros=current&fId=<finding_id>",
+      ]
+    }
+  }
+  alert_input = { for k, t in local.alert_templates : k => {
+    paths    = t.paths
+    template = join("\n", [for l in t.lines : "\"${l}\""])
+  } }
 
   iam_change_events = [
     "CreateUser", "CreateAccessKey", "UpdateAccessKey", "CreateLoginProfile", "UpdateLoginProfile",
@@ -321,6 +479,10 @@ resource "aws_cloudwatch_event_target" "page" {
   for_each = local.page_rules
   rule     = aws_cloudwatch_event_rule.page[each.key].name
   arn      = aws_sns_topic.alerts["page"].arn
+  input_transformer {
+    input_paths    = local.alert_input[each.value.kind].paths
+    input_template = replace(local.alert_input[each.value.kind].template, "@RULE@", each.value.description)
+  }
 }
 
 resource "aws_cloudwatch_event_rule" "morning" {
@@ -335,4 +497,8 @@ resource "aws_cloudwatch_event_target" "morning" {
   for_each = local.morning_rules
   rule     = aws_cloudwatch_event_rule.morning[each.key].name
   arn      = aws_sns_topic.alerts["morning"].arn
+  input_transformer {
+    input_paths    = local.alert_input[each.value.kind].paths
+    input_template = replace(local.alert_input[each.value.kind].template, "@RULE@", each.value.description)
+  }
 }

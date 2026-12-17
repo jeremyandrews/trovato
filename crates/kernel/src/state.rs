@@ -125,8 +125,11 @@ struct AppStateInner {
     openapi: parking_lot::RwLock<Arc<str>>,
 
     /// The plugin routes the live routes skipped at their last build
-    /// (`routes::live`): network wide, and per blog that owns gathers.
+    /// (`routes::live`): network wide, and per site that owns gathers.
     plugin_route_skips: parking_lot::RwLock<Arc<crate::routes::live::PluginRouteSkips>>,
+
+    /// How many times each live router was built (`routes::live`, BG66a).
+    live_route_builds: Arc<crate::routes::live::RouteBuildCounts>,
 
     /// Assistant scope registry, built once at boot from `tap_assistant_scopes`.
     assistant_scopes: Arc<AssistantRegistry>,
@@ -168,7 +171,7 @@ struct AppStateInner {
     ///
     /// Settled from the same query sets the live feed routes are built from
     /// (`routes::live`), one per audience (a single site, the shared gathers,
-    /// each blog that owns gathers), and swapped in with them on every
+    /// each site that owns gathers), and swapped in with them on every
     /// rebuild, so a page never advertises a feed its host does not serve.
     /// Not rebuilt per request: the query cache hands out cloned definitions,
     /// so that would deep-clone every gather query to read two strings out of
@@ -339,6 +342,10 @@ struct AppStateInner {
     /// plugin enabled later with every redirect ignored (B371).
     redirect_cache: Arc<services::redirect::RedirectCache>,
 
+    /// The operator's `PLUGIN_HTTP_PRIVATE_ALLOW` entries, kept so the webhook
+    /// admin can tell an endpoint the plugin may reach from one it may not.
+    plugin_http_private_allow: Arc<crate::plugin_http_allow::PluginHttpAllow>,
+
     /// The configured front page path, cached, and the application `/` is
     /// dispatched through (`routes::front`).
     front_page: crate::routes::front::FrontPageConfig,
@@ -403,13 +410,14 @@ impl AppState {
         Self::start(config, true).await
     }
 
-    /// The application state a command that only reads needs, the plugins
-    /// loaded as `serve` loads them, without the writes a starting server
-    /// makes for itself: no migrations, no catalogue row for a newly found
-    /// plugin, no pending `tap_install` claimed (a command that exits would
-    /// leave a claimed hook unrun) and no permission registry stored. What
-    /// `trovato plugin list` and `trovato blog plugin enable` read the
-    /// plugins' routes from.
+    /// The application state a command that does not serve needs, the
+    /// plugins and themes loaded as `serve` loads them, without the writes a
+    /// starting server makes for itself: no migrations, no catalogue row for
+    /// a newly found plugin, no pending `tap_install` claimed (a command that
+    /// exits would leave a claimed hook unrun) and no permission registry
+    /// stored. What `trovato plugin list` and `trovato site plugin enable`
+    /// read the plugins' routes from, and what `trovato theme set` writes
+    /// through.
     pub async fn for_inspection(config: &Config) -> Result<Self> {
         Self::start(config, false).await
     }
@@ -1485,6 +1493,7 @@ impl AppState {
         // anonymous visitor who downloads it. The one `ItemService`, not a
         // second one: a second would carry its own field-access cache.
         cron.set_item_service(items.clone());
+        cron.set_group_service(groups.clone());
         // And the gather service, so `query` from `tap_cron` and
         // `tap_queue_worker` runs on the same one request dispatch binds above.
         cron.set_gather_service(gather.clone());
@@ -1758,6 +1767,8 @@ impl AppState {
         cron.set_email_service(email.clone());
         cron.set_message_service(message.clone());
         cron.set_archive_worker(services::data_export::ArchiveWorker {
+            dispatcher: tap_dispatcher.clone(),
+            tap_services: tap_services.clone(),
             pool: db.clone(),
             storage: files.storage().clone(),
             sessions: session_registry.clone(),
@@ -1866,6 +1877,7 @@ impl AppState {
                 menu_registry,
                 openapi,
                 plugin_route_skips: parking_lot::RwLock::new(Arc::default()),
+                live_route_builds: Arc::default(),
                 plugin_permissions,
                 plugin_admin_nav,
                 assistant_scopes,
@@ -1926,6 +1938,7 @@ impl AppState {
                 oauth,
                 locale,
                 redirect_cache,
+                plugin_http_private_allow: Arc::new(config.plugin_http_private_allow.clone()),
                 front_page: crate::routes::front::FrontPageConfig::default(),
                 not_found_log,
                 comments,
@@ -1977,12 +1990,12 @@ impl AppState {
             tenant_domains
                 .clone()
                 .spawn_refresh(state.db().clone(), TENANT_DOMAIN_REFRESH);
-            // Which catalogue plugins each blog runs (hosted tenancy part 10).
-            // Without it a blog would run every plugin, the ones it disabled
+            // Which catalogue plugins each site runs (hosted tenancy part 10).
+            // Without it a site would run every plugin, the ones it disabled
             // included, so a failed read stops the start.
-            crate::plugin::blog_plugins::reload(state.db())
+            crate::plugin::site_plugins::reload(state.db())
                 .await
-                .context("failed to load per blog plugin enabling")?;
+                .context("failed to load per site plugin enabling")?;
             // A bump reloads at once; this bounds how long a missed one
             // lasts, and ends with the state.
             let weak = Arc::downgrade(&state.inner);
@@ -1997,8 +2010,8 @@ impl AppState {
                     };
                     let db = inner.db.clone();
                     drop(inner);
-                    if let Err(e) = crate::plugin::blog_plugins::reload(&db).await {
-                        warn!(error = %e, "periodic reload of per blog plugin enabling failed");
+                    if let Err(e) = crate::plugin::site_plugins::reload(&db).await {
+                        warn!(error = %e, "periodic reload of per site plugin enabling failed");
                     }
                 }
             });
@@ -2055,7 +2068,7 @@ impl AppState {
         }
     }
 
-    /// Clear what `invalidation` names: one blog's entries where that kind's
+    /// Clear what `invalidation` names: one site's entries where that kind's
     /// cache can tell them apart, else the whole kind.
     async fn clear_local_invalidation(
         &self,
@@ -2168,19 +2181,19 @@ impl AppState {
                     return false;
                 }
             }
-            CacheKind::BlogPlugins => {
-                // As at startup: only a blog's own host reads it, which only
+            CacheKind::SitePlugins => {
+                // As at startup: only a site's own host reads it, which only
                 // host resolution has.
                 if matches!(
                     self.runtime().tenant_resolution,
                     crate::middleware::TenantResolution::Host
-                ) && let Err(e) = crate::plugin::blog_plugins::reload(self.db()).await
+                ) && let Err(e) = crate::plugin::site_plugins::reload(self.db()).await
                 {
-                    warn!(error = %e, "failed to reload per blog plugin enabling after a bump");
+                    warn!(error = %e, "failed to reload per site plugin enabling after a bump");
                     return false;
                 }
                 // The cached `tap_field_access` answers came from the plugins
-                // a blog ran then. Their keys carry the snapshot's epoch, so
+                // a site ran then. Their keys carry the snapshot's epoch, so
                 // none is read again; this frees them.
                 self.items().flush_field_access_cache();
             }
@@ -2241,28 +2254,28 @@ impl AppState {
     }
 
     /// Check if a plugin is enabled at runtime, in the current scope: enabled
-    /// network wide and, on a blog's own host or the network host, run by
-    /// that host (`plugin::blog_plugins`, hosted tenancy part 10). A plugin a
+    /// network wide and, on a site's own host or the network host, run by
+    /// that host (`plugin::site_plugins`, hosted tenancy part 10). A plugin a
     /// host does not run is disabled there exactly as one disabled network
     /// wide is.
     pub fn is_plugin_enabled(&self, plugin: &str) -> bool {
         self.inner.enabled_plugins.read().contains(plugin)
-            && crate::plugin::blog_plugins::active_here(plugin)
+            && crate::plugin::site_plugins::active_here(plugin)
     }
 
     /// Get a snapshot of the enabled plugin names, in the current scope (see
-    /// [`Self::is_plugin_enabled`]): on a blog's own host and on the network
+    /// [`Self::is_plugin_enabled`]): on a site's own host and on the network
     /// host, only the plugins that host runs.
     pub fn enabled_plugins(&self) -> std::collections::HashSet<String> {
         let mut enabled = self.inner.enabled_plugins.read().clone();
-        if let Some(here) = crate::plugin::blog_plugins::here() {
+        if let Some(here) = crate::plugin::site_plugins::here() {
             enabled.retain(|plugin| here.runs(plugin));
         }
         enabled
     }
 
     /// The plugins enabled network wide, whatever the current scope: the
-    /// catalogue a blog is offered from.
+    /// catalogue a site is offered from.
     pub fn network_enabled_plugins(&self) -> std::collections::HashSet<String> {
         self.inner.enabled_plugins.read().clone()
     }
@@ -2338,6 +2351,12 @@ impl AppState {
     /// The serialized `/api/openapi.json` document.
     pub fn openapi(&self) -> Arc<str> {
         Arc::clone(&self.inner.openapi.read())
+    }
+
+    /// How many times each live router was built: every router at once, and
+    /// each site's own (`routes::live`, BG66a).
+    pub fn live_route_builds(&self) -> &Arc<crate::routes::live::RouteBuildCounts> {
+        &self.inner.live_route_builds
     }
 
     /// The plugin routes the live routes skipped at their last build.
@@ -2440,13 +2459,19 @@ impl AppState {
     /// The feeds the current request's host serves: the autodiscovery links
     /// for the site's head and the plan a page with an argument advertises
     /// from. Always the set the live feed routes were built from, so a page
-    /// never advertises another blog's feed or misses a new one. A read lock
+    /// never advertises another site's feed or misses a new one. A read lock
     /// and a reference count.
     pub fn feeds(&self) -> Arc<crate::routes::live::FeedAdverts> {
         self.inner
             .feeds
             .read()
             .for_tenant(crate::tenant_scope::tenant())
+    }
+
+    /// The feeds advertised per audience, every one: what a rebuild of some
+    /// sites' routers keeps of the others' (`routes::live`).
+    pub(crate) fn feed_audiences(&self) -> Arc<crate::routes::live::FeedAudiences> {
+        Arc::clone(&self.inner.feeds.read())
     }
 
     /// Replace the feeds advertised per audience, when the live routes are
@@ -2757,32 +2782,32 @@ impl AppState {
 
     /// Get the image style service (if image_styles plugin is enabled).
     ///
-    /// `None` on a blog that does not run `trovato_image_styles` (hosted
+    /// `None` on a site that does not run `trovato_image_styles` (hosted
     /// tenancy part 10).
     pub fn image_styles(&self) -> Option<&Arc<services::image_style::ImageStyleService>> {
         self.inner
             .image_styles
             .as_ref()
-            .filter(|_| crate::plugin::blog_plugins::active_here("trovato_image_styles"))
+            .filter(|_| crate::plugin::site_plugins::active_here("trovato_image_styles"))
     }
 
-    /// Get the OAuth2 service (if oauth2 plugin is enabled). `None` on a blog
+    /// Get the OAuth2 service (if oauth2 plugin is enabled). `None` on a site
     /// that does not run `trovato_oauth2` (hosted tenancy part 10), so a token
     /// it issued elsewhere authenticates nothing there.
     pub fn oauth(&self) -> Option<&Arc<services::oauth::OAuthService>> {
         self.inner
             .oauth
             .as_ref()
-            .filter(|_| crate::plugin::blog_plugins::active_here("trovato_oauth2"))
+            .filter(|_| crate::plugin::site_plugins::active_here("trovato_oauth2"))
     }
 
-    /// Get the locale service (if locale plugin is enabled). `None` on a blog
+    /// Get the locale service (if locale plugin is enabled). `None` on a site
     /// that does not run `trovato_locale` (hosted tenancy part 10).
     pub fn locale(&self) -> Option<&Arc<services::locale::LocaleService>> {
         self.inner
             .locale
             .as_ref()
-            .filter(|_| crate::plugin::blog_plugins::active_here("trovato_locale"))
+            .filter(|_| crate::plugin::site_plugins::active_here("trovato_locale"))
     }
 
     /// The redirect cache, while the redirects plugin is enabled.
@@ -2791,19 +2816,29 @@ impl AppState {
             .then_some(&self.inner.redirect_cache)
     }
 
+    /// Whether the operator's `PLUGIN_HTTP_PRIVATE_ALLOW` lets `plugin` reach
+    /// `url` over a private or loopback address.
+    pub(crate) fn plugin_http_private_allowed(&self, plugin: &str, url: &url::Url) -> bool {
+        self.inner
+            .plugin_http_private_allow
+            .entries()
+            .iter()
+            .any(|entry| entry.matches(plugin, url))
+    }
+
     /// The configured front page path, cached (`routes::front`).
     pub fn front_page(&self) -> &crate::routes::front::FrontPageConfig {
         &self.inner.front_page
     }
 
     /// The base URL, with no trailing slash, of every absolute URL the
-    /// current request's blog serves: its feeds, sitemap, canonical links and
-    /// item links in mail (hosted tenancy part 5). The blog's primary domain
+    /// current request's site serves: its feeds, sitemap, canonical links and
+    /// item links in mail (hosted tenancy part 5). The site's primary domain
     /// (or its first domain) from the in memory directory, under `SITE_URL`'s
     /// scheme; `SITE_URL` itself on a single site, on the network host and
     /// outside a request. No query, and never the request's `Host`.
     ///
-    /// An account's mail names its own blog; only the WebAuthn relying party
+    /// An account's mail names its own site; only the WebAuthn relying party
     /// keeps `SITE_URL`.
     pub fn base_url(&self) -> std::borrow::Cow<'_, str> {
         let address = crate::tenant_scope::tenant()

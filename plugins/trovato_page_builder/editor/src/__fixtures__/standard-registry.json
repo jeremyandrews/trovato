@@ -79,6 +79,7 @@
       "has_zones": true,
       "in_editor": true,
       "label": "Columns",
+      "page_heading": false,
       "props": {
         "gap": {
           "type": "string"
@@ -226,6 +227,7 @@
       "has_zones": true,
       "in_editor": true,
       "label": "Section",
+      "page_heading": false,
       "props": {
         "ariaLabel": {
           "type": "string"
@@ -413,6 +415,7 @@
       "has_zones": false,
       "in_editor": true,
       "label": "Hero Section",
+      "page_heading": true,
       "props": {
         "background": {
           "default": "",
@@ -503,6 +506,7 @@
       "has_zones": false,
       "in_editor": true,
       "label": "Text",
+      "page_heading": false,
       "props": {
         "content": {
           "default": "Write **Markdown** here.",
@@ -637,6 +641,7 @@
       "has_zones": false,
       "in_editor": true,
       "label": "Call to Action",
+      "page_heading": false,
       "props": {
         "background": {
           "default": "",
@@ -784,6 +789,7 @@
       "has_zones": false,
       "in_editor": true,
       "label": "Content Feature",
+      "page_heading": false,
       "props": {
         "body": {
           "type": "string"
@@ -863,6 +869,7 @@
           "type": "text"
         },
         {
+          "decorative": true,
           "hidden": false,
           "label": "Avatar Image URL",
           "name": "imageUrl",
@@ -888,6 +895,7 @@
       "has_zones": false,
       "in_editor": true,
       "label": "Quote",
+      "page_heading": false,
       "props": {
         "attribution": {
           "type": "string"
@@ -976,6 +984,7 @@
       "has_zones": false,
       "in_editor": true,
       "label": "YouTube Video",
+      "page_heading": false,
       "props": {
         "aspectRatio": {
           "default": "16:9",
@@ -1073,6 +1082,7 @@
       "has_zones": false,
       "in_editor": true,
       "label": "Logo Row",
+      "page_heading": false,
       "props": {
         "headingLevel": {
           "default": 3,
@@ -1213,6 +1223,7 @@
       "has_zones": false,
       "in_editor": true,
       "label": "Card Grid",
+      "page_heading": false,
       "props": {
         "cardHeadingLevel": {
           "default": 3,
@@ -1309,6 +1320,7 @@
       "has_zones": false,
       "in_editor": true,
       "label": "Accordion",
+      "page_heading": false,
       "props": {
         "allowMultiple": {
           "default": false,
@@ -1396,6 +1408,7 @@
       "has_zones": true,
       "in_editor": true,
       "label": "Summary Box",
+      "page_heading": false,
       "props": {
         "content": {
           "type": "string"
@@ -1448,6 +1461,7 @@
       "has_zones": false,
       "in_editor": false,
       "label": "Table of Contents",
+      "page_heading": false,
       "props": {
         "maxDepth": {
           "default": 3,

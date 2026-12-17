@@ -4,7 +4,7 @@
 //! directly any more. A caller builds a [`NewMail`] and calls
 //! [`EmailService::queue`] with the same executor as the write that caused it,
 //! so the message commits or rolls back with that write; the workers in
-//! [`crate::services::mail_worker`] send it with retries, backoff, per blog
+//! [`crate::services::mail_worker`] send it with retries, backoff, per site
 //! limits and suppression, and every message ends sent, failed, suppressed or
 //! cancelled, visibly.
 //!
@@ -53,7 +53,7 @@ pub struct Attachment {
 }
 
 /// Transactional mail answers something a person did; bulk mail is sent to
-/// many because a blog decided to. Transactional mail is never delayed behind
+/// many because a site decided to. Transactional mail is never delayed behind
 /// bulk mail, and the network bulk limit never holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -114,7 +114,7 @@ pub enum MailSecret {
 /// A message to queue.
 #[derive(Debug, Clone)]
 pub struct NewMail {
-    /// The blog it is sent for: the current scope's
+    /// The site it is sent for: the current scope's
     /// ([`crate::tenant_scope::write_tenant`]) unless [`Self::tenant`] names
     /// another.
     pub tenant_id: Uuid,
@@ -139,7 +139,7 @@ pub struct NewMail {
     pub unsubscribe_url: Option<String>,
     /// A secret to mint at send time.
     pub secret: Option<MailSecret>,
-    /// A second message with the same key, for the same blog, is not queued.
+    /// A second message with the same key, for the same site, is not queued.
     pub dedupe_key: Option<String>,
 }
 
@@ -153,8 +153,8 @@ impl NewMail {
         text: &str,
     ) -> Self {
         Self {
-            // The blog of the request or job queuing it (BG52a), so its
-            // sender is the blog's own name; the network outside a blog.
+            // The site of the request or job queuing it (BG52a), so its
+            // sender is the site's own name; the network outside a site.
             tenant_id: crate::tenant_scope::write_tenant(),
             kind,
             priority,
@@ -215,7 +215,7 @@ impl NewMail {
         self
     }
 
-    /// Queue at most one message with this key for this blog.
+    /// Queue at most one message with this key for this site.
     #[must_use]
     pub fn dedupe(mut self, key: impl Into<String>) -> Self {
         self.dedupe_key = Some(key.into());
@@ -229,7 +229,7 @@ impl NewMail {
         self
     }
 
-    /// Send for this blog.
+    /// Send for this site.
     #[must_use]
     pub fn tenant(mut self, tenant_id: Uuid) -> Self {
         self.tenant_id = tenant_id;
@@ -438,7 +438,7 @@ impl EmailService {
     /// caused it, so the two commit or roll back together.
     ///
     /// Returns the new row's id, or `None` when a message with the same dedupe
-    /// key is already queued or sent for this blog. Call [`Self::wake`] once the
+    /// key is already queued or sent for this site. Call [`Self::wake`] once the
     /// transaction commits: a wake before then finds nothing to claim.
     ///
     /// # Errors
@@ -516,11 +516,11 @@ impl EmailService {
 
 /// `subject` with control characters made spaces, trimmed and, past
 /// [`MAX_SUBJECT_BYTES`], cut at a character boundary with "..." added. A
-/// subject built from a blog name or post title must not stop the write the
+/// subject built from a site name or post title must not stop the write the
 /// mail belongs to; a plugin's subject is checked against both rules, and
 /// refused, before it gets here.
 fn clamp_subject(subject: &str) -> String {
-    // A tab pasted into a blog name or an imported title is no reason to
+    // A tab pasted into a site name or an imported title is no reason to
     // refuse the mail: control characters become spaces. [`NewMail::validate`]
     // still refuses one put in afterwards.
     let cleaned: String = subject
@@ -554,10 +554,10 @@ mod tests {
     #[test]
     fn a_kernel_subject_with_control_characters_is_cleaned_not_refused() {
         let mail =
-            NewMail::notification("t", "a@example.test", "My\tBlog\r\nBcc: x@evil.test", "b");
+            NewMail::notification("t", "a@example.test", "My\tSite\r\nBcc: x@evil.test", "b");
         assert!(mail.validate().is_ok());
         assert!(!has_control(&mail.subject), "{:?}", mail.subject);
-        assert_eq!(mail.subject, "My Blog  Bcc: x@evil.test");
+        assert_eq!(mail.subject, "My Site  Bcc: x@evil.test");
     }
 
     #[test]

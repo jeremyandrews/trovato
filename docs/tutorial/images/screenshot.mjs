@@ -27,7 +27,7 @@
 //   node screenshot.mjs --base=http://b.localhost:3000 shots shots.json
 //
 // A shot in a shot list may name its own "base", so one list can capture
-// several hosts (two blogs of one network, say); each host keeps its own
+// several hosts (two sites of one network, say); each host keeps its own
 // signed-in sessions, as a browser does. With AXE=1 every capture is also
 // checked with axe-core (`npm install --no-save @axe-core/playwright`), and
 // a serious or critical violation fails it. A saved session that still

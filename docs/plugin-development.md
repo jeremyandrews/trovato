@@ -164,6 +164,8 @@ host_interfaces = ["logging"]  # Absent table: no host interface at all
 | `[capabilities]` | No | What the plugin may reach: host interfaces, tables, `raw_sql` and the background grants. Absent means nothing. See [plugin-capabilities.md](plugin-capabilities.md) |
 | `[config].tables` | No | The plugin's own tables that hold site configuration, carried by `config export` and `config import` (API 0.105). See [Configuration Tables](#configuration-tables) |
 | `[config].secret_columns` | No | Per config table, the columns that hold a secret, a password, a token, a key or a hash of one; never exported (API 0.105). See [Secret Columns](#secret-columns) |
+| `[config.settings.<key>]` | No | One setting an operator sets on this plugin's own admin screen, declared through the shared settings schema and stored under `plugin.{plugin}.{key}` (API 0.107). See [Settings](#settings) |
+| `[[config.settings_constraints]]`, `[config].settings_summary` | No | Rules between the declared settings, and the sentence shown above Save. See [Settings](#settings) |
 
 ### Configuration Tables
 
@@ -216,6 +218,86 @@ A column whose name says it is a credential (`secret`, `password`, `api_key`,
 `access_token`, ...) is treated as secret even if you forget to name it, and
 export warns. Name it anyway: the declaration is the contract, the name check
 is the backstop.
+
+### Settings
+
+A setting an operator sets rather than a developer, such as an API key or a
+threshold, is stored by `host::variables_get` and `host::variables_set` under
+`plugin.{your plugin}.{key}` in `site_config`. Declare it under
+`[config.settings.<key>]` and it gets a screen,
+`/admin/plugins/{your plugin}/settings`, with no other code. The declaration is
+read by the kernel's shared settings schema, the one the page builder and the
+display layer use, so a setting here means what the same kind means there:
+
+```toml
+[config]
+settings_summary = "What this changes: where purge requests go."
+
+[config.settings.turnstile_secret_key]
+label = "Turnstile secret key"
+type = "secret"
+help = "The secret from the Cloudflare Turnstile dashboard."
+
+[config.settings.timeout]
+label = "Timeout"
+type = "duration"
+max = 30000
+advanced = true
+```
+
+The screen lists the settings in the order you write them. The kinds a plugin
+setting may use are:
+
+| `type` | Keys it takes | Stored as |
+|--------|---------------|-----------|
+| `text` | `max_length` (default 255, or 8192 with `multiline`), `min_length`, `multiline` | A string |
+| `integer` | `min`, `max`, `step` | A whole number |
+| `number` | `min`, `max`, `integer` | A number |
+| `boolean` | none | `true` or `false` |
+| `select` | `options`, each `{ value, label }` | The chosen value |
+| `url` | none | A relative URL, or an `http`, `https`, `mailto` or `tel` URL |
+| `duration` | `min`, `max`, in milliseconds | Milliseconds; the screen shows seconds |
+| `email` | none | One email address |
+| `secret` | `max_length` (default 512) | A string, never shown |
+
+Every setting also takes `label` (required), `help`, `default` and `required`,
+and two keys only plugin settings have:
+
+- `advanced = true` moves the setting into one closed group called "Advanced
+  settings" after the others.
+- `section = "Name"` draws settings that share a name in one group with that
+  name as its legend, placed where the section first appears.
+
+A plugin may declare at most 12 settings that are not `advanced`. Rules between
+settings go in `[[config.settings_constraints]]` tables, each one of the schema's
+existing rules: `requires`, `forces`, `excludes`, `min_le_max` and
+`requires_one_of`. A broken rule is reported against the setting it constrains.
+`[config] settings_summary` is one sentence shown above Save; it must start
+with "What this changes:".
+
+The parser refuses any other kind (an image or a reference, for example), an
+unknown key, a key the kind does not use, a name outside `[a-z0-9_]`, a name
+whose stored key `plugin.{your plugin}.{key}` is over 64 bytes, `min` greater
+than `max`, a default outside its kind, a `default` on a `secret`, and a plugin
+with more than 12 plain settings, naming the plugin and the setting.
+
+The screen renders only what you declared, and reads and writes only
+`plugin.{your plugin}.{key}` for those keys in one query: a posted key the
+manifest does not name is refused and nothing is saved. A `secret` setting is
+treated by `config export` and `config import` exactly as a manifest table's
+`secret_columns` entry is: never exported in the clear. The screen never
+renders its stored value, only "Set" or "Not set". Leaving its field blank on
+save keeps the stored value; a "Clear" checkbox removes it. A boolean you
+declare is stored the first time the screen is saved, so a plugin reading it
+with `variables_get` sees the value the screen showed, not its own fallback. A
+value your plugin stored itself with `variables_set` (always a string) is read
+by the screen as the boolean or number it holds.
+
+A `plugin.{your plugin}.{key}` your code reads or writes with no
+`[config.settings]` entry for it is your own runtime state, such as a timer's
+last fired time, and gets no screen: that is by design, the same reason there
+is no generic `site_config` editor (see `KNOWN-ISSUES.md`). Declare a setting
+only for a value an operator is meant to change.
 
 ### SQL Migrations
 
@@ -421,13 +503,13 @@ that gather and the path. A path that one value of another gather's argument
 would produce counts too: `/author/alice/feed` and `/author/{user}/feed.xml`
 both give `/author/alice/feed.atom` for Alice. Rename one of the two paths.
 
-On a hosted network (`host` mode) feed paths are unique within a blog, not
-across the install. A blog's own gather is compared with the shared gathers and
-that blog's own, so two blogs may each declare `/rss.xml` and each serves its
-own feed there. A shared gather is served on every blog, so its path is
-reserved on every blog: a shared gather is compared with every gather, and is
-refused naming the blog whose own gather holds the path. A refusal naming a
-gather of the same blog says `on this blog`. On a single site every gather is
+On a hosted network (`host` mode) feed paths are unique within a site, not
+across the install. A site's own gather is compared with the shared gathers and
+that site's own, so two sites may each declare `/rss.xml` and each serves its
+own feed there. A shared gather is served on every site, so its path is
+reserved on every site: a shared gather is compared with every gather, and is
+refused naming the site whose own gather holds the path. A refusal naming a
+gather of the same site says `on this site`. On a single site every gather is
 compared with every other.
 
 A page reached with an argument advertises only the argument feeds the router
@@ -515,7 +597,7 @@ resolves a tag slug, `user: true` resolves an account name, and anything else
 is passed through.
 
 `paths` lists more addresses for the same feed, so one declaration serves the
-whole listing and each of its arguments. The stock blog gather
+whole listing and each of its arguments. The stock `blog_listing` gather
 (`trovato_blog`, migration `002_author_and_tag_feeds.sql`) is the worked
 example:
 
@@ -625,6 +707,13 @@ See [Field kinds a plugin declares](#field-kinds-a-plugin-declares).
 | `tap_item_update_index` | the saved item | ignored | Notification after a create or update, for a plugin that keeps its own index |
 | `tap_item_delete` | the item being deleted | ignored | Notification before the row is removed. It cannot abort the delete |
 | `tap_item_access` | `ItemAccessInput` | `AccessResult` | Control item visibility |
+
+#### Accounts
+
+| Tap | Input | Output | Description |
+|-----|-------|--------|-------------|
+| `tap_user_delete` | `{"user_id": "<uuid>"}` | `{"erase_column": "table.column"}` or nothing | Fires before the account row goes, so a plugin can name the column that keys its rows to the account and the kernel erases them in the same transaction |
+| `tap_user_export` | `{"user_id": "<uuid>"}` | a JSON array of `UserExportData` (`plugin_name`, `data_type`, `records`) | Called by the account data export job on every enabled plugin that implements it. Return only the asking account's rows. The kernel files the answer under the plugin's own name in `export.json`; a failing plugin is listed in `plugin_errors` and does not fail the export. See [user-data-export.md](user-data-export.md) |
 
 #### Forms
 
@@ -1798,6 +1887,8 @@ still parses the input. A field a plugin leaves out of its result is
 
 ### Registering Routes
 
+<!-- guard: the blog content type example -->
+
 ```rust
 #[plugin_tap]
 fn tap_menu() -> Vec<MenuDefinition> {
@@ -1837,6 +1928,8 @@ fn tap_perm() -> Vec<PermissionDefinition> {
     ]
 }
 ```
+
+<!-- /guard -->
 
 For plugins with multiple content types, use the `crud_for_type` helper to generate
 standard create/edit/delete permissions matching the kernel's fallback format:
@@ -2010,21 +2103,21 @@ shapes that axum refuses to register side by side, so the one registered
 second is skipped, never served. The kernel registers one route per shape and
 picks the plugin per request:
 
-- on a blog's own host, the plugin that runs on that blog;
-- on the network host, the first by plugin weight, then name, among those
-  the network host runs (a `blog_choice` or `operator_assigned` plugin runs
-  there only once enabled for the network's own blog, `default`);
+- on a site's own host, the plugin that runs on that site;
+- on the main site, the first by plugin weight, then name, among those
+  the main site runs (a `site_choice` or `operator_assigned` plugin runs
+  there only once enabled for the main site, `default`);
 - elsewhere (`header` mode, a single site), the first by plugin weight, then
   name, among those enabled.
 
 Each plugin is handed the parameters under the names it declared, so the
 plugin that wrote `:slug` reads `request.params["slug"]` whichever name the
-route was registered with. If both run on one blog the first by weight, then
-name, serves, and the kernel logs a warning naming both, once per blog and
-shape. `trovato blog plugin enable` and the network admin screen's assign
-refuse to put a plugin on a blog where another enabled plugin already serves
+route was registered with. If both run on one site the first by weight, then
+name, serves, and the kernel logs a warning naming both, once per site and
+shape. `trovato site plugin enable` and the network admin screen's assign
+refuse to put a plugin on a site where another enabled plugin already serves
 one of its shapes, naming that plugin and the path; a policy change (making
-one of them `required`, say) can still put both on one blog. One plugin
+one of them `required`, say) can still put both on one site. One plugin
 declaring one method and shape twice keeps the first. A parameter name a path
 already used earlier is registered numbered (`/pair/:left/:id` beside
 `/pair/:id` is registered `/pair/{id}/{id_2}`), and each plugin still reads
@@ -2040,7 +2133,7 @@ too: a kernel `/item/{id}` keeps `/item/a`, and a plugin's `/item/{*rest}`
 serves `/item/a/b`. The server starts, the kernel's route wins, a warning is
 logged once, `/api/openapi.json` leaves the route out, and
 `trovato plugin list` lists the route under "Plugin routes not served" with
-the reason (with the blog, when a gather only that blog owns is in the way).
+the reason (with the site, when a gather only that site owns is in the way).
 No route a plugin declares can stop the server.
 
 CSRF is already enforced before your tap runs: a state-changing method needs
@@ -2063,7 +2156,10 @@ uses — the same size limit, MIME allowlist and magic-byte check — and handed
 to you in `request.files: Vec<UploadedFile>` as an id and metadata, never raw
 bytes. The form's other fields arrive in `request.body`, re-encoded as a JSON
 object, so `request.json::<T>()` works the same whether the caller posted JSON
-or a multipart form.
+or a multipart form. A field name sent once is a JSON string; a name sent more
+than once is a JSON array of strings in arrival order; a name ending in `[]`
+is always an array, even with one value. Read a field that may repeat as a
+`serde_json::Value`, or an untagged enum of a string and a list.
 
 ```rust
 fn upload_logo(request: &ApiRequest) -> ApiResponse {
@@ -2338,11 +2434,11 @@ bind as their JSON type, and a string binds as text; a string compared with or
 stored into a column that is not text (a `uuid`, a number, `jsonb`) is cast to
 the column's type, so `{"id": "0193..."}` finds a row by its `uuid` key.
 
-On a hosted network, a table whose rows each belong to one blog is listed in
-`[capabilities] blog_tables`, and on a blog's own host every structured call
-over it reads that blog's rows only and stores that blog; so does every call
-over the kernel's per blog tables. Raw SQL naming such a table is refused
-there (`-16`). See [plugin-capabilities.md](plugin-capabilities.md#blog_tables).
+On a hosted network, a table whose rows each belong to one site is listed in
+`[capabilities] site_tables`, and on a site's own host every structured call
+over it reads that site's rows only and stores that site; so does every call
+over the kernel's per site tables. Raw SQL naming such a table is refused
+there (`-16`). See [plugin-capabilities.md](plugin-capabilities.md#site_tables).
 
 To count, sum or group your own rows, use `host::query` with `group_by` and
 `aggregates` ([Queries](#queries)) rather than raw SQL.
@@ -2409,27 +2505,33 @@ let affected = host::execute_raw(
 )?;
 ```
 
-**On a blog's own host, your statement is scoped to the blog.** A hosted install
-serves many blogs by host name. When a request arrives on a blog's own host, the
-kernel parses each raw statement and adds the blog's predicate to every table
-that holds blog rows (the kernel's per blog and blog tagged tables, the four
-plugin blog content tables, and the tables your manifest lists in
-`blog_tables`) before it runs, so a statement written with no thought of blogs
-reads and writes only that blog's rows: `SELECT ... FROM item i JOIN my_note n
-ON ...` sees the blog's `item` and `my_note` rows only, and an `INSERT` stores
-the blog's `tenant_id` whatever it names. Off a blog's host (a single site, cron,
-the network host) the statement runs exactly as written. What to know:
+A plugin that lists items it found with `query_raw` must filter them before it
+shows a title, a link or a count: pass the ids to
+`host::visible_items(&ids, "view")`, which returns the ones the current viewer
+may open, in the order given (at most 1,000 ids per call; declare `item-api`).
+`trovato_series` and `trovato_book` are the examples.
+
+**On a site's own host, your statement is scoped to the site.** A hosted install
+serves many sites by host name. When a request arrives on a site's own host, the
+kernel parses each raw statement and adds the site's predicate to every table
+that holds site rows (the kernel's per site and site tagged tables, the four
+plugin site content tables, and the tables your manifest lists in
+`site_tables`) before it runs, so a statement written with no thought of sites
+reads and writes only that site's rows: `SELECT ... FROM item i JOIN my_note n
+ON ...` sees the site's `item` and `my_note` rows only, and an `INSERT` stores
+the site's `tenant_id` whatever it names. Off a site's host (a single site, cron,
+the main site) the statement runs exactly as written. What to know:
 
 - A `LEFT JOIN` keeps its outer rows; a subquery, CTE, `UNION` branch and
   `EXISTS` are each scoped on their own.
 - `ON CONFLICT` must name its columns, and the kernel adds `tenant_id` to them,
   so a conflict on a primary key alone (which has no `tenant_id`) fails there;
   conflict on a unique key, which the kernel widens with `tenant_id` for a table
-  you declare in `blog_tables`. The four plugin blog content tables are keyed by
+  you declare in `site_tables`. The four plugin site content tables are keyed by
   their item, and their target is left as you wrote it.
 - An `UPDATE` that sets `tenant_id` is refused. An `INSERT` needs a column list.
 - A write to `book_page`, `item_translation`, `editing_lock` or
-  `doc_ingest_status` for an item that is another blog's is refused with
+  `doc_ingest_status` for an item that is another site's is refused with
   `item-access-denied` and rolled back.
 - A statement whose shape cannot be scoped is refused with `table-not-declared`
   (the host log has the statement and the reason), never run unscoped (a `TABLE x` is rejected earlier, with `ddl-rejected`): a
@@ -2491,24 +2593,24 @@ The WIT declares a `cache-api` interface (get, set and invalidate by tag), but
 the SDK has no binding for it yet, so a plugin cannot call the kernel cache
 through `trovato_sdk::host`.
 
-### Blogs: cache, variables and jobs follow the request
+### Sites: cache, variables and jobs follow the request
 
-On an install that serves many blogs by host name (`TENANT_RESOLUTION_METHOD=host`,
+On an install that serves many sites by host name (`TENANT_RESOLUTION_METHOD=host`,
 see [`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md)), a
 plugin's cache entries, its variables and the jobs it queues are scoped to
-the blog of the request it is serving, with nothing for the plugin to do. A
-`cache-api` key or tag set while serving one blog is never read or cleared
-while serving another. A variable set while serving a blog is that blog's;
-reading it while serving the blog gives the blog's own value, else the
-network's. A job queued while serving a blog records that blog
+the site of the request it is serving, with nothing for the plugin to do. A
+`cache-api` key or tag set while serving one site is never read or cleared
+while serving another. A variable set while serving a site is that site's;
+reading it while serving the site gives the site's own value, else the
+network's. A job queued while serving a site records that site
 (`plugin_queue.tenant_id`), and its `tap_queue_worker` runs on it: its
-item, query, cache, variable and database calls read and write that blog,
+item, query, cache, variable and database calls read and write that site,
 exactly as the request that queued it did. Timers are the exception: a
-timer is named by plugin and name across the whole install, so two blogs
+timer is named by plugin and name across the whole install, so two sites
 setting a timer of the same name set the same timer, and it fires network
-wide, until timers are per blog. The worker is not told its blog in the payload; it does not need to be,
-since every call it makes is already scoped. A job queued from `tap_cron`, on the network
-host or on a single site install names no blog and runs network wide, as
+wide, until timers are per site. The worker is not told its site in the payload; it does not need to be,
+since every call it makes is already scoped. A job queued from `tap_cron`, on the main
+site or on a single site install names no site and runs network wide, as
 before. On a single site nothing changes: the keys, rows and payloads are
 the ones every earlier release wrote.
 
@@ -3077,6 +3179,7 @@ stylesheets = ["promo-cards.css"]    # optional; paths under the plugin's static
 classes = ["promo-cards--two", "promo-cards--three"]  # every class a select may add
 # zones = ["main"]             # optional: named areas other components drop into
 # in_editor = false            # optional: validate and render it, but do not offer it
+# page_heading = true          # optional: may be the page's one level 1 heading (the standard Hero is)
 
 [[fields]]
 name = "heading"
@@ -3093,6 +3196,14 @@ starts with; it is not applied at render time), `hidden` (kept and validated,
 not shown in the editor) and `deprecated` (a sentence saying what replaced it;
 implies the field is on its way out).
 
+A `url` or `image` field may also set `decorative = true`: what it shows is
+decoration (the standard Quote's avatar sits beside the speaker's name), so it
+needs no alt text and the template should draw it with `alt=""`. An `image`
+field declared decorative is never refused for missing alt text, in a list
+entry as at the top level. A `url` prop the template draws as an image and
+that is not declared decorative still needs an `imageAlt`, `image_alt` or
+`alt` prop beside it, or `isDecorative`, as before.
+
 ### Field types
 
 Every rule below is checked on the server when the page is saved. A page that
@@ -3105,7 +3216,7 @@ shows it above the editor, and the JSON API returns it in a 422.
 | `text` | string | `max_length`, `min_length`, `multiline` (a textarea in the editor) | length in characters | the string, autoescaped by Tera |
 | `rich_text` | Markdown string | `max_length`, `min_heading` (default 2) | length of the Markdown | the string, and `<name>_html`: the kernel's sanitized rendering, headings shifted to start at `min_heading` |
 | `number` | number | `min`, `max`, `integer` | range, whole number | the number |
-| `heading_level` | 2 to 6 | none | 2 to 6 (the page title is the level 1 heading) | the number |
+| `heading_level` | 2 to 6 (1 too, on a `page_heading` component) | none | 2 to 6; level 1 only on a component that declares `page_heading = true`, and only one such heading per page | the number |
 | `url` | string | none | relative, or `http`, `https`, `mailto`, `tel`; no whitespace | the URL, or nothing if unsafe |
 | `image` | `{ src, alt, decorative }` | `alt_max_length` (default 250) | `src` is a safe URL; `alt` is required unless `decorative` is true (WCAG 1.1.1) | `{ src, alt, decorative }`, with `alt` empty when decorative |
 | `link` | `{ url, label, new_tab }` | `label_max_length` (default 120) | `url` is safe; a link has a label a screen reader can announce | `{ url, label, new_tab }` |
@@ -3168,11 +3279,40 @@ The template's context holds:
 Everything a template outputs goes through the page builder's HTML sanitizer.
 It has **no `style` attribute**: a component expresses a colour, a spacing or a
 layout as a declared class, never as inline CSS from a prop. `class`,
-`aria-label`, `role` and `lang` survive on any element, along with ammonia's
+`aria-label`, `role` and `lang` survive on any element, the ARIA state attributes (`aria-expanded`, `aria-controls`, `aria-labelledby`,
+`aria-describedby` and the rest of the display layer's list), and every `id`, along with ammonia's
 default structural tags and attributes (`href`, `src`, `alt` and the like) and
 `section`, `article`, `aside`, `nav`, `figure`, `details` and `summary`;
 scripts, event handlers and `javascript:` URLs do not. `target="_blank"` is
 the one `target` kept, and such a link gets `rel="noopener noreferrer"`.
+
+#### Ids and anchors
+
+Every `id` a template writes is kept with the prefix `pb-` added (`id="intro"`
+leaves as `id="pb-intro"`, and a value that already starts with `pb-` is left
+as it is), and so a component cannot avoid it. The values of `aria-controls`,
+`aria-labelledby` and `aria-describedby`, and an in page `href="#intro"`, get
+the same prefix in the same output, so a reference still points at its target:
+write the id you mean, and let the kernel prefix both ends. Two components on
+one page keep distinct ids by their own naming. The template's context holds
+`component_uid`, a number that is different for every component drawn on the
+page, for a template to put in the ids it builds (the Accordion's are
+`accordion-<component_uid>-item-<n>`); a template that writes a fixed id
+should expect it to clash when the component is used twice.
+
+To link to an anchor from outside the page, use the prefixed id:
+`/about#pb-pricing` for `id="pricing"`. A link that was written before the
+prefix existed, `/about#pricing`, no longer lands on the anchor.
+
+#### The page heading
+
+The item page prints the item's title as the page's one `<h1>`. A page whose
+Hero is the real heading says so: a component declared `page_heading = true`
+(the standard Hero) may be set to `headingLevel` 1, and then the item page
+leaves out its own title heading, so the page has exactly one. At most one
+component per page may be level 1; saving a second is refused with a field
+error on its `headingLevel`, and a stored page that holds two draws only the
+first. Every other component keeps 2 to 6.
 
 ```html+jinja
 {#- templates/pb/promo-cards.html -#}
@@ -3506,6 +3646,8 @@ Use `trovato_sdk::money` for amounts, checked arithmetic, percentage shares, all
 
 ## Appendix: Complete Example
 
+<!-- guard: the blog content type example -->
+
 Here's a complete blog plugin example. It is a teaching example: the shipped
 `plugins/trovato_blog` is smaller (no `tap_item_view`, its listing a gather at
 `/blog`), so read its source for what the kernel ships.
@@ -3650,6 +3792,8 @@ weight = 0
 [capabilities]
 host_interfaces = []
 ```
+
+<!-- /guard -->
 
 
 ### Handling disabled AI

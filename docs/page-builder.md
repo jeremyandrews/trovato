@@ -17,7 +17,7 @@ label.
 The editor's canvas shows the page as a visitor will see it. It is a frame
 that links the stylesheets the item's published page links: the shared
 `base.css`, the theme's sheets along its `base` chain (or the stock theme's
-`theme.css`), the blog's compiled sheet, `/static/css/page-builder.css`, and
+`theme.css`), the site's compiled sheet, `/static/css/page-builder.css`, and
 each sheet a component or a gather's spread on the page declares. The kernel
 lists the first four with the same function the stock `base.html` links them
 with (`site_stylesheets()`; the widget's `data-canvas-stylesheets` attribute
@@ -50,7 +50,7 @@ alone.
 ## When a component cannot be shown
 
 A component whose template fails, whose template is missing, or which fails
-the accessibility checks (an image without alt text, a level 1 heading) hides
+the accessibility checks (an image without alt text, a level 1 heading on a component that may not hold one) hides
 only itself, on the published page, in the canvas and anywhere else the layout
 renders. The rest of the page, its zone siblings included, renders as usual.
 
@@ -60,6 +60,25 @@ and on the published page alike, so the fault is found where it is. The kernel
 logs the failure once per render with the component type, and the item id
 when the item page renders it. In the canvas, the note sits beside the
 component's validation errors, which say what to fix.
+
+## The page heading, anchors and alt text
+
+A page's title is its one `<h1>`. When the **Hero** is the real heading, set
+its heading level to 1: the item page then leaves out its own title heading, so
+the page still has exactly one. Only the Hero may be level 1, and only one
+component per page; saving a second is refused with an error on its heading
+level, and a stored page that holds two shows only the first.
+
+The ids a component writes (an accordion's panels, an anchor a link points at)
+are kept with the prefix `pb-`, and the links, `aria-controls` and
+`aria-labelledby` that name them are rewritten to match. From another page, link
+to `#pb-<id>`.
+
+An image needs alt text, except one its component declares decorative: the
+Quote's avatar sits beside the speaker's name, so it saves without alt text and
+is drawn with an empty one. See
+[plugin-development.md](plugin-development.md#ids-and-anchors) for how a
+component declares these.
 
 ## A layout on another content type
 

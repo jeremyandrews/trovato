@@ -268,7 +268,7 @@ mod tests {
 
     #[test]
     fn the_user_agent_names_the_contact() {
-        assert!(user_agent("ops@blog.test").contains("(ops@blog.test)"));
+        assert!(user_agent("ops@site.test").contains("(ops@site.test)"));
         assert!(!user_agent("").contains('('));
     }
 

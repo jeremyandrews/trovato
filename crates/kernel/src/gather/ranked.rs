@@ -15,7 +15,7 @@
 
 use super::types::{FilterOperator, QueryDefinition, QueryFilter};
 use crate::services::ai_provider::{AiCaller, AiProviderService, KernelAiSource};
-use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher, UserContext};
+use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -201,8 +201,8 @@ impl SemanticProvider {
     /// from the plugin, or `None` on any degradation path (no wiring, pgvector
     /// unavailable, no provider, empty text, an error).
     ///
-    /// The candidates are the request's blog's items in a `host` scope, and
-    /// every blog's for a `network_wide` gather on the network host (hosted
+    /// The candidates are the request's site's items in a `host` scope, and
+    /// every site's for a `network_wide` gather on the network host (hosted
     /// tenancy part 6), the rows the gather itself may show. The kernel's host
     /// call applies that scope, so the plugin cannot widen it.
     async fn ids(
@@ -242,7 +242,10 @@ impl SemanticProvider {
             network_wide,
         })
         .ok()?;
-        let state = RequestState::new(UserContext::background(), services.clone());
+        let state = RequestState::new(
+            crate::services::system_account::context_or_unloaded(&services.db).await,
+            services.clone(),
+        );
         let output = match dispatcher
             .dispatch_to_plugin_outcome(RANKED_CANDIDATES_TAP, &request, &self.name, state)
             .await

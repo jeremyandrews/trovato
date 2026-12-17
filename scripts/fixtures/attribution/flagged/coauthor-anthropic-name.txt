@@ -1,0 +1,3 @@
+Tidy the docs
+
+CO-AUTHORED-BY: Anthropic Assistant <bot@example.com>

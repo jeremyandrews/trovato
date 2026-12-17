@@ -18,8 +18,6 @@
 mod common;
 mod doc_fixtures;
 
-use std::sync::Mutex;
-
 use common::{TestApp, defer_cleanup, run_test, user_holding};
 use doc_fixtures::DOCX_MIME;
 use serde_json::{Value, json};
@@ -29,9 +27,15 @@ use uuid::Uuid;
 
 const PLUGIN: &str = "test_doc_convert";
 
-/// Serializes building an app, so one app's disabling of the fixture cannot
-/// land between another's enabling and its load.
-static BUILD: Mutex<()> = Mutex::new(());
+/// Held while an app is built, in every process on the database, so one
+/// app's disabling of the fixture cannot land between another's enabling and
+/// its load.
+static BUILD_TURN: common::SiteLock = common::SiteLock::new("plugin:test_doc_convert:status");
+
+/// One turn at the fixture's queue and its `queue_result` key, in every
+/// process on the database: a drain takes any process's job, and the answer
+/// lands in one key.
+static QUEUE_TURN: common::SiteLock = common::SiteLock::new("plugin:test_doc_convert");
 
 static CAPABLE: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 static WITHOUT_CAPABILITY: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
@@ -39,8 +43,7 @@ static WITHOUT_CAPABILITY: std::sync::OnceLock<TestApp> = std::sync::OnceLock::n
 fn build(extra_dir: Option<std::path::PathBuf>) -> TestApp {
     let handle = common::shared_runtime_handle();
     std::thread::spawn(move || {
-        let _guard = BUILD.lock().unwrap_or_else(|e| e.into_inner());
-        handle.block_on(async move {
+        handle.block_on(BUILD_TURN.hold_while(async move {
             trovato_test_utils::env::load_dotenv();
             let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
             common::ensure_database_migrated(&url).await;
@@ -65,7 +68,7 @@ fn build(extra_dir: Option<std::path::PathBuf>) -> TestApp {
                 .expect("disable the fixture");
             pool.close().await;
             app
-        })
+        }))
     })
     .join()
     .expect("app init thread panicked")
@@ -228,27 +231,30 @@ fn a_user_who_cannot_view_the_file_is_denied() {
 #[test]
 fn a_background_call_needs_item_background() {
     run_test(async {
-        // Declared: the queue worker may convert any stored file.
+        // Declared: the queue worker, acting as the `system` account, converts
+        // a file its role lets it be served (`access files`).
         let app = capable();
         let (owner, file) = owner_with_docx(app).await;
-        let out = call(app, UserContext::background(), &file.to_string(), "").await;
+        let system = trovato_kernel::services::system_account::context(&app.db)
+            .await
+            .expect("the system account");
+        let out = call(app, system.clone(), &file.to_string(), "").await;
         let ok = out.get("ok").unwrap_or_else(|| panic!("a refusal: {out}"));
         assert!(ok["markdown"].as_str().unwrap().contains("Annual Report"));
-        // A file that does not exist is `not-found` there: no user to protect.
-        let out = call(
-            app,
-            UserContext::background(),
-            &Uuid::now_v7().to_string(),
-            "",
-        )
-        .await;
-        assert_eq!(out["error"], "not-found", "{out}");
+        // Being background reads nothing by itself: a `system` principal whose
+        // role grants nothing may not read another account's file.
+        let out = call(app, UserContext::system_unloaded(), &file.to_string(), "").await;
+        assert_eq!(out["error"], "denied", "{out}");
+        assert_eq!(out["code"], host_errors::ERR_DOC_DENIED);
+        // A file that does not exist is the same answer, as for a request user.
+        let out = call(app, system, &Uuid::now_v7().to_string(), "").await;
+        assert_eq!(out["error"], "denied", "{out}");
         finish(app, owner).await;
 
         // Not declared: the same call is denied.
         let app = without_capability();
         let (owner, file) = owner_with_docx(app).await;
-        let out = call(app, UserContext::background(), &file.to_string(), "").await;
+        let out = call(app, UserContext::system_unloaded(), &file.to_string(), "").await;
         assert_eq!(out["error"], "denied", "{out}");
         assert_eq!(out["code"], host_errors::ERR_DOC_DENIED);
         // A request in the same app still works for the owner.
@@ -273,6 +279,7 @@ fn queue_result_key() -> String {
 /// with are the ones `CronService` builds for background dispatch, not the
 /// request path's.
 async fn through_queue(app: &TestApp, file_id: &str) -> Value {
+    QUEUE_TURN.hold().await;
     let pool = app.db.clone();
     common::defer_cleanup(move || async move {
         sqlx::query("DELETE FROM plugin_queue WHERE plugin_name = $1 AND queue_name = $2")

@@ -504,22 +504,23 @@ impl FileService {
         if limits.sets_nothing() {
             return Ok((limits, Vec::new()));
         }
-        let mut roles: Vec<String> = sqlx::query_scalar(
+        // The roles assigned to them, and the one every visitor or signed in
+        // account holds, in one statement: an owner with no account row, or
+        // the anonymous marker row, is a visitor who is not signed in.
+        let roles: Vec<String> = sqlx::query_scalar(
             "SELECT r.name FROM roles r JOIN user_roles ur ON ur.role_id = r.id \
-             WHERE ur.user_id = $1",
+             WHERE ur.user_id = $1 \
+             UNION ALL \
+             SELECT CASE WHEN EXISTS (SELECT 1 FROM users u WHERE u.id = $1 \
+                                        AND u.service_kind IS DISTINCT FROM 'anonymous') \
+                    THEN $2 ELSE $3 END",
         )
         .bind(owner_id)
+        .bind(AUTHENTICATED_ROLE_NAME)
+        .bind(ANONYMOUS_ROLE_NAME)
         .fetch_all(&mut *conn)
         .await
         .context("failed to read the uploader's roles")?;
-        roles.push(
-            if owner_id == crate::models::user::ANONYMOUS_USER_ID {
-                ANONYMOUS_ROLE_NAME
-            } else {
-                AUTHENTICATED_ROLE_NAME
-            }
-            .to_string(),
-        );
         Ok((limits, roles))
     }
 
@@ -726,10 +727,10 @@ impl FileService {
             ..file
         };
 
-        // Only this blog's own row counts: an id held by another blog's file
+        // Only this site's own row counts: an id held by another site's file
         // is neither read nor overwritten.
-        // Outside a blog scope (config import) the row is found on whatever
-        // blog holds it, and stays on that blog.
+        // Outside a site scope (config import) the row is found on whatever
+        // site holds it, and stays on that site.
         let found: Option<(String, Uuid)> = sqlx::query_as(AssertSqlSafe(tenant_scoped(
             "SELECT uri, tenant_id FROM file_managed WHERE id = $1 /*TENANT*/",
         )))
@@ -766,7 +767,7 @@ impl FileService {
 
         let now = chrono::Utc::now().timestamp();
         let alt_text = file.alt_text.map(|t| t.trim().to_string());
-        // An id another blog's file holds updates nothing (the tenant guard in
+        // An id another site's file holds updates nothing (the tenant guard in
         // the upsert), which is a refusal, with the new bytes taken back out.
         let written = sqlx::query(
             r#"
@@ -845,7 +846,7 @@ impl FileService {
         // Determine tenant prefix for URI. Default tenant uses no prefix
         // (backward compatible with existing files).
         let tenant_prefix = match tenant_id {
-            // The blog's id, not its name: no lookup per upload, and a blog
+            // The site's id, not its name: no lookup per upload, and a site
             // named like a reserved route (`styles`) cannot capture the path.
             Some(t) if t != crate::models::tenant::DEFAULT_TENANT_ID => {
                 format!("{}/", t.simple())

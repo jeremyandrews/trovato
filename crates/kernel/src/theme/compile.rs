@@ -1,8 +1,8 @@
-//! The per blog stylesheet compiler (themes parts (c) and (d),
+//! The per site stylesheet compiler (themes parts (c) and (d),
 //! `docs/design/themes.md`, "Compilation (part (c))" and "Light and dark
 //! (part (d))").
 //!
-//! A blog's validated [`ThemeSettings`] and its theme's resolved [`Palette`]
+//! A site's validated [`ThemeSettings`] and its theme's resolved [`Palette`]
 //! compile, on save, to a small sheet of custom properties served at
 //! `/_theme/{sha256}.css`. Every value in it goes through a typed function
 //! of this module, built from an enum or a number: [`TextSize::css`],
@@ -25,10 +25,11 @@ use sha2::{Digest, Sha256};
 
 use super::accent::{AdjustedAccent, OnAccent, adjust};
 use super::colour::{Oklch, contrast};
+use super::derive::derive;
 use super::palette::{Mode, Palette, Tokens};
 use super::settings::{
     Density, FontId, LineLength, MAX_WEB_FAMILIES, Scheme, TextSize, ThemeSchema, ThemeSettings,
-    web_families,
+    first_time, web_families,
 };
 use super::webfont::{self, SYSTEM_MONO, SYSTEM_SANS, SYSTEM_SERIF};
 
@@ -37,7 +38,7 @@ use super::webfont::{self, SYSTEM_MONO, SYSTEM_SANS, SYSTEM_SERIF};
 /// compiled output for the same settings changes, so a recompile may replace
 /// a hash an older compiler stored, and an older binary never replaces a
 /// newer one's (`choice::store_recompiled`).
-pub const COMPILER: u32 = 3;
+pub const COMPILER: u32 = 4;
 
 /// The number of rules a sheet with a palette holds: `:root` and three
 /// scheme blocks, whichever scheme the owner chose. A sheet without one is
@@ -293,6 +294,8 @@ const COMPONENT_ALIASES: &[(&str, &str)] = &[
         "color-mix(in oklab, var(--warn) 10%, var(--surface))",
     ),
     ("--message-warn-border", "var(--warn)"),
+    // Code keywords in the accent, which reaches 4.5:1 on every surface.
+    ("--code-keyword", "var(--accent)"),
     // Not a colour: a hovered primary button would fade over the page,
     // taking its label under 4.5:1; its lift and glow still mark the hover.
     ("--button-hover-opacity", "1"),
@@ -301,21 +304,60 @@ const COMPONENT_ALIASES: &[(&str, &str)] = &[
 /// What a palette sheet is compiled from besides the settings: the palette
 /// the settings chose and the owner's accent adjusted to it in each mode.
 /// The adjustment is most of the cost of a compile, so the theme map works
-/// it out once per blog (`BlogTheme::palette`) and every compile of that
-/// blog's sheet reuses it.
+/// it out once per site (`SiteTheme::palette`) and every compile of that
+/// site's sheet reuses it. The code colours' lightness and chroma, a search
+/// of their own, are found once here too, so a rebuild that reuses the
+/// value repeats neither.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SheetPalette {
     pub palette: Palette,
     pub accent: AdjustedAccent,
+    /// `--code-l` and `--code-c` in light and in dark mode.
+    code: [(f64, f64); 2],
 }
 
 impl SheetPalette {
-    /// The palette `settings` chose in `schema`, with their accent adjusted
-    /// to it; `None` for a theme without palettes.
+    /// The owner's own palette when `settings` hold one that derives, or
+    /// else the palette they chose in `schema`, with their accent adjusted
+    /// to it; `None` for neither. Own colours that no longer derive (a
+    /// kernel release tightened a rule) fall back to the chosen palette,
+    /// logged once.
     pub fn new(schema: &ThemeSchema, settings: &ThemeSettings) -> Option<Self> {
-        let palette = schema.palette(settings)?.clone();
+        let own = settings.custom_palette.as_ref().and_then(|own| {
+            derive(own)
+                .map_err(|e| {
+                    let message = format!("stored own colours {own:?} no longer derive ({e})");
+                    if first_time(&message) {
+                        tracing::warn!("{message}; the theme's palette is used");
+                    }
+                })
+                .ok()
+        });
+        let palette = match own {
+            Some(derived) => derived.palette,
+            None => schema.palette(settings)?.clone(),
+        };
         let accent = adjust(&palette, settings.accent.as_deref());
-        Some(Self { palette, accent })
+        Some(Self::of(palette, accent))
+    }
+
+    /// `palette` with `accent`, its code colours found for both modes.
+    fn of(palette: Palette, accent: AdjustedAccent) -> Self {
+        // The search reads only the surfaces and the text, which the
+        // adjusted accent leaves as the palette has them.
+        let code = [Mode::Light, Mode::Dark].map(|m| palette.tokens(m).code_lightness_chroma());
+        Self {
+            palette,
+            accent,
+            code,
+        }
+    }
+
+    fn code(&self, mode: Mode) -> (f64, f64) {
+        match mode {
+            Mode::Light => self.code[0],
+            Mode::Dark => self.code[1],
+        }
     }
 }
 
@@ -323,16 +365,18 @@ impl SheetPalette {
 /// what is drawn on the accent and on `--error`.
 struct ModeColours {
     tokens: Tokens,
+    /// `--code-l` and `--code-c`, as [`SheetPalette`] found them.
+    code: (f64, f64),
     on_accent: OnAccent,
     on_danger: OnAccent,
 }
 
 impl ModeColours {
-    fn new(palette: &Palette, adjusted: &AdjustedAccent, mode: Mode) -> Self {
-        let adjusted = adjusted.mode(mode);
+    fn new(sheet: &SheetPalette, mode: Mode) -> Self {
+        let adjusted = sheet.accent.mode(mode);
         let tokens = Tokens {
             accent: adjusted.accent,
-            ..palette.tokens(mode).clone()
+            ..sheet.palette.tokens(mode).clone()
         };
         let on_error = |c: Oklch| contrast(c.to_linear(), tokens.error.to_linear());
         let on_danger = if on_error(tokens.text) >= on_error(tokens.page) {
@@ -341,6 +385,7 @@ impl ModeColours {
             OnAccent::Page
         };
         Self {
+            code: sheet.code(mode),
             tokens,
             on_accent: adjusted.on_accent,
             on_danger,
@@ -355,6 +400,9 @@ impl ModeColours {
             .into_iter()
             .map(|(name, colour)| (format!("--{name}").into(), colour.css().into()))
             .collect();
+        let (l, c) = self.code;
+        out.push(declaration("--code-l", l.to_string()));
+        out.push(declaration("--code-c", c.to_string()));
         out.push(declaration("--on-accent", self.on_accent.css()));
         out.push(declaration("--on-danger", self.on_danger.css()));
         out
@@ -372,9 +420,23 @@ impl Colours {
     fn new(settings: &ThemeSettings, sheet: &SheetPalette) -> Self {
         Self {
             scheme: settings.scheme,
-            light: ModeColours::new(&sheet.palette, &sheet.accent, Mode::Light),
-            dark: ModeColours::new(&sheet.palette, &sheet.accent, Mode::Dark),
+            light: ModeColours::new(sheet, Mode::Light),
+            dark: ModeColours::new(sheet, Mode::Dark),
         }
+    }
+
+    /// `--code-comment`, declared once: the share of `--text` that reads
+    /// in both modes, since `--text` and `--page` change with the mode.
+    fn code_comment(&self) -> Declaration {
+        let percent = self
+            .light
+            .tokens
+            .comment_percent()
+            .max(self.dark.tokens.comment_percent());
+        declaration(
+            "--code-comment",
+            format!("color-mix(in oklab, var(--text) {percent}%, var(--page))"),
+        )
     }
 
     fn mode(&self, mode: Mode) -> &ModeColours {
@@ -384,7 +446,7 @@ impl Colours {
         }
     }
 
-    /// The owner's fixed mode, `None` when the blog follows the device.
+    /// The owner's fixed mode, `None` when the site follows the device.
     fn fixed(&self) -> Option<Mode> {
         match self.scheme {
             Scheme::Device => None,
@@ -432,6 +494,7 @@ fn root_declarations(
                 .iter()
                 .map(|(name, value)| declaration(name, *value)),
         );
+        out.push(colours.code_comment());
     }
     out
 }
@@ -504,7 +567,7 @@ fn write_rule(css: &mut String, indent: &str, selector: &str, declarations: &[De
     css.push_str("}\n");
 }
 
-/// Compile `settings` to the blog's stylesheet, with `palette` their
+/// Compile `settings` to the site's stylesheet, with `palette` their
 /// [`SheetPalette`] (`None` for a theme without palettes). A pure function
 /// of the typed values: the same input always gives the same bytes.
 pub fn compile(
@@ -566,14 +629,14 @@ pub fn is_sheet_hash(value: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::super::settings::{
-        FeaturedImages, HeaderStyle, ManifestOptions, ManifestSettings, PostList, SettingsInput,
-        Sidebar, ThemeSchema,
+        CustomPalette, FeaturedImages, HeaderStyle, ManifestOptions, ManifestSettings, PostList,
+        SettingsInput, Sidebar, ThemeSchema,
     };
     use super::*;
     use crate::theme::accent::tests::hue_wheel;
     use crate::theme::colour::{Oklab, linear_from_srgb, srgb_from_linear};
     use crate::theme::palette::tests::{fixtures, repository_palettes};
-    use crate::theme::palette::{BUTTON_SECONDARY, BUTTON_SECONDARY_HOVER, STATE_FILL};
+    use crate::theme::palette::{BUTTON_SECONDARY, BUTTON_SECONDARY_HOVER, STATE_FILL, SURFACES};
     use proptest::prelude::*;
     use serde_json::{Value, json};
     use std::collections::HashMap;
@@ -601,6 +664,7 @@ mod tests {
             font_budget_kb: Some(250),
             font_budget_reason: "a test".into(),
             font_code: None,
+            titles_per_page: None,
             tokens: Default::default(),
         }
         .apply(&ThemeSchema::default(), true)
@@ -788,9 +852,32 @@ mod tests {
                 let p = share.strip_suffix('%').unwrap().parse::<f64>().unwrap() / 100.0;
                 return eval(props, a, depth + 1).mix(eval(props, b, depth + 1), p);
             }
-            Oklch::parse(value)
+            if let Some((before, rest)) = value
+                .split_once("var(")
+                .filter(|_| value.starts_with("oklch("))
+            {
+                let (name, after) = rest.split_once(')').unwrap();
+                return eval(props, &format!("{before}{}{after}", props[name]), depth + 1);
+            }
+            if let Some(hex) = value.strip_prefix('#') {
+                let rgb = u32::from_str_radix(hex, 16).unwrap();
+                return Oklab::from_linear(
+                    [16, 8, 0]
+                        .map(|shift| linear_from_srgb(f64::from((rgb >> shift) & 0xff) / 255.0)),
+                );
+            }
+            // Every digit, as a browser reads the sheet: `Oklch::parse` keeps
+            // four places, which would move an adjusted accent the sheet
+            // writes exactly at its threshold to the wrong side of it.
+            let numbers: Vec<f64> = inner(value, "oklch(")
                 .unwrap_or_else(|| panic!("{value} is not a colour"))
-                .to_oklab()
+                .split_whitespace()
+                .map(|n| n.parse().unwrap())
+                .collect();
+            let [l, c, h] = numbers[..] else {
+                panic!("{value} is not a colour");
+            };
+            Oklch { l, c, h }.to_oklab()
         }
         eval(props, value, 0)
     }
@@ -804,10 +891,7 @@ mod tests {
 
     /// `palette` with the accent of `settings` adjusted to it.
     fn sheet_palette(palette: &Palette, settings: &ThemeSettings) -> SheetPalette {
-        SheetPalette {
-            palette: palette.clone(),
-            accent: adjust(palette, settings.accent.as_deref()),
-        }
+        SheetPalette::of(palette.clone(), adjust(palette, settings.accent.as_deref()))
     }
 
     /// The sheet of `palette` with the owner's `scheme` and `accent`.
@@ -868,6 +952,10 @@ mod tests {
                     "--sidebar-width",
                     "--space-scale",
                     "--button-hover-opacity",
+                    // `base.css` draws the rest of the code roles from what
+                    // the sheet sets; `every_code_token_reaches_4_5_to_1_on_its_ground`
+                    // holds every role to its contrast.
+                    "--code-",
                 ]
                 .iter()
                 .any(|prefix| name.starts_with(prefix))
@@ -1207,26 +1295,193 @@ mod tests {
     /// install with no saved settings looks the same with it linked.
     #[test]
     fn the_default_sheet_equals_the_base_css_defaults() {
-        let base_css = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../static/css/base.css"),
-        )
-        .unwrap();
-        let root = base_css
-            .split_once(":root {")
-            .and_then(|(_, rest)| rest.split_once('}'))
-            .map(|(root, _)| root)
-            .expect("base.css has a :root block");
-        let declared: HashMap<&str, &str> = root
-            .lines()
-            .filter_map(|l| l.trim().strip_suffix(';'))
-            .filter_map(|l| l.split_once(": "))
-            .collect();
+        let declared = css_root("base.css");
         for (name, value) in root_declarations(&ThemeSettings::kernel_defaults(), None, None) {
             assert_eq!(
-                declared.get(name.as_ref()).copied(),
+                declared.get(name.as_ref()).map(String::as_str),
                 Some(value.as_ref()),
                 "{name} in base.css's :root"
             );
+        }
+    }
+
+    /// The declarations of the first `:root` in `static/css/<file>`.
+    fn css_root(file: &str) -> HashMap<String, String> {
+        let css = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../static/css")
+                .join(file),
+        )
+        .unwrap();
+        let root = css
+            .split_once(":root {")
+            .and_then(|(_, rest)| rest.split_once('}'))
+            .map(|(root, _)| root)
+            .expect("a :root block");
+        root.lines()
+            .filter_map(|l| l.trim().strip_suffix(';'))
+            .filter_map(|l| l.split_once(": "))
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    /// The role `base.css` colours each run of text in a highlighted block
+    /// with, as a browser would pick it: of the `pre .tok-` rules whose
+    /// classes the innermost span carries, the one with the most classes,
+    /// the later on a tie; a span no rule matches takes its parent's, and
+    /// text outside every match takes `None` (the block's own colour).
+    fn token_roles(html: &str) -> Vec<(String, Option<String>)> {
+        let css = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../static/css/base.css"),
+        )
+        .unwrap();
+        let mut rules: Vec<(Vec<String>, String)> = Vec::new();
+        for rule in css.split('}') {
+            let Some((selectors, body)) = rule.split_once('{') else {
+                continue;
+            };
+            let Some(role) = body
+                .trim()
+                .strip_prefix("color: var(--code-")
+                .and_then(|r| r.strip_suffix(");"))
+            else {
+                continue;
+            };
+            for selector in selectors.split(',') {
+                let selector = selector.trim().rsplit("*/").next().unwrap().trim();
+                if let Some(classes) = selector.strip_prefix("pre .") {
+                    rules.push((
+                        classes.split('.').map(String::from).collect(),
+                        role.to_string(),
+                    ));
+                }
+            }
+        }
+        let role_of = |classes: &[&str]| {
+            rules
+                .iter()
+                .enumerate()
+                .filter(|(_, (needs, _))| needs.iter().all(|c| classes.contains(&c.as_str())))
+                .max_by_key(|(order, (needs, _))| (needs.len(), *order))
+                .map(|(_, (_, role))| role.clone())
+        };
+        let mut stack: Vec<Option<String>> = Vec::new();
+        let mut runs = Vec::new();
+        let mut rest = html;
+        while !rest.is_empty() {
+            let (text, tail) = rest.split_at(rest.find('<').unwrap_or(rest.len()));
+            if !text.trim().is_empty() {
+                let role = stack.iter().rev().find_map(Clone::clone);
+                runs.push((text.trim().to_string(), role));
+            }
+            let Some(tail) = tail.strip_prefix('<') else {
+                break;
+            };
+            let (tag, after) = tail.split_once('>').unwrap();
+            if let Some(classes) = tag
+                .strip_prefix("span class=\"")
+                .and_then(|c| c.strip_suffix('"'))
+            {
+                stack.push(role_of(&classes.split(' ').collect::<Vec<_>>()));
+            } else if tag == "/span" {
+                stack.pop();
+            }
+            rest = after;
+        }
+        runs
+    }
+
+    /// Highlighted Rust takes each role's colour from `base.css`'s map, so a
+    /// selector removed or pointed at the wrong role fails here, not only in
+    /// a browser.
+    #[test]
+    fn highlighted_tokens_take_their_roles_colours() {
+        let html = crate::content::block_render::code_block(
+            "// note\nstruct Point;\nfn add(a: u32) { let s = \"hi\"; 42 }\n",
+            "rust",
+        );
+        let runs = token_roles(&html);
+        let role = |text: &str| {
+            runs.iter()
+                .find(|(run, _)| run == text)
+                .unwrap_or_else(|| panic!("no run {text:?} in {runs:?}"))
+                .1
+                .as_deref()
+        };
+        for (text, expected) in [
+            ("//", "comment"),
+            ("note", "comment"),
+            ("struct", "keyword"),
+            ("Point", "type"),
+            ("fn", "keyword"),
+            ("add", "function"),
+            ("&quot;", "string"),
+            ("hi", "string"),
+            ("42", "constant"),
+            ("{", "punctuation"),
+        ] {
+            assert_eq!(role(text), Some(expected), "{text:?} in {runs:?}");
+        }
+    }
+
+    /// Every code token reads at 4.5:1 on every ground code may sit on: for
+    /// every palette with every accent an owner might enter, in both modes,
+    /// on every surface, with the values the sheet must set set by it; and
+    /// stock's fixed values on the page and card greys and the darkest point
+    /// of `theme.css`'s background mesh (stock has one mode), with and
+    /// without `theme.css` over `base.css`.
+    #[test]
+    fn every_code_token_reaches_4_5_to_1_on_its_ground() {
+        let base = css_root("base.css");
+        let mut stock = base.clone();
+        stock.extend(css_root("theme.css"));
+        // The mesh is `theme.css`'s, so only the stock case has it. Code in
+        // stock sits on the body's fixed mesh (`pre` has no background), and
+        // the darkest point is the first gradient's centre, where it is 8%
+        // over the third's 0.43% (`--gray-50` then sRGB 236.06, 237.42,
+        // 250.49), the same at any viewport since both gradients are circles
+        // in the box's own proportions; each channel is rounded down here.
+        let greys = ["var(--gray-50)", "var(--gray-100)"].map(String::from);
+        let stock_grounds = ["var(--gray-50)", "var(--gray-100)", "#ecedfa"].map(String::from);
+        let surfaces = SURFACES.map(|name| format!("var(--{name})"));
+        let mut cases = vec![
+            ("base.css".to_string(), base.clone(), &greys[..]),
+            ("stock".to_string(), stock, &stock_grounds[..]),
+        ];
+        for palette in repository_palettes() {
+            for accent in accents() {
+                let css = palette_sheet(&palette, Scheme::Device, accent.as_deref());
+                for mode in Mode::ALL {
+                    let case = format!("{} {} {accent:?}", palette.id, mode.as_str());
+                    let sheet = resolve(&css, Some(mode.as_str()), mode);
+                    for set in ["--code-l", "--code-c", "--code-keyword", "--code-comment"] {
+                        assert!(sheet.contains_key(set), "the sheet sets no {set} ({case})");
+                    }
+                    let mut props = base.clone();
+                    props.extend(sheet);
+                    cases.push((case, props, &surfaces[..]));
+                }
+            }
+        }
+        for (case, props, grounds) in &cases {
+            for role in [
+                "keyword",
+                "string",
+                "constant",
+                "function",
+                "type",
+                "comment",
+                "punctuation",
+            ] {
+                let token = colour(props, &format!("var(--code-{role})")).to_display();
+                for ground in grounds.iter() {
+                    let ratio = contrast(token, colour(props, ground).to_display());
+                    assert!(
+                        ratio >= 4.5,
+                        "--code-{role} on {ground} is {ratio:.2}:1 ({case})"
+                    );
+                }
+            }
         }
     }
 
@@ -1375,7 +1630,7 @@ mod tests {
     /// Each owner scheme against each reader choice (none stored, light,
     /// dark, device) on a light and on a dark device: the page colour and
     /// the `color-scheme` the root resolves to. "Device" follows the device
-    /// even on a blog fixed to the other mode, and with none stored the
+    /// even on a site fixed to the other mode, and with none stored the
     /// page follows the owner.
     #[test]
     fn the_owner_scheme_and_the_reader_choice_resolve_as_designed() {
@@ -1419,6 +1674,75 @@ mod tests {
             assert_eq!(props["--on-accent"], want.on_accent.css());
             assert_eq!(props["--primary"], "var(--accent)");
             assert_eq!(props["--on-primary"], "var(--on-accent)");
+        }
+    }
+
+    /// A compile reads the code colours the sheet palette found and searches
+    /// for none of its own, so a rebuild that reuses a site's sheet palette
+    /// repeats no search however many distinct palettes the sites hold.
+    #[test]
+    fn a_compile_reads_the_code_colours_its_sheet_palette_found() {
+        let palette = &fixtures()[0];
+        let settings = ThemeSettings {
+            scheme: Scheme::Device,
+            palette: Some(palette.id.clone()),
+            ..ThemeSettings::kernel_defaults()
+        };
+        let mut sheet = sheet_palette(palette, &settings);
+        for mode in Mode::ALL {
+            assert_eq!(
+                sheet.code(mode),
+                palette.tokens(mode).code_lightness_chroma()
+            );
+        }
+        sheet.code = [(0.123, 0.0123), (0.877, 0.0877)];
+        let css = compile(&settings, Some(&sheet), None);
+        for (mode, (l, c)) in [
+            (Mode::Light, (0.123, 0.0123)),
+            (Mode::Dark, (0.877, 0.0877)),
+        ] {
+            let props = resolve(&css, Some(mode.as_str()), mode);
+            assert_eq!(props["--code-l"], l.to_string(), "{mode:?}");
+            assert_eq!(props["--code-c"], c.to_string(), "{mode:?}");
+        }
+    }
+
+    /// An owner's own colours replace the chosen palette's tokens in both
+    /// modes; the sheet holds the derived numbers and none of the owner's
+    /// strings. Unset, the theme's palette compiles as before.
+    #[test]
+    fn own_colours_compile_in_both_modes_and_no_owner_string_reaches_the_sheet() {
+        let own = CustomPalette {
+            page: "#fff8e7".into(),
+            text: "#2b2118".into(),
+            accent: "#b5451b".into(),
+        };
+        let derived = crate::theme::derive::derive(&own).unwrap().palette;
+        let schema = rich();
+        let unset = schema.defaults.clone();
+        assert_eq!(
+            SheetPalette::new(&schema, &unset)
+                .map(|p| p.palette)
+                .as_ref(),
+            schema.palette(&unset)
+        );
+        let settings = ThemeSettings {
+            custom_palette: Some(own.clone()),
+            ..unset
+        };
+        let palette = SheetPalette::new(&schema, &settings).unwrap();
+        assert_eq!(palette.palette, derived);
+        let css = compile(&settings, Some(&palette), None);
+        check_sheet(&css, RULE_COUNT);
+        for mode in Mode::ALL {
+            let props = resolve(&css, Some(mode.as_str()), mode);
+            let tokens = derived.tokens(mode);
+            assert_eq!(props["--page"], tokens.page.css(), "{}", mode.as_str());
+            assert_eq!(props["--text"], tokens.text.css(), "{}", mode.as_str());
+            assert_eq!(props["--accent"], tokens.accent.css(), "{}", mode.as_str());
+        }
+        for hex in [&own.page, &own.text, &own.accent] {
+            assert!(!css.contains(hex.as_str()), "{hex} reached the sheet");
         }
     }
 
@@ -1579,9 +1903,17 @@ mod tests {
             pick(&["device", "light", "dark"]),
             pick(&["bonaccia", "burrasca"]),
             pick(&["#00ff7f", "#AA3300", ""]),
+            // Rarely: deriving a palette is most of a case's cost.
+            prop::option::weighted(
+                0.1,
+                prop::sample::select(vec![
+                    json!(""),
+                    json!({ "page": "#FFF8E7", "text": "#2b2118", "accent": "#b5451b" }),
+                ]),
+            ),
         )
             .prop_map(
-                |(size, line, density, heading, body, scheme, palette, accent)| {
+                |(size, line, density, heading, body, scheme, palette, accent, custom_palette)| {
                     let fields = [
                         ("text_size", size),
                         ("line_length", line),
@@ -1591,6 +1923,7 @@ mod tests {
                         ("scheme", scheme),
                         ("palette", palette),
                         ("accent", accent),
+                        ("custom_palette", custom_palette),
                     ];
                     Value::Object(
                         fields
@@ -1634,11 +1967,16 @@ mod tests {
                     scheme: settings.scheme,
                     palette: settings.palette.clone(),
                     accent: settings.accent.clone(),
+                    custom_palette: settings.custom_palette.clone(),
                     ..ThemeSettings::kernel_defaults()
                 };
                 let typed_palette = SheetPalette::new(&schema, &typed_only);
                 prop_assert_eq!(&css, &compile(&typed_only, typed_palette.as_ref(), None));
-                for value in raw.as_object().unwrap().values() {
+                let nested = raw.as_object().unwrap().values().flat_map(|value| match value {
+                    Value::Object(inner) => inner.values().collect(),
+                    other => vec![other],
+                });
+                for value in nested {
                     if let Value::String(s) = value
                         && s.len() >= 2
                         && !SPELLINGS.contains(&s.as_str())

@@ -75,8 +75,26 @@ async fn switch_stage(
         .map_err(|_| AppError::forbidden("Invalid or missing CSRF token"))?;
 
     require_use_stages(&state, &session).await?;
+    let stored = store_session_stage(&state, &session, request.stage_id.as_deref()).await?;
 
-    let stage = match request.stage_id.as_deref().map(str::trim) {
+    tracing::info!(stage = ?stored, "stage switched");
+
+    Ok(Json(StageSwitchResponse {
+        success: true,
+        active_stage: stored,
+    }))
+}
+
+/// Make `requested` the session's stage, as both switches do: empty, `None`
+/// or Live's id go back to Live; any other value must be the id of a stage
+/// that exists, or it is a 400 and the session keeps what it had. Returns
+/// what was stored. The caller has checked CSRF and `use stages`.
+async fn store_session_stage(
+    state: &AppState,
+    session: &Session,
+    requested: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    let stage = match requested.map(str::trim) {
         None | Some("") => None,
         Some(value) => {
             let id = value
@@ -94,18 +112,63 @@ async fn switch_stage(
         }
     };
     let stored = stage.map(|id| id.to_string());
-
     session
         .insert(SESSION_ACTIVE_STAGE, stored.clone())
         .await
         .map_err(|e| AppError::internal_ctx(anyhow::anyhow!(e), "switch stage"))?;
+    Ok(stored)
+}
 
-    tracing::info!(stage = ?stored, "stage switched");
+/// Switch the session's stage from the stage indicator's form (B431).
+///
+/// POST /admin/stage/select
+///
+/// The form every admin page carries for a holder of `use stages`, and the
+/// preview banner's "Switch to Live": a plain form post, so it works without
+/// JavaScript. CSRF (the form's `_token`) first, then `use stages`, then the
+/// switch [`switch_stage`] makes. Answers with a redirect back to
+/// its `stage_return` field, a path on this site, or to `/admin` without one.
+async fn select_stage(
+    State(state): State<AppState>,
+    session: Session,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    if let Err(refusal) =
+        super::helpers::require_csrf(&session, posted.get("_token").unwrap_or_default()).await
+    {
+        return refusal;
+    }
+    if let Err(e) = require_use_stages(&state, &session).await {
+        return e.into_response();
+    }
+    match store_session_stage(&state, &session, posted.get("stage_id")).await {
+        Ok(stored) => {
+            tracing::info!(stage = ?stored, "stage switched");
+            Redirect::to(&local_destination(
+                posted.get(super::stage_ui::RETURN_FIELD),
+            ))
+            .into_response()
+        }
+        Err(e) => e.into_response(),
+    }
+}
 
-    Ok(Json(StageSwitchResponse {
-        success: true,
-        active_stage: stored,
-    }))
+/// `destination` when it is a path on this site (one leading `/`, no
+/// backslash, no control character), else `/admin`: a switch never
+/// redirects off the site.
+fn local_destination(destination: Option<&str>) -> String {
+    match destination.map(str::trim) {
+        Some(path)
+            if path.starts_with('/')
+                && !path.starts_with("//")
+                && !path.contains('\\')
+                && !path.chars().any(char::is_control) =>
+        {
+            path.to_string()
+        }
+        _ => "/admin".to_string(),
+    }
 }
 
 /// Get the current active stage.
@@ -1729,6 +1792,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin", get(dashboard))
         // Stage management
         .route("/admin/stage/switch", post(switch_stage))
+        .route("/admin/stage/select", post(select_stage))
         .route("/admin/stage/current", get(get_current_stage))
         // User, role, and permission management
         .merge(super::admin_user::router())
@@ -1777,9 +1841,9 @@ pub fn router() -> Router<AppState> {
         .merge(super::admin_performance::router())
         // Languages (B161)
         .merge(super::admin_language::router())
-        // The network's blogs, on a hosted network's own host (BG4j)
+        // The network's sites, on a hosted network's own host (BG4j)
         .merge(super::admin_network::router())
-        .merge(super::admin_blog_plugins::router())
+        .merge(super::admin_site_plugins::router())
         // Search settings and the search report
         .merge(super::admin_search::router())
         .merge(super::admin_shell::router())

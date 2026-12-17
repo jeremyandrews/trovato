@@ -209,15 +209,16 @@ impl AuditTrail {
         self.inner
             .as_ref()
             .is_some_and(|inner| inner.enabled_plugins.read().contains(AUDIT_LOG_PLUGIN))
-            // A blog that does not run the audit log stores no row of it
+            // A site that does not run the audit log stores no row of it
             // (hosted tenancy part 10).
-            && crate::plugin::blog_plugins::active_here(AUDIT_LOG_PLUGIN)
+            && crate::plugin::site_plugins::active_here(AUDIT_LOG_PLUGIN)
     }
 
     /// Record one content audit row, when `trovato_audit_log` is enabled.
     ///
-    /// `actor` is who acted when the caller knows (a service handed a
-    /// `UserContext`); `None` takes the request's signed-in user. A failed
+    /// `actor` is the account that acted when the caller knows (a service
+    /// handed a `UserContext` passes `Actor::account_id`, `None` for the
+    /// anonymous visitor); `None` takes the request's signed-in user. A failed
     /// write is logged and swallowed: the change it describes has happened.
     pub async fn record(
         &self,
@@ -232,7 +233,7 @@ impl AuditTrail {
             return;
         }
         let request = AuditActor::current();
-        let user_id = actor.filter(|id| !id.is_nil()).or(request.user_id);
+        let user_id = actor.or(request.user_id);
         let entity_id = entity_id.to_string();
         if let Err(e) = inner
             .content

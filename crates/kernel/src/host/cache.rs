@@ -3,9 +3,9 @@
 //! Provides the shared Redis cache ([`crate::cache::CacheLayer`]; there is no
 //! in-process tier, see that module) accessible from WASM plugins. Cache keys
 //! are namespaced by plugin name and bin to prevent collisions:
-//! `plugin:{plugin_name}:{bin}:{key}`. On a blog in `host` mode (hosted
-//! tenancy part 4) the blog comes first, `plugin:{tenant_id}:{plugin_name}:{bin}:{key}`,
-//! and so do the tags, so one blog never reads or clears another's entries;
+//! `plugin:{plugin_name}:{bin}:{key}`. On a site in `host` mode (hosted
+//! tenancy part 4) the site comes first, `plugin:{tenant_id}:{plugin_name}:{bin}:{key}`,
+//! and so do the tags, so one site never reads or clears another's entries;
 //! the default tenant keeps the format above byte for byte.
 //!
 //! When no cache service is available (background/test contexts), `get`
@@ -25,18 +25,18 @@ use crate::plugin::{PluginState, WasmtimeExt};
 /// Default TTL for plugin cache entries (5 minutes).
 const DEFAULT_TTL_SECS: u64 = 300;
 
-/// The blog part of a plugin cache name: `None` for no tenant and the
+/// The site part of a plugin cache name: `None` for no tenant and the
 /// default tenant (the format every single site key has always had), the
-/// blog otherwise.
-fn blog(tenant: Option<Uuid>) -> Option<Uuid> {
+/// site otherwise.
+fn site(tenant: Option<Uuid>) -> Option<Uuid> {
     tenant.filter(|tenant| *tenant != DEFAULT_TENANT_ID)
 }
 
 /// The Redis key of a plugin's cache entry `key` in `bin` on `tenant`:
 /// `plugin:{plugin_name}:{bin}:{key}`, or `plugin:{tenant}:{plugin_name}:{bin}:{key}`
-/// on a blog.
+/// on a site.
 fn plugin_cache_key(tenant: Option<Uuid>, plugin_name: &str, bin: &str, key: &str) -> String {
-    match blog(tenant) {
+    match site(tenant) {
         Some(tenant) => format!("plugin:{tenant}:{plugin_name}:{bin}:{key}"),
         None => format!("plugin:{plugin_name}:{bin}:{key}"),
     }
@@ -44,19 +44,19 @@ fn plugin_cache_key(tenant: Option<Uuid>, plugin_name: &str, bin: &str, key: &st
 
 /// The kernel tag a plugin's cache tag `tag` becomes on `tenant`.
 fn plugin_cache_tag(tenant: Option<Uuid>, plugin_name: &str, tag: &str) -> String {
-    match blog(tenant) {
+    match site(tenant) {
         Some(tenant) => format!("plugin:{tenant}:{plugin_name}:{tag}"),
         None => format!("plugin:{plugin_name}:{tag}"),
     }
 }
 
 /// The Redis key `cache-api` uses for `plugin_name`'s `key` in `bin`, on the
-/// blog of the current request ([`crate::tenant_scope::tenant`]).
+/// site of the current request ([`crate::tenant_scope::tenant`]).
 pub fn scoped_plugin_cache_key(plugin_name: &str, bin: &str, key: &str) -> String {
     plugin_cache_key(crate::tenant_scope::tenant(), plugin_name, bin, key)
 }
 
-/// The kernel tag `cache-api` uses for `plugin_name`'s `tag`, on the blog of
+/// The kernel tag `cache-api` uses for `plugin_name`'s `tag`, on the site of
 /// the current request.
 pub fn scoped_plugin_cache_tag(plugin_name: &str, tag: &str) -> String {
     plugin_cache_tag(crate::tenant_scope::tenant(), plugin_name, tag)
@@ -247,18 +247,18 @@ mod tests {
     }
 
     #[test]
-    fn a_blog_key_names_its_blog_first() {
-        let blog = Uuid::now_v7();
+    fn a_site_key_names_its_site_first() {
+        let site = Uuid::now_v7();
         assert_eq!(
-            plugin_cache_key(Some(blog), "blog", "render", "front"),
-            format!("plugin:{blog}:blog:render:front")
+            plugin_cache_key(Some(site), "blog", "render", "front"),
+            format!("plugin:{site}:blog:render:front")
         );
         assert_eq!(
-            plugin_cache_tag(Some(blog), "blog", "items"),
-            format!("plugin:{blog}:blog:items")
+            plugin_cache_tag(Some(site), "blog", "items"),
+            format!("plugin:{site}:blog:items")
         );
         assert_ne!(
-            plugin_cache_key(Some(blog), "blog", "render", "front"),
+            plugin_cache_key(Some(site), "blog", "render", "front"),
             plugin_cache_key(Some(Uuid::now_v7()), "blog", "render", "front")
         );
     }

@@ -11,7 +11,7 @@ using exact counts. A data generator makes tests against large sites
 repeatable. An operator can send
 traces to any OpenTelemetry backend, and tracing costs nothing when it is off.
 
-Trovato is about to host many blogs and has to scale to installs holding
+Trovato is about to host many sites and has to scale to installs holding
 100,000,000 items. The query budgets per page kind that BG11 sets stand on the
 counts this work records.
 
@@ -332,8 +332,8 @@ check(&visit);                                  // against tests/fixtures/perfor
 The same arguments always produce the same rows: ids are
 `md5('<seed>:<kind>:<n>')::uuid`, and titles, bodies, dates, tags and comment
 counts are derived from the row number. It writes members (`gen_user_N`, with
-`@example.invalid` addresses), an administrator (`gen_admin`), tags, blog
-posts each with one revision, and comments, newest posts first. It sets the
+`@example.invalid` addresses), an administrator (`gen_admin`), tags,
+blog posts each with one revision, and comments, newest posts first. It sets the
 front page to `/blog`, then runs `ANALYZE`.
 
 The SQL is set-based: `INSERT ... SELECT ... FROM generate_series(lo, hi)`, one

@@ -223,7 +223,7 @@ from the plugin admin.
 A plain HTTP POST, for anything that accepts one (Varnish behind a small
 script, a Fastly purge-by-tag webhook, an internal cache).
 
-Variables (`/admin/extend` → the plugin's settings):
+Settings, on `/admin/plugins/trovato_cdn_purge_http/settings` once the plugin is enabled:
 
 - `url` (required): where the purge is POSTed. Unset: the purge is dropped
   with a warning in the log, not retried.
@@ -237,14 +237,13 @@ The POST body is the same JSON the tap received:
 
 Calls Cloudflare's `purge_cache` API directly.
 
-Variables:
+Settings, on `/admin/plugins/trovato_cdn_purge_cloudflare/settings` once the plugin is enabled:
 
 - `zone_id` (required): the zone to purge.
 - `api_token` (required): a token scoped to `Cache Purge` on that zone,
-  sent as `Authorization: Bearer <api_token>`. Stored like any other secret
-  variable: config export writes `env:TROVATO_SECRET_VARIABLE_PLUGIN_TROVATO_CDN_PURGE_CLOUDFLARE_API_TOKEN_VALUE`
-  in its place (see `SECRET_VARIABLE_KEYS`), so the token never sits in a
-  config file.
+  sent as `Authorization: Bearer <api_token>`. The plugin declares it as a secret: the settings screen never shows the stored
+  value, and config export writes `env:TROVATO_SECRET_VARIABLE_PLUGIN_TROVATO_CDN_PURGE_CLOUDFLARE_API_TOKEN_VALUE`
+  in its place, so the token never sits in a config file.
 
 Named tags become `{"tags": [...]}` requests, chunked at 30 tags each (the
 API's own limit); `all: true` becomes one `{"purge_everything": true}`
@@ -269,7 +268,7 @@ request. A response whose body is not `{"success": true, ...}` (including a
    own header name, so `trovato_cdn_purge_cloudflare`'s purges name exactly
    what the edge cached under.
 5. **Enable `trovato_cdn_purge_cloudflare`** and set its `zone_id` and
-   `api_token` variables.
+   `api_token` on its settings screen.
 
 ## Page cache (B313)
 
@@ -341,3 +340,34 @@ vocabulary above is the whole purge surface. A multilingual site's
 unprefixed pages stay uncacheable; turning off `Accept-Language`
 negotiation so they could be is a later change. See `docs/BACKLOG.md`
 BL-153 for what is still open.
+
+### Static files: validators, lifetimes and gzip (B286)
+
+A `/static/` response for a file that exists carries an `ETag` (a hash of the
+file's bytes) and a `Last-Modified` (the file's modification time, left out if
+the file system does not give one), and a request whose `If-None-Match` names
+the `ETag` gets a `304` with no body.
+
+| Files | `Cache-Control` |
+| --- | --- |
+| Pagefind's content addressed files (`index/*.pf_index`, `fragment/*.pf_fragment`, `filter/*.pf_filter`, `pagefind.<hash>.pf_meta`) | `public, max-age=86400, immutable` |
+| Pagefind's fixed name files (`pagefind.js`, `wasm.<lang>.pagefind`, `pagefind-entry.json`, the UI files) | `no-cache`: revalidated on every use, now a `304` rather than a full download |
+| Every other static file | `public, max-age=86400` |
+
+The lifetime stays one day so removed content does not outlive it in caches.
+
+Text, JavaScript, CSS, JSON and SVG of 32 bytes or more are gzip compressed
+when the browser sends `Accept-Encoding: gzip`, on `/static/` only, with
+`Vary: Accept-Encoding`. Pagefind's index files and WASM are gzip inside
+already and are never compressed again. The `ETag` is strong, except on a
+response that may go out gzipped (an eligible type, 32 bytes or more, and a
+request that accepts gzip): there it is weak (`W/"..."`), on the `200` and on
+the `304` alike, because the tag hashes the file and not the encoded body.
+`If-None-Match` is compared weakly, so revalidation still gets its `304`.
+
+A reverse proxy that already compresses can stay in front as is: a response
+that already has a `Content-Encoding` is left alone. To have the proxy do the
+compressing instead, make it send no `Accept-Encoding` to the kernel for
+`/static/` (nginx: `proxy_set_header Accept-Encoding "";` in that location,
+with `gzip on;` for the browser side). The kernel has no switch to turn its
+own compression off.

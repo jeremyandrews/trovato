@@ -76,7 +76,7 @@ impl TenantResolution {
 /// The hostname-to-tenant map [`TenantResolution::Host`] reads.
 ///
 /// Built once at startup from `tenant_domain` and rebuilt on a
-/// `CacheKind::TenantDomains` bump (a domain or blog added, removed or
+/// `CacheKind::TenantDomains` bump (a domain or site added, removed or
 /// renamed), and refreshed on a timer as well (see [`Self::spawn_refresh`]),
 /// never queried per request. A lookup holds the `parking_lot` read lock
 /// only for the hash lookup and a clone of the matching [`TenantContext`],
@@ -90,25 +90,29 @@ pub struct TenantDirectory {
 }
 
 /// One snapshot of `tenant_domain`, published whole so a reader never sees a
-/// host routed to a blog whose address is not there yet, and two reloads
+/// host routed to a site whose address is not there yet, and two reloads
 /// never leave the two halves from different snapshots.
 #[derive(Default)]
 struct Directory {
     hosts: HashMap<String, TenantContext>,
-    /// Each blog's address host (hosted tenancy part 5): its primary domain,
+    /// Each site's address host (hosted tenancy part 5): its primary domain,
     /// or its first domain (oldest, then by name) when none is primary.
     addresses: HashMap<uuid::Uuid, Arc<str>>,
-    /// The disabled blogs (`tenant.status = false`, hosted tenancy part 8),
+    /// The disabled sites (`tenant.status = false`, hosted tenancy part 8),
     /// each with what the gate needs to know about it.
-    disabled: HashMap<uuid::Uuid, DisabledBlog>,
+    disabled: HashMap<uuid::Uuid, DisabledSite>,
+    /// Each site's own rate limit budgets, where the operator set any
+    /// (`trovato site limits`, BG66a); a site not here has the install wide
+    /// defaults.
+    rate_limits: HashMap<uuid::Uuid, crate::middleware::SiteRateLimits>,
 }
 
-/// What [`refuse_on_disabled_blog`] knows about one disabled blog: who may still
+/// What [`refuse_on_disabled_site`] knows about one disabled site: who may still
 /// use it. A struct rather than a bare set so a later reason (billing,
 /// abuse) is one more field here, read by the same gate.
 #[derive(Default)]
-struct DisabledBlog {
-    /// The blog's active members (`user_tenant`), who still sign in and read
+struct DisabledSite {
+    /// The site's active members (`user_tenant`), who still sign in and read
     /// its content.
     members: std::collections::HashSet<uuid::Uuid>,
 }
@@ -128,23 +132,35 @@ impl TenantDirectory {
     /// The host `tenant`'s own absolute URLs name: its primary domain, or
     /// its first domain when none is marked primary. `None` for the default
     /// tenant, whose address is `SITE_URL` whatever domains it answers on,
-    /// and for a blog not loaded yet. A reference count, no allocation.
+    /// and for a site not loaded yet. A reference count, no allocation.
     pub fn address_of(&self, tenant: uuid::Uuid) -> Option<Arc<str>> {
         self.map.read().addresses.get(&tenant).cloned()
     }
 
-    /// Whether `tenant` is a disabled blog.
+    /// `tenant`'s own rate limit budgets (BG66a), the default (both `None`)
+    /// when the operator set none. Read by the rate limit layer on every
+    /// request on a site's host: a hash lookup and a copy, no allocation.
+    pub fn rate_limits_of(&self, tenant: uuid::Uuid) -> crate::middleware::SiteRateLimits {
+        self.map
+            .read()
+            .rate_limits
+            .get(&tenant)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Whether `tenant` is a disabled site.
     pub fn is_disabled(&self, tenant: uuid::Uuid) -> bool {
         self.map.read().disabled.contains_key(&tenant)
     }
 
     /// Whether a request for `tenant` by `user` (`None`: nobody signed in)
-    /// may go on: always for an enabled blog, and for a disabled one only
+    /// may go on: always for an enabled site, and for a disabled one only
     /// when `user` is one of its members.
     pub fn admits(&self, tenant: uuid::Uuid, user: Option<uuid::Uuid>) -> bool {
         match self.map.read().disabled.get(&tenant) {
             None => true,
-            Some(blog) => user.is_some_and(|user| blog.members.contains(&user)),
+            Some(site) => user.is_some_and(|user| site.members.contains(&user)),
         }
     }
 
@@ -161,21 +177,49 @@ impl TenantDirectory {
     /// Rebuild the map from `tenant_domain`, swapping it in behind the lock.
     /// A reader never blocks on this beyond the brief write-lock window.
     pub async fn reload_from_db(&self, pool: &PgPool) -> anyhow::Result<()> {
-        // Ordered so each blog's address domain comes first among its rows:
+        // Ordered so each site's address domain comes first among its rows:
         // the primary one, else the oldest, then by name.
-        let rows = sqlx::query_as::<_, (String, uuid::Uuid, String, String)>(
-            "SELECT td.hostname, t.id, t.name, t.machine_name \
+        // The site's own rate limit budgets ride the same statement: a site
+        // with no domain answers no request, so it needs none.
+        let rows = sqlx::query_as::<
+            _,
+            (
+                String,
+                uuid::Uuid,
+                String,
+                String,
+                Option<serde_json::Value>,
+            ),
+        >(
+            "SELECT td.hostname, t.id, t.name, t.machine_name, t.data -> 'rate_limit' \
              FROM tenant_domain td JOIN tenant t ON t.id = td.tenant_id \
              ORDER BY td.is_primary DESC, td.created, td.hostname",
         )
         .fetch_all(pool)
         .await?;
         let mut addresses: HashMap<uuid::Uuid, Arc<str>> = HashMap::new();
+        let mut rate_limits: HashMap<uuid::Uuid, crate::middleware::SiteRateLimits> =
+            HashMap::new();
         let map: HashMap<String, TenantContext> = rows
             .into_iter()
-            .map(|(hostname, id, name, machine_name)| {
+            .map(|(hostname, id, name, machine_name, limits)| {
+                if let Some(limits) = limits
+                    && !rate_limits.contains_key(&id)
+                {
+                    match serde_json::from_value::<crate::middleware::SiteRateLimits>(limits) {
+                        Ok(limits) if !limits.is_default() => {
+                            rate_limits.insert(id, limits);
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!(
+                            site = %id,
+                            error = %e,
+                            "a site's stored rate limits do not parse; it has the defaults"
+                        ),
+                    }
+                }
                 // The network's address is `SITE_URL`, whatever names the
-                // default blog also answers on (the `BASE_DOMAIN` apex).
+                // default site also answers on (the `BASE_DOMAIN` apex).
                 if id != DEFAULT_TENANT_ID {
                     addresses
                         .entry(id)
@@ -191,7 +235,7 @@ impl TenantDirectory {
                 )
             })
             .collect();
-        // The disabled blogs and their members: few blogs, read only on a
+        // The disabled sites and their members: few sites, read only on a
         // reload, never per request.
         let disabled_rows = sqlx::query_as::<_, (uuid::Uuid, Option<uuid::Uuid>)>(
             "SELECT t.id, ut.user_id FROM tenant t \
@@ -200,11 +244,11 @@ impl TenantDirectory {
         )
         .fetch_all(pool)
         .await?;
-        let mut disabled: HashMap<uuid::Uuid, DisabledBlog> = HashMap::new();
+        let mut disabled: HashMap<uuid::Uuid, DisabledSite> = HashMap::new();
         for (tenant, member) in disabled_rows {
-            let blog = disabled.entry(tenant).or_default();
+            let site = disabled.entry(tenant).or_default();
             if let Some(member) = member {
-                blog.members.insert(member);
+                site.members.insert(member);
             }
         }
         // The old snapshot is taken out under the write lock and dropped after
@@ -215,6 +259,7 @@ impl TenantDirectory {
                 hosts: map,
                 addresses,
                 disabled,
+                rate_limits,
             }),
         );
         drop(old);
@@ -266,7 +311,7 @@ impl TenantDirectory {
 /// at all: a `GET` or `HEAD` of `/health` (and its variants) or of the
 /// certificate-authorization endpoint, or of the WebAuthn related origins
 /// document (a browser fetches it on the old domain of a moved site, a host no
-/// blog maps), which answers from the directory
+/// site maps), which answers from the directory
 /// itself and never reaches a handler that needs a resolved tenant. Any
 /// other method on those paths is resolved like any other request, so an
 /// unknown host never gets as far as a `405` page.
@@ -286,6 +331,30 @@ pub async fn resolve_tenant(
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
+    // A request for a former address of the site: sent on to the same page on
+    // `SITE_URL`, before any host lookup, in every resolution mode.
+    if let Some(location) = alias_redirect(
+        &state.runtime().site_url_aliases,
+        &state.runtime().site_url,
+        request.method(),
+        request
+            .headers()
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok()),
+        request
+            .extensions()
+            .get::<crate::middleware::RequestedPathAndQuery>()
+            .map_or_else(
+                || request.uri().path_and_query().map_or("/", |p| p.as_str()),
+                |r| r.0.as_str(),
+            ),
+    ) {
+        return (
+            StatusCode::MOVED_PERMANENTLY,
+            [(header::LOCATION, location)],
+        )
+            .into_response();
+    }
     let tenant_context = match state.runtime().tenant_resolution {
         TenantResolution::Header => resolve_from_header(&request),
         TenantResolution::Default => TenantContext::default_tenant(),
@@ -299,7 +368,7 @@ pub async fn resolve_tenant(
                 }
             };
             // Everything the request does from here on reads and writes
-            // this blog's content only (hosted tenancy part 2): the models
+            // this site's content only (hosted tenancy part 2): the models
             // read the scope, see `crate::tenant_scope`.
             let scope = crate::tenant_scope::Scope {
                 tenant: context.id,
@@ -314,13 +383,13 @@ pub async fn resolve_tenant(
     next.run(request).await
 }
 
-/// The blog whose own host `request` is for, as [`resolve_tenant`] will
+/// The site whose own host `request` is for, as [`resolve_tenant`] will
 /// resolve it, for a wrapper that runs before it (the front page rewrite,
 /// `routes::front`): the same `Host` lookup in the same [`TenantDirectory`].
 /// `None` outside `host` mode, on the network host, for an exempt probe, for
 /// an unknown host (which [`resolve_tenant`] then refuses), and for a domain
 /// of the default tenant (the `BASE_DOMAIN` apex), which is the network's.
-pub fn blog_of_host(state: &AppState, request: &Request<Body>) -> Option<uuid::Uuid> {
+pub fn site_of_host(state: &AppState, request: &Request<Body>) -> Option<uuid::Uuid> {
     if state.runtime().tenant_resolution != TenantResolution::Host
         || is_exempt(request.method(), request.uri().path())
     {
@@ -331,21 +400,21 @@ pub fn blog_of_host(state: &AppState, request: &Request<Body>) -> Option<uuid::U
         .map(|(context, _)| context.id)
 }
 
-/// The disable gate (hosted tenancy part 8): a request for a disabled blog
+/// The disable gate (hosted tenancy part 8): a request for a disabled site
 /// answers `503` with a plain "not available" page unless the session is one
-/// of the blog's members, who still sign in and read its content. `Some` is
+/// of the site's members, who still sign in and read its content. `Some` is
 /// that refusal; `None` lets the request go on.
 ///
 /// Called first thing by [`crate::middleware::check_maintenance`], the
 /// layer that already answers a site wide 503: inside the session layer (the
 /// gate reads the member from the session) and outside every handler, so no
-/// route of a disabled blog answers anyone else, and a request costs no
-/// layer of its own. For an enabled blog, or outside `host` mode, it reads
+/// route of a disabled site answers anyone else, and a request costs no
+/// layer of its own. For an enabled site, or outside `host` mode, it reads
 /// nothing beyond the scope and the in-memory directory; only on a disabled
-/// blog does it load the session's account, to refuse a blocked one. The sign in and sign out routes (exactly those) and the
+/// site does it load the session's account, to refuse a blocked one. The sign in and sign out routes (exactly those) and the
 /// static files stay reachable, or a member could never sign in on the
-/// blog's own host, where the session cookie lives.
-pub async fn refuse_on_disabled_blog(
+/// site's own host, where the session cookie lives.
+pub async fn refuse_on_disabled_site(
     state: &AppState,
     session: &tower_sessions::Session,
     path: &str,
@@ -359,7 +428,7 @@ pub async fn refuse_on_disabled_blog(
     }
     // The signed in account as every handler sees it: a blocked or deleted
     // account is no one, so a member blocked since signing in is refused
-    // like a visitor. Read only on a disabled blog.
+    // like a visitor. Read only on a disabled site.
     let user = crate::routes::helpers::session_user(state, session)
         .await
         .map(|user| user.id);
@@ -369,9 +438,9 @@ pub async fn refuse_on_disabled_blog(
     Some(not_available())
 }
 
-/// The sign in and sign out routes a disabled blog's members need on its own
+/// The sign in and sign out routes a disabled site's members need on its own
 /// host: exactly these routes, never a prefix, so nothing else stored under
-/// them (an owner's redirect, say) answers on a disabled blog. Each is an
+/// them (an owner's redirect, say) answers on a disabled site. Each is an
 /// account route, which no redirect or alias may take.
 fn is_sign_in_route(path: &str) -> bool {
     const EXACT: &[&str] = &[
@@ -400,14 +469,14 @@ fn is_sign_in_route(path: &str) -> bool {
     )
 }
 
-/// The bare page a disabled blog answers with: a document with a language
-/// and a title (WCAG 2.2: 3.1.1 and 2.4.2), and nothing of the blog's.
+/// The bare page a disabled site answers with: a document with a language
+/// and a title (WCAG 2.2: 3.1.1 and 2.4.2), and nothing of the site's.
 const NOT_AVAILABLE_PAGE: &str = "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
-<title>Not available</title></head><body><p>This blog is not available.</p></body></html>\n";
+<title>Not available</title></head><body><p>This site is not available.</p></body></html>\n";
 
-/// The answer for a disabled blog: a bare `503` "not available", never a
+/// The answer for a disabled site: a bare `503` "not available", never a
 /// `410`, marked [`PluginBody`](crate::middleware::PluginBody) so no themed
-/// page (the blog's name, its menus) is drawn around it, and never stored by
+/// page (the site's name, its menus) is drawn around it, and never stored by
 /// a cache.
 fn not_available() -> Response {
     let mut response = (
@@ -425,7 +494,7 @@ fn not_available() -> Response {
     response
 }
 
-/// The answer for a host no blog claims: a bare `404`. Marked
+/// The answer for a host no site claims: a bare `404`. Marked
 /// [`PluginBody`](crate::middleware::PluginBody) so the error-page layer
 /// outside this one leaves the body alone rather than drawing the network
 /// site's themed 404 (its name, menus and the viewer's session) on any
@@ -512,7 +581,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_disabled_blog_lets_through_the_sign_in_routes_exactly() {
+    fn a_disabled_site_lets_through_the_sign_in_routes_exactly() {
         for open in [
             "/user/login",
             "/user/login/json",
@@ -610,10 +679,10 @@ mod tests {
     #[test]
     fn the_fast_path_agrees_with_normalize_host() {
         for host in [
-            "blog.example.com",
-            "blog.example.com:8080",
-            "blog.example.com.",
-            "blog.example.com.:443",
+            "site.example.com",
+            "site.example.com:8080",
+            "site.example.com.",
+            "site.example.com.:443",
             "xn--caf-dma.example.com",
             "a-b.c1.example",
         ] {
@@ -624,11 +693,11 @@ mod tests {
             );
         }
         for host in [
-            "Blog.Example.com",
+            "Site.Example.com",
             "café.example.com",
             "[::1]:3000",
-            "blog.example.com:",
-            "blog.example.com:port",
+            "site.example.com:",
+            "site.example.com:port",
             "",
             ":80",
         ] {
@@ -641,5 +710,117 @@ mod tests {
         let directory = TenantDirectory::default();
         assert!(directory.is_empty());
         assert!(directory.lookup("a.example.com").is_none());
+    }
+}
+
+/// Whether `path` is answered normally on a `SITE_URL_ALIASES` host: the
+/// health probes (load balancers probe by any host), the ACME HTTP-01
+/// challenge, and the WebAuthn related origins document (B391).
+fn alias_exempt(path: &str) -> bool {
+    crate::routes::health::is_probe_path(path)
+        || path.starts_with("/.well-known/acme-challenge/")
+        || path == crate::routes::webauthn::WELL_KNOWN_PATH
+}
+
+/// The `Location` a request to a `SITE_URL_ALIASES` host is redirected to
+/// (`301`), or `None` when it is not for an alias, is exempt, or no aliases
+/// are set. `host` is the raw `Host` header; port and case are ignored. The
+/// path and query are kept; the origin is `site_url`'s.
+pub(crate) fn alias_redirect(
+    aliases: &[String],
+    site_url: &str,
+    method: &axum::http::Method,
+    host: Option<&str>,
+    path_and_query: &str,
+) -> Option<String> {
+    if aliases.is_empty() || matches!(*method, axum::http::Method::CONNECT) {
+        return None;
+    }
+    let host = normalize_host(host?)?;
+    if !aliases.contains(&host)
+        || alias_exempt(path_and_query.split(['?', '#']).next().unwrap_or_default())
+    {
+        return None;
+    }
+    let origin = url::Url::parse(site_url.trim())
+        .ok()?
+        .origin()
+        .ascii_serialization();
+    Some(format!("{origin}{path_and_query}"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // tests
+mod alias_tests {
+    use super::alias_redirect;
+    use axum::http::Method;
+
+    fn run(host: Option<&str>, uri: &str) -> Option<String> {
+        alias_redirect(
+            &["old.example.test".to_string()],
+            "https://new.example.test",
+            &Method::GET,
+            host,
+            uri,
+        )
+    }
+
+    #[test]
+    fn alias_keeps_path_and_query() {
+        assert_eq!(
+            run(Some("Old.Example.Test:8443"), "/a/b?x=1&y=2").as_deref(),
+            Some("https://new.example.test/a/b?x=1&y=2")
+        );
+        assert_eq!(
+            run(Some("old.example.test"), "/").as_deref(),
+            Some("https://new.example.test/")
+        );
+    }
+
+    #[test]
+    fn only_the_origin_of_site_url_is_used() {
+        let go = |site: &str| {
+            alias_redirect(
+                &["old.example.test".to_string()],
+                site,
+                &Method::GET,
+                Some("old.example.test"),
+                "/news?x=1",
+            )
+        };
+        assert_eq!(
+            go("https://new.example.test/admin").as_deref(),
+            Some("https://new.example.test/news?x=1")
+        );
+        assert_eq!(
+            go("https://new.example.test:8443/").as_deref(),
+            Some("https://new.example.test:8443/news?x=1")
+        );
+    }
+
+    #[test]
+    fn other_hosts_and_exempt_paths_are_not_redirected() {
+        assert_eq!(run(Some("new.example.test"), "/a"), None);
+        assert_eq!(run(Some("elsewhere.test"), "/a"), None);
+        assert_eq!(run(None, "/a"), None);
+        for path in [
+            "/health",
+            "/health/live",
+            "/health/ready",
+            "/.well-known/webauthn",
+            "/.well-known/acme-challenge/tok",
+        ] {
+            assert_eq!(run(Some("old.example.test"), path), None, "{path}");
+        }
+        assert_eq!(
+            alias_redirect(
+                &[],
+                "https://new.example.test",
+                &Method::GET,
+                Some("old.example.test"),
+                "/a"
+            ),
+            None
+        );
     }
 }

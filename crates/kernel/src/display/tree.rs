@@ -27,6 +27,9 @@ pub struct DisplayTree {
     /// The kernel behaviours its looks and groups need, nested lenses
     /// included: what the page attaches, each once.
     pub behaviours: std::collections::BTreeSet<Behaviour>,
+    /// The item's page builder content holds the page's `<h1>` (a Hero at
+    /// level 1): a lens leaves out its own title heading when it is set.
+    pub page_heading: bool,
 }
 
 /// One item seen through one lens.
@@ -208,6 +211,16 @@ pub enum Prepared {
         files: Vec<Value>,
         /// The alt text of an image whose file has none: the item's title.
         fallback_alt: String,
+    },
+    /// The files of a File field as one media figure (`media_figure`): each
+    /// file's `alt` already the item's own alt text when it has one.
+    MediaFigure {
+        /// The files the viewer may be served.
+        files: Vec<Value>,
+        /// The caption, through its own text format.
+        caption: Option<String>,
+        /// The credit, plain text.
+        credit: Option<String>,
     },
     /// The viewable targets of a `RecordReference` field, as the
     /// `record_reference_template` look's template reads them.

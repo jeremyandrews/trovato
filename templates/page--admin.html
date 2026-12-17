@@ -77,6 +77,18 @@
     </ul>
 </header>
 
+{#- Where this viewer works (B431): for a holder of `use stages` on every
+    admin page, from routes::stage_ui::admin_indicator. The stage is said in
+    words, never by colour alone; the switch is a plain form, so it works
+    without JavaScript; a publisher in a stage gets its review. -#}
+{% if admin_stage %}
+<section class="admin-stage{% if admin_stage.current %} admin-stage--staged{% endif %}" aria-labelledby="admin-stage-status">
+    <p class="admin-stage__status" id="admin-stage-status">{% if admin_stage.current %}{{ t(s="Editing in:") }} <strong>{{ admin_stage.current.label }}</strong>{% else %}{{ t(s="Editing Live") }}{% endif %}</p>
+    {{ admin_stage.form | safe }} {# SAFE: drawn by the form renderer from a kernel-built Form (routes::stage_ui::admin_indicator); every value is escaped by the form templates #}
+    {% if admin_stage.review %}<a class="admin-stage__review" href="{{ admin_stage.review.href }}">{{ t(s="Review and publish") }} ({{ t(s="{count} change", plural="{count} changes", count=admin_stage.review.changes) }}, {{ t(s="{count} needs a decision", plural="{count} need a decision", count=admin_stage.review.decisions) }})</a>{% endif %}
+</section>
+{% endif %}
+
 <div class="admin-frame">
     <nav class="admin-sidebar" id="admin-nav" aria-label="{{ t(s='Administration') }}">
         {#- Built by `routes::admin_nav::sidebar`: only the pages this viewer may

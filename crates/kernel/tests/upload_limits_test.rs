@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use common::{TestApp, defer_cleanup, hold_until_cleanup, run_test, shared_app, track_test_role};
+use common::{TestApp, defer_cleanup, run_test, shared_app, track_test_role};
 use serde_json::json;
 use trovato_kernel::file::{FileService, UploadRejected};
 use trovato_kernel::import::{ImportOptions, import_with};
@@ -33,12 +33,13 @@ use uuid::Uuid;
 const KEY: &str = "upload_limits";
 const MIB: u64 = 1024 * 1024;
 
-/// Tests take turns with the one site wide setting.
-static LIMITS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Tests take turns with the one site wide setting, in every process on the
+/// database.
+static LIMITS: common::SiteLock = common::SiteLock::new("upload_limits");
 
 /// Take the turn, and put the setting back as it was when the test ends.
 async fn own_the_limits(app: &TestApp) {
-    hold_until_cleanup(LIMITS.lock().await);
+    LIMITS.hold().await;
     let previous = SiteConfig::get(&app.db, KEY).await.unwrap();
     let db = app.db.clone();
     defer_cleanup(move || async move {
@@ -425,15 +426,14 @@ fn the_anonymous_role_applies_to_the_anonymous_user() {
         )
         .await;
         let files = app.state.files();
-        assert_eq!(
-            files
-                .upload_limit(
-                    trovato_kernel::models::user::ANONYMOUS_USER_ID,
-                    "text/plain"
-                )
-                .await,
-            1500
-        );
+        // What an anonymous upload records as its owner: the anonymous
+        // context's own id (the marker row), and an id naming no account.
+        for owner in [
+            trovato_kernel::tap::UserContext::anonymous().id,
+            uuid::Uuid::now_v7(),
+        ] {
+            assert_eq!(files.upload_limit(owner, "text/plain").await, 1500);
+        }
         let (id, _, _) = user_with_roles(app, &[]).await;
         assert_eq!(files.upload_limit(id, "text/plain").await, 3000);
     });

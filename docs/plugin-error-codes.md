@@ -86,13 +86,14 @@ returns `-14` for a language the site does not have, or the item's own, and
 
 | Code | Constant | Meaning | Recovery |
 |------|----------|---------|----------|
-| -60 | `ERR_ITEM_ACCESS_DENIED` | The user the plugin acts for may not make this write: no `edit` or `delete` access, no `create {type} content`, a field they may not edit, or a publish change without `publish content`. Also any call made while an access decision is in progress, and, on a blog's own host, a structured `db` write to a table whose rows take their item's blog (`book_page`, `item_translation`, `editing_lock`, `doc_ingest_status`) that names an item the blog does not hold. Never returned by a read: a denied read is `null`, like a missing item | Do the work on behalf of a user who may, or from a background context with `item_background` |
+| -60 | `ERR_ITEM_ACCESS_DENIED` | The user the plugin acts for may not make this write: no `edit` or `delete` access, no `create {type} content`, a field they may not edit, or a publish change without `publish content`. Also any call made while an access decision is in progress, and, on a site's own host, a structured `db` write to a table whose rows take their item's site (`book_page`, `item_translation`, `editing_lock`, `doc_ingest_status`) that names an item the site does not hold. Never returned by a read: a denied read is `null`, like a missing item | Do the work on behalf of a user who may, or from a background context with `item_background` |
 | -61 | `ERR_ITEM_BACKGROUND_DENIED` | Called from cron or a queue worker without the `item_background` capability | Declare `item_background = true` in `[capabilities]` if the plugin needs kernel authority there |
 | -62 | `ERR_ITEM_NOT_FOUND` | `delete-item` was given an id that names no item | Treat as already deleted if that is what you meant |
 | -63 | `ERR_ITEM_WRITE_DEPTH` | A write made from inside item write taps nested 4 deep | A tap that writes items should not depend on a chain of other plugins' taps writing in turn |
 | -64 | `ERR_ITEM_SERVICE_UNAVAILABLE` | The dispatch path carries no item service, so nothing was decided or written; the server log names the plugin and the call | A kernel wiring fault or a test harness that never bound one, not a plugin error: report it |
 | -65 | `ERR_ITEM_INVALID_FIELDS` | `save-item` was refused by the field value check every item write runs: a field holds more values than its `cardinality` allows, or a `CategoryReference` field holds something that is not a tag of its category. Nothing was written | Send no more values than the field's cardinality, and only tag ids of the field's category, as a list |
 | -67 | `ERR_ITEM_SEARCH_IDS_TOO_MANY` | `search-items` was given more than 10,000 `item_ids` to restrict the search to. Nothing was searched; the list is refused, never truncated | Search in slices, or restrict by something the search itself can narrow (`types`) |
+| -68 | `ERR_ITEM_VISIBLE_IDS_TOO_MANY` | `visible-items` was given more than 1,000 item ids. Nothing was decided; the list is refused, never truncated | Ask in slices of at most 1,000 ids |
 
 ## Text Format Errors
 

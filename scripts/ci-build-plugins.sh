@@ -59,6 +59,7 @@ PLUGINS=(
   test_menu_entries
   test_page_builder_components
   test_view_output
+  test_multipart_echo
   trovato_record_ref
   trovato_content_locking
   trovato_audit_log
@@ -75,6 +76,8 @@ PLUGINS=(
   test_form_taps_b
   test_route_share_a
   test_route_share_b
+  test_user_export
+  test_user_export_bad
   test_owned_vocabulary
   trovato_cdn_purge_http
   trovato_cdn_purge_cloudflare
@@ -87,7 +90,7 @@ PLUGINS=(
   test_doc_convert
   trovato_doc_ingest
   test_mail_slot_faulty
-  test_blog_tables
+  test_site_tables
   test_text_translate
   trovato_message_twilio
   test_message_send
@@ -103,6 +106,7 @@ PLUGINS=(
   trovato_seo
   trovato_webhooks
   trovato_semantic
+  trovato_captcha
 )
 
 if [ "${1:-}" = "--list" ]; then

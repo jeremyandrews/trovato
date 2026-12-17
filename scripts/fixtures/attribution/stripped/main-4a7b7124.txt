@@ -1,0 +1,52 @@
+Enforce field edit access and a publish permission on every item write (#122)
+
+* Refuse a write to a field the user may not edit, and make publishing a permission
+
+Field access was built and tested for reading. The decision has always taken an
+operation and the design has always named two, view and edit, but every caller
+asked for view and no write path asked at all, so a user who could edit an item
+could overwrite a field they were not even allowed to see, and the edit form
+showed them its current value to do it with. create, update, revert_to_revision
+and save_translation now run the edit decision on the client's own submission,
+before the presave tap. A denied field the submission leaves out is copied back
+from the stored item rather than erased, which is what makes a partial JSON
+update safe; a denied field submitted with a different value is refused, naming
+the field. The item forms render a field the viewer may not see not at all, and
+one they may see but not edit as a disabled control.
+
+Whether an item is published came straight from the client, with no permission
+behind it. The new publish content permission is checked on every item write:
+without it a create asking to publish is refused, a create that says nothing
+stores a draft, and an update or revert that changes the published state is
+refused in either direction. Bulk publish and unpublish ask for it too. The
+published checkbox is rendered only for a user who may publish and travels with
+a marker saying it was rendered, because an unchecked checkbox posts nothing and
+the handler read its absence as unpublish. A forward-only migration grants the
+permission once to every role that could already create or edit content.
+
+The field-access decision cache is keyed on the viewer now, not on the
+permission hash alone: the payload a plugin receives carries the viewer's
+identity, and nothing enforced the contract that asked a plugin to ignore it.
+
+The plugin host function save-item is left unchecked, with a doc comment saying
+why: plugins are trusted code that already write with no item-level check, and
+some write fields no end user may edit.
+
+* Let the background principal write, and seed the bulk screen before scraping it
+
+Two failures the first CI run found.
+
+`UserContext::background()` — the kernel-internal principal cron and the queue
+worker dispatch with (P11c / D-40) — carries no human identity and holds no
+permissions at all, so both new gates refused it: a scheduled job could not
+publish, and every field a plugin governs was denied to it.
+`gather_table_format_test` creates a published probe item as that principal and
+failed with "changing whether an item is published requires `publish content`".
+Both gates now pass it, for the reason the marker exists: it is constructed by
+no web, session or auth path, so it is not a channel a user can reach.
+
+The bulk-action tests scrape the admin content screen's CSRF token, and that
+form is inside `{% if items %}` — on a database with no content there is no form
+and no token. They seed the conference fixtures first.
+
+---------

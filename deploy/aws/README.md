@@ -191,6 +191,45 @@ included, and a person steering a service is seen under their own identity. A
 change to these rules takes effect only with a `tofu apply` in each env that
 uses the module (management, log-archive and each install).
 
+#### What a root console visit sends, and what an alert looks like
+
+Root pages on what matters, once per console visit: the sign-in (a failed one
+too), then one page for each change root makes, and one for any read-only call
+by root that did not come from a console session (root has no access keys, so
+such a call is a stranger). A read-only call from a console session pages
+nothing and sends no mail: the sign-in already announced the session, and the
+trail keeps every call. (Before, every call root made was a page, and the
+console's own background reads made about thirty in a minute.)
+
+Every alert, page and morning, is plain text: one sentence first, then
+labelled lines, then a link to the full event (CloudTrail event history, or
+the finding in GuardDuty),
+never the event's JSON. A root sign-in arrives as:
+
+```text
+Root user sign-in attempt to the Trovato console, result Success, account 953326304502.
+rule: A root user sign-in attempt to the console (success or failure)
+result: Success
+account: 953326304502
+region: us-east-1
+who: arn:aws:iam::953326304502:root
+event: signin.amazonaws.com ConsoleLogin
+source IP: 45.141.229.84
+MFA: Yes
+time (UTC): 2026-12-15T14:08:01Z
+event id: bbbbbbbb-0000-0000-0000-000000000002
+https://us-east-1.console.aws.amazon.com/cloudtrailv2/home?region=us-east-1#/events/bbbbbbbb-0000-0000-0000-000000000002
+```
+
+A value the event does not carry leaves its line empty (`MFA: `). EventBridge
+mails every such alert from SNS with the subject "AWS Notification Message";
+`scripts/test-alert-patterns.sh` renders each template over sample events.
+
+This change reaches an account only with a `tofu apply` in every env that uses
+the alerts module: management first, then log-archive, then each install and
+scratch (the `tofu apply` commands: management above, log-archive and the
+installs in the steps below).
+
 ### Step 5. Admin sessions, the state grant, and no more bootstrap user
 
 On each admin's machine, one profile per account (the start URL is the
@@ -481,8 +520,8 @@ deleting anything.
 ### A hosted network
 
 A site with `hosted` set is a hosted network (host based tenancy): one install
-answers for the network's own host name, for every blog under `base_domain`,
-and for any blog's own domain listed in the site's `hostnames`. Without
+answers for the main site's host name, for every site under `base_domain`,
+and for any site's own domain listed in the site's `hostnames`. Without
 `hosted` nothing changes: the manifests are the same, byte for byte. With it,
 `render-site.sh` adds `TENANT_RESOLUTION_METHOD=host`, `NETWORK_HOST` and
 `BASE_DOMAIN` to the site's ConfigMap, makes `SITE_URL` `https://<network_host>`
@@ -511,8 +550,8 @@ names go to the load balancer in step 6. Leaving the site out of `sites`
 entirely would plan to destroy it. If trovato.rs is not served from AWS yet,
 the file below is all there is to do.
 
-The production sequence for `trovato.site`, with blogs at
-`<blog>.trovato.site` and trovato.rs as the blog `trovato-rs`. Work in
+The production sequence for `trovato.site`, with sites at
+`<site>.trovato.site` and trovato.rs as the site `trovato-rs`. Work in
 `~/trovato-ops`, a checkout of this repository, with `AWS_PROFILE=trovato-prod`:
 
 1. In `deploy/aws/envs/eu-south-1-prod/terraform.tfvars`, add `network` to
@@ -577,21 +616,26 @@ The production sequence for `trovato.site`, with blogs at
    `www.trovato.rs` go in the `trovato.rs` zone. Add the `trovato.site`
    identity's DKIM records the same way (DNS only).
 
-4. Put the network's image in its ECR repository, by digest. The release
-   workflow publishes the kernel image to `ghcr.io`; copy that image (both
-   architectures, so the arm64 one is in it) and read the digest ECR gave it:
+4. Build the network's image and push it to its ECR repository, by digest.
+   The kernel image ships only the kernel's own plugins; a network's site
+   plugins (`trovato_site`, which gives trovato.rs its front page, docs and
+   news types) come from `deploy/hosted/catalogue.toml`.
+   `build-network-image.sh` builds them with `deploy/hosted/build-catalogue.sh`
+   and layers them on the kernel image at `/app/plugins-extra`, on
+   `PLUGINS_DIR`, for both architectures. Give it the release's kernel image
+   by digest:
 
    ```sh
-   ECR=111122223333.dkr.ecr.eu-south-1.amazonaws.com
-   aws ecr get-login-password --region eu-south-1 | docker login --username AWS --password-stdin "$ECR"
-   docker buildx imagetools create -t "$ECR/trovato/network:release" ghcr.io/jeremyandrews/trovato:TAG
-   aws ecr describe-images --region eu-south-1 --repository-name trovato/network --image-ids imageTag=release --query 'imageDetails[0].imageDigest' --output text
+   docker buildx imagetools inspect ghcr.io/jeremyandrews/trovato:TAG --format '{{json .Manifest.Digest}}'
+   deploy/aws/scripts/build-network-image.sh network ghcr.io/jeremyandrews/trovato@sha256:...
    ```
 
-   (`TAG` is the release to run.) Then make the site with that image:
+   (`TAG` is the release to run.) It prints the image it pushed, by digest; a
+   second run with the same kernel and catalogue prints the same one without
+   building. Then make the site with that image:
 
    ```sh
-   deploy/aws/scripts/add-site.sh network "$ECR/trovato/network@sha256:..."
+   deploy/aws/scripts/add-site.sh network 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/network@sha256:...
    ```
 
    If the certificate is not issued yet it prints the records again and stops;
@@ -610,7 +654,7 @@ The production sequence for `trovato.site`, with blogs at
    unset PW
    ```
 
-6. Load the network's content and trovato.rs as its first blog:
+6. Load the network's content and trovato.rs as its first site:
 
    ```sh
    deploy/aws/scripts/load-network.sh network --trovato-rs ../trovato-site OWNER
@@ -618,13 +662,14 @@ The production sequence for `trovato.site`, with blogs at
 
    `../trovato-site` is a checkout of `jeremyandrews/trovato-site` at the
    commit `deploy/hosted/catalogue.toml` pins, with `config/` unchanged.
-   `OWNER` is the blog's owner: a new account of the blog `trovato-rs` (not
+   `OWNER` is the site's owner: a new account of the site `trovato-rs` (not
    the network's administrator), made with no password. The script imports
    `deploy/network-site/config`, runs `deploy/hosted/sites/trovato-rs/setup.sh`
    in one server pod, and prints at the end the two commands that set the
    owner's password (typed, not shown) and restart the servers. Run them. It
-   is safe to run again. A plugin the image does not carry (the `trovato_site`
-   plugin, on current kernels) is listed and left out: nothing is built here.
+   is safe to run again. A plugin the image does not carry (an image copied
+   from `ghcr.io` rather than built in step 4 has no `trovato_site`) is listed
+   and left out: nothing is built here.
 
 7. In Cloudflare, point the names at the load balancer from step 4, each a
    proxied CNAME (orange cloud): `trovato.site` and `*.trovato.site` in the
@@ -634,7 +679,7 @@ The production sequence for `trovato.site`, with blogs at
 Check it with `curl -sI https://trovato.site/` and `curl -sI https://trovato.rs/`,
 and `kubectl --context trovato -n network get cronjob trovato-cron` (a Job
 a minute). Cloudflare's universal certificate covers `trovato.site` and
-`*.trovato.site`, one level down, which is what the blogs use.
+`*.trovato.site`, one level down, which is what the sites use.
 
 ## 4. Deploying and rolling back
 
@@ -647,6 +692,10 @@ which needs no AWS at all, is part 3.
 deploy/aws/scripts/deploy.sh trovato-rs 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:...
 git add deploy/aws/sites/trovato-rs/50-deployment.yaml && git commit -m "trovato-rs: deploy ..."
 ```
+
+A hosted network deploys the image `build-network-image.sh` prints for the
+new kernel release (step 4 of A hosted network), not the kernel image itself,
+so its site plugins come along.
 
 `deploy.sh` runs the release's migrations as a Job first; if they fail, the
 running release is untouched. Then it rolls the servers one at a time.

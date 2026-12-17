@@ -37,14 +37,14 @@ const MODEL: &str = "b319-model";
 const ACTION: &str = "_prefill=Prefill+with+machine+translation";
 
 /// Site wide AI providers and the fixture plugin's status are shared, so the
-/// tests of this file take turns.
-static TURN: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+/// tests of this file take turns, held across processes, and shared by every
+/// test file that changes the AI settings (`SiteLock` "ai_settings").
+static TURN: common::SiteLock = common::SiteLock::new("ai_settings");
 
 /// Take the turn and keep it until this test's cleanups have run, so the next
 /// test never starts before a plugin status is put back.
 async fn take_turn() {
-    common::hold_until_cleanup(TURN.clone().lock_owned().await);
+    TURN.hold().await;
 }
 
 // ---------------------------------------------------------------------------

@@ -1489,7 +1489,7 @@ pub struct RankedCandidatesRequest {
     pub model: String,
     /// The most candidates wanted.
     pub limit: u32,
-    /// Whether the gather spans every blog (honoured on the network host only).
+    /// Whether the gather spans every site (honoured on the network host only).
     #[serde(default)]
     pub network_wide: bool,
 }

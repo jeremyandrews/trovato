@@ -336,8 +336,8 @@ pub async fn inject_site_context_for(
     context: &mut tera::Context,
     path: &str,
 ) {
-    // Load site name and slogan in a single query: on a blog's own host,
-    // the blog's own name and slogan.
+    // Load site name and slogan in a single query: on a site's own host,
+    // the site's own name and slogan.
     let all_config = SiteConfig::all_shown_here(state.db()).await;
     if let Err(e) = &all_config {
         tracing::warn!(error = %e, "could not read the site settings");
@@ -484,6 +484,26 @@ pub async fn inject_site_context_for(
             Ok(html) => context.insert("logout_form", &html),
             Err(e) => tracing::error!(error = %e, "failed to render the log out form"),
         }
+    }
+
+    // The preview banner (B431): only for a signed-in viewer whose session
+    // works in a stage, so a Live page pays nothing for it. Rendered by
+    // base.html, the wrapper every front end page shares, in every theme
+    // that keeps it.
+    // A page that shows a stage of its own choosing (an item link naming
+    // its stage) says so in `stage_ui::PAGE_STAGE_KEY`; an admin page has
+    // the stage indicator instead.
+    let page_stage = context
+        .get(super::stage_ui::PAGE_STAGE_KEY)
+        .and_then(|v| v.as_str())
+        .map(|s| s.parse::<Uuid>().ok());
+    if viewer.authenticated
+        && !crate::theme::ThemeEngine::is_admin_path(&requested_path)
+        && let Some(banner) =
+            super::stage_ui::preview_banner(state, viewer, session, &requested_path, page_stage)
+                .await
+    {
+        context.insert("stage_preview", &banner);
     }
 
     let mut user_roles = vec!["anonymous user".to_string()];
@@ -702,6 +722,14 @@ pub async fn render_admin_template(
         context.insert("csrf_token", &token);
     }
     add_site_problems_banner(state, viewer, &mut context);
+    // Where this viewer works, and the switcher (B431), for a holder of
+    // `use stages`: once per page.
+    if let Some(session) = super::flash::request_session()
+        && let Some(indicator) =
+            super::stage_ui::admin_indicator(state, viewer, &session, &path, &shell).await
+    {
+        context.insert("admin_stage", &indicator);
+    }
     // Ensure "errors" is always available for form templates that use form::errors().
     if context.get("errors").is_none() {
         let empty: Vec<String> = Vec::new();
@@ -1575,7 +1603,7 @@ fn route_page_title(state: &AppState, viewer: &UserContext, path: &str) -> Optio
     let menu = state
         .menu_registry()
         .get(path)
-        .filter(|menu| crate::plugin::blog_plugins::active_here(&menu.plugin))?;
+        .filter(|menu| crate::plugin::site_plugins::active_here(&menu.plugin))?;
     let is_page = menu.handler_type == "page"
         && menu.method.eq_ignore_ascii_case("GET")
         && !menu.path.contains('{')
@@ -1584,21 +1612,18 @@ fn route_page_title(state: &AppState, viewer: &UserContext, path: &str) -> Optio
     (is_page && may_open && !menu.title.is_empty()).then(|| menu.title.clone())
 }
 
-/// The context of a visitor with no session user: the anonymous user row with
+/// The context of a visitor with no session user: the anonymous principal with
 /// the anonymous role's real permissions.
 ///
 /// This is what [`get_user_context`] returns for a request without a login, so a
 /// handler asking "could an anonymous visitor see this too?" gets exactly the
 /// answer an anonymous request would.
 pub async fn anonymous_user_context(state: &AppState) -> UserContext {
-    match crate::models::User::find_by_id(state.db(), Uuid::nil())
-        .await
-        .ok()
-        .flatten()
-    {
-        Some(user) => user_context_for(state, &user).await,
-        None => UserContext::anonymous(),
+    let mut ctx = UserContext::anonymous();
+    if let Ok(permissions) = state.permissions().anonymous_permissions().await {
+        ctx.permissions = permissions.into_iter().collect();
     }
+    ctx
 }
 
 /// The web failure policy for a permission load: **degrade to the deny-all set,

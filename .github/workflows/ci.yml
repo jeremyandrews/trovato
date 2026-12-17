@@ -67,16 +67,37 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # No workflow or CI script pulls an image from Docker Hub when a mirror
-      # of it exists: an anonymous Docker Hub pull fails the job whenever
-      # Docker Hub's token service has a bad minute (B575g). Here because this
-      # job is the cheapest; scripts/ci-scripts-test.sh tests the check.
-      - name: No Docker Hub images
-        run: ./scripts/ci-check-image-registries.py
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt
+      # The guards below are Rust binaries (crates/ci-tools), built once in
+      # the next step and then called directly: `cargo run` per guard ran a
+      # Cargo build each time, the first a compile with no cache (B575ad). Saved on main only, as
+      # every rust-cache step in this file (see the Build tests job).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the CI tools
+        run: |
+          . ./scripts/ci-tools-bin.sh
+          ci_tools_build
+          {
+            echo "CI_CHECK_IMAGE_REGISTRIES=$CI_CHECK_IMAGE_REGISTRIES"
+            echo "CI_CHECK_NO_NEW_PYTHON=$CI_CHECK_NO_NEW_PYTHON"
+          } >> "$GITHUB_ENV"
+      # No workflow or CI script pulls an image from Docker Hub when a mirror
+      # of it exists: an anonymous Docker Hub pull fails the job whenever
+      # Docker Hub's token service has a bad minute (B575g). Here because this
+      # job is the cheapest; crates/ci-tools holds the check and its tests,
+      # and scripts/ci-scripts-test.sh runs its cases through the binary.
+      - name: No Docker Hub images
+        run: '"$CI_CHECK_IMAGE_REGISTRIES"'
+      # No new Python: new code is Rust, whose compiler checks it before it
+      # runs (B575u). The files from before the rule are on the
+      # check's allowlist, each with its reason.
+      - name: No new Python files
+        run: '"$CI_CHECK_NO_NEW_PYTHON"'
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -93,13 +114,20 @@ jobs:
     if: github.event_name != 'schedule'
     name: Scripts under macOS bash 3.2
     runs-on: macos-latest
-    # BUDGET: expected time plus half, to catch a hang. Expected 2 minutes:
-    # 63 s on its first run, and macOS runners vary.
-    timeout-minutes: 3
+    # BUDGET: expected time plus half, to catch a hang. Expected 3.3 minutes:
+    # 161 to 184 s on B575ad's pull request, of which 22 to 26 s builds the
+    # CI tools (half installing the pinned toolchain, half compiling), and
+    # 144 to 195 s on main before it, as main added script tests; macOS
+    # runners vary.
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
       - name: Every shell script parses and works under /bin/bash
         run: /bin/bash ./scripts/ci-check-bash32.sh
+      # ci-scripts-test.sh builds the CI tools once (scripts/ci-tools-bin.sh,
+      # B575ad) and runs the image guard's cases through the binary. No
+      # rust-cache step: measured warm (B575ad), its restore took longer than
+      # the compile it saved, for a 123 MiB entry.
       - name: Test the timing scripts under /bin/bash
         run: |
           mkdir -p "$RUNNER_TEMP/bash32"
@@ -109,6 +137,7 @@ jobs:
           /bin/bash ./scripts/ci-scripts-test.sh
           /bin/bash ./scripts/ci-time-budgets-test.sh
           /bin/bash ./scripts/ci-flake-hunt-test.sh
+          /bin/bash ./scripts/attribution-check-test.sh
 
   tla:
     if: github.event_name != 'schedule'
@@ -439,13 +468,15 @@ jobs:
       - uses: actions/checkout@v5
 
       # The scripts that time the tests and hold them to the budget, tested
-      # on their own before anything builds: a parser that stopped matching
+      # on their own before the main build (they build only the small image
+      # guard binary, crates/ci-tools): a parser that stopped matching
       # would otherwise pass every test it no longer saw.
       - name: Test the timing scripts
         run: |
           ./scripts/ci-scripts-test.sh
           ./scripts/ci-time-budgets-test.sh
           ./scripts/ci-flake-hunt-test.sh
+          ./scripts/attribution-check-test.sh
 
       # Every bundled font carries an allowed licence, its checksums and a row
       # in static/fonts/LICENCES.md (docs/design/themes.md, part (e)).
@@ -702,14 +733,18 @@ jobs:
       # 20 s and the job list every third: about 30 calls a shard for a
       # build of eight minutes, and at most 160 over the step's whole 40, so
       # several runs at once stay inside the token's 1,000 calls an hour.
+      # A listing whose count and list disagree (for a second or so as Build
+      # tests' upload finishes) and a failed API call are asked again on the
+      # next poll, never read as expired (B575y).
       #
       # The step's 40 minutes are Build tests' own 25 minute cancel and 15
       # of queueing behind other runs' jobs (it waited up to eight in B219's
       # runs). Once Build tests has started, its cancel ends the wait first.
       #
       # The artifact is kept a day (Build tests' upload). Re-running a failed
-      # shard within the day reuses it; after that it has expired and the
-      # shard says to re-run all jobs, which builds it again.
+      # shard within the day reuses it; after that it is removed from the
+      # list, and at this step's timeout the shard says to re-run all jobs,
+      # which builds it again.
       - name: Wait for Build tests
         timeout-minutes: 40
         env:
@@ -1332,7 +1367,8 @@ jobs:
     # The live check did not go away and was not weakened:
     # .github/workflows/security-audit.yml fetches live against `main` every day,
     # fails loudly, and files an issue. The pin cannot rot quietly either — the
-    # script fails on a pin more than 90 days old. See scripts/security-audit.sh
+    # pin moves to the advisory database head daily (advisory-pin-bump.yml), and
+    # the script fails on a pin more than 7 days old. See scripts/security-audit.sh
     # and docs/security-audit.md.
     steps:
       - uses: actions/checkout@v5
@@ -1691,6 +1727,100 @@ jobs:
             ${{ runner.temp }}/trovato.log
           retention-days: 7
 
+  theme-a11y:
+    name: Theme accessibility (${{ matrix.theme }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # One shard per shipped theme; each theme part adds its own.
+        theme: [foglio]
+    services:
+      postgres:
+        image: public.ecr.aws/docker/library/postgres:16
+        env:
+          POSTGRES_USER: trovato
+          POSTGRES_PASSWORD: trovato
+          POSTGRES_DB: trovato_theme_a11y
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      redis:
+        image: public.ecr.aws/docker/library/redis:7
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    env:
+      DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_theme_a11y
+      REDIS_URL: redis://127.0.0.1:6379
+      RUST_LOG: warn
+      PORT: 3000
+      SITE_URL: http://localhost:3000
+      COOKIE_SECURE: never
+      TENANT_RESOLUTION_METHOD: host
+      THEME: ${{ matrix.theme }}
+      THEME_A11Y_PORT: 3000
+      TROVATO: target/debug/trovato
+      # A throwaway site on the runner; not a secret.
+      THEME_A11Y_PASSWORD: theme-check-only
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the kernel
+        run: cargo build -p trovato-kernel --bin trovato
+      - name: Seed the theme demo
+        run: tests/theme-a11y/scripts/seed-site.sh
+      - name: Start the site
+        run: |
+          nohup target/debug/trovato serve > "$RUNNER_TEMP/trovato.log" 2>&1 &
+          for i in $(seq 1 60); do
+            curl -sf http://localhost:3000/health > /dev/null && exit 0
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/trovato.log"
+          exit 1
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/theme-a11y/package-lock.json
+      - name: Install the browser checks
+        working-directory: tests/theme-a11y
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Run the browser checks
+        working-directory: tests/theme-a11y
+        run: npm test
+      - name: Summarise
+        if: always()
+        working-directory: tests/theme-a11y
+        run: node scripts/summary.mjs >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the results and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: theme-a11y-${{ matrix.theme }}
+          path: |
+            tests/theme-a11y/test-results/
+            ${{ runner.temp }}/trovato.log
+          retention-days: 14
+
   terminology:
     if: github.event_name != 'schedule'
     name: Terminology Check
@@ -1794,7 +1924,7 @@ jobs:
             echo $? > "$RUNNER_TEMP/cluster-test-build.rc"' > "$RUNNER_TEMP/cluster-test-build.log" 2>&1 &
       # The builder's own image, named so the registry guard sees it: the
       # action's default, and on Docker Hub alone (allowlisted in
-      # scripts/ci-check-image-registries.py).
+      # crates/ci-tools/src/image_registries.rs).
       - uses: docker/setup-buildx-action@v3
         with:
           driver-opts: image=moby/buildkit:buildx-stable-1

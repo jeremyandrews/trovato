@@ -10,6 +10,17 @@ use uuid::Uuid;
 
 use super::stage::LIVE_STAGE_ID;
 
+/// Item columns needed for a site listing, without the content document.
+#[derive(sqlx::FromRow)]
+pub(crate) struct ItemSummary {
+    pub(crate) id: Uuid,
+    #[sqlx(rename = "type")]
+    pub(crate) item_type: String,
+    pub(crate) status: i16,
+    pub(crate) title: String,
+    pub(crate) changed: i64,
+}
+
 /// Item record (content record).
 ///
 /// SYNC: field names and types must match `crates/plugin-sdk/src/types.rs` Item.
@@ -223,7 +234,7 @@ fn filter_conditions(
         conditions.push_str(&format!(" AND stage_id = ANY(${param_idx})"));
         param_idx += 1;
     }
-    // The blog first: group rules only narrow what it admits (hosted
+    // The site first: group rules only narrow what it admits (hosted
     // tenancy part 7).
     conditions.push_str(&crate::tenant_scope::sql_filter("tenant_id"));
     if let Some(g) = group {
@@ -271,15 +282,15 @@ impl Item {
 
     /// Find an item by ID.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        // Another blog's item does not exist in this request's blog.
+        // Another site's item does not exist in this request's site.
         Ok(Self::find_by_id_with_tenant(pool, id)
             .await?
             .and_then(|(item, tenant)| crate::tenant_scope::admits(tenant).then_some(item)))
     }
 
-    /// The item `id` with the blog it belongs to, whatever blog the current
-    /// request is on: for a cache shared by every blog, which checks the
-    /// blog itself on every read (hosted tenancy part 2).
+    /// The item `id` with the site it belongs to, whatever site the current
+    /// request is on: for a cache shared by every site, which checks the
+    /// site itself on every read (hosted tenancy part 2).
     pub async fn find_by_id_with_tenant(pool: &PgPool, id: Uuid) -> Result<Option<(Self, Uuid)>> {
         use sqlx::{FromRow, Row};
         let row = sqlx::query(
@@ -296,8 +307,8 @@ impl Item {
         .transpose()
     }
 
-    /// Every item whose id is in `ids`, each with the blog it belongs to,
-    /// whatever blog the current request is on, in one query: the batch form
+    /// Every item whose id is in `ids`, each with the site it belongs to,
+    /// whatever site the current request is on, in one query: the batch form
     /// of [`Self::find_by_id_with_tenant`], for the item cache. Missing ids
     /// are simply absent from the result.
     pub async fn find_by_ids_with_tenant(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<(Self, Uuid)>> {
@@ -496,7 +507,7 @@ impl Item {
         // New items are their own group (item_group_id = item_id)
         .bind(item_id)
         .bind(LIVE_STAGE_ID)
-        // The request's blog, or the default tenant outside a `host` request.
+        // The request's site, or the default tenant outside a `host` request.
         .bind(crate::tenant_scope::write_tenant())
         // `None` takes the author's own default, `users.data_retention_days`.
         .bind(retention_days)
@@ -573,7 +584,7 @@ impl Item {
     /// The item row `id`, locked `FOR UPDATE` in the caller's transaction:
     /// every write of the item that builds on what is stored reads it here
     /// first, so two writes of one item are serialized and the second builds
-    /// on what the first wrote. `None` when the request's blog has no such
+    /// on what the first wrote. `None` when the request's site has no such
     /// item.
     async fn lock_row(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Option<Self>> {
         sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
@@ -816,17 +827,18 @@ impl Item {
         .context("failed to find expired items")
     }
 
-    /// `(item id, revision id)` of past revisions whose own retention window
-    /// has passed at `now`, at most `limit`, leaving out `skip`. A revision that is its item's
-    /// current one, or a stage's pending one, is never listed.
+    /// `(item id, revision id, the item's site)` of past revisions whose own
+    /// retention window has passed at `now`, at most `limit`, leaving out `skip`.
+    /// A revision that is its item's current one, or a stage's pending one, is
+    /// never listed.
     pub async fn expired_revisions(
         pool: &PgPool,
         now: i64,
         limit: i64,
         skip: &[Uuid],
-    ) -> Result<Vec<(Uuid, Uuid)>> {
+    ) -> Result<Vec<(Uuid, Uuid, Uuid)>> {
         sqlx::query_as(
-            "SELECT r.item_id, r.id FROM item_revision r \
+            "SELECT r.item_id, r.id, i.tenant_id FROM item_revision r \
              JOIN item i ON i.id = r.item_id \
              WHERE r.retention_days IS NOT NULL \
                AND r.created + r.retention_days::bigint * 86400 <= $1 \
@@ -871,8 +883,8 @@ impl Item {
         id: Uuid,
     ) -> Result<bool> {
         let source = format!("/item/{id}");
-        // This blog's aliases only: another blog's alias naming this item's
-        // path must not take this blog's menu links at its own path with it.
+        // This site's aliases only: another site's alias naming this item's
+        // path must not take this site's menu links at its own path with it.
         let mut paths: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT alias FROM url_alias WHERE source = $1{}",
             crate::tenant_scope::sql_filter("tenant_id")
@@ -1001,7 +1013,7 @@ impl Item {
     }
 
     /// Lock the item row `id` (`FOR UPDATE`) in the caller's transaction, as
-    /// its own statement: `false` when the request's blog has no such item.
+    /// its own statement: `false` when the request's site has no such item.
     ///
     /// A revision or stage pointer the save builds on is read by the next
     /// statement, which at `READ COMMITTED` takes its snapshot once the lock
@@ -1043,7 +1055,7 @@ impl Item {
             .begin()
             .await
             .context("failed to start a forward revision")?;
-        // Only an item the request's blog can see takes a revision.
+        // Only an item the request's site can see takes a revision.
         if !Self::lock_item_row(&mut tx, id).await? {
             anyhow::bail!("item not found: {id}");
         }
@@ -1163,7 +1175,7 @@ impl Item {
         let revision_id = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
         let mut tx = pool.begin().await.context("failed to start a stage save")?;
-        // The revision takes its item's blog; another blog's item takes none.
+        // The revision takes its item's site; another site's item takes none.
         if !Self::lock_item_row(&mut tx, id).await? {
             anyhow::bail!("item not found: {id}");
         }
@@ -1393,7 +1405,7 @@ impl Item {
     /// A revision in its item's Live history; a stage's own revision is
     /// `None` here, as it is absent from the list.
     pub async fn get_revision(pool: &PgPool, revision_id: Uuid) -> Result<Option<ItemRevision>> {
-        // Another blog's revision does not exist in this request's blog.
+        // Another site's revision does not exist in this request's site.
         let revision = sqlx::query_as::<_, ItemRevision>(AssertSqlSafe(format!(
             "SELECT id, item_id, author_id, title, status, fields, created, log, \
              change_summary, ai_generated, moderation_state FROM item_revision WHERE id = $1 \
@@ -1498,6 +1510,41 @@ impl Item {
         .context("failed to list all items")?;
 
         Ok(items)
+    }
+
+    /// One keyset page of items, by id ascending: those after `after` (the
+    /// last id of the page before; `None` starts at the first), at most
+    /// `limit`, of `item_type` and `status` when given, on every stage.
+    ///
+    /// Read in the current scope as every other list here is, so inside a
+    /// site's scope it lists that site's items alone. The cursor excludes
+    /// any later insert with an id at or below it.
+    pub(crate) async fn keyset_page(
+        pool: &PgPool,
+        item_type: Option<&str>,
+        status: Option<i16>,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<ItemSummary>> {
+        let (conditions, n) =
+            filter_conditions(item_type.is_some(), status.is_some(), false, false, None);
+        let sql = format!(
+            "SELECT id, type, status, title, changed FROM item WHERE (${n}::uuid IS NULL OR id > ${n}){conditions} ORDER BY id LIMIT ${}",
+            n + 1
+        );
+        let mut query = sqlx::query_as::<_, ItemSummary>(AssertSqlSafe(sql));
+        if let Some(t) = item_type {
+            query = query.bind(t);
+        }
+        if let Some(s) = status {
+            query = query.bind(s);
+        }
+        query
+            .bind(after)
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+            .context("failed to list a page of items")
     }
 
     /// List items with optional filters, on every stage.
@@ -1680,7 +1727,7 @@ impl Item {
 
     /// The statement [`Self::list_of_type`] runs.
     fn list_of_type_sql(group: Option<&str>) -> String {
-        // The blog first, then the group predicate.
+        // The site first, then the group predicate.
         let group = crate::tenant_scope::sql_filter("tenant_id")
             + &group.map(|g| format!(" AND {g}")).unwrap_or_default();
         format!(
@@ -1694,6 +1741,9 @@ impl Item {
     /// `ILIKE` pattern (see `routes::admin_list::ListQuery::like`), and a
     /// language. With `translations` (`trovato_content_translation` keeps its
     /// table) the title and the language match an item's translations too.
+    /// `changed_in` keeps the items a stage changes (B431): those created on
+    /// it, those it holds a pending revision of, and those it records a
+    /// deletion of.
     /// `order_by` must come from the listing's own allowed columns, never from
     /// the request; ties fall back to the newest change, then the id.
     #[allow(clippy::too_many_arguments)]
@@ -1704,6 +1754,7 @@ impl Item {
         title_like: Option<&str>,
         language: Option<&str>,
         translations: bool,
+        changed_in: Option<Uuid>,
         order_by: &str,
         limit: i64,
         offset: i64,
@@ -1740,6 +1791,16 @@ impl Item {
                 conditions.push_str(&format!(" AND language = ${n}"));
             }
         }
+        if changed_in.is_some() {
+            n += 1;
+            conditions.push_str(&format!(
+                " AND (stage_id = ${n} \
+                 OR EXISTS (SELECT 1 FROM stage_item_revision p \
+                     WHERE p.item_id = item.id AND p.stage_id = ${n}) \
+                 OR EXISTS (SELECT 1 FROM stage_deletion d WHERE d.entity_type = 'item' \
+                     AND d.entity_id = item.id::text AND d.stage_id = ${n}))"
+            ));
+        }
         // Ties fall back to the newest first, then the id, so a page is
         // stable; a sort by `changed` needs only the id after it.
         let ties = if order_by.starts_with("changed ") {
@@ -1775,6 +1836,10 @@ impl Item {
         if let Some(code) = language {
             list = list.bind(code);
             count = count.bind(code);
+        }
+        if let Some(stage) = changed_in {
+            list = list.bind(stage);
+            count = count.bind(stage);
         }
         let items = list
             .bind(limit)

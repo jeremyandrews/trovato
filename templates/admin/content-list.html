@@ -49,6 +49,7 @@
                     {{ list::sort_th(label=t(s="Title"), key="title", list=list) }}
                     {{ list::sort_th(label=t(s="Type"), key="type", list=list) }}
                     {% if multilingual %}<th scope="col">{{ t(s="Language") }}</th>{% endif %}
+                    {% if show_stage %}<th scope="col">{{ t(s="Stage") }}</th>{% endif %}
                     <th scope="col">{{ t(s="Author") }}</th>
                     {{ list::sort_th(label=t(s="Status"), key="status", list=list) }}
                     {{ list::sort_th(label=t(s="Updated"), key="changed", list=list) }}
@@ -69,6 +70,14 @@
                     </th>
                     <td>{{ item.type }}</td>
                     {% if multilingual %}<td>{{ language_names[item.language] | default(value=item.language) }}</td>{% endif %}
+                    {#- Where the item lives, the stages that change it, and a
+                        marker in words when a publish will ask for a decision
+                        on it (routes::admin_content, B431). -#}
+                    {% if show_stage %}{% set cell = stage_cells[item.id] %}<td class="stage-cell">
+                        {% if cell.live %}{{ t(s="Live") }}{% else %}{{ cell.home }}{% endif %}
+                        {% for change in cell.changes %}<span class="stage-cell__change">{% if change.deleted %}{{ t(s="Deleted in {stage}", stage=change.stage) }}{% else %}{{ t(s="Changed in {stage}", stage=change.stage) }}{% endif %}</span>{% endfor %}
+                        {% if cell.decision %}<strong class="stage-cell__decision">{{ t(s="Needs a decision") }}</strong>{% endif %}
+                    </td>{% endif %}
                     <td>{% if author %}{{ author }}{% else %}{{ t(s="Unknown") }}{% endif %}</td>
                     <td>
                         {% set state = states[item.id] %}{{ list::status(label=t(s=state.label), kind=state.kind) }}
@@ -100,6 +109,7 @@
                     <th scope="row">{% if ops.translate %}<a id="row-{{ tr_key }}" href="/admin/content/{{ item.id }}/translate/{{ tr.language }}">{{ tr.title }}</a>{% else %}<a id="row-{{ tr_key }}" href="/{{ tr.language }}/item/{{ item.id }}">{{ tr.title }}</a>{% endif %}</th>
                     <td>{{ item.type }}</td>
                     <td>{{ language_names[tr.language] | default(value=tr.language) }}</td>
+                    {% if show_stage %}<td></td>{% endif %}
                     <td>{% if author %}{{ author }}{% else %}{{ t(s="Unknown") }}{% endif %}</td>
                     <td>{% set state = states[item.id] %}{{ list::status(label=t(s=state.label), kind=state.kind) }}</td>
                     <td>{{ admin_time(ts=item.changed) }}</td>

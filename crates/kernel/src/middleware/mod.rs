@@ -34,16 +34,16 @@ pub use language::{LanguageSource, ResolvedLanguageSource, negotiate_language};
 pub use maintenance::check_maintenance;
 pub use not_found_log::record_not_found;
 pub use page_cache::page_cache_lookup;
-pub use path_alias::{path_alias_fallback, resolve_path_alias};
+pub use path_alias::{EXACT_ALIAS_CAPACITY, path_alias_fallback, resolve_path_alias};
 pub use query_profiler::{ServerTimingDetail, track_request_timing};
 pub use rate_limit::{
     BUCKETS, ClientIp, DEFAULT_STATIC_PREFIXES, RateLimitCaller, RateLimitConfig, RateLimiter,
-    bucket_config_key, bucket_env_key, categorize_path, categorize_path_with,
-    check_authenticated_rate_limit, check_rate_limit, rate_limit_response, resolve_client_ip,
-    role_config_key, role_env_key, role_key,
+    SiteBudget, SiteRateLimits, bucket_config_key, bucket_env_key, categorize_path,
+    categorize_path_with, check_authenticated_rate_limit, check_rate_limit, rate_limit_response,
+    resolve_client_ip, role_config_key, role_env_key, role_key,
 };
 pub use redirect::check_redirect;
-pub use requested_path::RequestedPath;
+pub use requested_path::{RequestedPath, RequestedPathAndQuery};
 pub use required_action::{
     SESSION_PASSWORD_CHANGE_REQUIRED, enforce_required_actions, password_change_required,
 };

@@ -404,6 +404,7 @@ fn closed_policy_only_an_administrator_adds() {
 fn an_invitation_expires_and_the_sweep_removes_it() {
     run_test(async {
         let app = common::shared_app().await;
+        let _turn = common::sweep_turn(&app.db).await;
         let f = fixture(app, "exp").await;
         let groups = app.state.groups();
         let mut t = group_type(&f, JoinPolicy::Invite, None);
@@ -965,7 +966,7 @@ fn an_administrator_adds_a_member_by_name_and_a_background_caller_may_not() {
             trovato_sdk::host_errors::ERR_GROUP_DENIED
         );
         assert_eq!(
-            host_group::add_relationship(services, &UserContext::background(), &gid, &add)
+            host_group::add_relationship(services, &UserContext::system_unloaded(), &gid, &add)
                 .await
                 .unwrap_err(),
             trovato_sdk::host_errors::ERR_GROUP_DENIED
@@ -974,5 +975,264 @@ fn an_administrator_adds_a_member_by_name_and_a_background_caller_may_not() {
             .await
             .unwrap();
         assert_eq!(f.state(g, &newcomer).await, Some(MemberState::Active));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// B599: lapsed invitations are swept by the scheduled cron run.
+// ---------------------------------------------------------------------------
+
+/// The `delete` events this binary's service has emitted: the group, the
+/// action and the tenant scope each ran in. Only those are kept.
+static EVENTS: Mutex<Vec<(Uuid, String)>> = Mutex::new(Vec::new());
+
+fn watch_events(app: &'static TestApp) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        app.state.groups().set_event_probe(Arc::new(|json, _| {
+            let Ok(e) = serde_json::from_str::<serde_json::Value>(json) else {
+                return;
+            };
+            if e["event"] != "delete" {
+                return;
+            }
+            let group = e["group_id"].as_str().and_then(|g| g.parse::<Uuid>().ok());
+            if let Some(group) = group {
+                let action = e["action"].as_str().unwrap_or_default().to_string();
+                EVENTS.lock().unwrap().push((group, action));
+            }
+        }));
+    });
+}
+
+/// The actions of the `delete` events emitted for `group`.
+fn deletes_of(group: Uuid) -> Vec<String> {
+    EVENTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(g, _)| *g == group)
+        .map(|(_, action)| action.clone())
+        .collect()
+}
+
+/// One complete cron run. The cron lock is site wide and other suites run
+/// cron too: a skipped cycle is another holder, so try again.
+async fn cron_run() {
+    use trovato_kernel::cron::CronResult;
+    for _ in 0..240 {
+        match Box::pin(common::shared_app().await.state.cron().run()).await {
+            CronResult::Skipped => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+            CronResult::Completed { .. } => return,
+            CronResult::Failed(e) => panic!("the cron run failed: {e}"),
+        }
+    }
+    panic!("the cron lock was never free");
+}
+
+async fn invitations_of(f: &Fixture, group: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_relationship WHERE group_id = $1 AND state = 'invited'",
+    )
+    .bind(group)
+    .fetch_one(&f.app.db)
+    .await
+    .unwrap()
+}
+
+/// Set every invitation of `group` to expire at `at`.
+async fn expire_at(f: &Fixture, group: Uuid, at: i64) {
+    sqlx::query(
+        "UPDATE group_relationship SET data = jsonb_set(data, '{expires}', to_jsonb($2::bigint)) \
+         WHERE group_id = $1 AND state = 'invited'",
+    )
+    .bind(group)
+    .bind(at)
+    .execute(&f.app.db)
+    .await
+    .unwrap();
+}
+
+#[test]
+fn cron_deletes_a_lapsed_invitation_and_keeps_an_open_one() {
+    run_test(async {
+        let app = common::shared_app().await;
+        let _turn = common::sweep_turn(&app.db).await;
+        watch_events(app);
+        let f = fixture(app, "cronexp").await;
+        let groups = app.state.groups();
+        groups
+            .save_type(&group_type(&f, JoinPolicy::Invite, None))
+            .await
+            .unwrap();
+        let (manager, _) = f.user("mgr").await;
+        let (lapsed, _) = f.user("lapsed").await;
+        let (open, _) = f.user("open").await;
+        let g = f.group(&manager).await;
+        groups.invite(g, lapsed.id, &manager).await.unwrap();
+        // Lapse the first only; the second keeps its 14 days.
+        sqlx::query(
+            "UPDATE group_relationship SET data = jsonb_set(data, '{expires}', to_jsonb($3::bigint)) \
+             WHERE group_id = $1 AND target_id = $2",
+        )
+        .bind(g)
+        .bind(lapsed.id)
+        .bind(chrono::Utc::now().timestamp() - 10)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        groups.invite(g, open.id, &manager).await.unwrap();
+        assert_eq!(invitations_of(&f, g).await, 2);
+
+        cron_run().await;
+
+        assert_eq!(f.state(g, &lapsed).await, None, "the lapsed one is gone");
+        assert_eq!(
+            f.state(g, &open).await,
+            Some(MemberState::Invited),
+            "an open one survives"
+        );
+        assert_eq!(deletes_of(g), vec!["expire".to_string()]);
+    });
+}
+
+#[test]
+fn a_backlog_of_lapsed_invitations_clears_within_three_cron_runs() {
+    run_test(async {
+        let app = common::shared_app().await;
+        let _turn = common::sweep_turn(&app.db).await;
+        watch_events(app);
+        let f = fixture(app, "backlog").await;
+        app.state
+            .groups()
+            .save_type(&group_type(&f, JoinPolicy::Invite, None))
+            .await
+            .unwrap();
+        let (manager, _) = f.user("mgr").await;
+        let g = f.group(&manager).await;
+        sqlx::query(
+            "INSERT INTO group_relationship \
+             (id, group_id, kind, target_type, target_id, state, created, data, tenant_id) \
+             SELECT gen_random_uuid(), $1, 'member', 'user', gen_random_uuid(), 'invited', $2, \
+                    jsonb_build_object('expires', $3::bigint), g.tenant_id \
+             FROM item g, generate_series(1, 1200) WHERE g.id = $1",
+        )
+        .bind(g)
+        .bind(chrono::Utc::now().timestamp() - 100)
+        .bind(chrono::Utc::now().timestamp() - 10)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(invitations_of(&f, g).await, 1200);
+
+        let mut runs = 0;
+        while invitations_of(&f, g).await > 0 && runs < 3 {
+            cron_run().await;
+            runs += 1;
+        }
+        assert_eq!(invitations_of(&f, g).await, 0, "left after {runs} runs");
+        assert_eq!(
+            deletes_of(g).iter().filter(|a| *a == "expire").count(),
+            1200,
+            "one expire event each"
+        );
+    });
+}
+
+#[test]
+fn a_lapsed_invitation_by_email_leaves_no_address_and_no_account_is_removed() {
+    run_test(async {
+        let app = common::shared_app().await;
+        let _turn = common::sweep_turn(&app.db).await;
+        let f = fixture(app, "mailexp").await;
+        let groups = app.state.groups();
+        groups
+            .save_type(&group_type(&f, JoinPolicy::Invite, None))
+            .await
+            .unwrap();
+        let (manager, _) = f.user("mgr").await;
+        let (guest, guest_mail) = f.user("guest").await;
+        let g = f.group(&manager).await;
+        let accounts = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users WHERE mail ILIKE $1")
+                .bind(format!("%{}%", f.marker))
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+        };
+        let before = accounts().await;
+
+        // Invited by the address, which only looks the account up.
+        groups
+            .invite_by_name_or_email(g, &guest_mail, &manager)
+            .await
+            .unwrap();
+        let stored: String = sqlx::query_scalar(
+            "SELECT r::text FROM group_relationship r WHERE group_id = $1 AND state = 'invited'",
+        )
+        .bind(g)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert!(!stored.contains(&guest_mail), "the address is not stored");
+        assert_eq!(accounts().await, before, "no placeholder account");
+
+        expire_at(&f, g, chrono::Utc::now().timestamp() - 10).await;
+        cron_run().await;
+
+        assert_eq!(invitations_of(&f, g).await, 0);
+        let anywhere: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM group_relationship WHERE data::text ILIKE $1")
+                .bind(format!("%{}%", f.marker))
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(anywhere, 0, "no stored address");
+        assert_eq!(accounts().await, before, "the invited account is kept");
+        assert_eq!(
+            common::user_id_of(app, &format!("guest{}", f.marker)).await,
+            guest.id
+        );
+    });
+}
+
+#[test]
+fn accept_decline_and_reinvite_are_unchanged_on_a_single_site() {
+    run_test(async {
+        let app = common::shared_app().await;
+        let f = fixture(app, "single").await;
+        let groups = app.state.groups();
+        groups
+            .save_type(&group_type(&f, JoinPolicy::Invite, None))
+            .await
+            .unwrap();
+        let (manager, _) = f.user("mgr").await;
+        let (a, _) = f.user("acc").await;
+        let (d, _) = f.user("dec").await;
+        let g = f.group(&manager).await;
+
+        groups.invite(g, a.id, &manager).await.unwrap();
+        groups.invite(g, d.id, &manager).await.unwrap();
+        groups.accept(g, &a).await.unwrap();
+        assert_eq!(f.state(g, &a).await, Some(MemberState::Active));
+        groups.decline(g, &d).await.unwrap();
+        assert_eq!(f.state(g, &d).await, None);
+
+        // Re inviting a lapsed invitation renews it.
+        groups.invite(g, d.id, &manager).await.unwrap();
+        expire_at(&f, g, chrono::Utc::now().timestamp() - 10).await;
+        groups.invite(g, d.id, &manager).await.unwrap();
+        let expires: i64 = sqlx::query_scalar(
+            "SELECT (data->>'expires')::bigint FROM group_relationship \
+             WHERE group_id = $1 AND target_id = $2",
+        )
+        .bind(g)
+        .bind(d.id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert!(expires > chrono::Utc::now().timestamp());
+        groups.accept(g, &d).await.unwrap();
+        assert_eq!(f.count(g).await, 3);
     });
 }

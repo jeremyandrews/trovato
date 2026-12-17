@@ -203,6 +203,9 @@ pub struct Support {
     pub link_aliases: HashMap<String, String>,
     /// Each page builder field of the page's item, drawn.
     pub page_builder: HashMap<String, String>,
+    /// A page builder field of the page's item holds the page's level 1
+    /// heading, so the `full` lens leaves out its own title heading.
+    pub page_heading: bool,
     /// The field kinds the loaded plugins declare, for the `plugin_kind` look.
     pub field_kinds: crate::content::field_kinds::FieldKinds,
     /// What the plugins' render taps answered, sanitised, by `(field, delta)`.
@@ -271,6 +274,7 @@ pub fn plan_display(input: &DisplayInput<'_>) -> DisplayTree {
         lens,
         cache_tags: tags.into_iter().collect(),
         behaviours,
+        page_heading: input.support.page_heading,
     }
 }
 
@@ -803,6 +807,30 @@ fn prepare(
                 .collect(),
             fallback_alt: input.item.title.clone(),
         },
+        "media_figure" => {
+            let text = |key: &str| {
+                prepare::sibling(input, settings, key)
+                    .and_then(prepare::stored_text)
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+            };
+            let alt = text("alt_field");
+            Prepared::MediaFigure {
+                files: crate::content::file_refs::file_field_values(Some(value))
+                    .into_iter()
+                    .filter_map(|id| support.files.get(&id).cloned())
+                    .map(|mut file| {
+                        if let (Some(alt), Some(obj)) = (&alt, file.as_object_mut()) {
+                            obj.insert("alt".into(), Value::String(alt.clone()));
+                        }
+                        file
+                    })
+                    .collect(),
+                caption: prepare::sibling(input, settings, "caption_field")
+                    .and_then(prepare::caption),
+                credit: text("credit_field"),
+            }
+        }
         "record_reference_template" => {
             let configured = settings
                 .get("image_style")

@@ -148,8 +148,8 @@ pub async fn export_groups(pool: &PgPool) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-/// The `user` records of the current scope's accounts, by name: the blog's
-/// own accounts in a blog's scope, the network's in the default tenant's.
+/// The `user` records of the current scope's accounts, by name: the site's
+/// own accounts in a site's scope, the network's in the default tenant's.
 ///
 /// Carries the id, name, address, display name, status and creation date a
 /// record holds, and no password, no role and no session: a person sets a
@@ -159,10 +159,9 @@ pub async fn export_users(pool: &PgPool) -> Result<Vec<Value>> {
     let tenant = crate::tenant_scope::write_tenant();
     let rows: Vec<(Uuid, String, String, String, i16, i64)> = sqlx::query_as(
         "SELECT id, name, mail, display_name, status, EXTRACT(EPOCH FROM created)::bigint \
-         FROM users WHERE tenant_id = $1 AND id <> $2 ORDER BY LOWER(name), id",
+         FROM users WHERE tenant_id = $1 AND service_kind IS NULL ORDER BY LOWER(name), id",
     )
     .bind(tenant)
-    .bind(Uuid::nil())
     .fetch_all(pool)
     .await
     .context("failed to read the accounts")?;

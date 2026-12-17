@@ -51,9 +51,9 @@ fn plugins_dir() -> PathBuf {
 }
 
 /// The Postmark plugin reads its settings from `site_config`, which every test
-/// shares, so tests that use it take turns.
-static POSTMARK_TURN: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+/// shares, so tests that use it take turns, in every process on the database;
+/// `slots_test`, which flips the plugin's status, takes the same turn.
+static POSTMARK_TURN: common::SiteLock = common::SiteLock::new("plugin:trovato_mail_postmark");
 
 /// Both plugins loaded once, as the kernel loads them.
 fn dispatcher() -> Arc<TapDispatcher> {
@@ -359,7 +359,7 @@ impl PostmarkBackend {
     async fn new(db: &PgPool) -> Self {
         // Held until this test's cleanups have run, so the next test's
         // variables are not deleted by this one's cleanup.
-        common::hold_until_cleanup(POSTMARK_TURN.clone().lock_owned().await);
+        POSTMARK_TURN.hold().await;
         let mock = MockPostmark::start().await;
         set_variable(db, "server_token", "test-token-not-real").await;
         set_variable(db, "api_url", &mock.url()).await;
@@ -426,17 +426,17 @@ impl Backend for PostmarkBackend {
     }
 }
 
-/// A blog of its own for one test, removed afterwards with its mail.
-async fn blog(pool: &PgPool) -> Uuid {
+/// A site of its own for one test, removed afterwards with its mail.
+async fn site(pool: &PgPool) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query("INSERT INTO tenant (id, name, machine_name, data) VALUES ($1, $2, $3, '{}')")
         .bind(id)
-        .bind(format!("B315 blog {}", id.simple()))
+        .bind(format!("B315 site {}", id.simple()))
         .bind(format!("b315_{}", id.simple()))
         .execute(pool)
         .await
-        .expect("create a test blog");
-    // The blog's own `Reply-To`.
+        .expect("create a test site");
+    // The site's own `Reply-To`.
     sqlx::query(
         "INSERT INTO site_config (tenant_id, key, value) \
          VALUES ($1, 'site_mail', to_jsonb('owner@b315.example.test'::text))",
@@ -444,7 +444,7 @@ async fn blog(pool: &PgPool) -> Uuid {
     .bind(id)
     .execute(pool)
     .await
-    .expect("set the blog's address");
+    .expect("set the site's address");
     let pool = pool.clone();
     defer_cleanup(move || async move {
         sqlx::query("DELETE FROM site_config WHERE tenant_id = $1")
@@ -507,7 +507,7 @@ async fn row(pool: &PgPool, id: i64) -> (String, i32, Option<String>, Option<Str
 
 async fn contract_suite(db: &PgPool, backend: &dyn Backend) {
     let name = backend.name();
-    let tenant = blog(db).await;
+    let tenant = site(db).await;
     let mail = service(db, backend.transport(), 5);
     let worker = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant));
 
@@ -730,7 +730,7 @@ fn a_chain_falls_over_only_when_the_first_provider_is_certain_it_refused() {
             postmark.transport(),
             smtp.transport(),
         ]));
-        let tenant = blog(&app.db).await;
+        let tenant = site(&app.db).await;
         let mail = service(&app.db, chain, 5);
         let worker = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant));
         smtp.arrange(Outcome::Accepted).await;
@@ -789,7 +789,7 @@ fn a_postmark_transport_failure_is_retried_from_the_top_not_sent_through_smtp() 
             postmark.transport(),
             smtp.transport(),
         ]));
-        let tenant = blog(&app.db).await;
+        let tenant = site(&app.db).await;
         let mail = service(&app.db, chain, 5);
         let worker = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant));
         smtp.arrange(Outcome::Accepted).await;
@@ -847,7 +847,7 @@ fn a_bulk_only_plugin_setting_still_delivers_bulk_mail() {
             &services,
         )
         .expect("the bulk chain has a provider");
-        let tenant = blog(&app.db).await;
+        let tenant = site(&app.db).await;
         let mail = service(&app.db, transport, 5);
         let worker = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant));
         let plain = format!("plain-{}@b315.example.test", Uuid::now_v7().simple());
@@ -876,7 +876,7 @@ fn bulk_mail_routes_to_its_own_chain() {
         let bulk = SmtpBackend::new().await;
         main.arrange(Outcome::Accepted).await;
         bulk.arrange(Outcome::Accepted).await;
-        let tenant = blog(&app.db).await;
+        let tenant = site(&app.db).await;
         let routed: Arc<dyn MailTransport> =
             Arc::new(RoutedMailTransport::new(main.transport(), bulk.transport()));
         let mail = service(&app.db, routed, 5);
@@ -910,7 +910,7 @@ fn a_plugin_first_in_the_chain_falls_over_only_on_a_certain_refusal() {
             plugin_transport(FAULTY, &app.db),
             smtp.transport(),
         ]));
-        let tenant = blog(&app.db).await;
+        let tenant = site(&app.db).await;
         let mail = service(&app.db, chain, 5);
         let worker = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant));
         let queue = |subject: &'static str| {
@@ -1033,7 +1033,7 @@ fn the_bulk_setting_routes_bulk_mail_and_unset_follows_the_main_chain() {
                 &services,
             )
             .expect("a transport");
-            let tenant = blog(&app.db).await;
+            let tenant = site(&app.db).await;
             let mail = service(&app.db, transport, 5);
             let worker = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant));
             postmark.arrange(Outcome::Accepted).await;
@@ -1082,7 +1082,7 @@ fn a_bulk_chain_with_no_provider_holds_bulk_mail_and_does_not_borrow_the_main_ch
             &services,
         )
         .expect("the main chain has a provider");
-        let tenant = blog(&app.db).await;
+        let tenant = site(&app.db).await;
         let mail = service(&app.db, transport, 5);
         let worker = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant));
         let plain = format!("plain-{}@b315.example.test", Uuid::now_v7().simple());
@@ -1122,7 +1122,7 @@ fn an_unreadable_200_from_postmark_is_not_a_certain_refusal() {
             postmark.transport(),
             smtp.transport(),
         ]));
-        let tenant = blog(&app.db).await;
+        let tenant = site(&app.db).await;
         let mail = service(&app.db, chain, 5);
         let worker = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant));
         let to = format!("reader-{}@b315.example.test", Uuid::now_v7().simple());

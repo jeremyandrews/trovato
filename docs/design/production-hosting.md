@@ -21,12 +21,14 @@ serve them; backups whose restore is proved by a drill; alerts that page only
 for what a human must fix; and a public status page that stays up when the
 platform is down. Nobody is woken at night for something that heals itself.
 
-The Trovato hosting network, on `trovato.site`, is a hosted blog network (BG4, `docs/design/hosted-tenancy.md`)
+The Trovato hosting network, on `trovato.site`, is a hosted site network (BG4, `docs/design/hosted-tenancy.md`)
 run from Italy by one operator, with Cloudflare in front (BG9 page cache, BG17
 custom domains). Readers are served from Cloudflare's cache, so the app can
 restart without readers noticing; writes and the admin need the app. Later work
-adds more regions, one install per region, with blogs moved between them by
-export and import, so nothing here assumes one region forever.
+adds more regions, one install per region, with sites moved between them by
+export and import, so nothing here assumes one region forever. The fleet layer
+for many installs and regions (registry, routing, moves, upgrades) is
+[fleet.md](fleet.md).
 
 The owner also holds `trovato.blog` and may add it later as a second base domain; nothing in 1.0 uses it.
 
@@ -109,7 +111,7 @@ What the survey settles, and this design takes:
    heals itself.
 4. **Audit logs in an account production cannot touch.** AWS SRA's log archive.
 5. **The 37signals counterpoint** (owning hardware is cheaper at scale) does
-   not apply at a few hundred blogs run by one person, where the operating
+   not apply at a few hundred sites run by one person, where the operating
    burden, not the bill, is the constraint. It is revisited at the growth size.
 
 ## Decisions
@@ -136,10 +138,11 @@ leaves the EU, and far enough away to survive a regional event.
 regions: the same OpenTofu modules applied again with another `envs/` directory
 (for example `envs/us-east-2-prod`, its copies in `us-west-2`), its own state
 file, its own cluster, database, Redis and buckets, in its own AWS account under
-the same organization so a mistake in one region cannot reach the other. A blog
-lives in exactly one region; Cloudflare (BG17 custom domains) points each blog's
-host names at its region's origin. Moving a blog is export from one install and
-import into another (later work). Nothing in Trovato or the modules names
+the same organization so a mistake in one region cannot reach the other. A site
+lives in exactly one region; Cloudflare (BG17 custom domains) points each site's
+host names at its region's origin. Moving a site is export from one install and
+import into another (later work, designed in [fleet.md](fleet.md):
+a router maps each host to its install, so a move changes no DNS). Nothing in Trovato or the modules names
 `eu-south-1`: the region, the copy region and every size are variables.
 
 ### 2. Compute: EKS with Auto Mode
@@ -803,7 +806,7 @@ AWS's EU regions and Cloudflare.
 ### 12. Status page: Upptime on GitHub Pages
 
 **Upptime** (https://github.com/upptime/upptime): a separate public repository
-whose GitHub Actions check trovato.site, a sample blog, the admin sign-in page
+whose GitHub Actions check trovato.site, a sample site, the admin sign-in page
 and `/health/ready` every 5 minutes, records incidents as GitHub issues, and
 publishes a static status page on GitHub Pages. **$0.** It runs on GitHub's
 infrastructure (Azure and GitHub's Pages CDN), so it stays up when AWS or
@@ -940,7 +943,7 @@ the same in both.
 ### 15. Sites: one platform, a namespace per site (part 2, ruling 3)
 
 The first tenant is the project website, trovato.rs
-(`jeremyandrews/trovato-site`). The blog network is a later site on the same
+(`jeremyandrews/trovato-site`). The hosting network is a later site on the same
 platform. One region install (`modules/install`) holds the shared platform:
 the VPC, cluster, RDS instance, Valkey group, EFS, the load balancer's
 security group, KMS keys, backups and alerts. Each site in the `sites` map
@@ -1133,7 +1136,7 @@ USD, on-demand, 730 hours a month, Milan prices from the AWS price list
 (offer files of 2026-11-01). Rounded; "est." marks a figure from a size not
 in the price list (doubled from the next size down) or a usage guess.
 
-| Item | Launch (a few hundred blogs) | Sleep (part 2, decision 14) | Growth (ten thousand blogs) | Each extra region (launch size) |
+| Item | Launch (a few hundred sites) | Sleep (part 2, decision 14) | Growth (ten thousand sites) | Each extra region (launch size) |
 |---|---|---|---|---|
 | EKS control plane | 73 | 73 | 73 | 73 |
 | Nodes (Auto Mode fee included) | 3 × `t4g.medium`: 94 | 1 × `t4g.medium`: 31 | 4 × `m8g.large`: 343 | 94 |
@@ -1277,7 +1280,7 @@ argument is worth rechecking then.
 - **The AWS accounts, purchases and the first apply**: Jeremy's, with the
   README (part 2).
 - **A second region**: designed for (decision 1), not built.
-- **Moving blogs between regions**: later work.
+- **Moving sites between regions**: later work, designed in [fleet.md](fleet.md).
 - **The Pagefind index in the file store**: a follow-up; launch uses EFS.
 - **Signed URLs**: rejected (decision 5).
 - **An SES API mail transport**: later work; until then the SES SMTP key is

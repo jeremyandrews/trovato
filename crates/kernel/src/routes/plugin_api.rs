@@ -29,7 +29,7 @@
 //!
 //! Plugins may declare the same route shape (BG53): one route is registered
 //! per method and shape, and it chooses the plugin per request, the one the
-//! request's blog runs (see [`build_plugin_routes`]). No route a plugin
+//! request's site runs (see [`build_plugin_routes`]). No route a plugin
 //! declares can make the build panic.
 //!
 //! # Security posture
@@ -258,8 +258,8 @@ const REFUSED_PATH: &str =
 /// `/group/:slug` from another are one route to axum, which panics when asked
 /// to register both. [`served_api_entries`] groups them, this registers one
 /// route per shape, and the route picks the plugin per request
-/// (`SharedRoute::choose`): the one that runs on the request's blog, and
-/// off a blog the first in registry order (plugin weight, then name). Each
+/// (`SharedRoute::choose`): the one that runs on the request's site, and
+/// off a site the first in registry order (plugin weight, then name). Each
 /// plugin is handed the parameters under the names it declared.
 ///
 /// Entries are skipped, with a warning logged once per process, when they are
@@ -412,7 +412,7 @@ fn skipped_route(menu: &MenuDefinition, reason: &str) -> SkippedRoute {
 }
 
 /// Log a skipped route once per process: the live routes are rebuilt for
-/// every blog that owns a gather and on every change, and the reason does
+/// every site that owns a gather and on every change, and the reason does
 /// not change between builds.
 fn warn_skipped_once(skipped: &SkippedRoute) {
     static WARNED: std::sync::LazyLock<parking_lot::Mutex<HashSet<SkippedRoute>>> =
@@ -550,14 +550,14 @@ impl SharedRoute {
     }
 
     /// The plugin that serves this request: the first, in registry order,
-    /// enabled in the current scope (on a blog's own host, the one the blog
+    /// enabled in the current scope (on a site's own host, the one the site
     /// runs). With none, the first enabled network wide, so `serve` answers
     /// with the site's not found page, or the first, which `serve` answers
     /// with a plain 404. A route with one plugin reads nothing.
     ///
-    /// When two run on the request's blog the first serves, and a warning
-    /// naming both, the shape and the blog is logged once per process per
-    /// blog and shape.
+    /// When two run on the request's site the first serves, and a warning
+    /// naming both, the shape and the site is logged once per process per
+    /// site and shape.
     fn choose(&self, state: &AppState) -> &Candidate {
         if self.rest.is_empty() {
             return &self.first;
@@ -569,25 +569,25 @@ impl SharedRoute {
                 .find(|c| state.is_network_enabled(&c.menu.plugin))
                 .unwrap_or(&self.first);
         };
-        if let Some(blog) = crate::tenant_scope::blog_host_tenant()
+        if let Some(site) = crate::tenant_scope::site_host_tenant()
             && let Some(also) = enabled.next()
         {
-            warn_shared_once(blog, &self.shape, &chosen.menu.plugin, &also.menu.plugin);
+            warn_shared_once(site, &self.shape, &chosen.menu.plugin, &also.menu.plugin);
         }
         chosen
     }
 }
 
 /// Whether this is the first time this process meets two plugins of
-/// `shape` both running on `blog`. Every request to such a blog asks, so a
+/// `shape` both running on `site`. Every request to such a site asks, so a
 /// repeat takes only a read lock and allocates nothing.
-fn first_shared_on(blog: uuid::Uuid, shape: &str) -> bool {
+fn first_shared_on(site: uuid::Uuid, shape: &str) -> bool {
     static WARNED: std::sync::LazyLock<parking_lot::RwLock<HashMap<String, HashSet<uuid::Uuid>>>> =
         std::sync::LazyLock::new(Default::default);
     if WARNED
         .read()
         .get(shape)
-        .is_some_and(|blogs| blogs.contains(&blog))
+        .is_some_and(|sites| sites.contains(&site))
     {
         return false;
     }
@@ -595,20 +595,20 @@ fn first_shared_on(blog: uuid::Uuid, shape: &str) -> bool {
         .write()
         .entry(shape.to_string())
         .or_default()
-        .insert(blog)
+        .insert(site)
 }
 
-/// Log, once per process per blog and shape, that two plugins sharing a
-/// route shape both run on one blog.
-fn warn_shared_once(blog: uuid::Uuid, shape: &str, serving: &str, also: &str) {
-    if first_shared_on(blog, shape) {
+/// Log, once per process per site and shape, that two plugins sharing a
+/// route shape both run on one site.
+fn warn_shared_once(site: uuid::Uuid, shape: &str, serving: &str, also: &str) {
+    if first_shared_on(site, shape) {
         tracing::warn!(
-            blog = %blog,
+            site = %site,
             shape = %shape,
             serving = %serving,
             also = %also,
-            "two plugins that declare one route shape both run on this blog; the first by \
-             weight, then name, serves it. Disable one of them on the blog."
+            "two plugins that declare one route shape both run on this site; the first by \
+             weight, then name, serves it. Disable one of them on the site."
         );
     }
 }
@@ -705,7 +705,7 @@ impl KernelProbe {
 /// and its path in axum's (and OpenAPI's) `{name}` syntax, and every other
 /// plugin's entry of the same method and route shape.
 pub struct ServedApi<'a> {
-    /// The menu entry that serves off a blog: the first of [`Self::entries`].
+    /// The menu entry that serves off a site: the first of [`Self::entries`].
     pub menu: &'a MenuDefinition,
     /// `GET`, `POST`, `PUT` or `DELETE`.
     pub method: String,
@@ -809,8 +809,8 @@ pub fn not_routed(entry: &ServedApi<'_>, skipped: &[SkippedRoute]) -> bool {
 /// For each route `plugin` declares that another plugin declares with the
 /// same method and shape, and that the router serves (`skipped` is what it
 /// skipped, [`not_routed`]): (the other plugin, `METHOD /path` as the other
-/// declared it). What a blog's enabling checks before putting `plugin` on a
-/// blog ([`crate::plugin::blog_plugins::enable_for_blog`]).
+/// declared it). What a site's enabling checks before putting `plugin` on a
+/// site ([`crate::plugin::site_plugins::enable_for_site`]).
 pub fn shapes_shared_with(
     menus: &[MenuDefinition],
     plugin: &str,
@@ -1020,7 +1020,7 @@ async fn serve(
     // A disabled plugin serves nothing, the same 404 the gated kernel routes
     // give — a route registered at startup must not outlive its plugin.
     if !state.is_plugin_enabled(&menu.plugin) {
-        // On a blog that does not run it (hosted tenancy part 10), the answer
+        // On a site that does not run it (hosted tenancy part 10), the answer
         // of a path nothing serves, so the route cannot be told from an
         // absent one.
         if state.is_network_enabled(&menu.plugin) {
@@ -1812,10 +1812,15 @@ fn is_multipart_content_type(headers: &HeaderMap) -> bool {
 /// authorization decision is made from them.
 #[derive(Default)]
 struct RawMultipart {
-    /// Every non-file field, last value wins on a repeated name — the same
-    /// rule [`ApiRequest::query`] and [`ApiRequest::params`] already apply to
-    /// the request context.
-    fields: HashMap<String, String>,
+    /// Every non-file field, each name with all of its values in arrival
+    /// order. [`multipart_fields_json`] turns it into the body the plugin
+    /// receives: a name sent once is a JSON string, a name sent more than
+    /// once, or ending in `[]`, is an array.
+    fields: std::collections::BTreeMap<String, Vec<String>>,
+    /// Bytes of names and values held in `fields`, so a body of many repeated
+    /// values is refused at [`MAX_REQUEST_BODY`] before it is grouped and
+    /// encoded.
+    field_bytes: usize,
     /// Every value a field named [`crate::routes::helpers::CSRF_FORM_FIELD`]
     /// carried, in arrival order. More than one is a forged or malformed body,
     /// not a coin flip — resolved the same way the url-encoded body's
@@ -1920,10 +1925,45 @@ async fn read_raw_multipart(
             if name == crate::routes::helpers::CSRF_FORM_FIELD {
                 raw.token_values.push(value.clone());
             }
-            raw.fields.insert(name, value);
+            raw.field_bytes = raw
+                .field_bytes
+                .saturating_add(name.len())
+                .saturating_add(value.len());
+            if raw.field_bytes > MAX_REQUEST_BODY {
+                return Err(error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Request body too large",
+                ));
+            }
+            raw.fields.entry(name).or_default().push(value);
         }
     }
     Ok(raw)
+}
+
+/// Encode the non-file multipart fields as the JSON object a plugin receives.
+///
+/// A name sent once is a string, as it always was; a name sent more than once
+/// is an array of strings in arrival order; a name ending in `[]` (the HTML
+/// convention for a multi value control) is always an array, even for one
+/// value, so a checkbox group does not change type with how many boxes are
+/// ticked. The CSRF field is left out.
+fn multipart_fields_json(
+    fields: std::collections::BTreeMap<String, Vec<String>>,
+) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    for (name, mut values) in fields {
+        if name == crate::routes::helpers::CSRF_FORM_FIELD {
+            continue;
+        }
+        let value = if values.len() == 1 && !name.ends_with("[]") {
+            serde_json::Value::String(values.remove(0))
+        } else {
+            serde_json::Value::Array(values.into_iter().map(serde_json::Value::String).collect())
+        };
+        object.insert(name, value);
+    }
+    serde_json::Value::Object(object)
 }
 
 /// Parse a multipart plugin-served request: check CSRF against whatever
@@ -2000,8 +2040,7 @@ async fn read_multipart_fields(
         }
     }
 
-    let mut fields = raw.fields;
-    fields.remove(crate::routes::helpers::CSRF_FORM_FIELD);
+    let fields = multipart_fields_json(raw.fields);
     let Ok(body) = serde_json::to_string(&fields) else {
         return Err(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2098,7 +2137,16 @@ async fn themed_response(
     // to decide the same thing.
     let shell = if crate::theme::ThemeEngine::is_admin_path(path) {
         crate::routes::helpers::add_site_problems_banner(state, &viewer, &mut context);
-        Some(crate::routes::admin_nav::insert_context(state, &viewer, path, &mut context).await)
+        let shell =
+            crate::routes::admin_nav::insert_context(state, &viewer, path, &mut context).await;
+        // Where this viewer works, and the switcher, as on every kernel
+        // admin page (`render_admin_template`).
+        if let Some(indicator) =
+            crate::routes::stage_ui::admin_indicator(state, &viewer, session, path, &shell).await
+        {
+            context.insert("admin_stage", &indicator);
+        }
+        Some(shell)
     } else {
         None
     };
@@ -2322,6 +2370,92 @@ fn error_response(status: StatusCode, message: &str) -> Response {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_multipart_names_become_arrays_and_single_names_stay_strings() {
+        let fields = [
+            ("tag", vec!["a", "b", "c"]),
+            ("title", vec!["x"]),
+            ("opts[]", vec!["one"]),
+            ("_token", vec!["t"]),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.into_iter().map(String::from).collect()))
+        .collect();
+        let json = multipart_fields_json(fields);
+        assert_eq!(json["tag"], serde_json::json!(["a", "b", "c"]));
+        assert_eq!(json["title"], serde_json::json!("x"));
+        assert_eq!(json["opts[]"], serde_json::json!(["one"]));
+        assert!(json.get("_token").is_none());
+    }
+
+    /// Run a hand built multipart body through the real reader.
+    async fn read_body(parts: &[(&str, Option<&str>, &str)]) -> Result<RawMultipart, Response> {
+        let boundary = "B344";
+        let mut body = String::new();
+        for (name, file, value) in parts {
+            body.push_str(&format!("--{boundary}\r\n"));
+            match file {
+                Some(f) => body.push_str(&format!(
+                    "Content-Disposition: form-data; name=\"{name}\"; filename=\"{f}\"\r\nContent-Type: text/plain\r\n\r\n"
+                )),
+                None => body.push_str(&format!(
+                    "Content-Disposition: form-data; name=\"{name}\"\r\n\r\n"
+                )),
+            }
+            body.push_str(value);
+            body.push_str("\r\n");
+        }
+        body.push_str(&format!("--{boundary}--\r\n"));
+        let request = axum::http::Request::post("/")
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(axum::body::Body::from(body))
+            .expect("request builds");
+        let mut multipart = Multipart::from_request(request, &())
+            .await
+            .expect("multipart parses");
+        read_raw_multipart(&mut multipart, 64 << 20).await
+    }
+
+    #[tokio::test]
+    async fn the_reader_keeps_every_repeated_value_beside_a_file() {
+        let raw = read_body(&[
+            ("tag", None, "a"),
+            ("tag", None, "b"),
+            ("file", Some("f.txt"), "bytes"),
+            ("tag", None, "c"),
+            ("title", None, "x"),
+            ("opts[]", None, "only"),
+        ])
+        .await
+        .map_err(|_| "reader refused")
+        .expect("reads");
+        assert_eq!(raw.files.len(), 1);
+        let json = multipart_fields_json(raw.fields);
+        assert_eq!(json["tag"], serde_json::json!(["a", "b", "c"]));
+        assert_eq!(json["title"], serde_json::json!("x"));
+        assert_eq!(json["opts[]"], serde_json::json!(["only"]));
+    }
+
+    #[tokio::test]
+    async fn the_reader_reports_two_token_values_so_the_gate_refuses_them() {
+        let raw = read_body(&[("_token", None, "one"), ("_token", None, "two")])
+            .await
+            .map_err(|_| "reader refused")
+            .expect("reads");
+        assert_eq!(raw.token_values, vec!["one", "two"]);
+    }
+
+    #[tokio::test]
+    async fn the_reader_refuses_text_fields_past_the_body_limit() {
+        let big = "v".repeat(MAX_REQUEST_BODY / 2 + 1);
+        let refused = read_body(&[("a", None, &big), ("a", None, &big)]).await;
+        let status = refused.err().map(|r| r.status());
+        assert_eq!(status, Some(StatusCode::PAYLOAD_TOO_LARGE));
+    }
 
     #[test]
     fn a_plugin_form_gets_the_kernels_parts_filled_in() {
@@ -2894,16 +3028,16 @@ mod tests {
         assert_eq!(paths(&unfiltered).len(), 2, "both, before the build");
     }
 
-    /// Two plugins of one shape on one blog are warned about once per blog
+    /// Two plugins of one shape on one site are warned about once per site
     /// and shape, whatever the number of requests.
     #[test]
-    fn two_plugins_on_one_blog_are_warned_about_once_per_blog_and_shape() {
+    fn two_plugins_on_one_site_are_warned_about_once_per_site_and_shape() {
         let (one, two) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
         let shape = format!("GET /warn-once-{one}/{{}}");
         assert!(first_shared_on(one, &shape));
         assert!(!first_shared_on(one, &shape));
         assert!(!first_shared_on(one, &shape));
-        assert!(first_shared_on(two, &shape), "another blog");
+        assert!(first_shared_on(two, &shape), "another site");
         assert!(first_shared_on(one, "GET /another/{}"), "another shape");
     }
 

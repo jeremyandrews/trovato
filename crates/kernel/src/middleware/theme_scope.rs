@@ -1,7 +1,7 @@
 //! Choose the theme a request renders with (B108).
 //!
 //! The theme engine renders `/admin` pages with the admin theme and every
-//! other page with the request's blog's theme (`theme::choice`). Which one a render
+//! other page with the request's site's theme (`theme::choice`). Which one a render
 //! is for is set here, once per request, from the request path, so every
 //! template a handler or an outer layer renders (the page, its forms, an
 //! error page) comes from the same theme.
@@ -22,7 +22,7 @@ use axum::response::Response;
 /// that spent a header CSRF token with the next one (`form::csrf`).
 pub async fn scope_theme(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
-    let tenant = request_blog();
+    let tenant = request_site();
     // HTTP/2 carries the host as the request authority, with no `Host` header.
     let host = request
         .headers()
@@ -34,10 +34,21 @@ pub async fn scope_theme(request: Request, next: Next) -> Response {
         .extensions()
         .get::<tower_sessions::Session>()
         .cloned();
+    // The page a stage switch returns to (`routes::stage_ui`): a GET's own
+    // address, its query included, kept in the session's scope.
+    let target = (request.method() == axum::http::Method::GET)
+        .then(|| {
+            request
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+        })
+        .flatten();
     crate::form::csrf::scope_request(
         session.clone(),
         crate::routes::flash::scope_request(
             session,
+            target,
             crate::i18n::scope_request(crate::theme::scope_request_for(
                 &path,
                 tenant,
@@ -48,13 +59,13 @@ pub async fn scope_theme(request: Request, next: Next) -> Response {
     .await
 }
 
-/// The blog whose theme a request renders with: the blog its content is
+/// The site whose theme a request renders with: the site its content is
 /// scoped to (`tenant_scope`, set by `resolve_tenant` in `host` mode only), or
 /// the default tenant. Never the `TenantContext`, which `header` mode fills
 /// from a request header: the edge cache varies on the cookie alone, so a
 /// theme chosen by a header would be cached and served to every visitor of
 /// that path.
-fn request_blog() -> uuid::Uuid {
+fn request_site() -> uuid::Uuid {
     crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID)
 }
 
@@ -70,10 +81,10 @@ mod tests {
 
     use crate::models::tenant::{DEFAULT_TENANT_ID, TenantContext};
 
-    /// A router that answers with the blog the theme scope chose, behind an
-    /// outer layer that marks every request as `blog`'s the way `header`
+    /// A router that answers with the site the theme scope chose, behind an
+    /// outer layer that marks every request as `site`'s the way `header`
     /// mode does.
-    fn app(blog: Uuid) -> Router {
+    fn app(site: Uuid) -> Router {
         Router::new()
             .route(
                 "/",
@@ -87,9 +98,9 @@ mod tests {
             .layer(axum::middleware::from_fn(
                 move |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
                     request.extensions_mut().insert(TenantContext {
-                        id: blog,
-                        name: "Blog".into(),
-                        machine_name: "blog".into(),
+                        id: site,
+                        name: "Site".into(),
+                        machine_name: "site".into(),
                     });
                     next.run(request).await
                 },
@@ -109,19 +120,19 @@ mod tests {
 
     #[tokio::test]
     async fn the_theme_follows_the_content_scope_not_the_tenant_header() {
-        let blog = Uuid::now_v7();
+        let site = Uuid::now_v7();
         // Outside a `host` mode scope (`header` mode, say) the request
         // renders the default tenant's theme whatever its header named.
-        assert_eq!(themed_for(app(blog)).await, DEFAULT_TENANT_ID.to_string());
-        // Inside one it renders the scoped blog's.
+        assert_eq!(themed_for(app(site)).await, DEFAULT_TENANT_ID.to_string());
+        // Inside one it renders the scoped site's.
         let scoped = crate::tenant_scope::scope(
             crate::tenant_scope::Scope {
-                tenant: blog,
+                tenant: site,
                 network_host: false,
             },
             themed_for(app(DEFAULT_TENANT_ID)),
         )
         .await;
-        assert_eq!(scoped, blog.to_string());
+        assert_eq!(scoped, site.to_string());
     }
 }

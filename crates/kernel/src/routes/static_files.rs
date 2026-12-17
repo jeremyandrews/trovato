@@ -1,24 +1,123 @@
-//! Static file serving, and the per blog stylesheet route
+//! Static file serving, and the per site stylesheet route
 //! (`routes::theme_sheet`), mounted with it.
 
 use axum::{
     Router,
     body::Body,
     extract::{Path, State},
-    http::{Response, StatusCode, header},
+    http::{HeaderMap, Response, StatusCode, header},
     routing::get,
 };
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use tokio::fs;
+use tower_http::compression::{CompressionLayer, Predicate, predicate::SizeAbove};
 use tracing::warn;
 
 use crate::state::AppState;
 
+/// Bodies of fewer bytes than this are not gzipped (tower-http compresses a
+/// body of this size or more); gzip would only grow them.
+const MIN_COMPRESS_SIZE: u16 = 32;
+
 /// Create the static files router.
+///
+/// Gzip applies to this route only (not the dynamic pages or the API), and
+/// only to the types in `is_compressible`. The handler makes the `ETag` weak
+/// itself when the response may go out encoded.
 pub fn router() -> Router<AppState> {
+    let compression = CompressionLayer::new()
+        .gzip(true)
+        .no_br()
+        .no_deflate()
+        .no_zstd()
+        .compress_when(SizeAbove::new(MIN_COMPRESS_SIZE).and(Compressible));
     Router::new()
         .route("/static/{*path}", get(serve_static))
+        .layer(compression)
         .merge(super::theme_sheet::router())
+}
+
+/// Whether a `Content-Type` is worth gzipping: text, JavaScript, JSON and SVG.
+/// Pagefind's index files (`application/octet-stream`) and its WASM
+/// (`application/wasm`) are gzip inside already and fall outside this list.
+fn is_compressible(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or("").trim();
+    essence.starts_with("text/")
+        || matches!(
+            essence,
+            "application/javascript" | "application/json" | "image/svg+xml"
+        )
+}
+
+/// tower-http predicate over [`is_compressible`].
+#[derive(Clone, Copy)]
+struct Compressible;
+
+impl Predicate for Compressible {
+    fn should_compress<B>(&self, response: &Response<B>) -> bool
+    where
+        B: axum::body::HttpBody,
+    {
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_compressible)
+    }
+}
+
+/// The strong validator of a file's bytes: a quoted SHA-256 prefix (128 bits).
+fn etag_of(content: &[u8]) -> String {
+    format!("\"{}\"", hex::encode(&Sha256::digest(content)[..16]))
+}
+
+/// Whether the request's `If-None-Match` (every such field, not only the
+/// first) names `etag` (weak comparison, a lone `*` matches anything).
+pub(crate) fn none_match(request: &HeaderMap, etag: &str) -> bool {
+    request
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|field| entity_tags(field).any(|tag| tag == "*" || opaque(tag) == opaque(etag)))
+}
+
+/// An entity tag without its weak marker.
+fn opaque(tag: &str) -> &str {
+    tag.strip_prefix("W/").unwrap_or(tag)
+}
+
+/// The comma separated entries of an `If-None-Match` field. A comma inside a
+/// quoted opaque tag does not separate entries.
+fn entity_tags(field: &str) -> impl Iterator<Item = &str> {
+    let mut rest = field;
+    std::iter::from_fn(move || {
+        while !rest.is_empty() {
+            let mut quoted = false;
+            let end = rest
+                .char_indices()
+                .find(|&(_, c)| {
+                    if c == '"' {
+                        quoted = !quoted;
+                    }
+                    c == ',' && !quoted
+                })
+                .map_or(rest.len(), |(i, _)| i);
+            let tag = rest[..end].trim();
+            rest = rest.get(end + 1..).unwrap_or("");
+            if !tag.is_empty() {
+                return Some(tag);
+            }
+        }
+        None
+    })
+}
+
+/// An HTTP-date (`Sun, 06 Nov 1994 08:49:37 GMT`).
+fn http_date(time: std::time::SystemTime) -> Option<String> {
+    let secs = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, 0)
+        .map(|dt| dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
 }
 
 /// Serve a static file.
@@ -28,25 +127,34 @@ pub fn router() -> Router<AppState> {
 /// every single request — which meant serving a file was the busiest environment
 /// reader in the process, and that a test could only steer it by mutating a
 /// process-global.
-async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -> Response<Body> {
+async fn serve_static(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    request_headers: HeaderMap,
+) -> Response<Body> {
     let path = path.trim_start_matches('/');
 
     let runtime = state.runtime();
     let mut cache_control = "public, max-age=86400"; // 1 day cache
     let found = if let Some(rest) = pagefind_path(path) {
         // In `host` tenancy mode there is no static index (hosted tenancy
-        // part 6): one built before the switch would hold every blog's
+        // part 6): one built before the switch would hold every site's
         // items, so nothing of it is served on any host.
         if crate::cron::static_index_off(runtime.tenant_resolution) {
             return not_found();
         }
-        // The index's content addressed files never change under their names.
+        // The index's content addressed files never change under their names,
+        // so they are immutable for as long as a cache may keep them (one
+        // day, as before: removed content must not outlive that).
         // The fixed-name ones (`pagefind.js`, the UI files, the WASM and
         // `pagefind-entry.json`) are revalidated on every use, so a browser
-        // never pairs a cached runtime with an index from another release.
-        if !trovato_search_index::publish::is_content_addressed(rest) {
-            cache_control = "no-cache";
-        }
+        // never pairs a cached runtime with an index from another release;
+        // the `ETag` below makes that revalidation a 304.
+        cache_control = if trovato_search_index::publish::is_content_addressed(rest) {
+            "public, max-age=86400, immutable"
+        } else {
+            "no-cache"
+        };
         // The Pagefind index is served from wherever it is built, and only
         // from there, so a server never mixes its files with a stale copy.
         resolve_static_file(std::slice::from_ref(&runtime.pagefind_output_dir), rest).await
@@ -65,10 +173,10 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
     } else if let Some((plugin, rest)) = plugin_path(path) {
         // A plugin's own files (a page builder component's stylesheet, for
         // one), from its `static/` directory, while it is enabled.
-        // On a blog that does not run it, as if it were absent.
+        // On a site that does not run it, as if it were absent.
         match state
             .plugin_static_dir(plugin)
-            .filter(|_| crate::plugin::blog_plugins::active_here(plugin))
+            .filter(|_| crate::plugin::site_plugins::active_here(plugin))
         {
             Some(dir) => resolve_static_file(std::slice::from_ref(dir), rest).await,
             None => None,
@@ -76,7 +184,7 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
     } else {
         resolve_static_file(&runtime.static_dirs, path).await
     };
-    let Some((file_path, content)) = found else {
+    let Some((file_path, content, modified)) = found else {
         return not_found();
     };
     // The same index reached by another spelling (`/static/./pagefind/...`,
@@ -92,14 +200,42 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
     // Determine content type
     let content_type = mime_from_path(&file_path);
 
-    // Infallible: Response::builder() with hard-coded valid status and headers cannot fail
-    #[allow(clippy::unwrap_used)]
-    Response::builder()
-        .status(StatusCode::OK)
+    // The tag names the file's bytes. A body that may go out gzipped is not
+    // those bytes, so its tag is weak, and the 200 and the 304 agree on it.
+    let may_encode = is_compressible(content_type)
+        && content.len() >= usize::from(MIN_COMPRESS_SIZE)
+        && request_headers
+            .get_all(header::ACCEPT_ENCODING)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.to_ascii_lowercase().contains("gzip"));
+    let etag = if may_encode {
+        format!("W/{}", etag_of(&content))
+    } else {
+        etag_of(&content)
+    };
+    let last_modified = modified.and_then(http_date);
+
+    let mut builder = Response::builder()
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, cache_control)
-        .body(Body::from(content))
-        .unwrap()
+        .header(header::ETAG, &etag);
+    if let Some(date) = last_modified {
+        builder = builder.header(header::LAST_MODIFIED, date);
+    }
+    // The body depends on `Accept-Encoding` for the types gzip applies to,
+    // the 304 included, so a shared cache keeps the variants apart.
+    if is_compressible(content_type) {
+        builder = builder.header(header::VARY, "Accept-Encoding");
+    }
+    let (status, body) = if none_match(&request_headers, &etag) {
+        (StatusCode::NOT_MODIFIED, Body::empty())
+    } else {
+        (StatusCode::OK, Body::from(content))
+    };
+    // Infallible: Response::builder() with hard-coded valid status and headers cannot fail
+    #[allow(clippy::unwrap_used)]
+    builder.status(status).body(body).unwrap()
 }
 
 /// The part of a `/static/` path inside the Pagefind index, if it is one.
@@ -164,7 +300,13 @@ async fn is_inside(file: &std::path::Path, dir: &std::path::Path) -> bool {
 /// joined, so it holds for every root by construction: no ordering of the
 /// search path can produce an escape that a single directory would have
 /// rejected.
-async fn resolve_static_file(dirs: &[PathBuf], path: &str) -> Option<(PathBuf, Vec<u8>)> {
+///
+/// The modification time comes from the same open file as the bytes, so a file
+/// replaced meanwhile cannot pair old bytes with a new time.
+async fn resolve_static_file(
+    dirs: &[PathBuf],
+    path: &str,
+) -> Option<(PathBuf, Vec<u8>, Option<std::time::SystemTime>)> {
     // Security: prevent path traversal
     if path.contains("..") || path.contains('\0') {
         return None;
@@ -172,8 +314,8 @@ async fn resolve_static_file(dirs: &[PathBuf], path: &str) -> Option<(PathBuf, V
 
     for dir in dirs.iter().rev() {
         let file_path = dir.join(path);
-        match fs::read(&file_path).await {
-            Ok(content) => return Some((file_path, content)),
+        match read_with_mtime(&file_path).await {
+            Ok((content, modified)) => return Some((file_path, content, modified)),
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     warn!(path = %file_path.display(), error = %e, "failed to read static file");
@@ -183,6 +325,18 @@ async fn resolve_static_file(dirs: &[PathBuf], path: &str) -> Option<(PathBuf, V
     }
 
     None
+}
+
+/// A file's bytes and modification time, both from one open handle.
+async fn read_with_mtime(
+    path: &std::path::Path,
+) -> std::io::Result<(Vec<u8>, Option<std::time::SystemTime>)> {
+    use tokio::io::AsyncReadExt;
+    let mut file = fs::File::open(path).await?;
+    let modified = file.metadata().await.ok().and_then(|m| m.modified().ok());
+    let mut content = Vec::new();
+    file.read_to_end(&mut content).await?;
+    Ok((content, modified))
 }
 
 fn not_found() -> Response<Body> {
@@ -368,7 +522,7 @@ mod tests {
         write_asset(&root, "pagefind/pagefind-entry.json", "{}");
         write_asset(&root, "css/site.css", "body{}");
         let index = root.join("pagefind");
-        let (found, _) = resolve_static_file(
+        let (found, _, _) = resolve_static_file(
             std::slice::from_ref(&root),
             "./pagefind/pagefind-entry.json",
         )
@@ -407,7 +561,7 @@ mod tests {
         write_asset(&app, "css/app.css", "APP");
 
         let dirs = vec![kernel.clone(), app.clone()];
-        let (path, content) = resolve_static_file(&dirs, "css/app.css")
+        let (path, content, _) = resolve_static_file(&dirs, "css/app.css")
             .await
             .expect("an asset present only in the overlay must be served");
         assert_eq!(content, b"APP");
@@ -427,7 +581,7 @@ mod tests {
         write_asset(&app, "css/theme.css", "APP");
 
         let dirs = vec![kernel.clone(), app.clone()];
-        let (_, content) = resolve_static_file(&dirs, "css/theme.css")
+        let (_, content, _) = resolve_static_file(&dirs, "css/theme.css")
             .await
             .expect("the asset resolves");
         assert_eq!(content, b"APP", "the later root must win");
@@ -456,7 +610,7 @@ mod tests {
         assert_ne!(short_hash("APP"), short_hash("KERNEL"));
 
         // And the served bytes are the ones that hash was taken over.
-        let (_, content) = resolve_static_file(&dirs, "css/theme.css")
+        let (_, content, _) = resolve_static_file(&dirs, "css/theme.css")
             .await
             .expect("the asset resolves");
         assert_eq!(content, b"APP");
@@ -474,7 +628,7 @@ mod tests {
         write_asset(&only, "js/app.js", "JS");
 
         let dirs = vec![only.clone()];
-        let (_, content) = resolve_static_file(&dirs, "css/theme.css")
+        let (_, content, _) = resolve_static_file(&dirs, "css/theme.css")
             .await
             .expect("the asset resolves");
         assert_eq!(content, b"ONLY");
@@ -544,7 +698,7 @@ mod tests {
         let absent = scratch.path().join("definitely_absent");
 
         let dirs = vec![kernel.clone(), absent];
-        let (_, content) = resolve_static_file(&dirs, "css/theme.css")
+        let (_, content, _) = resolve_static_file(&dirs, "css/theme.css")
             .await
             .expect("a missing overlay must not hide the base asset");
         assert_eq!(content, b"KERNEL");
@@ -593,6 +747,12 @@ mod tests {
     // wiring lives in `config::config_tests` and is asserted from an explicit
     // settings map with nothing global involved. What is left here takes its
     // directories as arguments and needs no environment at all.
+
+    #[test]
+    fn a_quoted_comma_does_not_split_an_entity_tag() {
+        let tags: Vec<_> = entity_tags(" \"a,*,b\" , W/\"c\",").collect();
+        assert_eq!(tags, vec!["\"a,*,b\"", "W/\"c\""]);
+    }
 
     #[test]
     fn plugin_paths_split_into_plugin_and_file() {

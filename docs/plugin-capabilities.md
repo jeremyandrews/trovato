@@ -13,7 +13,7 @@ names. The struct is `PluginCapabilities` (`crates/kernel/src/plugin/info_parser
 [capabilities]
 host_interfaces = ["logging", "query", "item-api"]
 db_tables       = []         # tables beyond the ones the plugin's migrations create
-blog_tables     = []         # own tables whose rows each belong to one blog
+site_tables     = []         # own tables whose rows each belong to one site
 raw_sql         = false
 item_background = false
 ```
@@ -24,7 +24,7 @@ item_background = false
 |---|---|---|
 | `host_interfaces` | `[]` | The host interfaces the plugin's linker exposes. A call to one it did not declare cannot link. The names are in [the list below](#host-interfaces). |
 | `db_tables` | `[]` | Tables the `db` calls and `query` may reach beyond the ones the plugin's own migrations create. The kernel's protected tables (users, roles, tokens, site config, the plugin registry and the rest of the protected floor, `PROTECTED_TABLES` in `plugin/db_policy.rs`) are refused whatever this says. Content tables do not belong here: read content with `query`, write it with `item-api`. |
-| `blog_tables` | `[]` | The plugin's own tables whose rows each belong to one blog. See [`blog_tables`](#blog_tables). Added in 0.107.0 (BG54a). |
+| `site_tables` | `[]` | The plugin's own tables whose rows each belong to one site. See [`site_tables`](#site_tables). Added in 0.107.0 (BG54a). |
 | `raw_sql` | `false` | `db.query-raw` and `db.execute-raw`. See [`raw_sql`](#raw_sql). |
 | `item_background` | `false` | `item-api` and content reads through `query` from cron and the queue worker, where there is no user, with kernel authority. Without it those calls are refused (-61). |
 | `ai_background` | `false` | `ai-request` from cron and the queue worker, charged to the plugin's own budget. |
@@ -69,35 +69,35 @@ kernel calls `tap_timer` when one is due. Its table, `scheduled_timer`, is on
 the protected floor: no `raw_sql` plugin reads or writes another owner's
 timers. See [plugin-timers.md](plugin-timers.md).
 
-## `blog_tables`
+## `site_tables`
 
-On a hosted network one install serves many blogs. A table listed here holds
-rows that each belong to one blog, and the kernel keeps them apart:
+On a hosted network one install serves many sites. A table listed here holds
+rows that each belong to one site, and the kernel keeps them apart:
 
 - After the plugin's migrations run, on every start, the kernel gives each
   listed table a `tenant_id` column (the network tenant by default, so every
   existing row and every row of a single site is the network's, as before),
   an index on it, and every unique key and unique index rebuilt to lead with
   it. The primary key is left as it is.
-- On a blog's own host, a structured `db` call (`select`, `insert`,
+- On a site's own host, a structured `db` call (`select`, `insert`,
   `insert-many`, `update`, `delete`, `upsert`, `batch`) over the table reads
-  only that blog's rows and stores that blog: an insert's `tenant_id` is the
-  blog's whatever the plugin sent, an update or delete reaches the blog's rows
+  only that site's rows and stores that site: an insert's `tenant_id` is the
+  site's whatever the plugin sent, an update or delete reaches the site's rows
   only and may not set `tenant_id` (-14), and an upsert's conflict is the
-  blog's row of the key. Off a blog's host nothing changes.
-- On a blog's own host, raw SQL naming the table is refused (-16) until raw
+  site's row of the key. Off a site's host nothing changes.
+- On a site's own host, raw SQL naming the table is refused (-16) until raw
   SQL is scoped too (BG54b). The exception is the four tables whose triggers
-  store each row's item's blog (`book_page`, `item_translation`,
+  store each row's item's site (`book_page`, `item_translation`,
   `editing_lock`, `doc_ingest_status`): their plugins' raw SQL reads and
-  writes them by item on a blog's host as it did before they were declared.
-- On a blog's own host, a structured write to one of those four tables that
-  names an item the blog does not hold is refused (-60): the trigger would
-  store that item's blog.
+  writes them by item on a site's host as it did before they were declared.
+- On a site's own host, a structured write to one of those four tables that
+  names an item the site does not hold is refused (-60): the trigger would
+  store that item's site.
 
 Each listed table must also be in `db_tables` and be created by the plugin's
 own migrations, in lowercase; a kernel table cannot be listed. A table in `db_tables`
-needs the `db` host interface unless it is also in `blog_tables`: a plugin
-whose tables only the kernel reads and writes declares them per blog without
+needs the `db` host interface unless it is also in `site_tables`: a plugin
+whose tables only the kernel reads and writes declares them per site without
 `db`, as `trovato_content_translation` does. A unique key widens to
 `(tenant_id, ...)`, so the plugin's own raw `ON CONFLICT (...)` over such a
 key must name `tenant_id` too; a structured upsert finds the widened key by
@@ -107,18 +107,18 @@ with `tenant_id`, and the previous release of the plugin, which names the
 old key, cannot run against the widened table: list such a table in a
 release that is not served beside the one before it.
 
-The kernel's own per blog tables (items, comments, categories, aliases,
+The kernel's own per site tables (items, comments, categories, aliases,
 menus, tiles, files, redirects, group types and the rest) are scoped the
-same way on a blog's host without being listed, where a group type or a
-gather whose `tenant_id` is `NULL` is the network's: read by every blog,
+same way on a site's host without being listed, where a group type or a
+gather whose `tenant_id` is `NULL` is the network's: read by every site,
 written by none.
 
-An operator whose plugin ran on one blog before it listed a table moves the
-network's rows onto that blog with
-`trovato plugin blog-tables <plugin> --assign <blog>` (`--dry-run` counts
+An operator whose plugin ran on one site before it listed a table moves the
+network's rows onto that site with
+`trovato plugin site-tables <plugin> --assign <site>` (`--dry-run` counts
 and writes nothing), allowed when the plugin is `operator_assigned` to that
-blog alone. The design is "Plugin storage per blog" in
-[hosted-tenancy.md](design/hosted-tenancy.md#plugin-storage-per-blog).
+site alone. The design is "Plugin storage per site" in
+[hosted-tenancy.md](design/hosted-tenancy.md#plugin-storage-per-site).
 
 ## `raw_sql`
 
@@ -134,6 +134,16 @@ name a protected table or call a function that changes session state or reads
 the server's files, and a statement that does not parse is refused. What it does
 not check is which rows the statement reads: unpublished items, other stages,
 fields a visitor may not see. That is the risk an administrator takes on.
+
+**A listing that shows items must pass their ids through `visible-items`.** A
+plugin that finds items with `query-raw` (it needs a join on its own table or a
+filter on a JSON field) has applied no access rule to them. Before it renders a
+title, a link or a count, it hands the ids to `host::visible_items(&ids, "view")`
+(`item-api` `visible-items`), which returns, in the order given, the ids the
+current viewer may open by the same rule the item page applies; ids that name no
+item are dropped, and at most 1,000 go in one call (more is `ERR_ITEM_VISIBLE_IDS_TOO_MANY`,
+-68). Declare `item-api` in `host_interfaces`. Used on a page, it is one batched
+read, not one per id. Over an administrator it returns every id that exists.
 
 What still needs it, because Gather will not compile it: recursive CTEs, window
 functions, extension operators, and locking reads such as

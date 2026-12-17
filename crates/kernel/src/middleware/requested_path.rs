@@ -18,3 +18,10 @@
 /// render context as `requested_path`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestedPath(pub String);
+
+/// The request path and query as received, before the front page wrapper
+/// replaced the URI with its configured target. Read by the `SITE_URL_ALIASES`
+/// redirect so an old-domain `/?x=1` goes to `/?x=1`, not to the front page's
+/// own path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestedPathAndQuery(pub String);

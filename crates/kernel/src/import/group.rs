@@ -63,7 +63,9 @@ fn type_keys() -> BTreeSet<String> {
 
 /// Import one `grouptype` record: create the type or change it to what the
 /// record says. Its item type must exist already (a `trovato config import`
-/// of the site's content types, or the admin screen, creates it).
+/// of the site's content types, or the admin screen, creates it): imported
+/// into a site, one of the site's own content types or one of the
+/// network's; with no site, one of the network's.
 pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> Result<Outcome> {
     let owner = owner_of(run);
     let allowed = type_keys();
@@ -77,7 +79,7 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
         serde_json::from_value(serde_json::Value::Object(r.0)).context("not a group type")?;
     let name = wanted.machine_name.clone();
 
-    // A type is the network's or one blog's, and a name belongs to one owner.
+    // A type is the network's or one site's, and a name belongs to one owner.
     let clash: Option<Option<Uuid>> = sqlx::query_scalar(
         "SELECT tenant_id FROM group_type WHERE machine_name = $1 \
          AND tenant_id IS DISTINCT FROM $2 LIMIT 1",
@@ -93,11 +95,11 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
             if holder.is_none() {
                 "a network"
             } else {
-                "a blog's"
+                "a site's"
             }
         );
     }
-    // A blog's type is checked against what the blog sees; a network type
+    // A site's type is checked against what the site sees; a network type
     // against every type.
     let others: Vec<String> = sqlx::query_scalar(
         "SELECT machine_name FROM group_type WHERE machine_name <> $1 \
@@ -111,13 +113,18 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
     wanted
         .validate(&others.iter().cloned().collect())
         .map_err(|e| anyhow::anyhow!("group type '{name}': {e}"))?;
-    if sqlx::query_scalar::<_, i32>("SELECT 1 FROM item_type WHERE type = $1")
-        .bind(&name)
-        .fetch_optional(&mut *run.tx)
-        .await
-        .context("failed to look up the item type")?
-        .is_none()
-    {
+    // Into a site, its own content types (`site_item_type`) first, then the
+    // network's, which every site sees; with no site, the network's alone.
+    let has_item_type: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM site_item_type WHERE tenant_id = $2 AND type = $1) \
+         OR EXISTS(SELECT 1 FROM item_type WHERE type = $1)",
+    )
+    .bind(&name)
+    .bind(owner)
+    .fetch_one(&mut *run.tx)
+    .await
+    .context("failed to look up the item type")?;
+    if !has_item_type {
         anyhow::bail!(
             "group type '{name}' needs an item type of the same name, which the site does not \
              have; import the site's content types first"
@@ -278,7 +285,7 @@ pub(crate) async fn import_group_type(run: &mut Run<'_>, r: GroupTypeRecord) -> 
     })
 }
 
-/// The blog a run is scoped to, `None` for the network's own site: the owner of
+/// The site a run is scoped to, `None` for the network's own site: the owner of
 /// the group types it writes.
 fn owner_of(run: &Run<'_>) -> Option<Uuid> {
     (run.tenant != crate::models::tenant::DEFAULT_TENANT_ID).then_some(run.tenant)

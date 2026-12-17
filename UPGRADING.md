@@ -7,203 +7,23 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
-## A blog's own name, slogan, front page and plugin settings (hosted installs)
+## Page builder ids carry the `pb-` prefix
 
-**Who this affects:** installs in `host` tenancy mode only. A single site and
-`header` mode are unchanged.
+**Who this affects:** a site with page builder pages whose components write an
+`id` (the standard Accordion does) that something outside the page's own HTML
+refers to: an external link or bookmark with a `#fragment`, a theme stylesheet
+or script that selects such an id, a test that looks for one. To find out
+whether this concerns you, search your themes and plugin templates for the ids
+your components write.
 
-**What changed:** a blog's `/` serves the blog's own `site_front_page`, and
-with none the blog's own promoted items. It no longer tries the network's
-`site_front_page` first, so a blog that showed the network's front page
-(an alias that also exists on the blog) shows its own listing after the
-upgrade. `trovato config import --blog` now stores a blog's `site_name`,
-`site_slogan`, `site_front_page` and the variables of the plugins it runs,
-which it skipped before; mail sent from a blog carries the blog's name.
-
-**Check before upgrading:** for each blog, ask a server on the current
-release for the blog's `/`, sending the blog's host name, and compare it
-with the network's:
-
-```sh
-curl -s -H 'Host: myblog.example.com' http://127.0.0.1:3000/ | grep -o '<title>[^<]*'
-curl -s -H 'Host: trovato.site' http://127.0.0.1:3000/ | grep -o '<title>[^<]*'
-```
-
-(the server's own address and port; through the proxy,
-`curl -s https://myblog.example.com/` does the same). If a blog shows the
-network's front page and should keep it, give the blog its own
-`site_front_page` with `trovato config import <dir> --blog <machine_name>`
-after upgrading.
-
-## Each blog's own anonymous and authenticated roles (hosted installs)
-
-**Who this affects:** installs in `host` tenancy mode only. A single site and
-`header` mode are unchanged.
-
-**What changed:** on a blog's own host, what a visitor holds for being
-anonymous and what an account holds for being signed in now come from the
-blog's own `anonymous user` and `authenticated user` roles, not the network's.
-The network's two roles still grant their network only permissions (`use ai`,
-for example) on every blog, and roles assigned to an account network wide
-still apply on every blog.
-
-**Existing blogs keep today's grants.** The upgrade's migration
-(`20261231002100_blog_implicit_roles`) gives every existing blog both roles,
-each holding what the network's role of that name grants today that a blog
-role may hold, and adds a trigger that does the same for every blog inserted
-from then on, including one the previous release creates while both run
-during a rolling upgrade. Unless a blog already has a role of its own named
-`anonymous user` or `authenticated user`, nothing a visitor or an account may
-do on any blog changes at the upgrade.
-
-**A blog role already named `anonymous user` or `authenticated user`** is
-kept, with what it held, and gains the network's grants. From the upgrade on
-it is held by everyone on the blog's host (every visitor who is not signed
-in, or every signed in account), no longer by the members assigned it, so
-whatever it held beyond the network's grants reaches everyone there. **To find
-out before upgrading** whether any blog has such a role, and what it holds:
-
-```sql
-SELECT t.machine_name, r.local_name, rp.permission,
-       (SELECT COUNT(*) FROM user_tenant_role utr WHERE utr.role_id = r.id) AS members
-FROM roles r
-JOIN tenant t ON t.id = r.tenant_id
-LEFT JOIN role_permissions rp ON rp.role_id = r.id
-WHERE r.local_name IN ('anonymous user', 'authenticated user')
-ORDER BY t.machine_name, r.local_name, rp.permission;
-```
-
-To keep its grants for its members alone, give them to a role of another
-name before upgrading (`trovato blog role add <blog> <role> --permission ...`),
-and assign that role to the members (`trovato blog member add`). The old
-role's grants still reach everyone on the blog's host after the upgrade, and
-no command in this release removes a blog role or takes a grant from one: if
-the old role holds something not everyone there may have, hold the upgrade
-until a release that can take it away. The upgrade also stops with
-an error if a network role is named `anonymous user@<blog id>` or
-`authenticated user@<blog id>` (the storage names the blog roles need):
-
-```sql
-SELECT name FROM roles WHERE tenant_id IS NULL AND name ~ '^(anonymous|authenticated) user@';
-```
-
-Rename such a role before upgrading.
-
-To close a blog to outsiders afterwards, take
-`access content` (and whatever else) from its two roles; the blog role
-command that removes a grant (`services::blog_roles::remove_permissions`
-underneath) follows in a later release, and no admin screen edits a blog
-role's grants yet. A grant given later to the
-network's `anonymous user` or `authenticated user` no longer reaches existing
-blogs: give it to each blog's role as well.
-
-**Plugins on the network host.** A plugin whose policy is `blog_choice` or
-`operator_assigned` no longer runs on the network host unless it is enabled
-for the network's own blog. **To find out before upgrading** which plugins
-that is:
-
-```sql
-SELECT plugin, policy FROM plugin_blog_policy
-WHERE policy IN ('blog_choice', 'operator_assigned') ORDER BY plugin;
-```
-
-and, for each one the network host should keep running:
-
-```sh
-trovato blog plugin enable default <plugin>
-```
-
-`required` (the default) and `network_only` plugins run on the network host as
-before.
-
-## MCP is served by the site; `trovato-mcp` is gone
-
-**Who this affects:** every site that ran `trovato-mcp` (an MCP client started
-it with `kubectl exec -i`, or an installed copy of the binary), and every image
-or script that names `/app/trovato-mcp`.
-
-**What changed:** the kernel serves MCP over Streamable HTTP at `/mcp`. The
-`trovato-mcp` binary, the `crates/mcp-server` crate and `/app/trovato-mcp` in
-the release image are removed. A client no longer needs a shell in the pod or
-a database or Redis credential: it needs the site's URL and an API token.
-
-**What to do:** in each MCP client, replace the command that started
-`trovato-mcp` with the HTTP endpoint, for Claude Code:
-
-```sh
-claude mcp add --transport http mysite https://<site>/mcp \
-  --header "Authorization: Bearer <token>"
-```
-
-Use the token you already made at `/user/tokens` (the same token works). Other
-clients, and STDIO only clients through a bridge, are in `docs/mcp.md`. Remove
-the token Secret mounted into the pod for `--token-file`, and any `pods/exec`
-role that existed only to launch the server. Behind a proxy, make sure
-`/mcp` is forwarded with its `Authorization` header and that responses are not
-buffered (the endpoint streams server sent events).
-
-**Also new:** the site setting `mcp_enabled` (on when unset) turns `/mcp` off;
-a request carrying an `Origin` that is not the site's host is refused.
-
-**To find out before upgrading** whether you are affected: search your MCP
-client configurations and deployment files for `trovato-mcp`.
-
-## Item tools and forms on the invoker
-
-**Who this affects:** sites that call `item_create` through the tool API, MCP or
-the Assistant, and scripts that call the JSON item delete route.
-
-- `item_create` is listed for anyone with `access content`; the handler then
-  needs `create content` or `create {type} content`, as the forms always did.
-  A caller without either is refused before the write policy is asked, so no
-  proposal is stored for it.
-- The JSON delete of an item the caller may not delete still answers 403 (401
-  when signed out); an item that does not exist answers 404.
-- JSON error text for item writes now comes from the tool's typed errors.
-
-Nothing to do before upgrading.
-
-## Page builder access
-
-**Who this affects:** every site. Fresh installations enable the
-`trovato_page_builder` plugin and get a Landing page content type. An existing
-site keeps the plugin state it recorded; a site that never recorded one gets
-the new default and so the plugin enabled.
-
-**What changed:** changing a layout now takes the `use page builder`
-permission on the item form, on the component list the editor loads
-(`GET /api/v1/page-builder/components`) and on every item write, whether or
-not the plugin is enabled. Without it, an editor sees the layout read only and
-can still change the title and other fields: the stored layout is kept. A
-tool write that changes the layout is refused with an error on the field.
-
-**The grant:** the upgrade grants `use page builder` once to every role that
-holds `create content`, `edit own content`, `edit any content`, a
-`create <type> content` permission, or an `edit own <type>` or
-`edit any <type>` permission, so no such role loses a layout it could edit.
-Administrators hold every permission already. A role whose edit access comes
-only from a plugin rule (a blog author's right to edit their own post, for
-example) is not granted it: select **use page builder** for that role on the
-People permissions screen and save.
-
-**To find out before upgrading** which roles the grant leaves out, list them;
-any role here whose members edit layouts through a plugin rule needs the
-permission granted by hand:
-
-```sql
-SELECT name FROM roles r WHERE NOT EXISTS (
-  SELECT 1 FROM role_permissions p WHERE p.role_id = r.id AND (
-    p.permission IN ('create content', 'edit own content', 'edit any content')
-    OR p.permission LIKE 'create % content'
-    OR p.permission LIKE 'edit % content'
-    OR p.permission LIKE 'edit own %'
-    OR p.permission LIKE 'edit any %'));
-```
-
-**To keep the old behaviour:** run `trovato plugin disable trovato_page_builder`
-to keep the plugin off (no Landing page type, no "Page layout" field choice),
-and grant `use page builder` to `authenticated user` to give every signed in
-editor the layout editor as before.
+**What changed:** the page builder's sanitizer used to drop every `id`, and now
+keeps them with the prefix `pb-` added: `id="pricing"` is rendered
+`id="pb-pricing"`. The values of `aria-controls`, `aria-labelledby` and
+`aria-describedby`, and an in page `href="#pricing"`, get the prefix too, so a
+reference still points at its target. A link into one of these anchors from
+outside the page must name the prefixed id (`/about#pb-pricing`); before this change the id was dropped from the page, so no such link could have landed anywhere, and a link written in the expectation of the plain id needs the prefix. Nothing is
+stored differently: the page JSON is unchanged, and the prefix is added when
+the page is drawn.
 
 ## Upgrading with no downtime, and rolling back
 
@@ -294,44 +114,413 @@ accepts migrations it does not know unless one is marked incompatible.
 When the newer release is fixed, upgrade again. Its migrations are already
 applied, so `trovato migrate` finds nothing to do.
 
-## Unreleased
+## v0.107.0 — 2026-12-16
 
-### Every account belongs to one blog (hosted installs)
+### Three migrations end rollback by image
+
+**Who is affected:** every install. Read this before any other note here.
+
+Three migrations in this release cannot be undone by going back to the
+0.106.0 image. Plan the upgrade as one way:
+
+- `20261231003100_incompatible_site_replaces_blog` renames tables,
+  permissions and policy values, and is marked incompatible, so a 0.106.0
+  binary refuses to start on the upgraded database. Stop every server
+  before you migrate. See the note below on
+  the renamed commands, paths, permissions and tables.
+- `20261231000100_incompatible_groups_per_tenant` changes the key the
+  previous release's group type save names. A 0.106.0 binary refuses to
+  start on it. See "Groups are per site: planned downtime" below.
+- `20261231002300_user_tenant` moves accounts to the site they belong to and
+  makes names and addresses unique per site. A 0.106.0 binary still starts,
+  but its account lookups have no site condition, so it can pick the wrong
+  account or have a write refused. Do not roll back to it. See "Every
+  account belongs to one site" below.
+
+Rolling back past any of them means restoring the database from a backup
+taken before the upgrade. Take one. Every other migration in this release
+keeps the previous release working, by the rule above, so on its own it does
+not stop a rollback by image.
+
+### Search by meaning needs the `trovato_semantic` plugin
+
+**Who is affected:** a site that uses semantic Gather filters or stores
+embeddings. **Check before you upgrade:** whether a Gather filters by
+similarity, or `item_embeddings` holds rows.
+
+**What changed.** The embedding and vector code moved out of the kernel into
+the optional `trovato_semantic` plugin, which is off by default. With it off,
+a semantic Gather shows an administrator an error naming the plugin and shows
+everyone else no rows, and a save queues no embedding. Stored embeddings are
+kept and are not dropped. The per type "embed when saved" setting and the
+`/admin/embed/status` and `/admin/embed/backfill` endpoints are gone; the
+plugin's screen under Search settings replaces them.
+
+**What to do.** Turn the plugin on with the upgrade, from `/admin/plugins`
+once a server of this release is running, or before that with
+`trovato plugin install trovato_semantic`, which records it as installed and
+enabled whether or not a server has seen it yet (servers apply it on
+restart). `trovato plugin enable` refuses a plugin that is not installed, and
+this one is new, so it is not. It copies the embed status once into its own `item_embed_state` table, and
+every item now embeds from its queue.
+
+### `filtered_html` keeps code highlighting markup
+
+**Who is affected:** every site whose `filtered_html` format is still the
+original seed.
+
+**What changed.** The migration
+`20261231000600_filtered_html_highlighting_classes` lets that format keep
+`span` and `div`, and the highlighting classes `language-*` and `hljs` on
+code blocks and `hljs-*` on spans. Every other class, `style` and every
+script vector are still removed. A site that edited its `filtered_html`
+keeps its own lists and nothing changes for it.
+
+**What to do.** Nothing. To get the same highlighting on an edited format,
+add `code: class="language-* hljs"`, `pre: class="language-*"` and
+`span: class="hljs-*"` to Allowed attributes, and `<span>` to Allowed HTML
+tags, on the formats admin page.
+
+### Deleted accounts are recorded for restored backups
+
+**Who is affected:** every install that restores backups.
+
+**What changed.** The migration `20261231001800_erased_account` adds the
+erasure ledger: the bare id of each deleted account and the time, and
+nothing else. It is pruned after `ERASURE_LEDGER_RETENTION_DAYS`, 400 by
+default.
+
+**What to do.** Keep `ERASURE_LEDGER_RETENTION_DAYS` longer than the age of
+your oldest backup. The ledger lives in the database, so a restored backup
+brings back its own copy, which lacks every account deleted since. Before
+restoring over a live database, save its `erased_account` table with your
+database's dump tool and load it back after the restore. Keep a separate,
+frequent dump of that table too, for a restore after the live database is
+lost. Then run `trovato user replay-erasures`. See
+[docs/deployment/data-retention.md](docs/deployment/data-retention.md).
+
+### Timers set before the upgrade stay network timers (hosted installs)
+
+**Who is affected:** installs in `host` tenancy mode whose plugins set
+timers from a site's host, such as `trovato_scheduled_publishing`. A single
+site and `header` mode are unchanged.
+
+**What changed.** The migration `20261231002400_background_fairness` adds
+`scheduled_timer.tenant_id`, the site that set a timer. It does not fill it
+in, so every timer stored before the upgrade belongs to the network. A plugin
+on a site now reads, replaces and cancels only its own site's timers. It
+cannot see or cancel a timer it set before the upgrade, and setting one of
+the same name is refused, because timer names stay unique per plugin until a
+later release. The old timer still fires, on the network's scope.
+`trovato_scheduled_publishing` logs that it could not set the timer, and its
+cron sweep applies the date instead, at the next cron run rather than to the
+second.
+
+**What to do.** Nothing is lost. To let a site's plugin set its own timers
+again, cancel the old ones on `/admin/reports/timers` once their work is no
+longer needed, or let them fire and finish.
+
+### The comment template aliases are not removed yet
+
+**Who is affected:** a site whose theme draws its own comment form in
+`elements/comments.html`.
+
+The v0.106.0 note below said `csrf_token` in the comment thread context and
+the `_csrf` field on the comment submit route are removed in 0.107.0. They
+are still there in 0.107.0 and behave as that note says. They will go in a
+later release, so move to `{{ comment_form | safe }}`, or post the
+pipeline's `_token` and `_form_build_id`, as that note says.
+
+<!-- guard: the old names, for upgrading -->
+### Site replaces blog: commands, paths, permissions, tables and a manifest key
+
+**Who this affects:** every install that runs `trovato blog`, passes
+`--blog`, links to `/admin/network/blogs`, grants a permission naming a
+blog, sets `MAIL_BLOG_*` or `QUEUE_BLOG_CONCURRENCY_CAP`, or runs a plugin
+whose manifest declares `blog_tables`. The blog content type, its listing
+and `/blog` are unchanged.
+
+**What changed:** a hosted site is a site everywhere, and nothing accepts
+the old names:
+
+- `trovato blog ...` is `trovato site ...` (`create`, `member`, `role`,
+  `domain`, `disable`, `enable`, `plugin`); `trovato blog` is an unknown
+  command. Every `--blog <machine_name>` option is `--site`, and
+  `trovato plugin blog-tables` is `trovato plugin site-tables`.
+- `/admin/network/blogs` and everything under it is `/admin/network/sites`;
+  the old paths answer `404`.
+- The permissions `administer blog gathers`, `administer blog item types`,
+  `administer blog members`, `administer blog plugins`, `administer blog
+  text formats` and `view own blog mail` are `administer site ...` and
+  `view own site mail`; the upgrade renames every grant (a role that held
+  both names keeps one), and `trovato site role add` refuses an old name,
+  naming the new one.
+- The tables `blog_item_type`, `blog_text_format` and `plugin_blog_policy`
+  are `site_item_type`, `site_text_format` and `plugin_site_policy`, with
+  their indexes, constraints, triggers and functions; the plugin policy
+  `blog_choice` is `site_choice`, and a plugin turned on by a site is
+  recorded as set by `site`. The plugins `trovato_book`,
+  `trovato_content_translation`, `trovato_doc_ingest` and
+  `trovato_content_locking` each add a migration that re-creates their
+  tenant trigger function with its variable renamed; it behaves as before.
+- `MAIL_BLOG_DAILY_LIMIT`, `MAIL_BLOG_HOURLY_LIMIT`,
+  `MAIL_BLOG_TRANSACTIONAL_HOURLY_LIMIT` and `QUEUE_BLOG_CONCURRENCY_CAP`
+  are `MAIL_SITE_...` and `QUEUE_SITE_CONCURRENCY_CAP`. An old variable is
+  ignored, so the default applies until it is renamed.
+- A plugin manifest's `[capabilities] blog_tables` is `site_tables`; a
+  manifest still naming `blog_tables` is refused at load with the new name.
+
+**The upgrade needs downtime.** The migration
+(`20261231003100_incompatible_site_replaces_blog`) is marked incompatible,
+so the previous release refuses to start against the upgraded database. Stop every server, run `trovato migrate` with the new
+binary, then start the new release.
+
+**Check before upgrading:**
+
+```sh
+grep -rnE 'trovato blog|--blog|blog-tables|/admin/network/blogs|MAIL_BLOG_|QUEUE_BLOG_' <your scripts, units, env files>
+grep -rn 'blog_tables' <your plugins>/*.info.toml
+```
+
+and change each hit to its new name, together with the upgrade.
+<!-- /guard -->
+
+### A site's own name, slogan, front page and plugin settings (hosted installs)
+
+**Who this affects:** installs in `host` tenancy mode only. A single site and
+`header` mode are unchanged.
+
+**What changed:** a site's `/` serves the site's own `site_front_page`, and
+with none the site's own promoted items. It no longer tries the network's
+`site_front_page` first, so a site that showed the network's front page
+(an alias that also exists on the site) shows its own listing after the
+upgrade. `trovato config import --site` now stores a site's `site_name`,
+`site_slogan`, `site_front_page` and the variables of the plugins it runs,
+which it skipped before; mail sent from a site carries the site's name.
+
+**Check before upgrading:** for each site, ask a server on the current
+release for the site's `/`, sending the site's host name, and compare it
+with the network's:
+
+```sh
+curl -s -H 'Host: mysite.example.com' http://127.0.0.1:3000/ | grep -o '<title>[^<]*'
+curl -s -H 'Host: trovato.site' http://127.0.0.1:3000/ | grep -o '<title>[^<]*'
+```
+
+(the server's own address and port; through the proxy,
+`curl -s https://mysite.example.com/` does the same). If a site shows the
+network's front page and should keep it, give the site its own
+`site_front_page` with `trovato config import <dir> --site <machine_name>`
+after upgrading.
+
+### Each site's own anonymous and authenticated roles (hosted installs)
+
+**Who this affects:** installs in `host` tenancy mode only. A single site and
+`header` mode are unchanged.
+
+**What changed:** on a site's own host, what a visitor holds for being
+anonymous and what an account holds for being signed in now come from the
+site's own `anonymous user` and `authenticated user` roles, not the network's.
+The network's two roles still grant their network only permissions (`use ai`,
+for example) on every site, and roles assigned to an account network wide
+still apply on every site.
+
+**Existing sites keep today's grants.** The upgrade's migration
+(`20261231002100_blog_implicit_roles`) gives every existing site both roles,
+each holding what the network's role of that name grants today that a site
+role may hold, and adds a trigger that does the same for every site inserted
+from then on, including one the previous release creates while both run
+during a rolling upgrade. Unless a site already has a role of its own named
+`anonymous user` or `authenticated user`, nothing a visitor or an account may
+do on any site changes at the upgrade.
+
+**A site role already named `anonymous user` or `authenticated user`** is
+kept, with what it held, and gains the network's grants. From the upgrade on
+it is held by everyone on the site's host (every visitor who is not signed
+in, or every signed in account), no longer by the members assigned it, so
+whatever it held beyond the network's grants reaches everyone there. **To find
+out before upgrading** whether any site has such a role, and what it holds:
+
+```sql
+SELECT t.machine_name, r.local_name, rp.permission,
+       (SELECT COUNT(*) FROM user_tenant_role utr WHERE utr.role_id = r.id) AS members
+FROM roles r
+JOIN tenant t ON t.id = r.tenant_id
+LEFT JOIN role_permissions rp ON rp.role_id = r.id
+WHERE r.local_name IN ('anonymous user', 'authenticated user')
+ORDER BY t.machine_name, r.local_name, rp.permission;
+```
+
+To keep its grants for its members alone, give them to a role of another
+name before upgrading (`trovato site role add <site> <role> --permission ...`),
+and assign that role to the members (`trovato site member add`). The old
+role's grants still reach everyone on the site's host after the upgrade, and
+no command in this release removes a site role or takes a grant from one: if
+the old role holds something not everyone there may have, hold the upgrade
+until a release that can take it away. The upgrade also stops with
+an error if a network role is named `anonymous user@<site id>` or
+`authenticated user@<site id>` (the storage names the site roles need):
+
+```sql
+SELECT name FROM roles WHERE tenant_id IS NULL AND name ~ '^(anonymous|authenticated) user@';
+```
+
+Rename such a role before upgrading.
+
+To close a site to outsiders afterwards, take
+`access content` (and whatever else) from its two roles; the site role
+command that removes a grant (`services::site_roles::remove_permissions`
+underneath) follows in a later release, and no admin screen edits a site
+role's grants yet. A grant given later to the
+network's `anonymous user` or `authenticated user` no longer reaches existing
+sites: give it to each site's role as well.
+
+**Plugins on the main site.** A plugin whose policy is `site_choice` or
+`operator_assigned` no longer runs on the main site unless it is enabled
+for it. **To find out which plugins that is**, run this after `trovato
+migrate` and before you start the new release (the upgrade stops the
+previous one anyway; see the first section). The table and the command
+have these names only once the migration has run:
+
+```sql
+SELECT plugin, policy FROM plugin_site_policy
+WHERE policy IN ('site_choice', 'operator_assigned') ORDER BY plugin;
+```
+
+and, for each one the main site should keep running:
+
+```sh
+trovato site plugin enable default <plugin>
+```
+
+`required` (the default) and `network_only` plugins run on the main site as
+before.
+
+### MCP is served by the site; `trovato-mcp` is gone
+
+**Who this affects:** every site that ran `trovato-mcp` (an MCP client started
+it with `kubectl exec -i`, or an installed copy of the binary), and every image
+or script that names `/app/trovato-mcp`.
+
+**What changed:** the kernel serves MCP over Streamable HTTP at `/mcp`. The
+`trovato-mcp` binary, the `crates/mcp-server` crate and `/app/trovato-mcp` in
+the release image are removed. A client no longer needs a shell in the pod or
+a database or Redis credential: it needs the site's URL and an API token.
+
+**What to do:** in each MCP client, replace the command that started
+`trovato-mcp` with the HTTP endpoint, for Claude Code:
+
+```sh
+claude mcp add --transport http mysite https://<site>/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+Use the token you already made at `/user/tokens` (the same token works). Other
+clients, and STDIO only clients through a bridge, are in `docs/mcp.md`. Remove
+the token Secret mounted into the pod for `--token-file`, and any `pods/exec`
+role that existed only to launch the server. Behind a proxy, make sure
+`/mcp` is forwarded with its `Authorization` header and that responses are not
+buffered (the endpoint streams server sent events).
+
+**Also new:** the site setting `mcp_enabled` (on when unset) turns `/mcp` off;
+a request carrying an `Origin` that is not the site's host is refused.
+
+**To find out before upgrading** whether you are affected: search your MCP
+client configurations and deployment files for `trovato-mcp`.
+
+### Item tools and forms on the invoker
+
+**Who this affects:** sites that call `item_create` through the tool API, MCP or
+the Assistant, and scripts that call the JSON item delete route.
+
+- `item_create` is listed for anyone with `access content`; the handler then
+  needs `create content` or `create {type} content`, as the forms always did.
+  A caller without either is refused before the write policy is asked, so no
+  proposal is stored for it.
+- The JSON delete of an item the caller may not delete still answers 403 (401
+  when signed out); an item that does not exist answers 404.
+- JSON error text for item writes now comes from the tool's typed errors.
+
+Nothing to do before upgrading.
+
+### Page builder access
+
+**Who this affects:** every site. Fresh installations enable the
+`trovato_page_builder` plugin and get a Landing page content type. An existing
+site keeps the plugin state it recorded; a site that never recorded one gets
+the new default and so the plugin enabled.
+
+**What changed:** changing a layout now takes the `use page builder`
+permission on the item form, on the component list the editor loads
+(`GET /api/v1/page-builder/components`) and on every item write, whether or
+not the plugin is enabled. Without it, an editor sees the layout read only and
+can still change the title and other fields: the stored layout is kept. A
+tool write that changes the layout is refused with an error on the field.
+
+**The grant:** the upgrade grants `use page builder` once to every role that
+holds `create content`, `edit own content`, `edit any content`, a
+`create <type> content` permission, or an `edit own <type>` or
+`edit any <type>` permission, so no such role loses a layout it could edit.
+Administrators hold every permission already. A role whose edit access comes
+only from a plugin rule (a blog post author's right to edit their own post, for
+example) is not granted it: select **use page builder** for that role on the
+People permissions screen and save.
+
+**To find out before upgrading** which roles the grant leaves out, list them;
+any role here whose members edit layouts through a plugin rule needs the
+permission granted by hand:
+
+```sql
+SELECT name FROM roles r WHERE NOT EXISTS (
+  SELECT 1 FROM role_permissions p WHERE p.role_id = r.id AND (
+    p.permission IN ('create content', 'edit own content', 'edit any content')
+    OR p.permission LIKE 'create % content'
+    OR p.permission LIKE 'edit % content'
+    OR p.permission LIKE 'edit own %'
+    OR p.permission LIKE 'edit any %'));
+```
+
+**To keep the old behaviour:** run `trovato plugin disable trovato_page_builder`
+to keep the plugin off (no Landing page type, no "Page layout" field choice),
+and grant `use page builder` to `authenticated user` to give every signed in
+editor the layout editor as before.
+
+### Every account belongs to one site (hosted installs)
 
 **Who this affects:** installs in `host` tenancy mode. A single site and
 `header` mode keep every account on the default tenant and behave as before.
 
 **What changed:** `users.tenant_id` names the tenant an account belongs to.
-An account signs in on its own blog's host only (its session on any other
-host, the network host included, is signed out), a name or an address is
-unique within a tenant (two blogs may each have a `jeremy`), and a blog's
+An account signs in on its own site's host only (its session on any other
+host, the main site's included, is signed out), a name or an address is
+unique within a tenant (two sites may each have a `jeremy`), and a site's
 people hold its roles through `user_tenant_role`. Network administrators stay
-on the network: they are default tenant accounts and do not sign in on a blog's
-host. Triggers refuse a network role on a blog account, a blog role or
+on the network: they are default tenant accounts and do not sign in on a site's
+host. Triggers refuse a network role on a site account, a site role or
 membership on another tenant's account, and an item, revision or comment whose
 author belongs to another tenant (the anonymous account excepted).
-`trovato import --blog` now takes `user` records, `trovato blog create` makes
-`--owner` a new account on the blog (with `--owner-mail`; set a password with
-`trovato user reset-password --blog <blog> <user>`), and `trovato blog member
-add` finds the blog's own accounts only.
+`trovato import --site` now takes `user` records, `trovato site create` makes
+`--owner` a new account on the site (with `--owner-mail`; set a password with
+`trovato user reset-password --site <site> <user>`), and `trovato site member
+add` finds the site's own accounts only.
 
 **The migration** (`20261231002300_user_tenant`) moves every existing account:
 an administrator, an account holding a network role, the anonymous account
-and an account no blog references stay on the default tenant; an account
-referenced (membership, blog role, an item, revision or comment it authored, a
-file it owns) on exactly one blog and nowhere on the default tenant moves to
-that blog; an account referenced on several tenants stays where it is an
+and an account no site references stay on the default tenant; an account
+referenced (membership, site role, an item, revision or comment it authored, a
+file it owns) on exactly one site and nowhere on the default tenant moves to
+that site; an account referenced on several tenants stays where it is an
 operator or is referenced on the default tenant, else on the tenant with the
 most references, and every other tenant gets a copy with a new id (the same
 name, display name and address; no password, no session, no token, no
 passkey) to which that tenant's references are repointed. The migration
 prints the counts (`kept`, `moved`, `split`) as a notice. The two install wide
 unique indexes on name and address are replaced by per tenant ones in the same
-file; the previous release does not read the column, but its name and address lookups have no tenant condition and its blog side writes are subject to the new triggers, so once two tenants hold the same name, or an account has moved or split, it can pick another tenant's account or have a write refused. Run the migration only as part of the upgrade, and do not roll back to the previous release afterwards.
+file; the previous release does not read the column, but its name and address lookups have no tenant condition and its site side writes are subject to the new triggers, so once two tenants hold the same name, or an account has moved or split, it can pick another tenant's account or have a write refused. Run the migration only as part of the upgrade, and do not roll back to the previous release afterwards.
 
 **What you must do:** nothing for the upgrade. A person whose account was
-split to a blog sets a password there with the blog's password reset, or you
-run `trovato user reset-password --blog <blog> <user>`.
+split to a site sets a password there with the site's password reset, or you
+run `trovato user reset-password --site <site> <user>`.
 
 ### New optional `ENCRYPTION_KEY`
 
@@ -476,35 +665,35 @@ migration; nothing else writes such a hash. Until an account signs in, its
 stored hash is a weaker one than Argon2id, so treat the import file as
 sensitive and remove it afterwards.
 
-### Groups are per blog: planned downtime
+### Groups are per site: planned downtime
 
 **Who is affected:** anyone who upgrades by rolling image replacement rather
 than planned downtime, anyone running `TENANT_RESOLUTION_METHOD=host`, and
 anyone with their own SQL that writes `group_type` with `ON CONFLICT
-(machine_name)` or reads the group tables from a plugin on a blog's host.
+(machine_name)` or reads the group tables from a plugin on a site's host.
 Apart from such SQL, nobody running a single server with brief downtime at
 each release needs to act; that SQL must be changed (below) whatever the
 downtime.
 
 **What changed.** Hosted tenancy part 7
 ([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) makes
-groups per blog. `20261231000100_incompatible_groups_per_tenant.sql` adds
-`tenant_id` to `group_type` (NULL, a network type every blog sees, for every
+groups per site. `20261231000100_incompatible_groups_per_tenant.sql` adds
+`tenant_id` to `group_type` (NULL, a network type every site sees, for every
 existing row) and replaces its `machine_name` primary key with two partial
 unique indexes, `(machine_name) WHERE tenant_id IS NULL` and `(tenant_id,
 machine_name) WHERE tenant_id IS NOT NULL`. The previous release's group
 type save names the old key as its `ON CONFLICT` arbiter, so it would fail
 against the new schema; the migration is therefore named `_incompatible_`,
 and older binaries refuse to start against it. It also adds `tenant_id` to
-`group_relationship` (each existing row takes its group item's blog, so on a
+`group_relationship` (each existing row takes its group item's site, so on a
 single site every row stays on the default tenant), removes any stored link
-of a group to an item on another blog (the item stays, outside the group),
-adds a trigger refusing a relationship not on its group's blog or a grouped
+of a group to an item on another site (the item stays, outside the group),
+adds a trigger refusing a relationship not on its group's site or a grouped
 item not on it, and adds an index on `(tenant_id, target_id, group_id)` for
 memberships. On a single site groups
 behave exactly as before. In `host` mode a plugin's own SQL over
 `group_type`, `group_relationship`, `group_stats` or `group_membership_role`
-is refused on a blog's host, so the `trovato_groups` directory, a group's
+is refused on a site's host, so the `trovato_groups` directory, a group's
 content tab and its counts show nothing there for now.
 
 **What to do.** Take the site offline (or drain to maintenance mode) before
@@ -621,9 +810,9 @@ anyone who does nothing. A plugin may now export `tap_vote`. See
 
 A field definition may now say `"constraints": {"unique": true}` (on `Text`,
 `Email`, `Integer`, `Link`, `Telephone` and `Date`; a `Text` field may say
-`{"case_insensitive": true}`), and no two items of the type on one blog may
+`{"case_insensitive": true}`), and no two items of the type on one site may
 then hold one value. The migration adds the `item_unique` table and a trigger
-on `item_type` and `blog_item_type`; the previous release never reads the
+on `item_type` and `site_item_type`; the previous release never reads the
 table. No field is unique until one is set, and while none is, a rollback
 needs nothing. Once one is, the previous release writes items without
 claiming their values: before rolling back, turn `unique` off on every field
@@ -670,8 +859,6 @@ a parent of it (unless related origins are set), or a related origin that is not
 answers 404. **Check before a move:** `trovato domain check --site-url <new>`;
 see [changing the domain](docs/operations/changing-domain.md).
 
-## v0.106.0 — 2026-12-06
-
 ### Uploaded images lose their metadata by default (behavior change)
 
 **Behavior change.** **Who is affected:** every site that accepts image uploads
@@ -704,37 +891,6 @@ nothing but derivatives, and the image style route rebuilds each on its next
 request: `rm -r "${UPLOADS_DIR:?}/styles"` with `UPLOADS_DIR` set to the directory the server uses (the command refuses to run when it is empty), or remove the `styles/`
 prefix of the bucket on S3.
 
-### A plugin's plain `Grant` no longer opens an unpublished item (behavior change)
-
-**Behavior change.** **Who is affected:** a site running a plugin whose
-`tap_item_access` returns `Grant` for an item that is not published (a draft,
-an archived item) and relies on that grant to show, edit or delete it.
-
-**What changed.** A plain `AccessResult::Grant` now counts only on a published
-item (`status = 1`). On any other item the kernel treats it as `Neutral`, so a
-rule written about a type or an audience never opens drafts by accident. A new
-variant, `AccessResult::GrantUnpublished`, grants whatever the item's status.
-`Deny` still wins over both. The stock `trovato_blog` and `trovato_media`
-plugins now return `GrantUnpublished` for the signed in author's own items, so
-an author still sees and edits their own drafts.
-
-**What to do.** A plugin that means to open unpublished items must return
-`AccessResult::GrantUnpublished` there, built against this release's
-`trovato-sdk`. Nothing else in the contract changed: the access input gains
-two fields with defaults, `status` and `fields` (the item fields a plugin
-declares in a new optional `[access]` table of its manifest, for example
-`[access] fields = { trip = ["field_audience"] }`), so a plugin built against
-the previous SDK still loads and still reads its input. A plugin that
-declares fields for a type is the judge of that type: a failed call to it
-about such an item (an input over the 8 MiB limit, a trap) counts as its
-`Deny`. A `GrantUnpublished` returned from `tap_comment_access` counts as
-`Neutral`; a comment plugin grants with `Grant` as before.
-
-**How to find out.** Search your plugins for `AccessResult::Grant` in
-`tap_item_access` and ask, for each, whether the item can be unpublished at
-that point. After the upgrade, a page that showed a draft through a plugin and
-now answers 404 is one.
-
 ### The unused Gather relationship handler is removed (internal)
 
 **Who is affected:** nobody. `RelationshipHandler`, `RelationshipContext`,
@@ -752,59 +908,6 @@ manifest that declares a Gather relationship still parses and still gets the
 **Do this before you upgrade, if an outside caller runs cron.** Set a key and use it in the caller's URL: `openssl rand -hex 32`, then `CRON_KEY=<that value>` in the environment. Or drop the outside caller and let the built-in scheduler run cron, which needs no key (`CRON_INTERVAL_SECS`, or the setting on `/admin/reports/cron`).
 
 **To find out whether this is you:** `grep -rn "cron/default-cron-key"` over your crontabs, systemd timers and sidecar definitions, and check that `CRON_KEY` is set in the running environment.
-
-### No write grants to a visitor with no session (behavior change)
-
-**Behavior change.** **Who is affected:** a site whose plugin answers
-`tap_item_access` with `Grant` for `edit`, `delete` or another operation that
-is not `view` to a visitor who is not signed in, or whose anonymous role holds
-an "own" permission such as `edit own content` or `delete own {type}`.
-
-**What changed.** The anonymous visitor's id is the nil UUID, and every item
-written by config import carries the nil UUID as its author. A plugin rule of
-the natural form "an author may edit their own item" therefore matched every
-anonymous visitor on every imported item, and the kernel honoured it: an
-anonymous `POST /item/{id}/edit` saved. Now a plugin's `Grant` of any operation
-but `view` to a user who is not signed in counts as `Neutral`, and the kernel
-logs a warning naming the plugin, once per plugin and operation. The "own"
-permissions (`{op} own content`, `{op} own {type}`) apply to a signed in user
-only: the anonymous visitor is nobody's author. A plugin's `Grant` of `view`,
-its `Deny`, and every grant to a signed in user are unchanged. Of the stock
-plugins, `trovato_blog` grants its author rule for every operation, so an
-anonymous visitor no longer edits or deletes a nil authored blog post through
-it.
-
-**If you do want anonymous editing,** grant the `anonymous user` role a
-permission for any author's items, such as `edit {type} content` (the
-per-type permission a plugin declares with `crud_for_type`, `edit blog
-content` for the blog) or `edit any content`; those still work, and they are
-visible on the permissions page where a plugin's grant was not. The same
-goes for `delete {type} content` and `delete any content` through the item
-API (`POST /item/{id}/delete` with the `X-CSRF-Token` header); the delete
-confirmation page asks a visitor to sign in first, as it did before.
-
-**How to find out.** Look for `tap_item_access granted an operation other than
-view to a visitor who is not signed in` in the log after the upgrade, and for
-"own" permissions on the `anonymous user` role at `/admin/people/permissions`.
-
-### Provider slots, and the mail transport as the first
-
-Nothing changes unless `SLOT_MAIL_TRANSPORT` (or `SLOT_MAIL_TRANSPORT_BULK`) is
-set: with neither, mail goes through SMTP exactly as before, and the SMTP path is
-untouched.
-
-What is new, all additive: one new tap, `tap_slot_mail_transport`, which the
-kernel calls only on a plugin the operator chose; an optional `[slots]` section
-in a plugin manifest (`provides = ["mail.transport"]`); a nullable
-`mail_outbox.sent_via` column recording which provider accepted a message (the
-previous release neither reads nor writes it, so a rollback is safe); and the
-`trovato_mail_postmark` plugin, disabled by default.
-
-Who is affected: only a site that chooses a plugin for the slot. Once it does,
-the server refuses to start if that plugin is not installed, not enabled, does not
-offer the slot or does not implement its tap, and the plugin cannot be disabled
-until the setting is changed. See [docs/deployment/mail-slot.md](docs/deployment/mail-slot.md)
-and [docs/design/slots.md](docs/design/slots.md).
 
 ### Text messages: the `message.send` slot
 
@@ -852,6 +955,332 @@ draft is marked, and the translation screen says so. A saved `TextLong`
 translation now keeps its original's text format, so its filter runs when the
 translation is shown, as it does for an edit. See
 [docs/deployment/text-translate-slot.md](docs/deployment/text-translate-slot.md)
+and [docs/design/slots.md](docs/design/slots.md).
+
+### Field kinds a plugin declares
+
+**Who is affected:** plugin authors; operators who enable a plugin that declares
+field kinds. **Check before you upgrade:** nothing changes for a site that
+enables no plugin declaring kinds.
+
+**What changed.** One additive `FieldType` variant, `FieldType::Plugin { kind }`,
+and three additive taps: `tap_field_kinds` (a plugin declares kinds of field as
+data: named parts, each one of the kernel's inputs), and the optional
+`tap_field_validate` and `tap_field_render`. The kernel builds the form, stores,
+checks and shows such a field itself. `FieldType` is `#[non_exhaustive]`, so a
+plugin that matches on it already needs a `_` arm. See "Field kinds a plugin
+declares" in `docs/plugin-development.md`.
+
+**What to know if you use one.** Disabling or removing a plugin whose kinds a
+content type uses never breaks an item: the page still renders (the stored parts
+as escaped text), and a save that leaves the field untouched succeeds. A write
+that changes the field, and a config or `trovato import` of a type or item using
+the kind, is refused with a message naming the kind and its plugin until the
+plugin is enabled again. Enabling or disabling takes effect when the server
+restarts.
+
+### Moderation states and transitions are site configuration (B301)
+
+**Who is affected:** nobody who keeps the three states Draft, Published and
+Archived. A site that wants another state or transition.
+
+**What changed.** The states and transitions a moderated content type's items
+move through used to be three compiled-in constants and a database check
+constraint; they are now one site configuration variable,
+`moderation.workflows`, parsed into a typed workflow a type names in its
+settings (`moderation_workflow`, defaulting to the shipped `editorial`
+workflow). The migration drops the check constraint and seeds the variable
+with exactly the old three states and five transitions under their old
+permission names (`use editorial transition publish`, and so on), so an
+existing site's roles, items and revisions are unaffected: nothing to do.
+One behaviour change: a save that asks for a stage move together with a draft
+over a published item used to be accepted with the move silently dropped; it is
+now refused with a message to save the move separately.
+
+See [docs/design/moderation-workflows.md](docs/design/moderation-workflows.md).
+
+To add a workflow, write a `variable.moderation_workflows.yml` naming
+`moderation.workflows` with the existing workflows plus the new one (`config
+export` gives you the existing ones), and a content type's YAML names it in
+`settings.moderation_workflow`; `config import` validates both. A
+transition's permission is derived the same way a stored text format's `use
+<format>` permission is, so it shows up on the permission grid and in a role
+file's accepted permissions as soon as the workflow is imported.
+
+**How to find out.** Nothing to grep for on a site that only uses
+`editorial`; `config export` on a site that already has a custom
+`moderation.workflows` value shows what it has.
+
+### A 404 log, item cloning, and a per type "has its own page" setting (B306)
+
+**Who is affected:** nobody who does not use any of the three. No action
+needed to keep a site answering exactly as it did before.
+
+**What changed.**
+
+A new table, `not_found_log`, records the addresses a visitor requested with a
+`GET` or `HEAD` that the site could not find, aggregated per site, path and
+language (system paths and the ignore list below are skipped, and a hit is
+dropped rather than waited for when the write queue is full). It is on by
+default, keeps 90 days or 10,000 rows (whichever is smaller), and ignores a
+short list of paths common to a scan for another CMS's files
+(`wp-admin`, `wp-login`, `wp-content`, `wp-includes`, `xmlrpc`, `.php`, `.asp`,
+`.env`, `.git`, `cgi-bin`) out of the box. Turn it off, or change its
+retention, row cap or ignore list, at
+`/admin/reports/page-not-found/settings` (`administer site`). It stores no IP
+address, user id, user agent or query string.
+
+A new permission, `clone {type} content`, is added for every content type a
+site already has, granted to no role (an administrator and `administer
+content` already hold it implicitly, so nothing changes for them). Grant it
+to a role whose members should be able to clone an item of that type into a
+draft.
+
+Every content type gains a settings key, `has_page`, defaulting to on for
+every type that exists today, so no site changes behavior until an
+administrator turns one off on purpose at a type's edit screen. Off, an item
+of that type answers 404 at its own address to an ordinary visitor, is left
+out of the sitemap, and is left out of both search backends; it still appears
+anywhere it is embedded, referenced or listed.
+
+**How to find out.** Nothing to grep for; every default keeps today's
+behavior. See [docs/admin-permissions.md](docs/admin-permissions.md) for the
+new routes and permission.
+
+### `style-src` no longer allows `'unsafe-inline'` (BL-68)
+
+**Who is affected:** a theme or a plugin whose templates, or whose JavaScript,
+render a `style="..."` attribute or a `<style>` element.
+
+**What changed.** The default Content-Security-Policy's `style-src` directive
+dropped `'unsafe-inline'`, the same way `script-src` already carried none. A
+browser enforcing the policy now ignores any `style` attribute and any
+`<style>` element wherever it appears — a stock template, a theme's template,
+or markup a plugin's JavaScript inserts — rather than running it. Nothing
+refuses to load and nothing errors: the element or attribute that carried the
+style renders without it, visually degraded, exactly as an inline script
+already degrades under `script-src` (BL-08). The stock templates, the stock
+JavaScript, and the installer, fallback-error and group pages that render outside the
+theme engine carry no `style=` of their own any more, their declarations
+having moved to the stylesheet for their area, a `data-*` attribute plus a
+stylesheet rule, or a CSSOM assignment (`el.style.foo = ...`, which this
+directive does not touch) from a script file.
+
+**How to find out.** `grep -rn 'style=' plugins/*/templates plugins/*/static/js`
+(or the equivalent for an out-of-tree theme) finds every attribute that would
+now be ignored; `grep -rln '<style' plugins/*/templates` finds a `<style>`
+element the same way. Run the site with `CSP_REPORT_ONLY=true` and watch the
+browser console, or a configured `CSP_REPORT_URI`, for a `style-src` violation
+naming the file to fix.
+
+### `DATA_DIR`
+
+**Who this affects:** only a site that sets the new `DATA_DIR`. Nothing moves
+without it: with `DATA_DIR` unset, uploads and the search index stay where
+they are today. A site that sets it must move its existing `uploads` and
+`static/pagefind` directories under `$DATA_DIR` first (as `uploads` and
+`pagefind`), or set `UPLOADS_DIR` and `PAGEFIND_OUTPUT_DIR` to the old places.
+See [read only root](docs/deployment/read-only-root.md).
+
+### The unversioned `/api/...` paths are gone, and the stage routes call tools
+
+**Who this affects:** any client that still calls a kernel JSON route at its
+old unversioned path (`/api/items`, `/api/item/{id}`, `/api/comment/{id}`,
+`/api/category`, `/api/tag`, `/api/tokens`, `/api/batch`, `/api/search`,
+`/api/query/{id}`, `/api/block-editor/...`, `/api/ai/assist`,
+`/api/openapi.json` and the rest of the deprecated aliases), and any client of
+the stage routes under `/api/v1/stages`.
+
+**What changed:**
+
+- Every deprecated alias answered `Deprecation: true` since the `/api/v1`
+  prefix arrived. They now answer 404. Use the same path under `/api/v1`.
+- `GET /api/v1/stages`, `GET /api/v1/stages/{id}/review`,
+  `POST /api/v1/stages/{id}/publish` and `POST /api/v1/stages/{id}/discard` are
+  adapters over the tools `stage_list`, `stage_review`, `stage_publish` and
+  `stage_discard`. The paths are unchanged; the answers differ:
+  - the list is `{data, total, page, per_page}`, not a bare array;
+  - a stale publish is `409` with `{error: "conflict", message, detail}`, the
+    fresh review under `detail` (it was `{error: "stale_review", message,
+    review}`);
+  - a refused request (a bad entity key) is `422` with the field error shape
+    (it was `400`);
+  - `preview` in a discard body must be `true` or `false`; any other value is
+    `400` and nothing is discarded;
+  - `discard` with `preview: true` answers the tool's description
+    (`{summary, details}`), not the bare preview;
+  - a publish or discard by an API token that does not hold the `apply` grant
+    is stored as a proposal and answers `202`; a browser session and a token
+    with `apply` still run it directly.
+- `/api/v1/openapi.json` now takes the request and response schemas of a route
+  that is an adapter from the tool registry (`x-tool`, `x-effect`).
+
+**To find out before upgrading** whether a client is affected, look in the web
+server's access log for `/api/` paths that do not start with `/api/v1/`; the
+responses to them already carry the `Deprecation` header.
+
+### A plugin exposes an operation as a tool, and `tap_api` is gone
+
+**Who this affects:** every plugin that implements `tap_api` or
+`tap_assistant_tool`, uses `MenuRoute::api`, or builds an `AssistantTool`, and
+every client of a plugin's JSON route. A site that runs only the plugins in this
+repository needs nothing: they are migrated.
+
+**What changed, and the replacement for each:**
+
+- The tap `tap_api` is removed from the SDK, the WIT and the dispatcher. A
+  page for a browser (HTML, a form, a redirect, a download) is a plugin page
+  route: declare it with `MenuRoute::route(method, path, callback)` (what
+  `MenuRoute::api` was, with `handler_type = "route"`) and answer it in the new
+  tap `tap_page`, whose input and output are the unchanged `ApiRequest` and
+  `ApiResponse`. List `tap_page` in `[taps] implements` instead of `tap_api`.
+- A route that served JSON is a tool. Declare it in the new tap `tap_tools`
+  (`ToolDeclaration`) and answer it in the new tap `tap_tool` (`ToolRequest`,
+  `ToolResponse`). It is then on `GET /api/v1/tools`, `POST /api/v1/tools/{name}`,
+  MCP and the AI Assistant, through one invoker. Its old path is gone; the
+  tool name is `<plugin>_<action>`.
+- A menu entry with `handler_type = "api"` is dropped at startup, with the
+  reason shown on `/admin/plugins` (the site still boots). Use
+  `handler_type = "route"` for a page, a tool for JSON.
+- `tap_assistant_tool` is removed, with the types `AssistantTool`,
+  `AssistantToolKind`, `AssistantToolMode`, `AssistantToolCall`,
+  `AssistantToolResult` and `AssistantRisk`, and `RegisteredScope::tool` and
+  `write_tool_count`. `AssistantScope::tools` is now a list of registered tool
+  names (`AssistantScope::tool(name)` and `tools([...])` take names); a scope
+  naming an unknown tool is dropped at boot with a reason. Declare each tool in
+  `tap_tools`, with its effect (`read`, `write` or `destructive`) in place of
+  the old kind and risk: a write becomes a proposal on the Assistant as before,
+  and a `destructive` tool is high risk on the card.
+- `AssistantRegistry::from_tap_results` and `register` take a second argument,
+  the check that a tool name is registered, for a plugin workspace that
+  validates its own scopes.
+- Over the JSON API a plugin's write is now a tool call: a person in a browser
+  session or a token holding the `apply` grant runs it directly; any other
+  caller gets a proposal (`202`). The legacy `error` key the old plugin routes
+  added to their error bodies is not on the tools surface.
+- The plugin API version is unchanged (`0.107`, not yet released); a plugin
+  built for `0.107` before this change must be rebuilt.
+
+**To find out before upgrading** whether a plugin is affected, search its source
+for `tap_api`, `tap_assistant_tool`, `MenuRoute::api` and `AssistantTool`, and
+its `.info.toml` for `tap_api` or `tap_assistant_tool` in `implements`. A
+plugin whose manifest still lists a removed tap fails to load with an unknown
+tap error.
+
+### Plugin authors: `visible-items`, and a series and a book that follow access
+
+**Who this affects:** plugin authors who list items with `query-raw`, and sites
+running `trovato_series` or `trovato_book`.
+
+**What changed:** a new `item-api` host call, `visible-items`
+(`host::visible_items(ids, operation)` in the SDK), returns the ids of a list
+the current viewer may perform an operation on, in the order given. It is
+additive; no existing call changed. `trovato_series` and `trovato_book` now
+filter what they list through it, so a part of a series or a page of a book the
+viewer may not open (private group, unpublished, Internal stage) is no longer
+linked, titled or counted for them. Both plugins declare `item-api` in their
+manifests now.
+
+**Do:** a plugin of your own that renders titles, links or counts of items it
+found with `query-raw` should pass the ids through `host::visible_items(&ids,
+"view")` first; see [plugin-capabilities.md](docs/plugin-capabilities.md#raw_sql).
+Nothing is needed for an operator.
+
+### Moving to a new domain: `SITE_URL_ALIASES` and `trovato domain rewrite-links`
+
+Nothing changes unless you set `SITE_URL_ALIASES`, which is empty by default, so
+no request is redirected. If you move a site to a new domain, set it to the old
+host name; the old host then answers `301` to the new one (health probes, ACME
+challenges and `/.well-known/webauthn` excepted). Startup refuses an alias that
+is the `SITE_URL` host. Stored links, and the sender address (`SMTP_FROM_EMAIL`
+and `site_mail`), are moved by hand: see
+[changing the domain](docs/operations/changing-domain.md). To find out whether
+this concerns you: whether `SITE_URL` is changing.
+
+## v0.106.0 — 2026-12-06
+
+### A plugin's plain `Grant` no longer opens an unpublished item (behavior change)
+
+**Behavior change.** **Who is affected:** a site running a plugin whose
+`tap_item_access` returns `Grant` for an item that is not published (a draft,
+an archived item) and relies on that grant to show, edit or delete it.
+
+**What changed.** A plain `AccessResult::Grant` now counts only on a published
+item (`status = 1`). On any other item the kernel treats it as `Neutral`, so a
+rule written about a type or an audience never opens drafts by accident. A new
+variant, `AccessResult::GrantUnpublished`, grants whatever the item's status.
+`Deny` still wins over both. The stock `trovato_blog` and `trovato_media`
+plugins now return `GrantUnpublished` for the signed in author's own items, so
+an author still sees and edits their own drafts.
+
+**What to do.** A plugin that means to open unpublished items must return
+`AccessResult::GrantUnpublished` there, built against this release's
+`trovato-sdk`. Nothing else in the contract changed: the access input gains
+two fields with defaults, `status` and `fields` (the item fields a plugin
+declares in a new optional `[access]` table of its manifest, for example
+`[access] fields = { trip = ["field_audience"] }`), so a plugin built against
+the previous SDK still loads and still reads its input. A plugin that
+declares fields for a type is the judge of that type: a failed call to it
+about such an item (an input over the 8 MiB limit, a trap) counts as its
+`Deny`. A `GrantUnpublished` returned from `tap_comment_access` counts as
+`Neutral`; a comment plugin grants with `Grant` as before.
+
+**How to find out.** Search your plugins for `AccessResult::Grant` in
+`tap_item_access` and ask, for each, whether the item can be unpublished at
+that point. After the upgrade, a page that showed a draft through a plugin and
+now answers 404 is one.
+
+### No write grants to a visitor with no session (behavior change)
+
+**Behavior change.** **Who is affected:** a site whose plugin answers
+`tap_item_access` with `Grant` for `edit`, `delete` or another operation that
+is not `view` to a visitor who is not signed in, or whose anonymous role holds
+an "own" permission such as `edit own content` or `delete own {type}`.
+
+**What changed.** The anonymous visitor's id is the nil UUID, and every item
+written by config import carries the nil UUID as its author. A plugin rule of
+the natural form "an author may edit their own item" therefore matched every
+anonymous visitor on every imported item, and the kernel honoured it: an
+anonymous `POST /item/{id}/edit` saved. Now a plugin's `Grant` of any operation
+but `view` to a user who is not signed in counts as `Neutral`, and the kernel
+logs a warning naming the plugin, once per plugin and operation. The "own"
+permissions (`{op} own content`, `{op} own {type}`) apply to a signed in user
+only: the anonymous visitor is nobody's author. A plugin's `Grant` of `view`,
+its `Deny`, and every grant to a signed in user are unchanged. Of the stock
+plugins, `trovato_blog` grants its author rule for every operation, so an
+anonymous visitor no longer edits or deletes a nil authored blog post through
+it.
+
+**If you do want anonymous editing,** grant the `anonymous user` role a
+permission for any author's items, such as `edit {type} content` (the
+per-type permission a plugin declares with `crud_for_type`, `edit blog content`
+for the `blog` type) or `edit any content`; those still work, and they are
+visible on the permissions page where a plugin's grant was not. The same
+goes for `delete {type} content` and `delete any content` through the item
+API (`POST /item/{id}/delete` with the `X-CSRF-Token` header); the delete
+confirmation page asks a visitor to sign in first, as it did before.
+
+**How to find out.** Look for `tap_item_access granted an operation other than
+view to a visitor who is not signed in` in the log after the upgrade, and for
+"own" permissions on the `anonymous user` role at `/admin/people/permissions`.
+
+### Provider slots, and the mail transport as the first
+
+Nothing changes unless `SLOT_MAIL_TRANSPORT` (or `SLOT_MAIL_TRANSPORT_BULK`) is
+set: with neither, mail goes through SMTP exactly as before, and the SMTP path is
+untouched.
+
+What is new, all additive: one new tap, `tap_slot_mail_transport`, which the
+kernel calls only on a plugin the operator chose; an optional `[slots]` section
+in a plugin manifest (`provides = ["mail.transport"]`); a nullable
+`mail_outbox.sent_via` column recording which provider accepted a message (the
+previous release neither reads nor writes it, so a rollback is safe); and the
+`trovato_mail_postmark` plugin, disabled by default.
+
+Who is affected: only a site that chooses a plugin for the slot. Once it does,
+the server refuses to start if that plugin is not installed, not enabled, does not
+offer the slot or does not implement its tap, and the plugin cannot be disabled
+until the setting is changed. See [docs/deployment/mail-slot.md](docs/deployment/mail-slot.md)
 and [docs/design/slots.md](docs/design/slots.md).
 
 ### MCP and API token writes now return a proposal a person applies
@@ -917,7 +1346,7 @@ page) is the ids the write produced or touched, such as `{"id": "..."}`, not
 the tool's output: that output was read with the access of the person who
 applied it. Read the item yourself with `item_get`.
 
-### Search statistics are counted per blog: planned downtime
+### Search statistics are counted per site: planned downtime
 
 **Who is affected:** anyone who upgrades by rolling image replacement rather
 than planned downtime, anyone running `TENANT_RESOLUTION_METHOD=host`, and
@@ -927,7 +1356,7 @@ release needs to act.
 
 **What changed.** Hosted tenancy part 6
 ([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) makes search
-per blog.
+per site.
 `20261228000100_incompatible_search_analytics_per_tenant.sql` adds `tenant_id`
 to `search_query_daily` and `search_daily` (existing rows on the default
 tenant) and widens their primary keys to `(tenant_id, day, query)` and
@@ -936,7 +1365,7 @@ as its `ON CONFLICT` arbiters, so it would fail against the new schema; the
 migration is therefore named `_incompatible_`, and older binaries refuse to
 start against it. `20261228000101_ai_conversation_tenant.sql`,
 `20261228000102_item_embeddings_tenant.sql` (only where pgvector is installed;
-existing embeddings take their item's blog) and
+existing embeddings take their item's site) and
 `20261228000103_tool_proposal_tenant.sql` add `tenant_id` to
 `ai_conversation`, `item_embeddings` and `tool_proposal`, all compatible with
 the previous release. `20261228000104_tool_proposal_tenant_index.sql` builds
@@ -948,7 +1377,7 @@ before.
 In `host` mode the static search index (the Pagefind bundle) is off: it is one
 bundle for the whole install, so cron no longer builds it, `/static/pagefind/`
 answers `404` on every host, and the search page shows the server's results,
-filtered to the blog, without the browser search (and so without its facet
+filtered to the site, without the browser search (and so without its facet
 filters). No file under `PAGEFIND_OUTPUT_DIR`, nor under `pagefind/` in any
 static directory, is served in `host` mode by any path. Cron empties the
 index's change queue instead of draining it, and requests a full rebuild for
@@ -963,7 +1392,7 @@ backup, as with any `_incompatible_` migration. Change your own SQL that writes
 the two statistics tables with `ON CONFLICT (day, query)` or `ON CONFLICT
 (day)` to name `(tenant_id, day, query)` and `(tenant_id, day)`.
 
-### URL aliases, redirects and menu links are unique per blog: planned downtime
+### URL aliases, redirects and menu links are unique per site: planned downtime
 
 **Who is affected:** anyone who upgrades by rolling image replacement rather
 than planned downtime, and anyone with their own SQL that writes `url_alias`
@@ -972,7 +1401,7 @@ downtime at each release needs to act.
 
 **What changed.** Hosted tenancy part 3
 ([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) lets two
-blogs each own the same alias, redirect source and menu link path.
+sites each own the same alias, redirect source and menu link path.
 `20261225000101_incompatible_url_alias_unique_per_tenant.sql` replaces the
 unique index on `url_alias (alias, language, stage_id)` with one on
 `(tenant_id, alias, language, stage_id)`. The previous release's config import
@@ -986,7 +1415,7 @@ language)`: where several redirects shared one source and language, only the
 newest was ever served, and the older ones are deleted (of two created in the
 same second, the one with the highest id is kept, which may not be the one
 that was served). A redirect saved with
-a source and language the blog already has is now refused instead of being
+a source and language the site already has is now refused instead of being
 stored behind the newer one. `20261225000102_file_reference_tenant_id.sql`
 adds `file_reference.tenant_id`, filled from each reference's item.
 
@@ -1170,28 +1599,6 @@ test fails if one is removed.
 finds a template using either name. Replace the hand written form with
 `{{ comment_form | safe }}` before upgrading to 0.107.0.
 
-### Field kinds a plugin declares
-
-**Who is affected:** plugin authors; operators who enable a plugin that declares
-field kinds. **Check before you upgrade:** nothing changes for a site that
-enables no plugin declaring kinds.
-
-**What changed.** One additive `FieldType` variant, `FieldType::Plugin { kind }`,
-and three additive taps: `tap_field_kinds` (a plugin declares kinds of field as
-data: named parts, each one of the kernel's inputs), and the optional
-`tap_field_validate` and `tap_field_render`. The kernel builds the form, stores,
-checks and shows such a field itself. `FieldType` is `#[non_exhaustive]`, so a
-plugin that matches on it already needs a `_` arm. See "Field kinds a plugin
-declares" in `docs/plugin-development.md`.
-
-**What to know if you use one.** Disabling or removing a plugin whose kinds a
-content type uses never breaks an item: the page still renders (the stored parts
-as escaped text), and a save that leaves the field untouched succeeds. A write
-that changes the field, and a config or `trovato import` of a type or item using
-the kind, is refused with a message naming the kind and its plugin until the
-plugin is enabled again. Enabling or disabling takes effect when the server
-restarts.
-
 ### `Link`, `List` and `Telephone` field kinds
 
 **Who is affected:** a plugin that matches on `FieldType`.
@@ -1286,85 +1693,17 @@ answers `inherit` and behaves exactly as it did. After upgrading, grant
 `set item comment status` to any role other than an administrator that should
 be able to use the new control.
 
-### Moderation states and transitions are site configuration (B301)
-
-**Who is affected:** nobody who keeps the three states Draft, Published and
-Archived. A site that wants another state or transition.
-
-**What changed.** The states and transitions a moderated content type's items
-move through used to be three compiled-in constants and a database check
-constraint; they are now one site configuration variable,
-`moderation.workflows`, parsed into a typed workflow a type names in its
-settings (`moderation_workflow`, defaulting to the shipped `editorial`
-workflow). The migration drops the check constraint and seeds the variable
-with exactly the old three states and five transitions under their old
-permission names (`use editorial transition publish`, and so on), so an
-existing site's roles, items and revisions are unaffected: nothing to do.
-One behaviour change: a save that asks for a stage move together with a draft
-over a published item used to be accepted with the move silently dropped; it is
-now refused with a message to save the move separately.
-
-See [docs/design/moderation-workflows.md](docs/design/moderation-workflows.md).
-
-To add a workflow, write a `variable.moderation_workflows.yml` naming
-`moderation.workflows` with the existing workflows plus the new one (`config
-export` gives you the existing ones), and a content type's YAML names it in
-`settings.moderation_workflow`; `config import` validates both. A
-transition's permission is derived the same way a stored text format's `use
-<format>` permission is, so it shows up on the permission grid and in a role
-file's accepted permissions as soon as the workflow is imported.
-
-**How to find out.** Nothing to grep for on a site that only uses
-`editorial`; `config export` on a site that already has a custom
-`moderation.workflows` value shows what it has.
-
-### A 404 log, item cloning, and a per type "has its own page" setting (B306)
-
-**Who is affected:** nobody who does not use any of the three. No action
-needed to keep a site answering exactly as it did before.
-
-**What changed.**
-
-A new table, `not_found_log`, records the addresses a visitor requested with a
-`GET` or `HEAD` that the site could not find, aggregated per blog, path and
-language (system paths and the ignore list below are skipped, and a hit is
-dropped rather than waited for when the write queue is full). It is on by
-default, keeps 90 days or 10,000 rows (whichever is smaller), and ignores a
-short list of paths common to a scan for another CMS's files
-(`wp-admin`, `wp-login`, `wp-content`, `wp-includes`, `xmlrpc`, `.php`, `.asp`,
-`.env`, `.git`, `cgi-bin`) out of the box. Turn it off, or change its
-retention, row cap or ignore list, at
-`/admin/reports/page-not-found/settings` (`administer site`). It stores no IP
-address, user id, user agent or query string.
-
-A new permission, `clone {type} content`, is added for every content type a
-site already has, granted to no role (an administrator and `administer
-content` already hold it implicitly, so nothing changes for them). Grant it
-to a role whose members should be able to clone an item of that type into a
-draft.
-
-Every content type gains a settings key, `has_page`, defaulting to on for
-every type that exists today, so no site changes behavior until an
-administrator turns one off on purpose at a type's edit screen. Off, an item
-of that type answers 404 at its own address to an ordinary visitor, is left
-out of the sitemap, and is left out of both search backends; it still appears
-anywhere it is embedded, referenced or listed.
-
-**How to find out.** Nothing to grep for; every default keeps today's
-behavior. See [docs/admin-permissions.md](docs/admin-permissions.md) for the
-new routes and permission.
-
 ### Search needs `access content` and counts only what it shows
 
 **Who is affected:** visitors holding `search content` without
 `access content`, now refused search; and a non-superuser who searched
 internal stages, or their own unpublished items opened by a type-specific
-permission or a plugin such as the blog plugin. See
+permission or a plugin such as `trovato_blog`. See
 [docs/admin-permissions.md](docs/admin-permissions.md#search).
 
 **How to find out.** Look for roles holding `search content` but not
 `access content`. The stock `anonymous user` and `authenticated user` roles
-hold both. Blog authors who should keep finding their own drafts in search
+hold both. Authors of blog posts who should keep finding their own drafts in search
 need `view own unpublished content` on their role.
 
 ### Edge caching headers (B303): private by default, public opt-in
@@ -1702,7 +2041,7 @@ the original. The copy's translations cannot become part of a revision, so
 they are kept in the `stage_retired_copy_translation` table rather than
 dropped. Two kinds of copy are set aside first. A copy its own stage deletes is
 removed, as that stage's publish would have removed it. A copy of another
-blog's item, which only imported data can hold, stays an item of its own.
+site's item, which only imported data can hold, stays an item of its own.
 
 **What to do.** Run this release's migrations with the conversion's report
 let through to the log. It is a PostgreSQL notice, which the default log
@@ -1759,32 +2098,6 @@ item or in a private group's item.
 **What to do.** Before upgrading, check which roles hold these two permissions
 on the permissions page. Revoke them from any role that should not read the
 files on content it cannot otherwise see.
-
-### `style-src` no longer allows `'unsafe-inline'` (BL-68)
-
-**Who is affected:** a theme or a plugin whose templates, or whose JavaScript,
-render a `style="..."` attribute or a `<style>` element.
-
-**What changed.** The default Content-Security-Policy's `style-src` directive
-dropped `'unsafe-inline'`, the same way `script-src` already carried none. A
-browser enforcing the policy now ignores any `style` attribute and any
-`<style>` element wherever it appears — a stock template, a theme's template,
-or markup a plugin's JavaScript inserts — rather than running it. Nothing
-refuses to load and nothing errors: the element or attribute that carried the
-style renders without it, visually degraded, exactly as an inline script
-already degrades under `script-src` (BL-08). The stock templates, the stock
-JavaScript, and the installer, fallback-error and group pages that render outside the
-theme engine carry no `style=` of their own any more, their declarations
-having moved to the stylesheet for their area, a `data-*` attribute plus a
-stylesheet rule, or a CSSOM assignment (`el.style.foo = ...`, which this
-directive does not touch) from a script file.
-
-**How to find out.** `grep -rn 'style=' plugins/*/templates plugins/*/static/js`
-(or the equivalent for an out-of-tree theme) finds every attribute that would
-now be ignored; `grep -rln '<style' plugins/*/templates` finds a `<style>`
-element the same way. Run the site with `CSP_REPORT_ONLY=true` and watch the
-browser console, or a configured `CSP_REPORT_URI`, for a `style-src` violation
-naming the file to fix.
 
 ## v0.105.0 — 2026-11-25
 
@@ -3079,97 +3392,3 @@ The plugin creates its identity link table when enabled. Each provider starts
 disabled and email linking requires an explicit trust setting. Client secrets
 are resolved from the server environment. Set `COOKIE_SAME_SITE=lax` for the
 return from the provider. See [External login](docs/external-login.md).
-
-## `DATA_DIR`
-
-**Who this affects:** only a site that sets the new `DATA_DIR`. Nothing moves
-without it: with `DATA_DIR` unset, uploads and the search index stay where
-they are today. A site that sets it must move its existing `uploads` and
-`static/pagefind` directories under `$DATA_DIR` first (as `uploads` and
-`pagefind`), or set `UPLOADS_DIR` and `PAGEFIND_OUTPUT_DIR` to the old places.
-See [read only root](docs/deployment/read-only-root.md).
-
-## The unversioned `/api/...` paths are gone, and the stage routes call tools
-
-**Who this affects:** any client that still calls a kernel JSON route at its
-old unversioned path (`/api/items`, `/api/item/{id}`, `/api/comment/{id}`,
-`/api/category`, `/api/tag`, `/api/tokens`, `/api/batch`, `/api/search`,
-`/api/query/{id}`, `/api/block-editor/...`, `/api/ai/assist`,
-`/api/openapi.json` and the rest of the deprecated aliases), and any client of
-the stage routes under `/api/v1/stages`.
-
-**What changed:**
-
-- Every deprecated alias answered `Deprecation: true` since the `/api/v1`
-  prefix arrived. They now answer 404. Use the same path under `/api/v1`.
-- `GET /api/v1/stages`, `GET /api/v1/stages/{id}/review`,
-  `POST /api/v1/stages/{id}/publish` and `POST /api/v1/stages/{id}/discard` are
-  adapters over the tools `stage_list`, `stage_review`, `stage_publish` and
-  `stage_discard`. The paths are unchanged; the answers differ:
-  - the list is `{data, total, page, per_page}`, not a bare array;
-  - a stale publish is `409` with `{error: "conflict", message, detail}`, the
-    fresh review under `detail` (it was `{error: "stale_review", message,
-    review}`);
-  - a refused request (a bad entity key) is `422` with the field error shape
-    (it was `400`);
-  - `preview` in a discard body must be `true` or `false`; any other value is
-    `400` and nothing is discarded;
-  - `discard` with `preview: true` answers the tool's description
-    (`{summary, details}`), not the bare preview;
-  - a publish or discard by an API token that does not hold the `apply` grant
-    is stored as a proposal and answers `202`; a browser session and a token
-    with `apply` still run it directly.
-- `/api/v1/openapi.json` now takes the request and response schemas of a route
-  that is an adapter from the tool registry (`x-tool`, `x-effect`).
-
-**To find out before upgrading** whether a client is affected, look in the web
-server's access log for `/api/` paths that do not start with `/api/v1/`; the
-responses to them already carry the `Deprecation` header.
-
-## A plugin exposes an operation as a tool, and `tap_api` is gone
-
-**Who this affects:** every plugin that implements `tap_api` or
-`tap_assistant_tool`, uses `MenuRoute::api`, or builds an `AssistantTool`, and
-every client of a plugin's JSON route. A site that runs only the plugins in this
-repository needs nothing: they are migrated.
-
-**What changed, and the replacement for each:**
-
-- The tap `tap_api` is removed from the SDK, the WIT and the dispatcher. A
-  page for a browser (HTML, a form, a redirect, a download) is a plugin page
-  route: declare it with `MenuRoute::route(method, path, callback)` (what
-  `MenuRoute::api` was, with `handler_type = "route"`) and answer it in the new
-  tap `tap_page`, whose input and output are the unchanged `ApiRequest` and
-  `ApiResponse`. List `tap_page` in `[taps] implements` instead of `tap_api`.
-- A route that served JSON is a tool. Declare it in the new tap `tap_tools`
-  (`ToolDeclaration`) and answer it in the new tap `tap_tool` (`ToolRequest`,
-  `ToolResponse`). It is then on `GET /api/v1/tools`, `POST /api/v1/tools/{name}`,
-  MCP and the AI Assistant, through one invoker. Its old path is gone; the
-  tool name is `<plugin>_<action>`.
-- A menu entry with `handler_type = "api"` is dropped at startup, with the
-  reason shown on `/admin/plugins` (the site still boots). Use
-  `handler_type = "route"` for a page, a tool for JSON.
-- `tap_assistant_tool` is removed, with the types `AssistantTool`,
-  `AssistantToolKind`, `AssistantToolMode`, `AssistantToolCall`,
-  `AssistantToolResult` and `AssistantRisk`, and `RegisteredScope::tool` and
-  `write_tool_count`. `AssistantScope::tools` is now a list of registered tool
-  names (`AssistantScope::tool(name)` and `tools([...])` take names); a scope
-  naming an unknown tool is dropped at boot with a reason. Declare each tool in
-  `tap_tools`, with its effect (`read`, `write` or `destructive`) in place of
-  the old kind and risk: a write becomes a proposal on the Assistant as before,
-  and a `destructive` tool is high risk on the card.
-- `AssistantRegistry::from_tap_results` and `register` take a second argument,
-  the check that a tool name is registered, for a plugin workspace that
-  validates its own scopes.
-- Over the JSON API a plugin's write is now a tool call: a person in a browser
-  session or a token holding the `apply` grant runs it directly; any other
-  caller gets a proposal (`202`). The legacy `error` key the old plugin routes
-  added to their error bodies is not on the tools surface.
-- The plugin API version is unchanged (`0.107`, not yet released); a plugin
-  built for `0.107` before this change must be rebuilt.
-
-**To find out before upgrading** whether a plugin is affected, search its source
-for `tap_api`, `tap_assistant_tool`, `MenuRoute::api` and `AssistantTool`, and
-its `.info.toml` for `tap_api` or `tap_assistant_tool` in `implements`. A
-plugin whose manifest still lists a removed tap fails to load with an unknown
-tap error.

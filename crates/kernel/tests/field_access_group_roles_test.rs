@@ -41,8 +41,10 @@ const RULES_KEY: &str = "plugin.trovato_field_access_ref.field_rules";
 const ANON: &str = "anonymous user";
 const PERMS: [&str; 2] = ["access content", "search content"];
 
-static RULES: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
-    std::sync::LazyLock::new(Arc::default);
+/// The rules are one site wide variable: one test at a time holds them, in
+/// every process on the database. An interleaved save and restore in two
+/// processes left one copy's rules behind for later targets.
+static RULES: common::SiteLock = common::SiteLock::new("plugin:trovato_field_access_ref");
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
@@ -118,8 +120,7 @@ impl Fixture {
             users: Arc::default(),
             prior_rules: Arc::default(),
         };
-        // The rules are one site wide variable: one test at a time holds them.
-        common::hold_until_cleanup(RULES.clone().lock_owned().await);
+        RULES.hold().await;
         let deferred = fixture.clone();
         defer_cleanup(move || async move { deferred.cleanup().await });
         let fields = ["public_note", "family_note", "private_note", "body"]

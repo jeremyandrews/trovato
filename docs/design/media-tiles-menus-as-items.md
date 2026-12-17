@@ -183,7 +183,7 @@ changed or were wrong are marked **changed**.
 - **Changed**: a link no longer survives its item's deletion. `Item::delete_in`
   (`crates/kernel/src/models/item.rs`) deletes, in the delete transaction,
   every `menu_link` whose path is the item's system path or one of its
-  aliases in the same blog. It deletes the link's children's parent too, which
+  aliases in the same site. It deletes the link's children's parent too, which
   `ON DELETE SET NULL` lifts to the top of the menu.
 - Concurrent parent changes can store a cycle (true). The menu admin checks
   with `would_cycle` (`crates/kernel/src/routes/admin_menu.rs`), one
@@ -193,7 +193,7 @@ changed or were wrong are marked **changed**.
   only bounds its depth (`navigation.rs`).
 - Rendering: `config_menus` loads every link of a stage in one statement and
   their alias sources in a second (a third for a non default language), caches
-  the result per blog, stage and language, and decides per viewer in memory:
+  the result per site, stage and language, and decides per viewer in memory:
   warm pages run no menu statement.
 
 ### Aliases and redirects
@@ -322,7 +322,7 @@ CREATE INDEX item_reference_published ON item_reference (target_id) WHERE source
   status or stage changes; it is the index's own copy for one hot query
   (file serving, below), rebuildable like the rest.
 - No row is written for a reference to an id that is not an item of the
-  source's blog. (`check_item` does not refuse such a `RecordReference`
+  source's site. (`check_item` does not refuse such a `RecordReference`
   value yet; until a part makes it, the value saves and writes no row.)
 - No row is written for a media item's own source field, nor for any
   reference whose target is the source item itself: a media item owns its
@@ -490,7 +490,7 @@ own/any wording, and two administration permissions:
 The six editor permissions are the first four rows: `access media overview`, `create media`, `edit own media`, `edit any media`, `delete own media` and `delete any media`; edit and delete share a row each. No permission is needed to see a media item
 through an item that uses it: that is the item's access, as it is a file's
 today. **The media the viewer may use** (in the picker and the browse API) are
-the published media of the blog, plus the viewer's own unpublished media, plus
+the published media of the site, plus the viewer's own unpublished media, plus
 every media item for `administer media`.
 
 They are declared by `trovato_media` (`tap_perm`), replacing its four per
@@ -579,7 +579,7 @@ Trovato's no JavaScript fallback is better than an id input (below).
   offering "File" for new fields; existing `File` fields, and plugins that
   declare them, keep working (see [Plugin API compatibility](#plugin-api-compatibility)).
 - Judged by BG11a's `check_item`: each id must be a media item of an allowed
-  type, in the item's blog, that the writer may view; cardinality and
+  type, in the item's site, that the writer may view; cardinality and
   `required` as for every field. References written through `apply_row_effects`
   into `item_reference`.
 - The formatter renders the media item through its type's display (an image
@@ -665,7 +665,7 @@ per region.
   | Tile type | Renderer | Fields |
   |---|---|---|
   | `basic` (today `custom_html`) | `text` | `body` (TextLong with its text format) |
-  | `menu` | `menu` | `menu` (List of the blog's menus), `depth` (Integer) |
+  | `menu` | `menu` | `menu` (List of the site's menus), `depth` (Integer) |
   | `gather_query` | `gather` | `gather` (Text, a gather id), `items` (Integer, 1 to 50), `route_args` (Boolean) |
   | `language_switcher` | `language_switcher` | none |
   | `user_login` | `user_login` | none |
@@ -698,7 +698,7 @@ per region.
   CREATE INDEX tile_placement_tile ON tile_placement (tile_id);  -- the cascade on item delete
   ```
 
-  At most 500 placements per blog and theme (a save beyond is refused), which
+  At most 500 placements per site and theme (a save beyond is refused), which
   bounds the cold load below.
 
   A tile item may be placed any number of times, in any regions; editing the
@@ -743,7 +743,7 @@ per region.
 
 ### Rendering and its cost
 
-- The tile cache holds, per blog, theme, stage and language, every enabled
+- The tile cache holds, per site, theme, stage and language, every enabled
   placement with its compiled region sets and the rendered parts of its tile
   item that do not depend on the viewer (the `text` renderer's filtered body).
   It is filled by two statements (the placements of the theme; the tile items
@@ -764,7 +764,7 @@ per region.
   `performance_test` measures one fixed seed, the claim that the count does
   not grow with placements is a separate target,
   `crates/kernel/tests/tile_render_count_test.rs`, with the global statement
-  listener and a blog of its own, which renders a page with 2 and with 200
+  listener and a site of its own, which renders a page with 2 and with 200
   placements in one region and asserts equal statement lists.
 
 ## Menu links
@@ -856,13 +856,13 @@ needs it.
 
 ### Rendering costs no more than today
 
-- `config_menus` caches each menu on its own, keyed by blog, stage, language
+- `config_menus` caches each menu on its own, keyed by site, stage, language
   and menu name, so pages that render different menus never share a partial
   entry. A render asks for the menus its theme and its menu tiles name; the
   ones already cached cost nothing, and the missing ones are loaded together
-  by the statements below, never every menu of the blog, so the 10,000 link
+  by the statements below, never every menu of the site, so the 10,000 link
   bound per menu bounds a load. A write to a menu's links, its `menu` row or
-  an alias drops that blog's entries, as `invalidate_config_menus` does
+  an alias drops that site's entries, as `invalidate_config_menus` does
   today. A cold load runs one statement for the link items of the missing
   menus in the stage
   view, with the `menu` rows (their `max_depth` and code link overrides) and
@@ -881,7 +881,7 @@ needs it.
   old code, as its first commit) and must hold after it; the fixture's SQL text
   changes, its counts do not. The claim that the count does not grow with the
   links is a separate target, `crates/kernel/tests/menu_render_count_test.rs`,
-  with the global statement listener and a blog of its own: two menus of 1,000
+  with the global statement listener and a site of its own: two menus of 1,000
   links each and two of 3 links give equal statement lists.
 
 ## Aliases and redirects
@@ -994,7 +994,7 @@ setting come after this plan, on the storage BG15w leaves.
 
 - The request lookup stays the exact probe of the unique index, restricted to
   `match_kind = 0`, cached as today; a later pattern part loads the rows of
-  kinds 1 and 2 per blog into a compiled set consulted only on an exact miss,
+  kinds 1 and 2 per site into a compiled set consulted only on an exact miss,
   with no new column.
 - **Automatic redirects**: when an item's Live alias changes (a Live save or a
   publish), the old alias gets a redirect of `origin` 1 with `target_item_id`
@@ -1094,9 +1094,9 @@ Per read path:
   in-process caches; a tile or menu link write purges the site tag, as tile and
   menu writes do today; a media write purges the tags of the items that use it
   (from `item_reference`, by the queue when they are more than 1,000).
-- **Cross blog**: every new table and column is per blog; a `Media` field may
-  only name media of the item's blog; a menu link's target and parent must be
-  in its blog; a placement's tile must be in its blog.
+- **Cross site**: every new table and column is per site; a `Media` field may
+  only name media of the item's site; a menu link's target and parent must be
+  in its site; a placement's tile must be in its site.
 
 ## Performance at scale
 
@@ -1469,14 +1469,14 @@ store), BG11u (stages for non content kinds).
 10. **The Media field and its formatter (BG15k).**
     Scope: `FieldType::Media` (SDK addition) and `File` marked deprecated;
     its settings and the field UI offering it (and no longer offering `File`
-    for new fields); `check_item` judging allowed types, blog and
+    for new fields); `check_item` judging allowed types, site and
     viewability; `Media` values into `item_reference`; the formatter with one
     read per page; `performance_test` gains an item page and a gather page
     with `Media` fields.
     Migration: none.
     Tests first: `crates/kernel/tests/media_field_test.rs`: a field allowing
     images only refuses a document id through the form, JSON API and plugin
-    `save-item`; cardinality 2 refuses three; another blog's media is refused;
+    `save-item`; cardinality 2 refuses three; another site's media is refused;
     the formatter prints `alt`, an empty `alt` for a decorative image, and
     skips a deleted media id; `item_reference` holds the uses; a gather page of
     20 rows with media runs one media statement. Fails on `main`: no `Media`
@@ -1572,7 +1572,7 @@ store), BG11u (stages for non content kinds).
     config import of old `tile.*.yml` files as an item and a placement.
     Migration: one index, `-- no-transaction`.
     Tests first: `crates/kernel/tests/tile_admin_test.rs`: create a tile,
-    place it twice, export, import into a clean blog, compare; an old
+    place it twice, export, import into a clean site, compare; an old
     `tile.*.yml` imports; the library pages by cursor; the a11y sweep includes
     both screens. Fails on `main`.
     **Split if needed**: the tile library and the placement screen first;

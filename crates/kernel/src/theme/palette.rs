@@ -16,6 +16,9 @@
 //! breaking a rule refuses its theme with the palette, the mode, the rule and
 //! the numbers.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
+
 use serde::{Deserialize, Serialize};
 
 use super::accent;
@@ -29,6 +32,28 @@ pub const STATE_FILL: f64 = 0.10;
 pub const BUTTON_SECONDARY: f64 = 0.08;
 /// See [`BUTTON_SECONDARY`].
 pub const BUTTON_SECONDARY_HOVER: f64 = 0.14;
+
+/// What every code token colour reaches against every surface.
+const CODE_CONTRAST: f64 = 4.5;
+/// The most chroma the code token roles at a fixed hue are drawn with.
+const CODE_CHROMA: f64 = 0.12;
+/// The hues of the string, constant, function and type roles, as
+/// `static/css/base.css` draws them: `oklch(var(--code-l) var(--code-c) <hue>)`.
+pub const CODE_HUES: [f64; 4] = [145.0, 300.0, 230.0, 75.0];
+/// The steps a code token search moves in: [`Oklch::DECIMALS`] places, so
+/// what is checked is what a sheet writes.
+const CODE_STEPS: i32 = 10_000;
+
+/// What [`Tokens::code_lightness_chroma`] found, by the grounds it read. A
+/// palette's grounds never change and the search is most of what compiling
+/// its sheet costs, so each is searched once; cleared whole at
+/// [`CODE_FOUND_LIMIT`].
+static CODE_FOUND: LazyLock<Mutex<HashMap<Vec<u64>, (f64, f64)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// How many sets of grounds [`CODE_FOUND`] holds at most: more than every
+/// shipped palette's two modes.
+const CODE_FOUND_LIMIT: usize = 256;
 
 /// A colour scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +140,91 @@ impl Tokens {
             ("diff-add", self.diff_add),
             ("diff-del", self.diff_del),
         ]
+    }
+
+    /// `--code-l` and `--code-c` (`docs/design/themes.md`, "Code token
+    /// colours"): the lightness nearest `--surface-code`'s, towards the text,
+    /// at which every fixed hue code role ([`CODE_HUES`]) reaches 4.5:1 on
+    /// every surface, and the chroma they share there: `CODE_CHROMA`, or
+    /// less where one of the hues would leave the gamut.
+    pub fn code_lightness_chroma(&self) -> (f64, f64) {
+        // What the search reads: the surfaces, and which side of
+        // `--surface-code` the text is on.
+        let grounds: Vec<u64> = self
+            .surfaces()
+            .iter()
+            .flat_map(|c| [c.l, c.c, c.h])
+            .chain([self.text.l])
+            .map(f64::to_bits)
+            .collect();
+        // A poisoned lock only means another thread panicked holding it; the
+        // map is still a valid cache.
+        let found = || CODE_FOUND.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&hit) = found().get(&grounds) {
+            return hit;
+        }
+        let searched = self.search_code_lightness_chroma();
+        let mut cache = found();
+        if cache.len() >= CODE_FOUND_LIMIT {
+            cache.clear();
+        }
+        cache.insert(grounds, searched);
+        searched
+    }
+
+    fn search_code_lightness_chroma(&self) -> (f64, f64) {
+        let steps = f64::from(CODE_STEPS);
+        let at = |k: i32| {
+            let l = f64::from(k) / steps;
+            let c = CODE_HUES
+                .iter()
+                .map(|&h| {
+                    Oklch {
+                        l,
+                        c: CODE_CHROMA,
+                        h,
+                    }
+                    .fit_gamut()
+                    .c
+                })
+                .fold(CODE_CHROMA, f64::min);
+            // Down, so the chroma written stays in the gamut.
+            (l, (c * steps).floor() / steps)
+        };
+        let from = (self.surface_code.l * steps).round() as i32;
+        let to = if self.text.l < self.surface_code.l {
+            0
+        } else {
+            CODE_STEPS
+        };
+        at(nearest_passing(from, to, |k| {
+            let (l, c) = at(k);
+            CODE_HUES
+                .iter()
+                .all(|&h| self.reads_on_every_surface(Oklch { l, c, h }.to_oklab()))
+        }))
+    }
+
+    /// The share of `--text`, in percent to two places, that
+    /// `--code-comment` mixes with `--page` in OKLab: the least at which the
+    /// comment reaches 4.5:1 on every surface, so it sits on the text to page
+    /// line as near the page as it can.
+    pub fn comment_percent(&self) -> f64 {
+        let percent = |k: i32| f64::from(k) / 100.0;
+        let (text, page) = (self.text.to_oklab(), self.page.to_oklab());
+        percent(nearest_passing(0, CODE_STEPS, |k| {
+            self.reads_on_every_surface(text.mix(page, percent(k) / 100.0))
+        }))
+    }
+
+    /// Whether `colour`, as a display shows it, reaches 4.5:1 on every
+    /// surface: code sits on `--surface-code` in a theme that styles it, and
+    /// on the page or a card where one does not.
+    fn reads_on_every_surface(&self, colour: Oklab) -> bool {
+        let colour = colour.to_display();
+        self.surfaces()
+            .iter()
+            .all(|ground| contrast(colour, ground.to_linear()) >= CODE_CONTRAST)
     }
 
     /// Every rule of the design but the accent's, which [`accent::check`]
@@ -349,6 +459,21 @@ impl Tokens {
         }
         accent::check(self, self.accent).map(drop)
     }
+}
+
+/// The step between `fail`, where `passes` does not hold, and `pass`, where
+/// it does, nearest `fail` at which it holds, found by halving; `pass` when
+/// none nearer does.
+fn nearest_passing(mut fail: i32, mut pass: i32, passes: impl Fn(i32) -> bool) -> i32 {
+    while (pass - fail).abs() > 1 {
+        let middle = fail + (pass - fail) / 2;
+        if passes(middle) {
+            pass = middle;
+        } else {
+            fail = middle;
+        }
+    }
+    pass
 }
 
 /// A palette a theme offers, its token sets checked.

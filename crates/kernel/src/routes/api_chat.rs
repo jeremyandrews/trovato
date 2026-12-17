@@ -129,8 +129,8 @@ const CHAT_USAGE_SOURCE: &str = crate::services::ai_provider::KernelAiSource::Vi
 const CHAT_HISTORY_KEY: &str = "chat_history";
 
 /// The session key the chat history is kept under: [`CHAT_HISTORY_KEY`],
-/// with the blog appended in a `host` mode scope (hosted tenancy part 6), so
-/// a session that reaches two blogs never carries one blog's turns into the
+/// with the site appended in a `host` mode scope (hosted tenancy part 6), so
+/// a session that reaches two sites never carries one site's turns into the
 /// other's model request. Unchanged outside a scope.
 fn chat_history_key() -> String {
     match crate::tenant_scope::tenant() {
@@ -141,6 +141,92 @@ fn chat_history_key() -> String {
 
 /// Maximum length for assistant messages stored in session history.
 const MAX_ASSISTANT_MESSAGE_LEN: usize = 32_768;
+
+/// The turns of a stored history that make a whole exchange: each question
+/// directly followed by its answer, in order.
+///
+/// A question with no answer after it is left out: its stream failed, was cut
+/// off or is still running in another tab, or it was stored by a release that
+/// lost answers. Sent to the model, it reads as a question still to answer,
+/// and the next reply answers it again alongside the new one.
+fn answered_turns(history: Vec<ChatTurn>) -> Vec<ChatTurn> {
+    let mut turns = Vec::with_capacity(history.len());
+    let mut entries = history.into_iter().peekable();
+    while let Some(turn) = entries.next() {
+        if turn.role == ChatRole::User
+            && entries
+                .peek()
+                .is_some_and(|next| next.role == ChatRole::Assistant)
+        {
+            turns.push(turn);
+            if let Some(answer) = entries.next() {
+                turns.push(answer);
+            }
+        }
+    }
+    turns
+}
+
+/// The last `max_history_turns` exchanges of `history`.
+fn last_turns(history: Vec<ChatTurn>, max_history_turns: u32) -> Vec<ChatTurn> {
+    let max_entries = (max_history_turns as usize) * 2;
+    let skip = history.len().saturating_sub(max_entries);
+    history.into_iter().skip(skip).collect()
+}
+
+/// Store one exchange, the question and the reply its stream finished with,
+/// at the end of the conversation, trimmed to `max_history_turns`.
+///
+/// The two are stored together, once the reply is complete, so the history
+/// never holds a question without its answer and two exchanges that overlap
+/// (two tabs on one session) each stay a pair.
+///
+/// This runs inside the streamed response body, after the session layer has
+/// already written the session: it does that once, when the handler returns
+/// the response, before the body streams. A turn only inserted here would stay
+/// in memory and never reach the store, so the session is saved here
+/// explicitly. It is reloaded from the store first, so this request's copy
+/// from before the stream does not replace what other requests have written
+/// since (the next CSRF token, a language).
+///
+/// Nothing is stored when the session no longer exists: it ended meanwhile (a
+/// sign out), and a reply must not bring it back.
+async fn save_exchange(
+    session: &Session,
+    history_key: &str,
+    question: ChatTurn,
+    reply: String,
+    max_history_turns: u32,
+) {
+    if let Err(e) = session.load().await {
+        tracing::warn!(error = %e, "failed to reload the session to save the chat reply");
+        return;
+    }
+    let mut history: Vec<ChatTurn> = session
+        .get(history_key)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    // Reading a session the store no longer holds leaves it without an id.
+    if session.id().is_none() {
+        return;
+    }
+    history.push(question);
+    history.push(ChatTurn {
+        role: ChatRole::Assistant,
+        content: reply,
+        timestamp: chrono::Utc::now().timestamp(),
+    });
+    let history = last_turns(answered_turns(history), max_history_turns);
+    if let Err(e) = session.insert(history_key, &history).await {
+        tracing::warn!(error = %e, "failed to add the chat reply to the session history");
+        return;
+    }
+    if let Err(e) = session.save().await {
+        tracing::warn!(error = %e, "failed to save the session with the chat reply");
+    }
+}
 
 // =============================================================================
 // Handler
@@ -237,7 +323,8 @@ async fn chat_handler(
     };
     let provider_id = resolved.config.id.clone();
 
-    // Load conversation history from session
+    // Load conversation history from session: its whole exchanges, the
+    // last `max_history_turns` of them.
     let history_key = chat_history_key();
     let history: Vec<ChatTurn> = session
         .get(&history_key)
@@ -245,14 +332,7 @@ async fn chat_handler(
         .ok()
         .flatten()
         .unwrap_or_default();
-
-    // Trim history to max turns (each turn = user + assistant = 2 entries)
-    let max_entries = (config.max_history_turns as usize) * 2;
-    let history = if history.len() > max_entries {
-        history[history.len() - max_entries..].to_vec()
-    } else {
-        history
-    };
+    let history = last_turns(answered_turns(history), config.max_history_turns);
 
     // Build the core prompt with its substitutions
     let site_name = crate::models::SiteConfig::site_name_here(state.db())
@@ -316,16 +396,13 @@ async fn chat_handler(
         &message,
     );
 
-    // Save user message to session history BEFORE stream starts
-    let mut updated_history = history.clone();
-    updated_history.push(ChatTurn {
+    // The question is stored with its answer when the stream completes
+    // (`save_exchange`), never alone.
+    let question = ChatTurn {
         role: ChatRole::User,
         content: message.clone(),
         timestamp: chrono::Utc::now().timestamp(),
-    });
-    if let Err(e) = session.insert(&history_key, &updated_history).await {
-        tracing::warn!(error = %e, "failed to save user message to session history");
-    }
+    };
 
     // Execute streaming request using the same resolved provider used for budget check (no TOCTOU).
     // A failed start shows a sentence: the provider's own text is in the log
@@ -393,24 +470,14 @@ async fn chat_handler(
                             }
                             msg.truncate(end);
                         }
-                        let mut history: Vec<ChatTurn> = session_for_stream
-                            .get(&history_key_for_stream)
-                            .await
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default();
-                        history.push(ChatTurn {
-                            role: ChatRole::Assistant,
-                            content: msg,
-                            timestamp: chrono::Utc::now().timestamp(),
-                        });
-                        let max_entries = (max_history_turns as usize) * 2;
-                        if history.len() > max_entries {
-                            history = history[history.len() - max_entries..].to_vec();
-                        }
-                        if let Err(e) = session_for_stream.insert(&history_key_for_stream, &history).await {
-                            tracing::warn!(error = %e, "failed to save assistant message to session");
-                        }
+                        save_exchange(
+                            &session_for_stream,
+                            &history_key_for_stream,
+                            question.clone(),
+                            msg,
+                            max_history_turns,
+                        )
+                        .await;
                     }
 
                     // The send path recorded the call's usage and cost when
@@ -484,10 +551,56 @@ pub fn api() -> super::api::ApiRoutes {
 mod tests {
     use super::*;
 
-    /// A blog's chat history is kept apart from another blog's in one
+    fn turn(role: ChatRole, content: &str) -> ChatTurn {
+        ChatTurn {
+            role,
+            content: content.to_string(),
+            timestamp: 0,
+        }
+    }
+
+    fn contents(history: &[ChatTurn]) -> Vec<&str> {
+        history.iter().map(|t| t.content.as_str()).collect()
+    }
+
+    /// A question without its answer (a stream that failed or was cut off,
+    /// or a history from a release that lost answers) never reaches the model
+    /// again; whole exchanges are kept in order.
+    #[test]
+    fn only_answered_questions_are_kept() {
+        use ChatRole::{Assistant, User};
+        let history = vec![
+            turn(User, "q1"),
+            turn(User, "q2"),
+            turn(Assistant, "a2"),
+            turn(Assistant, "stray"),
+            turn(User, "q3"),
+            turn(Assistant, "a3"),
+            turn(User, "q4"),
+        ];
+        assert_eq!(contents(&answered_turns(history)), ["q2", "a2", "q3", "a3"]);
+        let questions_only = vec![turn(User, "q1"), turn(User, "q2"), turn(User, "q3")];
+        assert!(answered_turns(questions_only).is_empty());
+    }
+
+    /// The history keeps the last `max_history_turns` exchanges.
+    #[test]
+    fn the_history_keeps_the_last_turns() {
+        use ChatRole::{Assistant, User};
+        let history = vec![
+            turn(User, "q1"),
+            turn(Assistant, "a1"),
+            turn(User, "q2"),
+            turn(Assistant, "a2"),
+        ];
+        assert_eq!(contents(&last_turns(history.clone(), 1)), ["q2", "a2"]);
+        assert_eq!(contents(&last_turns(history, 5)), ["q1", "a1", "q2", "a2"]);
+    }
+
+    /// A site's chat history is kept apart from another site's in one
     /// session; outside a scope the key is the one it always was.
     #[tokio::test]
-    async fn the_chat_history_key_names_the_blog() {
+    async fn the_chat_history_key_names_the_site() {
         assert_eq!(chat_history_key(), CHAT_HISTORY_KEY);
         let on = |tenant| {
             crate::tenant_scope::scope(

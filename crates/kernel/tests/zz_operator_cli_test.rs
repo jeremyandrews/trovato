@@ -909,14 +909,16 @@ struct Server {
 impl Server {
     async fn start(database_url: &str) -> Self {
         let work = TempDir::new("serve");
-        let port = StdListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let child = command(database_url, &work)
+        // The server binds port 0 itself and says which port it got: a port
+        // chosen here and released first can be taken by another process
+        // before the server binds it.
+        let mut child = command(database_url, &work)
             .arg("serve")
-            .env("PORT", port.to_string())
+            .env("PORT", "0")
+            .env("RUST_LOG", "warn,trovato=info")
+            // The port is not known until the server has bound it, so the
+            // site address cannot name it.
+            .env("SITE_URL", "http://localhost:3000")
             .env("CRON_KEY", CRON_TEST_KEY)
             // Long enough that only an invalidation, never the TTL, can
             // explain a fresh read inside this test.
@@ -927,19 +929,50 @@ impl Server {
             // installer's site step) would refuse one test for another's
             // posts. The account lockout is unaffected.
             .env("TROVATO_RATE_LIMIT_LOGIN", "1000")
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .expect("spawn trovato serve");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let seen = port.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            // Bytes, not `lines()`: a line that is not UTF-8 must not stop the
+            // draining, or the server would write to a closed pipe.
+            let mut reader = tokio::io::BufReader::new(stdout);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                if !matches!(reader.read_until(b'\n', &mut raw).await, Ok(n) if n > 0) {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&raw);
+                if line.contains("Server listening")
+                    && let Some(port) = bound_port(&line)
+                {
+                    seen.store(port, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
         let mut server = Self {
             child,
-            base: format!("http://127.0.0.1:{port}"),
+            base: String::new(),
             _work: work,
         };
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
             if let Ok(Some(exit)) = server.child.try_wait() {
                 panic!("trovato serve exited ({exit}) before it was ready");
+            }
+            let bound = port.load(std::sync::atomic::Ordering::SeqCst);
+            if bound != 0 && server.base.is_empty() {
+                server.base = format!("http://127.0.0.1:{bound}");
+            }
+            if server.base.is_empty() {
+                assert!(Instant::now() < deadline, "server never reported its port");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
             }
             if server.get("/health/ready").await.map(|(s, _)| s) == Some(200) {
                 return server;
@@ -1054,6 +1087,30 @@ impl Server {
         let _ = self.child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(30), self.child.wait()).await;
     }
+}
+
+/// The port in the `bound=<address>:<port>` field of the server's startup
+/// line, which may be wrapped in colour codes.
+fn bound_port(line: &str) -> Option<u16> {
+    let mut plain = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    let rest = plain.split("bound=").nth(1)?;
+    let address: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ':')
+        .collect();
+    address.rsplit(':').next()?.parse().ok()
 }
 
 fn http() -> reqwest::Client {
@@ -2145,16 +2202,16 @@ mod interrupted_password_prompt {
 // trovato mail (B341)
 // =============================================================================
 
-/// `trovato mail limits` sets, merges and clears one blog's own limits in
-/// the place the mail workers read them, and leaves the rest of the blog's
-/// data alone; an unknown blog is refused.
+/// `trovato mail limits` sets, merges and clears one site's own limits in
+/// the place the mail workers read them, and leaves the rest of the site's
+/// data alone; an unknown site is refused.
 #[tokio::test]
-async fn mail_limits_set_merge_and_clear_a_blogs_own_limits() {
-    use trovato_kernel::services::mail_worker::{BlogMailLimits, blog_mail_limits};
+async fn mail_limits_set_merge_and_clear_a_sites_own_limits() {
+    use trovato_kernel::services::mail_worker::{SiteMailLimits, site_mail_limits};
     let db = migrated("cli_mail_limits").await;
     let tenant = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO tenant (id, name, machine_name, data) VALUES ($1, 'Blog', 'cli_blog', $2)",
+        "INSERT INTO tenant (id, name, machine_name, data) VALUES ($1, 'Blog', 'cli_site', $2)",
     )
     .bind(tenant)
     .bind(serde_json::json!({"theme": "kept"}))
@@ -2165,48 +2222,48 @@ async fn mail_limits_set_merge_and_clear_a_blogs_own_limits() {
     let ran = run(
         &db.url(),
         &[
-            "mail", "limits", "cli_blog", "--hourly", "200", "--daily", "1000",
+            "mail", "limits", "cli_site", "--hourly", "200", "--daily", "1000",
         ],
         "",
     )
     .await;
     assert_eq!(ran.code, Some(0), "{}", ran.all());
     assert!(
-        ran.stdout.contains("200 (this blog's own)"),
+        ran.stdout.contains("200 (this site's own)"),
         "{}",
         ran.all()
     );
-    let want = BlogMailLimits {
+    let want = SiteMailLimits {
         hourly: Some(200),
         daily: Some(1000),
         transactional_hourly: None,
     };
-    assert_eq!(blog_mail_limits(db.pool(), tenant).await.unwrap(), want);
+    assert_eq!(site_mail_limits(db.pool(), tenant).await.unwrap(), want);
 
     let ran = run(
         &db.url(),
-        &["mail", "limits", "cli_blog", "--transactional-hourly", "0"],
+        &["mail", "limits", "cli_site", "--transactional-hourly", "0"],
         "",
     )
     .await;
     assert_eq!(ran.code, Some(0), "{}", ran.all());
     assert_eq!(
-        blog_mail_limits(db.pool(), tenant).await.unwrap(),
-        BlogMailLimits {
+        site_mail_limits(db.pool(), tenant).await.unwrap(),
+        SiteMailLimits {
             transactional_hourly: Some(0),
             ..want
         },
-        "a limit not given keeps what the blog had"
+        "a limit not given keeps what the site had"
     );
     let logged: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM system_log WHERE log_type = 'config' AND message = 'blog mail limits saved'",
+        "SELECT count(*) FROM system_log WHERE log_type = 'config' AND message = 'site mail limits saved'",
     )
     .fetch_one(db.pool())
     .await
     .unwrap();
     assert_eq!(logged, 2);
 
-    let ran = run(&db.url(), &["mail", "limits", "cli_blog", "--clear"], "").await;
+    let ran = run(&db.url(), &["mail", "limits", "cli_site", "--clear"], "").await;
     assert_eq!(ran.code, Some(0), "{}", ran.all());
     assert!(ran.stdout.contains("(network default)"), "{}", ran.all());
     let data: serde_json::Value = sqlx::query_scalar("SELECT data FROM tenant WHERE id = $1")
@@ -2222,12 +2279,12 @@ async fn mail_limits_set_merge_and_clear_a_blogs_own_limits() {
 
     let ran = run(
         &db.url(),
-        &["mail", "limits", "no_such_blog", "--hourly", "1"],
+        &["mail", "limits", "no_such_site", "--hourly", "1"],
         "",
     )
     .await;
     assert_ne!(ran.code, Some(0), "{}", ran.all());
-    assert!(ran.stderr.contains("no blog"), "{}", ran.all());
+    assert!(ran.stderr.contains("no site"), "{}", ran.all());
 }
 
 /// `trovato mail suppress` and `unsuppress` change the list the workers
@@ -2330,15 +2387,15 @@ async fn mail_suppress_widens_a_complaint_and_suppressed_reads_the_list() {
 }
 
 /// Limits written by hand before B341 are read key by key, as the workers
-/// read them, so a merge keeps a good key beside a bad one; with no blog
-/// named, `limits` lists the blogs.
+/// read them, so a merge keeps a good key beside a bad one; with no site
+/// named, `limits` lists the sites.
 #[tokio::test]
 async fn mail_limits_merge_keeps_a_hand_written_limit() {
-    use trovato_kernel::services::mail_worker::{BlogMailLimits, blog_mail_limits};
+    use trovato_kernel::services::mail_worker::{SiteMailLimits, site_mail_limits};
     let db = migrated("cli_mail_legacy").await;
     let tenant = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO tenant (id, name, machine_name, data) VALUES ($1, 'Old blog', 'old_blog', $2)",
+        "INSERT INTO tenant (id, name, machine_name, data) VALUES ($1, 'Old site', 'old_site', $2)",
     )
     .bind(tenant)
     .bind(serde_json::json!({"mail_limits": {"hourly": 200, "daily": "1000"}}))
@@ -2347,14 +2404,14 @@ async fn mail_limits_merge_keeps_a_hand_written_limit() {
     .unwrap();
     let ran = run(
         &db.url(),
-        &["mail", "limits", "old_blog", "--transactional-hourly", "5"],
+        &["mail", "limits", "old_site", "--transactional-hourly", "5"],
         "",
     )
     .await;
     assert_eq!(ran.code, Some(0), "{}", ran.all());
     assert_eq!(
-        blog_mail_limits(db.pool(), tenant).await.unwrap(),
-        BlogMailLimits {
+        site_mail_limits(db.pool(), tenant).await.unwrap(),
+        SiteMailLimits {
             hourly: Some(200),
             daily: None,
             transactional_hourly: Some(5)
@@ -2363,7 +2420,7 @@ async fn mail_limits_merge_keeps_a_hand_written_limit() {
     );
     let ran = run(&db.url(), &["mail", "limits"], "").await;
     assert_eq!(ran.code, Some(0), "{}", ran.all());
-    assert!(ran.stdout.contains("old_blog  (Old blog)"), "{}", ran.all());
+    assert!(ran.stdout.contains("old_site  (Old site)"), "{}", ran.all());
 }
 
 // =============================================================================
@@ -3391,10 +3448,10 @@ async fn item_delete_reports_each_id_and_fails_on_an_unknown_one() {
     assert_eq!(count().await, 0);
 }
 
-/// A blog other than the default, for the hosted tests below.
-async fn second_blog(pool: &PgPool) -> Uuid {
+/// A site other than the default, for the hosted tests below.
+async fn second_site(pool: &PgPool) -> Uuid {
     let id = Uuid::now_v7();
-    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, 'B413 blog', $2)")
+    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, 'B413 site', $2)")
         .bind(id)
         .bind(format!("b413_{}", id.simple()))
         .execute(pool)
@@ -3421,16 +3478,16 @@ async fn menu_link_at(pool: &PgPool, tenant: Uuid, path: &str) -> Uuid {
     id
 }
 
-/// Deleting one blog's item takes that blog's menu link to the item's alias
-/// with it, and leaves another blog's link at the same path: the delete runs
-/// in the scope of the item's own blog, as a request on that blog would.
+/// Deleting one site's item takes that site's menu link to the item's alias
+/// with it, and leaves another site's link at the same path: the delete runs
+/// in the scope of the item's own site, as a request on that site would.
 #[tokio::test]
-async fn item_delete_leaves_another_blogs_menu_link_at_the_same_path() {
+async fn item_delete_leaves_another_sites_menu_link_at_the_same_path() {
     let _redis = IsolatedRedis::claim();
-    let db = migrated("b413_item_delete_blogs").await;
-    let work = TempDir::new("b413-item-delete-blogs");
-    let other = second_blog(db.pool()).await;
-    let id = seed_page_with_everything(db.pool(), "B413 blog item").await;
+    let db = migrated("b413_item_delete_sites").await;
+    let work = TempDir::new("b413-item-delete-sites");
+    let other = second_site(db.pool()).await;
+    let id = seed_page_with_everything(db.pool(), "B413 site item").await;
     let path = format!("/b413-{}", id.simple());
     let own = menu_link_at(
         db.pool(),
@@ -3450,9 +3507,9 @@ async fn item_delete_leaves_another_blogs_menu_link_at_the_same_path() {
         .unwrap();
     assert!(
         !left.contains(&own),
-        "the item's own blog's link went with it"
+        "the item's own site's link went with it"
     );
-    assert_eq!(left, vec![others], "the other blog's link is untouched");
+    assert_eq!(left, vec![others], "the other site's link is untouched");
 }
 
 /// The edge cache purge a delete records is handed to the enabled purge
@@ -3633,4 +3690,58 @@ async fn domain_check_refuses_settings_that_cannot_work() {
     .await;
     assert_ne!(ran.code, Some(0), "{}", ran.all());
     assert!(ran.all().contains("WEBAUTHN_RP_ID"), "{}", ran.all());
+}
+
+/// What a port chosen beforehand costs, and what the fix buys: a port probed
+/// free and released is taken by another process before the server binds it,
+/// and the server cannot start there ("Address already in use"). That is the
+/// race `Server::start` used to run on every start. It now asks for port 0 and
+/// reads the port the server bound from its startup line, so there is no
+/// window, and a server that starts reports a port nobody else holds.
+#[tokio::test]
+async fn a_server_binds_its_own_port_and_reports_it() {
+    let db = migrated("cli_port_race").await;
+
+    // The old window, closed by hand: a port another process holds when the
+    // server binds it. The squatter takes its port from the kernel and keeps
+    // it, so this setup has no window of its own.
+    let squatter = StdListener::bind("0.0.0.0:0").expect("the squatter takes a port");
+    let taken = squatter.local_addr().unwrap().port();
+    let work = TempDir::new("serve-taken");
+    let refused = tokio::time::timeout(
+        Duration::from_secs(120),
+        command(&db.url(), &work)
+            .arg("serve")
+            .env("PORT", taken.to_string())
+            .output(),
+    )
+    .await
+    .expect("serve exits when it cannot bind")
+    .unwrap();
+    assert!(!refused.status.success(), "serve cannot bind a taken port");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .to_lowercase()
+            .contains("address already in use")
+            || String::from_utf8_lossy(&refused.stdout)
+                .to_lowercase()
+                .contains("address already in use"),
+        "the refusal names the taken address"
+    );
+    drop(squatter);
+
+    // The fix: the server picks the port and says which. It answers there, and
+    // the port is held, so no other process can bind it.
+    let server = Server::start(&db.url()).await;
+    let port = bound_port(&format!(
+        "bound=0.0.0.0:{}",
+        server.base.rsplit(':').next().unwrap()
+    ))
+    .expect("the base address carries a port");
+    assert_ne!(port, 0);
+    assert!(
+        StdListener::bind(("0.0.0.0", port)).is_err(),
+        "the reported port is the one the server holds"
+    );
+    server.stop().await;
 }

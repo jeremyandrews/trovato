@@ -480,11 +480,11 @@ mod tests {
         // Names that only resemble a content permission need `full`.
         for p in [
             "create any article",
-            "edit own blog mail",
+            "edit own site mail",
             "delete revisions",
             "edit  content",
             "edit Article content",
-            "view own blog mail",
+            "view own site mail",
             "publish article content now",
             "administer article content",
         ] {

@@ -135,9 +135,13 @@ fixture four times. Now:
   minutes for runners after the build was done. So the Test job does not
   need Build tests: each shard sets up and then polls the run's artifacts
   for `prebuilt-tests` (stopping with Build tests' own conclusion if that
-  ends without one). The artifact is kept a day: re-running only a failed
-  shard reuses it within the day, and after that the shard fails saying to
-  re-run all jobs, which builds it again. A waiting shard holds its
+  ends without one). For a second or so as Build tests' upload finishes,
+  the listing's count and its list of artifacts can disagree, and an API
+  call can fail; both are asked again on the next poll, not read as an
+  expired artifact (B575y, [the cause](design/ci-flakes-2026-12/b575y-cause.md)).
+  The artifact is kept a day, then removed from the list: re-running only a
+  failed shard reuses it within the day; after that the shard waits until
+  its step's timeout and then says to re-run all jobs, which builds it again. A waiting shard holds its
   runner; measured against `needs:`, the shards still finished sooner.
 
 `scripts/ci-test-shard.sh` with neither variable set builds and runs a
@@ -177,12 +181,56 @@ Two images are published only to Docker Hub and stay there:
 `pgvector/pgvector` and the BuildKit builder the Cluster job's
 `docker/setup-buildx-action` starts (`moby/buildkit:buildx-stable-1`, named
 in the step so the check sees it).
-`scripts/ci-check-image-registries.py`, the Format job's first step, fails
+The image guard, `ci-check-image-registries` in `crates/ci-tools` (run in
+the Format job and by `scripts/pre-commit-check.sh`, see "How the guards
+run" below), fails
 on any other Docker Hub reference in a workflow, a compose file or a CI
 script (test scripts, which only feed it made up files, aside); an image
-with no mirror goes on its allowlist with the reason. The two exceptions
+with no mirror goes on its allowlist (`ALLOWED` in
+`crates/ci-tools/src/image_registries.rs`) with the reason. The two exceptions
 mean a Docker Hub outage can still fail the jobs that pull them. The production image (`docker-publish.yml`) still builds from
 Docker Hub by default.
+
+### No new Python
+
+New checks and tools are written in Rust, so the compiler checks their
+types before they run (B575u); the Python and shell checks from before
+stay where they are until each is ported (the flake gate and lint were, in
+B575v). `ci-check-no-new-python`, in the same crate and run next to the
+image guard, fails when a tracked `*.py` file is not on its allowlist
+(`ALLOWED_PYTHON` in `crates/ci-tools/src/no_new_python.rs`, the files from
+before the rule, each with its reason), and when an entry names a file that
+is no longer tracked, so the list only shrinks. Write a new check or tool as
+a binary in `crates/ci-tools` instead.
+
+### How the guards run
+
+The binaries in `crates/ci-tools` are built once per job and then called
+directly, never through `cargo run`, which ran a Cargo build on every call:
+a compile in the Format job, which had no build cache, and a freshness check
+of about a third of a second on each of the image guard's 47 cases in the
+macOS bash job (B575ad). `scripts/ci-tools-bin.sh`, sourced, defines `ci_tools_build`, which runs `cargo build --locked -p trovato-ci-tools`
+and exports one variable per binary (`CI_CHECK_IMAGE_REGISTRIES`,
+`CI_CHECK_NO_NEW_PYTHON`) holding the path Cargo reports for it, so it is right
+wherever `CARGO_TARGET_DIR` puts the build:
+
+```sh
+. ./scripts/ci-tools-bin.sh
+ci_tools_build
+"$CI_CHECK_IMAGE_REGISTRIES"
+```
+
+`scripts/pre-commit-check.sh`, `scripts/ci-scripts-test.sh`,
+`scripts/flake-lint.sh` and `scripts/flake-gate.sh` build through it. The
+flake gate job runs the flake scripts three times and restores a cache and unpacks prebuilt tests into `target/` between them, so
+each run checks the build itself (a freshness check after the first). The
+Format job builds in a step of its own, writes the paths to
+`$GITHUB_ENV` and runs each guard in its own step, with a `Swatinem/rust-cache`
+step saved on main like every other. A failed build leaves every
+binary's variable unset, so a guard cannot pass by running a path
+inherited from another build or checkout. A new binary in the crate gets its
+variable with no change to the helper. It needs `jq`, which the GitHub runners
+have.
 
 ### Unit tests under nextest, integration targets under libtest
 
@@ -414,8 +462,9 @@ skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
 
 ### The flake gate
 
-`scripts/flake-gate.sh` selects, by diff against the merge base with
-`origin/main` (the working tree included):
+`scripts/flake-gate.sh` (the `flake-gate` binary of `crates/ci-tools`, whose
+module docs in `src/flake_gate/mod.rs` are its specification) selects, by
+diff against the merge base with `origin/main` (the working tree included):
 
 - every test function the change adds or changes (a changed line anywhere from
   its first attribute to its closing brace, a line of a string literal
@@ -476,8 +525,9 @@ run on `main` tell apart. Fix the test, not the gate.
 In CI it is the *Flake gate* check, required for merge, from its own
 workflow (`.github/workflows/flake-gate.yml`) with no path filter, so a pull
 request CI's Markdown filter skips still reports it. It runs the flake lint
-and the gate's own tests (`scripts/flake_gate_test.py`), selects, and stops
-there in seconds when nothing is selected; otherwise it waits for the CI
+and the gate's own tests (`cargo test -p trovato-ci-tools flake_`), selects,
+and stops there in a few minutes, the toolchain and `crates/ci-tools` built,
+when nothing is selected; otherwise it waits for the CI
 run of the same commit and runs from its Build tests' prebuilt binaries, as a
 Test shard does (`scripts/ci-wait-prebuilt.sh`), with the Test job's services and
 switches (pgvector, the Pagefind CLI, MinIO), and builds only a selected unit

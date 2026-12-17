@@ -57,7 +57,7 @@ impl AdjustedAccent {
 }
 
 /// `#rrggbb`, as `ThemeSettings` stores it.
-fn from_hex(hex: &str) -> Option<Oklch> {
+pub(crate) fn from_hex(hex: &str) -> Option<Oklch> {
     let value = u32::from_str_radix(&parse_accent(hex)?[1..], 16).ok()?;
     let rgb = [16, 8, 0].map(|shift| linear_from_srgb(f64::from((value >> shift) & 0xff) / 255.0));
     Some(Oklch::from_linear(rgb))

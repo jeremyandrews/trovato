@@ -48,8 +48,9 @@ static DISPATCHER: OnceLock<Arc<TapDispatcher>> = OnceLock::new();
 /// `blog` type, and three of them change its settings and put them back. Run
 /// together they read each other's half-made changes, and a restore taken from
 /// a snapshot of another test's edit puts that edit back. So the tests that
-/// touch `blog` take turns, holding the turn through their cleanups.
-static BLOG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// touch `blog` take turns, holding the turn through their cleanups, in every
+/// process on the database.
+static SITE: common::SiteLock = common::SiteLock::new("type:blog");
 
 fn plugins_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -113,7 +114,7 @@ fn input_value(html: &str, name: &str) -> Option<String> {
 fn plugin_registration_writes_the_canonical_settings_shape() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(BLOG.lock().await);
+        SITE.hold().await;
         register_through_the_real_writer(app).await;
 
         let settings: serde_json::Value =
@@ -136,7 +137,7 @@ fn plugin_registration_writes_the_canonical_settings_shape() {
             .get("fields")
             .and_then(|v| v.as_array())
             .expect("the object must carry a 'fields' array");
-        assert_eq!(fields.len(), 2, "blog declares field_body and field_tags");
+        assert_eq!(fields.len(), 2, "site declares field_body and field_tags");
     });
 }
 
@@ -146,7 +147,7 @@ fn plugin_registration_writes_the_canonical_settings_shape() {
 fn a_database_round_trip_keeps_the_declared_fields() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(BLOG.lock().await);
+        SITE.hold().await;
         register_through_the_real_writer(app).await;
 
         // Drop anything the cache is holding, so this reads the database.
@@ -165,7 +166,7 @@ fn a_database_round_trip_keeps_the_declared_fields() {
         let names: Vec<&str> = def.fields.iter().map(|f| f.field_name.as_str()).collect();
         assert!(
             names.contains(&"field_body") && names.contains(&"field_tags"),
-            "a round trip through the database dropped blog's fields: {names:?}"
+            "a round trip through the database dropped site's fields: {names:?}"
         );
         assert!(
             def.fields
@@ -182,7 +183,7 @@ fn a_database_round_trip_keeps_the_declared_fields() {
 fn the_admin_add_form_renders_the_declared_fields() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(BLOG.lock().await);
+        SITE.hold().await;
         register_through_the_real_writer(app).await;
         app.state.content_types().invalidate(TYPE);
         app.state
@@ -214,7 +215,7 @@ fn the_admin_add_form_renders_the_declared_fields() {
 
         assert!(
             html.contains(r#"name="field_body""#),
-            "the add form rendered none of blog's declared fields"
+            "the add form rendered none of site's declared fields"
         );
         // An unlimited field is posted as `field_tags[0]`, `field_tags[1]`, …
         // and the form renders one empty slot for a new item.
@@ -231,7 +232,7 @@ fn the_admin_add_form_renders_the_declared_fields() {
 fn a_save_missing_a_required_field_is_refused() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(BLOG.lock().await);
+        SITE.hold().await;
         register_through_the_real_writer(app).await;
         app.state.content_types().invalidate(TYPE);
         app.state
@@ -275,7 +276,7 @@ fn a_save_missing_a_required_field_is_refused() {
         // Post a title and no field_body, which is required. The title is
         // spelled with `+` for its spaces, as a browser would send it.
         let form_body = format!(
-            "_token={csrf}&_form_build_id={build_id}&title=A+blog+post+with+no+body&status=1"
+            "_token={csrf}&_form_build_id={build_id}&title=A+site+post+with+no+body&status=1"
         );
         let response = app
             .request_with_cookies(
@@ -382,12 +383,12 @@ fn the_migration_repairs_a_legacy_array_shaped_row() {
 
 /// Read `blog`'s `settings` column as the database stores it, both as text (for
 /// byte comparison between boots) and as a value.
-async fn blog_settings(app: &TestApp) -> (String, serde_json::Value) {
+async fn site_settings(app: &TestApp) -> (String, serde_json::Value) {
     let text: String = sqlx::query_scalar("SELECT settings::text FROM item_type WHERE type = $1")
         .bind(TYPE)
         .fetch_one(&app.db)
         .await
-        .expect("read blog's settings");
+        .expect("read site's settings");
     let value = serde_json::from_str(&text).expect("settings is JSON");
     (text, value)
 }
@@ -404,7 +405,7 @@ fn field_names(settings: &serde_json::Value) -> Vec<String> {
 }
 
 /// `blog` as a fresh registry reads it from the database.
-async fn blog_from_a_fresh_registry(app: &TestApp) -> trovato_sdk::types::ContentTypeDefinition {
+async fn site_from_a_fresh_registry(app: &TestApp) -> trovato_sdk::types::ContentTypeDefinition {
     let registry =
         ContentTypeRegistry::new(app.db.clone(), Duration::from_secs(60), Default::default());
     registry
@@ -421,7 +422,7 @@ async fn blog_from_a_fresh_registry(app: &TestApp) -> trovato_sdk::types::Conten
 fn plugin_registration_keeps_admin_settings_and_fields_across_boots() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(BLOG.lock().await);
+        SITE.hold().await;
         app.restore_content_type_on_exit(TYPE).await;
 
         // Boot once.
@@ -433,8 +434,8 @@ fn plugin_registration_keeps_admin_settings_and_fields_across_boots() {
         let def = registry
             .get_or_load(TYPE)
             .await
-            .expect("load blog")
-            .expect("blog exists after registration");
+            .expect("load site")
+            .expect("site exists after registration");
         registry
             .update(
                 TYPE,
@@ -447,17 +448,17 @@ fn plugin_registration_keeps_admin_settings_and_fields_across_boots() {
                 }),
             )
             .await
-            .expect("update blog through the admin path");
+            .expect("update site through the admin path");
         registry
             .add_field(TYPE, "field_admin_note", "Admin note", "text")
             .await
-            .expect("add an admin field to blog");
+            .expect("add an admin field to site");
 
         let mut previous: Option<String> = None;
         for boot in 2..=3 {
             register_through_the_real_writer(app).await;
 
-            let (text, settings) = blog_settings(app).await;
+            let (text, settings) = site_settings(app).await;
             assert_eq!(
                 settings.get("probe_key"),
                 Some(&serde_json::json!("b34-probe")),
@@ -477,16 +478,16 @@ fn plugin_registration_keeps_admin_settings_and_fields_across_boots() {
             for name in ["field_body", "field_tags", "field_admin_note"] {
                 assert!(
                     names.iter().any(|n| n == name),
-                    "boot {boot} left blog without {name} in settings: {names:?}"
+                    "boot {boot} left site without {name} in settings: {names:?}"
                 );
             }
 
-            let def = blog_from_a_fresh_registry(app).await;
+            let def = site_from_a_fresh_registry(app).await;
             let cached: Vec<&str> = def.fields.iter().map(|f| f.field_name.as_str()).collect();
             for name in ["field_body", "field_tags", "field_admin_note"] {
                 assert!(
                     cached.contains(&name),
-                    "boot {boot}: a fresh registry reads blog without {name}: {cached:?}"
+                    "boot {boot}: a fresh registry reads site without {name}: {cached:?}"
                 );
             }
 
@@ -507,18 +508,18 @@ fn plugin_registration_keeps_admin_settings_and_fields_across_boots() {
 fn plugin_registration_wins_on_its_own_field_names() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(BLOG.lock().await);
+        SITE.hold().await;
         app.restore_content_type_on_exit(TYPE).await;
 
         register_through_the_real_writer(app).await;
-        let (_, declared) = blog_settings(app).await;
+        let (_, declared) = site_settings(app).await;
         let declared_order = field_names(&declared);
         let declared_body = declared["fields"]
             .as_array()
             .unwrap()
             .iter()
             .find(|f| f["field_name"] == "field_body")
-            .expect("blog declares field_body")
+            .expect("site declares field_body")
             .clone();
         assert_eq!(declared_body["required"], serde_json::json!(true));
 
@@ -528,7 +529,7 @@ fn plugin_registration_wins_on_its_own_field_names() {
             .update_field(TYPE, "field_body", "Edited by an admin", false, 1)
             .await
             .expect("edit field_body through the admin path");
-        let (_, edited) = blog_settings(app).await;
+        let (_, edited) = site_settings(app).await;
         assert_ne!(
             edited["fields"]
                 .as_array()
@@ -541,7 +542,7 @@ fn plugin_registration_wins_on_its_own_field_names() {
 
         register_through_the_real_writer(app).await;
 
-        let (text, settings) = blog_settings(app).await;
+        let (text, settings) = site_settings(app).await;
         let body = settings["fields"]
             .as_array()
             .unwrap()
@@ -567,7 +568,7 @@ fn plugin_registration_wins_on_its_own_field_names() {
 fn plugin_registration_keeps_an_admin_title_label() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(BLOG.lock().await);
+        SITE.hold().await;
         app.restore_content_type_on_exit(TYPE).await;
 
         register_through_the_real_writer(app).await;
@@ -577,8 +578,8 @@ fn plugin_registration_keeps_an_admin_title_label() {
         let def = registry
             .get_or_load(TYPE)
             .await
-            .expect("load blog")
-            .expect("blog exists after registration");
+            .expect("load site")
+            .expect("site exists after registration");
         registry
             .update(
                 TYPE,
@@ -603,7 +604,7 @@ fn plugin_registration_keeps_an_admin_title_label() {
             "registration reset the admin's title label"
         );
         assert_eq!(
-            blog_from_a_fresh_registry(app).await.title_label.as_deref(),
+            site_from_a_fresh_registry(app).await.title_label.as_deref(),
             Some("Headline"),
             "a fresh registry must read the admin's title label"
         );

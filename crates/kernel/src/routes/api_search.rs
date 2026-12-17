@@ -214,8 +214,8 @@ async fn expand_inner(state: AppState, session: Session, body: &ExpandRequest) -
 
     let ttl = state.runtime().search_expand_cache_ttl;
     let cache_key = expansion_cache_key(&body.query, &site_name, &site_slogan);
-    // One blog's searches never warm another's cache (hosted tenancy part 6):
-    // a hit would tell a visitor what another blog's visitors searched for.
+    // One site's searches never warm another's cache (hosted tenancy part 6):
+    // a hit would tell a visitor what another site's visitors searched for.
     // Unchanged outside a `host` scope.
     let cache_key = match crate::tenant_scope::tenant() {
         Some(tenant) => format!("{cache_key}:{tenant}"),
@@ -1005,11 +1005,7 @@ async fn ai_caller(
         )
         .into_response());
     }
-    let caller = if viewer.authenticated {
-        AiCaller::user(viewer.id, SEARCH_USAGE_SOURCE)
-    } else {
-        AiCaller::anonymous(SEARCH_USAGE_SOURCE)
-    };
+    let caller = AiCaller::for_context(&viewer, SEARCH_USAGE_SOURCE);
     Ok((viewer, caller))
 }
 

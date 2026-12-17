@@ -13,7 +13,8 @@
 //!
 //! The drain claims by `plugin_name`, so all tests here share the one
 //! `test_queue_worker` plugin and would steal each other's rows if run
-//! concurrently. They are serialized on [`SERIAL`] and run on one shared
+//! concurrently. They are serialized on [`SERIAL`] and [`TURN`] (in every
+//! process on the database) and run on one shared
 //! runtime ([`RT`]) — a std `Mutex` held across `block_on` gives OS-thread-level
 //! serialization that a cross-runtime async mutex cannot — and each test cleans
 //! the queue on entry.
@@ -40,8 +41,15 @@ const FIXTURE: &str = "test_queue_worker";
 /// repository; `trovato_spam` has the same property and ships in this tree.)
 const SECOND_WORKER: &str = "trovato_spam";
 
-/// Serializes queue tests at the OS-thread level (see module docs).
+/// Serializes queue tests at the OS-thread level (see module docs): the
+/// in-process half of the turn; [`TURN`] is the half every other process on
+/// the database (and every other file using the fixture) waits on.
 static SERIAL: Mutex<()> = Mutex::new(());
+
+/// The advisory lock name for the fixture's queue, shared with every file that
+/// drives `test_queue_worker`.
+static TURN: trovato_kernel_test_common::SiteLock =
+    trovato_kernel_test_common::SiteLock::new("plugin:test_queue_worker");
 
 /// One shared multi-thread runtime for all queue tests, so pool connections are
 /// never created on one runtime and reused on another.
@@ -56,7 +64,10 @@ static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 /// whole (blocking) `block_on`, so concurrent test threads wait at the OS level.
 fn serial<F: std::future::Future<Output = ()>>(body: F) {
     let _guard = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    RT.block_on(body);
+    // No `TestApp` here installs it, and a reqwest client needs it: alone,
+    // the target panicked "No provider set".
+    trovato_kernel::tls::install_crypto_provider();
+    RT.block_on(TURN.hold_while(body));
 }
 
 /// One shared fixture dispatcher for the whole test binary — a fresh
@@ -289,7 +300,7 @@ fn enqueue_host_fn_sets_priority_and_delay() {
         // one priority 10 / no delay, one priority 0 / delay 3600.
         let disp = dispatcher();
         let state = RequestState::new(
-            UserContext::background(),
+            UserContext::system_unloaded(),
             RequestServices::for_background(pool.clone(), None, None, reqwest::Client::new())
                 .with_plugin_runtime(disp.runtime().clone()),
         );

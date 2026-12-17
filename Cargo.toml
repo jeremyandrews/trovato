@@ -4,6 +4,7 @@ members = [
     "crates/kernel",
     "crates/doc-convert",
     "crates/money",
+    "crates/ci-tools",
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",
     "crates/test-utils",
@@ -53,6 +54,8 @@ members = [
     "plugins/test_form_taps_b",
     "plugins/test_route_share_a",
     "plugins/test_route_share_b",
+    "plugins/test_user_export",
+    "plugins/test_user_export_bad",
     # 0.102 AI Assistant e2e fixture: declares an assistant scope with a read
     # tool, a write tool and a failing tool, plus a deliberately invalid scope
     # so the registry's drop-and-warn path is exercised by a real plugin.
@@ -116,6 +119,7 @@ members = [
     # handler and JSON-LD, to show the item page cleans it; built with
     # --target wasm32-wasip1.
     "plugins/test_view_output",
+    "plugins/test_multipart_echo",
     # FR-8 (Story 3.8) reference plugin: the canonical tap_field_access
     # implementation (Cairn tier + Ritrovo role patterns). Real, enableable
     # plugin; built with --target wasm32-wasip1 like the other plugin cdylibs.
@@ -139,9 +143,9 @@ members = [
     # confined to its own timers; built with --target wasm32-wasip1.
     "plugins/test_timer",
     "plugins/test_mail_slot_faulty",
-    # BG54a fixture: a plugin table declared per blog (`blog_tables`); built
+    # BG54a fixture: a plugin table declared per site (`site_tables`); built
     # with --target wasm32-wasip1.
-    "plugins/test_blog_tables",
+    "plugins/test_site_tables",
     "plugins/test_text_translate",
 ]
 # B216 dev tool: decodes Pagefind indexes and proves per page tokenizing

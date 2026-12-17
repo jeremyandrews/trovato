@@ -143,16 +143,16 @@ async fn who_can(
             .fetch_all(state.db())
             .await
             .unwrap_or_default();
-            // Each role's row, by id: a network with many blogs has many
+            // Each role's row, by id: a network with many sites has many
             // roles.
             let mut row_of: std::collections::HashMap<uuid::Uuid, usize> =
                 std::collections::HashMap::new();
-            for (id, name, permission, blog_role) in held {
+            for (id, name, permission, site_role) in held {
                 if let Some(&row) = row_of.get(&id) {
                     rows[row].holds.push(permission);
                     continue;
                 }
-                let everyone = everyone_holding(id, blog_role.as_deref());
+                let everyone = everyone_holding(id, site_role.as_deref());
                 let members = if everyone.is_some() {
                     0
                 } else {
@@ -183,15 +183,15 @@ async fn who_can(
 }
 
 /// Who holds the role `id` without being assigned it, `None` for a role
-/// held by its members alone: the network's two implicit roles, and a blog's
-/// own two (`blog_role` is its name on its blog), held on that blog's host
+/// held by its members alone: the network's two implicit roles, and a site's
+/// own two (`site_role` is its name on its site), held on that site's host
 /// as the network's are elsewhere (BG52b). The anonymous role's grants are
 /// never a signed in account's.
-fn everyone_holding(id: uuid::Uuid, blog_role: Option<&str>) -> Option<&'static str> {
-    if id == well_known::ANONYMOUS_ROLE_ID || blog_role == Some(well_known::ANONYMOUS_ROLE_NAME) {
+fn everyone_holding(id: uuid::Uuid, site_role: Option<&str>) -> Option<&'static str> {
+    if id == well_known::ANONYMOUS_ROLE_ID || site_role == Some(well_known::ANONYMOUS_ROLE_NAME) {
         Some("Everyone who is not signed in")
     } else if id == well_known::AUTHENTICATED_ROLE_ID
-        || blog_role == Some(well_known::AUTHENTICATED_ROLE_NAME)
+        || site_role == Some(well_known::AUTHENTICATED_ROLE_NAME)
     {
         Some("Everyone who is signed in")
     } else {
@@ -205,10 +205,10 @@ mod tests {
 
     #[test]
     fn the_implicit_roles_are_held_by_who_they_say() {
-        let blog_role = uuid::Uuid::now_v7();
+        let site_role = uuid::Uuid::now_v7();
         for (id, name) in [
             (well_known::ANONYMOUS_ROLE_ID, None),
-            (blog_role, Some(well_known::ANONYMOUS_ROLE_NAME)),
+            (site_role, Some(well_known::ANONYMOUS_ROLE_NAME)),
         ] {
             assert_eq!(
                 everyone_holding(id, name),
@@ -218,7 +218,7 @@ mod tests {
         }
         for (id, name) in [
             (well_known::AUTHENTICATED_ROLE_ID, None),
-            (blog_role, Some(well_known::AUTHENTICATED_ROLE_NAME)),
+            (site_role, Some(well_known::AUTHENTICATED_ROLE_NAME)),
         ] {
             assert_eq!(
                 everyone_holding(id, name),
@@ -226,9 +226,9 @@ mod tests {
                 "{name:?}"
             );
         }
-        assert_eq!(everyone_holding(blog_role, Some("author")), None);
-        // A network role is never a blog's implicit role, whatever its name.
-        assert_eq!(everyone_holding(blog_role, None), None);
+        assert_eq!(everyone_holding(site_role, Some("author")), None);
+        // A network role is never a site's implicit role, whatever its name.
+        assert_eq!(everyone_holding(site_role, None), None);
     }
 
     #[test]

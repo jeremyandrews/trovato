@@ -58,7 +58,7 @@ pub async fn candidates(
         "limit": limit,
         "network_wide": network_wide,
     });
-    let state = RequestState::new(UserContext::background(), services(db, &dispatcher));
+    let state = RequestState::new(UserContext::system_unloaded(), services(db, &dispatcher));
     let outcome = dispatcher
         .dispatch_to_plugin_outcome("tap_ranked_candidates", &request.to_string(), PLUGIN, state)
         .await;
@@ -203,7 +203,7 @@ pub async fn pgvector_available(db: &PgPool) -> bool {
 }
 
 /// Write one embedding row directly, as the plugin's host call does: the
-/// row takes the item's blog. For a test that seeds vectors to rank.
+/// row takes the item's site. For a test that seeds vectors to rank.
 ///
 /// # Panics
 ///

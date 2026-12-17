@@ -19,7 +19,7 @@
 //! - an `account.created` security event for every account, the
 //!   administrator's with `details.admin`, in the transaction that writes them.
 //!
-//! The blog plugin's own gathers give the site its listing (`/blog`), term
+//! The `trovato_blog` plugin's own gathers give the site its listing (`/blog`), term
 //! pages (`/blog/tag/<slug>`) and feeds. Search vectors are built by the
 //! item trigger as each post is written. Comments are written with the
 //! comment triggers that update their post off: their text is not in the
@@ -27,7 +27,7 @@
 //!
 //! It does nothing when the same site is already there, and refuses any other
 //! database that is not empty: a different generated site, a run that did not
-//! finish, or a real site. `--demo themes` writes the theme demo blogs instead
+//! finish, or a real site. `--demo themes` writes the theme demo sites instead
 //! ([`demo`]), under the same rule.
 
 use std::sync::Arc;
@@ -157,11 +157,11 @@ pub async fn generate(
             ..GenerateReport::default()
         });
     }
-    let blog: bool =
+    let has_blog_type: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type WHERE type = 'blog')")
             .fetch_one(pool)
             .await?;
-    if !blog {
+    if !has_blog_type {
         bail!(
             "the `blog` item type is missing: install and enable the trovato_blog plugin \
              (`trovato plugin install trovato_blog && trovato plugin enable trovato_blog`)"
@@ -492,11 +492,11 @@ async fn already_generated(pool: &PgPool, wanted: &serde_json::Value) -> Result<
             "this database already holds a generated site ({existing}); generate into an empty one"
         );
     }
-    // A migrated database starts with the anonymous user, the default blog
+    // A migrated database starts with the anonymous user, the service accounts, the default site
     // and the Live stage tag, and nothing else any of these tables hold.
     let has_content: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM item) OR EXISTS (SELECT 1 FROM comment) \
-         OR EXISTS (SELECT 1 FROM users WHERE id <> '00000000-0000-0000-0000-000000000000') \
+         OR EXISTS (SELECT 1 FROM users WHERE id <> '00000000-0000-0000-0000-000000000000' AND service_kind IS NULL) \
          OR EXISTS (SELECT 1 FROM category_tag WHERE id <> $1) \
          OR EXISTS (SELECT 1 FROM file_managed) \
          OR EXISTS (SELECT 1 FROM tenant WHERE id <> $2)",

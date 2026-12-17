@@ -353,7 +353,7 @@ pub fn family(id: FontId) -> Option<&'static Family> {
     FAMILIES.iter().find(|family| family.id == id)
 }
 
-/// The URL of the blog's body face to preload: its roman file, if the body
+/// The URL of the site's body face to preload: its roman file, if the body
 /// face is a web font.
 pub fn preload_url(body: FontId) -> Option<&'static str> {
     family(body).map(|family| family.roman.url)

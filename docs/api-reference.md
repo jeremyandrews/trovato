@@ -663,8 +663,8 @@ answers what would go. **Response (200):** `{"stage_id", "entity_key",
 stage holds no such entry; 400 for a staged menu link that a menu link not on
 the stage hangs under, since removing it would change that link.
 
-Review, publish and discard answer 400 on a blog's own host: stages are
-worked on from the network host.
+Review, publish and discard answer 400 on a site's own host: stages are
+worked on from the main site.
 
 ---
 

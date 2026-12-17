@@ -76,7 +76,7 @@
 //! The message is queued in the site's one outbox
 //! ([`EmailService`](crate::services::email::EmailService), BG18) and sent by
 //! the kernel's mail workers, with the transport, `from` address, retries,
-//! per blog limits and suppression the kernel's own mail gets. **A return of 0
+//! per site limits and suppression the kernel's own mail gets. **A return of 0
 //! means accepted for delivery, not delivered**; `ERR_MAIL_SEND_FAILED` means it
 //! could not be queued. A plugin cannot configure its own delivery, and cannot
 //! hammer an SMTP host: its mail waits in the queue like everyone else's.

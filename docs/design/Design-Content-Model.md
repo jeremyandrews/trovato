@@ -69,7 +69,7 @@ them with the type.
 | `filter_values` | JSONB | A copy of the filterable fields, kept by a trigger. |
 | `comment_mode` | TEXT | A per item override of the type's comment setting. |
 | `retention_days` | INTEGER | A per item retention period. |
-| `tenant_id` | UUID | The blog the row belongs to. |
+| `tenant_id` | UUID | The site the row belongs to. |
 
 Beside the GIN indexes there are B-tree indexes on `type`, `author_id`,
 `status`, `created`, `changed`, `stage_id`, `language` and `item_group_id`.
@@ -239,7 +239,7 @@ A field is unique when its definition's `settings.constraints.unique` is
 it: `Text`, `Email`, `Integer`, `Link`, `Telephone` and `Date`; the type save
 refuses it on any other (`content::unique::setting_problem`, through
 `field_definition_problem`). A unique field never holds the same value twice
-within one type on one blog, and the database decides it, for every writer.
+within one type on one site, and the database decides it, for every writer.
 
 **Claims.** `item_unique` holds one row per value of a unique field, keyed
 `(tenant_id, item_type, field, value_key)`, with the item that holds it
@@ -286,7 +286,7 @@ discard releases what only the discarded revision held.
 lands (BG11p4b), `unique` can be turned on, or its rule changed (its
 `case_insensitive`, or the field's kind), only for a field that holds no
 value on any item of the type (or any stage revision of one); a trigger on
-`item_type` and `blog_item_type` refuses it otherwise, whatever writes the
+`item_type` and `site_item_type` refuses it otherwise, whatever writes the
 definition (the admin, a plugin's declaration, a config import). It takes the
 type's unique lock exclusively first, so an item write that read the
 definitions before the change waits or is waited for. Turning it off, or
@@ -296,7 +296,7 @@ removing the field, deletes the field's claims in the same statement.
 
 `item_reference` records which items reference which: one row per
 `(target_id, source_id, field, stage_id)`, the primary key, with
-`source_live_published` and the source's blog in `tenant_id`. Both item
+`source_live_published` and the source's site in `tenant_id`. Both item
 columns reference `item(id)` `ON DELETE CASCADE`, so deleting either side
 deletes its rows. It is a lookup index, rebuildable from the fields, never a
 second source of truth (`content::references`). In this release its rows come
@@ -306,7 +306,7 @@ item join later ([media-tiles-menus-as-items.md](media-tiles-menus-as-items.md#t
 
 **What a row means.** A reference value is a uuid string, `{"target_id": …}`
 or `{"value": …}`, or a list of those; each names one target. A row is
-written only for a target that is an item of the source's blog and is not
+written only for a target that is an item of the source's site and is not
 the source itself. `stage_id` is the stage whose values hold the reference:
 the item row's own (`LIVE_STAGE_ID` for a Live item, the stage of an item
 made in one), or the stage of an open stage revision. `source_live_published`
@@ -317,7 +317,7 @@ write's transaction, so every writer named above keeps them: once it has
 read the type's definitions, a type with a field that names items rewrites
 the holder's rows for its stage in one statement (insert the new, delete the
 gone, set `source_live_published` on the rest) when its references change.
-The definitions are those of the item's own blog, so a blog's override of a
+The definitions are those of the item's own site, so a site's override of a
 type counts. A status change sets `source_live_published` on the item's Live
 rows through the `item_reference_published` trigger on `item`, whatever
 statement changes it; a write that changes no status runs nothing for it. An
@@ -342,9 +342,9 @@ a target's (the cascade of a target's delete, and "what links here");
 "does a published Live item use this target" with one probe. No read uses
 `OFFSET`.
 
-**Rebuild.** `trovato references rebuild [--blog <name>]` rewrites every
+**Rebuild.** `trovato references rebuild [--site <name>]` rewrites every
 item's rows, and its open stage revisions', 1,000 items per transaction with
-their rows locked, in each blog's own scope so its types' definitions apply.
+their rows locked, in each site's own scope so its types' definitions apply.
 It runs online and is idempotent; it fills the table after the upgrade that
 adds it (the migration creates it empty) and repairs what nothing else
 rewrites: a change of a type's field definitions that turns a field into, or
@@ -450,6 +450,7 @@ grants (`ROLE_GRANTS`) step 6 reads; the group predicate
 | `/api/v1/items/autocomplete` | `ItemService::title_prefix_candidates` | over approximation of the published items (group predicate), then `check_access` |
 | Front page | `Item::list_promoted` | over approximation (published, promoted, Live), then `check_access` |
 | Plugin `query-items` | `Item::list_filtered_on_stages` | over approximation (requested stages), then `check_access` for a user |
+| Series and book listings (plugins) | `trovato_series` `tap_item_view`, `trovato_book` `load_book`, `load_books`: plugin `query-raw` | over approximation (type, status, a JSON field, a plugin table), then `visible-items`, which decides each id with `ItemService::access_batch` |
 | Dashboard "your content" panel | `routes::admin_dashboard::your_content` | not a visibility predicate: the viewer's own items (`author_id`), each checked for `edit` then `view` before it is linked; its two counts are of the viewer's own items |
 
 Administration listings (`/admin/content`, moderation, reports) are gated by

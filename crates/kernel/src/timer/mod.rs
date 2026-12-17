@@ -155,7 +155,7 @@ pub const CLAIM_SQL: &str = "WITH due AS ( \
      t.repeat_secs, t.attempts, t.claim_token, t.last_lateness_ms AS lateness_ms, t.tenant_id";
 
 /// The claim of a `host` mode install: the same timers, taken in turns across
-/// blogs (`$1` resource `timers`, `$2` blogs to visit, `$3` timers per blog,
+/// sites (`$1` resource `timers`, `$2` sites to visit, `$3` timers per site,
 /// `$4` timers in all, `$5` scope, `$6` this server, `$7` lease seconds). A
 /// scheduled timer is due at `run_at` and a running one when its lease
 /// `claimed_until` runs out; one index serves both. Public so the benchmark
@@ -464,9 +464,9 @@ pub enum TimerRefused {
     /// No such timer.
     #[error("no such timer")]
     NotFound,
-    /// Another blog holds a timer of this owner and name. A name is unique per
-    /// owner install wide until the key gains the blog (BG66b).
-    #[error("another blog already holds a timer of this name")]
+    /// Another site holds a timer of this owner and name. A name is unique per
+    /// owner install wide until the key gains the site (BG66b).
+    #[error("another site already holds a timer of this name")]
     NameTaken,
     /// The database failed.
     #[error("the timer could not be stored: {0}")]
@@ -537,11 +537,11 @@ pub async fn set(
         return Err(TimerRefused::PayloadTooLarge { size, max });
     }
 
-    // The blog setting the timer: the request's blog, or none (the network).
+    // The site setting the timer: the request's site, or none (the network).
     let tenant = crate::tenant_scope::job_tenant();
     let mut tx = pool.begin().await?;
     if owner != KERNEL_OWNER {
-        // One registration per owner and blog at a time, so two concurrent ones cannot
+        // One registration per owner and site at a time, so two concurrent ones cannot
         // both pass the count.
         sqlx::query(
             "SELECT pg_advisory_xact_lock(hashtext('scheduled_timer:' || $1 || ':' || $2::text))",
@@ -664,9 +664,9 @@ pub async fn cancel(pool: &PgPool, owner: &str, name: &str) -> Result<bool> {
     Ok(gone.unwrap_or(0) > 0)
 }
 
-/// Cancel `owner`'s timer `name` set from the current blog (or the network),
-/// the host function's cancel: a plugin enabled on two blogs cancels only
-/// the calling blog's timer.
+/// Cancel `owner`'s timer `name` set from the current site (or the network),
+/// the host function's cancel: a plugin enabled on two sites cancels only
+/// the calling site's timer.
 pub async fn cancel_scoped(pool: &PgPool, owner: &str, name: &str) -> Result<bool> {
     let gone: Option<i64> = sqlx::query_scalar(
         "WITH gone AS (DELETE FROM scheduled_timer WHERE owner = $1 AND name = $2 \
@@ -683,7 +683,7 @@ pub async fn cancel_scoped(pool: &PgPool, owner: &str, name: &str) -> Result<boo
     Ok(gone.unwrap_or(0) > 0)
 }
 
-/// `owner`'s timer `name` set from the current blog (or the network), the
+/// `owner`'s timer `name` set from the current site (or the network), the
 /// host function's get.
 pub async fn get_scoped(pool: &PgPool, owner: &str, name: &str) -> Result<Option<Timer>> {
     Ok(sqlx::query_as(safe_sql!(
@@ -952,7 +952,7 @@ struct Claimed {
     attempts: i32,
     claim_token: Uuid,
     lateness_ms: i64,
-    /// The blog that set the timer; `None` is the network.
+    /// The site that set the timer; `None` is the network.
     tenant_id: Option<Uuid>,
 }
 
@@ -1185,8 +1185,8 @@ impl TimerService {
     }
 
     /// [`Self::claim`] for a `host` mode install: timers are taken in turns
-    /// across blogs, at most [`crate::background_fair::blog_cap`] of one blog
-    /// while another has timers due, and a second claim fills what the blogs
+    /// across sites, at most [`crate::background_fair::site_cap`] of one site
+    /// while another has timers due, and a second claim fills what the sites
     /// visited could not.
     async fn claim_fair(&self, limit: usize) -> Result<Vec<Claimed>> {
         if limit == 0 {
@@ -1230,7 +1230,7 @@ impl TimerService {
             attempt: claimed.attempts,
         };
         let started = std::time::Instant::now();
-        // Under the blog that set the timer, as a queued job runs on its blog.
+        // Under the site that set the timer, as a queued job runs on its site.
         let outcome = crate::tenant_scope::for_job(claimed.tenant_id, async {
             if claimed.attempts > MAX_ATTEMPTS {
                 // Claimed again after a lease ran out more often than a failure

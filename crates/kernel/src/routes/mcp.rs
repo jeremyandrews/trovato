@@ -173,7 +173,7 @@ fn host_of(origin: &str) -> Option<String> {
 }
 
 /// Whether `origin` is the site itself: the host of `SITE_URL`, or the address
-/// of a hosted blog. The port is not compared, so a development client on
+/// of a hosted site. The port is not compared, so a development client on
 /// another port of the same host is the same site.
 fn origin_allowed(state: &AppState, origin: &HeaderValue) -> bool {
     let Some(host) = origin.to_str().ok().and_then(host_of) else {

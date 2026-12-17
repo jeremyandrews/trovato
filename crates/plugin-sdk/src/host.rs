@@ -2307,6 +2307,16 @@ pub fn ai_request(_request: &crate::types::AiRequest) -> Result<crate::types::Ai
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "trovato:kernel/item-api")]
 unsafe extern "C" {
+    #[link_name = "visible-items"]
+    fn __item_visible(
+        ids_ptr: i32,
+        ids_len: i32,
+        op_ptr: i32,
+        op_len: i32,
+        out_ptr: i32,
+        out_max_len: i32,
+    ) -> i32;
+
     #[link_name = "list-translations"]
     fn __item_list_translations(ids_ptr: i32, ids_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
 
@@ -2385,6 +2395,38 @@ pub fn delete_translation(item_id: &str, language: &str) -> Result<bool, i32> {
     }
 }
 
+/// Which of `ids` the user the plugin is acting for may perform `operation`
+/// (`"view"`, `"edit"`, `"delete"`) on, in the order given, decided by the
+/// kernel's item access check in one batched read. Ids naming no item are
+/// dropped. Use it on the ids a `query_raw` listing found, before showing
+/// a title, a link or a count. At most 1,000 ids per call. From cron or a
+/// queue worker, `item_background` returns every id that exists.
+///
+/// # Errors
+///
+/// A host error code; see [`crate::host_errors`], "Item API". More than 1,000
+/// ids is [`crate::host_errors::ERR_ITEM_VISIBLE_IDS_TOO_MANY`].
+#[cfg(target_arch = "wasm32")]
+pub fn visible_items(ids: &[String], operation: &str) -> Result<Vec<String>, i32> {
+    let json = serde_json::to_string(ids).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    item_call(|out, max| unsafe {
+        __item_visible(
+            json.as_ptr() as i32,
+            json.len() as i32,
+            operation.as_ptr() as i32,
+            operation.len() as i32,
+            out,
+            max,
+        )
+    })
+}
+
+/// Filter item ids by access (stub for native testing, returns the input).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn visible_items(ids: &[String], _operation: &str) -> Result<Vec<String>, i32> {
+    Ok(ids.to_vec())
+}
+
 /// List translations (stub for native testing, always empty).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn list_translations(_item_ids: &[&str]) -> Result<Vec<crate::types::ItemTranslation>, i32> {
@@ -2424,10 +2466,10 @@ pub fn delete_translation(_item_id: &str, _language: &str) -> Result<bool, i32> 
 /// with or stored into a column that is not text (a `uuid`, a number,
 /// `jsonb`) is cast to the column's type by the kernel (0.107.0, BG54a).
 ///
-/// On a hosted network's blog host, a call over a table whose rows each belong
-/// to one blog (the kernel's per blog tables, and a plugin's own tables listed
-/// in `[capabilities] blog_tables`) reads that blog's rows only and stores
-/// that blog.
+/// On a hosted network's site host, a call over a table whose rows each belong
+/// to one site (the kernel's per site tables, and a plugin's own tables listed
+/// in `[capabilities] site_tables`) reads that site's rows only and stores
+/// that site.
 pub mod db {
     /// The item id the native `similarity_search` stub answers with.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2654,7 +2696,7 @@ pub mod db {
     /// Rank the rows of an embedding table this plugin owns by cosine distance
     /// to `vector`: `{"table", "vector", "model", "limit", "network_wide"?}`.
     /// Returns `{item_id}` objects, nearest first (`limit` at most 50000), scoped
-    /// by the kernel to the request's blog.
+    /// by the kernel to the request's site.
     ///
     /// # Errors
     ///
@@ -2681,9 +2723,9 @@ pub mod db {
 
     /// Store one embedding in a table this plugin owns:
     /// `{"table", "item_id", "field_name", "model", "vector"}`. The row replaces
-    /// the one of the same item, field and model; its blog is the item's.
+    /// the one of the same item, field and model; its site is the item's.
     /// Returns the rows written, empty when the item does not exist on the
-    /// request's blog. For the `trovato_semantic` plugin only.
+    /// request's site. For the `trovato_semantic` plugin only.
     ///
     /// # Errors
     ///

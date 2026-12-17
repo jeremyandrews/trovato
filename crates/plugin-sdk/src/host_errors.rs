@@ -462,9 +462,9 @@ pub const ERR_AI_OPERATION_UNSUPPORTED: i32 = -41;
 /// a missing item there, and writes `null` exactly as a missing id does, so a
 /// plugin cannot use the error to confirm that a draft exists.
 ///
-/// The structured `db` writes return it too, on a blog's own host, for a row
-/// of a table that takes its item's blog (`book_page`, `item_translation`,
-/// `editing_lock`, `doc_ingest_status`) that names an item the blog does not
+/// The structured `db` writes return it too, on a site's own host, for a row
+/// of a table that takes its item's site (`book_page`, `item_translation`,
+/// `editing_lock`, `doc_ingest_status`) that names an item the site does not
 /// hold.
 pub const ERR_ITEM_ACCESS_DENIED: i32 = -60;
 
@@ -526,6 +526,13 @@ pub const ERR_ITEM_INVALID_FIELDS: i32 = -65;
 ///
 /// Added by B257.
 pub const ERR_ITEM_SEARCH_IDS_TOO_MANY: i32 = -67;
+
+/// `visible-items` was given more than 1,000 item ids. Nothing was decided:
+/// the list is refused, never truncated, because a silently shortened list
+/// would hide items the plugin never learns it dropped.
+///
+/// Added by B435.
+pub const ERR_ITEM_VISIBLE_IDS_TOO_MANY: i32 = -68;
 
 // =============================================================================
 // Text format errors (`trovato:kernel/text-format`)

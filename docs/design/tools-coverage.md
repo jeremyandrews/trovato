@@ -158,17 +158,24 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | gather, text formats, languages and translations | POST | `/admin/gather/{id}/save` | `gather_admin::save_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance` | `admin_appearance::appearance_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/performance` | `admin_performance::handle_post` | pending |
-| stage, workflow, configuration, appearance | POST | `/admin/config/plugins/off` | `admin_blog_plugins::turn_off` | pending |
-| stage, workflow, configuration, appearance | POST | `/admin/config/plugins/on` | `admin_blog_plugins::turn_on` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/plugins/off` | `admin_site_plugins::turn_off` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/plugins/on` | `admin_site_plugins::turn_on` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/site` | `admin_config::site_config_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/site/maintenance` | `admin_config::maintenance_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/site/test-email` | `admin_config::test_email` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/webhooks/add` | `admin_webhook::add_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/webhooks/{id}/delete` | `admin_webhook::delete_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/webhooks/{id}/deliveries/{delivery}/redeliver` | `admin_webhook::redeliver` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/webhooks/{id}/edit` | `admin_webhook::edit_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/webhooks/{id}/rotate` | `admin_webhook::rotate` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/config/webhooks/{id}/test` | `admin_webhook::send_test` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/preferences` | `admin_shell::preferences_save` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/preferences/nav` | `admin_shell::save_nav_state` | allowlisted: the signed in person's own admin menu open state (a per user display preference, not site content) |
 | stage, workflow, configuration, appearance | POST | `/admin/proposals/{id}/apply` | `admin_proposals::apply_proposal` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/proposals/{id}/reject` | `admin_proposals::reject_proposal` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/recovery` | `recovery::admin_recovery_save` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/reports/page-not-found/settings` | `admin_reports::save_page_not_found_settings` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/stage/select` | `admin::select_stage` | allowlisted: session plumbing: the stage indicator's form for which stage this session works in, not site data |
 | stage, workflow, configuration, appearance | POST | `/admin/stage/switch` | `admin::switch_stage` | allowlisted: session plumbing: which stage this session views, not site data |
 | stage, workflow, configuration, appearance | POST | `/admin/structure/stages/add` | `admin_stage::add_stage_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/structure/stages/{id}/delete` | `admin_stage::delete_stage` | pending |
@@ -189,17 +196,18 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | stage, workflow, configuration, appearance | POST | `/admin/system/ai/off/confirm` | `admin_ai_switch::confirm` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/system/ai/on` | `admin_ai_switch::on` | pending |
 | search, queue, timers, plugins | POST | `/admin/config/search` | `admin_search::save_form` | pending |
-| search, queue, timers, plugins | POST | `/admin/network/blogs` | `admin_network::create_blog` | pending |
-| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/domains` | `admin_network::add_domain` | pending |
-| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/domains/primary` | `admin_network::set_primary_domain` | pending |
-| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/domains/remove` | `admin_network::remove_domain` | pending |
-| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/members` | `admin_network::add_member` | pending |
-| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/members/remove` | `admin_network::remove_member` | pending |
-| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/plugins/assign` | `admin_network::assign_plugin` | pending |
-| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/plugins/unassign` | `admin_network::unassign_plugin` | pending |
-| search, queue, timers, plugins | POST | `/admin/network/blogs/{blog}/status` | `admin_network::set_status` | pending |
 | search, queue, timers, plugins | POST | `/admin/network/plugins` | `admin_network::save_policies` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/sites` | `admin_network::create_site` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/sites/{site}/domains` | `admin_network::add_domain` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/sites/{site}/domains/primary` | `admin_network::set_primary_domain` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/sites/{site}/domains/remove` | `admin_network::remove_domain` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/sites/{site}/members` | `admin_network::add_member` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/sites/{site}/members/remove` | `admin_network::remove_member` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/sites/{site}/plugins/assign` | `admin_network::assign_plugin` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/sites/{site}/plugins/unassign` | `admin_network::unassign_plugin` | pending |
+| search, queue, timers, plugins | POST | `/admin/network/sites/{site}/status` | `admin_network::set_status` | pending |
 | search, queue, timers, plugins | POST | `/admin/plugins/toggle` | `plugin_admin::toggle_plugin` | pending |
+| search, queue, timers, plugins | POST | `/admin/plugins/{name}/settings` | `plugin_admin::plugin_settings_submit` | pending |
 | search, queue, timers, plugins | POST | `/admin/reports/cron` | `admin_reports::run_cron_now` | pending |
 | search, queue, timers, plugins | POST | `/admin/reports/cron/queue-runner` | `admin_reports::save_queue_runner_settings` | pending |
 | search, queue, timers, plugins | POST | `/admin/reports/cron/scheduler` | `admin_reports::save_scheduler_settings` | pending |

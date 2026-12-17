@@ -40,6 +40,25 @@ on AI: attribution trailers and tool mentions accumulate in the history and tell
 a future reader nothing they need. The same rule applies to `Co-Authored-By`
 trailers of any kind.
 
+Four things hold the rule for tool attribution, so it does not rest on memory.
+Turn on the repository's git hooks once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+The `commit-msg` hook then deletes attribution lines from your message as you
+commit, and refuses the commit if any is left (the same line turns on the fmt
+and clippy `pre-commit` hook). Claude Code sessions run that line themselves at
+start, unless a hooks path is already set in their environment, and read
+`.claude/settings.json`, which turns the tool's own commit and pull request
+attribution off. The Attribution check in CI fails a pull request whose title,
+body or commits carry attribution, or whose commits name the tool as author or
+committer, and is required for merge. And a squash merge takes its message from
+the pull request's title and body, never from the branch's commits. What counts
+as attribution is in `.config/attribution-patterns.txt`, and
+`scripts/attribution-check.sh` is the one script the hook and CI run.
+
 ## Before submitting
 
 Run the local check script, which mirrors CI:
@@ -189,7 +208,7 @@ rules that come up most:
 The kernel enables; plugins implement. If it is a feature, it is a plugin. If it
 is infrastructure that plugins depend on, it is kernel.
 
-A new table, in the kernel or in a plugin, is added to `TABLES` (and `EXPORT_ORDER` if it holds blog data) in
+A new table, in the kernel or in a plugin, is added to `TABLES` (and `EXPORT_ORDER` if it holds site data) in
 `crates/kernel/src/tenant_scope/inventory.rs`, and to the Inventory in
 [docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md); a unit test fails
 naming the table until it is.

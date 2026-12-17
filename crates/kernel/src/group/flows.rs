@@ -98,8 +98,8 @@ pub(super) async fn write_content(
     group_id: Uuid,
     item_id: Uuid,
 ) -> Result<()> {
-    // The new item and the group are on one blog (hosted tenancy part 7):
-    // a group on another blog is refused as a missing one is.
+    // The new item and the group are on one site (hosted tenancy part 7):
+    // a group on another site is refused as a missing one is.
     let group: Option<Uuid> = sqlx::query_scalar(
         "SELECT g.tenant_id FROM item g JOIN item i ON i.id = $2 AND i.tenant_id = g.tenant_id \
          WHERE g.id = $1 FOR SHARE OF g",
@@ -152,8 +152,8 @@ impl GroupService {
     // -----------------------------------------------------------------------
 
     async fn group_and_type(&self, group_id: Uuid) -> Result<(Item, GroupType)> {
-        // Another blog's group is not a group here, as a missing one is not;
-        // its type is the one its own blog sees.
+        // Another site's group is not a group here, as a missing one is not;
+        // its type is the one its own site sees.
         let (item, tenant) = Item::find_by_id_with_tenant(&self.pool, group_id)
             .await?
             .filter(|(_, tenant)| crate::tenant_scope::admits(*tenant))
@@ -304,7 +304,7 @@ impl GroupService {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<UserGroup>, i64)> {
-        // The user's groups on the current request's blog only.
+        // The user's groups on the current request's site only.
         let tenant = crate::tenant_scope::sql_filter("gm.tenant_id");
         let rows: Vec<UserGroup> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT g.id AS group_id, g.title, g.type AS group_type, gm.state, \
@@ -494,7 +494,7 @@ impl GroupService {
     }
 
     fn authenticated(user: &UserContext) -> Result<()> {
-        if user.authenticated && !user.id.is_nil() {
+        if matches!(user.actor(), crate::tap::Actor::User(_)) {
             Ok(())
         } else {
             Err(GroupError::AnonymousMember.into())
@@ -894,7 +894,7 @@ impl GroupService {
                 .await?;
             }
             None => {
-                let owner = (!actor.id.is_nil()).then_some(actor.id);
+                let owner = matches!(actor.actor(), crate::tap::Actor::User(_)).then_some(actor.id);
                 insert_member(&mut tx, group_id, user_id, owner, MemberState::Invited).await?;
                 sqlx::query(
                     "UPDATE group_relationship SET data = $3 WHERE group_id = $1 \
@@ -1002,7 +1002,7 @@ impl GroupService {
         if matches!(&current, Some((s, _)) if s == "active") {
             return Err(GroupError::AlreadyMember.into());
         }
-        let owner = (!actor.id.is_nil()).then_some(actor.id);
+        let owner = matches!(actor.actor(), crate::tap::Actor::User(_)).then_some(actor.id);
         Self::activate(
             &mut tx,
             group_id,
@@ -1071,21 +1071,46 @@ impl GroupService {
 
     /// Delete the invitations past their expiry, with a `delete` event each.
     /// Returns how many, at most [`EXPIRY_BATCH`] a call (a backlog is cleared
-    /// by calling again). Safe to run from any server at any time.
+    /// by calling again, or by [`sweep_invitations`](Self::sweep_invitations)).
+    /// Safe to run from any server at any time.
+    ///
+    /// An invitation names an existing account and stores no address of its
+    /// own, so deleting the relationship removes the membership record. Its
+    /// notification mail is a mail outbox row, under the mail retention windows.
     pub async fn expire_invitations(&self) -> Result<u64> {
         self.expire_invitations_in(None).await
     }
 
+    /// Call [`expire_invitations`](Self::expire_invitations) until a call
+    /// returns fewer than [`EXPIRY_BATCH`] rows, or `budget` has passed (a
+    /// call under way finishes first). What the cron run does each tick.
+    pub async fn sweep_invitations(&self, budget: std::time::Duration) -> Result<u64> {
+        let deadline = std::time::Instant::now() + budget;
+        let mut total = 0;
+        loop {
+            let n = self.expire_invitations().await?;
+            total += n;
+            if n < EXPIRY_BATCH as u64 || std::time::Instant::now() >= deadline {
+                return Ok(total);
+            }
+        }
+    }
+
     /// [`expire_invitations`](Self::expire_invitations), narrowed to one group
     /// when `group` is given.
+    ///
+    /// One statement takes the batch across every site. Each deleted row then
+    /// has its events run in its own site's scope (the row's `tenant_id`, the
+    /// group's), as a job enqueued on that site would: the network's rows run
+    /// unscoped, as network jobs do.
     pub async fn expire_invitations_in(&self, group: Option<Uuid>) -> Result<u64> {
-        let gone: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        let gone: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
             "DELETE FROM group_relationship WHERE id IN (\
                  SELECT id FROM group_relationship WHERE kind = 'member' AND state = 'invited' \
                  AND COALESCE((data->>'expires')::bigint, 9223372036854775807) <= $1 \
                  AND ($3::uuid IS NULL OR group_id = $3) \
                  ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED) \
-             RETURNING group_id, target_id",
+             RETURNING group_id, target_id, tenant_id",
         )
         .bind(now())
         .bind(EXPIRY_BATCH)
@@ -1093,12 +1118,23 @@ impl GroupService {
         .fetch_all(&self.pool)
         .await
         .context("expire invitations")?;
-        for (group_id, user_id) in &gone {
-            self.rules().forget_user(*user_id).await;
-            if let Ok(Some(group)) = Item::find_by_id(&self.pool, *group_id).await {
-                self.member_event("delete", "expire", &group, *user_id, None, None)
-                    .await;
-            }
+        // A batch is often one group's: load each group once.
+        let mut groups: std::collections::HashMap<Uuid, Option<Item>> =
+            std::collections::HashMap::new();
+        for (group_id, user_id, tenant) in &gone {
+            let site = Some(*tenant).filter(|t| *t != crate::models::tenant::DEFAULT_TENANT_ID);
+            crate::tenant_scope::for_job(site, async {
+                self.rules().forget_user(*user_id).await;
+                if !groups.contains_key(group_id) {
+                    let found = Item::find_by_id(&self.pool, *group_id).await.ok().flatten();
+                    groups.insert(*group_id, found);
+                }
+                if let Some(Some(group)) = groups.get(group_id) {
+                    self.member_event("delete", "expire", group, *user_id, None, None)
+                        .await;
+                }
+            })
+            .await;
         }
         Ok(gone.len() as u64)
     }

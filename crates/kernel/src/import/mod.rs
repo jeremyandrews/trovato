@@ -35,7 +35,6 @@ use uuid::Uuid;
 
 use crate::cache::generation::CacheKind;
 use crate::state::AppState;
-use crate::tap::UserContext;
 
 pub use export::{export_books, export_groups, export_users};
 pub use record::RECORD_TYPES;
@@ -177,7 +176,7 @@ pub(crate) struct Run<'a> {
     /// The site every row this run reads by id or writes belongs to: the
     /// tenant scope's (`tenant_scope::write_tenant`), the default tenant
     /// outside one. A record naming an id another site holds fails
-    /// ([`refuse_other_site`]), so a job for one blog never reads or writes
+    /// ([`refuse_other_site`]), so a job for one site never reads or writes
     /// another's rows.
     pub(crate) tenant: Uuid,
     /// The site's default language, for a record that names none.
@@ -293,7 +292,7 @@ pub(crate) async fn import_from<R: BufRead>(
         .await?
         .map(|l| l.id)
         .unwrap_or_else(|| "en".to_string());
-    let operator = UserContext::administrator(Uuid::nil(), Vec::new());
+    let operator = crate::services::operator::context(state).await?;
     let mut run = Run {
         state,
         tx: state
@@ -634,17 +633,59 @@ pub(crate) fn require_order(created: i64, changed: i64) -> Result<()> {
     Ok(())
 }
 
+/// The author or owner `id` a record names, as an account of this site.
+///
+/// The nil id is read as the site's `deleted user` account, as the upgrade
+/// migration reads it: an export from an install before accounts were explicit
+/// wrote it for content whose author was gone (or that configuration import
+/// wrote). Another site's service account is this site's account of the same
+/// kind: service accounts are per site and are not exported, so content moved
+/// between sites keeps what it was (kept, or written by background work). No
+/// row is written with the nil id.
+pub(crate) async fn author_of(run: &mut Run<'_>, id: Uuid) -> Result<Uuid> {
+    use crate::models::user::{ServiceKind, User};
+    let kind = if id.is_nil() {
+        Some(ServiceKind::Deleted)
+    } else {
+        let other: Option<String> = sqlx::query_scalar(
+            "SELECT service_kind FROM users WHERE id = $1 AND tenant_id <> $2 \
+             AND service_kind IN ('system', 'deleted')",
+        )
+        .bind(id)
+        .bind(run.tenant)
+        .fetch_optional(&mut *run.tx)
+        .await
+        .context("failed to look up an author")?;
+        match other.as_deref() {
+            Some("system") => Some(ServiceKind::System),
+            Some(_) => Some(ServiceKind::Deleted),
+            None => None,
+        }
+    };
+    match kind {
+        Some(kind) => User::service_account_id(&mut run.tx, run.tenant, kind).await,
+        None => Ok(id),
+    }
+}
+
 /// Refuse a user id that is neither stored nor on an earlier line.
 pub(crate) async fn require_user(run: &mut Run<'_>, id: Uuid, what: &str) -> Result<()> {
-    let found: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM users WHERE id = $1 \
-         AND (tenant_id = $2 OR id = '00000000-0000-0000-0000-000000000000') FOR KEY SHARE",
-    )
-    .bind(id)
-    .bind(run.tenant)
-    .fetch_optional(&mut *run.tx)
-    .await
-    .context("failed to look up a user")?;
+    // The nil id names no account: an item, revision or file record's is read
+    // as the site's `deleted user` first ([`author_of`]), and an anonymous
+    // comment keeps it as its author marker (`comment::import_comment`).
+    if id.is_nil() {
+        anyhow::bail!(
+            "{what} is the nil UUID, which names no account: name a real one (the site's \
+             `deleted user` account for content whose author is gone)"
+        );
+    }
+    let found: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 AND tenant_id = $2 FOR KEY SHARE")
+            .bind(id)
+            .bind(run.tenant)
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to look up a user")?;
     if found.is_none() {
         anyhow::bail!("{what} {id} is not a user (stored, or on an earlier line)");
     }

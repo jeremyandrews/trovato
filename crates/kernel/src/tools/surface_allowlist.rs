@@ -199,6 +199,11 @@ pub const ROUTES_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "POST",
+        "/admin/stage/select",
+        "session plumbing: the stage indicator's form for which stage this session works in, not site data",
+    ),
+    (
+        "POST",
         "/admin/preferences/nav",
         "the signed in person's own admin menu open state (a per user display preference, not site content)",
     ),

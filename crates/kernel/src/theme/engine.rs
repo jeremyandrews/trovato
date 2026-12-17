@@ -44,12 +44,12 @@ impl tera::Filter for TextFormatFilter {
     }
 }
 
-/// What a render is for: an `/admin` page or not, and which blog.
+/// What a render is for: an `/admin` page or not, and which site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderScope {
     /// An `/admin` page, drawn by the network's admin theme.
     pub admin: bool,
-    /// The blog whose theme draws every other page.
+    /// The site whose theme draws every other page.
     pub tenant: uuid::Uuid,
 }
 
@@ -63,7 +63,7 @@ tokio::task_local! {
 }
 
 /// Run `f`, a request for `path`, with the theme chosen for that path: the
-/// admin theme for `/admin`, the blog's theme otherwise. The blog is the
+/// admin theme for `/admin`, the site's theme otherwise. The site is the
 /// request's hosted tenancy scope (`crate::tenant_scope`), or the default
 /// tenant outside one, which is every request on a single site install.
 pub async fn scope_request<F: std::future::Future>(path: &str, f: F) -> F::Output {
@@ -89,9 +89,9 @@ pub fn current_render_scope() -> Option<RenderScope> {
     RENDER_SCOPE.try_with(|scope| *scope).ok()
 }
 
-/// The current render scope's blog, as a front end (not `/admin`) scope:
+/// The current render scope's site, as a front end (not `/admin`) scope:
 /// what a mail a request sends after its answer renders in.
-pub fn current_blog_scope() -> Option<RenderScope> {
+pub fn current_site_scope() -> Option<RenderScope> {
     current_render_scope().map(|scope| RenderScope {
         admin: false,
         ..scope
@@ -99,7 +99,7 @@ pub fn current_blog_scope() -> Option<RenderScope> {
 }
 
 /// Run `f` in `scope`, or in no render scope for `None`: how a task spawned
-/// off a request (a mail sent after the response) names the blog it
+/// off a request (a mail sent after the response) names the site it
 /// renders for, since a spawned task does not inherit the request's.
 pub async fn in_render_scope<F: std::future::Future>(
     scope: Option<RenderScope>,
@@ -129,81 +129,33 @@ impl Default for ActiveThemes {
     }
 }
 
-/// Class values kept on a `<span>` inside sanitized Markdown.
-///
-/// The token classes Prism and highlight.js apply, and nothing else. They matter
-/// only for HTML that arrives already highlighted — a client-side highlighter
-/// adds its spans in the browser, long after this runs, so it never meets the
-/// sanitizer at all. What that highlighter *does* need is the `language-` class
-/// on the block, which is what [`is_allowed_class`] keeps.
-const HIGHLIGHT_TOKEN_CLASSES: [&str; 34] = [
-    // highlight.js
-    "hljs",
-    // Prism's marker class, applied alongside a token type below.
-    "token",
-    // Token types, shared in spelling by both highlighters.
-    "atrule",
-    "attr-name",
-    "attr-value",
-    "boolean",
-    "builtin",
-    "cdata",
-    "class-name",
-    "comment",
-    "constant",
-    "deleted",
-    "doctype",
-    "entity",
-    "function",
-    "important",
-    "inserted",
-    "keyword",
-    "namespace",
-    "number",
-    "operator",
-    "prolog",
-    "property",
-    "punctuation",
-    "regex",
-    "selector",
-    "string",
-    "symbol",
-    "tag",
-    "url",
-    "variable",
-    // Emphasis a highlighter applies to a token; harmless, and dropping them
-    // makes highlighted output look wrong for no gain.
-    "bold",
-    "italic",
-    "highlighted",
-];
+/// Whether `name`, the part of a `language-` class after the prefix, is a
+/// language name: lowercase ASCII letters, digits, `+`, `#` and `-`, at most
+/// 32 of them, so the class cannot carry an arbitrary value.
+pub(crate) fn is_language_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'#' | b'-')
+        })
+}
 
-/// Whether one class value survives sanitization on `element`.
-///
-/// `language-rust` and `lang-rust` on the block, a highlighter's token class on a
-/// span, and nothing else. A language name is bounded to the characters real ones
-/// use, so `language-` cannot smuggle an arbitrary value into the attribute.
+/// Whether one class value survives sanitization on `element`: a language
+/// name ([`is_language_name`]) syntect knows on `code`, a highlighted
+/// token's `tok-` class (lowercase letters and `-`) on a span, and nothing
+/// else.
 fn is_allowed_class(element: &str, class: &str) -> bool {
-    if let Some(language) = class
-        .strip_prefix("language-")
-        .or_else(|| class.strip_prefix("lang-"))
-    {
-        return matches!(element, "code" | "pre")
-            && !language.is_empty()
-            && language.len() <= 32
-            && language
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '#' | '.'));
+    match element {
+        "code" => class.strip_prefix("language-").is_some_and(|name| {
+            is_language_name(name) && crate::content::block_render::is_known_language(name)
+        }),
+        "span" => class
+            .strip_prefix(crate::content::block_render::TOKEN_CLASS_PREFIX)
+            .is_some_and(|atom| {
+                !atom.is_empty() && atom.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+            }),
+        _ => false,
     }
-
-    // highlight.js namespaces its own token classes; Prism does not.
-    if let Some(rest) = class.strip_prefix("hljs-") {
-        return element == "span"
-            && !rest.is_empty()
-            && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-    }
-
-    element == "span" && HIGHLIGHT_TOKEN_CLASSES.contains(&class)
 }
 
 /// Whether a `class` value on a table cell or footnote element survives
@@ -367,6 +319,64 @@ fn markdown_events<'a>(source: &'a str) -> impl Iterator<Item = pulldown_cmark::
         })
 }
 
+/// The bytes of fenced code one Markdown render highlights, across all its
+/// fences. A long Rust file of 71 KB took about 49 ms to highlight and
+/// sanitize as Markdown in a release build, about what the old inline
+/// highlighting took for the same file, so this budget keeps a render's
+/// highlighting under that however many fences it has. A fence that does
+/// not fit in what is left is drawn as escaped plain text.
+const HIGHLIGHT_BUDGET: usize = 64 * 1024;
+
+/// `events` with each fenced code block that names a language drawn by
+/// [`crate::content::block_render::code_block`], highlighted as a block
+/// editor code block is while the render's [`HIGHLIGHT_BUDGET`] lasts. The
+/// language is the info string's first word.
+fn highlight_fences<'a>(
+    events: impl Iterator<Item = pulldown_cmark::Event<'a>>,
+) -> impl Iterator<Item = pulldown_cmark::Event<'a>> {
+    use crate::content::block_render::{code_block, plain_code_block};
+    use pulldown_cmark::{CodeBlockKind, CowStr, Event, Tag, TagEnd};
+
+    let mut budget = HIGHLIGHT_BUDGET;
+    let mut fence: Option<(CowStr<'a>, String)> = None;
+    events.filter_map(move |event| {
+        if let Some((_, code)) = fence.as_mut() {
+            return match event {
+                Event::Text(text) => {
+                    code.push_str(&text);
+                    None
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    let (info, code) = fence.take()?;
+                    // `rust,ignore`, as rustdoc writes it, is Rust.
+                    let language = info
+                        .split(|c: char| c.is_whitespace() || c == ',')
+                        .next()
+                        .unwrap_or_default();
+                    let mut block = if code.len() <= budget {
+                        budget -= code.len();
+                        code_block(&code, language)
+                    } else {
+                        plain_code_block(&code, language)
+                    };
+                    block.push('\n');
+                    Some(Event::Html(block.into()))
+                }
+                event => Some(event),
+            };
+        }
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
+                if !info.trim().is_empty() =>
+            {
+                fence = Some((info, String::new()));
+                None
+            }
+            event => Some(event),
+        }
+    })
+}
+
 /// Render Markdown to sanitized HTML, rewriting headings so none is above
 /// `min_heading` (1 leaves them alone).
 ///
@@ -384,7 +394,10 @@ pub fn render_markdown(text: &str, min_heading: usize) -> String {
     };
 
     let mut html_output = String::new();
-    pulldown_cmark::html::push_html(&mut html_output, markdown_events(&processed));
+    pulldown_cmark::html::push_html(
+        &mut html_output,
+        highlight_fences(markdown_events(&processed)),
+    );
 
     // Sanitize to prevent XSS from raw HTML in Markdown, keeping the
     // classes a code block and a table need.
@@ -750,7 +763,7 @@ fn lint_display_template(path: &Path, name: Option<&str>) -> bool {
     false
 }
 
-/// The per blog theme map, shared by the engine and the Tera functions that
+/// The per site theme map, shared by the engine and the Tera functions that
 /// read it.
 type SharedMap = Arc<std::sync::RwLock<Arc<super::choice::ThemeMap>>>;
 
@@ -767,9 +780,9 @@ fn read_map(shared: &SharedMap) -> Arc<super::choice::ThemeMap> {
 /// by besides stock. Filled as [`ThemeEngine::with_themes`] loads them.
 type ChainTable = Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>;
 
-/// The URL of a blog's compiled sheet, `/_theme/{sha256}.css` (themes
+/// The URL of a site's compiled sheet, `/_theme/{sha256}.css` (themes
 /// part (c)), from its entry in the theme map.
-fn blog_sheet_url(entry: &super::choice::BlogTheme) -> String {
+fn site_sheet_url(entry: &super::choice::SiteTheme) -> String {
     format!("/_theme/{}.css", entry.sheet.sha256)
 }
 
@@ -785,12 +798,12 @@ struct SiteSheets {
     /// Otherwise each theme's own sheet along its `base` chain, the farthest
     /// base first.
     chain: Vec<String>,
-    /// The blog's compiled sheet, outside `/admin`.
-    blog: Option<String>,
+    /// The site's compiled sheet, outside `/admin`.
+    site: Option<String>,
     /// The owner's scheme, when that sheet has scheme blocks (its theme has
     /// palettes): the page then carries the reader's colour scheme control.
     scheme: Option<&'static str>,
-    /// The blog's body face to preload (its roman file), when its theme is
+    /// The site's body face to preload (its roman file), when its theme is
     /// not stock and the face is a web font.
     font_preload: Option<&'static str>,
 }
@@ -801,7 +814,7 @@ impl SiteSheets {
         let mut out = vec![self.base];
         out.extend(self.theme_css);
         out.extend(self.chain);
-        out.extend(self.blog);
+        out.extend(self.site);
         out
     }
 }
@@ -809,10 +822,10 @@ impl SiteSheets {
 /// The stylesheets a page drawn in `scope` links before its page builder
 /// sheets: the shared `base.css`; the stock look `theme.css` when the stock
 /// theme draws it, otherwise each theme's own sheet along its `base` chain;
-/// then the blog's compiled sheet, outside `/admin`.
+/// then the site's compiled sheet, outside `/admin`.
 ///
 /// `base.html` links exactly these (`site_stylesheets()`, by part), and the
-/// page builder canvas links them for the blog's front end
+/// page builder canvas links them for the site's front end
 /// (`canvas_stylesheets()`, as one list), so the canvas is styled as the
 /// page is.
 fn site_stylesheets(
@@ -825,7 +838,7 @@ fn site_stylesheets(
     let theme = match scope {
         None => super::registry::STOCK.to_string(),
         Some(scope) if scope.admin => map.admin.clone(),
-        Some(scope) => map.blog(scope.tenant).theme.clone(),
+        Some(scope) => map.site(scope.tenant).theme.clone(),
     };
     let chain = match chains.read() {
         Ok(table) => table.get(&theme).cloned(),
@@ -843,8 +856,8 @@ fn site_stylesheets(
     };
     let entry = scope
         .filter(|scope| !scope.admin)
-        .map(|scope| map.blog(scope.tenant));
-    let blog = entry.map(blog_sheet_url);
+        .map(|scope| map.site(scope.tenant));
+    let site = entry.map(site_sheet_url);
     let scheme = entry
         .filter(|entry| entry.palette.is_some())
         .map(|entry| entry.settings.scheme.as_str());
@@ -855,7 +868,7 @@ fn site_stylesheets(
         base: format!("/static/css/base.css?v={version}"),
         theme_css,
         chain,
-        blog,
+        site,
         scheme,
         font_preload,
     }
@@ -928,16 +941,16 @@ pub struct ThemeEngine {
     /// reason, paths relative to the theme directory (B138). Listed on the
     /// appearance screen as unusable; never active.
     refused: Vec<(super::registry::ThemeInfo, String)>,
-    /// Which theme each blog renders with and its settings, and the admin
+    /// Which theme each site renders with and its settings, and the admin
     /// theme (`theme::choice`), rebuilt from `site_config` at start and on
     /// every `Themes` generation bump: no query per request.
-    /// Shared with each template set's `blog_stylesheet()` function, which
-    /// links the request's blog's sheet.
+    /// Shared with each template set's `site_stylesheet()` function, which
+    /// links the request's site's sheet.
     map: SharedMap,
     /// Each loaded theme's chain sheets, shared with each template set's
     /// `site_stylesheets()` and `canvas_stylesheets()` functions.
     chains: ChainTable,
-    /// The compiled per blog stylesheets served at `/_theme/{sha256}.css`
+    /// The compiled per site stylesheets served at `/_theme/{sha256}.css`
     /// (themes part (c)).
     sheets: super::sheet::SheetCache,
     /// The `(tenant, sha256)` rows a request has set out to bring up to
@@ -1058,7 +1071,7 @@ impl ThemeEngine {
         let mut tera = Self::build_tera(template_dirs, locale)?;
         let map = SharedMap::default();
         let chains = ChainTable::default();
-        Self::register_blog_stylesheet(&mut tera, map.clone());
+        Self::register_site_stylesheet(&mut tera, map.clone());
         Self::register_site_stylesheets(&mut tera, map.clone(), chains.clone());
         Ok(Self {
             tera,
@@ -1151,22 +1164,34 @@ impl ThemeEngine {
         );
     }
 
-    /// Register `blog_stylesheet()` on `tera`: the URL of the per blog sheet
-    /// of the blog the current render is for (`/_theme/{sha256}.css`, themes
-    /// part (c)), read from the theme map, so no row is read. Empty outside
-    /// a blog's render scope (a render with no blog, an `/admin` page),
-    /// which links no per blog sheet.
-    fn register_blog_stylesheet(tera: &mut Tera, map: SharedMap) {
+    /// Register `site_stylesheet()` and `theme_body_classes()` on `tera`,
+    /// each read from the theme map for the site the current render is for,
+    /// so no row is read, and empty outside a site's render scope (a render
+    /// with no site, an `/admin` page). `site_stylesheet()`: the URL of the
+    /// site's sheet (`/_theme/{sha256}.css`, themes part (c)).
+    /// `theme_body_classes()`: the classes of its structural options
+    /// ([`super::settings::ThemeSettings::body_classes`]).
+    fn register_site_stylesheet(tera: &mut Tera, map: SharedMap) {
+        fn site_value(
+            map: &SharedMap,
+            value: fn(&super::choice::SiteTheme) -> String,
+        ) -> tera::Result<tera::Value> {
+            Ok(tera::Value::String(match current_render_scope() {
+                Some(scope) if !scope.admin => value(read_map(map).site(scope.tenant)),
+                _ => String::new(),
+            }))
+        }
+        let sheet_map = map.clone();
         tera.register_function(
-            "blog_stylesheet",
+            "site_stylesheet",
             move |_: &std::collections::HashMap<String, tera::Value>| {
-                let url = match current_render_scope() {
-                    Some(scope) if !scope.admin => {
-                        blog_sheet_url(read_map(&map).blog(scope.tenant))
-                    }
-                    _ => String::new(),
-                };
-                Ok(tera::Value::String(url))
+                site_value(&sheet_map, site_sheet_url)
+            },
+        );
+        tera.register_function(
+            "theme_body_classes",
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                site_value(&map, |entry| entry.body_class.clone())
             },
         );
     }
@@ -1174,10 +1199,10 @@ impl ThemeEngine {
     /// Register `site_stylesheets()` and `canvas_stylesheets()` on `tera`.
     ///
     /// `site_stylesheets()`: the sheets `base.html` links for the current
-    /// render, by part (`base`, `theme_css`, `chain`, `blog`:
+    /// render, by part (`base`, `theme_css`, `chain`, `site`:
     /// [`site_stylesheets`]). `canvas_stylesheets()`: the sheets the
     /// page builder canvas links, those a front end page of the current
-    /// render's blog links before its components' own, the standard
+    /// render's site links before its components' own, the standard
     /// components' sheet last, whatever page (an `/admin` form) renders it.
     fn register_site_stylesheets(tera: &mut Tera, map: SharedMap, chains: ChainTable) {
         let (site_map, site_chains) = (map.clone(), chains.clone());
@@ -1191,7 +1216,7 @@ impl ThemeEngine {
         tera.register_function(
             "canvas_stylesheets",
             move |_: &std::collections::HashMap<String, tera::Value>| {
-                let mut sheets = site_stylesheets(&map, &chains, current_blog_scope()).into_list();
+                let mut sheets = site_stylesheets(&map, &chains, current_site_scope()).into_list();
                 sheets.push(crate::content::page_builder::STANDARD_STYLESHEET.to_string());
                 Ok(tera::Value::Array(
                     sheets.into_iter().map(tera::Value::String).collect(),
@@ -1556,7 +1581,7 @@ impl ThemeEngine {
     }
 
     /// The Tera instance of the theme this request renders with: the admin
-    /// theme inside [`scope_request`] for an `/admin` path, the blog's
+    /// theme inside [`scope_request`] for an `/admin` path, the site's
     /// theme otherwise, the stock theme outside any render scope, and the
     /// stock theme when the chosen one is not loaded.
     pub fn tera(&self) -> &Tera {
@@ -1590,11 +1615,11 @@ impl ThemeEngine {
         match current_render_scope() {
             None => super::registry::STOCK.to_string(),
             Some(scope) if scope.admin => self.map().admin.clone(),
-            Some(scope) => self.map().blog(scope.tenant).theme.clone(),
+            Some(scope) => self.map().site(scope.tenant).theme.clone(),
         }
     }
 
-    /// The settings this request renders with: the blog's for its theme,
+    /// The settings this request renders with: the site's for its theme,
     /// the admin theme's defaults on `/admin`, and the stock theme's
     /// defaults outside any render scope, never the default tenant's.
     pub fn current_settings(&self) -> Arc<super::settings::ThemeSettings> {
@@ -1604,13 +1629,23 @@ impl ThemeEngine {
                 let admin = self.map().admin.clone();
                 self.theme_defaults(&admin)
             }
-            Some(scope) => self.map().blog(scope.tenant).settings.clone(),
+            Some(scope) => self.map().site(scope.tenant).settings.clone(),
+        }
+    }
+
+    /// How many promoted items the default front page lists for this
+    /// request: the site's theme decides ([`super::choice::SiteTheme`]),
+    /// from the map, with no query; the kernel's ten outside a site.
+    pub fn current_front_page_listing(&self) -> i64 {
+        match current_render_scope() {
+            Some(scope) if !scope.admin => self.map().site(scope.tenant).front_page_listing,
+            _ => super::settings::DEFAULT_FRONT_PAGE_LISTING,
         }
     }
 
     /// The theme `tenant` renders with, and its settings for it.
-    pub fn blog_theme(&self, tenant: uuid::Uuid) -> super::choice::BlogTheme {
-        self.map().blog(tenant).clone()
+    pub fn site_theme(&self, tenant: uuid::Uuid) -> super::choice::SiteTheme {
+        self.map().site(tenant).clone()
     }
 
     /// A theme's default settings; the stock theme's for a name not loaded.
@@ -1665,36 +1700,36 @@ impl ThemeEngine {
         let map = self.map();
         ActiveThemes {
             default: map
-                .blog(crate::models::tenant::DEFAULT_TENANT_ID)
+                .site(crate::models::tenant::DEFAULT_TENANT_ID)
                 .theme
                 .clone(),
             admin: map.admin.clone(),
         }
     }
 
-    /// The per blog theme map in use.
+    /// The per site theme map in use.
     pub fn map(&self) -> Arc<super::choice::ThemeMap> {
         read_map(&self.map)
     }
 
-    /// The compiled per blog stylesheets in memory.
+    /// The compiled per site stylesheets in memory.
     pub fn sheets(&self) -> &super::sheet::SheetCache {
         &self.sheets
     }
 
-    /// What `/_theme/{requested}.css` answers on `tenant`'s host: the blog's
+    /// What `/_theme/{requested}.css` answers on `tenant`'s host: the site's
     /// own current sheet, whatever was asked (themes part (c)).
     pub fn serve_sheet(&self, tenant: uuid::Uuid, requested: &str) -> super::sheet::Answer {
         let map = self.map();
-        let blog = map.blog(tenant);
+        let site = map.site(tenant);
         let mut answer = super::sheet::answer(
             &self.sheets,
             tenant,
-            &blog.theme,
-            &blog.settings,
-            blog.palette.as_deref(),
-            blog.code,
-            &blog.sheet,
+            &site.theme,
+            &site.settings,
+            site.palette.as_deref(),
+            site.code,
+            &site.sheet,
             requested,
         );
         if let Some(store) = &answer.store
@@ -1711,7 +1746,7 @@ impl ThemeEngine {
         self.repairs.lock().remove(&(tenant, sha256.to_string()));
     }
 
-    /// Replace the per blog theme map.
+    /// Replace the per site theme map.
     pub(crate) fn set_map(&self, map: super::choice::ThemeMap) {
         let map = Arc::new(map);
         match self.map.write() {
@@ -1752,7 +1787,7 @@ impl ThemeEngine {
     }
 
     /// Switch the default tenant's theme and the admin theme. A name that is
-    /// not a loaded theme is the stock theme. Every other blog keeps its
+    /// not a loaded theme is the stock theme. Every other site keeps its
     /// entry.
     pub fn set_active(&self, active: ActiveThemes) {
         let known = |name: &str| {
@@ -1770,19 +1805,19 @@ impl ThemeEngine {
         let mut map = (*self.map()).clone();
         map.admin = known(&active.admin);
         let tenant = crate::models::tenant::DEFAULT_TENANT_ID;
-        let entry = match map.blogs.get(&tenant) {
+        let entry = match map.sites.get(&tenant) {
             Some(entry) if entry.theme == default => entry.clone(),
             _ => {
                 let stock = super::settings::ThemeSchema::default();
                 let schema = self.loaded(&default).map_or(&stock, |info| &info.schema);
-                super::choice::BlogTheme::compiled(
+                super::choice::SiteTheme::compiled(
                     default.clone(),
                     self.theme_defaults(&default),
                     schema,
                 )
             }
         };
-        map.blogs.insert(tenant, entry);
+        map.sites.insert(tenant, entry);
         self.set_map(map);
     }
 
@@ -1812,7 +1847,7 @@ impl ThemeEngine {
                 Ok(mut tera) => {
                     Self::register_theme_name(&mut tera, &info.machine_name);
                     Self::register_theme_assets(&mut tera, Some(&info));
-                    Self::register_blog_stylesheet(&mut tera, self.map.clone());
+                    Self::register_site_stylesheet(&mut tera, self.map.clone());
                     Self::register_site_stylesheets(
                         &mut tera,
                         self.map.clone(),
@@ -2918,10 +2953,18 @@ mod tests {
                       > A quote -- with \"quotes\" and ... dots.\n\n\
                       1. one\n2. two\n\n* a\n* b\n\n---\n\n\
                       A | B\n\n~single tilde~ and [ ] brackets [^x]\n";
-        assert_eq!(both_ways(source), COMMONMARK_BASELINE);
+        // The fenced block is highlighted since BG46a, which is not an
+        // extension: the rest of the bytes are the baseline's.
+        let highlighted = |baseline: &str| {
+            baseline.replace(
+                "<pre><code class=\"language-rust\">fn main() {}\n</code></pre>",
+                &crate::content::block_render::code_block("fn main() {}\n", "rust"),
+            )
+        };
+        assert_eq!(both_ways(source), highlighted(COMMONMARK_BASELINE));
         assert_eq!(
             render_markdown(source, 2),
-            COMMONMARK_BASELINE_MIN_HEADING_2
+            highlighted(COMMONMARK_BASELINE_MIN_HEADING_2)
         );
     }
 
@@ -2972,37 +3015,24 @@ mod tests {
         assert!(!result.contains("pwned"), "got {result}");
     }
 
-    /// Pre-highlighted markup keeps the token classes that make it look like
-    /// anything.
-    #[test]
-    fn highlighter_token_classes_survive_on_a_span() {
-        let result = markdown(
-            "<pre><code class=\"language-rust\"><span class=\"token keyword\">fn</span></code></pre>",
-        );
-        assert!(result.contains("language-rust"), "got {result}");
-        assert!(result.contains("token"), "got {result}");
-        assert!(result.contains("keyword"), "got {result}");
-    }
-
     /// The allowlist is per element: a language class belongs on the block, a
     /// token class on a span, and neither is accepted in the other's place.
     #[test]
     fn the_class_allowlist_is_per_element() {
         assert!(is_allowed_class("code", "language-rust"));
-        assert!(is_allowed_class("pre", "lang-rust"));
-        assert!(is_allowed_class("span", "token"));
-        assert!(is_allowed_class("span", "hljs-keyword"));
+        assert!(is_allowed_class("span", "tok-keyword"));
 
         assert!(
             !is_allowed_class("span", "language-rust"),
             "a language belongs on the block, not on a token span"
         );
         assert!(
-            !is_allowed_class("code", "token"),
+            !is_allowed_class("code", "tok-keyword"),
             "a token class belongs on a span"
         );
+        assert!(!is_allowed_class("pre", "language-rust"));
         assert!(!is_allowed_class("div", "language-rust"));
-        assert!(!is_allowed_class("p", "token"));
+        assert!(!is_allowed_class("p", "tok-keyword"));
     }
 
     /// `language-` is a prefix, not an escape hatch: the name after it is bounded
@@ -3024,8 +3054,124 @@ mod tests {
             !is_allowed_class("code", &format!("language-{}", "x".repeat(33))),
             "a name long enough to be a payload is not a name"
         );
-        assert!(!is_allowed_class("span", "hljs-"), "empty suffix");
-        assert!(!is_allowed_class("span", "hljs-a b"));
+        assert!(!is_allowed_class("span", "tok-"), "empty suffix");
+        assert!(!is_allowed_class("span", "tok-a b"));
+    }
+
+    /// A Rust block from the block editor and a fenced Rust block in
+    /// Markdown are highlighted the same way: classed token spans, never an
+    /// inline style.
+    #[test]
+    fn both_code_paths_highlight_with_classed_tokens_and_no_style() {
+        let rust = "fn main() {\n    let s = \"<hi>\";\n}\n";
+        let block = serde_json::json!({"type": "code", "data": {"code": rust, "language": "rust"}});
+        for (path, html) in [
+            ("block", crate::content::render_blocks(&[block])),
+            ("markdown", both_ways(&format!("```rust\n{rust}```\n"))),
+        ] {
+            assert!(
+                html.contains(r#"<pre><code class="language-rust">"#),
+                "{path}: {html}"
+            );
+            for token in ["tok-storage", "tok-string", "tok-punctuation"] {
+                assert!(html.contains(token), "{path} has no {token}: {html}");
+            }
+            assert!(html.contains("&lt;hi&gt;"), "{path}: {html}");
+            assert!(!html.contains("style="), "{path}: {html}");
+        }
+    }
+
+    /// One render highlights at most [`HIGHLIGHT_BUDGET`] bytes of fenced
+    /// code: a fence that does not fit in what is left is escaped plain text
+    /// in the same named block, and a later fence that fits is highlighted.
+    #[test]
+    fn markdown_highlighting_stops_at_its_budget() {
+        let line = "let x = 1;\n";
+        let big = line.repeat(HIGHLIGHT_BUDGET / line.len() - 10);
+        let rest = line.repeat(20);
+        let markdown = format!("```rust\n{big}```\n\n```rust\n{rest}```\n\n```rust\n{line}```\n");
+        let html = render_markdown(&markdown, 1);
+        let blocks: Vec<&str> = html.split("<pre>").skip(1).collect();
+        assert_eq!(blocks.len(), 3, "{}", &html[..200]);
+        assert!(blocks[0].contains("tok-storage"), "the first fence fits");
+        assert!(
+            blocks[1].starts_with(r#"<code class="language-rust">let x = 1;"#)
+                && !blocks[1].contains("<span"),
+            "the second fence is past the budget: {}",
+            &blocks[1][..80]
+        );
+        assert!(blocks[2].contains("tok-storage"), "the third fence fits");
+    }
+
+    /// A rustdoc fence (`rust,ignore`) is highlighted as Rust.
+    #[test]
+    fn a_rustdoc_fence_is_highlighted_as_rust() {
+        let html = both_ways("```rust,no_run\nfn main() {}\n```\n");
+        assert!(
+            html.contains(r#"<pre><code class="language-rust">"#),
+            "{html}"
+        );
+        assert!(html.contains("tok-storage"), "{html}");
+    }
+
+    /// A language syntect does not know stays escaped plain text on both
+    /// paths, and names no class.
+    #[test]
+    fn an_unknown_language_renders_plain_escaped_text() {
+        let block = serde_json::json!({"type": "code", "data": {"code": "a < b\n", "language": "nosuchlang"}});
+        for (path, html) in [
+            ("block", crate::content::render_blocks(&[block])),
+            ("markdown", both_ways("```nosuchlang\na < b\n```\n")),
+        ] {
+            assert!(html.contains("<pre><code>a &lt; b"), "{path}: {html}");
+            assert!(!html.contains("<span"), "{path}: {html}");
+        }
+    }
+
+    /// The Markdown sanitizer keeps `tok-[a-z-]+` on a span and
+    /// `language-[a-z0-9+#-]+` on code when syntect knows the language, and
+    /// no other class, wherever the source wrote it.
+    #[test]
+    fn markdown_keeps_only_token_and_language_classes() {
+        for (source, kept) in [
+            (r#"<span class="evil">x</span>"#, "<span>x</span>"),
+            (
+                r#"<span class="tok-keyword" onclick="steal()">x</span>"#,
+                r#"<span class="tok-keyword">x</span>"#,
+            ),
+            (
+                r#"<span class="tok-x evil">x</span>"#,
+                r#"<span class="tok-x">x</span>"#,
+            ),
+            (
+                r#"<span class="hljs-keyword token">x</span>"#,
+                "<span>x</span>",
+            ),
+            (
+                r#"<pre><code class="language-rust"><span class="token keyword">fn</span></code></pre>"#,
+                r#"<pre><code class="language-rust"><span>fn</span></code></pre>"#,
+            ),
+            (r#"<span class="tok-a1 tok-">x</span>"#, "<span>x</span>"),
+            (r#"<span class="language-rust">x</span>"#, "<span>x</span>"),
+            (
+                r#"<code class="language-c++ evil">x</code>"#,
+                r#"<code class="language-c++">x</code>"#,
+            ),
+            (r#"<code class="language-Rust">x</code>"#, "<code>x</code>"),
+            (
+                r#"<code class="language-nosuchlang">x</code>"#,
+                "<code>x</code>",
+            ),
+            (r#"<code class="lang-rust">x</code>"#, "<code>x</code>"),
+            (r#"<code class="tok-keyword">x</code>"#, "<code>x</code>"),
+            (
+                r#"<pre class="language-rust"><code>x</code></pre>"#,
+                "<pre><code>x</code></pre>",
+            ),
+        ] {
+            let html = both_ways(source);
+            assert!(html.contains(kept), "{source} became {html}");
+        }
     }
 
     /// Everything else ammonia's defaults remove stays removed.

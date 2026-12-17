@@ -193,23 +193,23 @@ pub(crate) fn purge_for_key(key: &str) {
     crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
 }
 
-/// The per blog keys a blog role may write (`docs/design/hosted-tenancy.md`,
-/// "Per-blog settings"): the blog's theme choice. Every key not listed here
-/// or matched by [`BLOG_ROLE_KEY_PREFIXES`] is written by a network
+/// The per site keys a site role may write (`docs/design/hosted-tenancy.md`,
+/// "Per-site settings"): the site's theme choice. Every key not listed here
+/// or matched by [`SITE_ROLE_KEY_PREFIXES`] is written by a network
 /// administrator only, `themes_extra`, `themes_offered`,
 /// `theme_network_default`, `theme_admin` and `theme_css.*` among them. The
-/// blog roles of hosted tenancy part BG4i read this list; until they exist
-/// only a network administrator writes any blog's keys.
-pub const BLOG_ROLE_KEYS: &[&str] = &[crate::theme::registry::DEFAULT_THEME_KEY];
+/// site roles of hosted tenancy part BG4i read this list; until they exist
+/// only a network administrator writes any site's keys.
+pub const SITE_ROLE_KEYS: &[&str] = &[crate::theme::registry::DEFAULT_THEME_KEY];
 
-/// Key prefixes a blog role may write: its settings for each theme.
-pub const BLOG_ROLE_KEY_PREFIXES: &[&str] = &[crate::theme::choice::SETTINGS_PREFIX];
+/// Key prefixes a site role may write: its settings for each theme.
+pub const SITE_ROLE_KEY_PREFIXES: &[&str] = &[crate::theme::choice::SETTINGS_PREFIX];
 
 impl SiteConfig {
-    /// Whether a blog role may write `key` for its own blog.
-    pub fn blog_role_may_write(key: &str) -> bool {
-        BLOG_ROLE_KEYS.contains(&key)
-            || BLOG_ROLE_KEY_PREFIXES.iter().any(|prefix| {
+    /// Whether a site role may write `key` for its own site.
+    pub fn site_role_may_write(key: &str) -> bool {
+        SITE_ROLE_KEYS.contains(&key)
+            || SITE_ROLE_KEY_PREFIXES.iter().any(|prefix| {
                 key.strip_prefix(prefix)
                     .is_some_and(|rest| !rest.is_empty())
             })
@@ -218,7 +218,7 @@ impl SiteConfig {
     /// A tenant's own value for `key`, exactly as stored: never the default
     /// tenant's value when the tenant has none, and never an `env:` or
     /// `literal:` reference resolved, for the default tenant too. A single
-    /// per blog theme key is read through this (the theme map reads every
+    /// per site theme key is read through this (the theme map reads every
     /// theme row in one query, `theme::choice::read_rows`, with the same
     /// rule).
     pub async fn get_own_for_tenant<'e>(
@@ -337,13 +337,13 @@ impl SiteConfig {
     /// [`Self::get_resolved`] for a specific tenant.
     ///
     /// `env:`/`literal:` resolution applies only for the default tenant: a
-    /// blog's own value is returned exactly as stored, even if it happens to
-    /// start with `env:`, so a blog role can never read a process
-    /// environment variable by typing the right prefix into a per-blog
+    /// site's own value is returned exactly as stored, even if it happens to
+    /// start with `env:`, so a site role can never read a process
+    /// environment variable by typing the right prefix into a per-site
     /// field. A non-default tenant with no row of its own falls back to the
     /// default tenant's value (via [`Self::get_for_tenant`]), and that is
     /// returned unresolved too: a network secret reference is never resolved
-    /// into a blog's read (`docs/design/hosted-tenancy.md`, "Per-blog
+    /// into a site's read (`docs/design/hosted-tenancy.md`, "Per-site
     /// settings"). Network-only keys are read through [`Self::get_resolved`].
     pub async fn get_resolved_for_tenant(
         pool: &PgPool,
@@ -399,19 +399,32 @@ impl SiteConfig {
 
     /// Check if the site is installed.
     /// Delete a setting (default tenant only, every caller today deletes a
-    /// network-only key; a blog's own row, if one could exist, is untouched).
+    /// network-only key; a site's own row, if one could exist, is untouched).
     ///
     /// Used when one key supersedes another, so a site is not left with two
     /// settings that can disagree.
     pub async fn delete(pool: &PgPool, key: &str) -> Result<bool> {
+        let deleted = Self::delete_in(pool, key).await?;
+        bump_for_key(key);
+        purge_for_key(key);
+
+        Ok(deleted)
+    }
+
+    /// [`Self::delete`] on `executor` (a transaction the caller commits),
+    /// without telling the other servers: the caller bumps
+    /// `CacheKind::SiteConfig` and purges once the write has committed, as
+    /// [`Self::set_in`] documents.
+    pub(crate) async fn delete_in<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        key: &str,
+    ) -> Result<bool> {
         let result = sqlx::query("DELETE FROM site_config WHERE key = $1 AND tenant_id = $2")
             .bind(key)
             .bind(crate::models::tenant::DEFAULT_TENANT_ID)
-            .execute(pool)
+            .execute(executor)
             .await
             .context("failed to delete site config")?;
-        bump_for_key(key);
-        purge_for_key(key);
 
         Ok(result.rows_affected() > 0)
     }
@@ -438,8 +451,8 @@ impl SiteConfig {
             .unwrap_or_else(|| "Trovato".to_string()))
     }
 
-    /// `key` as the current scope shows it (BG52a): on a blog's own host, or
-    /// in a job of a blog, the blog's own row of a [`BLOG_SHOWN_KEYS`] key
+    /// `key` as the current scope shows it (BG52a): on a site's own host, or
+    /// in a job of a site, the site's own row of a [`SITE_SHOWN_KEYS`] key
     /// when it has one, else the network's; everywhere else, and for every
     /// other key, the network's row exactly as [`Self::site_name`] reads it,
     /// one statement either way.
@@ -448,13 +461,13 @@ impl SiteConfig {
         key: &str,
     ) -> Result<Option<serde_json::Value>> {
         let default = crate::models::tenant::DEFAULT_TENANT_ID;
-        let tenant = crate::tenant_scope::blog_host_tenant()
-            .filter(|_| BLOG_SHOWN_KEYS.contains(&key))
+        let tenant = crate::tenant_scope::site_host_tenant()
+            .filter(|_| SITE_SHOWN_KEYS.contains(&key))
             .unwrap_or(default);
         Self::get_for_tenant(executor, key, tenant).await
     }
 
-    /// The site name the current request or job shows: a blog's own on its
+    /// The site name the current request or job shows: a site's own on its
     /// host or in its job, else the network's, in one statement. What every
     /// page, mail and prompt naming the site reads; [`Self::site_name`] is
     /// the network's own, for the network's settings form.
@@ -518,6 +531,30 @@ impl SiteConfig {
         Self::set(pool, "site_front_page", serde_json::json!(path)).await
     }
 
+    /// Get several configuration values by key, in one query (default tenant).
+    ///
+    /// A key with no stored value is simply absent from the map: the caller
+    /// applies its own default, as [`Self::get`] callers do. Built for a
+    /// handler that used to call [`Self::get`] once per key on every request
+    /// (`/robots.txt` and its nine keys): one round trip rather than nine.
+    pub async fn get_many(
+        pool: &PgPool,
+        keys: &[&str],
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>> {
+        if keys.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT key, value FROM site_config WHERE key = ANY($1) AND tenant_id = $2",
+        )
+        .bind(keys)
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .fetch_all(pool)
+        .await
+        .context("failed to get several site configs")?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// Get all configuration as a map (default tenant).
     ///
     /// Explicitly scoped rather than an unfiltered `SELECT`: once a second
@@ -539,16 +576,16 @@ impl SiteConfig {
         Ok(configs.into_iter().map(|c| (c.key, c.value)).collect())
     }
 
-    /// [`Self::all`] as the current request's pages show it: on a blog's own
-    /// host, the blog's own [`BLOG_SHOWN_KEYS`] over the network's settings,
+    /// [`Self::all`] as the current request's pages show it: on a site's own
+    /// host, the site's own [`SITE_SHOWN_KEYS`] over the network's settings,
     /// read in the one statement a single site's read costs (hosted tenancy
-    /// part 11). Everywhere else, [`Self::all`]. No other key of the blog's
-    /// is read, so a blog row can never change a network setting such as
+    /// part 11). Everywhere else, [`Self::all`]. No other key of the site's
+    /// is read, so a site row can never change a network setting such as
     /// the AI switch.
     pub async fn all_shown_here(
         pool: &PgPool,
     ) -> Result<std::collections::HashMap<String, serde_json::Value>> {
-        let Some(blog) = crate::tenant_scope::blog_host_tenant() else {
+        let Some(site) = crate::tenant_scope::site_host_tenant() else {
             return Self::all(pool).await;
         };
         let rows = sqlx::query_as::<_, (Uuid, String, serde_json::Value)>(
@@ -556,13 +593,13 @@ impl SiteConfig {
              WHERE tenant_id = $1 OR (tenant_id = $2 AND key = ANY($3))",
         )
         .bind(crate::models::tenant::DEFAULT_TENANT_ID)
-        .bind(blog)
-        .bind(BLOG_SHOWN_KEYS)
+        .bind(site)
+        .bind(SITE_SHOWN_KEYS)
         .fetch_all(pool)
         .await
         .context("failed to get the site configs shown here")?;
         let (own, network): (Vec<_>, Vec<_>) =
-            rows.into_iter().partition(|(tenant, _, _)| *tenant == blog);
+            rows.into_iter().partition(|(tenant, _, _)| *tenant == site);
         Ok(network
             .into_iter()
             .chain(own)
@@ -571,27 +608,27 @@ impl SiteConfig {
     }
 }
 
-/// The settings a blog's own pages show from the blog's own row when it has
+/// The settings a site's own pages show from the site's own row when it has
 /// one ([`SiteConfig::all_shown_here`]): its name and slogan.
-pub const BLOG_SHOWN_KEYS: &[&str] = &["site_name", "site_slogan"];
+pub const SITE_SHOWN_KEYS: &[&str] = &["site_name", "site_slogan"];
 
-/// The site settings a blog holds its own row of in its config (BG52a, B598): what
-/// `trovato config import --blog` stores on the blog and `config export
-/// --blog` writes, beside the theme keys of [`SiteConfig::blog_role_may_write`]
-/// and the variables of the plugins the blog runs
-/// ([`crate::config_storage::blog::variable_not_per_blog`]).
+/// The site settings a site holds its own row of in its config (BG52a, B598): what
+/// `trovato config import --site` stores on the site and `config export
+/// --site` writes, beside the theme keys of [`SiteConfig::site_role_may_write`]
+/// and the variables of the plugins the site runs
+/// ([`crate::config_storage::site::variable_not_per_site`]).
 ///
-/// An import and export rule, not a write right: a blog role may still write
-/// only [`BLOG_ROLE_KEYS`] and [`BLOG_ROLE_KEY_PREFIXES`] from a screen. The
-/// network loads a blog's name and front page (a hosted move); a screen for a
-/// blog's owner to change them is a later part, and widening the role list
-/// here would let every blog role write them before that screen decides who
+/// An import and export rule, not a write right: a site role may still write
+/// only [`SITE_ROLE_KEYS`] and [`SITE_ROLE_KEY_PREFIXES`] from a screen. The
+/// network loads a site's name and front page (a hosted move); a screen for a
+/// site's owner to change them is a later part, and widening the role list
+/// here would let every site role write them before that screen decides who
 /// may.
-pub const BLOG_CONFIG_KEYS: &[&str] =
+pub const SITE_CONFIG_KEYS: &[&str] =
     &["site_name", "site_slogan", "site_front_page", LLMS_TXT_KEY];
 
 /// The key holding the text served at `/llms.txt`: a string, per site and per
-/// blog (a blog never reads the network's).
+/// site (a site never reads the network's).
 pub const LLMS_TXT_KEY: &str = "llms_txt";
 
 #[cfg(test)]

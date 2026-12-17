@@ -244,7 +244,7 @@ pub const REGISTRY: &[Entry] = &[
     Entry {
         column: "user_tenant_role.user_id",
         action: Action::Cascade,
-        reason: "A role held on a blog goes with the account's membership of the blog, \
+        reason: "A role held on a site goes with the account's membership of the site, \
                  which its foreign key owns.",
     },
     Entry {
@@ -405,7 +405,7 @@ pub async fn preview(pool: &sqlx::PgPool, id: uuid::Uuid) -> anyhow::Result<Impa
     impact(&mut conn, id).await
 }
 
-/// Count across the network because accounts are shared across blogs.
+/// Count across the network because accounts are shared across sites.
 pub async fn impact(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Result<Impact> {
     Ok(sqlx::query_as(
         "SELECT (SELECT count(*) FROM item WHERE author_id=$1) AS items,
@@ -486,7 +486,6 @@ pub(crate) async fn erase(
     id: uuid::Uuid,
     service: Option<(&crate::content::ItemService, &crate::tap::UserContext)>,
 ) -> anyhow::Result<Impact> {
-    anyhow::ensure!(!id.is_nil(), "cannot delete anonymous user");
     let impact = impact(tx, id).await?;
     super::data_export::queue_account_parts(tx, id).await?;
     loop {
@@ -530,14 +529,24 @@ pub(crate) async fn erase(
             .execute(&mut **tx)
             .await?;
     }
+    let tenant: uuid::Uuid = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id=$1")
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+    let deleted = crate::models::user::User::service_account_id(
+        tx,
+        tenant,
+        crate::models::user::ServiceKind::Deleted,
+    )
+    .await?;
     sqlx::query("UPDATE item_revision SET author_id=$2 WHERE author_id=$1")
         .bind(id)
-        .bind(uuid::Uuid::nil())
+        .bind(deleted)
         .execute(&mut **tx)
         .await?;
     sqlx::query("UPDATE comment c SET subject=NULL,body='',author_id=$2,tombstone=true
                  WHERE c.author_id=$1 AND EXISTS (SELECT 1 FROM comment reply WHERE reply.parent_id=c.id)")
-        .bind(id).bind(uuid::Uuid::nil()).execute(&mut **tx).await?;
+        .bind(id).bind(deleted).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM comment WHERE author_id=$1")
         .bind(id)
         .execute(&mut **tx)
@@ -651,13 +660,13 @@ pub async fn replay_erasures(
     sessions: &super::session_registry::SessionRegistry,
     mut deleted: impl FnMut(uuid::Uuid),
 ) -> anyhow::Result<usize> {
-    let actor = crate::tap::UserContext::background();
+    let actor = crate::services::system_account::context_or_unloaded(pool).await;
     let mut count = 0;
-    let mut after = uuid::Uuid::nil();
+    let mut after: Option<uuid::Uuid> = None;
     loop {
         let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
             "SELECT e.user_id FROM erased_account e JOIN users u ON u.id = e.user_id \
-             WHERE e.user_id > $1 ORDER BY e.user_id LIMIT $2",
+             WHERE ($1::uuid IS NULL OR e.user_id > $1) ORDER BY e.user_id LIMIT $2",
         )
         .bind(after)
         .bind(REPLAY_BATCH)
@@ -672,6 +681,6 @@ pub async fn replay_erasures(
                 deleted(id);
             }
         }
-        after = last;
+        after = Some(last);
     }
 }

@@ -121,9 +121,9 @@ Gaps in what Trovato offers, sorted by priority. Each gap includes impact assess
 
 **Gap:** No built in way to bind reusable actions (send mail, publish an item) to events (an item is saved, a comment is posted) without writing a plugin.
 
-**Impact:** Low for a single-operator install, where whoever can write a tap already has shell access to add one. Not low for a hosted network of blog owners who are not developers: "write a WASM plugin" is not an answer for that audience at all.
+**Impact:** Low for a single-operator install, where whoever can write a tap already has shell access to add one. Not low for a hosted network of site owners who are not developers: "write a WASM plugin" is not an answer for that audience at all.
 
-**Resolution (2026-11-23): Reversed for the hosted case.** Webhooks and the tap system remain the right answer for a plugin author. They are not an answer for a blog owner on the Trovato hosting network who writes no code, so this gap is no longer skipped for that audience. [docs/design/rules.md](../design/rules.md) designs the events/conditions/actions layer (an additive kernel event catalogue, a fixed closed condition and action set, no expression language) and the ten build parts that follow it, tracked as [BACKLOG.md](../BACKLOG.md#from-the-rules-architecture-reversal-bg12) BL-154 through BL-163.
+**Resolution (2026-11-23): Reversed for the hosted case.** Webhooks and the tap system remain the right answer for a plugin author. They are not an answer for a site owner on the Trovato hosting network who writes no code, so this gap is no longer skipped for that audience. [docs/design/rules.md](../design/rules.md) designs the events/conditions/actions layer (an additive kernel event catalogue, a fixed closed condition and action set, no expression language) and the ten build parts that follow it, tracked as [BACKLOG.md](../BACKLOG.md#from-the-rules-architecture-reversal-bg12) BL-154 through BL-163.
 
 ---
 

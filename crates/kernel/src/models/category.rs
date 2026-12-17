@@ -147,8 +147,8 @@ pub struct UpdateTag {
 impl Category {
     /// Find a category by ID.
     pub async fn find_by_id(pool: &PgPool, id: &str) -> Result<Option<Self>> {
-        // Another blog's vocabulary does not exist here; the network's are
-        // every blog's.
+        // Another site's vocabulary does not exist here; the network's are
+        // every site's.
         let category = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             "SELECT id, label, description, hierarchy, weight, owner_type, owner_id \
              FROM category WHERE id = $1{}",
@@ -226,7 +226,7 @@ impl Category {
         .execute(pool)
         .await
         .context("failed to update category")?;
-        // A shared vocabulary reads on a blog host but is the network's to
+        // A shared vocabulary reads on a site host but is the network's to
         // change: nothing was updated, so nothing is reported as updated.
         if updated.rows_affected() == 0 {
             return Ok(None);
@@ -330,10 +330,10 @@ impl Category {
 }
 
 impl Tag {
-    /// Which tags the current request's blog sees, as an `AND` condition on
+    /// Which tags the current request's site sees, as an `AND` condition on
     /// `category_tag` columns under `prefix` (`""` or `"t."`): its own tags,
     /// and the workflow stages (tags of the `stages` category), which every
-    /// blog shares (hosted tenancy part 2). Empty outside a `host` request.
+    /// site shares (hosted tenancy part 2). Empty outside a `host` request.
     fn sql_filter(prefix: &str) -> String {
         crate::tenant_scope::sql_filter_tag(prefix)
     }
@@ -373,7 +373,7 @@ impl Tag {
 
     /// Find a tag by ID.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        // Another blog's tag does not exist in this request's blog.
+        // Another site's tag does not exist in this request's site.
         let tag = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             "SELECT id, category_id, label, description, slug, weight, created, changed FROM category_tag WHERE id = $1{}",
             Self::sql_filter("")
@@ -535,8 +535,8 @@ impl Tag {
         let id = Uuid::now_v7();
 
         // The workflow stages are the network's (hosted tenancy part 2).
-        if input.category_id == "stages" && crate::tenant_scope::on_blog_host() {
-            anyhow::bail!("stages are changed on the network host only");
+        if input.category_id == "stages" && crate::tenant_scope::on_site_host() {
+            anyhow::bail!("stages are changed on the main site only");
         }
 
         let mut tx = pool.begin().await.context("failed to start transaction")?;
@@ -546,7 +546,7 @@ impl Tag {
         }
 
         // Insert tag
-        // Only into a vocabulary this request's blog sees: its own or the
+        // Only into a vocabulary this request's site sees: its own or the
         // network's (hosted tenancy part 2); no row otherwise.
         let inserted = sqlx::query(AssertSqlSafe(format!(
             r#"
@@ -644,7 +644,7 @@ impl Tag {
         .execute(pool)
         .await
         .context("failed to update tag")?;
-        // A workflow stage reads on a blog host but is the network's to
+        // A workflow stage reads on a site host but is the network's to
         // change: nothing was updated, so nothing is reported as updated.
         if updated.rows_affected() == 0 {
             return Ok(None);
@@ -873,9 +873,9 @@ impl Tag {
 
     /// Get tag IDs of a tag and all its descendants (for category filtering).
     ///
-    /// In a `host` mode request only tags the request's blog sees are
-    /// expanded: another blog's tag yields nothing, and the walk never
-    /// follows into another blog's tree. Outside one the statement is as it
+    /// In a `host` mode request only tags the request's site sees are
+    /// expanded: another site's tag yields nothing, and the walk never
+    /// follows into another site's tree. Outside one the statement is as it
     /// was.
     pub async fn get_tag_and_descendant_ids(pool: &PgPool, id: Uuid) -> Result<Vec<Uuid>> {
         let (seen, joined) = if crate::tenant_scope::tenant().is_some() {
@@ -916,8 +916,8 @@ impl Tag {
         Ok(ids)
     }
 
-    /// Lock in that tag `id` is one the request's blog may re-parent: it
-    /// exists and is the blog's own (a workflow stage, which every blog sees,
+    /// Lock in that tag `id` is one the request's site may re-parent: it
+    /// exists and is the site's own (a workflow stage, which every site sees,
     /// is the network's to change). Outside a `host` request: that it exists.
     async fn require_own_tag(tx: &mut sqlx::PgConnection, id: Uuid) -> Result<()> {
         let own: bool = sqlx::query_scalar(AssertSqlSafe(format!(
@@ -935,7 +935,7 @@ impl Tag {
     }
 
     /// Link tag `id` under `parent_id` in `tx`, refusing a parent that does
-    /// not exist or belongs to another blog than the tag, so the caller's
+    /// not exist or belongs to another site than the tag, so the caller's
     /// transaction rolls back rather than leave the tag with fewer parents
     /// than asked.
     async fn insert_parent(

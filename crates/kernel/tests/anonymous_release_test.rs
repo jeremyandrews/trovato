@@ -280,16 +280,22 @@ fn opting_in_with_every_type_allowing_releases_it_all() {
             .unwrap();
         delete(app, &f, true).await;
         for id in [f.open_item, f.closed_item] {
-            assert_eq!(author_of(app, "item", id).await, Uuid::nil());
+            assert_eq!(
+                author_of(app, "item", id).await,
+                common::deleted_user_id(&app.db).await
+            );
         }
         for id in [f.open_comment, f.closed_comment] {
-            assert_eq!(author_of(app, "comment", id).await, Uuid::nil());
+            assert_eq!(
+                author_of(app, "comment", id).await,
+                common::deleted_user_id(&app.db).await
+            );
         }
         let revisions: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM item_revision WHERE item_id = ANY($1) AND author_id = $2",
         )
         .bind(vec![f.open_item, f.closed_item])
-        .bind(Uuid::nil())
+        .bind(common::deleted_user_id(&app.db).await)
         .fetch_one(&app.db)
         .await
         .unwrap();
@@ -302,7 +308,7 @@ fn opting_in_with_every_type_allowing_releases_it_all() {
             .fetch_one(&app.db)
             .await
             .expect("a file on a released item is kept");
-        assert_eq!(owner, Uuid::nil());
+        assert_eq!(owner, common::deleted_user_id(&app.db).await);
         let queued: i64 =
             sqlx::query_scalar("SELECT count(*) FROM search_index_queue WHERE item_id = ANY($1)")
                 .bind(vec![f.open_item, f.closed_item])
@@ -344,8 +350,14 @@ fn a_forbidding_type_deletes_its_items_and_the_rest_is_released() {
             format!("Label {}", f.closed_type)
         );
         delete(app, &f, true).await;
-        assert_eq!(author_of(app, "item", f.open_item).await, Uuid::nil());
-        assert_eq!(author_of(app, "comment", f.open_comment).await, Uuid::nil());
+        assert_eq!(
+            author_of(app, "item", f.open_item).await,
+            common::deleted_user_id(&app.db).await
+        );
+        assert_eq!(
+            author_of(app, "comment", f.open_comment).await,
+            common::deleted_user_id(&app.db).await
+        );
         assert!(!exists(app, "item", f.closed_item).await);
         assert!(!exists(app, "comment", f.closed_comment).await);
         let details = event_details(app, &f).await;
@@ -388,7 +400,10 @@ fn a_forbidding_provider_beats_an_allowing_type() {
         delete(app, &f, true).await;
         assert!(!exists(app, "item", f.open_item).await, "provider wins");
         assert!(!exists(app, "comment", f.open_comment).await);
-        assert_eq!(author_of(app, "item", f.closed_item).await, Uuid::nil());
+        assert_eq!(
+            author_of(app, "item", f.closed_item).await,
+            common::deleted_user_id(&app.db).await
+        );
     });
 }
 
@@ -421,7 +436,10 @@ fn a_comment_on_someone_elses_item_is_released_or_deleted_by_its_type() {
         assert_eq!((preview.items, preview.comments), (1, 2));
         assert_eq!((preview.items_refused, preview.comments_refused), (1, 2));
         delete(app, &f, true).await;
-        assert_eq!(author_of(app, "comment", comments[0]).await, Uuid::nil());
+        assert_eq!(
+            author_of(app, "comment", comments[0]).await,
+            common::deleted_user_id(&app.db).await
+        );
         assert!(!exists(app, "comment", comments[1]).await);
         assert!(exists(app, "item", other.open_item).await);
         assert!(exists(app, "item", other.closed_item).await);

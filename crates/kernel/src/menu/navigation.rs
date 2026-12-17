@@ -7,7 +7,7 @@
 //! Every `menu_link` row of a stage is read in one query, every path's alias
 //! source in one more, and, for a language other than the site default, every
 //! translated target title in a third. The result is held in one `moka` cache
-//! with a TTL, keyed by blog (in `host` mode), stage and language, so a warm render costs no menu,
+//! with a TTL, keyed by site (in `host` mode), stage and language, so a warm render costs no menu,
 //! alias or translation query at all. What varies per viewer (which links they
 //! may follow, and which one is active) is decided in memory on every render.
 //!
@@ -21,7 +21,7 @@
 //! out, which is the same contract the permission cache has.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use moka::sync::Cache;
@@ -42,22 +42,62 @@ const CONFIG_MENUS_TTL: Duration = Duration::from_secs(300);
 
 /// How much [`CONFIG_MENUS`] holds at once, in [`config_menus_weight`]
 /// units: about one per link and alias held, so the bound is on what the
-/// cache keeps in memory rather than on how many blogs it keeps. Half a
-/// million is every blog of a 100,000 blog network with a few links each, or
-/// a thousand blogs with 500 links each, and at a few hundred bytes a link
+/// cache keeps in memory rather than on how many sites it keeps. Half a
+/// million is every site of a 100,000 site network with a few links each, or
+/// a thousand sites with 500 links each, and at a few hundred bytes a link
 /// some 150 MB at most. It was 64 entries whatever their size, which on a
-/// network of more blogs than that refused a newly read blog's menus once the
-/// busier blogs' filled it, so that blog reread `menu_link` on every request
+/// network of more sites than that refused a newly read site's menus once the
+/// busier sites' filled it, so that site reread `menu_link` on every request
 /// (B575j).
 const CONFIG_MENUS_CAPACITY: u64 = 500_000;
 
 /// Every config menu of one stage in one language, keyed `(tenant, stage,
-/// language)`: a blog never reads another's menus. The tenant is the request's
-/// blog in `host` mode and `None` outside one, where reads are not filtered.
+/// language)`: a site never reads another's menus. The tenant is the request's
+/// site in `host` mode and `None` outside one, where reads are not filtered.
 static CONFIG_MENUS: LazyLock<ConfigMenusCache> = LazyLock::new(config_menus_cache);
 
-/// The cache [`CONFIG_MENUS`] is: `(blog, stage, language)` to its menus.
+/// The cache [`CONFIG_MENUS`] is: `(site, stage, language)` to its menus.
 type ConfigMenusCache = Cache<(Option<Uuid>, Uuid, String), Arc<ConfigMenus>>;
+
+/// How many times [`CONFIG_MENUS`] has been cleared, guarded so that a fill
+/// and a clear never interleave: a load that began before a clear must not be
+/// stored after it (B575ac).
+static CONFIG_MENUS_EPOCH: Mutex<u64> = Mutex::new(0);
+
+/// The epoch to take before a read of `menu_link`, to pass to
+/// [`store_config_menus`] with what the read found.
+fn config_menus_epoch(epoch_lock: &Mutex<u64>) -> u64 {
+    *epoch_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Store `menus` unless the cache was cleared since `epoch` was taken: such a
+/// read may predate the write that cleared it, and storing it would serve the
+/// old menus until the TTL. Check and insert are one step against a clear.
+fn store_config_menus(
+    cache: &ConfigMenusCache,
+    epoch_lock: &Mutex<u64>,
+    epoch: u64,
+    key: (Option<Uuid>, Uuid, String),
+    menus: &Arc<ConfigMenus>,
+) {
+    let current = epoch_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *current == epoch {
+        cache.insert(key, Arc::clone(menus));
+    }
+}
+
+/// Clear `cache` and move `epoch_lock` on, as one step against a fill.
+fn clear_config_menus(cache: &ConfigMenusCache, epoch_lock: &Mutex<u64>) {
+    let mut epoch = epoch_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *epoch = epoch.wrapping_add(1);
+    cache.invalidate_all();
+}
 
 /// An empty config menu cache, built as [`CONFIG_MENUS`] is.
 fn config_menus_cache() -> ConfigMenusCache {
@@ -91,7 +131,7 @@ pub fn invalidate_config_menus() {
 /// ([`crate::middleware::path_alias::clear_exact_alias_cache`]): every write
 /// that changes a URL alias comes through here.
 pub fn clear_local_config_menus() {
-    CONFIG_MENUS.invalidate_all();
+    clear_config_menus(&CONFIG_MENUS, &CONFIG_MENUS_EPOCH);
     crate::middleware::path_alias::clear_exact_alias_cache();
 }
 
@@ -171,17 +211,33 @@ pub async fn config_menus(state: &AppState, stage: Uuid, language: &str) -> Arc<
     {
         return cached;
     }
-    match load_config_menus(state, stage, language).await {
-        Ok(menus) => {
-            let menus = Arc::new(menus);
-            CONFIG_MENUS.insert(key, Arc::clone(&menus));
-            menus
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, %stage, %language, "failed to load config menus");
-            Arc::new(ConfigMenus::default())
-        }
-    }
+    fill_config_menus(&CONFIG_MENUS, &CONFIG_MENUS_EPOCH, key, || {
+        load_config_menus(state, stage, language)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, %stage, %language, "failed to load config menus");
+        Arc::new(ConfigMenus::default())
+    })
+}
+
+/// Load menus with `load` and store them under `key`, unless a clear came
+/// between the epoch taken here, before the read, and the store. The one path
+/// by which [`config_menus`] fills the cache.
+async fn fill_config_menus<F, Fut>(
+    cache: &ConfigMenusCache,
+    epoch_lock: &Mutex<u64>,
+    key: (Option<Uuid>, Uuid, String),
+    load: F,
+) -> anyhow::Result<Arc<ConfigMenus>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<ConfigMenus>>,
+{
+    let epoch = config_menus_epoch(epoch_lock);
+    let menus = Arc::new(load().await?);
+    store_config_menus(cache, epoch_lock, epoch, key, &menus);
+    Ok(menus)
 }
 
 async fn load_config_menus(
@@ -690,46 +746,46 @@ pub async fn site_menus(
 mod tests {
     use super::*;
 
-    /// Every blog of a large network keeps its menus cached. A cache holding
-    /// fewer entries than the network has blogs evicts one blog's menus for
-    /// another's, and a blog whose entry went reads `menu_link` again on its
-    /// next request: an extra statement per request on most blogs of a busy
+    /// Every site of a large network keeps its menus cached. A cache holding
+    /// fewer entries than the network has sites evicts one site's menus for
+    /// another's, and a site whose entry went reads `menu_link` again on its
+    /// next request: an extra statement per request on most sites of a busy
     /// network (B575j).
     #[test]
-    fn the_menu_cache_holds_every_blog_of_a_thousand_blog_network() {
+    fn the_menu_cache_holds_every_site_of_a_thousand_site_network() {
         let cache = config_menus_cache();
         let stage = Uuid::nil();
-        let blogs: Vec<Uuid> = (1..=1_000u128).map(Uuid::from_u128).collect();
-        for blog in &blogs {
+        let sites: Vec<Uuid> = (1..=1_000u128).map(Uuid::from_u128).collect();
+        for site in &sites {
             cache.insert(
-                (Some(*blog), stage, "en".to_string()),
+                (Some(*site), stage, "en".to_string()),
                 Arc::new(ConfigMenus::default()),
             );
         }
         // Eviction runs in moka's maintenance, which this applies now.
         cache.run_pending_tasks();
-        let evicted = blogs
+        let evicted = sites
             .iter()
-            .filter(|blog| !cache.contains_key(&(Some(**blog), stage, "en".to_string())))
+            .filter(|site| !cache.contains_key(&(Some(**site), stage, "en".to_string())))
             .count();
         assert_eq!(
             evicted, 0,
-            "{evicted} of 1,000 blogs lost their cached menus to the others'"
+            "{evicted} of 1,000 sites lost their cached menus to the others'"
         );
     }
 
-    /// A blog first read once the cache is full of busier blogs' menus keeps
+    /// A site first read once the cache is full of busier sites' menus keeps
     /// its own cached. moka admits a new entry to a full cache only when it
     /// is read more often than the entry it would evict, so with room for
-    /// fewer blogs than a network has, a new blog's menus were refused on
+    /// fewer sites than a network has, a new site's menus were refused on
     /// every request and each of its requests read `menu_link` again: a
-    /// statement per request on that blog, which the thousand blogs test
+    /// statement per request on that site, which the thousand sites test
     /// forbids (B575j).
     #[test]
-    fn a_blog_first_read_after_busier_blogs_keeps_its_menus_cached() {
+    fn a_site_first_read_after_busier_sites_keeps_its_menus_cached() {
         let cache = config_menus_cache();
         let stage = Uuid::nil();
-        let key = |blog: u128| (Some(Uuid::from_u128(blog)), stage, "en".to_string());
+        let key = |site: u128| (Some(Uuid::from_u128(site)), stage, "en".to_string());
         // What `config_menus` does: a hit, or a load that is inserted.
         let read = |key: &(Option<Uuid>, Uuid, String)| {
             if cache.get(key).is_some() {
@@ -738,14 +794,14 @@ mod tests {
             cache.insert(key.clone(), Arc::new(ConfigMenus::default()));
             false
         };
-        // Eighty busy blogs, each read thirty times.
+        // Eighty busy sites, each read thirty times.
         for _ in 0..30 {
-            for blog in 1..=80 {
-                read(&key(blog));
+            for site in 1..=80 {
+                read(&key(site));
             }
         }
         cache.run_pending_tasks();
-        // Then a new blog, read as the thousand blogs test reads one: once to
+        // Then a new site, read as the thousand sites test reads one: once to
         // warm, twenty more to measure.
         let loads = (0..21)
             .filter(|_| {
@@ -756,18 +812,18 @@ mod tests {
             .count();
         assert_eq!(
             loads, 1,
-            "the new blog's menus were loaded {loads} times in 21 reads, not once"
+            "the new site's menus were loaded {loads} times in 21 reads, not once"
         );
     }
 
     /// The cache is bounded by the links and aliases it holds, not by how
-    /// many menu sets: a few blogs with very large menus cannot grow it past
-    /// its capacity, while a thousand blogs with small ones all fit (above).
+    /// many menu sets: a few sites with very large menus cannot grow it past
+    /// its capacity, while a thousand sites with small ones all fit (above).
     #[test]
     fn the_menu_cache_is_bounded_by_what_its_menus_hold() {
         let cache = config_menus_cache();
         let stage = Uuid::nil();
-        // Twenty blogs whose menus hold 100,000 aliases each: four times the
+        // Twenty sites whose menus hold 100,000 aliases each: four times the
         // capacity between them.
         let large = Arc::new(ConfigMenus {
             links: Vec::new(),
@@ -776,9 +832,9 @@ mod tests {
                 .collect(),
         });
         assert_eq!(config_menus_weight(&large), 100_001);
-        for blog in 1..=20u128 {
+        for site in 1..=20u128 {
             cache.insert(
-                (Some(Uuid::from_u128(blog)), stage, "en".to_string()),
+                (Some(Uuid::from_u128(site)), stage, "en".to_string()),
                 Arc::clone(&large),
             );
             cache.run_pending_tasks();
@@ -822,6 +878,35 @@ mod tests {
             title: key.to_string(),
             path: format!("/{key}"),
         }
+    }
+
+    /// B575ac: a render reads the menus, a save commits and clears the cache,
+    /// and only then does the render store what it read. The stale menus must
+    /// not be stored, or the next render misses the saved link until the TTL.
+    #[tokio::test]
+    async fn a_fill_that_began_before_a_clear_is_not_stored() {
+        let cache = config_menus_cache();
+        let lock = Mutex::new(0_u64);
+        let key = (None, Uuid::nil(), "en".to_string());
+
+        // The fill the render uses, with the clear landing mid load.
+        let filled = fill_config_menus(&cache, &lock, key.clone(), || async {
+            clear_config_menus(&cache, &lock); // the save commits and invalidates
+            Ok(ConfigMenus::default())
+        })
+        .await;
+        assert!(filled.is_ok(), "the render still gets what it read");
+        assert!(
+            cache.get(&key).is_none(),
+            "a read from before the clear was stored"
+        );
+
+        let refilled = fill_config_menus(&cache, &lock, key.clone(), || async {
+            Ok(ConfigMenus::default())
+        })
+        .await;
+        assert!(refilled.is_ok(), "a load with no clear in flight");
+        assert!(cache.get(&key).is_some());
     }
 
     #[test]

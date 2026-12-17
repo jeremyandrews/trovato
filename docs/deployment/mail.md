@@ -54,7 +54,7 @@ lists "Site address" and "Outgoing email" whatever host asked, and the operator
 probe's status. The settings are read once, so the banner and notices clear when
 the setting is fixed and the server restarted. In `host` tenant mode the check
 is on the network's `SITE_URL` and mail transport, since account mail on every
-blog uses them; the banner shows on every blog's admin pages and says the
+site uses them; the banner shows on every site's admin pages and says the
 server's operator sets it.
 ## Workers
 
@@ -79,9 +79,9 @@ same on every attempt, so the provider and the receiver can drop the copy.
 
 ## DNS for the sending domain
 
-The sending domain is the domain of `SMTP_FROM_EMAIL`. Every blog sends from
-it, under its own name (`"My Blog" <noreply@mail.example.net>`), with
-`Reply-To` set to the blog's own address when it has one. Before sending real
+The sending domain is the domain of `SMTP_FROM_EMAIL`. Every site sends from
+it, under its own name (`"My Site" <noreply@mail.example.net>`), with
+`Reply-To` set to the site's own address when it has one. Before sending real
 mail, publish these records. Your provider gives the exact values.
 
 - **SPF**, a TXT record on the sending domain naming the hosts allowed to send
@@ -101,33 +101,33 @@ day.
 
 ## Limits
 
-One blog must not burn the network's sender reputation. The workers count what
-each blog sent and hold, not drop, what is over a limit. A held message stays
+One site must not burn the network's sender reputation. The workers count what
+each site sent and hold, not drop, what is over a limit. A held message stays
 queued with the reason on it and goes when the window allows.
 
 | Setting | Default | Counts |
 |---|---|---|
-| `MAIL_BLOG_HOURLY_LIMIT` | 1000 | bulk mail per blog per hour |
-| `MAIL_BLOG_DAILY_LIMIT` | 5000 | bulk mail per blog per 24 hours |
-| `MAIL_BLOG_TRANSACTIONAL_HOURLY_LIMIT` | 500 | transactional mail per blog per hour |
+| `MAIL_SITE_HOURLY_LIMIT` | 1000 | bulk mail per site per hour |
+| `MAIL_SITE_DAILY_LIMIT` | 5000 | bulk mail per site per 24 hours |
+| `MAIL_SITE_TRANSACTIONAL_HOURLY_LIMIT` | 500 | transactional mail per site per hour |
 | `MAIL_NETWORK_HOURLY_LIMIT` | 20000 | bulk mail for the whole network per hour; transactional mail is never held by it |
 
-0 means no limit. To give one blog different limits, name it by its machine
+0 means no limit. To give one site different limits, name it by its machine
 name:
 
 ```bash
-trovato mail limits                      # list the blogs by machine name
-trovato mail limits some_blog --hourly 200 --daily 1000 --transactional-hourly 100
-trovato mail limits some_blog            # show what applies, and where it comes from
-trovato mail limits some_blog --clear    # back to the network defaults
+trovato mail limits                      # list the sites by machine name
+trovato mail limits some_site --hourly 200 --daily 1000 --transactional-hourly 100
+trovato mail limits some_site            # show what applies, and where it comes from
+trovato mail limits some_site --clear    # back to the network defaults
 ```
 
-A limit not given keeps what the blog had, and 0 means no limit for that
-blog. The defaults it shows are the `MAIL_BLOG_*` settings of the shell it
+A limit not given keeps what the site had, and 0 means no limit for that
+site. The defaults it shows are the `MAIL_SITE_*` settings of the shell it
 runs in, so run it with the servers' settings. The change is written to the
 site log. Workers apply new limits within a minute; mail already held goes
 when its one minute hold ends, so within about two. These are network settings, so they are on the command line of the
-network's operator rather than on any one blog's admin pages.
+network's operator rather than on any one site's admin pages.
 
 The request rate limit buckets (`mail`, `mail_users`, `mail_recipient`,
 `reset_mail`, `recovery`, and for plugins that mail addresses `mail_addresses` and
@@ -164,7 +164,7 @@ hex characters of a hash of the address, never the address. If the counters
 
 ## Bounces and complaints
 
-Suppression is network wide: an address that hard bounced for one blog is not
+Suppression is network wide: an address that hard bounced for one site is not
 mailed by any. A hard bounce stops all mail to the address; a spam complaint
 stops bulk mail only, so the member can still reset their password.
 `trovato mail suppressed <address>` says whether an address is on the
@@ -229,7 +229,7 @@ nothing replaces a hard bounce or an address added by hand.
 Under **Reports** in the admin menu:
 
 - **Mail log**, `/admin/reports/mail` (`administer site`): every message on
-  the network, newest first, filtered by status, kind, blog, category and
+  the network, newest first, filtered by status, kind, site, category and
   recipient address, with a count per status. A message's page shows its
   headers, its body (the place of a reset link or code marked, never the
   secret), its attempts and its last error. **Retry** puts a failed or
@@ -239,25 +239,25 @@ Under **Reports** in the admin menu:
 - **Suppressed addresses**, `/admin/reports/mail/suppressions`
   (`administer site`, linked from the mail log): the network list, with
   **Remove** on each address and a form to suppress one by hand.
-- **Blog mail**, `/admin/mail`: a blog owner's view of their own blog's log,
+- **Site mail**, `/admin/mail`: a site owner's view of their own site's log,
   without message bodies and without the suppression list. It takes the
-  `view own blog mail` permission and an active membership of the blog the
-  request is for: the blog its host name resolves to
+  `view own site mail` permission and an active membership of the site the
+  request is for: the site its host name resolves to
   (`TENANT_RESOLUTION_METHOD=host`, see
-  [`hosted-tenancy.md`](hosted-tenancy.md)), or the default blog on a single
-  site install. `trovato blog create <name> --owner <user>` makes the owner an
-  account of the blog, and a member.
+  [`hosted-tenancy.md`](hosted-tenancy.md)), or the main site on a single
+  site install. `trovato site create <name> --owner <user>` makes the owner an
+  account of the site, and a member.
 
-  An administrator passes both checks. No sender tags mail with its blog
-  yet, so every message is the default blog's: an owner of the default blog
+  An administrator passes both checks. No sender tags mail with its site
+  yet, so every message is the main site's: an owner of the main site
   sees the whole network's account mail (recipients, subjects, errors), and
   every account that existed when the `user_tenant` table was created is
-  already an active member of the default blog. Grant `view own blog mail` to
+  already an active member of the main site. Grant `view own site mail` to
   network staff only.
 
 Screenshots: `docs/images/bg18/`.
 
-`suppress` stops all mail to the address from every blog, as a hard bounce
+`suppress` stops all mail to the address from every site, as a hard bounce
 does; an address already on the list for a complaint (bulk mail only) is
 widened to all mail. `unsuppress` takes it off the list again, whatever put it
 there. Both are written to the site log with the address masked
@@ -275,7 +275,7 @@ when it sends, and the stored body holds a marker in their place.
 ## Watching it
 
 ```sql
--- What is waiting, failing or held, per blog.
+-- What is waiting, failing or held, per site.
 SELECT tenant_id, kind, status, count(*), max(last_error), max(held_reason)
 FROM mail_outbox
 WHERE status IN ('queued', 'sending', 'failed')

@@ -10,8 +10,6 @@
 //! - CLI commands for plugin management
 
 pub mod admin_nav_registry;
-pub mod blog_plugins;
-pub mod blog_tables;
 pub mod cli;
 pub mod db_policy;
 mod dependency;
@@ -22,6 +20,8 @@ pub mod limits;
 pub mod migration;
 pub mod permission_registry;
 pub mod runtime;
+pub mod site_plugins;
+pub mod site_tables;
 pub mod status;
 
 pub use db_policy::DbPolicy;

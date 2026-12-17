@@ -1,0 +1,47 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+
+{% block page_title %}{{ t(s="Deliveries to {name}", name=name) }}{% endblock page_title %}
+{% block page_actions %}<a href="/admin/config/webhooks" class="button button--secondary">{{ t(s="Back to endpoints") }}</a>{% endblock page_actions %}
+
+{% block content %}
+{% if deliveries %}
+{{ actions_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+<div class="table-scroll" role="region" aria-labelledby="deliveries-caption" tabindex="0">
+    <table class="table">
+        <caption id="deliveries-caption">{{ t(s="Deliveries, {count} in all, newest first", count=total) }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Event") }}</th>
+                <th scope="col">{{ t(s="Status") }}</th>
+                <th scope="col">{{ t(s="Code") }}</th>
+                <th scope="col">{{ t(s="Attempts") }}</th>
+                <th scope="col">{{ t(s="Duration") }}</th>
+                <th scope="col">{{ t(s="Time") }}</th>
+                <th scope="col">{{ t(s="Response") }}</th>
+                <th scope="col">{{ t(s="Operations") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for delivery in deliveries %}
+            <tr>
+                <th scope="row"><code id="row-{{ delivery.id }}">{{ delivery.event }}</code></th>
+                <td>{{ list::status(label=delivery.status, kind=delivery.kind) }}</td>
+                <td>{% if delivery.status_code %}{{ delivery.status_code }}{% else %}{{ t(s="None") }}{% endif %}</td>
+                <td>{{ delivery.attempts }}</td>
+                <td>{% if delivery.duration_ms is number %}{{ t(s="{ms} ms", ms=delivery.duration_ms) }}{% else %}{{ t(s="None") }}{% endif %}</td>
+                <td>{{ admin_time(ts=delivery.created) }}</td>
+                <td>{{ delivery.response }}</td>
+                <td class="operations">
+                    {{ list::row_button(form=actions_form_id, formaction="/admin/config/webhooks/" ~ webhook_id ~ "/deliveries/" ~ delivery.id ~ "/redeliver", text=t(s="Redeliver", ctx="row action"), id="act-redeliver-" ~ delivery.id, row_id="row-" ~ delivery.id) }}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{{ list::pager(list=list, action=path, label=t(s="Pages of deliveries")) }}
+{% else %}
+{{ list::empty(message=t(s="Nothing has been delivered to this endpoint yet.")) }}
+{% endif %}
+{% endblock content %}

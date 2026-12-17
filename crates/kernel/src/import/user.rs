@@ -188,7 +188,7 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
                 .fetch_optional(&mut *run.tx)
                 .await
         } else {
-            // A blog's account holds the blog's own roles.
+            // A site's account holds the site's own roles.
             sqlx::query_scalar("SELECT id FROM roles WHERE local_name = $1 AND tenant_id = $2")
                 .bind(role)
                 .bind(run.tenant)
@@ -275,7 +275,7 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         .context("failed to insert the user")?;
     }
     if run.tenant != crate::models::tenant::DEFAULT_TENANT_ID {
-        // An account of a blog is a member of it.
+        // An account of a site is a member of it.
         sqlx::query(
             "INSERT INTO user_tenant (user_id, tenant_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
         )
@@ -318,7 +318,7 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
                  WHERE $3::uuid IS NOT NULL ON CONFLICT DO NOTHING",
             )
         } else {
-            // A blog account holds its blog's roles by its membership.
+            // A site account holds its site's roles by its membership.
             sqlx::query(
                 "INSERT INTO user_tenant_role (user_id, tenant_id, role_id) \
                  VALUES ($1, $3, $2) ON CONFLICT DO NOTHING",

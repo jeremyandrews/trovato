@@ -27,8 +27,8 @@ use uuid::Uuid;
 /// `site_front_page` is a single row of site-wide configuration and every test
 /// in this file reads `/`, so they would otherwise serve each other's front
 /// page. One lock covers the whole file, including the promoted-listing test:
-/// it too depends on no front page being configured.
-static FRONT_PAGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// it too depends on no front page being configured. Held across processes.
+static FRONT_PAGE: common::SiteLock = common::SiteLock::new("site_front_page");
 
 /// Advisory-lock key guarding this file's item-type seeding, for the same
 /// reason `common`'s conference seeder takes one: check-then-insert against a
@@ -256,7 +256,7 @@ async fn listed_items(app: &TestApp, marker: &str) -> Vec<Uuid> {
 fn front_page_set_to_an_item_renders_it() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         ensure_item_type(app).await;
 
         let title = format!("Item Front Page {}", Uuid::now_v7().simple());
@@ -298,7 +298,7 @@ fn front_page_set_to_an_item_renders_it() {
 fn the_front_page_has_no_breadcrumb() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         ensure_item_type(app).await;
 
         let title = format!("Crumbless Front Page {}", Uuid::now_v7().simple());
@@ -331,7 +331,7 @@ fn the_front_page_has_no_breadcrumb() {
 fn front_page_set_to_a_gather_renders_it_with_its_pager() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         ensure_item_type(app).await;
 
         let marker = format!("FPG{}", Uuid::now_v7().simple());
@@ -375,7 +375,7 @@ fn front_page_set_to_a_gather_renders_it_with_its_pager() {
 fn front_page_set_to_an_alias_of_a_gather_renders_the_gather() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         ensure_item_type(app).await;
 
         let marker = format!("FPA{}", Uuid::now_v7().simple());
@@ -429,7 +429,7 @@ fn front_page_set_to_an_alias_of_a_gather_renders_the_gather() {
 fn front_page_set_to_a_plugin_route_renders_it() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         app.ensure_plugin_enabled("trovato_categories").await;
         set_front_page(app, "/topics").await;
 
@@ -465,7 +465,7 @@ fn front_page_set_to_a_plugin_route_renders_it() {
 fn a_target_the_visitor_may_not_see_is_refused_as_at_the_target() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         ensure_item_type(app).await;
 
         let marker = format!("FPP{}", Uuid::now_v7().simple());
@@ -498,7 +498,7 @@ fn a_target_the_visitor_may_not_see_is_refused_as_at_the_target() {
 fn a_deleted_target_falls_back_to_the_stock_front_page() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         ensure_item_type(app).await;
 
         let title = format!("Deleted Front Page {}", Uuid::now_v7().simple());
@@ -530,7 +530,7 @@ fn a_deleted_target_falls_back_to_the_stock_front_page() {
 fn head_is_answered_as_the_target_answers_it() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         set_front_page(app, "/search").await;
 
         let front = app
@@ -657,7 +657,7 @@ async fn post_site_form_with(
 fn the_admin_form_saves_only_a_path_that_resolves() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         clear_front_page(app).await;
         let name = format!("frontadm{}", &Uuid::now_v7().simple().to_string()[20..]);
         let cookies = app
@@ -699,7 +699,7 @@ fn the_admin_form_saves_only_a_path_that_resolves() {
 fn the_admin_form_saves_keeps_and_clears_the_llms_txt_text() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         clear_front_page(app).await;
         let prior = SiteConfig::get(&app.db, "llms_txt").await.unwrap();
         let db = app.db.clone();
@@ -749,7 +749,7 @@ fn the_admin_form_saves_keeps_and_clears_the_llms_txt_text() {
 fn a_front_page_translation_is_served_in_that_language() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         ensure_item_type(app).await;
 
         let marker = Uuid::now_v7().simple().to_string();
@@ -822,7 +822,7 @@ fn a_front_page_translation_is_served_in_that_language() {
 fn external_front_page_is_rejected() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
 
         for external in [
             "https://example.com/",
@@ -857,7 +857,7 @@ fn external_front_page_is_rejected() {
 fn front_page_set_to_root_does_not_loop() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
 
         set_front_page(app, "/").await;
 
@@ -879,7 +879,7 @@ fn front_page_set_to_root_does_not_loop() {
 fn promoted_item_behind_newer_published_items_is_listed() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         ensure_item_type(app).await;
         clear_front_page(app).await;
 
@@ -931,7 +931,7 @@ fn promoted_item_behind_newer_published_items_is_listed() {
 fn a_promoted_teaser_shows_its_body_under_either_field_name() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         ensure_item_type(app).await;
         clear_front_page(app).await;
 
@@ -979,7 +979,7 @@ fn a_promoted_teaser_shows_its_body_under_either_field_name() {
 fn a_promoted_teaser_links_its_alias_with_the_language_prefix() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         ensure_item_type(app).await;
         clear_front_page(app).await;
 
@@ -1045,7 +1045,7 @@ fn a_promoted_teaser_links_its_alias_with_the_language_prefix() {
 fn a_translated_front_page_offers_its_translations() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         ensure_item_type(app).await;
 
         let marker = Uuid::now_v7().simple().to_string();
@@ -1108,7 +1108,7 @@ fn a_translated_front_page_offers_its_translations() {
 fn an_untranslated_front_page_offers_no_alternates() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        FRONT_PAGE.hold().await;
         ensure_item_type(app).await;
 
         let marker = Uuid::now_v7().simple().to_string();

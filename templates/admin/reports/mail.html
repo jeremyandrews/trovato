@@ -2,16 +2,16 @@
 {% import "admin/macros/list.html" as list %}
 
 {#- The mail log (routes::admin_mail): the network's under
-    /admin/reports/mail, or with `owner` a blog owner's own under
-    /admin/mail, which has no blog filter, no message pages and no
+    /admin/reports/mail, or with `owner` a site owner's own under
+    /admin/mail, which has no site filter, no message pages and no
     suppression list. `list` is the filter and page (the text filter is the
     recipient address); `counts` a count per status, each a link that keeps
     the other filters (`filter_qs`); `rows` the messages and `states` each
     one's status. Dates are UTC as stored. The shell renders `flash`. -#}
 
-{% block page_title %}{% if owner %}{{ t(s="Blog mail") }}{% else %}{{ t(s="Mail log") }}{% endif %}{% endblock page_title %}
+{% block page_title %}{% if owner %}{{ t(s="Site mail") }}{% else %}{{ t(s="Mail log") }}{% endif %}{% endblock page_title %}
 
-{% block page_intro %}{% if owner %}<p class="page-intro">{{ t(s="The mail this blog sent and is sending, kept for {days} days.", days=retention_days) }}</p>{% else %}<p class="page-intro">{{ t(s="Every message the network sent and is sending, kept for {days} days.", days=retention_days) }} <a href="/admin/reports/mail/suppressions">{{ t(s="Suppressed addresses") }}</a></p>{% endif %}{% endblock page_intro %}
+{% block page_intro %}{% if owner %}<p class="page-intro">{{ t(s="The mail this site sent and is sending, kept for {days} days.", days=retention_days) }}</p>{% else %}<p class="page-intro">{{ t(s="Every message the network sent and is sending, kept for {days} days.", days=retention_days) }} <a href="/admin/reports/mail/suppressions">{{ t(s="Suppressed addresses") }}</a></p>{% endif %}{% endblock page_intro %}
 
 {% block content %}
 
@@ -38,7 +38,7 @@
             <thead>
                 <tr>
                     <th scope="col">{{ t(s="Queued (UTC)") }}</th>
-                    {% if not owner %}<th scope="col">{{ t(s="Blog") }}</th>{% endif %}
+                    {% if not owner %}<th scope="col">{{ t(s="Site") }}</th>{% endif %}
                     <th scope="col">{{ t(s="To") }}</th>
                     <th scope="col">{{ t(s="Subject") }}</th>
                     <th scope="col">{{ t(s="Kind") }}</th>
@@ -52,7 +52,7 @@
                 {% set row_key = m.id ~ "" %}{% set state = states[row_key] %}
                 <tr>
                     <th scope="row" class="log-time">{{ m.created_at }}</th>
-                    {% if not owner %}<td>{{ m.blog }}</td>{% endif %}
+                    {% if not owner %}<td>{{ m.site }}</td>{% endif %}
                     <td>{{ m.recipient }}</td>
                     <td>{% if owner %}{{ m.subject }}{% else %}<a href="/admin/reports/mail/{{ m.id }}">{{ m.subject }}</a>{% endif %}
                         <span class="mail-note">{{ m.category }}</span></td>

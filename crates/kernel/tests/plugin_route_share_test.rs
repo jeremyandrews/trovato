@@ -4,19 +4,19 @@
 //! `test_route_share_a` declares `GET /probe/:id` and `test_route_share_b`
 //! declares `GET /probe/:slug`: one shape, which axum refuses to register
 //! twice. Before BG53 the second registration panicked inside the router
-//! build, and a server with both plugins enabled did not start. Now each blog
+//! build, and a server with both plugins enabled did not start. Now each site
 //! is served by the plugin it runs, under the parameter names that plugin
-//! declared, and the operator cannot put both on one blog.
+//! declared, and the operator cannot put both on one site.
 //!
-//! When a policy change puts both on one blog anyway, the first by weight,
-//! then name, serves there; two enables of the two on one blog at once admit
+//! When a policy change puts both on one site anyway, the first by weight,
+//! then name, serves there; two enables of the two on one site at once admit
 //! one.
 //!
 //! `test_route_share_a` also declares `GET /user/login`, a kernel path: the
 //! route is skipped, the server starts, the kernel's sign in form is served,
 //! and `trovato plugin list` says the route was skipped and why.
 //!
-//! The last test drives `trovato blog domain primary` and `remove`.
+//! The last test drives `trovato site domain primary` and `remove`.
 //!
 //! Requires Postgres + Redis and the fixture plugins built
 //! (`./scripts/ci-build-plugins.sh`). Builds its own `host` mode app, whose
@@ -34,7 +34,7 @@ use common::{TestApp, defer_cleanup, extract_cookies, run_test};
 use serde_json::json;
 use tokio::process::Command;
 use trovato_kernel::middleware::TenantResolution;
-use trovato_kernel::plugin::blog_plugins::{self, BlogPolicy};
+use trovato_kernel::plugin::site_plugins::{self, SitePolicy};
 use uuid::Uuid;
 
 const NETWORK_HOST: &str = "network.bg53-route-share-test.invalid";
@@ -46,9 +46,9 @@ const FIXTURES: [&str; 2] = [PLUGIN_A, PLUGIN_B];
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
-/// Taken by every test for its whole length: they share the fixtures'
-/// catalogue rows.
-static PLUGIN_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Taken by every test for its whole length, in every process on the
+/// database: they share the fixtures' catalogue rows.
+static PLUGIN_TURN: common::SiteLock = common::SiteLock::new("plugin:test_route_share_a");
 
 /// A directory under the system temp directory, removed on drop.
 struct TempDir(PathBuf);
@@ -98,29 +98,38 @@ fn app() -> &'static TestApp {
                 let plugins = fixture_plugins("bg53-app");
                 let url = database_url();
                 common::ensure_database_migrated(&url).await;
-                let pool = sqlx::PgPool::connect(&url).await.expect("connect");
-                for plugin in FIXTURES {
-                    trovato_kernel::plugin::status::install_plugin(&pool, plugin, "1.0.0")
-                        .await
-                        .expect("enable the fixture");
-                }
-                let dir = plugins.0.clone();
-                // Built on its own task, so a build that panics is caught
-                // and the rows above are still removed.
-                let built = tokio::spawn(TestApp::with_config(move |config| {
-                    config.plugins_dirs = vec![dir];
-                    config.database_max_connections = 8;
-                    config.runtime.tenant_resolution = TenantResolution::Host;
-                    config.runtime.network_host = Some(NETWORK_HOST.to_string());
-                    config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
-                }))
-                .await;
-                sqlx::query("DELETE FROM plugin_status WHERE name = ANY($1)")
-                    .bind(FIXTURES)
-                    .execute(&pool)
-                    .await
-                    .expect("remove the fixture statuses");
-                pool.close().await;
+                // The rows below are the ones every test's turn owns: the
+                // build takes the same turn, across processes, so another
+                // process's build never removes them in the middle of a test.
+                // Every test builds the app before it takes its own turn.
+                let built = PLUGIN_TURN
+                    .hold_while(async {
+                        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+                        for plugin in FIXTURES {
+                            trovato_kernel::plugin::status::install_plugin(&pool, plugin, "1.0.0")
+                                .await
+                                .expect("enable the fixture");
+                        }
+                        let dir = plugins.0.clone();
+                        // Built on its own task, so a build that panics is caught
+                        // and the rows above are still removed.
+                        let built = tokio::spawn(TestApp::with_config(move |config| {
+                            config.plugins_dirs = vec![dir];
+                            config.database_max_connections = 8;
+                            config.runtime.tenant_resolution = TenantResolution::Host;
+                            config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                            config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                        }))
+                        .await;
+                        sqlx::query("DELETE FROM plugin_status WHERE name = ANY($1)")
+                            .bind(FIXTURES)
+                            .execute(&pool)
+                            .await
+                            .expect("remove the fixture statuses");
+                        pool.close().await;
+                        built
+                    })
+                    .await;
                 match built {
                     Ok(app) => app,
                     Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
@@ -140,18 +149,18 @@ async fn catalogue(app: &TestApp) {
     defer_cleanup(move || async move {
         for sql in [
             "DELETE FROM plugin_tenant WHERE plugin = ANY($1)",
-            "DELETE FROM plugin_blog_policy WHERE plugin = ANY($1)",
+            "DELETE FROM plugin_site_policy WHERE plugin = ANY($1)",
             "DELETE FROM plugin_status WHERE name = ANY($1)",
         ] {
             let _ = sqlx::query(sql).bind(FIXTURES).execute(&db).await;
         }
-        let _ = blog_plugins::reload(&db).await;
+        let _ = site_plugins::reload(&db).await;
     });
     for plugin in FIXTURES {
         trovato_kernel::plugin::status::install_plugin(&app.db, plugin, "1.0.0")
             .await
             .expect("put the fixture in the catalogue");
-        blog_plugins::set_policy(&app.db, plugin, BlogPolicy::OperatorAssigned)
+        site_plugins::set_policy(&app.db, plugin, SitePolicy::OperatorAssigned)
             .await
             .expect("set the fixture's policy");
     }
@@ -191,9 +200,9 @@ async fn account(app: &TestApp, tag: &str, admin: bool) -> trovato_kernel::model
     user
 }
 
-/// A blog made through the production service, removed with every row it
+/// A site made through the production service, removed with every row it
 /// holds when the test ends: its machine name, id and primary address.
-async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, String) {
+async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, String) {
     let machine = format!("{label}-{}", suffix());
     {
         let (db, machine) = (app.db.clone(), machine.clone());
@@ -221,10 +230,10 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, St
             trovato_kernel::cache::generation::bump(
                 trovato_kernel::cache::generation::CacheKind::TenantDomains,
             );
-            let _ = blog_plugins::reload(&db).await;
+            let _ = site_plugins::reload(&db).await;
         });
     }
-    let created = trovato_kernel::services::tenant_service::create_blog(
+    let created = trovato_kernel::services::tenant_service::create_site(
         &app.db,
         label,
         &machine,
@@ -234,7 +243,7 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid, St
         None,
     )
     .await
-    .expect("create blog");
+    .expect("create site");
     let host = created.primary_domain.expect("a primary domain");
     wait_for_route(app, &host, Some(created.tenant.id)).await;
     (machine, created.tenant.id, host)
@@ -375,37 +384,37 @@ async fn enabled_now(app: &TestApp, plugin: &str, tenant: Uuid) -> bool {
     .expect("read plugin_tenant")
 }
 
-/// Each blog's `/probe/x` is served by the one fixture it runs, handed the
-/// parameter under the name that fixture declared; a blog running neither
+/// Each site's `/probe/x` is served by the one fixture it runs, handed the
+/// parameter under the name that fixture declared; a site running neither
 /// answers as a path nothing serves. The network host runs an operator
-/// assigned plugin only once it is enabled for the network's own blog
+/// assigned plugin only once it is enabled for the network's own site
 /// (BG52b); running both there, the first by weight, then name, serves.
 #[test]
-fn each_blog_is_served_by_the_plugin_it_runs() {
+fn each_site_is_served_by_the_plugin_it_runs() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        PLUGIN_TURN.hold().await;
         catalogue(app).await;
         let owner = account(app, "owner", false).await;
-        let (one, _, host_one) = seed_blog(app, "bg53-one", owner.id).await;
-        let (two, _, host_two) = seed_blog(app, "bg53-two", owner.id).await;
-        let (_, _, host_none) = seed_blog(app, "bg53-none", owner.id).await;
-        blog_plugins::set_for_blog(&app.db, &one, PLUGIN_A, true)
+        let (one, _, host_one) = seed_site(app, "bg53-one", owner.id).await;
+        let (two, _, host_two) = seed_site(app, "bg53-two", owner.id).await;
+        let (_, _, host_none) = seed_site(app, "bg53-none", owner.id).await;
+        site_plugins::set_for_site(&app.db, &one, PLUGIN_A, true)
             .await
-            .expect("A on blog one");
-        blog_plugins::set_for_blog(&app.db, &two, PLUGIN_B, true)
+            .expect("A on site one");
+        site_plugins::set_for_site(&app.db, &two, PLUGIN_B, true)
             .await
-            .expect("B on blog two");
+            .expect("B on site two");
 
         assert_eq!(
             probe(app, &host_one).await,
             (PLUGIN_A.to_string(), json!({ "id": "x" })),
-            "blog one runs A"
+            "site one runs A"
         );
         assert_eq!(
             probe(app, &host_two).await,
             (PLUGIN_B.to_string(), json!({ "slug": "x" })),
-            "blog two runs B"
+            "site two runs B"
         );
         let (status, _) = get_on(app, NETWORK_HOST, "", "/probe/x").await;
         assert_eq!(
@@ -414,9 +423,9 @@ fn each_blog_is_served_by_the_plugin_it_runs() {
             "the network host runs neither until enabled there"
         );
         for plugin in [PLUGIN_A, PLUGIN_B] {
-            blog_plugins::set_for_blog(&app.db, "default", plugin, true)
+            site_plugins::set_for_site(&app.db, "default", plugin, true)
                 .await
-                .expect("enable the fixture for the network's own blog");
+                .expect("enable the fixture for the network's own site");
         }
         assert_eq!(
             probe(app, NETWORK_HOST).await,
@@ -426,32 +435,32 @@ fn each_blog_is_served_by_the_plugin_it_runs() {
 
         let (status, body) = get_on(app, &host_none, "", "/probe/x").await;
         let absent = get_on(app, &host_none, "", "/bg53-never-routed/x").await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "a blog running neither");
+        assert_eq!(status, StatusCode::NOT_FOUND, "a site running neither");
         assert_eq!(
             without_request_id(&body),
             without_request_id(&absent.1),
-            "a blog running neither answers as a path nothing serves"
+            "a site running neither answers as a path nothing serves"
         );
     });
 }
 
-/// Two plugins of one shape that both run on a blog (one assigned to it,
+/// Two plugins of one shape that both run on a site (one assigned to it,
 /// the other made `required` afterwards): the first by weight, then name,
-/// serves every request there, and a blog running only the other is served
+/// serves every request there, and a site running only the other is served
 /// by it.
 #[test]
-fn both_plugins_on_one_blog_the_first_serves() {
+fn both_plugins_on_one_site_the_first_serves() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        PLUGIN_TURN.hold().await;
         catalogue(app).await;
         let owner = account(app, "owner", false).await;
-        let (both, _, host_both) = seed_blog(app, "bg53-both", owner.id).await;
-        let (_, _, host_b) = seed_blog(app, "bg53-only-b", owner.id).await;
-        blog_plugins::set_for_blog(&app.db, &both, PLUGIN_A, true)
+        let (both, _, host_both) = seed_site(app, "bg53-both", owner.id).await;
+        let (_, _, host_b) = seed_site(app, "bg53-only-b", owner.id).await;
+        site_plugins::set_for_site(&app.db, &both, PLUGIN_A, true)
             .await
-            .expect("A on the blog");
-        blog_plugins::set_policy(&app.db, PLUGIN_B, BlogPolicy::Required)
+            .expect("A on the site");
+        site_plugins::set_policy(&app.db, PLUGIN_B, SitePolicy::Required)
             .await
             .expect("B required");
 
@@ -459,7 +468,7 @@ fn both_plugins_on_one_blog_the_first_serves() {
         while probe(app, &host_b).await.0 != PLUGIN_B {
             assert!(
                 std::time::Instant::now() < deadline,
-                "B never served the blog it alone runs on"
+                "B never served the site it alone runs on"
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
@@ -473,28 +482,28 @@ fn both_plugins_on_one_blog_the_first_serves() {
     });
 }
 
-/// Two plugins of one shape enabled on one blog at the same moment: one is
+/// Two plugins of one shape enabled on one site at the same moment: one is
 /// enabled and the other refused, never both.
 #[test]
 fn concurrent_enables_of_one_shape_admit_one() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        PLUGIN_TURN.hold().await;
         catalogue(app).await;
         let owner = account(app, "owner", false).await;
-        let (blog, tenant, _) = seed_blog(app, "bg53-race", owner.id).await;
+        let (site, tenant, _) = seed_site(app, "bg53-race", owner.id).await;
         let menus: Vec<_> = app.state.menu_registry().all().cloned().collect();
         let skips = app.state.plugin_route_skips();
         for round in 0..5 {
             let (a, b) = tokio::join!(
-                blog_plugins::enable_for_blog(&app.db, &blog, PLUGIN_A, &menus, &skips),
-                blog_plugins::enable_for_blog(&app.db, &blog, PLUGIN_B, &menus, &skips),
+                site_plugins::enable_for_site(&app.db, &site, PLUGIN_A, &menus, &skips),
+                site_plugins::enable_for_site(&app.db, &site, PLUGIN_B, &menus, &skips),
             );
             let refused = [&a, &b]
                 .iter()
                 .filter(|r| {
                     r.as_ref().err().is_some_and(|e| {
-                        e.downcast_ref::<blog_plugins::RouteShapeTaken>().is_some()
+                        e.downcast_ref::<site_plugins::RouteShapeTaken>().is_some()
                     })
                 })
                 .count();
@@ -513,7 +522,7 @@ fn concurrent_enables_of_one_shape_admit_one() {
                 "round {round}: B's row"
             );
             for plugin in FIXTURES {
-                blog_plugins::set_for_blog(&app.db, &blog, plugin, false)
+                site_plugins::set_for_site(&app.db, &site, plugin, false)
                     .await
                     .expect("disable again");
             }
@@ -521,22 +530,22 @@ fn concurrent_enables_of_one_shape_admit_one() {
     });
 }
 
-/// `trovato blog plugin enable` refuses a second plugin of one shape on a
-/// blog, naming the plugin there and the path, and writes nothing; the
+/// `trovato site plugin enable` refuses a second plugin of one shape on a
+/// site, naming the plugin there and the path, and writes nothing; the
 /// network admin screen's assign refuses it the same way.
 #[test]
-fn a_second_plugin_of_one_shape_on_a_blog_is_refused() {
+fn a_second_plugin_of_one_shape_on_a_site_is_refused() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        PLUGIN_TURN.hold().await;
         catalogue(app).await;
         let owner = account(app, "owner", false).await;
-        let (one, tenant, _) = seed_blog(app, "bg53-refuse", owner.id).await;
-        blog_plugins::set_for_blog(&app.db, &one, PLUGIN_A, true)
+        let (one, tenant, _) = seed_site(app, "bg53-refuse", owner.id).await;
+        site_plugins::set_for_site(&app.db, &one, PLUGIN_A, true)
             .await
-            .expect("A on the blog");
+            .expect("A on the site");
 
-        let ran = trovato(&["blog", "plugin", "enable", &one, PLUGIN_B]).await;
+        let ran = trovato(&["site", "plugin", "enable", &one, PLUGIN_B]).await;
         assert_ne!(
             ran.code,
             Some(0),
@@ -575,14 +584,14 @@ fn a_second_plugin_of_one_shape_on_a_blog_is_refused() {
             assert_eq!(response.status(), StatusCode::OK, "admin login");
             extract_cookies(&response)
         };
-        let blog_page = format!("/admin/network/blogs/{one}");
-        let (status, html) = get_on(app, NETWORK_HOST, &cookies, &blog_page).await;
-        assert_eq!(status, StatusCode::OK, "{blog_page}: {html}");
-        let mut body = common::form_fields(&html, "network_blog_actions_form");
+        let site_page = format!("/admin/network/sites/{one}");
+        let (status, html) = get_on(app, NETWORK_HOST, &cookies, &site_page).await;
+        assert_eq!(status, StatusCode::OK, "{site_page}: {html}");
+        let mut body = common::form_fields(&html, "network_site_actions_form");
         body.push_str(&format!("&plugin={PLUGIN_B}"));
         let response = app
             .request_with_cookies(
-                Request::post(format!("{blog_page}/plugins/assign"))
+                Request::post(format!("{site_page}/plugins/assign"))
                     .header(header::HOST, NETWORK_HOST)
                     .header("content-type", "application/x-www-form-urlencoded")
                     .header("accept", "text/html")
@@ -596,8 +605,8 @@ fn a_second_plugin_of_one_shape_on_a_blog_is_refused() {
             let fresh = extract_cookies(&response);
             if fresh.is_empty() { cookies } else { fresh }
         };
-        assert_eq!(status, StatusCode::SEE_OTHER, "back to the blog page");
-        let (_, page) = get_on(app, NETWORK_HOST, &cookies, &blog_page).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "back to the site page");
+        let (_, page) = get_on(app, NETWORK_HOST, &cookies, &site_page).await;
         // The notices' text, with the `/` the templates escape put back.
         let notices: Vec<String> = page
             .split("class=\"notice")
@@ -625,7 +634,7 @@ fn a_second_plugin_of_one_shape_on_a_blog_is_refused() {
 fn a_plugin_route_on_a_kernel_path_is_skipped() {
     run_test(async {
         let app = app();
-        common::hold_until_cleanup(PLUGIN_TURN.lock().await);
+        PLUGIN_TURN.hold().await;
         catalogue(app).await;
 
         let (status, body) = get_on(app, NETWORK_HOST, "", "/user/login").await;
@@ -648,16 +657,16 @@ fn a_plugin_route_on_a_kernel_path_is_skipped() {
     });
 }
 
-/// `trovato blog domain primary` switches the primary, which the blog's
+/// `trovato site domain primary` switches the primary, which the site's
 /// absolute links then name, and says whether anything changed;
-/// `trovato blog domain remove` refuses the primary with the screen's
+/// `trovato site domain remove` refuses the primary with the screen's
 /// message and removes another domain.
 #[test]
-fn blog_domains_switch_and_go_from_the_cli() {
+fn site_domains_switch_and_go_from_the_cli() {
     run_test(async {
         let app = app();
         let owner = account(app, "owner", false).await;
-        let (machine, tenant, address) = seed_blog(app, "bg53-domains", owner.id).await;
+        let (machine, tenant, address) = seed_site(app, "bg53-domains", owner.id).await;
         let custom = format!("{machine}.bg53-custom.invalid");
         trovato_kernel::services::tenant_service::add_domain(
             &app.db,
@@ -680,7 +689,7 @@ fn blog_domains_switch_and_go_from_the_cli() {
             .unwrap()
         };
 
-        let ran = trovato(&["blog", "domain", "primary", &machine, &custom]).await;
+        let ran = trovato(&["site", "domain", "primary", &machine, &custom]).await;
         assert_eq!(ran.code, Some(0), "{}", ran.all());
         assert!(
             ran.stdout.contains(&custom) && ran.stdout.contains("primary"),
@@ -688,7 +697,7 @@ fn blog_domains_switch_and_go_from_the_cli() {
             ran.all()
         );
         assert_eq!(primary().await, vec![custom.clone()]);
-        // The blog's absolute links name it, once the directory reloaded
+        // The site's absolute links name it, once the directory reloaded
         // (with `SITE_URL`'s port, when it has one).
         let wanted = format!("://{custom}");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -708,7 +717,7 @@ fn blog_domains_switch_and_go_from_the_cli() {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
 
-        let again = trovato(&["blog", "domain", "primary", &machine, &custom]).await;
+        let again = trovato(&["site", "domain", "primary", &machine, &custom]).await;
         assert_eq!(again.code, Some(0), "{}", again.all());
         assert!(
             again.stdout.contains("already"),
@@ -716,7 +725,7 @@ fn blog_domains_switch_and_go_from_the_cli() {
             again.all()
         );
 
-        let refused = trovato(&["blog", "domain", "remove", &machine, &custom]).await;
+        let refused = trovato(&["site", "domain", "remove", &machine, &custom]).await;
         assert_ne!(refused.code, Some(0), "{}", refused.all());
         assert!(
             refused.stderr.contains(
@@ -727,7 +736,7 @@ fn blog_domains_switch_and_go_from_the_cli() {
         );
         assert_eq!(primary().await, vec![custom.clone()], "kept");
 
-        let removed = trovato(&["blog", "domain", "remove", &machine, &address]).await;
+        let removed = trovato(&["site", "domain", "remove", &machine, &address]).await;
         assert_eq!(removed.code, Some(0), "{}", removed.all());
         assert!(
             removed.stdout.contains(&address) && removed.stdout.contains("removed"),
@@ -742,11 +751,11 @@ fn blog_domains_switch_and_go_from_the_cli() {
                 .unwrap();
         assert_eq!(left, vec![custom.clone()]);
 
-        let gone = trovato(&["blog", "domain", "remove", &machine, &address]).await;
+        let gone = trovato(&["site", "domain", "remove", &machine, &address]).await;
         assert_ne!(gone.code, Some(0), "{}", gone.all());
         assert!(
             gone.stderr
-                .contains("That domain is not one of this blog's domains."),
+                .contains("That domain is not one of this site's domains."),
             "nothing to remove: {}",
             gone.all()
         );

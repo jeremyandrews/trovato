@@ -196,7 +196,7 @@ or were wrong are marked **changed**.
   every addition in this design goes into `settings` JSON or a new SDK
   function.
 - Field definitions are `item_type.settings.fields`. `item_type` has **no**
-  `tenant_id` (types are shared by every blog until BG4l) and no kind flag.
+  `tenant_id` (types are shared by every site until BG4l) and no kind flag.
 - **Changed**: there is **no single save path**. `ItemService::create_inner`
   and `update_moderated_in` run the shared checks (`check_field_values`:
   cardinality, the shape of List, Link and Telephone values, category
@@ -225,7 +225,7 @@ or were wrong are marked **changed**.
   `language`, consent columns and `data` JSONB. `data` holds account state
   only: `pending_approval`, `pending_email` and `ai_budget_overrides`.
   Sibling tables hold passkeys, recovery codes, tokens, role assignments and
-  per blog membership; sessions are in Redis.
+  per site membership; sessions are in Redis.
 - **Changed**: no account fields or profile types on `main`. Unmerged work
   (`origin/jesse/b292-fields-on-accounts-and-profile-types-ite-wip`, B292)
   built account fields and profile types as their own config and tables,
@@ -252,7 +252,7 @@ or were wrong are marked **changed**.
 - Stage revisions (B441, `d018c0f3`, `43498e60`, `903762b0`) are on `main`: an
   edit of a Live item in a stage is a revision of the same item, pointed at by
   `stage_item_revision`. Comments are not staged.
-- Per blog rows carry `tenant_id` (`tenant_scope::PER_BLOG_TABLES`), including
+- Per site rows carry `tenant_id` (`tenant_scope::PER_SITE_TABLES`), including
   `item`, `item_revision`, `comment`, `category`, `category_tag`,
   `category_tag_hierarchy`, `url_alias` and `redirect`.
 
@@ -525,7 +525,7 @@ CREATE TABLE item_unique (
 CREATE INDEX item_unique_item ON item_unique (item_id);
 ```
 
-- Scoped per item type and per blog by the key. `value_key` is the
+- Scoped per item type and per site by the key. `value_key` is the
   normalized value: trimmed, Unicode NFC, lower cased for `Email` (and for
   `Text` when the field's `unique` says `case_insensitive`), the canonical
   form for numbers, dates, links (`content::field_value` already
@@ -609,9 +609,9 @@ CREATE TABLE item_aggregate (
   the deltas each kind computes from the old and new row, so every writer,
   stage publish and the importers included, moves the counts. Never a
   trigger, so the deltas stay in Rust next to the kind code.
-- Every key names a per blog thing. A key whose subject is shared by every
-  blog (a form type, until BG4l makes types per blog) is written
-  `<tenant_id>:<name>`, so blog A's submissions never count toward blog B's
+- Every key names a per site thing. A key whose subject is shared by every
+  site (a form type, until BG4l makes types per site) is written
+  `<tenant_id>:<name>`, so site A's submissions never count toward site B's
   total or limit.
 - One row set per access scope: a count is kept for each scope a reader may
   be in, never filtered at read time. For comments: `public` (published
@@ -859,9 +859,9 @@ and field access for free, which fields on the account row do not.
   column.
 - Profiles are network wide, like the accounts they belong to: a profile
   item is written with the network's default `tenant_id` and read through an
-  explicit network scope (`tenant_scope::network`), never the request's blog
-  filter, so a user who registered on blog A has the same profile on blog B
-  and the unique index above holds network wide. A per blog profile, if ever
+  explicit network scope (`tenant_scope::network`), never the request's site
+  filter, so a user who registered on site A has the same profile on site B
+  and the unique index above holds network wide. A per site profile, if ever
   wanted, is a later addition (a `tenant_id` in the key), not this part. `{op} own` permissions then mean what
   they should: a user edits their own profile.
 - Created with the account, in the same transaction as the `users` row, by
@@ -943,7 +943,7 @@ a submission an item.
   | `listed` | whether the form appears at `/forms` |
 
 - A submission is an item of the form type, `status` 0 always, `author_id`
-  the submitter (the nil id when anonymous), on Live, in the blog it was
+  the submitter (the nil id when anonymous), on Live, in the site it was
   submitted on. It belongs to its form through `item.type`; no new column.
 - The form is served at `/form/{type}` (and any alias), built by
   `FormBuilder` and `FormService` with form id `form_{type}`, so
@@ -955,8 +955,8 @@ a submission an item.
 - Captcha: `trovato_captcha` gains a `tap_form_alter` that renders its widget
   into the forms it protects, so its `tap_form_validate` sees the token. Its
   fix lands with the contact part, the first form that needs it.
-- Per blog forms need per blog item types (BG4l). Until then a form type is
-  network wide like every type, its submissions are per blog, and a blog
+- Per site forms need per site item types (BG4l). Until then a form type is
+  network wide like every type, its submissions are per site, and a site
   administrator cannot create a form; see [Constraints on later work](#constraints-on-later-work).
 
 ### Submissions admin and export
@@ -1056,7 +1056,7 @@ the differential test covers it.
 |---|---|---|---|
 | comment | today's rule exactly: the host is viewable, and the comment is published, or the viewer is its signed in author, or holds `administer comments`; no tap is asked for view, as today | host viewable and comments open, `post comments` | today's: `tap_comment_access` (Deny wins, then Grant), else own with `edit own comments` / `delete own comments`, or `administer comments` |
 | tag | today's category rule: `access content`; an owned category asks `tap_vocabulary_owner_access` | `administer categories` or the owner's answer | same |
-| form submission | holders of `view <type> submissions` (on that blog), and a signed in submitter for their own when the form grants `view own <type> submissions` (never the anonymous visitor, whose nil id authors every anonymous submission); nobody else, not `access content`, not `view any content`, not an editor | `submit <type> form`, within dates and limits | `delete <type> submissions`; submissions are not editable after submit except by `edit <type> submissions` |
+| form submission | holders of `view <type> submissions` (on that site), and a signed in submitter for their own when the form grants `view own <type> submissions` (never the anonymous visitor, whose nil id authors every anonymous submission); nobody else, not `access content`, not `view any content`, not an editor | `submit <type> form`, within dates and limits | `delete <type> submissions`; submissions are not editable after submit except by `edit <type> submissions` |
 | profile | the profile item: `access user profiles` or own; each field: its `visibility` | the kernel only, with the account | own, or `administer users` |
 
 The role grants that open content (`view any content`, `edit any content`,
@@ -1074,13 +1074,13 @@ explicit `kinds: ["form"]` and is checked row by row by the Kind step. The
 same holds for unpublished comments (a gather over comments checks each row)
 and private profile fields (field access).
 
-Cross blog: every new table and column is per blog (`item_unique` keys on
-`tenant_id`, `item_aggregate` keys on per blog items and tags or on
-`<tenant_id>:<type>`, the new item columns live on per blog rows; profiles
+Cross site: every new table and column is per site (`item_unique` keys on
+`tenant_id`, `item_aggregate` keys on per site items and tags or on
+`<tenant_id>:<type>`, the new item columns live on per site rows; profiles
 are the one network kind, below), and the comment, tag and
-profile rules read the host, category or account within the request's blog
+profile rules read the host, category or account within the request's site
 through `tenant_scope`, as today. A comment's host and a reply's parent must
-be in the comment's blog; a tag's parent in its category's blog.
+be in the comment's site; a tag's parent in its category's site.
 
 Erasure: revisions are append only, so an erased comment, profile or
 submission would keep its text in older revisions. Erasure therefore deletes
@@ -1129,7 +1129,7 @@ observe them on the scale fixture.
 | Items holding a tag (tag page), newest first | `item_tag_index (tag_id, created DESC, item_id)` | Index Scan with keyset `(created, item_id) < ($c, $i)`, Limit 50, then the access check; the entries visited are bounded by the page for a common and a rare tag alike, and no total is counted |
 | Submissions of a form, newest first, 10,000,000 rows | `(tenant_id, type, created DESC, id) WHERE kind = 3` | Index Scan with keyset, Limit 50 |
 | Submission count, total quota | `item_aggregate` | one row |
-| Per user limit within a window | `(tenant_id, author_id, type, created) WHERE kind = 3` | Index Only Scan on `created >= now - window`, Limit the limit: expired history and other blogs are outside the range and never visited |
+| Per user limit within a window | `(tenant_id, author_id, type, created) WHERE kind = 3` | Index Only Scan on `created >= now - window`, Limit the limit: expired history and other sites are outside the range and never visited |
 | Profile of a user | unique `(author_id) WHERE kind = 4` | Index Scan, one row |
 | Unique claim | `item_unique` primary key | Index Scan, one row per value |
 | Every content listing | its existing indexes, rebuilt with `WHERE kind = 0` where they serve listings (`idx_item_author_published_created`, the front page and feed's `(promote, sticky, created)` and `(type, created)` family, the field index `created` indexes) | as today; the predicate is implied by the index, so no filter step |
@@ -1268,8 +1268,8 @@ allows.
   own (`item.menu_name`), not `host_id`, because a menu is config; and it
   extends the rule grammar of part 2 by addition (a `when` list, `status` in
   a condition).
-- **BG4l (per blog item types)** is needed before a blog administrator can
-  create a form, comment type, tag type or profile type of the blog's own.
+- **BG4l (per site item types)** is needed before a site administrator can
+  create a form, comment type, tag type or profile type of the site's own.
 - **The upsert host call** builds on `item_unique` with no schema change.
 - **Importers** map comments, terms, users' extra fields and form submissions
   onto items; the migrator's "unmapped" reports for fields on comments, terms
@@ -1403,8 +1403,8 @@ every kind is an item.
    Files: a kernel migration, `crates/kernel/src/content/{unique,item_service,item_checks}.rs`,
    `crates/kernel/src/stage/execute.rs` (discard), `crates/kernel/src/routes/admin_content_type.rs`.
    Tests first: `crates/kernel/tests/unique_fields_test.rs`: two concurrent
-   creates of one `email` value on one blog give one item and one `unique`
-   error; the same value on two blogs and on two types both save; an update to
+   creates of one `email` value on one site give one item and one `unique`
+   error; the same value on two sites and on two types both save; an update to
    a taken value is refused; deleting the owner frees the value; a stage
    revision's claim survives a Live edit of the same item and its publish
    releases the old value; two rows of one `trovato import` file and one
@@ -1620,8 +1620,8 @@ every kind is an item.
     `profile`, are refused; profiles never appear in search; a `private` field is
     absent for another viewer on the page, in a gather row, in search, in the
     API and in MCP and present for the owner; `digest_frequency` saves from
-    `/user/profile`; a user who registered on one blog sees and edits the same
-    profile on a second blog; erasure leaves no profile revision. Fails on
+    `/user/profile`; a user who registered on one site sees and edits the same
+    profile on a second site; erasure leaves no profile revision. Fails on
     `main`.
     Depends on: 1, 3, 5, 6.
 
@@ -1664,8 +1664,8 @@ every kind is an item.
     user limit of 1 per day, and the per user check's `EXPLAIN` visits no
     expired row; two anonymous visitors from different
     addresses under a per user limit of 1 both submit, and an anonymous
-    visitor granted `view own` sees no submission; submissions on two blogs
-    count toward each blog's own `limit_total`; the submitter copy goes only
+    visitor granted `view own` sees no submission; submissions on two sites
+    count toward each site's own `limit_total`; the submitter copy goes only
     to a signed in submitter's account address; a closed form refuses; one
     notification mail is queued;
     the submission is absent from every listing of the kinds test and from

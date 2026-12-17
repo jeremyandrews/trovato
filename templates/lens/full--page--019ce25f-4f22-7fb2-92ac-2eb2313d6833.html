@@ -1,6 +1,6 @@
 <article class="item item--page">
     <header class="item__header">
-        <h1 class="item__title">{{ item.title }}</h1>
+        {% if not display.page_heading %}<h1 class="item__title">{{ item.title }}</h1>{% endif %}
     </header>
 
     <div class="item__content">

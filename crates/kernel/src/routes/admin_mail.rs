@@ -3,16 +3,16 @@
 //! For the network, under `administer site`:
 //!
 //! - `GET /admin/reports/mail`: every message, filtered by status, kind,
-//!   blog, category and recipient, newest first, with a count per status;
+//!   site, category and recipient, newest first, with a count per status;
 //! - `GET /admin/reports/mail/{id}`: one message, its headers, body, attempts
 //!   and last error, with **Retry** (`POST .../retry`, a failed or cancelled
 //!   message back in the queue) and **Cancel** (`POST .../cancel`, a queued
 //!   one);
-//! - `GET /admin/reports/mail/suppressions`: the addresses no blog mails, with
+//! - `GET /admin/reports/mail/suppressions`: the addresses no site mails, with
 //!   **Remove** and a form to add one by hand.
 //!
-//! For a blog owner, under `view own blog mail` and an active membership of
-//! the blog (`user_tenant`): `GET /admin/mail`, the same list for the blog the
+//! For a site owner, under `view own site mail` and an active membership of
+//! the site (`user_tenant`): `GET /admin/mail`, the same list for the site the
 //! request is for and no other, without message bodies or the suppression
 //! list. Every form is built through the form pipeline (`admin_form`):
 //! the filters are GET forms, every action a POST checked against its form's
@@ -47,8 +47,8 @@ use super::helpers::{
 /// What the network pages take.
 const NETWORK_PERMISSION: &str = "administer site";
 
-/// What the blog owner page takes, with a membership of the blog.
-const OWNER_PERMISSION: &str = "view own blog mail";
+/// What the site owner page takes, with a membership of the site.
+const OWNER_PERMISSION: &str = "view own site mail";
 
 /// Longest filter value kept, in characters.
 const MAX_FILTER_CHARS: usize = 320;
@@ -56,7 +56,7 @@ const MAX_FILTER_CHARS: usize = 320;
 /// The network list's address.
 const NETWORK_PATH: &str = "/admin/reports/mail";
 
-/// The blog owner list's address.
+/// The site owner list's address.
 const OWNER_PATH: &str = "/admin/mail";
 
 /// The suppression list's address.
@@ -98,7 +98,7 @@ pub fn router() -> Router<AppState> {
 struct MailQuery {
     status: String,
     kind: String,
-    blog: String,
+    site: String,
     category: String,
     recipient: String,
 }
@@ -109,7 +109,7 @@ impl MailQuery {
         Self {
             status: get("status"),
             kind: get("kind"),
-            blog: get("blog"),
+            site: get("site"),
             category: get("category"),
             recipient: get("q"),
         }
@@ -134,11 +134,11 @@ fn choice(value: &str, allowed: &[&str]) -> Option<String> {
 }
 
 impl MailQuery {
-    /// The filter this query asks for. `tenant` is the owner view's blog,
+    /// The filter this query asks for. `tenant` is the owner view's site,
     /// which no query string can change.
     fn filter(&self, tenant: Option<Uuid>) -> MailFilter {
         MailFilter {
-            tenant: tenant.or_else(|| Uuid::parse_str(self.blog.trim()).ok()),
+            tenant: tenant.or_else(|| Uuid::parse_str(self.site.trim()).ok()),
             status: choice(&self.status, STATUSES),
             kind: choice(&self.kind, KINDS),
             category: text_filter(&self.category),
@@ -152,7 +152,7 @@ impl MailQuery {
 fn filter_qs(filter: &MailFilter, owner: bool) -> String {
     let mut pairs: Vec<(&str, String)> = Vec::new();
     if !owner && let Some(tenant) = filter.tenant {
-        pairs.push(("blog", tenant.to_string()));
+        pairs.push(("site", tenant.to_string()));
     }
     for (name, value) in [
         ("kind", &filter.kind),
@@ -204,7 +204,7 @@ fn kind_label(kind: &str) -> &'static str {
     }
 }
 
-/// Render the list for `filter`: the network's (`owner: false`) or a blog
+/// Render the list for `filter`: the network's (`owner: false`) or a site
 /// owner's.
 async fn render_list(
     state: &AppState,
@@ -219,15 +219,15 @@ async fn render_list(
     let pool = state.db();
     let rows = mail_log::list(pool, &filter, PER_PAGE, query.offset());
     let counts = mail_log::status_counts(pool, &filter);
-    // The blog filter's choices; the owner view has no blog filter.
-    let blogs = async {
+    // The site filter's choices; the owner view has no site filter.
+    let sites = async {
         if owner {
             Ok(Vec::new())
         } else {
-            mail_log::blogs(pool).await
+            mail_log::sites(pool).await
         }
     };
-    let (rows, counts, blogs) = match tokio::try_join!(rows, counts, blogs) {
+    let (rows, counts, sites) = match tokio::try_join!(rows, counts, sites) {
         Ok(found) => found,
         Err(e) => {
             tracing::error!(error = %e, "failed to read the mail outbox");
@@ -268,15 +268,15 @@ async fn render_list(
         ),
     ];
     if !owner {
-        // A blog's name is data, as the site log's types are.
-        let blog_options: Vec<(String, String)> = blogs
+        // A site's name is data, as the site log's types are.
+        let site_options: Vec<(String, String)> = sites
             .iter()
             .map(|(id, name)| (id.to_string(), name.clone()))
             .collect();
         fields.push((
-            "blog",
-            FormElement::select(blog_options)
-                .title("Blog")
+            "site",
+            FormElement::select(site_options)
+                .title("Site")
                 .placeholder("- Any -")
                 .default_value(filter.tenant.map(|t| t.to_string()).unwrap_or_default()),
         ));
@@ -351,8 +351,8 @@ async fn network_list(
 }
 
 /// Whether `user` may see `tenant`'s mail as its owner: the permission, and
-/// an active membership of the blog. An administrator may see every blog's.
-async fn owns_blog(state: &AppState, user: &User, tenant: Uuid) -> anyhow::Result<bool> {
+/// an active membership of the site. An administrator may see every site's.
+async fn owns_site(state: &AppState, user: &User, tenant: Uuid) -> anyhow::Result<bool> {
     if user.is_admin {
         return Ok(true);
     }
@@ -366,7 +366,7 @@ async fn owns_blog(state: &AppState, user: &User, tenant: Uuid) -> anyhow::Resul
     .await?)
 }
 
-/// GET /admin/mail: the blog owner's list, for the blog the request is for.
+/// GET /admin/mail: the site owner's list, for the site the request is for.
 async fn owner_list(
     State(state): State<AppState>,
     session: Session,
@@ -378,11 +378,11 @@ async fn owner_list(
         Err(refusal) => return refusal,
     };
     let tenant = tenant.map_or_else(TenantContext::default_tenant, |Extension(t)| t);
-    match owns_blog(&state, &user, tenant.id).await {
+    match owns_site(&state, &user, tenant.id).await {
         Ok(true) => {}
-        Ok(false) => return render_forbidden("You are not an owner of this blog."),
+        Ok(false) => return render_forbidden("You are not an owner of this site."),
         Err(e) => {
-            tracing::error!(error = %e, "failed to check blog membership");
+            tracing::error!(error = %e, "failed to check site membership");
             return render_server_error("The mail log could not be read.");
         }
     }
@@ -696,7 +696,7 @@ async fn suppress_address(
         return render_error("That is not an email address.");
     }
     let message = match mail_log::suppress(state.db(), &address).await {
-        Ok(true) => UiMessage::new("No blog will mail {address} until it is removed here."),
+        Ok(true) => UiMessage::new("No site will mail {address} until it is removed here."),
         Ok(false) => UiMessage::new("{address} was already on the list."),
         Err(e) => {
             tracing::error!(error = %e, "failed to add a suppression");
@@ -742,11 +742,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_owner_view_cannot_be_pointed_at_another_blog() {
+    fn the_owner_view_cannot_be_pointed_at_another_site() {
         let own = Uuid::from_u128(1);
         let other = Uuid::from_u128(2);
         let query = MailQuery {
-            blog: other.to_string(),
+            site: other.to_string(),
             ..MailQuery::default()
         };
         assert_eq!(query.filter(Some(own)).tenant, Some(own));
@@ -777,10 +777,10 @@ mod tests {
             recipient: Some("a+b@x.test".to_string()),
         };
         let qs = filter_qs(&filter, false);
-        assert!(qs.contains("blog=00000000-0000-0000-0000-000000000003"));
+        assert!(qs.contains("site=00000000-0000-0000-0000-000000000003"));
         assert!(qs.contains("kind=bulk"));
         assert!(qs.contains("q=a%2Bb%40x.test"));
         assert!(!qs.contains("status"));
-        assert!(!filter_qs(&filter, true).contains("blog="));
+        assert!(!filter_qs(&filter, true).contains("site="));
     }
 }
