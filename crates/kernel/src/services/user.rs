@@ -860,16 +860,18 @@ impl UserService {
         reassign: bool,
         release: bool,
     ) -> Result<bool> {
-        anyhow::ensure!(!id.is_nil(), "cannot delete anonymous user");
         let mut tx = self.inner.pool.begin().await?;
-        let exists: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+        // A service account (`system`, `deleted user`, the anonymous marker) is
+        // refused by what it is, read with the lock, never by its id.
+        let found: Option<Option<String>> =
+            sqlx::query_scalar("SELECT service_kind FROM users WHERE id=$1 FOR UPDATE")
                 .bind(id)
                 .fetch_optional(&mut *tx)
                 .await?;
-        if exists.is_none() {
+        let Some(service) = found else {
             return Ok(false);
-        }
+        };
+        anyhow::ensure!(service.is_none(), "cannot delete a service account");
         let requests = self
             .inner
             .dispatcher

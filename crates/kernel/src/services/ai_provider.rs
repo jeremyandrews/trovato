@@ -293,23 +293,36 @@ impl AiCaller {
         }
     }
 
-    /// A plugin serving a user, whose name cannot select a kernel feature.
-    pub fn plugin_user(user_id: uuid::Uuid, source: impl Into<String>) -> Self {
-        let mut caller = Self::user(user_id, source);
+    /// A plugin serving whoever `user` is, whose name cannot select a kernel
+    /// feature: [`Self::for_context`], or [`Self::plugin_background`] for the
+    /// `system` account.
+    pub fn plugin_for(user: &crate::tap::UserContext, plugin: impl Into<String>) -> Self {
+        if user.is_background() {
+            return Self::plugin_background(plugin);
+        }
+        let mut caller = Self::for_context(user, plugin);
         caller.plugin_source = true;
         caller
     }
 
-    /// A call made for a person; the nil id (the anonymous user) is anonymous.
+    /// A call made for whoever `user` is, decided by who is acting and never
+    /// by an id: a person is held to their own budget, the anonymous visitor
+    /// to the shared anonymous cap, and the `system` account's work is the
+    /// kernel's own, off the request path.
+    pub fn for_context(user: &crate::tap::UserContext, source: impl Into<String>) -> Self {
+        match user.actor() {
+            crate::tap::Actor::User(id) => Self::user(id, source),
+            crate::tap::Actor::Anonymous => Self::anonymous(source),
+            crate::tap::Actor::System(_) => Self::kernel(source, true),
+        }
+    }
+
+    /// A call made for the signed in person `user_id`.
     pub fn user(user_id: uuid::Uuid, source: impl Into<String>) -> Self {
         Self {
             plugin_source: false,
             source: source.into(),
-            principal: if user_id.is_nil() {
-                AiPrincipal::Anonymous
-            } else {
-                AiPrincipal::User(user_id)
-            },
+            principal: AiPrincipal::User(user_id),
             background: false,
         }
     }
@@ -350,13 +363,14 @@ impl AiCaller {
         self
     }
 
-    /// The user id the usage log records: the person's, the nil id for an
+    /// The user id the usage log records: the person's,
+    /// [`crate::services::ai_token_budget::ANONYMOUS_USAGE_KEY`] for an
     /// anonymous visitor (so the site-level anonymous cap can meter it), and
     /// none for a plugin's background call or the kernel's own work.
     pub fn user_id(&self) -> Option<uuid::Uuid> {
         match self.principal {
             AiPrincipal::User(id) => Some(id),
-            AiPrincipal::Anonymous => Some(uuid::Uuid::nil()),
+            AiPrincipal::Anonymous => Some(crate::services::ai_token_budget::ANONYMOUS_USAGE_KEY),
             AiPrincipal::Plugin | AiPrincipal::Kernel => None,
         }
     }
@@ -1405,12 +1419,20 @@ impl AiProviderService {
         let provider = resolved.config.id.as_str();
         let checks: Vec<(&str, Result<BudgetVerdict>)> = match caller.principal {
             AiPrincipal::Kernel => return Ok(()),
-            AiPrincipal::User(_) | AiPrincipal::Anonymous => {
-                let user = caller.user_id().unwrap_or_else(uuid::Uuid::nil);
+            AiPrincipal::User(user) => {
                 vec![(
                     "token",
                     self.budgets
                         .check_budget(&self.db, user, provider)
+                        .await
+                        .map(|r| (r.allowed, r.action, r.used as f64, r.limit as f64)),
+                )]
+            }
+            AiPrincipal::Anonymous => {
+                vec![(
+                    "token",
+                    self.budgets
+                        .check_anonymous_budget(&self.db, provider)
                         .await
                         .map(|r| (r.allowed, r.action, r.used as f64, r.limit as f64)),
                 )]
@@ -2246,11 +2268,46 @@ mod tests {
     }
 
     #[test]
+    fn the_caller_is_chosen_by_who_is_acting_never_by_an_id() {
+        use crate::tap::UserContext;
+        let anonymous = UserContext::anonymous();
+        assert_eq!(
+            AiCaller::for_context(&anonymous, "x").principal,
+            AiPrincipal::Anonymous
+        );
+        let id = uuid::Uuid::now_v7();
+        let person = UserContext::authenticated(id, Vec::new());
+        assert_eq!(
+            AiCaller::for_context(&person, "x").principal,
+            AiPrincipal::User(id)
+        );
+        // A person whose id is the nil UUID is still a person.
+        let nil_person = UserContext::authenticated(uuid::Uuid::nil(), Vec::new());
+        assert_eq!(
+            AiCaller::for_context(&nil_person, "x").principal,
+            AiPrincipal::User(uuid::Uuid::nil())
+        );
+        let system = UserContext::system(id, Vec::new());
+        assert_eq!(
+            AiCaller::for_context(&system, "x").principal,
+            AiPrincipal::Kernel
+        );
+        assert_eq!(
+            AiCaller::plugin_for(&system, "p").principal,
+            AiPrincipal::Plugin
+        );
+        assert_eq!(
+            AiCaller::plugin_for(&anonymous, "p").principal,
+            AiPrincipal::Anonymous
+        );
+    }
+
+    #[test]
     fn every_ai_origin_and_operation_selects_one_feature() {
         use crate::services::ai_switch::AiFeature;
         for origin in KernelAiSource::ALL {
             let (label, feature) = origin.entry();
-            let caller = AiCaller::user(uuid::Uuid::nil(), label);
+            let caller = AiCaller::user(uuid::Uuid::now_v7(), label);
             for op in AiOperationType::ALL {
                 let expected = match op {
                     AiOperationType::Chat => match origin {
@@ -2273,7 +2330,7 @@ mod tests {
             }
             assert_eq!(caller.feature(AiOperationType::Chat), feature);
             for plugin in [
-                AiCaller::plugin_user(uuid::Uuid::nil(), label),
+                AiCaller::plugin_for(&crate::tap::UserContext::anonymous(), label),
                 AiCaller::plugin_background(label),
             ] {
                 assert_eq!(plugin.feature(AiOperationType::Chat), AiFeature::Generation);

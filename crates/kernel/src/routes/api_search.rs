@@ -1005,11 +1005,7 @@ async fn ai_caller(
         )
         .into_response());
     }
-    let caller = if viewer.authenticated {
-        AiCaller::user(viewer.id, SEARCH_USAGE_SOURCE)
-    } else {
-        AiCaller::anonymous(SEARCH_USAGE_SOURCE)
-    };
+    let caller = AiCaller::for_context(&viewer, SEARCH_USAGE_SOURCE);
     Ok((viewer, caller))
 }
 

@@ -254,3 +254,22 @@ CREATE OR REPLACE TRIGGER item_type_grant_system_create
     FOR EACH ROW EXECUTE FUNCTION item_type_grant_system_create();
 
 SELECT grant_system_create(type) FROM item_type;
+
+-- A deleted type takes the `system` roles' grant for it along, so no grant is
+-- left naming a type that no longer exists.
+CREATE OR REPLACE FUNCTION item_type_revoke_system_create() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM role_permissions rp
+    USING roles r
+    WHERE rp.role_id = r.id
+      AND rp.permission = 'create ' || OLD.type || ' content'
+      AND ((r.tenant_id IS NULL AND r.name = 'system')
+           OR (r.tenant_id IS NOT NULL AND r.local_name = 'system'));
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER item_type_revoke_system_create
+    AFTER DELETE ON item_type
+    FOR EACH ROW EXECUTE FUNCTION item_type_revoke_system_create();

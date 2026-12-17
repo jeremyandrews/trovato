@@ -420,7 +420,7 @@ pub async fn search(
             title: "People",
             hits: users
                 .into_iter()
-                .filter(|u| !u.id.is_nil())
+                .filter(|u| u.service_kind.as_deref() != Some("anonymous"))
                 .map(|u| Hit {
                     label: u.name,
                     translate: false,
