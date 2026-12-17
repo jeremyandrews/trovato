@@ -41,6 +41,12 @@ structure ViewerFacts where
   site_roles : List String
   deriving Repr, Inhabited
 
+/-- `ViewerFacts::is_author`: the one ownership check. Only a signed in person
+(authenticated, and not the background principal) is ever the author of an
+item: the anonymous visitor and the `system` account never are. -/
+def viewer_is_author (viewer : ViewerFacts) (author : String) : Bool :=
+  viewer.authenticated && !viewer.background && viewer.id == author
+
 /-- `ItemFacts`. -/
 structure ItemFacts where
   id : String
@@ -268,11 +274,11 @@ def group_clauses : String → List Clause
   | "delete" => [⟨[], "delete group"⟩]
   | _ => []
 
-/-- `meets`. The anonymous visitor is nobody's author. -/
+/-- `meets`. The anonymous visitor and the background principal are nobody's author. -/
 def meets (facts : AccessFacts) : Cond → Bool
   | .Published => facts.item.published
   | .Unpublished => !facts.item.published
-  | .Own => facts.viewer.authenticated && facts.item.author_id == facts.viewer.id
+  | .Own => viewer_is_author facts.viewer facts.item.author_id
 
 /-- `allowed_by`. -/
 def allowed_by (facts : AccessFacts) (t : GroupTypeFacts) (standing : Standing)
@@ -427,7 +433,7 @@ def step_roles (facts : AccessFacts) : AccessDecision :=
   let op := facts.operation
   let held := fun (g : RoleGrant) => has_permission facts.viewer (g.permission op facts.item.item_type)
   if (ROLE_GRANTS.filter (!·.own)).any held then allow .RoleAny
-  else if facts.viewer.authenticated && facts.viewer.id == facts.item.author_id then
+  else if viewer_is_author facts.viewer facts.item.author_id then
     if (ROLE_GRANTS.filter (·.own)).any held then allow .RoleOwn
     else if op == "view" && facts.viewer.authenticated && !facts.item.published
         && has_permission facts.viewer VIEW_OWN_UNPUBLISHED

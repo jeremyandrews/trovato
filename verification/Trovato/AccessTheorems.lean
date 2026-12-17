@@ -110,9 +110,10 @@ def own_grant (f : AccessFacts) : Bool :=
   (ROLE_GRANTS.filter (·.own)).any fun g =>
     has_permission f.viewer (g.permission f.operation f.item.item_type)
 
-/-- The viewer is the signed in author. -/
+/-- The viewer is the signed in author: a signed in person, never the
+background principal. -/
 def is_author (f : AccessFacts) : Prop :=
-  f.viewer.authenticated = true ∧ f.viewer.id = f.item.author_id
+  f.viewer.authenticated = true ∧ f.viewer.background = false ∧ f.viewer.id = f.item.author_id
 
 theorem step_roles_cases (f : AccessFacts) :
     (step_roles f = allow .RoleAny ∧ any_grant f = true)
@@ -126,15 +127,16 @@ theorem step_roles_cases (f : AccessFacts) :
               ∧ has_permission f.viewer VIEW_OWN_UNPUBLISHED = true))) := by
   have e : step_roles f =
       if any_grant f then allow .RoleAny
-      else if f.viewer.authenticated && f.viewer.id == f.item.author_id then
+      else if viewer_is_author f.viewer f.item.author_id then
         if own_grant f then allow .RoleOwn
         else if f.operation == "view" && f.viewer.authenticated && !f.item.published
             && has_permission f.viewer VIEW_OWN_UNPUBLISHED
         then allow .RoleOwnUnpublished
         else deny .NoGrant
       else deny .NoGrant := rfl
-  rw [e]; unfold is_author
+  rw [e]; unfold is_author viewer_is_author
   cases any_grant f <;> cases own_grant f <;> cases f.viewer.authenticated <;>
+    cases f.viewer.background <;>
     cases f.item.published <;> cases has_permission f.viewer VIEW_OWN_UNPUBLISHED <;>
     by_cases h1 : f.viewer.id = f.item.author_id <;> by_cases h2 : f.operation = "view" <;>
     simp [h1, h2, allow, deny]
@@ -366,11 +368,13 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
           ∨ has_permission f.viewer ("view any " ++ f.item.item_type) = true
           ∨ has_permission f.viewer ("view " ++ f.item.item_type ++ " content") = true))
       ∨ ((decide_item_access f).step = .RoleOwn
-        ∧ f.viewer.authenticated = true ∧ f.viewer.id = f.item.author_id
+        ∧ f.viewer.authenticated = true ∧ f.viewer.background = false
+        ∧ f.viewer.id = f.item.author_id
         ∧ (has_permission f.viewer "view own content" = true
           ∨ has_permission f.viewer ("view own " ++ f.item.item_type) = true))
       ∨ ((decide_item_access f).step = .RoleOwnUnpublished
-        ∧ f.viewer.authenticated = true ∧ f.viewer.id = f.item.author_id
+        ∧ f.viewer.authenticated = true ∧ f.viewer.background = false
+        ∧ f.viewer.id = f.item.author_id
         ∧ has_permission f.viewer VIEW_OWN_UNPUBLISHED = true)) := by
   have cases' := decide_cases f
   constructor
@@ -397,10 +401,10 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
       · right; right; left; rw [hd]
         exact ⟨rfl, (grant_reaches_unpublished unpublished).mp hgr, hdn, step_groups_none hg⟩
     · rw [h] at hallowed ⊢
-      rcases step_roles_cases f with ⟨hr, ha⟩ | ⟨hr, _, ⟨hau, hid⟩, ho⟩ | ⟨hr, _, ⟨hau, hid⟩, _, _, _, hv⟩ | ⟨hr, _⟩
+      rcases step_roles_cases f with ⟨hr, ha⟩ | ⟨hr, _, ⟨hau, hbg, hid⟩, ho⟩ | ⟨hr, _, ⟨hau, hbg, hid⟩, _, _, _, hv⟩ | ⟨hr, _⟩
       · right; right; right; left; rw [hr]; exact ⟨rfl, (any_grant_view view).mp ha⟩
-      · right; right; right; right; left; rw [hr]; exact ⟨rfl, hau, hid, (own_grant_view view).mp ho⟩
-      · right; right; right; right; right; rw [hr]; exact ⟨rfl, hau, hid, hv⟩
+      · right; right; right; right; left; rw [hr]; exact ⟨rfl, hau, hbg, hid, (own_grant_view view).mp ho⟩
+      · right; right; right; right; right; rw [hr]; exact ⟨rfl, hau, hbg, hid, hv⟩
       · rw [hr] at hallowed; simp [deny] at hallowed
   · rintro (⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩) <;> exact allowed_of_step h rfl
 
@@ -463,7 +467,7 @@ theorem unpublished_view_allowed_when (f : AccessFacts) (view : f.operation = "v
               ∨ has_permission f.viewer ("view any " ++ f.item.item_type) = true
               ∨ has_permission f.viewer ("view " ++ f.item.item_type ++ " content") = true
               -- RoleOwn and RoleOwnUnpublished: the signed in author.
-              ∨ (f.viewer.authenticated = true ∧ f.viewer.id = f.item.author_id
+              ∨ (f.viewer.authenticated = true ∧ f.viewer.background = false ∧ f.viewer.id = f.item.author_id
                 ∧ (has_permission f.viewer "view own content" = true
                   ∨ has_permission f.viewer ("view own " ++ f.item.item_type) = true
                   ∨ has_permission f.viewer VIEW_OWN_UNPUBLISHED = true))))))) :
@@ -510,11 +514,11 @@ theorem unpublished_view_allowed_when (f : AccessFacts) (view : f.operation = "v
         · rw [h]; rfl
         · rw [h]; rfl
         · exfalso
-          rcases hrest' with h1 | h1 | h1 | ⟨hau, hid, hperm⟩
+          rcases hrest' with h1 | h1 | h1 | ⟨hau, hbg, hid, hperm⟩
           · have := (any_grant_view view).mpr (Or.inl h1); simp_all
           · have := (any_grant_view view).mpr (Or.inr (Or.inl h1)); simp_all
           · have := (any_grant_view view).mpr (Or.inr (Or.inr h1)); simp_all
-          · obtain ⟨ho, hn⟩ := hown ⟨hau, hid⟩
+          · obtain ⟨ho, hn⟩ := hown ⟨hau, hbg, hid⟩
             rcases hperm with h2 | h2 | h2
             · have := (own_grant_view view).mpr (Or.inl h2); simp_all
             · have := (own_grant_view view).mpr (Or.inr h2); simp_all
@@ -870,8 +874,8 @@ theorem MoreGrants.scope_mono {t : GroupTypeFacts} {s s' : Standing} {p : String
     · exact ⟨hp, Or.inr h⟩
 
 theorem MoreGrants.meets_eq (c : Cond) : meets f' c = meets f c := by
-  have hi := m.item; have ha := m.authenticated; have hid := m.id
-  cases c <;> simp only [meets, hi, ha, hid]
+  have hi := m.item; have ha := m.authenticated; have hid := m.id; have hb := m.background
+  cases c <;> simp only [meets, viewer_is_author, hi, ha, hid, hb]
 
 theorem MoreGrants.allowed_by_mono {t : GroupTypeFacts} {s s' : Standing} {cs : List Clause}
     (hs : s.le s') (h : allowed_by f t s cs = true) : allowed_by f' t s' cs = true := by
@@ -1053,7 +1057,7 @@ theorem MoreGrants.own_grant_mono (h : own_grant f = true) : own_grant f' = true
 
 theorem MoreGrants.roles_mono (h : (step_roles f).allowed = true) :
     (step_roles f').allowed = true := by
-  have ha : is_author f' ↔ is_author f := by simp [is_author, m.authenticated, m.id, m.item]
+  have ha : is_author f' ↔ is_author f := by simp [is_author, m.authenticated, m.background, m.id, m.item]
   rcases step_roles_cases f with ⟨_, hany⟩ | ⟨_, _, hau, hown⟩ | ⟨_, _, hau, _, hop, hpub, hv⟩ | ⟨hr, _⟩
   · have := m.any_grant_mono hany
     rcases step_roles_cases f' with ⟨hr', _⟩ | ⟨hr', _⟩ | ⟨hr', _⟩ | ⟨_, hn, _⟩
@@ -1205,7 +1209,7 @@ theorem role_floor (t : GroupTypeFacts) (anon v : ViewerFacts) (s : Standing) (p
 
 theorem as_anonymous_meets {f : AccessFacts} {anon : ViewerFacts} (ha : anon.authenticated = false)
     {c : Cond} (h : meets (f.as_anonymous anon) c = true) : meets f c = true := by
-  cases c <;> simp_all [meets, AccessFacts.as_anonymous]
+  cases c <;> simp_all [meets, viewer_is_author, AccessFacts.as_anonymous]
 
 theorem as_anonymous_allowed_by {f : AccessFacts} {anon : ViewerFacts}
     (ha : anon.authenticated = false) {t : GroupTypeFacts} {s : Standing} {cs : List Clause}

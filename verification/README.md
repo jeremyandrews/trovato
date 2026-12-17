@@ -45,8 +45,9 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    grants the view, and the viewer is not anonymous on an Internal stage); a
    plugin grant (some plugin answers `GrantUnpublished`, none denies, and no
    group governs the item; a plain `Grant` does not open an unpublished item); `view any content`, `view any {type}` or `view {type} content`; the
-   signed in author holding `view own content` or `view own {type}`; or the
-   signed in author holding `view own unpublished content`. Proven both ways.
+   signed in author (a signed in person, never the background principal)
+   holding `view own content` or `view own {type}`; or that author holding
+   `view own unpublished content`. Proven both ways.
    The converse is also stated from the facts alone
    (`unpublished_view_allowed_when`): when the facts open one of the six ways in
    and no earlier step closes it, the view is allowed. Its corollary

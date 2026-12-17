@@ -635,9 +635,10 @@ pub(crate) fn require_order(created: i64, changed: i64) -> Result<()> {
 
 /// Refuse a user id that is neither stored nor on an earlier line.
 pub(crate) async fn require_user(run: &mut Run<'_>, id: Uuid, what: &str) -> Result<()> {
-    // The nil id names no one: a record from an install before accounts were
-    // explicit names the account that now holds that content instead (the
-    // site's `deleted user` or `system` account), so no row is written with it.
+    // The nil id names no account: a record from an install before accounts
+    // were explicit names the account that now holds that content instead
+    // (the site's `deleted user` or `system` account). Only an anonymous
+    // comment keeps it, as its author marker (`comment::import_comment`).
     if id.is_nil() {
         anyhow::bail!(
             "{what} is the nil UUID, which names no account: name a real one (the site's \

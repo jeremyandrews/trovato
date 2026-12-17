@@ -880,7 +880,7 @@ impl ItemService {
         details: serde_json::Value,
     ) {
         if let Some(audit) = self.inner.audit.get() {
-            let actor = user.filter(|u| u.authenticated).map(|u| u.id);
+            let actor = user.and_then(|u| u.actor().account_id());
             audit.record(action, "item", id, actor, details).await;
         }
     }
