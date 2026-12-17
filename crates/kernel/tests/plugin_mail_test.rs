@@ -142,6 +142,15 @@ async fn post_mail(
     attach: bool,
 ) -> (StatusCode, serde_json::Value) {
     let (user, _) = common::user_holding(app, "mail_member", &["access content"]).await;
+    // The plugin's `mail` bucket (`plugin:test_plugin_api`, 100 an hour) is one
+    // for the whole network and counts every send of both copies of this
+    // target, whose twenty gate runs together send more than that; what these
+    // tests ask about is the send, so each starts it empty.
+    app.state
+        .rate_limiter()
+        .reset("mail", &format!("plugin:{PLUGIN}"))
+        .await
+        .expect("empty the plugin's mail bucket");
     let raw = common::tool_token(app, user).await;
     let fields = serde_json::json!({"subject": subject, "body": body, "attach": attach});
     let (status, json) = common::call_tool(app, &raw, "test_plugin_api_send_mail", fields).await;
