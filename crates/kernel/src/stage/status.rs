@@ -368,6 +368,7 @@ fn snapshot_of(
         stage_id: stage,
         ..PublishSnapshot::default()
     };
+    let mut current_of: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
     for r in mine {
         match r.kind.as_str() {
             "revision" => {
@@ -381,7 +382,7 @@ fn snapshot_of(
                         title: r.staged_title.clone(),
                     });
                 }
-                if r.item_stage == LIVE_STAGE_ID {
+                if r.item_stage == LIVE_STAGE_ID && current_of.insert(r.item_id) {
                     snapshot.live.current.push(LiveCurrent {
                         item: r.item_id,
                         revision: r.current_revision,
@@ -396,9 +397,7 @@ fn snapshot_of(
                 });
                 // A deletion against a known revision (B432) is checked by
                 // the item's current one, as the publish loads it.
-                if r.base.is_some()
-                    && r.item_stage == LIVE_STAGE_ID
-                    && !snapshot.live.current.iter().any(|c| c.item == r.item_id)
+                if r.base.is_some() && r.item_stage == LIVE_STAGE_ID && current_of.insert(r.item_id)
                 {
                     snapshot.live.current.push(LiveCurrent {
                         item: r.item_id,

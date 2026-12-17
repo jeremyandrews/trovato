@@ -453,11 +453,11 @@ impl GroupKind for Aliases {
     }
     async fn snapshot_before(
         &self,
-        _conn: &mut sqlx::PgConnection,
+        conn: &mut sqlx::PgConnection,
         review: &StageReview,
         entry: &ReviewEntry,
     ) -> Result<Option<serde_json::Value>> {
-        Ok(super::undo::alias_before(review, entry))
+        super::undo::alias_before(conn, review, entry).await
     }
     async fn restore(
         &self,
@@ -515,11 +515,11 @@ impl GroupKind for MenuLinks {
     }
     async fn snapshot_before(
         &self,
-        _conn: &mut sqlx::PgConnection,
+        conn: &mut sqlx::PgConnection,
         review: &StageReview,
         entry: &ReviewEntry,
     ) -> Result<Option<serde_json::Value>> {
-        Ok(super::undo::menu_link_before(review, entry))
+        super::undo::menu_link_before(conn, review, entry).await
     }
     async fn restore(
         &self,

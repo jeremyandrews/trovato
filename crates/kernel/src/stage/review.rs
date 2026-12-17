@@ -790,8 +790,8 @@ pub async fn load_details(
     let mut aliases = Vec::new();
     for d in &snapshot.deletions {
         match d {
-            Deletion::MenuLink { id } => links.push(*id),
-            Deletion::UrlAlias { id } => aliases.push(*id),
+            Deletion::MenuLink { id, .. } => links.push(*id),
+            Deletion::UrlAlias { id, .. } => aliases.push(*id),
             _ => {}
         }
     }
@@ -1117,7 +1117,7 @@ pub fn build_review(
                     steps.has(&PublishStep::DeleteItem { id: *id }),
                 )
             }
-            Deletion::UrlAlias { id } => (
+            Deletion::UrlAlias { id, .. } => (
                 URL_ALIAS.to_string(),
                 id.to_string(),
                 details
@@ -1127,7 +1127,7 @@ pub fn build_review(
                     .unwrap_or_else(|| id.to_string()),
                 steps.has(&PublishStep::DeleteAlias { id: *id }),
             ),
-            Deletion::MenuLink { id } => (
+            Deletion::MenuLink { id, .. } => (
                 MENU_LINK.to_string(),
                 id.to_string(),
                 details

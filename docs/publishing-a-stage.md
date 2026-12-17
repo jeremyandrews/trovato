@@ -182,18 +182,27 @@ alias moves back.
 
 ![The result page, with Undo this publish](screenshots/B432/01-result-with-undo.png)
 
-When nothing changed on Live since the publish, the confirm page has one
-button, *Undo publish*:
+Opening the confirm page changes nothing. It has one button, *Undo publish*,
+which first checks Live. When nothing needs a decision, the undo is carried
+out in that same step:
 
 ![The undo, confirm](screenshots/B432/02-undo-confirm-clean.png)
 
-When someone edited one of those items on Live after the publish, the confirm
-page asks about it the way the review page asks about a conflict. *Skip*, the
-default, keeps the later edit; *Overwrite* puts back what was there before the
-publish and says what is lost. A later edit is never thrown away unless you
-choose Overwrite.
+When Live changed since the publish, the button changes nothing yet and the
+confirm page asks about each change the way the review page asks about a
+conflict. That covers an item edited on Live, an alias or menu link edited in
+place, and an alias or menu link added to an item the undo would remove.
+*Skip*, the default, keeps what Live has now; *Overwrite* puts back what was
+there before the publish and says what is lost. A later edit is never thrown
+away unless you choose Overwrite.
 
 ![The undo, with a later Live edit to decide](screenshots/B432/03-undo-confirm-conflict.png)
+
+An item the publish changed that was deleted from Live since cannot get its
+earlier version back. The confirm page names it before the button, and the
+rest of the undo goes ahead. A menu link that comes back returns under its
+parent when the parent comes back too, and a deleted item comes back with the
+references other items make to it.
 
 The undo is a publish of its own: you land on its result page, which offers
 *Undo this publish* in turn, and the original publish's page says it was
@@ -211,11 +220,19 @@ and after the undo:
 ![After the publish](screenshots/B432/06-live-after.png)
 ![After the undo](screenshots/B432/07-live-after-undo.png)
 
-From the command line, `trovato stage undo <publish-id> --review` prints the
-undo and its fingerprint, and `trovato stage undo <publish-id> --fingerprint
-<hex>` carries it out, with `--overwrite <entity>` for each later Live edit to
-lose. Publish records are kept forever; `trovato stage prune-publishes
---older-than <days>` deletes old ones, which can then no longer be undone.
+From the command line, `trovato stage undo <publish-id> --review` prepares the
+undo and prints it with its fingerprint, and `trovato stage undo <publish-id>
+--fingerprint <hex>` carries it out. To lose a later Live edit, give
+`--overwrite <entity>` for it to both: the fingerprint belongs to the review of
+those exact choices, so review with `--review --overwrite <entity>` and undo
+with the same `--overwrite`. The stage an undo is prepared on holds that undo
+and nothing else: it cannot be published or discarded from on its own, and an
+undo whose stage was changed after it was prepared is refused.
+
+Publish records are kept forever; `trovato stage prune-publishes --older-than
+<days>` deletes old ones, which can then no longer be undone. A revision the
+retention policy removed does not come back with an undo, and erasing an
+account removes what the records kept of that account's content.
 
 ## Compare
 

@@ -73,7 +73,7 @@ pub fn api() -> ApiRoutes {
                 query: &[("overwrite", "overwrite", QueryKind::List)],
                 ..ToolBinding::new("undo_stage_publish_review")
             },
-            doc("What undoing a publish would change: Live returns to how it was before it for everything it touched, each Live edit since as a conflict, and the fingerprint to undo it (`publish stages`). Live is not touched; the first review makes the generated stage holding the undo")
+            doc("What undoing a publish would change: Live returns to how it was before it for everything it touched, each Live edit since as a conflict, and the fingerprint to undo it (`publish stages`). Changes nothing: until the undo is prepared (POST `undo` with `review: true`) it answers `prepared: false` with what goes back and no review")
                 .query(
                     "overwrite",
                     "A conflict to plan with Overwrite (`type:id`); repeatable. Every other conflict is skipped, keeping the Live edit",
@@ -86,6 +86,6 @@ pub fn api() -> ApiRoutes {
                 path: &[("id", "publish")],
                 ..ToolBinding::new("undo_stage_publish")
             },
-            doc("Undo a publish exactly as reviewed (`publish stages`; `X-CSRF-Token`). Body: `{fingerprint, overwrite: [..]}`. 409 with the fresh review under `detail` when Live changed since. The undo is itself a publish, recorded and undoable"),
+            doc("Undo a publish exactly as reviewed (`publish stages`; `X-CSRF-Token`). Body: `{fingerprint, overwrite: [..]}`, or `{review: true}` to prepare the undo and answer its review without publishing. 409 with the fresh review under `detail` when Live changed since. The undo is itself a publish, recorded and undoable"),
         )
 }

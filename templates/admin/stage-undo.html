@@ -8,10 +8,17 @@
 <div class="admin-card">
     <h2>{{ t(s="What goes back") }}</h2>
     <p>{{ goes_back }}</p>
-    {% if decisions %}
-    <p>{{ t(s="{count} of these changed on Live after the publish and needs a decision.", plural="{count} of these changed on Live after the publish and need a decision.", count=summary.conflicts) }}</p>
+    {% if not prepared %}
+    <p>{{ t(s="Undo publish checks Live first. If anything needs a decision, it is asked here before anything changes.") }}</p>
+    {% elif decisions %}
+    <p>{{ t(s="{count} of these needs a decision before it goes back.", plural="{count} of these need a decision before they go back.", count=summary.conflicts) }}</p>
     {% else %}
-    <p>{{ t(s="Nothing changed on Live since the publish.") }}</p>
+    <p>{{ t(s="Nothing needs a decision.") }}</p>
+    {% endif %}
+    {% if gaps %}
+    <ul>
+        {% for title in gaps %}<li>{{ t(s="“{title}” was deleted from Live after this publish, so its earlier version cannot come back.", title=title) }}</li>{% endfor %}
+    </ul>
     {% endif %}
     {% if cannot_go_back > 0 %}
     <p>{{ t(s="{count} entry cannot go back now and stays on the undo's stage.", plural="{count} entries cannot go back now and stay on the undo's stage.", count=cannot_go_back) }}</p>

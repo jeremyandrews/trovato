@@ -13,7 +13,7 @@ use super::review::{
     PublishRecordCounts, StagePublishRecord, StagePublishSummary, StageRequestError, StageReview,
     StaleReview,
 };
-use super::{ConflictResolution, PublishResult, StageService, execute};
+use super::{ConflictResolution, PublishResult, StageService, execute, undo};
 use crate::models::stage::{LIVE_STAGE_ID, Stage};
 use crate::tap::UserContext;
 
@@ -199,6 +199,37 @@ impl StageService {
             .execute(&mut *tx)
             .await
             .context("failed to wait for other publishes")?;
+        // A generated undo stage (B432) is published only by its undo, and
+        // only while it holds what was built for it.
+        let pending_undo = undo::is_pending_undo_stage(&mut tx, stage_id).await?;
+        match undoes {
+            None if pending_undo => {
+                return Err(undo::refused(
+                    "This stage holds the undo of a publish: it is published by undoing that \
+                     publish, from its page. Nothing was published.",
+                ));
+            }
+            Some(original) => {
+                let built: Option<String> = sqlx::query_scalar(
+                    "SELECT undo_stage_digest FROM stage_publish WHERE id = $1 AND undo_stage_id = $2",
+                )
+                .bind(original)
+                .bind(stage_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("failed to read what the undo's stage was built with")?
+                .flatten();
+                let now = undo::stage_digest(&mut tx, stage_id).await?;
+                if built.as_deref() != Some(now.as_str()) {
+                    return Err(undo::refused(
+                        "The stage holding this undo was changed after it was prepared, so it no \
+                         longer holds just the undo. Delete that stage and undo the publish \
+                         again. Nothing was published.",
+                    ));
+                }
+            }
+            None => {}
+        }
         let loaded = load(&mut tx, stage_id, true).await?;
         let plan = plan::plan_publish(&loaded.snapshot, resolution);
         // Built once, and hashed once: the fingerprint checked here is the
@@ -471,6 +502,12 @@ impl StageService {
             .begin()
             .await
             .context("failed to start the discard")?;
+        if undo::is_pending_undo_stage(&mut tx, stage_id).await? {
+            return Err(undo::refused(
+                "This stage holds the undo of a publish, which goes back whole or not at all: \
+                 nothing on it is discarded on its own. Nothing was discarded.",
+            ));
+        }
         // A pending revision's item row first, as a stage or Live save of it
         // locks it: the release of what the revision alone held reads what
         // the item's other holders hold, and a save of the item must not

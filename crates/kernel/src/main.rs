@@ -3861,6 +3861,9 @@ async fn run_stage_command(action: StageAction) -> Result<()> {
                         "{}",
                         trovato_kernel::stage::undo::UndoCounts::of(&record.undo).sentence()
                     );
+                    for gap in stages.undo_gaps(&record).await? {
+                        println!("{gap}");
+                    }
                 }
                 print_review(&found)?;
                 if !review {

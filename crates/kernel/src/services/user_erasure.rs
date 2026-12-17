@@ -535,6 +535,8 @@ pub(crate) async fn erase(
         .bind(uuid::Uuid::nil())
         .execute(&mut **tx)
         .await?;
+    // What stage publish records keep to undo them goes the same way.
+    crate::stage::undo::erase_user(tx, id, uuid::Uuid::nil()).await?;
     sqlx::query("UPDATE comment c SET subject=NULL,body='',author_id=$2,tombstone=true
                  WHERE c.author_id=$1 AND EXISTS (SELECT 1 FROM comment reply WHERE reply.parent_id=c.id)")
         .bind(id).bind(uuid::Uuid::nil()).execute(&mut **tx).await?;

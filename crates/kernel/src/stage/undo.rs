@@ -47,7 +47,7 @@ pub struct UndoEntry {
 }
 
 /// Where an undo's inverse is put.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RestoreTarget {
     /// The generated stage.
     pub stage_id: Uuid,
@@ -58,6 +58,94 @@ pub struct RestoreTarget {
     pub publish_id: Uuid,
     /// When (Unix seconds).
     pub now: i64,
+    /// Menu links put back before their parent, which another entry puts
+    /// back later: `(link, parent)`, joined once every entry is restored.
+    pub(crate) parents: std::sync::Arc<std::sync::Mutex<Vec<(Uuid, Uuid)>>>,
+}
+
+/// The version of a URL alias row `t`: a digest of its columns other than
+/// its stage and times. A publish moves a row by changing its stage, so the
+/// version of the row it published is the version it has on Live until it
+/// is edited.
+macro_rules! row_version {
+    () => {
+        "md5((to_jsonb(t) - 'stage_id' - 'changed' - 'created')::text)"
+    };
+}
+
+/// The Live URL alias rows `$2` of site stage `$1`, with their versions.
+pub(crate) const LIVE_ALIAS_VERSIONS: &str = concat!(
+    "SELECT t.id, ",
+    row_version!(),
+    " AS version, t.alias AS label, t.changed FROM url_alias t \
+     WHERE t.stage_id = $1 AND t.id = ANY($2)"
+);
+
+/// The Live menu link rows `$2` of site stage `$1`, with their versions.
+pub(crate) const LIVE_LINK_VERSIONS: &str = concat!(
+    "SELECT t.id, ",
+    row_version!(),
+    " AS version, t.title AS label, t.changed FROM menu_link t \
+     WHERE t.stage_id = $1 AND t.id = ANY($2)"
+);
+
+/// What a generated undo stage holds, as one digest: its pending
+/// revisions, deletion records, items (with their current revision),
+/// aliases, menu links and config. An edit, a discard or an addition
+/// changes it; an undo publishes the stage only while it is what was built.
+pub(crate) const UNDO_STAGE_DIGEST: &str = "SELECT md5(COALESCE(string_agg(x, ',' ORDER BY x), '')) FROM ( \
+     SELECT 'r:' || p.item_id || ':' || p.revision_id AS x FROM stage_item_revision p \
+       WHERE p.stage_id = $1 \
+     UNION ALL SELECT 'd:' || d.entity_type || ':' || d.entity_id FROM stage_deletion d \
+       WHERE d.stage_id = $1 \
+     UNION ALL SELECT 'i:' || i.id || ':' || COALESCE(i.current_revision_id::text, '') \
+       FROM item i WHERE i.stage_id = $1 \
+     UNION ALL SELECT 'a:' || a.id || ':' || a.alias || ':' || a.source FROM url_alias a \
+       WHERE a.stage_id = $1 \
+     UNION ALL SELECT 'm:' || m.id || ':' || m.path || ':' || m.title || ':' || \
+       COALESCE(m.parent_id::text, '') FROM menu_link m WHERE m.stage_id = $1 \
+     UNION ALL SELECT 'c:' || c.entity_type || ':' || c.entity_id \
+       FROM config_stage_association c WHERE c.stage_id = $1) s";
+
+/// The digest ([`UNDO_STAGE_DIGEST`]) of what stage `stage` holds.
+pub(crate) async fn stage_digest(conn: &mut PgConnection, stage: Uuid) -> Result<String> {
+    sqlx::query_scalar(UNDO_STAGE_DIGEST)
+        .bind(stage)
+        .fetch_one(&mut *conn)
+        .await
+        .context("failed to read what the undo's stage holds")
+}
+
+/// Whether `stage` holds the undo of a publish not yet undone: it is
+/// published only by that undo, and its entries are not discarded one by
+/// one.
+pub(crate) async fn is_pending_undo_stage(conn: &mut PgConnection, stage: Uuid) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM stage_publish WHERE undo_stage_id = $1 \
+         AND undone_by IS NULL)",
+    )
+    .bind(stage)
+    .fetch_one(&mut *conn)
+    .await
+    .context("failed to look for the publish a stage undoes")
+}
+
+/// The label of the generated stage undoing a publish of `label` at
+/// `when`, cut to fit a stage label (255 characters) however long `label`
+/// is: a long label, or an undo of an undo of an undo, loses its end.
+pub(crate) fn undo_label(label: &str, when: &str) -> String {
+    const MAX: usize = 255;
+    const PREFIX: &str = "Undo: ";
+    let suffix = format!(", {when}");
+    let room = MAX.saturating_sub(PREFIX.chars().count() + suffix.chars().count());
+    let name: String = if label.chars().count() > room {
+        let mut cut: String = label.chars().take(room.saturating_sub(1)).collect();
+        cut.push('\u{2026}');
+        cut
+    } else {
+        label.to_string()
+    };
+    format!("{PREFIX}{name}{suffix}")
 }
 
 /// What each kind keeps of the entries `groups` of `review` that publish,
@@ -136,6 +224,21 @@ pub(crate) async fn restore_entries(
             kind.restore(conn, target, entry).await?;
         }
     }
+    // A link put back before its parent, which a later entry put back,
+    // hangs under it again.
+    let parents: Vec<(Uuid, Uuid)> = target.parents.lock().map(|p| p.clone()).unwrap_or_default();
+    for (link, parent) in parents {
+        sqlx::query(
+            "UPDATE menu_link SET parent_id = $2 WHERE id = $1 AND stage_id = $3 \
+             AND EXISTS (SELECT 1 FROM menu_link p WHERE p.id = $2)",
+        )
+        .bind(link)
+        .bind(parent)
+        .bind(target.stage_id)
+        .execute(&mut *conn)
+        .await
+        .context("failed to hang a restored menu link under its parent")?;
+    }
     Ok(())
 }
 
@@ -166,16 +269,59 @@ pub(crate) fn items_before(review: &StageReview, entry: &ReviewEntry) -> Option<
     }
 }
 
-/// A staged alias moved to Live: Live had no such row.
-pub(crate) fn alias_before(review: &StageReview, entry: &ReviewEntry) -> Option<Value> {
-    let alias = review.aliases.iter().find(|a| a.key == entry.key)?;
-    Some(json!({ "change": "new", "id": alias.id, "path": alias.alias }))
+/// The version of the row `id` (see [`row_version!`]) of `url_alias` or
+/// `menu_link`, wherever it is.
+async fn version_of(conn: &mut PgConnection, entity: &str, id: Uuid) -> Result<Option<String>> {
+    let sql = if entity == URL_ALIAS {
+        concat!(
+            "SELECT ",
+            row_version!(),
+            " FROM url_alias t WHERE t.id = $1"
+        )
+    } else {
+        concat!(
+            "SELECT ",
+            row_version!(),
+            " FROM menu_link t WHERE t.id = $1"
+        )
+    };
+    sqlx::query_scalar(sql)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+        .with_context(|| format!("failed to read the version of {entity} {id}"))
 }
 
-/// A staged menu link moved to Live: Live had no such row.
-pub(crate) fn menu_link_before(review: &StageReview, entry: &ReviewEntry) -> Option<Value> {
-    let link = review.menu_links.iter().find(|l| l.key == entry.key)?;
-    Some(json!({ "change": "new", "id": link.id, "title": link.title }))
+/// A staged alias moved to Live: Live had no such row. Keeps the version
+/// the publish gives Live, so the undo's deletion of it is a conflict once
+/// it is edited on Live.
+pub(crate) async fn alias_before(
+    conn: &mut PgConnection,
+    review: &StageReview,
+    entry: &ReviewEntry,
+) -> Result<Option<Value>> {
+    let Some(alias) = review.aliases.iter().find(|a| a.key == entry.key) else {
+        return Ok(None);
+    };
+    let version = version_of(conn, URL_ALIAS, alias.id).await?;
+    Ok(Some(json!({
+        "change": "new", "id": alias.id, "path": alias.alias, "version": version,
+    })))
+}
+
+/// A staged menu link moved to Live: as [`alias_before`].
+pub(crate) async fn menu_link_before(
+    conn: &mut PgConnection,
+    review: &StageReview,
+    entry: &ReviewEntry,
+) -> Result<Option<Value>> {
+    let Some(link) = review.menu_links.iter().find(|l| l.key == entry.key) else {
+        return Ok(None);
+    };
+    let version = version_of(conn, MENU_LINK, link.id).await?;
+    Ok(Some(json!({
+        "change": "new", "id": link.id, "title": link.title, "version": version,
+    })))
 }
 
 /// One row of `table` by id, as JSON, or `None`.
@@ -277,7 +423,23 @@ pub(crate) async fn deletion_before(
             } else {
                 Vec::new()
             };
-            let alias_ids: Vec<Uuid> = d.takes_with_aliases.iter().map(|a| a.id).collect();
+            // An alias or menu link this publish also deletes by its own
+            // record is kept by that record, not twice.
+            let explicit = |entity: &str| -> Vec<Uuid> {
+                review
+                    .deletions
+                    .iter()
+                    .filter(|x| x.entity_type == entity)
+                    .filter_map(|x| Uuid::parse_str(&x.entity_id).ok())
+                    .collect()
+            };
+            let (own_aliases, own_links) = (explicit(URL_ALIAS), explicit(MENU_LINK));
+            let alias_ids: Vec<Uuid> = d
+                .takes_with_aliases
+                .iter()
+                .map(|a| a.id)
+                .filter(|id| !own_aliases.contains(id))
+                .collect();
             let aliases: Vec<Value> = sqlx::query_scalar(
                 "SELECT to_jsonb(t) FROM url_alias t WHERE t.id = ANY($1) AND t.stage_id = $2 \
                  ORDER BY t.id",
@@ -287,7 +449,12 @@ pub(crate) async fn deletion_before(
             .fetch_all(&mut *conn)
             .await
             .context("failed to keep the deleted item's aliases")?;
-            let link_ids: Vec<Uuid> = d.takes_with_menu_links.iter().map(|l| l.id).collect();
+            let link_ids: Vec<Uuid> = d
+                .takes_with_menu_links
+                .iter()
+                .map(|l| l.id)
+                .filter(|id| !own_links.contains(id))
+                .collect();
             let menu_links: Vec<Value> = sqlx::query_scalar(
                 "SELECT to_jsonb(t) FROM menu_link t WHERE t.id = ANY($1) AND t.stage_id = $2 \
                  ORDER BY t.id",
@@ -297,6 +464,16 @@ pub(crate) async fn deletion_before(
             .fetch_all(&mut *conn)
             .await
             .context("failed to keep the deleted item's menu links")?;
+            // The items whose references to it go with it: their rows are
+            // written again when it comes back.
+            let referenced_by: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT DISTINCT source_id FROM item_reference \
+                 WHERE target_id = $1 AND source_id <> $1 ORDER BY source_id",
+            )
+            .bind(id)
+            .fetch_all(&mut *conn)
+            .await
+            .context("failed to keep what refers to the deleted item")?;
             Some(json!({
                 "change": "deleted",
                 "entity": ITEM,
@@ -307,6 +484,7 @@ pub(crate) async fn deletion_before(
                 "translations": translations,
                 "aliases": aliases,
                 "menu_links": menu_links,
+                "referenced_by": referenced_by,
             }))
         }
         (URL_ALIAS, Some(id)) => {
@@ -344,18 +522,20 @@ fn uuid_at(value: &Value, field: &str) -> Option<Uuid> {
 }
 
 /// Record in `target`'s stage the deletion of `entity_type` `id`, against
-/// Live revision `base` when one is known.
+/// Live revision `base` (an item) or row version `version` (an alias or
+/// menu link) when one is known.
 async fn record_deletion(
     conn: &mut PgConnection,
     target: &RestoreTarget,
     entity_type: &str,
     id: Uuid,
     base: Option<Uuid>,
+    version: Option<&str>,
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at, deleted_by, \
-         base_revision_id) VALUES ($1, $2, $3, $4, \
-         (SELECT id FROM users WHERE id = $5), $6) ON CONFLICT DO NOTHING",
+         base_revision_id, base_version) VALUES ($1, $2, $3, $4, \
+         (SELECT id FROM users WHERE id = $5), $6, $7) ON CONFLICT DO NOTHING",
     )
     .bind(target.stage_id)
     .bind(entity_type)
@@ -363,6 +543,7 @@ async fn record_deletion(
     .bind(target.now)
     .bind(target.user_id)
     .bind(base)
+    .bind(version)
     .execute(&mut *conn)
     .await
     .with_context(|| format!("failed to record the undo's deletion of {entity_type} {id}"))?;
@@ -382,7 +563,7 @@ pub(crate) async fn restore_item(
     let item = uuid_at(before, "item").ok_or_else(|| refused("an item entry names no item"))?;
     let after = uuid_at(before, "after_revision");
     match before.get("change").and_then(Value::as_str) {
-        Some("new") => record_deletion(conn, target, ITEM, item, after).await,
+        Some("new") => record_deletion(conn, target, ITEM, item, after, None).await,
         Some("changed") => {
             let revision = uuid_at(before, "revision")
                 .ok_or_else(|| refused("a changed item entry names no revision"))?;
@@ -489,9 +670,10 @@ pub(crate) async fn restore_new_row(
     entry: &UndoEntry,
     entity_type: &str,
 ) -> Result<()> {
-    let id = uuid_at(before(entry)?, "id")
-        .ok_or_else(|| refused(format!("{} names no row", entry.key)))?;
-    record_deletion(conn, target, entity_type, id, None).await
+    let before = before(entry)?;
+    let id = uuid_at(before, "id").ok_or_else(|| refused(format!("{} names no row", entry.key)))?;
+    let version = before.get("version").and_then(Value::as_str);
+    record_deletion(conn, target, entity_type, id, None, version).await
 }
 
 /// `row` placed on stage `stage`.
@@ -554,8 +736,14 @@ async fn insert_links(
                         .fetch_one(&mut *conn)
                         .await
                         .context("failed to find a restored menu link's parent")?;
+                let own = uuid_at(&link, "id");
                 if !exists && let Some(object) = link.as_object_mut() {
+                    // At the top level for now: another entry may put the
+                    // parent back, and then it hangs under it again.
                     object.insert("parent_id".to_string(), Value::Null);
+                    if let (Some(own), Ok(mut parents)) = (own, target.parents.lock()) {
+                        parents.push((own, p));
+                    }
                 }
             }
             insert_row(conn, target, Table::MenuLink, &link).await?;
@@ -620,11 +808,20 @@ async fn restore_item_row(
         object.insert("current_revision_id".to_string(), Value::Null);
     }
     insert_row(conn, target, Table::Item, &first).await?;
+    // A past revision whose own retention window has passed since stays
+    // gone, as the retention sweep would have removed it.
+    let expired = |revision: &Value| {
+        let days = revision.get("retention_days").and_then(Value::as_i64);
+        let created = revision.get("created").and_then(Value::as_i64).unwrap_or(0);
+        uuid_at(revision, "id") != current
+            && days.is_some_and(|d| created.saturating_add(d.saturating_mul(86_400)) <= target.now)
+    };
     for revision in before
         .get("revisions")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .filter(|r| !expired(r))
     {
         sqlx::query(
             "INSERT INTO item_revision SELECT * FROM jsonb_populate_record(NULL::item_revision, $1)",
@@ -678,6 +875,18 @@ async fn restore_item_row(
     )
     .await?;
     crate::content::file_refs::sync_item_file_references_for(conn, id, &item_type, &fields).await?;
+    // The items that referred to it write those references again.
+    let referred: Vec<Uuid> = before
+        .get("referenced_by")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|s| Uuid::parse_str(s).ok())
+        .collect();
+    if !referred.is_empty() {
+        crate::content::references::rewrite(conn, &referred, false).await?;
+    }
     for alias in before
         .get("aliases")
         .and_then(Value::as_array)
@@ -915,7 +1124,8 @@ impl super::StageService {
         .await
     }
 
-    /// [`Self::prepare_undo`], reviewed with `resolution`.
+    /// [`Self::prepare_undo`], reviewed with `resolution`. Makes the
+    /// generated stage when there is none: a write, for a write's callers.
     pub async fn undo_review(
         &self,
         publish_id: Uuid,
@@ -927,11 +1137,94 @@ impl super::StageService {
         Ok((stage_id, review))
     }
 
+    /// The review of publish `publish_id`'s undo when its generated stage
+    /// has been made, reviewed with `resolution`; `None` when it has not.
+    /// Writes nothing: a reader asking before anyone prepared the undo
+    /// learns what goes back from the record ([`UndoCounts`]) instead.
+    pub async fn prepared_undo_review(
+        &self,
+        publish_id: Uuid,
+        user: &crate::tap::UserContext,
+        resolution: &super::ConflictResolution,
+    ) -> Result<Option<(Uuid, StageReview)>> {
+        super::service::refuse_site_host("undo")?;
+        let record = self.undo_record(publish_id).await?;
+        undoable(&record.undo)?;
+        let Some(stage) = record.undo_stage_id else {
+            return Ok(None);
+        };
+        if crate::models::stage::Stage::find_by_id(&self.pool, stage)
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let review = self.review(stage, user, resolution).await?;
+        Ok(Some((stage, review)))
+    }
+
+    /// What an undo of `record` cannot put back, each in a sentence: an item
+    /// the publish changed that was deleted from Live since, so there is no
+    /// item to give its earlier version back to. The rest of the undo goes
+    /// ahead; these are said before the button, not found out after.
+    pub async fn undo_gaps(
+        &self,
+        record: &super::review::StagePublishRecord,
+    ) -> Result<Vec<String>> {
+        Ok(self
+            .undo_gap_titles(record)
+            .await?
+            .into_iter()
+            .map(|title| {
+                format!(
+                    "\u{201c}{title}\u{201d} was deleted from Live after this publish, so its \
+                     earlier version cannot come back."
+                )
+            })
+            .collect())
+    }
+
+    /// The titles [`Self::undo_gaps`] names, for a page that says the
+    /// sentence in the viewer's language.
+    pub async fn undo_gap_titles(
+        &self,
+        record: &super::review::StagePublishRecord,
+    ) -> Result<Vec<String>> {
+        let changed: Vec<(Uuid, String)> = record
+            .undo
+            .iter()
+            .filter(|e| e.kind == "items")
+            .filter_map(|e| e.before.as_ref())
+            .filter(|b| b.get("change").and_then(Value::as_str) == Some("changed"))
+            .filter_map(|b| {
+                let title = b.get("title").and_then(Value::as_str).unwrap_or_default();
+                uuid_at(b, "item").map(|id| (id, title.to_string()))
+            })
+            .collect();
+        if changed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = changed.iter().map(|(id, _)| *id).collect();
+        let on_live: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM item WHERE id = ANY($1) AND stage_id = $2")
+                .bind(&ids)
+                .bind(LIVE_STAGE_ID)
+                .fetch_all(&self.pool)
+                .await
+                .context("failed to look for the items the publish changed")?;
+        Ok(changed
+            .into_iter()
+            .filter(|(id, _)| !on_live.contains(id))
+            .map(|(_, title)| title)
+            .collect())
+    }
+
     /// Undo publish `publish_id` as reviewed: publish its generated stage
     /// with [`Self::publish_reviewed`]'s check of `fingerprint`, record the
     /// new publish as undoing it and mark it undone, in the publish's own
     /// transaction. The generated stage is deleted when it published
     /// whole; with a conflict skipped it stays, holding what did not go.
+    /// The stage must still hold what was built for the undo.
     pub async fn undo(
         &self,
         publish_id: Uuid,
@@ -949,11 +1242,20 @@ impl super::StageService {
                 Some(publish_id),
             )
             .await?;
-        if outcome.publish_id.is_some()
-            && !self.has_changes(stage_id).await?
-            && let Err(e) = self.delete_stage(stage_id).await
-        {
-            tracing::warn!(error = %e, stage_id = %stage_id, "the undo's stage was kept");
+        // The undo is committed: tidying up after it never turns it into
+        // an error.
+        if outcome.publish_id.is_some() {
+            match self.has_changes(stage_id).await {
+                Ok(false) => {
+                    if let Err(e) = self.delete_stage(stage_id).await {
+                        tracing::warn!(error = %e, stage_id = %stage_id, "the undo's stage was kept");
+                    }
+                }
+                Ok(true) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, stage_id = %stage_id, "the undo's stage was kept");
+                }
+            }
         }
         Ok(outcome)
     }
@@ -970,10 +1272,8 @@ impl super::StageService {
         Ok(deleted.rows_affected())
     }
 
-    /// The generated stage of publish `publish_id`'s undo, made now when it
-    /// has none: one transaction puts every entry's inverse on it, or none.
-    async fn undo_stage(&self, publish_id: Uuid, user: &crate::tap::UserContext) -> Result<Uuid> {
-        super::service::refuse_site_host("undo")?;
+    /// Publish record `publish_id`, refused when it is unknown or undone.
+    async fn undo_record(&self, publish_id: Uuid) -> Result<super::review::StagePublishRecord> {
         let record = self.publish_record(publish_id).await?.ok_or_else(|| {
             anyhow::Error::from(StageRequestError::NotFound(format!(
                 "no publish '{publish_id}'"
@@ -984,6 +1284,15 @@ impl super::StageService {
                 "This publish was undone already, by publish {by}."
             )));
         }
+        Ok(record)
+    }
+
+    /// The generated stage of publish `publish_id`'s undo, made now when it
+    /// has none: one transaction puts every entry's inverse on it, or none.
+    async fn undo_stage(&self, publish_id: Uuid, user: &crate::tap::UserContext) -> Result<Uuid> {
+        super::service::refuse_site_host("undo")?;
+        let record = self.undo_record(publish_id).await?;
+        undoable(&record.undo)?;
         if let Some(stage) = record.undo_stage_id
             && crate::models::stage::Stage::find_by_id(&self.pool, stage)
                 .await?
@@ -1000,7 +1309,6 @@ impl super::StageService {
                  cannot be undone. Nothing was changed.",
             ));
         }
-        undoable(&record.undo)?;
 
         let when = chrono::DateTime::from_timestamp(record.finished, 0)
             .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
@@ -1008,7 +1316,7 @@ impl super::StageService {
         let attempt = Uuid::now_v7().simple().to_string();
         let stage = self
             .create_stage(crate::models::stage::CreateStage {
-                label: format!("Undo: {}, {when}", record.stage_label),
+                label: undo_label(&record.stage_label, &when),
                 machine_name: format!(
                     "undo_{}_{}",
                     &publish_id.simple().to_string()[..12],
@@ -1028,6 +1336,7 @@ impl super::StageService {
             user_id: Some(user.id).filter(|id| !id.is_nil()),
             publish_id,
             now: chrono::Utc::now().timestamp(),
+            parents: std::sync::Arc::default(),
         };
         let built: Result<Option<Uuid>> = async {
             let mut tx = self
@@ -1043,23 +1352,35 @@ impl super::StageService {
             .fetch_one(&mut *tx)
             .await
             .context("failed to lock the publish record")?;
-            if let Some(other) = other
-                && crate::models::stage::Stage::find_by_id(&self.pool, other)
-                    .await?
-                    .is_some()
-            {
+            // On the transaction's own connection: one more from the pool
+            // while the record is locked could wait on this very build.
+            let other_exists = match other {
+                Some(other) => sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM stage_config WHERE tag_id = $1)",
+                )
+                .bind(other)
+                .fetch_one(&mut *tx)
+                .await
+                .context("failed to look for the undo's stage")?,
+                None => false,
+            };
+            if let Some(other) = other.filter(|_| other_exists) {
                 tx.rollback()
                     .await
                     .context("failed to end the undo build")?;
                 return Ok(Some(other));
             }
             restore_entries(&mut tx, &target, &record.undo).await?;
-            sqlx::query("UPDATE stage_publish SET undo_stage_id = $1 WHERE id = $2")
-                .bind(stage.id)
-                .bind(publish_id)
-                .execute(&mut *tx)
-                .await
-                .context("failed to record the undo's stage")?;
+            let digest = stage_digest(&mut tx, stage.id).await?;
+            sqlx::query(
+                "UPDATE stage_publish SET undo_stage_id = $1, undo_stage_digest = $3 WHERE id = $2",
+            )
+            .bind(stage.id)
+            .bind(publish_id)
+            .bind(digest)
+            .execute(&mut *tx)
+            .await
+            .context("failed to record the undo's stage")?;
             tx.commit()
                 .await
                 .context("failed to commit the undo build")?;
@@ -1081,6 +1402,63 @@ impl super::StageService {
                     tracing::warn!(error = %gone, "an unused undo stage was kept");
                 }
                 Err(e)
+            }
+        }
+    }
+}
+
+/// Take user `user`'s content out of every publish record's undo, as an
+/// account erasure takes it out of Live: a deleted item of theirs is no
+/// longer kept to come back, and a kept revision they wrote names
+/// `replacement` as its author, as Live's revisions now do.
+pub(crate) async fn erase_user(
+    conn: &mut PgConnection,
+    user: Uuid,
+    replacement: Uuid,
+) -> Result<()> {
+    let rows: Vec<(Uuid, Value)> = sqlx::query_as(
+        "SELECT id, undo FROM stage_publish WHERE strpos(undo::text, $1) > 0 FOR UPDATE",
+    )
+    .bind(user.to_string())
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to find publish records keeping the account's content")?;
+    for (id, mut undo) in rows {
+        scrub_user(&mut undo, user, replacement);
+        sqlx::query("UPDATE stage_publish SET undo = $2 WHERE id = $1")
+            .bind(id)
+            .bind(&undo)
+            .execute(&mut *conn)
+            .await
+            .context("failed to erase the account from a publish record")?;
+    }
+    Ok(())
+}
+
+/// [`erase_user`] on one record's undo list.
+fn scrub_user(undo: &mut Value, user: Uuid, replacement: Uuid) {
+    let user_text = user.to_string();
+    let theirs = |v: &Value| v.get("author_id").and_then(Value::as_str) == Some(user_text.as_str());
+    for entry in undo.as_array_mut().into_iter().flatten() {
+        let Some(before) = entry.get_mut("before").filter(|b| b.is_object()) else {
+            continue;
+        };
+        if before.get("row").is_some_and(&theirs)
+            && before.get("entity").and_then(Value::as_str) == Some(ITEM)
+        {
+            *before = json!({ "change": "deleted", "entity": ITEM, "gone": true, "erased": true });
+            continue;
+        }
+        for revision in before
+            .get_mut("revisions")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if theirs(revision)
+                && let Some(object) = revision.as_object_mut()
+            {
+                object.insert("author_id".to_string(), json!(replacement));
             }
         }
     }
@@ -1114,6 +1492,49 @@ mod tests {
             "3 items return to their earlier version, 1 new item is removed, 1 deleted item and its alias come back."
         );
         assert_eq!(UndoCounts::of(&[]).sentence(), "Nothing on Live changes.");
+    }
+
+    #[test]
+    fn a_long_label_is_cut_to_fit_a_stage_label() {
+        let when = "2026-12-17 10:44 UTC";
+        let long = "x".repeat(255);
+        let label = undo_label(&long, when);
+        assert_eq!(label.chars().count(), 255);
+        assert!(label.starts_with("Undo: x"));
+        assert!(label.ends_with(&format!("\u{2026}, {when}")));
+        // An undo of an undo of an undo still fits.
+        let mut chain = "Spring campaign".to_string();
+        for _ in 0..40 {
+            chain = undo_label(&chain, when);
+            assert!(chain.chars().count() <= 255, "{chain}");
+        }
+        assert_eq!(undo_label("Spring", when), format!("Undo: Spring, {when}"));
+    }
+
+    #[test]
+    fn an_erased_account_leaves_no_content_to_come_back() {
+        let user = Uuid::from_u128(7);
+        let other = Uuid::from_u128(8);
+        let mut undo = json!([
+            { "kind": "deletions", "key": "a", "before": {
+                "change": "deleted", "entity": "item",
+                "row": { "id": Uuid::from_u128(1), "author_id": user },
+                "revisions": [{ "author_id": user }] } },
+            { "kind": "deletions", "key": "b", "before": {
+                "change": "deleted", "entity": "item",
+                "row": { "id": Uuid::from_u128(2), "author_id": other },
+                "revisions": [{ "author_id": user }, { "author_id": other }] } },
+        ]);
+        scrub_user(&mut undo, user, Uuid::nil());
+        assert_eq!(undo[0]["before"]["gone"], json!(true));
+        assert!(undo[0]["before"].get("row").is_none());
+        assert_eq!(
+            undo[1]["before"]["revisions"][0]["author_id"],
+            json!(Uuid::nil())
+        );
+        assert_eq!(undo[1]["before"]["revisions"][1]["author_id"], json!(other));
+        let entries: Vec<UndoEntry> = serde_json::from_value(undo).unwrap();
+        assert_eq!(UndoCounts::of(&entries).items_restored, 1);
     }
 
     #[test]

@@ -65,6 +65,10 @@ const UNDO_FORM: &str = "stage_undo_form";
 const STALE_UNDO: &str =
     "Live changed since you looked at this undo. Check it again before undoing.";
 
+/// Said when the undo, prepared by its button, asks a decision first.
+const NEEDS_DECISION_UNDO: &str =
+    "Part of this undo needs a decision before anything changes. Choose below, then undo.";
+
 /// The prefix of a decision's radio group: `decision:{conflict key}`.
 const DECISION: &str = "decision:";
 
@@ -804,8 +808,10 @@ async fn load_record(
 /// GET /admin/content/stages/{stage}/publishes/{id}/undo, `?overwrite=`
 /// naming each conflict to show as Overwrite.
 ///
-/// The first visit makes the generated stage holding the undo (Live is
-/// never touched before the button); later ones review the same stage.
+/// Showing the page changes nothing. Before the undo is prepared it says
+/// what goes back and what cannot; the button prepares the undo and goes
+/// ahead only when nothing needs a decision. Once prepared, the page reviews
+/// the undo's generated stage and asks each decision here.
 async fn undo_page(
     State(state): State<AppState>,
     session: Session,
@@ -838,17 +844,33 @@ async fn undo_page(
         .filter(|(k, _)| k == "overwrite")
         .map(|(_, v)| v.into_owned())
         .collect();
-    let (undo_stage, review) = match state
+    let found = match state
         .stage()
-        .undo_review(publish_id, &viewer, &resolution_from(&overwrite, false))
+        .prepared_undo_review(publish_id, &viewer, &resolution_from(&overwrite, false))
         .await
     {
         Ok(found) => found,
-        Err(e) => return service_error(&e, "prepare the undo"),
+        Err(e) => return service_error(&e, "review the undo"),
     };
-    let groups = review.groups();
-    let decisions = review.decisions(&groups);
-    let summary = review.summary(&groups);
+    let gaps = match state.stage().undo_gap_titles(&record).await {
+        Ok(gaps) => gaps,
+        Err(e) => return service_error(&e, "review the undo"),
+    };
+    let (undo_stage, groups, fingerprint, overwrites, held_back) = match &found {
+        Some((stage, review)) => (
+            Some(*stage),
+            review.groups(),
+            review.fingerprint.clone(),
+            review.overwrites(),
+            review.held_back.as_slice(),
+        ),
+        None => (None, Vec::new(), String::new(), Vec::new(), &[][..]),
+    };
+    let decisions = match &found {
+        Some((_, review)) => review.decisions(&groups),
+        None => Vec::new(),
+    };
+    let summary = found.as_ref().map(|(_, review)| review.summary(&groups));
     let text = super::admin_nav::AdminText::for_page(&state, &viewer, BASE).await;
     let decisions_html = if decisions.is_empty() {
         String::new()
@@ -903,9 +925,9 @@ async fn undo_page(
     let extra = std::collections::HashMap::from([
         (
             REVIEWED_FINGERPRINT.to_string(),
-            serde_json::json!(review.fingerprint),
+            serde_json::json!(fingerprint),
         ),
-        (REVIEWED.to_string(), serde_json::json!(review.overwrites())),
+        (REVIEWED.to_string(), serde_json::json!(overwrites)),
     ]);
     let built = match admin_form::build_with(&state, &session, &viewer, form, extra).await {
         Ok(built) => built,
@@ -930,8 +952,7 @@ async fn undo_page(
     context.insert("summary", &summary);
     // Held back for a reason other than the decision asked above: a skipped
     // conflict and what waits on it go back once the conflict is overwritten.
-    let cannot_go_back = review
-        .held_back
+    let cannot_go_back = held_back
         .iter()
         .filter(|h| {
             !matches!(
@@ -942,6 +963,8 @@ async fn undo_page(
         })
         .count();
     context.insert("cannot_go_back", &cannot_go_back);
+    context.insert("prepared", &found.is_some());
+    context.insert("gaps", &gaps);
     context.insert("decisions", &decisions);
     context.insert("form", &form_html);
     render_admin_template(&state, &viewer, "admin/stage-undo.html", context).await
@@ -988,6 +1011,45 @@ async fn undo_submit(
     chosen.sort();
     chosen.dedup();
     let back = undo_url(stage_id, publish_id, &chosen);
+    // Not prepared when the page was shown: prepare it now, and go ahead
+    // only when its review asks nothing; otherwise the page asks it.
+    if reviewed_fingerprint.is_empty() {
+        let input = serde_json::json!({ "publish": publish_id.to_string(), "review": true });
+        let prepared =
+            match super::web_tool::run(&state, user.id, "undo_stage_publish", input).await {
+                Ok(value) => value,
+                Err(e) => return super::web_tool::refusal(&e, "Failed to undo the publish."),
+            };
+        let asks = |key: &str| {
+            prepared
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|found| !found.is_empty())
+        };
+        let fingerprint = prepared
+            .get("fingerprint")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if asks("conflicts") || asks("held_back") || fingerprint.is_empty() {
+            flash::set(&session, flash::Level::Warning, NEEDS_DECISION_UNDO).await;
+            return Redirect::to(&undo_url(stage_id, publish_id, &[])).into_response();
+        }
+        return run_undo(
+            &state,
+            &session,
+            &user,
+            &viewer,
+            &record,
+            &form_state,
+            &posted,
+            stage_id,
+            publish_id,
+            fingerprint,
+            Vec::new(),
+        )
+        .await;
+    }
     // A choice changed on the page: what was reviewed must still hold, and
     // the undo carries out the review of the choices made.
     let fingerprint = if chosen == reviewed_keys {
@@ -1016,13 +1078,47 @@ async fn undo_submit(
             Err(e) => return service_error(&e, "check the undo"),
         }
     };
+    run_undo(
+        &state,
+        &session,
+        &user,
+        &viewer,
+        &record,
+        &form_state,
+        &posted,
+        stage_id,
+        publish_id,
+        fingerprint,
+        chosen,
+    )
+    .await
+}
+
+/// Undo publish `publish_id` through the `undo_stage_publish` tool with
+/// `fingerprint` and the `chosen` overwrites, answering the result page, the
+/// failed publish page, or the undo page again when Live moved.
+#[allow(clippy::too_many_arguments)] // the submit's own state, passed on whole
+async fn run_undo(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    viewer: &UserContext,
+    record: &crate::stage::review::StagePublishRecord,
+    form_state: &crate::form::FormState,
+    posted: &PostedForm,
+    stage_id: Uuid,
+    publish_id: Uuid,
+    fingerprint: String,
+    chosen: Vec<String>,
+) -> Response {
+    let back = undo_url(stage_id, publish_id, &chosen);
     let input = serde_json::json!({
         "publish": publish_id.to_string(),
         "fingerprint": fingerprint,
         "overwrite": chosen,
     });
     let outcome: PublishOutcome =
-        match super::web_tool::run(&state, user.id, "undo_stage_publish", input).await {
+        match super::web_tool::run(state, user.id, "undo_stage_publish", input).await {
             Ok(value) => match serde_json::from_value(value) {
                 Ok(outcome) => outcome,
                 Err(e) => {
@@ -1031,12 +1127,12 @@ async fn undo_submit(
                 }
             },
             Err(ToolError::Conflict { .. }) => {
-                flash::set(&session, flash::Level::Warning, STALE_UNDO).await;
+                flash::set(session, flash::Level::Warning, STALE_UNDO).await;
                 return Redirect::to(&back).into_response();
             }
             Err(e) => return super::web_tool::refusal(&e, "Failed to undo the publish."),
         };
-    admin_form::submitted(&state, &user, &form_state, &posted).await;
+    admin_form::submitted(state, user, form_state, posted).await;
     let Some(undone_by) = outcome.publish_id else {
         let mut context = tera::Context::new();
         context.insert("path", &format!("{BASE}/{stage_id}"));
@@ -1049,11 +1145,11 @@ async fn undo_submit(
             &outcome.result.error_message.clone().unwrap_or_default(),
         );
         context.insert("review_url", &back);
-        return render_admin_template(&state, &viewer, "admin/stage-publish-failed.html", context)
+        return render_admin_template(state, viewer, "admin/stage-publish-failed.html", context)
             .await;
     };
     flash::set(
-        &session,
+        session,
         flash::Level::Status,
         crate::i18n::UiMessage::new("The publish of {label} was undone.")
             .arg("label", record.stage_label.as_str()),

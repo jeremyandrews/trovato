@@ -727,8 +727,11 @@ undoable. Nothing in it writes Live except `plan_publish` and its executor.
   replaced (revisions are kept, so no copy) and the revision a new item was
   published at; URL aliases and menu links moved to Live keep their ids; a
   deletion keeps the whole row (`to_jsonb`), and for an item its revisions,
-  its `stage_published_revision` rows, its translations and the Live alias
-  and menu link rows its delete took. A later group kind adds its own pair
+  its `stage_published_revision` rows, its translations, the Live alias
+  and menu link rows its delete took (not those the stage deleted itself,
+  which are entries of their own), and the items whose references name it.
+  A URL alias or menu link the publish made keeps the version of its row
+  (`md5` of the row less its stage and times). A later group kind adds its own pair
   of functions; the record does not change. Records are kept until an
   operator runs `trovato stage prune-publishes --older-than <days>`.
 - **The inverse is a stage.** `StageService::prepare_undo` (and
@@ -742,16 +745,26 @@ undoable. Nothing in it writes Live except `plan_publish` and its executor.
   naming a kind this build does not have, or an entry its kind kept nothing
   for, is refused with a sentence before anything is written. The review of
   that stage is the ordinary review: a Live save since the publish is a
-  `live_modified` conflict, Skip by default.
-- **One plan addition.** An undo deletes an item its publish created only
+  `live_modified` conflict, Skip by default. A link whose parent is restored
+  after it is put under that parent once the parent is back. The stage is
+  built with a digest of what it holds (`stage_publish.undo_stage_digest`);
+  until its undo, a direct publish of it and a discard from it are refused,
+  and the undo is refused when the digest no longer matches.
+- **Plan additions.** An undo deletes an item its publish created only
   while Live still has the revision the publish left current: a
   `Deletion::Item` may carry `base` (`stage_deletion.base_revision_id`), and
   `plan::item_live_modified` then decides by revision ids, as it does for a
   pending revision, instead of by time, so a Live edit in the same second as
-  the publish is still a conflict. Without a base a deletion is decided by
-  time as before, and serializes as before. The property
-  `every_live_modified_item_has_a_cause` and the existing conflict property
-  cover both. No new step kind: a deleted row comes back by being on the
+  the publish is still a conflict. A based item deletion is also a conflict
+  when its cascade would take a Live alias or menu link the stage does not
+  delete itself, as it was. `Deletion::UrlAlias` and `Deletion::MenuLink`
+  may carry `base` too (`stage_deletion.base_version`), with the current
+  versions in `LiveState::rows`: a row whose version differs is a
+  `live_modified` conflict of its own, and Skip keeps it. Without a base a
+  deletion is decided as before, and serializes as before. The properties
+  `every_live_modified_item_has_a_cause`, `every_live_modified_row_has_a_cause`
+  and `a_changed_row_goes_only_by_an_overwrite`, with the existing conflict
+  property, cover them. No new step kind: a deleted row comes back by being on the
   stage with its id, and `MoveItem`, `MoveAlias` and `MoveMenuLink` publish
   it.
 - **One step when clean.** `StageService::undo(publish_id, user,
@@ -764,16 +777,29 @@ undoable. Nothing in it writes Live except `plan_publish` and its executor.
 - **Surfaces.** The result page and the stage's recent publishes offer
   *Undo this publish*, which opens
   `/admin/content/stages/{stage}/publishes/{id}/undo`: what goes back in
-  sentences (`undo::UndoCounts::sentence`), each conflict asked as the review
-  page asks it, and one button. Its first visit makes the generated stage;
-  Live is not touched before the button. The CLI is `trovato stage undo
+  sentences (`undo::UndoCounts::sentence`) and what cannot come back (an
+  item the publish changed that Live deleted since, `undo_gaps`), and one
+  button. Showing it changes nothing: the button prepares the undo and
+  carries it out when its review asks nothing, and otherwise comes back to
+  the page, which then asks each conflict as the review page asks it. The CLI is `trovato stage undo
   <publish-id> [--review] [--fingerprint <hex>] [--overwrite <entity>]...`,
   the JSON API `GET /api/v1/stage-publishes/{id}/undo-review` and `POST
   /api/v1/stage-publishes/{id}/undo`, adapters over the tools
   `undo_stage_publish_review` and `undo_stage_publish` (the second with
-  `review: true` for MCP's review mode).
+  `review: true` for MCP's review mode). The read tool, the `GET` and the
+  write tool's description never prepare: before the undo is prepared they
+  answer `prepared: false` with what goes back and no review.
+- **Retention and erasure.** A revision the retention policy removed is
+  not restored with its item. Erasing an account (`user_erasure`) scrubs
+  the records: an item of that account a publish deleted no longer comes
+  back (its entry keeps only that it is gone), and the account's other
+  revisions kept there take the erasure's replacement author.
 - **Limits.** Undoing one item of a publish is the per item compare and a
   manual revert. A menu link deleted by a publish comes back, but the
   children it handed to its own parent when it went stay where they were
-  moved. Comments deleted with an item do not come back.
+  moved: putting them back would edit a Live menu link the publish did not
+  stage. Comments deleted with an item do not come back, for the same
+  reason. An item the publish changed that Live deleted since cannot get
+  its earlier version back; the confirm page, the review tool and the CLI
+  name it, and the rest of the undo goes ahead.
 

@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Undo a whole stage publish (B432), through the JSON API a client uses:
 //! `GET /api/v1/stage-publishes/{id}/undo-review` and
-//! `POST /api/v1/stage-publishes/{id}/undo`.
+//! `POST /api/v1/stage-publishes/{id}/undo` (with `review: true`, it
+//! prepares the undo and answers its review).
 //!
 //! One seeded stage overwrites a Live item (a pending revision), creates an
 //! item, deletes a Live item that has a Live alias and a Live menu link, and
@@ -11,10 +12,17 @@
 //! undo gives the state after the publish back.
 //!
 //! A Live edit made after the publish is a `live_modified` conflict of the
-//! undo: Skip keeps it, Overwrite restores what was there before. A stale
-//! undo review is refused and changes nothing, a user without `publish
-//! stages` is refused, and a publish whose stage was deleted is undone all
-//! the same.
+//! undo: Skip keeps it, Overwrite restores what was there before. That holds
+//! for an item, for an alias or menu link edited in place, and for an alias
+//! or menu link added since to an item the undo removes. A stale undo review
+//! is refused and changes nothing, a user without `publish stages` is
+//! refused, and a publish whose stage was deleted is undone all the same.
+//!
+//! Looking at an undo changes nothing; the stage an undo is prepared on is
+//! published only by that undo and only as built. A deleted item comes back
+//! with the references other items make to it, a restored menu link under
+//! its restored parent whichever came first, and an item the publish changed
+//! that Live deleted since is said, before the button, not to come back.
 //!
 //! Named to sort after every other kernel test target.
 //!
@@ -109,30 +117,45 @@ async fn publish(app: &TestApp, cookies: &str, stage: Uuid) -> Uuid {
         .unwrap_or_else(|| panic!("a publish record: {outcome}"))
 }
 
-/// The undo review of `publish_id` with `overwrite`.
+/// The undo review of `publish_id` with `overwrite`, the undo prepared
+/// first when it is not (`POST .../undo` with `review: true`).
 async fn undo_review(
     app: &TestApp,
     cookies: &str,
     publish_id: Uuid,
     overwrite: &[String],
 ) -> serde_json::Value {
-    let query: String = overwrite
-        .iter()
-        .map(|k| format!("overwrite={}", urlencode(k)))
-        .collect::<Vec<_>>()
-        .join("&");
-    let path = if query.is_empty() {
-        format!("/api/v1/stage-publishes/{publish_id}/undo-review")
-    } else {
-        format!("/api/v1/stage-publishes/{publish_id}/undo-review?{query}")
-    };
-    let (status, review) = api_get(app, cookies, &path).await;
+    let (status, review) = api_post(
+        app,
+        cookies,
+        &format!("/api/v1/stage-publishes/{publish_id}/undo"),
+        serde_json::json!({ "review": true, "overwrite": overwrite }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "undo review: {review}");
+    assert_eq!(review["prepared"], true, "{review}");
+    review
+}
+
+/// The undo review `GET` answers, which prepares nothing.
+async fn undo_review_get(app: &TestApp, cookies: &str, publish_id: Uuid) -> serde_json::Value {
+    let (status, review) = api_get(
+        app,
+        cookies,
+        &format!("/api/v1/stage-publishes/{publish_id}/undo-review"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "undo review: {review}");
     review
 }
 
-fn urlencode(value: &str) -> String {
-    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+/// The generated stage of `publish_id`'s undo, if it was prepared.
+async fn undo_stage_of(pool: &PgPool, publish_id: Uuid) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT undo_stage_id FROM stage_publish WHERE id = $1")
+        .bind(publish_id)
+        .fetch_one(pool)
+        .await
+        .expect("read the publish record")
 }
 
 /// Undo `publish_id` as `review` showed it, with `overwrite`.
@@ -179,6 +202,9 @@ async fn undo_clean(app: &TestApp, cookies: &str, publish_id: Uuid) -> Uuid {
 struct Owned {
     stages: Arc<Mutex<Vec<Uuid>>>,
     publishes: Arc<Mutex<Vec<Uuid>>>,
+    /// Signed in users, removed after what they did (a stage deletion names
+    /// its user).
+    users: Arc<Mutex<Vec<Uuid>>>,
 }
 
 impl Owned {
@@ -215,6 +241,12 @@ impl Owned {
             }
             sqlx::query("DELETE FROM stage_publish WHERE id = ANY($1)")
                 .bind(&publishes)
+                .execute(&pool)
+                .await
+                .ok();
+            let users: Vec<Uuid> = this.users.lock().unwrap().clone();
+            sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+                .bind(&users)
                 .execute(&pool)
                 .await
                 .ok();
@@ -595,10 +627,16 @@ async fn current_title(pool: &PgPool, item: Uuid) -> Option<String> {
         .unwrap()
 }
 
-async fn publisher(app: &TestApp) -> String {
-    common::user_holding(app, "b432pub", &["publish stages", "use stages"])
-        .await
-        .1
+/// A signed in user holding `permissions`, removed when the test ends; their
+/// session cookies.
+async fn holding(app: &TestApp, owned: &Owned, prefix: &str, permissions: &[&str]) -> String {
+    let (id, cookies) = common::user_holding(app, prefix, permissions).await;
+    owned.users.lock().unwrap().push(id);
+    cookies
+}
+
+async fn publisher(app: &TestApp, owned: &Owned) -> String {
+    holding(app, owned, "b432pub", &["publish stages", "use stages"]).await
 }
 
 // =============================================================================
@@ -614,7 +652,7 @@ fn undo_returns_live_to_before_the_publish_and_undoing_the_undo_to_after() {
         let app = shared_app().await;
         let owned = Owned::new(&app.db);
         let seed = seed(&app.db, &owned, "b432un").await;
-        let cookies = publisher(app).await;
+        let cookies = publisher(app, &owned).await;
         let deleted_revisions = revisions_of(&app.db, seed.deleted).await;
 
         let before = live_snapshot(&app.db, &seed).await;
@@ -665,7 +703,7 @@ fn a_later_live_edit_is_a_conflict_skip_keeps_it_and_overwrite_restores() {
     run_test(async {
         let app = shared_app().await;
         let owned = Owned::new(&app.db);
-        let cookies = publisher(app).await;
+        let cookies = publisher(app, &owned).await;
         let author = create_user(&app.db, "b432ed").await;
         let at = chrono::Utc::now().timestamp() - 600;
 
@@ -728,7 +766,7 @@ fn a_stale_undo_review_is_refused_and_changes_nothing() {
     run_test(async {
         let app = shared_app().await;
         let owned = Owned::new(&app.db);
-        let cookies = publisher(app).await;
+        let cookies = publisher(app, &owned).await;
         let author = create_user(&app.db, "b432st").await;
         let at = chrono::Utc::now().timestamp() - 600;
         let stage = create_stage(&app.db, &owned, "b432st").await;
@@ -758,7 +796,7 @@ fn a_stale_undo_review_is_refused_and_changes_nothing() {
                 .bind(published)
                 .fetch_one(&app.db)
                 .await
-                .unwrap_or(None);
+                .expect("read the publish record");
         assert_eq!(undone_by, None, "a refused undo is not recorded");
     });
 }
@@ -769,7 +807,7 @@ fn undo_needs_publish_stages() {
     run_test(async {
         let app = shared_app().await;
         let owned = Owned::new(&app.db);
-        let cookies = publisher(app).await;
+        let cookies = publisher(app, &owned).await;
         let author = create_user(&app.db, "b432pe").await;
         let at = chrono::Utc::now().timestamp() - 600;
         let stage = create_stage(&app.db, &owned, "b432pe").await;
@@ -785,7 +823,7 @@ fn undo_needs_publish_stages() {
         .await;
         let published = owned.publish(publish(app, &cookies, stage.id).await);
 
-        let (_, reader) = common::user_holding(app, "b432rd", &["use stages"]).await;
+        let reader = holding(app, &owned, "b432rd", &["use stages"]).await;
         let (status, _) = api_get(
             app,
             &reader,
@@ -817,7 +855,7 @@ fn a_publish_whose_stage_was_deleted_is_undone() {
         let app = shared_app().await;
         let owned = Owned::new(&app.db);
         let seed = seed(&app.db, &owned, "b432dl").await;
-        let cookies = publisher(app).await;
+        let cookies = publisher(app, &owned).await;
 
         let before = live_snapshot(&app.db, &seed).await;
         let published = owned.publish(publish(app, &cookies, seed.stage).await);
@@ -905,7 +943,9 @@ async fn post_form(
 }
 
 /// The result page offers the undo; its confirm page says in sentences what
-/// goes back and has one button; the undo lands on its own result page,
+/// goes back and has one button, and showing it prepares nothing; the button
+/// prepares the undo and, nothing needing a decision, carries it out in the
+/// same step. The undo lands on its own result page,
 /// which offers undo again; the original says it was undone, and its undo
 /// page links the undo instead of offering a second one.
 #[test]
@@ -914,7 +954,7 @@ fn the_screens_undo_a_publish_in_one_step_when_clean() {
         let app = shared_app().await;
         let owned = Owned::new(&app.db);
         let seed = seed(&app.db, &owned, "b432sc").await;
-        let cookies = publisher(app).await;
+        let cookies = publisher(app, &owned).await;
         let before = live_snapshot(&app.db, &seed).await;
         let published = owned.publish(publish(app, &cookies, seed.stage).await);
         let base = "/admin/content/stages";
@@ -939,9 +979,11 @@ fn the_screens_undo_a_publish_in_one_step_when_clean() {
             ),
             "the confirm page says what goes back: {html}"
         );
-        assert!(
-            html.contains("Nothing changed on Live since the publish."),
-            "{html}"
+        assert!(html.contains("Undo publish checks Live first."), "{html}");
+        assert_eq!(
+            undo_stage_of(&app.db, published).await,
+            None,
+            "showing the confirm page prepares nothing"
         );
         let form = common::form_in(&html, "stage_undo_form").expect("the undo form");
         assert_eq!(
@@ -1001,7 +1043,8 @@ fn the_screens_undo_a_publish_in_one_step_when_clean() {
     });
 }
 
-/// With a Live edit since the publish, the confirm page asks it as the
+/// With a Live edit since the publish, the button prepares the undo and
+/// stops before anything changes: the confirm page then asks the edit as the
 /// review page asks a conflict, Skip chosen, Overwrite saying what is lost;
 /// choosing Overwrite on the page restores the item.
 #[test]
@@ -1009,7 +1052,7 @@ fn the_confirm_page_asks_a_later_live_edit_with_skip_by_default() {
     run_test(async {
         let app = shared_app().await;
         let owned = Owned::new(&app.db);
-        let cookies = publisher(app).await;
+        let cookies = publisher(app, &owned).await;
         let author = create_user(&app.db, "b432cf").await;
         let at = chrono::Utc::now().timestamp() - 600;
         let stage = create_stage(&app.db, &owned, "b432cf").await;
@@ -1032,6 +1075,25 @@ fn the_confirm_page_asks_a_later_live_edit_with_skip_by_default() {
         );
         let (status, html) = page(app, &cookies, &undo_path).await;
         assert_eq!(status, StatusCode::OK, "{html}");
+        let fields = posted_fields(&html, "stage_undo_form");
+        let response = post_form(app, &cookies, &undo_path, &fields).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok()),
+            Some(undo_path.as_str()),
+            "a decision is asked before anything changes"
+        );
+        assert_eq!(
+            current_title(&app.db, item).await.as_deref(),
+            Some("B432 page, later"),
+            "nothing changed yet"
+        );
+
+        let (status, html) = page(app, &cookies, &undo_path).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
         let name = format!("decision:item:{item}");
         let fields = posted_fields(&html, "stage_undo_form");
         assert!(
@@ -1043,7 +1105,7 @@ fn the_confirm_page_asks_a_later_live_edit_with_skip_by_default() {
             "Overwrite says what is lost: {html}"
         );
         assert!(
-            html.contains("1 of these changed on Live after the publish and needs a decision."),
+            html.contains("1 of these needs a decision before it goes back."),
             "the page says one entry needs a decision: {html}"
         );
         assert!(
@@ -1072,6 +1134,666 @@ fn the_confirm_page_asks_a_later_live_edit_with_skip_by_default() {
             current_title(&app.db, item).await.as_deref(),
             Some("B432 page, before"),
             "Overwrite restores the item: landed on {landed}"
+        );
+    });
+}
+
+// =============================================================================
+// What Live changed since, and what an undo brings back with it
+// =============================================================================
+
+/// The conflict of `review` on `key`, if it asks one.
+fn conflict_on<'a>(review: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    review["conflicts"]
+        .as_array()
+        .and_then(|c| c.iter().find(|c| c["entity_key"] == key))
+}
+
+/// Undo `publish_id` as `chosen` is reviewed, expecting it to go through;
+/// the undo's own record is owned.
+async fn undo_with(
+    app: &TestApp,
+    owned: &Owned,
+    cookies: &str,
+    publish_id: Uuid,
+    chosen: &[String],
+) {
+    let review = undo_review(app, cookies, publish_id, chosen).await;
+    let (status, outcome) = undo(app, cookies, publish_id, &review, chosen).await;
+    assert_eq!(status, StatusCode::OK, "undo: {outcome}");
+    let id = outcome["publish_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_else(|| panic!("the undo's publish record: {outcome}"));
+    owned.publish(id);
+}
+
+async fn live_alias(pool: &PgPool, id: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT alias FROM url_alias WHERE id = $1 AND stage_id = $2")
+        .bind(id)
+        .bind(LIVE_STAGE_ID)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+async fn live_link(pool: &PgPool, id: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT title FROM menu_link WHERE id = $1 AND stage_id = $2")
+        .bind(id)
+        .bind(LIVE_STAGE_ID)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+/// An alias and a menu link the publish made, edited in place on Live
+/// since, are each a `live_modified` conflict of the undo: Skip keeps the
+/// edited rows, Overwrite removes them as the publish found Live.
+#[test]
+fn an_alias_and_a_menu_link_edited_since_are_conflicts() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let author = create_user(&app.db, "b432ae").await;
+        let at = chrono::Utc::now().timestamp() - 600;
+        let tag = Uuid::now_v7().simple().to_string();
+        let item = insert_item(&app.db, LIVE_STAGE_ID, author, "B432 edited rows", at).await;
+
+        for overwrite in [false, true] {
+            let stage = create_stage(&app.db, &owned, "b432ae").await;
+            let path = format!("/b432-edited-{overwrite}-{tag}");
+            let alias = insert_alias(&app.db, stage.id, &format!("/item/{item}"), &path).await;
+            let link = insert_link(&app.db, stage.id, &path, "B432 edited link").await;
+            let published = owned.publish(publish(app, &cookies, stage.id).await);
+            let later = format!("{path}-later");
+            sqlx::query("UPDATE url_alias SET alias = $1 WHERE id = $2")
+                .bind(&later)
+                .bind(alias)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE menu_link SET title = 'B432 edited later' WHERE id = $1")
+                .bind(link)
+                .execute(&app.db)
+                .await
+                .unwrap();
+
+            let keys = vec![format!("url_alias:{alias}"), format!("menu_link:{link}")];
+            let review = undo_review(app, &cookies, published, &[]).await;
+            for key in &keys {
+                let conflict = conflict_on(&review, key)
+                    .unwrap_or_else(|| panic!("the edit of {key} is a conflict: {review}"));
+                assert_eq!(conflict["code"], "live_modified", "{conflict}");
+                assert_eq!(conflict["choice"], "skip", "{conflict}");
+            }
+
+            let chosen: Vec<String> = if overwrite { keys.clone() } else { vec![] };
+            undo_with(app, &owned, &cookies, published, &chosen).await;
+            if overwrite {
+                assert_eq!(
+                    live_alias(&app.db, alias).await,
+                    None,
+                    "Overwrite removes it"
+                );
+                assert_eq!(live_link(&app.db, link).await, None, "Overwrite removes it");
+            } else {
+                assert_eq!(
+                    live_alias(&app.db, alias).await,
+                    Some(later),
+                    "Skip keeps it"
+                );
+                assert_eq!(
+                    live_link(&app.db, link).await.as_deref(),
+                    Some("B432 edited later"),
+                    "Skip keeps it"
+                );
+            }
+        }
+    });
+}
+
+/// An alias and a menu link added on Live since to an item the publish made
+/// go with that item when the undo removes it, so the item is a
+/// `live_modified` conflict: Skip keeps the item with both, Overwrite removes
+/// all three.
+#[test]
+fn an_alias_and_a_menu_link_added_since_to_a_made_item_are_a_conflict() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let author = create_user(&app.db, "b432ad").await;
+        let at = chrono::Utc::now().timestamp() - 600;
+        let tag = Uuid::now_v7().simple().to_string();
+
+        for overwrite in [false, true] {
+            let stage = create_stage(&app.db, &owned, "b432ad").await;
+            let item = insert_item(&app.db, stage.id, author, "B432 added to", at).await;
+            let published = owned.publish(publish(app, &cookies, stage.id).await);
+            let source = format!("/item/{item}");
+            let alias = insert_alias(
+                &app.db,
+                LIVE_STAGE_ID,
+                &source,
+                &format!("/b432-added-{overwrite}-{tag}"),
+            )
+            .await;
+            let link = insert_link(&app.db, LIVE_STAGE_ID, &source, "B432 added link").await;
+
+            let key = format!("item:{item}");
+            let review = undo_review(app, &cookies, published, &[]).await;
+            let conflict = conflict_on(&review, &key)
+                .unwrap_or_else(|| panic!("what was added is a conflict: {review}"));
+            assert_eq!(conflict["code"], "live_modified", "{conflict}");
+
+            let chosen: Vec<String> = if overwrite { vec![key] } else { vec![] };
+            undo_with(app, &owned, &cookies, published, &chosen).await;
+            let kept = !overwrite;
+            assert_eq!(current_title(&app.db, item).await.is_some(), kept);
+            assert_eq!(live_alias(&app.db, alias).await.is_some(), kept);
+            assert_eq!(live_link(&app.db, link).await.is_some(), kept);
+        }
+    });
+}
+
+/// An item the publish made with its own alias and menu link goes with both
+/// when undone, and the undo of that undo brings all three back as they were.
+#[test]
+fn a_made_item_with_its_alias_and_menu_link_comes_back_with_both() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let author = create_user(&app.db, "b432mk").await;
+        let at = chrono::Utc::now().timestamp() - 600;
+        let tag = Uuid::now_v7().simple().to_string();
+        let stage = create_stage(&app.db, &owned, "b432mk").await;
+        let item = insert_item(&app.db, stage.id, author, "B432 made", at).await;
+        let source = format!("/item/{item}");
+        let alias = insert_alias(&app.db, stage.id, &source, &format!("/b432-made-{tag}")).await;
+        let link = insert_link(&app.db, stage.id, &source, "B432 made link").await;
+        let rows = || async {
+            let alias: Option<serde_json::Value> = sqlx::query_scalar(
+                "SELECT to_jsonb(a) FROM url_alias a WHERE a.id = $1 AND a.stage_id = $2",
+            )
+            .bind(alias)
+            .bind(LIVE_STAGE_ID)
+            .fetch_optional(&app.db)
+            .await
+            .unwrap();
+            let link: Option<serde_json::Value> = sqlx::query_scalar(
+                "SELECT to_jsonb(l) FROM menu_link l WHERE l.id = $1 AND l.stage_id = $2",
+            )
+            .bind(link)
+            .bind(LIVE_STAGE_ID)
+            .fetch_optional(&app.db)
+            .await
+            .unwrap();
+            (current_title(&app.db, item).await, alias, link)
+        };
+
+        let published = owned.publish(publish(app, &cookies, stage.id).await);
+        let after = rows().await;
+        assert!(
+            after.0.is_some() && after.1.is_some() && after.2.is_some(),
+            "{after:?}"
+        );
+        let undone = owned.publish(undo_clean(app, &cookies, published).await);
+        assert_eq!(
+            rows().await,
+            (None, None, None),
+            "the undo removes all three"
+        );
+        owned.publish(undo_clean(app, &cookies, undone).await);
+        assert_eq!(
+            rows().await,
+            after,
+            "the undo of the undo brings all three back"
+        );
+    });
+}
+
+/// A child menu link and its parent, both deleted by the publish, come back
+/// with the child under its parent, though the child comes back first.
+#[test]
+fn a_menu_link_comes_back_under_its_parent_whichever_comes_first() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let at = chrono::Utc::now().timestamp() - 600;
+        let tag = Uuid::now_v7().simple().to_string();
+        let stage = create_stage(&app.db, &owned, "b432pa").await;
+        // The child is made first, so its entry comes first.
+        let child = insert_link(
+            &app.db,
+            LIVE_STAGE_ID,
+            &format!("/b432-child-{tag}"),
+            "B432 child",
+        )
+        .await;
+        let parent = insert_link(
+            &app.db,
+            LIVE_STAGE_ID,
+            &format!("/b432-parent-{tag}"),
+            "B432 parent",
+        )
+        .await;
+        sqlx::query("UPDATE menu_link SET parent_id = $1 WHERE id = $2")
+            .bind(parent)
+            .bind(child)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        record_deletion(&app.db, stage.id, "menu_link", child, at).await;
+        record_deletion(&app.db, stage.id, "menu_link", parent, at).await;
+
+        let published = owned.publish(publish(app, &cookies, stage.id).await);
+        assert_eq!(live_link(&app.db, child).await, None);
+        assert_eq!(live_link(&app.db, parent).await, None);
+        owned.publish(undo_clean(app, &cookies, published).await);
+        let restored: Option<Option<Uuid>> =
+            sqlx::query_scalar("SELECT parent_id FROM menu_link WHERE id = $1 AND stage_id = $2")
+                .bind(child)
+                .bind(LIVE_STAGE_ID)
+                .fetch_optional(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            restored,
+            Some(Some(parent)),
+            "the child is back under its parent"
+        );
+    });
+}
+
+/// The stage an undo is prepared on is published only by that undo: a
+/// direct publish and a discard of one of its entries are refused, and an
+/// undo of a stage changed since it was prepared is refused, all writing
+/// nothing.
+#[test]
+fn a_prepared_undo_stage_goes_only_by_its_undo_as_built() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let author = create_user(&app.db, "b432gs").await;
+        let at = chrono::Utc::now().timestamp() - 600;
+        let tag = Uuid::now_v7().simple().to_string();
+        let stage = create_stage(&app.db, &owned, "b432gs").await;
+        let item = insert_item(&app.db, LIVE_STAGE_ID, author, "B432 guard, before", at).await;
+        add_pending(
+            &app.db,
+            stage.id,
+            item,
+            author,
+            "B432 guard, published",
+            at + 1,
+        )
+        .await;
+        let published = owned.publish(publish(app, &cookies, stage.id).await);
+
+        let review = undo_review(app, &cookies, published, &[]).await;
+        let undo_stage = review["undo_stage_id"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .unwrap_or_else(|| panic!("the undo is prepared on a stage: {review}"));
+
+        let (status, stage_review) = api_get(
+            app,
+            &cookies,
+            &format!("/api/v1/stages/{undo_stage}/review"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{stage_review}");
+        let (status, body) = api_post(
+            app,
+            &cookies,
+            &format!("/api/v1/stages/{undo_stage}/publish"),
+            serde_json::json!({ "fingerprint": stage_review["fingerprint"], "overwrite": [] }),
+        )
+        .await;
+        assert_ne!(
+            status,
+            StatusCode::OK,
+            "a direct publish is refused: {body}"
+        );
+        assert!(
+            body.to_string()
+                .contains("published by undoing that publish"),
+            "{body}"
+        );
+        let (status, body) = api_post(
+            app,
+            &cookies,
+            &format!("/api/v1/stages/{undo_stage}/discard"),
+            serde_json::json!({ "entity": format!("item:{item}") }),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK, "a discard is refused: {body}");
+        assert_eq!(
+            current_title(&app.db, item).await.as_deref(),
+            Some("B432 guard, published")
+        );
+
+        // Something more on the stage: the undo no longer holds just itself.
+        insert_alias(
+            &app.db,
+            undo_stage,
+            &format!("/item/{item}"),
+            &format!("/b432-more-{tag}"),
+        )
+        .await;
+        let review = undo_review_get(app, &cookies, published).await;
+        let (status, body) = undo(app, &cookies, published, &review, &[]).await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.to_string()
+                .contains("was changed after it was prepared"),
+            "{body}"
+        );
+        assert_eq!(
+            current_title(&app.db, item).await.as_deref(),
+            Some("B432 guard, published"),
+            "a refused undo writes nothing"
+        );
+        assert_eq!(
+            live_alias_of(&app.db, &format!("/b432-more-{tag}")).await,
+            0
+        );
+    });
+}
+
+async fn live_alias_of(pool: &PgPool, path: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM url_alias WHERE alias = $1 AND stage_id = $2")
+        .bind(path)
+        .bind(LIVE_STAGE_ID)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The undo review `GET`, the confirm page and the read tool's answer
+/// prepare nothing; only asking to prepare does.
+#[test]
+fn looking_at_an_undo_prepares_nothing() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let author = create_user(&app.db, "b432lk").await;
+        let at = chrono::Utc::now().timestamp() - 600;
+        let stage = create_stage(&app.db, &owned, "b432lk").await;
+        let item = insert_item(&app.db, LIVE_STAGE_ID, author, "B432 look, before", at).await;
+        add_pending(
+            &app.db,
+            stage.id,
+            item,
+            author,
+            "B432 look, published",
+            at + 1,
+        )
+        .await;
+        let published = owned.publish(publish(app, &cookies, stage.id).await);
+
+        let review = undo_review_get(app, &cookies, published).await;
+        assert_eq!(review["prepared"], false, "{review}");
+        assert!(
+            review.get("fingerprint").is_none(),
+            "no review yet: {review}"
+        );
+        assert!(
+            review["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("1 item")),
+            "what goes back is said: {review}"
+        );
+        let (status, html) = page(
+            app,
+            &cookies,
+            &format!(
+                "/admin/content/stages/{}/publishes/{published}/undo",
+                stage.id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert_eq!(
+            undo_stage_of(&app.db, published).await,
+            None,
+            "nothing was prepared"
+        );
+
+        let review = undo_review(app, &cookies, published, &[]).await;
+        assert_eq!(
+            undo_stage_of(&app.db, published)
+                .await
+                .map(|s| s.to_string()),
+            review["undo_stage_id"].as_str().map(str::to_string),
+            "asking to prepare does"
+        );
+        let again = undo_review_get(app, &cookies, published).await;
+        assert_eq!(again["prepared"], true, "{again}");
+        assert_eq!(again["fingerprint"], review["fingerprint"], "{again}");
+    });
+}
+
+/// An item the publish changed and Live deleted since cannot come back;
+/// that is said before the button, and the rest of the undo goes ahead.
+#[test]
+fn an_item_deleted_on_live_since_is_said_not_to_come_back() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let author = create_user(&app.db, "b432gp").await;
+        let at = chrono::Utc::now().timestamp() - 600;
+        let stage = create_stage(&app.db, &owned, "b432gp").await;
+        let gone = insert_item(&app.db, LIVE_STAGE_ID, author, "B432 gap, before", at).await;
+        add_pending(
+            &app.db,
+            stage.id,
+            gone,
+            author,
+            "B432 gap, published",
+            at + 1,
+        )
+        .await;
+        let kept = insert_item(&app.db, LIVE_STAGE_ID, author, "B432 kept, before", at).await;
+        add_pending(
+            &app.db,
+            stage.id,
+            kept,
+            author,
+            "B432 kept, published",
+            at + 1,
+        )
+        .await;
+        let published = owned.publish(publish(app, &cookies, stage.id).await);
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(gone)
+            .execute(&app.db)
+            .await
+            .unwrap();
+
+        let said =
+            "was deleted from Live after this publish, so its earlier version cannot come back.";
+        let review = undo_review_get(app, &cookies, published).await;
+        let gaps = review["cannot_go_back"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(gaps.len(), 1, "{review}");
+        assert!(
+            gaps[0]
+                .as_str()
+                .is_some_and(|g| g.contains("B432 gap") && g.contains(said)),
+            "{review}"
+        );
+        let (_, html) = page(
+            app,
+            &cookies,
+            &format!(
+                "/admin/content/stages/{}/publishes/{published}/undo",
+                stage.id
+            ),
+        )
+        .await;
+        assert!(html.contains(said), "the confirm page says it: {html}");
+
+        undo_with(app, &owned, &cookies, published, &[]).await;
+        assert_eq!(current_title(&app.db, gone).await, None);
+        assert_eq!(
+            current_title(&app.db, kept).await.as_deref(),
+            Some("B432 kept, before"),
+            "the rest goes back"
+        );
+    });
+}
+
+/// A deleted item comes back with the references other items make to it.
+#[test]
+fn a_deleted_item_comes_back_with_the_references_to_it() {
+    use trovato_kernel::models::CreateItem;
+    use trovato_kernel::tap::UserContext;
+
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let tag = &Uuid::now_v7().simple().to_string()[20..];
+        let target_type = format!("b432_rt_{tag}");
+        let source_type = format!("b432_rs_{tag}");
+        for (name, fields) in [
+            (&target_type, serde_json::json!([])),
+            (
+                &source_type,
+                serde_json::json!([{ "field_name": "field_ref",
+                    "field_type": { "RecordReference": target_type }, "label": "Ref" }]),
+            ),
+        ] {
+            app.cleanup_content_type_on_exit(name);
+            app.state
+                .content_types()
+                .replace(name, name, None, serde_json::json!({ "fields": fields }))
+                .await
+                .expect("register the type");
+        }
+        let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
+        let create = |item_type: String, fields: serde_json::Value| {
+            let admin = admin.clone();
+            async move {
+                let item = app
+                    .state
+                    .items()
+                    .create(
+                        CreateItem {
+                            item_type,
+                            title: "B432 referenced".to_string(),
+                            author_id: Uuid::nil(),
+                            status: Some(1),
+                            promote: Some(0),
+                            sticky: Some(0),
+                            fields: Some(fields),
+                            stage_id: None,
+                            language: None,
+                            log: None,
+                        },
+                        &admin,
+                    )
+                    .await
+                    .expect("create the item");
+                let pool = app.db.clone();
+                let id = item.id;
+                common::defer_cleanup(move || async move {
+                    for sql in [
+                        "DELETE FROM url_alias WHERE source = '/item/' || $1::text",
+                        "DELETE FROM stage_item_revision WHERE item_id = $1",
+                        "DELETE FROM item WHERE id = $1",
+                    ] {
+                        sqlx::query(sql).bind(id).execute(&pool).await.ok();
+                    }
+                });
+                id
+            }
+        };
+        let target = create(target_type.clone(), serde_json::json!({})).await;
+        let source = create(
+            source_type.clone(),
+            serde_json::json!({ "field_ref": target.to_string() }),
+        )
+        .await;
+        let references = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM item_reference WHERE target_id = $1 AND source_id = $2 \
+                 AND stage_id = $3",
+            )
+            .bind(target)
+            .bind(source)
+            .bind(LIVE_STAGE_ID)
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+        };
+        assert_eq!(references().await, 1, "the source refers to the target");
+
+        let stage = create_stage(&app.db, &owned, "b432rf").await;
+        // Deleted on the stage after the items were made.
+        let at = chrono::Utc::now().timestamp() + 60;
+        record_deletion(&app.db, stage.id, "item", target, at).await;
+        let published = owned.publish(publish(app, &cookies, stage.id).await);
+        assert_eq!(references().await, 0, "the reference goes with the target");
+        owned.publish(undo_clean(app, &cookies, published).await);
+        assert!(
+            current_title(&app.db, target).await.is_some(),
+            "the target is back"
+        );
+        assert_eq!(references().await, 1, "and the reference to it");
+    });
+}
+
+/// Erasing an account removes what a publish record kept of its content:
+/// the item it wrote that the publish deleted no longer comes back, and the
+/// record names the account nowhere.
+#[test]
+fn an_erased_account_leaves_nothing_in_a_publish_record() {
+    run_test(async {
+        let app = shared_app().await;
+        let owned = Owned::new(&app.db);
+        let cookies = publisher(app, &owned).await;
+        let erased = create_user(&app.db, "b432er").await;
+        let at = chrono::Utc::now().timestamp() - 600;
+        let stage = create_stage(&app.db, &owned, "b432er").await;
+        let item = insert_item(&app.db, LIVE_STAGE_ID, erased, "B432 erased author", at).await;
+        record_deletion(&app.db, stage.id, "item", item, at + 30).await;
+        let published = owned.publish(publish(app, &cookies, stage.id).await);
+        let kept = || async {
+            sqlx::query_scalar::<_, String>("SELECT undo::text FROM stage_publish WHERE id = $1")
+                .bind(published)
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+        };
+        assert!(
+            kept().await.contains(&erased.to_string()),
+            "the record keeps the author"
+        );
+
+        assert!(
+            trovato_kernel::models::User::delete(&app.db, erased)
+                .await
+                .expect("erase the account")
+        );
+        let text = kept().await;
+        assert!(!text.contains(&erased.to_string()), "{text}");
+        assert!(!text.contains("B432 erased author"), "{text}");
+
+        owned.publish(undo_clean(app, &cookies, published).await);
+        assert_eq!(
+            current_title(&app.db, item).await,
+            None,
+            "the item stays gone"
         );
     });
 }
