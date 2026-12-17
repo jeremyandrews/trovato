@@ -466,9 +466,7 @@ fn an_admin_can_view_and_revoke_any_users_session() {
         let subject_id = fresh_user(app, subject).await;
         let subject_cookies = login_with_agent(app, subject, "test-password-123", UA_CHROME).await;
 
-        let admin_cookies = app
-            .create_and_login_admin("sess_admin", "test-password-123", "sess_admin@example.com")
-            .await;
+        let admin_cookies = common::owned_login(app, "sess_admin", true).await.1;
 
         let page = app
             .request_with_cookies(

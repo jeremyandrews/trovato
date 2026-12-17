@@ -110,13 +110,7 @@ fn the_rendered_add_form_can_be_submitted() {
     run_test(async {
         let app = shared_app().await;
         ensure_types(app).await;
-        let cookies = app
-            .create_and_login_admin(
-                "k1formadd",
-                "correct-horse-battery-staple",
-                "k1formadd@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "k1formadd", true).await.1;
 
         // 1. The kernel renders the page.
         let page = app
@@ -210,13 +204,7 @@ fn the_json_api_path_is_unchanged() {
     run_test(async {
         let app = shared_app().await;
         ensure_types(app).await;
-        let cookies = app
-            .create_and_login_admin(
-                "k1formjson",
-                "correct-horse-battery-staple",
-                "k1formjson@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "k1formjson", true).await.1;
 
         // The CSRF token a JSON client obtains from the rendered page, sent the
         // way a JSON client sends it — in the header, not the body.
@@ -305,13 +293,7 @@ fn a_form_submission_without_a_valid_token_is_refused() {
     run_test(async {
         let app = shared_app().await;
         ensure_types(app).await;
-        let cookies = app
-            .create_and_login_admin(
-                "k1formcsrf",
-                "correct-horse-battery-staple",
-                "k1formcsrf@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "k1formcsrf", true).await.1;
 
         for body in [
             "title=Forged&status=1".to_string(),
@@ -346,13 +328,7 @@ fn a_record_reference_survives_an_edit() {
     run_test(async {
         let app = shared_app().await;
         ensure_types(app).await;
-        let cookies = app
-            .create_and_login_admin(
-                "k1formref",
-                "correct-horse-battery-staple",
-                "k1formref@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "k1formref", true).await.1;
 
         // A target to point at.
         let target = Uuid::now_v7();

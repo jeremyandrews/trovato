@@ -426,16 +426,10 @@ fn the_admin_field_edit_form_round_trips_a_lists_allowed_values() {
     run_test(async {
         let app = shared_app().await;
         let item_type = fresh_type(app).await;
-        let cookies = app
-            .create_and_login_admin(
-                "b302adminfield",
-                "b302-admin-field-pass",
-                "b302adminfield@test.local",
-            )
-            .await;
+        let (name, cookies) = common::owned_login(app, "b302adminfield", true).await;
         let path = format!("/admin/structure/types/{item_type}/fields/field_choice/edit");
 
-        let (status, html) = get_as(app, &path, &cookies, "b302adminfield").await;
+        let (status, html) = get_as(app, &path, &cookies, &name).await;
         assert_eq!(status, StatusCode::OK, "{html}");
         assert_eq!(
             textarea_value(&html, "allowed_values").as_deref(),
@@ -450,7 +444,7 @@ fn the_admin_field_edit_form_round_trips_a_lists_allowed_values() {
             .request_with_cookies(
                 Request::post(&path)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .header("x-forwarded-for", test_ip_for("b302adminfield"))
+                    .header("x-forwarded-for", test_ip_for(&name))
                     .body(Body::from(format!(
                         "_token={csrf}&_form_build_id={build}&label=Choice&required=&\
                          cardinality=1&allowed_values=gold%7CGold+Medal%0Abronze%7CBronze+Medal"
@@ -493,16 +487,10 @@ fn the_admin_field_edit_form_refuses_a_multi_value_link() {
     run_test(async {
         let app = shared_app().await;
         let item_type = fresh_type(app).await;
-        let cookies = app
-            .create_and_login_admin(
-                "b302adminlink",
-                "b302-admin-link-pass",
-                "b302adminlink@test.local",
-            )
-            .await;
+        let (name, cookies) = common::owned_login(app, "b302adminlink", true).await;
         let path = format!("/admin/structure/types/{item_type}/fields/field_link/edit");
 
-        let (status, html) = get_as(app, &path, &cookies, "b302adminlink").await;
+        let (status, html) = get_as(app, &path, &cookies, &name).await;
         assert_eq!(status, StatusCode::OK, "{html}");
         let csrf = input_value(&html, "_token").expect("csrf token");
         let build = input_value(&html, "_form_build_id").expect("form build id");
@@ -511,7 +499,7 @@ fn the_admin_field_edit_form_refuses_a_multi_value_link() {
             .request_with_cookies(
                 Request::post(&path)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .header("x-forwarded-for", test_ip_for("b302adminlink"))
+                    .header("x-forwarded-for", test_ip_for(&name))
                     .body(Body::from(format!(
                         "_token={csrf}&_form_build_id={build}&label=Link&required=&cardinality=-1"
                     )))
@@ -642,12 +630,10 @@ fn renaming_a_list_label_reindexes_the_type_for_search() {
         let old_word = format!("zqoldlabel{tag}");
         let new_word = format!("zqnewlabel{tag}");
 
-        let cookies = app
-            .create_and_login_admin("b302relabel", "b302-relabel-pass", "b302relabel@test.local")
-            .await;
+        let (account, cookies) = common::owned_login(app, "b302relabel", true).await;
         let path = format!("/admin/structure/types/{item_type}/fields/field_choice/edit");
         for word in [&old_word, &new_word] {
-            let (status, html) = get_as(app, &path, &cookies, "b302relabel").await;
+            let (status, html) = get_as(app, &path, &cookies, &account).await;
             assert_eq!(status, StatusCode::OK, "{html}");
             let csrf = input_value(&html, "_token").expect("csrf token");
             let build = input_value(&html, "_form_build_id").expect("form build id");
@@ -655,7 +641,7 @@ fn renaming_a_list_label_reindexes_the_type_for_search() {
                 .request_with_cookies(
                     Request::post(&path)
                         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                        .header("x-forwarded-for", test_ip_for("b302relabel"))
+                        .header("x-forwarded-for", test_ip_for(&account))
                         .body(Body::from(format!(
                             "_token={csrf}&_form_build_id={build}&label=Choice&required=&\
                              cardinality=1&allowed_values=gold%7C{word}%0Asilver%7CSilver+Medal"

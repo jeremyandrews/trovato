@@ -207,13 +207,7 @@ fn the_form_refuses_a_field_name_the_type_already_has() {
         let app = shared_app().await;
         seed_scratch_type(app, FORM_TYPE).await;
 
-        let cookies = app
-            .create_and_login_admin(
-                "dupfieldform",
-                "correct-horse-battery-staple",
-                "dupfieldform@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "dupfieldform", true).await.1;
 
         // First add: this is the one that must succeed.
         let (cookies, csrf, build_id) = open_fields_page(app, &cookies, FORM_TYPE).await;
@@ -289,13 +283,7 @@ fn the_ajax_path_refuses_a_field_name_the_type_already_has() {
         let app = shared_app().await;
         seed_scratch_type(app, AJAX_TYPE).await;
 
-        let cookies = app
-            .create_and_login_admin(
-                "dupfieldajax",
-                "correct-horse-battery-staple",
-                "dupfieldajax@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "dupfieldajax", true).await.1;
 
         let (cookies, csrf, build_id) = open_fields_page(app, &cookies, AJAX_TYPE).await;
         let first = post_ajax_add_field(
@@ -424,13 +412,7 @@ fn an_unknown_field_type_is_refused_rather_than_silently_text() {
         );
 
         // And the route says so too, rather than rendering a server error.
-        let cookies = app
-            .create_and_login_admin(
-                "dupfieldtype",
-                "correct-horse-battery-staple",
-                "dupfieldtype@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "dupfieldtype", true).await.1;
         let (cookies, csrf, build_id) = open_fields_page(app, &cookies, UNKNOWN_TYPE).await;
         let response = post_add_field(
             app,

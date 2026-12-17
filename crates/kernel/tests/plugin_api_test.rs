@@ -254,14 +254,8 @@ fn an_authenticated_caller_writes_a_plugin_owned_table() {
         PLUGIN_API.hold().await;
         let app = app();
 
-        let cookies = app
-            .create_and_login_user(
-                "k1apiwriter",
-                "correct-horse-battery-staple",
-                "k1w@test.local",
-            )
-            .await;
-        let user = user_id_of(app, "k1apiwriter").await;
+        let (name, cookies) = common::owned_login(app, "k1apiwriter", false).await;
+        let user = user_id_of(app, &name).await;
         grant_write_permission(app, user).await;
         cleanup(app, user).await;
 
@@ -379,13 +373,7 @@ fn an_authenticated_caller_without_the_permission_is_refused() {
         PLUGIN_API.hold().await;
         let app = app();
 
-        let cookies = app
-            .create_and_login_user(
-                "k1apireader",
-                "correct-horse-battery-staple",
-                "k1r@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "k1apireader", false).await.1;
 
         let (status, _) = session_tool(
             app,
@@ -419,14 +407,8 @@ fn a_cookie_authenticated_write_without_a_csrf_token_is_refused() {
         PLUGIN_API.hold().await;
         let app = app();
 
-        let cookies = app
-            .create_and_login_user(
-                "k1apicsrf",
-                "correct-horse-battery-staple",
-                "k1c@test.local",
-            )
-            .await;
-        let user = user_id_of(app, "k1apicsrf").await;
+        let (name, cookies) = common::owned_login(app, "k1apicsrf", false).await;
+        let user = user_id_of(app, &name).await;
         grant_write_permission(app, user).await;
 
         for headers in [None, Some("not-a-real-token")] {
@@ -1063,13 +1045,7 @@ fn a_json_answering_plugin_route_is_unchanged_by_the_theme_seam() {
         PLUGIN_API.hold().await;
         let app = app();
 
-        let cookies = app
-            .create_and_login_user(
-                "k1apitheme",
-                "correct-horse-battery-staple",
-                "k1t@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "k1apitheme", false).await.1;
 
         let response = app
             .request_with_cookies(
@@ -1291,14 +1267,8 @@ fn a_plugin_filters_user_html_through_a_text_format() {
     common::run_test(async {
         PLUGIN_API.hold().await;
         let app = app();
-        let cookies = app
-            .create_and_login_user(
-                "b71filterer",
-                "correct-horse-battery-staple",
-                "b71filterer@test.local",
-            )
-            .await;
-        let user = user_id_of(app, "b71filterer").await;
+        let (name, cookies) = common::owned_login(app, "b71filterer", false).await;
+        let user = user_id_of(app, &name).await;
         grant_permission(app, user, "use filtered_html").await;
 
         let answer = filter_through_plugin(
@@ -1421,13 +1391,7 @@ fn a_multipart_post_hands_the_plugin_a_stored_files_id_and_metadata() {
     common::run_test(async {
         PLUGIN_API.hold().await;
         let app = app();
-        let cookies = app
-            .create_and_login_admin(
-                "b182upload1",
-                "correct-horse-battery-staple",
-                "b182u1@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "b182upload1", true).await.1;
         let token = csrf_token(app, &cookies).await;
 
         let png = small_png();
@@ -1482,13 +1446,7 @@ fn saving_an_item_through_the_plugin_promotes_the_uploaded_file() {
         PLUGIN_API.hold().await;
         let app = app();
         app.ensure_conference_type().await;
-        let cookies = app
-            .create_and_login_admin(
-                "b182upload2",
-                "correct-horse-battery-staple",
-                "b182u2@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "b182upload2", true).await.1;
         let token = csrf_token(app, &cookies).await;
 
         let png = small_png();
@@ -1541,13 +1499,7 @@ fn an_oversized_or_disallowed_upload_is_refused_by_the_kernels_own_checks() {
     common::run_test(async {
         PLUGIN_API.hold().await;
         let app = app();
-        let cookies = app
-            .create_and_login_admin(
-                "b182upload3",
-                "correct-horse-battery-staple",
-                "b182u3@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "b182upload3", true).await.1;
 
         let mut huge = small_png();
         huge.resize(11 * 1024 * 1024, 0);
@@ -1591,13 +1543,7 @@ fn a_multipart_post_without_a_csrf_token_is_refused() {
     common::run_test(async {
         PLUGIN_API.hold().await;
         let app = app();
-        let cookies = app
-            .create_and_login_admin(
-                "b182upload4",
-                "correct-horse-battery-staple",
-                "b182u4@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "b182upload4", true).await.1;
 
         let boundary = "----B182NoTokenBoundary";
         let body = multipart_body(boundary, "file", "x.png", "image/png", &small_png(), &[]);
@@ -1628,14 +1574,8 @@ fn a_non_multipart_post_is_unchanged_by_the_multipart_seam() {
     common::run_test(async {
         PLUGIN_API.hold().await;
         let app = app();
-        let cookies = app
-            .create_and_login_user(
-                "b182nonmp",
-                "correct-horse-battery-staple",
-                "b182nonmp@test.local",
-            )
-            .await;
-        let user = user_id_of(app, "b182nonmp").await;
+        let (name, cookies) = common::owned_login(app, "b182nonmp", false).await;
+        let user = user_id_of(app, &name).await;
         grant_write_permission(app, user).await;
         cleanup(app, user).await;
         let token = csrf_token(app, &cookies).await;

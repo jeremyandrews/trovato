@@ -203,13 +203,7 @@ fn the_admin_add_form_renders_the_declared_fields() {
             .expect("reload content types");
         app.ensure_plugin_enabled(PLUGIN).await;
 
-        let cookies = app
-            .create_and_login_admin(
-                "ctshapeform",
-                "correct-horse-battery-staple",
-                "ctshapeform@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "ctshapeform", true).await.1;
 
         let page = app
             .request_with_cookies(
@@ -252,13 +246,7 @@ fn a_save_missing_a_required_field_is_refused() {
             .expect("reload content types");
         app.ensure_plugin_enabled(PLUGIN).await;
 
-        let cookies = app
-            .create_and_login_admin(
-                "ctshapereq",
-                "correct-horse-battery-staple",
-                "ctshapereq@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "ctshapereq", true).await.1;
 
         // This binary shares a database with every other test target, and with
         // its own earlier runs. Clear the row this case asserts the absence of.

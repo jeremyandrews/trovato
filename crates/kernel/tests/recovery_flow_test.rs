@@ -582,9 +582,7 @@ fn an_admin_can_switch_a_built_in_path_off() {
         let username = "rec_adminoff";
         let (user_id, _codes) = user_with_recovery_codes(app, username).await;
 
-        let admin_cookies = app
-            .create_and_login_admin("rec_admin", "test-password-123", "rec_admin@example.com")
-            .await;
+        let admin_cookies = common::owned_login(app, "rec_admin", true).await.1;
 
         // The page renders, and it says out loud that recovery is the weak link.
         let page = app
@@ -744,13 +742,7 @@ fn a_non_admin_cannot_change_the_recovery_configuration() {
         RECOVERY.hold().await;
         let app = common::shared_app().await;
         common::hold_until_cleanup(RECOVERY_CONFIG.read().await);
-        let cookies = app
-            .create_and_login_user(
-                "rec_nonadmin",
-                "test-password-123",
-                "rec_nonadmin@example.com",
-            )
-            .await;
+        let cookies = common::owned_login(app, "rec_nonadmin", false).await.1;
 
         let page = app
             .request_with_cookies(

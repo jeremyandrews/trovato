@@ -438,9 +438,7 @@ fn test_part01_step03_item_viewable_as_html() {
         seed_tutorial_data(app).await;
 
         // Viewing items requires "access content" permission, so authenticate
-        let cookies = app
-            .create_and_login_admin("tut_view", "tutorial-test-pw", "tut_view@test.local")
-            .await;
+        let cookies = common::owned_login(app, "tut_view", true).await.1;
 
         // Get a conference item ID
         let row: (uuid::Uuid,) =

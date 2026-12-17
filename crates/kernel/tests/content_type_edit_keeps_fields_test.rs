@@ -31,8 +31,6 @@ const RELOAD_TYPE: &str = "keep_fields_reload";
 const ADD_TYPE: &str = "keep_fields_add";
 const FIELD_EDIT_TYPE: &str = "keep_fields_field_edit";
 
-const PASSWORD: &str = "correct-horse-battery-staple";
-
 async fn body_string(response: Response) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
@@ -195,9 +193,7 @@ fn the_edit_form_keeps_the_types_fields_and_other_settings() {
         TURN.hold().await;
         let app = shared_app().await;
         seed_scratch_type(app, EDIT_TYPE).await;
-        let cookies = app
-            .create_and_login_admin("keepfieldsedit", PASSWORD, "keepfieldsedit@test.local")
-            .await;
+        let cookies = common::owned_login(app, "keepfieldsedit", true).await.1;
 
         post_edit_form(app, &cookies, EDIT_TYPE).await;
 
@@ -251,9 +247,7 @@ fn the_edit_form_keeps_the_types_fields_across_a_reload() {
         TURN.hold().await;
         let app = shared_app().await;
         seed_scratch_type(app, RELOAD_TYPE).await;
-        let cookies = app
-            .create_and_login_admin("keepfieldsreload", PASSWORD, "keepfieldsreload@test.local")
-            .await;
+        let cookies = common::owned_login(app, "keepfieldsreload", true).await.1;
 
         post_edit_form(app, &cookies, RELOAD_TYPE).await;
 
@@ -330,9 +324,7 @@ fn the_add_form_refuses_a_machine_name_only_the_database_knows() {
         };
         let before = snapshot().await;
 
-        let cookies = app
-            .create_and_login_admin("keepfieldsadd", PASSWORD, "keepfieldsadd@test.local")
-            .await;
+        let cookies = common::owned_login(app, "keepfieldsadd", true).await.1;
         let (cookies, csrf, build_id) =
             open_form(app, &cookies, "/admin/structure/types/add").await;
         let body = format!(
@@ -378,13 +370,9 @@ fn a_field_edit_after_a_type_edit_keeps_both_fields() {
         TURN.hold().await;
         let app = shared_app().await;
         seed_scratch_type(app, FIELD_EDIT_TYPE).await;
-        let cookies = app
-            .create_and_login_admin(
-                "keepfieldsfieldedit",
-                PASSWORD,
-                "keepfieldsfieldedit@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "keepfieldsfieldedit", true)
+            .await
+            .1;
 
         post_edit_form(app, &cookies, FIELD_EDIT_TYPE).await;
 
@@ -501,9 +489,7 @@ fn b83c_the_content_type_form_is_a_pipeline_form() {
             common::SiteLock::new("keep_fields:b83c_the_content_type_form_is_a_pipeline_form");
         TURN.hold().await;
         let app = shared_app().await;
-        let cookies = app
-            .create_and_login_admin("b83cctform", PASSWORD, "b83cctform@test.local")
-            .await;
+        let cookies = common::owned_login(app, "b83cctform", true).await.1;
         let path = "/admin/structure/types/add";
         let (cookies, html) = page(app, &cookies, path).await;
         let form = common::form_in(&html, "content_type_form").expect("the pipeline form");
@@ -551,9 +537,7 @@ fn b83c_the_field_list_and_field_forms_are_pipeline_forms() {
         TURN.hold().await;
         let app = shared_app().await;
         seed_scratch_type(app, PIPELINE_TYPE).await;
-        let cookies = app
-            .create_and_login_admin("b83cfields", PASSWORD, "b83cfields@test.local")
-            .await;
+        let cookies = common::owned_login(app, "b83cfields", true).await.1;
         let add_id = format!("manage_fields_{PIPELINE_TYPE}");
 
         // The field list: the add-field form, and a link to each delete.
@@ -660,9 +644,7 @@ fn b83c_the_search_settings_forms_are_pipeline_forms() {
         TURN.hold().await;
         let app = shared_app().await;
         seed_scratch_type(app, PIPELINE_SEARCH_TYPE).await;
-        let cookies = app
-            .create_and_login_admin("b83csearch", PASSWORD, "b83csearch@test.local")
-            .await;
+        let cookies = common::owned_login(app, "b83csearch", true).await.1;
         let path = format!("/admin/structure/types/{PIPELINE_SEARCH_TYPE}/search");
         let (cookies, html) = page(app, &cookies, &path).await;
         common::form_in(&html, "search_weight_form").expect("the weight form");

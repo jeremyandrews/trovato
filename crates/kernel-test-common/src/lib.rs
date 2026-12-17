@@ -1569,6 +1569,32 @@ pub async fn user_holding(app: &TestApp, prefix: &str, permissions: &[&str]) -> 
     (id, cookies)
 }
 
+/// Create an account named for `prefix` and this call alone, an administrator
+/// when `admin`, sign it in, and remove it when the test ends.
+///
+/// For the account a test signs in as: a fixed name is created by both copies
+/// of the test at once when two processes share the database, and the second
+/// insert fails on the mail index, or one copy's cleanup removes the other's
+/// account. Returns the name and the session cookies.
+pub async fn owned_login(app: &TestApp, prefix: &str, admin: bool) -> (String, String) {
+    let name = username(prefix);
+    let mail = format!("{name}@test.local");
+    let password = "correct-horse-battery-staple";
+    let cookies = if admin {
+        app.create_and_login_admin(&name, password, &mail).await
+    } else {
+        app.create_and_login_user(&name, password, &mail).await
+    };
+    let (db, owned) = (app.db.clone(), name.clone());
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(&owned)
+            .execute(&db)
+            .await;
+    });
+    (name, cookies)
+}
+
 /// Create a stage with a unique label and machine name.
 ///
 /// `visibility: None` takes the column default, which is **internal** — the
