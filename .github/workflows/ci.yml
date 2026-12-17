@@ -1367,7 +1367,8 @@ jobs:
     # The live check did not go away and was not weakened:
     # .github/workflows/security-audit.yml fetches live against `main` every day,
     # fails loudly, and files an issue. The pin cannot rot quietly either — the
-    # script fails on a pin more than 90 days old. See scripts/security-audit.sh
+    # pin moves to the advisory database head daily (advisory-pin-bump.yml), and
+    # the script fails on a pin more than 7 days old. See scripts/security-audit.sh
     # and docs/security-audit.md.
     steps:
       - uses: actions/checkout@v5
