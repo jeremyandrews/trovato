@@ -3624,6 +3624,9 @@ after the pairs.
   with own colours at 390 and 1440 in both modes, one adjusted set, and the
   family demo's front page after saving on Foglio and on `harbour`, light
   and dark, with a labelled tile in each of the twelve standard regions.
+- **Focus not covered.** The action bar wraps to three rows at 390, taller
+  than the 6rem of `scroll-padding-bottom` it had, so the job found a focused
+  scheme radio under it; the padding is now 11rem.
 - **Seen, not changed here.** The top bar and hero bands draw
   `--hero-fill`, a fixed dark fill the compiler keeps in both modes for the
   hero lens, so they stay dark on every palette and on own colours (the

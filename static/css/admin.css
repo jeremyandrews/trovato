@@ -2181,9 +2181,9 @@
         scroll-padding-bottom: var(--space-6);
     }
 
-    /* The customise screen. */
+    /* The customise screen. Its action bar wraps to three rows on a phone. */
     :root:has(.action-bar) {
-        scroll-padding-bottom: 6rem;
+        scroll-padding-bottom: 11rem;
     }
 
     .customise-status:not(:empty) {
