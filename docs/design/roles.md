@@ -96,7 +96,7 @@ rows with `tenant_id IS NULL`.
 
 ## Migration
 
-`20261231003400_incompatible_role_machine_names.sql` adds `machine_name`,
+`20261231003401_incompatible_role_machine_names.sql` adds `machine_name`,
 derives one for every role from its current label (lowercase, every run of
 other characters one underscore, a numeric suffix when two collide, the older
 role keeping the plain name), keeps the current name as the label, and

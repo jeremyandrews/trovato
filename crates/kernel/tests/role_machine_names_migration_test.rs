@@ -21,7 +21,7 @@ use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
 /// The version of the migration under test.
-const MINE: i64 = 20261231003400;
+const MINE: i64 = 20261231003401;
 const SITE: &str = "11111111-0000-7000-8000-0000000000b1";
 const ACCOUNT: &str = "0193a5a0-0001-7000-8000-000000000001";
 

@@ -42,7 +42,7 @@ the page is drawn.
 ## Roles have a machine name and a label; this upgrade needs downtime
 
 **Who this affects:** every install. The migration is named
-`20261231003400_incompatible_role_machine_names`, so a binary from before it
+`20261231003401_incompatible_role_machine_names`, so a binary from before it
 refuses to start on the new schema and the upgrade cannot be rolled over with
 the old and new servers running side by side. Stop the servers, deploy, and
 start them.
