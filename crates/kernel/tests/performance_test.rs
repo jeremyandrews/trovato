@@ -9,8 +9,8 @@
 //! is the same on every machine and every run.
 //!
 //! A page that starts doing more (or less) work fails here until the expected
-//! numbers change in the same commit. `TROVATO_PERF_RECORD=1` rewrites the
-//! file from what the pages do now.
+//! numbers change in the same commit. `TROVATO_BLESS_COUNTS=1` rewrites the
+//! files from what the pages do now.
 //!
 //! Requires Postgres + Redis; runs in CI.
 
@@ -555,7 +555,7 @@ fn one_more_query_on_the_item_page_fails_its_test() {
         let visit = site
             .visit_with("item", Visitor::Anonymous, Caches::Warm, &path, true)
             .await;
-        if std::env::var_os("TROVATO_PERF_RECORD").is_some() {
+        if common::perf::recording() {
             return;
         }
         let expected = expected(&visit.key).expect("item.anonymous.warm is recorded");

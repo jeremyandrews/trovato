@@ -1056,3 +1056,13 @@ log. The job may go red; the workflow does not, and it never runs on a pull
 request. `scripts/ci-flake-hunt-test.sh` tests the script itself with
 stand-ins for the shard script, the Postgres client and Redis.
 
+
+## Regenerating page counts
+
+When a page intentionally changes its work, regenerate its expectations.
+Never edit the counts by hand. Review the changed cases under
+`crates/kernel/tests/fixtures/performance_counts/` and commit them with the code.
+
+```sh
+TROVATO_BLESS_COUNTS=1 cargo test -p trovato-kernel --test performance_test -- --test-threads=1
+```

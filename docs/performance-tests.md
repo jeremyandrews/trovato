@@ -95,7 +95,7 @@ fn tag_cloud() {
 numbers:
 
 ```sh
-TROVATO_PERF_RECORD=1 cargo test -p trovato-kernel --test performance_test -- --test-threads=1
+TROVATO_BLESS_COUNTS=1 cargo test -p trovato-kernel --test performance_test -- --test-threads=1
 ```
 
 Record mode writes what the pages do now into `performance_counts/`. It

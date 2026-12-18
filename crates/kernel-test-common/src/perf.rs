@@ -12,10 +12,10 @@
 //! table per page, visitor and cache state. A change that adds or removes a
 //! query, a cache call or a plugin call fails its page's test until the
 //! expected number is changed in the same commit, so the change shows in
-//! review as a one-line diff. To rewrite the file from what the pages do now:
+//! review as a one-line diff. To rewrite the files from what the pages do now:
 //!
 //! ```sh
-//! TROVATO_PERF_RECORD=1 cargo test -p trovato-kernel --test performance_test -- --test-threads=1
+//! TROVATO_BLESS_COUNTS=1 cargo test -p trovato-kernel --test performance_test -- --test-threads=1
 //! ```
 //!
 //! See `docs/performance-tests.md`.
@@ -816,8 +816,10 @@ pub fn shared_site() -> &'static PerfSite {
     })
 }
 
-fn recording() -> bool {
-    std::env::var_os("TROVATO_PERF_RECORD").is_some()
+/// Whether this run regenerates expected counts.
+pub fn recording() -> bool {
+    std::env::var("TROVATO_BLESS_COUNTS").as_deref() == Ok("1")
+        || std::env::var_os("TROVATO_PERF_RECORD").is_some()
 }
 
 /// Read the expected counts for one page, visitor and cache state.
@@ -877,7 +879,7 @@ pub fn check_answered(visit: &Visit, status: u16) {
     }
     let Some(expected) = expected(&visit.key) else {
         panic!(
-            "no expected counts for {} in {}; record them with TROVATO_PERF_RECORD=1.\nActual: {:#?}",
+            "no expected counts for {} in {}; record them with TROVATO_BLESS_COUNTS=1.\nActual: {:#?}",
             visit.key,
             expectations_path().display(),
             visit.counts
@@ -887,7 +889,7 @@ pub fn check_answered(visit: &Visit, status: u16) {
         panic!(
             "{} does different work than tests/fixtures/performance_counts/ expects:\n{diff}\
              If the change is intended, update the file in the same commit \
-             (TROVATO_PERF_RECORD=1 rewrites it).",
+             (TROVATO_BLESS_COUNTS=1 rewrites it).",
             visit.key
         );
     }
