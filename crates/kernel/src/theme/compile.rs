@@ -1707,6 +1707,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stock_palette_passes_in_both_modes() {
+        let schema = ThemeSchema::default();
+        let palette = schema.palette(&schema.defaults).unwrap();
+        assert_eq!(palette.id, "stock");
+        palette.check().unwrap();
+    }
+
+    #[test]
+    fn stock_styles_use_tokens_for_every_colour() {
+        let css = include_str!("../../../../static/css/theme.css");
+        let comments = regex::Regex::new(r"(?s)/\*.*?\*/").unwrap();
+        let literal = regex::Regex::new(r"(?i)#[0-9a-f]{3,8}\b|(?:rgb|hsl)a?\(|(?:^|[ :(,])(?:white|black|red|green|blue|gray|silver|navy)(?:[ ;,)])").unwrap();
+        let rules = comments.replace_all(css, "");
+        assert_eq!(literal.find(&rules), None);
+    }
+
     /// An owner's own colours replace the chosen palette's tokens in both
     /// modes; the sheet holds the derived numbers and none of the owner's
     /// strings. Unset, the theme's palette compiles as before.
@@ -1718,31 +1735,32 @@ mod tests {
             accent: "#b5451b".into(),
         };
         let derived = crate::theme::derive::derive(&own).unwrap().palette;
-        let schema = rich();
-        let unset = schema.defaults.clone();
-        assert_eq!(
-            SheetPalette::new(&schema, &unset)
-                .map(|p| p.palette)
-                .as_ref(),
-            schema.palette(&unset)
-        );
-        let settings = ThemeSettings {
-            custom_palette: Some(own.clone()),
-            ..unset
-        };
-        let palette = SheetPalette::new(&schema, &settings).unwrap();
-        assert_eq!(palette.palette, derived);
-        let css = compile(&settings, Some(&palette), None);
-        check_sheet(&css, RULE_COUNT);
-        for mode in Mode::ALL {
-            let props = resolve(&css, Some(mode.as_str()), mode);
-            let tokens = derived.tokens(mode);
-            assert_eq!(props["--page"], tokens.page.css(), "{}", mode.as_str());
-            assert_eq!(props["--text"], tokens.text.css(), "{}", mode.as_str());
-            assert_eq!(props["--accent"], tokens.accent.css(), "{}", mode.as_str());
-        }
-        for hex in [&own.page, &own.text, &own.accent] {
-            assert!(!css.contains(hex.as_str()), "{hex} reached the sheet");
+        for schema in [rich(), ThemeSchema::default()] {
+            let unset = schema.defaults.clone();
+            assert_eq!(
+                SheetPalette::new(&schema, &unset)
+                    .map(|p| p.palette)
+                    .as_ref(),
+                schema.palette(&unset)
+            );
+            let settings = ThemeSettings {
+                custom_palette: Some(own.clone()),
+                ..unset
+            };
+            let palette = SheetPalette::new(&schema, &settings).unwrap();
+            assert_eq!(palette.palette, derived);
+            let css = compile(&settings, Some(&palette), None);
+            check_sheet(&css, RULE_COUNT);
+            for mode in Mode::ALL {
+                let props = resolve(&css, Some(mode.as_str()), mode);
+                let tokens = derived.tokens(mode);
+                assert_eq!(props["--page"], tokens.page.css(), "{}", mode.as_str());
+                assert_eq!(props["--text"], tokens.text.css(), "{}", mode.as_str());
+                assert_eq!(props["--accent"], tokens.accent.css(), "{}", mode.as_str());
+            }
+            for hex in [&own.page, &own.text, &own.accent] {
+                assert!(!css.contains(hex.as_str()), "{hex} reached the sheet");
+            }
         }
     }
 
