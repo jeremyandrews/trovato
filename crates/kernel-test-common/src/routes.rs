@@ -12,7 +12,7 @@ pub struct RegisteredRoute {
     pub file: String,
 }
 
-/// Every `.route("path", …)` with a literal path under `crates/kernel/src`,
+/// Every `.route("/path", …)` with a literal path under `crates/kernel/src`,
 /// in file order.
 pub fn registered_routes() -> Vec<RegisteredRoute> {
     let root = super::project_root().join("crates/kernel/src");
@@ -49,6 +49,10 @@ pub fn registered_routes() -> Vec<RegisteredRoute> {
                 break;
             };
             let path = rest[open + 1..open + 1 + close].to_string();
+            // A string that only mentions `.route(`, as a source scanner does.
+            if !path.starts_with('/') {
+                continue;
+            }
             // The call ends at its matching paren.
             let mut depth = 1usize;
             let after_path = open + 1 + close + 1;
