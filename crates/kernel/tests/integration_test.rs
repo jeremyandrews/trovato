@@ -5063,6 +5063,36 @@ fn e2e_admin_plugin_list_shows_plugins() {
 
         let cookies = common::owned_login(app, "plugin_admin_1", true).await.1;
 
+        // A plugin of the test's own: the shared app discovers none on disk
+        // (`./plugins` from `crates/kernel/`), so every row on the page is a
+        // `plugin_status` row, and counting on another test's rows failed
+        // whenever none was there. Disabled, so nothing tries to load it.
+        let name = format!(
+            "test_list_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        common::defer_cleanup({
+            let pool = app.db.clone();
+            let name = name.clone();
+            move || async move {
+                sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                    .bind(&name)
+                    .execute(&pool)
+                    .await
+                    .expect("remove the test's plugin_status row");
+            }
+        });
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO plugin_status (name, status, version, installed_at, updated_at) \
+             VALUES ($1, 0, '1.0.0', $2, $2)",
+        )
+        .bind(&name)
+        .bind(now)
+        .execute(&app.db)
+        .await
+        .unwrap();
+
         let response = app
             .request_with_cookies(
                 Request::get("/admin/plugins").body(Body::empty()).unwrap(),
@@ -5074,14 +5104,11 @@ fn e2e_admin_plugin_list_shows_plugins() {
 
         let body = response_text(response).await;
         assert!(body.contains("Plugins"), "Page should have Plugins heading");
-        // The plugin list page shows discovered plugins. In test environments,
-        // only plugins with a .wasm file on disk are fully loaded. Check for
-        // any plugin in the list rather than a specific one.
         // Each row's name is a `code` element that its row actions are
         // named by (B246), so it carries the row's id.
         assert!(
-            body.contains(r#"<code id="row-"#) && body.contains("</code>"),
-            "Plugin list should show at least one plugin"
+            body.contains(&format!(r#"<code id="row-{name}">{name}</code>"#)),
+            "Plugin list should show the installed plugin {name}"
         );
     });
 }

@@ -35,7 +35,9 @@ the schema is ready; and `not_found_log::clear_resolved_among` applies the
   one fixture now gives each a type and alias of its own (random, not a
   UUIDv7 prefix, which repeats for a minute), removes its rows by id and
   restores the setting pass or fail, and fails the test when the setting
-  cannot be read or put back. Its registration and pathauto locks already
+  cannot be read or put back. `e2e_admin_plugin_list_shows_plugins` counted
+  on another test's `plugin_status` rows (the shared app discovers no plugin
+  on disk); it lists one of its own. Its registration and pathauto locks already
   held across processes.
 - `language_navigation_test`: items, aliases, translations, menu links and
   gathers were removed only when a test passed; each is now removed when the
