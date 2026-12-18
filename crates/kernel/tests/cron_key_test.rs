@@ -21,16 +21,63 @@ const DISABLED: &str = "HTTP cron is disabled on this site: set CRON_KEY";
 const REAL_KEY: &str = "b376-a-real-cron-key";
 
 // The capture in `a_refused_attempt_does_not_log_the_key_it_submitted` is a
-// subscriber scoped to one request. Without a process default that leaves
-// every callsite to be decided per event, another test refusing a key at the
-// same time cached the refusal's callsite as never enabled, and the capture saw
-// nothing (`common::scoped_subscribers_decide_every_event`).
+// subscriber scoped to one request. tracing caches each callsite's interest
+// process wide: while that capture was the only live subscriber, another test
+// refusing a key at the same time on another thread (with no subscriber of its
+// own) cached the refusal's callsite as never enabled, and the capture saw
+// nothing. A process default that answers every callsite "sometimes" leaves
+// each event to the subscriber in scope where it fires, so nothing about
+// another thread can be cached against the capture. It is installed before
+// `main`, before any test thread reaches a callsite: installed later, a thread
+// already registering a callsite could store its "never" after the install.
+// The unit tests' capture (`trovato_kernel::test_log`) is built the same way.
 //
-// SAFETY: runs before `main`; it builds a unit struct and installs it, which
-// takes a lock and stores atomics, and uses no thread, thread local or I/O.
+// SAFETY: runs before `main`; it installs a unit struct as the process
+// default, which takes a lock and stores atomics, and uses no thread, thread
+// local or I/O.
 #[ctor::ctor(unsafe)]
 fn every_event_is_decided_in_its_scope() {
-    common::scoped_subscribers_decide_every_event();
+    tracing::subscriber::set_global_default(EveryCallsiteSometimes)
+        .expect("nothing installs a process default subscriber before main");
+}
+
+/// The process default: enables nothing, and caches no callsite as always or
+/// never.
+struct EveryCallsiteSometimes;
+
+impl tracing::Subscriber for EveryCallsiteSometimes {
+    fn register_callsite(
+        &self,
+        _metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        // Not `OFF`: the global maximum level is the most verbose of every
+        // live subscriber's hint, and this one must never lower it below what
+        // the capture asks for.
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        false
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        // Never called: `enabled` is false for every span.
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, _event: &tracing::Event<'_>) {}
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
 }
 
 /// A `MakeWriter` that keeps everything logged.
