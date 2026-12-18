@@ -215,6 +215,10 @@ fn bulk_promote_needs_publish_content() {
 fn a_new_item_takes_its_types_promote_and_sticky_defaults() {
     run_test(async {
         let app = shared_app().await;
+        // The type is one row every copy of this test sets and puts back: in
+        // two processes on one database, one copy's put-back could land
+        // between the other's save and its add form.
+        common::hold_across_processes(&app.db, PROMOTED).await;
         ensure_type(app, PROMOTED).await;
         let name = common::username("b158promadm");
         let cookies = app
