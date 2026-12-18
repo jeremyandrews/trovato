@@ -66,6 +66,25 @@ fn relationship_gathers_keep_their_indexes() {
         seed::seed(&app.db, &schema, scale()).await;
         let pool = seed::scoped_pool(&url, &schema).await;
 
+        // The content only index keeps the predicate every listing proves
+        // from it; one partial on `status = 1` alone would not cover
+        // `kind = 0`.
+        let content: Option<String> = sqlx::query_scalar(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = $1 \
+             AND indexname = 'idx_item_author_content_published_created'",
+        )
+        .bind(&schema)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert!(
+            content
+                .as_deref()
+                .is_some_and(|def| def.contains("(author_id, created DESC, id DESC)")
+                    && def.contains("(status = 1) AND (kind = 0)")),
+            "idx_item_author_content_published_created: {content:?}"
+        );
+
         for cohort in ["active", "sparse"] {
             let viewers = seed::viewers(&pool, cohort).await;
             assert_eq!(viewers.len(), 50, "{cohort} viewers");
@@ -127,6 +146,38 @@ fn relationship_gathers_keep_their_indexes() {
                         !by_author.is_empty(),
                         "{cohort} {name}: item is not read through an index on \
                          (author_id, created DESC, id DESC): {scans:?}"
+                    );
+                    // The content only index is the one a listing filtering
+                    // `kind = 0` needs: with the older one out of reach, in a
+                    // transaction on this test's own copy of `item` that is
+                    // rolled back, the plan still probes per author, through
+                    // it. A migration that loses it fails here whichever
+                    // index the planner prefers above.
+                    let mut tx = pool.begin().await.unwrap();
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                        "DROP INDEX {schema}.idx_item_author_published_created"
+                    )))
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                    let row =
+                        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {sql}")))
+                            .fetch_one(&mut *tx)
+                            .await
+                            .unwrap();
+                    tx.rollback().await.unwrap();
+                    let alone: serde_json::Value = sqlx::Row::get(&row, 0);
+                    let mut alone_scans = Vec::new();
+                    seed::scans(&alone[0], &mut alone_scans);
+                    assert!(
+                        alone_scans.iter().any(|(_, relation, index)| {
+                            relation.as_deref() == Some("item")
+                                && index.as_deref()
+                                    == Some("idx_item_author_content_published_created")
+                        }),
+                        "{cohort} {name}: without idx_item_author_published_created, item \
+                         is not read through idx_item_author_content_published_created: \
+                         {alone_scans:?}"
                     );
                     &["bench_follow_key"]
                 } else {

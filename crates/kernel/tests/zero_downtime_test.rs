@@ -61,14 +61,16 @@ fn kernel_migration_count() -> i64 {
 /// then failed with "Address already in use". Both lines a server logs when it
 /// starts answering (the schema check of a `MIGRATE_ON_START=false` server
 /// and "Server listening") carry `bound=<address>`. `None` until one is
-/// logged. A port that must stay down is a [`ReservedPort`].
-fn bound_port(log: &str) -> Option<u16> {
-    log.lines().find_map(|line| {
-        let line = strip_ansi(line);
-        let at = line.find("bound=")? + "bound=".len();
-        let addr = line[at..].split_whitespace().next()?;
-        addr.parse::<std::net::SocketAddr>().ok().map(|a| a.port())
-    })
+/// logged; the reader of its output calls this on each line as it arrives and
+/// keeps the first port. A port that must stay down is a [`ReservedPort`].
+fn bound_port(line: &str) -> Option<u16> {
+    if !line.contains("bound=") {
+        return None;
+    }
+    let line = strip_ansi(line);
+    let at = line.find("bound=")? + "bound=".len();
+    let addr = line[at..].split_whitespace().next()?;
+    addr.parse::<std::net::SocketAddr>().ok().map(|a| a.port())
 }
 
 /// `line` without its terminal colour codes (`ESC [ ... m`).
@@ -137,6 +139,8 @@ struct Server {
     child: Child,
     /// Everything the server has logged so far (its stdout).
     log: std::sync::Arc<parking_lot::Mutex<String>>,
+    /// The port it bound, once it has logged it.
+    port: std::sync::Arc<std::sync::OnceLock<u16>>,
     _work: TempDir,
 }
 
@@ -155,10 +159,17 @@ impl Server {
         let log = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
         let stdout = child.stdout.take().unwrap();
         let sink = log.clone();
+        let port = std::sync::Arc::new(std::sync::OnceLock::new());
+        let bound = port.clone();
         tokio::spawn(async move {
             use tokio::io::AsyncBufReadExt;
             let mut lines = tokio::io::BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                if bound.get().is_none()
+                    && let Some(p) = bound_port(&line)
+                {
+                    let _ = bound.set(p);
+                }
                 let mut log = sink.lock();
                 log.push_str(&line);
                 log.push('\n');
@@ -167,6 +178,7 @@ impl Server {
         Self {
             child,
             log,
+            port,
             _work: work,
         }
     }
@@ -177,7 +189,10 @@ impl Server {
     ///
     /// Before the server has logged its port: call it once a probe answered.
     fn base(&self) -> String {
-        let port = bound_port(&self.log.lock()).expect("the server has logged the port it bound");
+        let port = self
+            .port
+            .get()
+            .expect("the server has logged the port it bound");
         format!("http://127.0.0.1:{port}")
     }
 
@@ -205,7 +220,7 @@ impl Server {
 
     async fn get(&self, path: &str, headers: &[(&str, &str)]) -> Option<(u16, String)> {
         // Nothing answers before the server has bound its port.
-        let port = bound_port(&self.log.lock())?;
+        let port = *self.port.get()?;
         let mut request = http().get(format!("http://127.0.0.1:{port}{path}"));
         for (k, v) in headers {
             request = request.header(*k, *v);

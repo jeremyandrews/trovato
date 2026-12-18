@@ -625,20 +625,25 @@ async fn add_raw_menu_link(app: &TestApp, path: &str, title: &str) {
 
 /// A gather this test owns, aliased in both languages, removed when the test
 /// ends. Returns the alias it is read at.
+///
+/// The cleanup is registered before anything is created, so a setup step that
+/// fails part way (the Italian alias after the English one) still removes what
+/// came before it.
 async fn owned_gather(app: &TestApp, query_id: &str, slug: &str) -> String {
-    register_gather_query(app, query_id).await;
-    let alias = alias_gather(app, query_id, slug).await;
-    let query_id = query_id.to_string();
-    common::defer_cleanup(move || async move {
-        let app = shared_app().await;
-        sqlx::query("DELETE FROM url_alias WHERE source = $1")
-            .bind(format!("/gather/{query_id}"))
-            .execute(&app.db)
-            .await
-            .ok();
-        app.state.gather().delete_query(&query_id).await.ok();
+    common::defer_cleanup({
+        let query_id = query_id.to_string();
+        move || async move {
+            let app = shared_app().await;
+            sqlx::query("DELETE FROM url_alias WHERE source = $1")
+                .bind(format!("/gather/{query_id}"))
+                .execute(&app.db)
+                .await
+                .ok();
+            app.state.gather().delete_query(&query_id).await.ok();
+        }
     });
-    alias
+    register_gather_query(app, query_id).await;
+    alias_gather(app, query_id, slug).await
 }
 
 /// A link to a gather page is a link to a page that exists in every language,
