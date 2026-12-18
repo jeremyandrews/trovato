@@ -394,8 +394,8 @@ of a table another copy is seeding in one long transaction.
 counted one, or hold back the xmin horizon that `VACUUM ANALYZE` needs.
 
 **Fix.** A `SiteLock` around the counted section, named for what the
-writers change. BG106b did this for 5 of the 6 rows in this class (3 first
-found and 3 more); `group_test` is still open. BG106c added `field_constraints_test`, which
+writers change. BG106b did this for all 6 rows in this class (3 first
+found and 3 more), `group_test` last. BG106c added `field_constraints_test`, which
 the gate still failed on BG106b's last head (run
 [50226782812](https://github.com/jeremyandrews/trovato/actions/runs/50226782812)):
 its stale-cache test now reads through an item service of its own, whose
