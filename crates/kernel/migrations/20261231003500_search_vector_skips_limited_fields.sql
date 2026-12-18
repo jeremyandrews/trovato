@@ -4,7 +4,7 @@
 -- field holds would find the item for a viewer who may not see that field.
 -- A field whose `settings.access.view` is true is left out of it; the screen
 -- that sets the limit recomputes the type's vectors. The rest of the function
--- is 20261231001901_item_search_vector_has_page.sql, which this replaces.
+-- is 20261231003300_item_kinds.sql, which this replaces.
 CREATE OR REPLACE FUNCTION item_search_vector(
     p_id UUID,
     p_type TEXT,
@@ -19,8 +19,16 @@ DECLARE
     switches JSONB;
     item_comment_mode TEXT;
     type_settings JSONB;
+    kind_searchable BOOLEAN;
 BEGIN
-    SELECT settings INTO type_settings FROM item_type WHERE type = p_type;
+    SELECT it.settings, k.searchable INTO type_settings, kind_searchable
+    FROM item_type it
+    LEFT JOIN item_kind k ON k.name = it.kind
+    WHERE it.type = p_type;
+    -- Only the kinds marked searchable are searched (item kinds, BG11 part 5a).
+    IF kind_searchable IS NOT NULL AND NOT kind_searchable THEN
+        RETURN ''::tsvector;
+    END IF;
     IF type_settings->>'has_page' = 'false' THEN
         RETURN ''::tsvector;
     END IF;
@@ -170,4 +178,3 @@ BEGIN
     RETURN vector;
 END;
 $$ LANGUAGE plpgsql STABLE;
-
