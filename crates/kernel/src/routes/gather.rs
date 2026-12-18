@@ -129,6 +129,10 @@ struct GatherPage {
     /// page past the scan cap is reached through its `page_at`.
     #[serde(skip_serializing_if = "Option::is_none")]
     next: Option<NextPage>,
+    /// The page before this one, for a page read by cursor (a tag page,
+    /// BG11 part 7), which has no page number to step back from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous: Option<NextPage>,
 }
 
 /// Where a client reads on from (B399): `?page=` and, when set, `?page_at=`.
@@ -140,7 +144,18 @@ struct NextPage {
 }
 
 fn result_page(result: crate::gather::types::GatherResult) -> GatherPage {
-    let next = if result.has_next {
+    // A page read by cursor: its links are where it reads on from, and its
+    // `total` only the rows shown.
+    let cursor_link = |token: &Option<String>| {
+        token.clone().map(|t| NextPage {
+            page: 1,
+            page_at: Some(t),
+        })
+    };
+    let previous = result.cursor.as_ref().and_then(|c| cursor_link(&c.prev));
+    let next = if let Some(cursor) = &result.cursor {
+        cursor_link(&cursor.next)
+    } else if result.has_next {
         match &result.retry_at {
             Some(token) => Some(NextPage {
                 page: result.page,
@@ -160,6 +175,7 @@ fn result_page(result: crate::gather::types::GatherResult) -> GatherPage {
         total_is_lower_bound: result.total_is_lower_bound,
         access_capped: result.access_capped,
         next,
+        previous,
         page: Page {
             data: result.items,
             total: result.total,
@@ -361,6 +377,26 @@ fn pager_context(
     result: &crate::gather::GatherResult,
     zero_based: bool,
 ) -> serde_json::Value {
+    // A page read by cursor (a tag page, BG11 part 7): "previous" and "next"
+    // from where it is, no numbers and no total.
+    if let Some(cursor) = &result.cursor {
+        let first = page_href(prefix, 1, zero_based);
+        let link = |token: &Option<String>| token.as_deref().map(|t| with_page_at(&first, t));
+        return serde_json::json!({
+            "current_page": 1,
+            "total_pages": 1,
+            "total_is_lower_bound": true,
+            "by_cursor": true,
+            "page_url_prefix": prefix,
+            "pages": [],
+            "links": [],
+            "zero_based": zero_based,
+            "first_url": first,
+            "last_url": null,
+            "prev_url": link(&cursor.prev),
+            "next_url": link(&cursor.next),
+        });
+    }
     let current = result.page;
     let total = result.total_pages;
     // A count stopped at the access scan cap is a lower bound: the pager
@@ -407,6 +443,16 @@ fn pager_context(
         "prev_url": (current > 1).then(|| result_page_href(prefix, result, current - 1, zero_based)),
         "next_url": next_page_href(prefix, result, zero_based),
     })
+}
+
+/// Whether `result` has pages to link: more than one numbered page, or a
+/// page read by cursor with a page before or after it.
+fn shows_pager(result: &crate::gather::GatherResult) -> bool {
+    result.total_pages > 1
+        || result
+            .cursor
+            .as_ref()
+            .is_some_and(|c| c.prev.is_some() || c.next.is_some())
 }
 
 fn default_page() -> u32 {
@@ -1207,7 +1253,7 @@ pub fn spread_links(
     sort: Option<crate::display::spread_render::ChosenSort>,
 ) -> crate::display::spread_render::Links {
     let prefix = build_page_url_prefix(link_base, filter_values);
-    let pager = if result.total_pages > 1 {
+    let pager = if shows_pager(result) {
         pager_context(&prefix, result, query.display.pager.zero_based)
     } else {
         serde_json::Value::Null
@@ -1333,7 +1379,7 @@ fn render_gather_with_theme(
     context.insert("filter_values", filter_values);
 
     // Pager info
-    if query.display.pager.enabled && result.total_pages > 1 {
+    if query.display.pager.enabled && shows_pager(result) {
         context.insert(
             "pager",
             &pager_context(

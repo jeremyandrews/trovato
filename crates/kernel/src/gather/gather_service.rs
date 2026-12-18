@@ -1963,6 +1963,13 @@ impl GatherService {
         // lead to another site's tag or item.
         let join_filter = crate::tenant_scope::current()
             .filter(|scope| !(builder_def.network_wide && scope.network_host));
+        // A tag page reads `item_tag_index` by cursor (BG11 part 7): no
+        // count, no page number.
+        let tag_page = if record_ctx.is_none() && !plain_rows {
+            super::tag_cursor::plan(&builder_def, stage_ids)
+        } else {
+            None
+        };
         let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
         if let Some(scope) = tenant_filter {
             builder = builder.with_tenant(scope.tenant);
@@ -2017,7 +2024,7 @@ impl GatherService {
         // an exact SQL predicate, so its SQL count is already that; so is an
         // unwired harness's, which enforces nothing, and so is a plugin's own
         // table's, which has no viewer semantics.
-        let sql_total = if !access_checked {
+        let sql_total = if !access_checked && tag_page.is_none() {
             let count_sql = builder.build_count();
             let total: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
                 .fetch_one(&mut *tx)
@@ -2030,6 +2037,7 @@ impl GatherService {
 
         // Item-access + over-fetch/backfill (Story 3.4, §4 / D-26) then
         // field-level filtering across the page.
+        let mut cursor_links = None;
         let (mut rows, access_capped, visible_total, access_paging) = if plain_rows {
             // A plugin's own table: no access pass, no field tier. The allowlist
             // that let the plugin name it is the whole grant.
@@ -2047,6 +2055,23 @@ impl GatherService {
             let (rows, capped) = self
                 .fetch_record_page(&builder, &viewer, page, per_page, &mut tx, rc)
                 .await?;
+            (rows, capped, None, None)
+        } else if let Some(tag) = tag_page {
+            // Boxed for the same reason as the access pass below.
+            let (rows, capped, links) = Box::pin(self.fetch_tag_cursor(
+                &builder,
+                &viewer,
+                tag,
+                per_page,
+                &mut tx,
+                is_star,
+                &field_map,
+                &whole_fields_keys,
+                &output_keys,
+                context.page_at.as_deref(),
+            ))
+            .await?;
+            cursor_links = Some(links);
             (rows, capped, None, None)
         } else {
             // Boxed: the access pass holds the planner, its windows and the
@@ -2099,6 +2124,11 @@ impl GatherService {
             }
         }
 
+        if let Some(links) = cursor_links {
+            return Ok(
+                GatherResult::by_cursor(rows, per_page, links).with_access_capped(access_capped)
+            );
+        }
         let total = visible_total.or(sql_total).unwrap_or(0);
         let mut result =
             GatherResult::new(rows, total, page, per_page).with_access_capped(access_capped);
@@ -2663,6 +2693,180 @@ impl GatherService {
             Some(visible_total),
             Some(access_paging),
         ))
+    }
+
+    /// A tag page by cursor (BG11 part 7, [`super::tag_cursor`]): the rows
+    /// of the page the `page_at` cursor names (the first page without one),
+    /// read from `item_tag_index` in batches of the page and one more, each
+    /// entry joined to the gather's own query for its item and checked by
+    /// `check_access`, until the page and one more visible row are found,
+    /// the index ends, or the access pass's scan cap is reached. Returns the
+    /// rows in display order (newest first), whether the scan cap stopped the
+    /// page short, and the "previous" and "next" links. No total is counted.
+    ///
+    /// A page the scan cap stopped short links "next" from the last entry it
+    /// read, which may be one the viewer cannot see: the link then names
+    /// that entry's date and id, never its content.
+    #[allow(clippy::too_many_arguments)] // Threaded query state, as `fetch_access_filtered`'s.
+    async fn fetch_tag_cursor(
+        &self,
+        builder: &GatherQueryBuilder,
+        viewer: &UserContext,
+        tag: Uuid,
+        per_page: u32,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        is_star: bool,
+        field_map: &[(String, String)],
+        whole_fields_keys: &[String],
+        output_keys: &[String],
+        page_at: Option<&str>,
+    ) -> Result<(Vec<serde_json::Value>, bool, super::types::CursorLinks)> {
+        use super::tag_cursor::{Cursor, Direction};
+        use crate::aggregate::tag_index::{KEYSET_BEFORE_SQL, KEYSET_SQL};
+
+        let given = page_at.and_then(Cursor::from_token);
+        let cursor = given.unwrap_or_else(Cursor::first);
+        let page_size = per_page.max(1) as usize;
+        let want = page_size + 1;
+        let max_scan = (self.access.max_scan as usize).max(want);
+        // The request's site: the index rows carry the item's site.
+        let tenant = crate::tenant_scope::write_tenant();
+        let (keyset, order) = match cursor.direction {
+            Direction::After => (KEYSET_SQL, "DESC"),
+            Direction::Before => (KEYSET_BEFORE_SQL, "ASC"),
+        };
+        let row_sql = builder.build_for_keyed_item();
+        let sql = format!(
+            "SELECT k.created, k.item_id, row_to_json(t) FROM ({keyset}) k \
+             LEFT JOIN LATERAL ({row_sql}) t ON true \
+             ORDER BY k.created {order}, k.item_id {order}"
+        );
+        let items = self.item_access.get();
+        let group_aware = match items {
+            Some(items) => items.groups_may_apply(viewer).await,
+            None => false,
+        };
+
+        // Visible rows in read order, with their index position.
+        let mut kept: Vec<(i64, Uuid, serde_json::Value)> = Vec::with_capacity(want);
+        let mut boundary = (cursor.created, cursor.item);
+        let mut scanned = 0usize;
+        let mut ended = false;
+        'scan: loop {
+            let limit = want.min(max_scan - scanned);
+            let batch: Vec<(i64, Uuid, Option<serde_json::Value>)> =
+                sqlx::query_as(AssertSqlSafe(sql.clone()))
+                    .bind(tenant)
+                    .bind(tag)
+                    .bind(boundary.0)
+                    .bind(boundary.1)
+                    .bind(limit as i64)
+                    .fetch_all(&mut **tx)
+                    .await
+                    .context("failed to read a tag page")?;
+            let got = batch.len();
+            // Rebuilt before the internal columns are stripped: the declared
+            // access fields ride in one of them.
+            let batch_items: Vec<Option<crate::models::Item>> = batch
+                .iter()
+                .map(|(_, _, row)| row.as_ref().and_then(access::access_item_from_row))
+                .collect();
+            let groups = match items {
+                Some(items) if group_aware => {
+                    Some(items.group_prefetch(tx, &batch_items, "view", viewer).await)
+                }
+                _ => None,
+            };
+            for ((created, id, row), item) in batch.into_iter().zip(&batch_items) {
+                scanned += 1;
+                boundary = (created, id);
+                // A row we cannot reconstruct cannot be access-checked: deny.
+                let allowed = match (items, item, &groups) {
+                    (Some(items), Some(item), Some(groups)) => items
+                        .check_access_prefetched(item, "view", viewer, groups)
+                        .await
+                        .unwrap_or(false),
+                    (Some(items), Some(item), None) => items
+                        .check_access(item, "view", viewer)
+                        .await
+                        .unwrap_or(false),
+                    (None, Some(_), _) => true,
+                    (_, None, _) => false,
+                };
+                if let (true, Some(mut row)) = (allowed, row) {
+                    strip_copy_column(std::slice::from_mut(&mut row));
+                    kept.push((created, id, row));
+                    if kept.len() >= want {
+                        break 'scan;
+                    }
+                }
+            }
+            if got < limit {
+                ended = true;
+                break;
+            }
+            if scanned >= max_scan {
+                break;
+            }
+        }
+
+        let more = kept.len() >= want;
+        let capped = !more && !ended;
+        kept.truncate(page_size);
+        let at = |direction: Direction, (created, item): (i64, Uuid)| {
+            Some(
+                Cursor {
+                    direction,
+                    created,
+                    item,
+                }
+                .to_token(),
+            )
+        };
+        let position = |row: Option<&(i64, Uuid, serde_json::Value)>| {
+            row.map_or((cursor.created, cursor.item), |(c, i, _)| (*c, *i))
+        };
+        let further = |last: Option<&(i64, Uuid, serde_json::Value)>, direction| {
+            if more {
+                at(direction, position(last))
+            } else if capped {
+                at(direction, boundary)
+            } else {
+                None
+            }
+        };
+        let links = match cursor.direction {
+            Direction::After => super::types::CursorLinks {
+                prev: given.and_then(|_| at(Direction::Before, position(kept.first()))),
+                next: further(kept.last(), Direction::After),
+            },
+            Direction::Before => {
+                // Read oldest first: the page shows them newest first.
+                kept.reverse();
+                super::types::CursorLinks {
+                    prev: further(kept.first(), Direction::Before),
+                    next: at(Direction::After, position(kept.last())),
+                }
+            }
+        };
+
+        let visible_ids: Vec<Uuid> = kept.iter().map(|(_, id, _)| *id).collect();
+        let mut visible: Vec<serde_json::Value> = kept.into_iter().map(|(_, _, row)| row).collect();
+        if let Some(items) = items {
+            self.apply_field_filtering(
+                tx,
+                items,
+                viewer,
+                &mut visible,
+                &visible_ids,
+                is_star,
+                field_map,
+                whole_fields_keys,
+                output_keys,
+            )
+            .await;
+        }
+        Ok((visible, capped, links))
     }
 
     /// Where an anchor's guard row stands among the candidates now, and

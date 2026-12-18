@@ -722,12 +722,17 @@ fn listen_to_statements() {
     });
 }
 
-/// The `href` of the pager link with `rel`, unescaped.
+/// The `href` of the pager link with `rel`, unescaped as Tera escapes it.
 fn link(html: &str, rel: &str) -> Option<String> {
     let at = html.find(&format!("rel=\"{rel}\""))?;
     let start = html[..at].rfind("href=\"")? + "href=\"".len();
     let end = start + html[start..].find('"')?;
-    Some(html[start..end].replace("&amp;", "&"))
+    Some(
+        html[start..end]
+            .replace("&#x2F;", "/")
+            .replace("&#x3D;", "=")
+            .replace("&amp;", "&"),
+    )
 }
 
 /// A tag page pages by cursor over `item_tag_index`, newest first: "next"
@@ -1001,5 +1006,80 @@ fn the_keyset_read_visits_one_page_at_a_deep_cursor() {
             visited <= page as f64,
             "at most one page of index entries visited, saw {visited}: {root:#}"
         );
+    });
+}
+
+// =============================================================================
+// The category admin screen
+// =============================================================================
+
+/// GET `path` with `cookies`, returning the status and the page.
+async fn get_as(app: &TestApp, path: &str, cookies: &str) -> (StatusCode, String) {
+    let response = app
+        .request_with_cookies(Request::get(path).body(Body::empty()).unwrap(), cookies)
+        .await;
+    let status = response.status();
+    (status, body_of(response).await)
+}
+
+/// A holder of `administer categories` sees each tag's published items and
+/// may order the tags by them, most used first; a holder of a term
+/// permission alone sees no count.
+#[test]
+fn the_category_admin_shows_and_orders_by_use_to_administrators_only() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_plugin_enabled("trovato_categories").await;
+        let category = vocabulary(app).await;
+        let types = post_type(app, &category).await;
+        let s = suffix();
+        // Weight order puts the least used first.
+        let mut tags = Vec::new();
+        for (weight, uses) in [(0, 1), (1, 3), (2, 2)] {
+            let id = Tag::create(
+                &app.db,
+                CreateTag {
+                    category_id: category.clone(),
+                    label: format!("Used{uses}x{s}"),
+                    description: None,
+                    slug: Some(format!("used-{uses}-{s}")),
+                    weight: Some(weight),
+                    parent_ids: None,
+                },
+            )
+            .await
+            .expect("create the tag")
+            .id;
+            for _ in 0..uses {
+                post(app, &types, &[id]).await;
+            }
+            tags.push(id);
+        }
+        let place = |html: &str, uses: u32| {
+            html.find(&format!("Used{uses}x{s}"))
+                .unwrap_or_else(|| panic!("tag used {uses} times listed: {html}"))
+        };
+        let path = format!("/admin/structure/categories/{category}/tags");
+
+        let (_, admin) = common::owned_login(app, "bg11p7adm", true).await;
+        let (status, html) = get_as(app, &path, &admin).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains("Published items"), "{html}");
+        assert!(place(&html, 1) < place(&html, 3), "weight order by default");
+        let (status, html) = get_as(app, &format!("{path}?order=uses"), &admin).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(
+            place(&html, 3) < place(&html, 2) && place(&html, 2) < place(&html, 1),
+            "most used first: {html}"
+        );
+
+        let (_, editor) = common::user_holding(app, "bg11p7ed", &["create category terms"]).await;
+        let (status, html) = get_as(app, &format!("{path}?order=uses"), &editor).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(
+            !html.contains("Published items"),
+            "no count for a term editor: {html}"
+        );
+        assert!(place(&html, 1) < place(&html, 3), "and no order by use");
     });
 }

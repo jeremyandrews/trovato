@@ -931,8 +931,14 @@ async fn delete_tag(
 // ---- Shared with the owner routes ------------------------------------------
 
 /// The term list of `category`, filtered by the listing query in `params`.
-/// Terms keep their weight order, so the list has no sort. A row's Delete is
-/// a link to the confirmation page at the term's delete address.
+/// Terms keep their weight order. A row's Delete is a link to the
+/// confirmation page at the term's delete address.
+///
+/// A holder of `administer categories` (or the bypass) also sees each tag's
+/// use, the published Live content items holding it (the `tagged` count of
+/// the aggregate store, BG11 part 7), and may order the list by it
+/// (`?order=uses`, most used first). Nobody else sees it: the count is of
+/// rows some readers cannot see.
 pub(crate) async fn term_list(
     state: &AppState,
     session: &Session,
@@ -952,6 +958,34 @@ pub(crate) async fn term_list(
             return render_server_error("Failed to load tags.");
         }
     };
+    let shows_uses = state
+        .permissions()
+        .user_has_permission(user, ADMINISTER)
+        .await
+        .unwrap_or(false);
+    let mut tags = tags;
+    let uses: HashMap<String, i64> = if shows_uses {
+        let keys: Vec<String> = tags.iter().map(|t| t.id.to_string()).collect();
+        crate::aggregate::values(
+            state.db(),
+            crate::aggregate::TAGGED,
+            crate::aggregate::PUBLISHED,
+            &keys,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to read the tags' uses");
+            HashMap::new()
+        })
+    } else {
+        HashMap::new()
+    };
+    let by_uses = shows_uses && params.get("order").map(String::as_str) == Some("uses");
+    if by_uses {
+        let used = |t: &Tag| uses.get(&t.id.to_string()).copied().unwrap_or(0);
+        // Stable: equal uses keep their weight order.
+        tags.sort_by_key(|t| std::cmp::Reverse(used(t)));
+    }
     let total = i64::try_from(tags.len()).unwrap_or(i64::MAX);
     let tags = page_of(&tags, &query);
 
@@ -976,6 +1010,9 @@ pub(crate) async fn term_list(
     context.insert("list", &list);
     context.insert("category", category);
     context.insert("tags", &tags);
+    context.insert("show_uses", &shows_uses);
+    context.insert("uses", &uses);
+    context.insert("by_uses", &by_uses);
     context.insert("urls", urls);
     context.insert("path", &urls.list);
 
