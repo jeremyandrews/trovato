@@ -1,7 +1,7 @@
 name = "trovato_message_twilio"
 description = "Sends the site's text messages through Twilio's Messages API (the message.send slot)"
-version = "0.107.0"
-api_version = "0.107"
+version = "0.108.0"
+api_version = "0.108"
 default_enabled = false
 dependencies = []
 

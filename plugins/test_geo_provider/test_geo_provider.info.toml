@@ -1,7 +1,7 @@
 name = "test_geo_provider"
 description = "Fixture: a scripted geo.geocode provider for the slot contract tests"
-version = "0.107.0"
-api_version = "0.107"
+version = "0.108.0"
+api_version = "0.108"
 default_enabled = false
 dependencies = []
 
