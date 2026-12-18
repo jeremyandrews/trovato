@@ -106,9 +106,29 @@ to Configuration; any other name puts the link in Extend. Its
 search matches beside its label; its keywords are other words a viewer might
 search for it by, matched the same way a kernel entry's synonyms are.
 
-Filtering is the one function every surface calls: the viewer passes the
-entry's gate, and its plugin is enabled. The sidebar and search are display
-only; every route still checks its own permission.
+Filtering is the one function every surface calls: the page exists on this
+host, the viewer passes the entry's gate, and its plugin is enabled. The
+sidebar and search are display only; every route still checks its own
+permission.
+
+Each kernel entry also says where it exists (`at`, an `admin_nav::At`):
+`Anywhere`; `Network`, the network host in `host` mode only (the Network
+group); `Site`, a Site's own host only (the Site's plugin page); or `Install`,
+a single site and the network host but never a Site's host (BG102). A page
+is `Install` when what it shows or changes belongs to the whole install
+rather than to one Site: a setting stored once for the install, a log or
+report not filtered to the Site, a cache or queue every Site shares, or a
+service every Site uses. These are Plugins, the five AI pages, Themes, Site
+settings, Files and uploads, Performance, Languages, Search settings,
+Stages (both), Webhooks, Account recovery, Password policy, Access rules,
+Record types, URL alias patterns, and the Recent log messages, Tool
+invocations, Audit log, Status report, Cron, Timers and Mail log reports.
+`docs/admin/inventory.md` marks each of their routes. One shared check on
+the admin routers (`admin_nav::only_where_it_exists`) answers the not found
+page for any address whose page does not exist on this host, before the
+handler runs, so a page no list names on a host never serves there either;
+the stage switcher's own endpoints under `/admin/stage` serve on every
+host.
 
 ## 3. Page anatomy
 

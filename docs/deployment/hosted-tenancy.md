@@ -542,6 +542,15 @@ plugins offered to sites, and the same pages in admin search. They need
 and on a single site every address answers the not found page and no list
 names them. `trovato site create` does the same from the command line.
 
+A Site's admin shows only the Site's own pages: its content, files, media,
+comments, categories, redirects, content types, gathers, menus, tiles, text
+formats, users and roles, plugins and mail. The install's pages (plugins,
+AI, themes, settings, performance, languages, search settings, stages,
+webhooks, account recovery, password policy, access rules, and the log,
+status, cron, timer, tool, audit and mail reports) live on the main site:
+on a Site's own host no list names them and their addresses answer the not
+found page, even to an administrator signed in there.
+
 ## Roles and membership
 
 An account is the network's and signs in on every site, but what it may do
