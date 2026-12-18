@@ -49,9 +49,15 @@ pub(crate) fn has_tag_fields(definitions: &[FieldDefinition]) -> bool {
     definitions.iter().any(holds_tags)
 }
 
-/// Whether the field `definition` holds tags.
+/// Whether the field `definition` holds tags: a `CategoryReference`, or a
+/// `RecordReference` to the `category_term` record type (the blog's
+/// `field_tags`), both stored as a list of tag ids.
 fn holds_tags(definition: &FieldDefinition) -> bool {
-    matches!(definition.field_type, FieldType::CategoryReference(_))
+    match &definition.field_type {
+        FieldType::CategoryReference(_) => true,
+        FieldType::RecordReference(target) => target == crate::content::CATEGORY_TERM_RECORD_TYPE,
+        _ => false,
+    }
 }
 
 /// The tag ids `fields` hold in the fields `definitions` say hold tags, each
@@ -254,6 +260,10 @@ mod tests {
         vec![
             FieldDefinition::new("field_tags", FieldType::CategoryReference("tags".into())),
             FieldDefinition::new("field_ref", FieldType::RecordReference("page".into())),
+            FieldDefinition::new(
+                "field_terms",
+                FieldType::RecordReference("category_term".into()),
+            ),
         ]
     }
 
@@ -269,8 +279,13 @@ mod tests {
         );
         assert!(tags(json!("not a tag")).is_empty());
         assert!(tags_in(&json!({ "field_ref": a.to_string() }), &definitions()).is_empty());
+        assert_eq!(
+            tags_in(&json!({ "field_terms": [b.to_string()] }), &definitions()),
+            BTreeSet::from([b]),
+            "a reference to the category_term record type holds tags"
+        );
         assert!(has_tag_fields(&definitions()));
-        assert!(!has_tag_fields(&definitions()[1..]));
+        assert!(!has_tag_fields(&definitions()[1..2]));
     }
 
     #[test]
