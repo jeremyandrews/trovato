@@ -623,12 +623,15 @@ Every site inherits the network's item types and text formats. A site may
 also own types and formats of its own, which only that site sees and uses:
 
 - The `owner` role holds `administer site item types`, `administer site
-  gathers` and `administer site text formats`. With them the owner uses
-  `/admin/structure/types`, `/admin/gather` and `/admin/config/formats` on
+  gathers`, `administer site text formats` and `administer site group
+  types`. With them the owner uses
+  `/admin/structure/types`, `/admin/gather`, `/admin/config/formats` and,
+  where the `trovato_groups` plugin runs, `/admin/structure/group-types` on
   the site's host to add and edit the site's own definitions. A network
-  type, gather or format shows as not found there and is never edited from a
-  site: it is changed on the main site with `administer site` (formats:
-  `administer text formats`).
+  type, gather, format or group type shows as not found there and is never
+  edited from a site: it is changed on the main site with `administer site`
+  (formats: `administer text formats`, group types: `administer group
+  types`). A group type the site adds gets the site's own item type.
 - Two sites may each own a type of one machine name with different fields.
   A site's type never takes a name the network already uses, and the network
   cannot later create one a site already owns (the install refuses it with a
@@ -640,7 +643,7 @@ also own types and formats of its own, which only that site sees and uses:
   --permission "use <format>"`.
 - Deleting a site deletes its own types, formats and gathers with it. A type
   with items cannot be deleted while they exist, on a site as on a single site.
-- Existing sites' owners get the three permissions when the release migrates.
+- Existing sites' owners get these permissions when the release migrates.
   A single site install is unchanged.
 
 Not yet per site: two sites owning a gather with one machine name, the display

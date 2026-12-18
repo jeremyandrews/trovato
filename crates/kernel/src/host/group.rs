@@ -627,29 +627,47 @@ pub fn register_group_functions(linker: &mut Linker<PluginState>) -> Result<()> 
     register_group_info(linker)
 }
 
-/// The site permission that reads and saves group types.
-pub const ADMINISTER_GROUP_TYPES: &str = "administer group types";
+/// The network permission that reads and saves the network's group types,
+/// on the network host and on a single site.
+pub const ADMINISTER_GROUP_TYPES: &str = crate::models::role::ADMINISTER_GROUP_TYPES;
 
-/// `group-types`: every group type's config, a JSON array, for a user who
-/// holds `administer group types`.
+/// The permission that reads and saves group types in the current scope:
+/// on a site's own host `administer site group types`, which opens that
+/// site's own types only (BG65); anywhere else [`ADMINISTER_GROUP_TYPES`].
+fn may_administer_types(user: &UserContext) -> bool {
+    crate::models::role::holds_here(user, ADMINISTER_GROUP_TYPES)
+}
+
+/// `group-types`: the group types the user administers here, a JSON array,
+/// for a user holding `administer group types` (on a site's own host
+/// `administer site group types`). On a site's own host only the site's own
+/// types: a network type is not the site's to edit, and the service checks a
+/// saved type against the ones it nests with whether or not they are listed.
+/// Anywhere else every type the scope sees, as before.
 pub async fn list_types(services: &RequestServices, user: &UserContext) -> Result<String, i32> {
-    if !user.can(ADMINISTER_GROUP_TYPES) {
+    if !may_administer_types(user) {
         return Err(host_errors::ERR_GROUP_DENIED);
     }
     let groups = service(services)?;
-    let mut types = groups.list_types().await.map_err(|e| code_of(&e))?;
+    let mut types = if crate::group::rules::scope_site().is_some() {
+        groups.list_own_types().await
+    } else {
+        groups.list_types().await
+    }
+    .map_err(|e| code_of(&e))?;
     types.sort_by(|a, b| a.machine_name.cmp(&b.machine_name));
     serde_json::to_string(&types).map_err(|_| host_errors::ERR_SERIALIZE_FAILED)
 }
 
-/// `save-group-type`: save one group type's config, for a user who holds
-/// `administer group types`. The group service validates it.
+/// `save-group-type`: save one group type's config, for a user who may
+/// administer group types here. The group service
+/// validates it, and on a site's own host stores it as the site's own.
 pub async fn save_type(
     services: &RequestServices,
     user: &UserContext,
     type_json: &str,
 ) -> Result<(), i32> {
-    if !user.can(ADMINISTER_GROUP_TYPES) {
+    if !may_administer_types(user) {
         return Err(host_errors::ERR_GROUP_DENIED);
     }
     let groups = service(services)?;
