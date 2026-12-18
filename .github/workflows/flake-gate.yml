@@ -33,6 +33,8 @@ permissions:
   contents: read
   # The CI run's artifact, and its jobs' conclusions.
   actions: read
+  # The CI mirror's images, packages of this repository (B620).
+  packages: read
 
 concurrency:
   group: flake-gate-${{ github.event.pull_request.number || github.ref }}
@@ -57,7 +59,10 @@ jobs:
     timeout-minutes: 360
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -70,7 +75,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
