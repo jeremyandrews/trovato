@@ -60,8 +60,8 @@ in the classes below that this pull request does not fix, and
 - `cache_metrics_test`, new here: counts disturbed, a warm item load
   counted no cache hit because the other copy's writes moved the item cache.
 - `bulk_action_test`, new here: the content listing came back without its
-  bulk form for `items_the_user_may_not_edit_are_counted_failed`; not yet
-  diagnosed.
+  bulk form for `items_the_user_may_not_edit_are_counted_failed`; BG106b
+  diagnosed it as whole-network page size (see its row).
 
 ## Every target
 
@@ -102,7 +102,7 @@ in the classes below that this pull request does not fix, and
 | `comment_trust_ladder_test` | `a_new_account_waits_for_review`, `a_zero_threshold_disables_the_ladder`, `the_ladder_does_not_hold_comments_on_an_open_site` | process-local lock: `comment_default_status`, `comment_trust_threshold` under `SETTINGS` | fixed: 40 of 40 processes pass |
 | `config_admin_coverage_test` | `ai_crawler_and_robots_txt_custom_keys_round_trip_through_the_site_form` | unguarded network-wide state: the site form posts back the registration mode | fixed: `common::USER_REGISTRATION` beside its robots lock (two at once: 2 of 2 processes pass in the full local pass) |
 | `config_storage_test` | `config_export_carries_tag_slug`, `config_round_trip_keeps_link_list_telephone_settings_and_allowed_values` | fixed names: names cut to the first 8 hex digits of a UUIDv7, which are its timestamp | fixed: names from the UUIDv7's random tail (`[24..]`), the tag slug from the whole UUID (two at once: 2 of 2 processes pass in the full local pass) |
-| `contact_form_test` | `the_form_tells_a_public_visitor_only_when_the_site_cannot_send_mail` | unguarded network-wide state: the contact plugin's `plugin_status` row switched off by `zz_leaves_the_plugin_disabled` while the other copy builds its app | fixed: `site_mail` and the grants under `SiteLock("site_mail")` and `SiteLock("contact_form_grants")`; the plugin's status row under `SiteLock("plugin:trovato_contact")`, held alone by each app build and by `zz_leaves_the_plugin_disabled` (two at once, 20 runs: 40 of 40 processes pass) |
+| `contact_form_test` | `the_form_tells_a_public_visitor_only_when_the_site_cannot_send_mail` | unguarded network-wide state: the contact plugin's `plugin_status` row switched off by `zz_leaves_the_plugin_disabled` while the other copy builds its app | fixed: `site_mail` and the grants under `SiteLock("site_mail")` and `SiteLock("contact_form_grants")`; the plugin's status row under `SiteLock("plugin:trovato_contact")`, held alone by each app build and by `zz_leaves_the_plugin_disabled`; each send empties the plugin's `mail` bucket first, in its `site_mail` turn (two at once, 20 runs: 40 of 40 processes pass) |
 | `content_type_duplicate_field_test` | `the_form_refuses_a_field_name_the_type_already_has`, `the_ajax_path_refuses_a_field_name_the_type_already_has`, `adding_a_field_keeps_the_types_other_settings_keys`, `an_unknown_field_type_is_refused_rather_than_silently_text`, `the_migration_drops_duplicate_field_definitions_and_is_idempotent` | fixed names: fixed scratch types, seeded and deleted by both copies | fixed: a `SiteLock("dup_field:<test>")` per test; sign-in accounts from `common::owned_login` (a name per call, removed by `defer_cleanup`), which a fresh database otherwise saw both copies insert at once (two at once, 20 runs: 40 of 40 processes pass) |
 | `content_type_edit_keeps_fields_test` | `a_field_edit_after_a_type_edit_keeps_both_fields`, `b83c_the_content_type_form_is_a_pipeline_form`, `b83c_the_field_list_and_field_forms_are_pipeline_forms`, `b83c_the_search_settings_forms_are_pipeline_forms`, `the_add_form_refuses_a_machine_name_only_the_database_knows`, `the_edit_form_keeps_the_types_fields_and_other_settings` | fixed names: fixed types `keep_fields_*` and fixed admin addresses | fixed: a `SiteLock("keep_fields:<test>")` per test around its fixed type; sign-in accounts from `common::owned_login` (a name per call, removed by `defer_cleanup`), which a fresh database otherwise saw both copies insert at once (two at once, 20 runs: 40 of 40 processes pass) |
 | `content_type_field_shape_test` | `plugin_registration_keeps_admin_settings_and_fields_across_boots` | process-local lock: a field added to the shared `site` type under `SITE` | fixed: 40 of 40 processes pass; BG106b also: the shape test reads its two fields among others on the shared `blog` row, and the legacy row is named per run; sign-in accounts from `common::owned_login` (a name per call, removed by `defer_cleanup`), which a fresh database otherwise saw both copies insert at once (two at once, 20 runs: 40 of 40 processes pass) |
@@ -131,7 +131,7 @@ in the classes below that this pull request does not fix, and
 | `group_ui_test` | (whole file) | unguarded network-wide state: `trovato_groups`' `plugin_status` row read, changed and put back; interleaved, it is left enabled | fixed: `world` takes `SiteLock("plugin_trovato_groups")`, the name `plugin_api_test` takes (two at once: 2 of 2 processes pass in the full local pass) |
 | `image_metadata_test` | `storing_the_same_id_twice_writes_nothing_the_second_time` | unguarded network-wide state: `file_metadata_policy`, read without the file's (in-process) policy lock | fixed: the process-local `policy_lock` replaced by `SiteLock("file_metadata_policy")`, as `admin_media_config_test` takes it (two at once, 20 runs: 40 of 40 processes pass) |
 | `integration_test` | `e2e_ai_chat_rate_limit_returns_429`, `json_registration_creates_inactive_user`, `json_registration_returns_404_when_disabled`, `registration_form_returns_403_when_disabled` | process-local lock: `allow_user_registration` under `REGISTRATION_LOCK`, `ai_chat` under `AI_CHAT_LOCK` | locks fixed: 40 of 40 processes pass the locked tests; fixed: every writer of the registration mode takes `SiteLock("user_registration")` (`common::USER_REGISTRATION`), `e2e_admin_list_users` signs in as an account of its own, found by `?q=` and removed by `defer_cleanup`, and the stage search suffixes use the UUID's random tail; sign-in accounts from `common::owned_login` (a name per call, removed by `defer_cleanup`), which a fresh database otherwise saw both copies insert at once (two at once, 20 runs: 40 of 40 processes pass) |
-| `item_form_roundtrip_test` | `a_record_reference_survives_an_edit` | fixed names: the created item found by the fixed title `Refers` | fixed: the item titled `Refers-<target>` and found by that title; sign-in accounts from `common::owned_login` (a name per call, removed by `defer_cleanup`), which a fresh database otherwise saw both copies insert at once (two at once, 20 runs: 40 of 40 processes pass) |
+| `item_form_roundtrip_test` | `a_record_reference_survives_an_edit` | fixed names: the created item found by the fixed title `Refers` | fixed: the item titled `Refers-<target>` and found by that title; sign-in accounts from `common::owned_login` (a name per call, removed by `defer_cleanup`), which a fresh database otherwise saw both copies insert at once; the JSON create titles from `common::owned_name` (two at once, 20 runs: 40 of 40 processes pass) |
 | `item_preview_test` | `a_preview_renders_the_submission_and_saves_nothing`, `a_disabled_preview_offers_no_button`, `a_required_preview_withholds_save_until_previewed`, `the_type_form_sets_the_preview_mode` | fixed names: types `b158_preview_*` | fixed: `SiteLock("item_types:b158_preview")` around each test (two at once: 2 of 2 processes pass in the full local pass) |
 | `item_render_parity_test` | `every_seeded_item_renders_as_its_snapshot` | fixed names: fixed item ids, types and admin, deleted by type | fixed: `common::hold_across_processes(.., "item_render_parity_rows")` around both snapshot tests (from main); a `SiteLock` of the same name added beside it waited on its own advisory lock and hung both copies, and was removed (two at once, 20 runs: 40 of 40 processes pass) |
 | `item_save_landing_test` | `a_save_never_lands_on_another_site`, `an_alias_given_on_the_add_form_is_where_the_item_lives`, `the_admin_forms_land_on_the_item`, `the_item_forms_land_on_the_item_with_a_message` | state left by another target: `language_prefix_default` left on by an earlier target (`/en/` redirects) | fixed by the writers: `language_admin_test` and `edge_cache_test` take `SiteLock("language_prefix_default")`, and `TestApp` builds its state holding it shared; no change here (two at once: 2 of 2 processes pass in the full local pass) |
@@ -162,7 +162,7 @@ in the classes below that this pull request does not fix, and
 | `plugin_field_kinds_test` | (whole file) | unguarded network-wide state: both copies install, enable and disable the fixture's `plugin_status` row while booting the "on" and "off" apps | fixed: `SiteLock("plugin:trovato_field_kind_ref")` around building both apps (two at once, 20 runs: 40 of 40 processes pass) |
 | `plugin_item_api_test` | `get_item_drops_a_field_the_user_may_not_view`, `save_item_runs_the_field_gate` | state left by another target: `field_rules` left replaced by `field_access_group_roles_test`'s interleaved restore | fixed by the writer: `field_access_group_roles_test` holds `SiteLock("plugin:trovato_field_access_ref")`; here the unpublished-item query uses a type of its own and the revert test forgets its own titles (two at once: 2 of 2 processes pass in the full local pass) |
 | `plugin_mail_rate_limit_test` | `a_queue_worker_past_the_mail_limit_is_refused`, `a_queue_worker_within_the_mail_limit_reaches_past_the_bucket`, `the_bucket_is_consumed_by_the_attempt_itself` | process-local lock: the `plugin:test_queue_worker` mail bucket and queue under `SERIAL` | fixed: 40 of 40 processes pass |
-| `plugin_mail_test` | `a_plugin_sends_mail_to_the_site_contact_address`, `an_attachment_arrives_as_a_mime_part`, `with_no_site_contact_address_the_send_is_refused` | process-local lock: `site_mail` under `SITE_MAIL_LOCK` | fixed: `SiteLock("site_mail")`, the name `contact_form_test` takes (two at once, 20 runs: 40 of 40 processes pass) |
+| `plugin_mail_test` | `a_plugin_sends_mail_to_the_site_contact_address`, `an_attachment_arrives_as_a_mime_part`, `with_no_site_contact_address_the_send_is_refused` | process-local lock: `site_mail` under `SITE_MAIL_LOCK` | fixed: `SiteLock("site_mail")`, the name `contact_form_test` takes; each send empties the fixture plugin's `mail` bucket first (two at once, 20 runs: 40 of 40 processes pass) |
 | `plugin_mail_to_address_test` | `no_log_line_contains_the_address`, `the_per_plugin_bucket_refuses_past_its_limit` | process-local lock: the `mail_addresses` plugin bucket under `BUCKET_LOCK` | fixed: 40 of 40 processes pass |
 | `plugin_mail_to_user_cron_test` | `tap_cron_mails_a_member` | unguarded network-wide state: the fixture's target key and queue rows | fixed: `SiteLock("plugin_test_queue_worker")` around the test (two at once, 20 runs: 40 of 40 processes pass) |
 | `plugin_mail_to_user_test` | `a_member_is_mailed_with_an_unsubscribe_link_and_headers`, `the_per_recipient_and_per_plugin_buckets_refuse_past_their_limits` | process-local lock: the plugin bucket and the outbox under `BUCKET_LOCK` | fixed: 40 of 40 processes pass; BG106b also: `a_forged_token_changes_nothing`, which counts every opt-out, holds `BUCKET_LOCK` (two at once, 20 runs: 40 of 40 processes pass) |
@@ -177,6 +177,7 @@ in the classes below that this pull request does not fix, and
 | `promote_test` | `a_new_item_takes_its_types_promote_and_sticky_defaults` | fixed names: type `b158_promote_default`, whose defaults its form rewrites | fixed: `SiteLock("b158_promote_default_type")` around the test (two at once: 2 of 2 processes pass in the full local pass) |
 | `rate_limit_roles_test` | `e2e_login_rate_limit_blocks_after_threshold` | shared rate-limit bucket: a login bucket IP built from the UUIDv7 timestamp digits: the same in both copies | fixed: the login IP from `common::test_ip_for` over a `common::username`; the registration test takes `SiteLock("user_registration")` (two at once: 2 of 2 processes pass in the full local pass) |
 | `raw_sql_read_gate_test` | `a_writing_cte_passes_a_keyword_check_and_not_a_read_only_transaction` | fixed names: fixed table `raw_sql_read_gate_probe` | fixed: the probe table named with a fresh UUID per run (two at once: not run locally) |
+| `record_gather_fixture_test` | `lightweight_record_gather_enforces_published_and_field_access` | unguarded network-wide state: empties `record_event` and expects only its own two rows | fixed: the test runs in `SiteLock("plugin:trovato_record_ref")` (two at once, 20 runs: 40 of 40 processes pass) |
 | `record_gather_projection_test` | `a_denied_field_listed_under_a_long_label_is_removed`, `an_empty_fields_record_gather_returns_only_declared_fields` | unguarded network-wide state: the shared `record_leak` table and the reference plugin switched off by cleanup | fixed: the plugin's status row and the `record_leak` table creation under `SiteLock("plugin:trovato_record_ref")`; sign-in accounts from `common::username` (two at once, 20 runs: 40 of 40 processes pass) |
 | `recovery_flow_test` | `the_full_recovery_flow_grants_only_a_scoped_reset_then_a_session` | fixed names: fixed user `rec_full`: the other copy regenerates its recovery codes | fixed: every test holds `SiteLock("account_recovery")`; sign-in accounts from `common::owned_login` (a name per call, removed by `defer_cleanup`), which a fresh database otherwise saw both copies insert at once (two at once, 20 runs: 40 of 40 processes pass) |
 | `redirect_account_routes_test` | `no_stored_redirect_takes_over_a_kernel_account_route` | fixed names: redirect rows on fixed account paths | fixed: `SiteLock("redirect_account_routes_test:no_stored_redirect_takes_over_a_kernel_account_route")` around the test (two at once: 2 of 2 processes pass in the full local pass) |
@@ -186,6 +187,7 @@ in the classes below that this pull request does not fix, and
 | `retention_test` | `an_expired_item_is_deleted_with_its_alias_and_search_entry_and_others_stay` | process-local lock: `enforce_retention` deletes every expired item, under `ENFORCE` | fixed: 40 of 40 processes pass |
 | `roles_admin_test` | `the_permission_grid_links_back_and_names_each_permissions_owner` | whole-network page size: the permission grid lists every role and passes the 4 MiB read cap | fixed: the grid read under `common::GRID_BODY_CAP` (two at once: 2 of 2 processes pass in the full local pass) |
 | `scheduled_publishing_form_test` | `an_item_scheduled_through_the_form_is_published_within_a_second` | unguarded network-wide state: both copies run a timer scheduler scoped to the same plugin over the same timer table, and the plugin's status row is switched off by the other copy | fixed: the two scheduler tests hold `SiteLock("timers:trovato_scheduled_publishing")`; the status row under `SiteLock("plugin:trovato_scheduled_publishing")` (two at once, 20 runs: 40 of 40 processes pass) |
+| `scheduled_publishing_page_test` | `the_scheduled_page_lists_scheduled_items_for_the_holder_of_the_permission` | state left by another target: `scheduled_publishing_form_test` left its scheduled items, which sort ahead of this test's on the 50-row page | fixed by the writer: `scheduled_publishing_form_test` removes its items and their timers (two at once, 20 runs: 40 of 40 processes pass) |
 | `scolta_contract_test` | `a_followup_prefers_the_current_turns_results_within_the_quota`, `a_spent_budget_degrades_for_the_bundle_and_stays_429_for_others`, `a_stage_that_is_off_degrades_for_the_bundle_and_stays_404_for_others`, `followup_accepts_the_bundle_request_and_returns_remaining`, `summarize_accepts_the_bundle_request_and_builds_context_on_the_server` | process-local lock: `ai_providers`, `ai_defaults`, `search`, `ai_token_budgets` under `LOCK` | fixed: 40 of 40 processes pass |
 | `search_access_test` | `the_chat_rag_context_drops_fields_the_viewer_may_not_see`, `the_pagefind_export_is_built_as_the_anonymous_visitor` | state left by another target: `field_rules` left replaced by `field_access_group_roles_test`'s interleaved restore | fixed by the writer: `field_access_group_roles_test` holds `SiteLock("plugin:trovato_field_access_ref")`; no change here (two at once: 2 of 2 processes pass in the full local pass) |
 | `search_ai_answer_test` | `anthropic_thinking_block_first_gives_the_whole_answer`, `openai_array_content_gives_the_whole_answer`, `openai_reasoning_content_never_reaches_the_answer`, `openai_string_content_gives_the_answer` | process-local lock: `ai_providers`, `ai_defaults` under `LOCK` | fixed: 40 of 40 processes pass |
@@ -198,7 +200,7 @@ in the classes below that this pull request does not fix, and
 | `search_settings_test` | `expansion_switched_off_is_refused_before_any_provider_call`, `followup_rejects_a_conversation_over_the_turn_cap`, `saving_the_form_changes_the_search_page_config`, `summary_and_followup_switched_off_are_refused` | process-local lock: `search` and the AI settings under `SETTINGS` | fixed: 40 of 40 processes pass |
 | `security_event_atomicity_test` | (whole file) | unguarded network-wide state: the registration mode saved and restored by `open_registration` with no lock | fixed: `open_registration` takes `common::USER_REGISTRATION` (two at once: 2 of 2 processes pass in the full local pass) |
 | `semantic_embed_test` | `a_provider_failure_dead_letters_and_marks_the_item_failed`, `a_save_queues_the_embedding_and_the_drain_writes_it`, `a_superseded_job_is_dropped_without_a_provider_call`, `a_turn_puts_back_the_plugin_rows_it_found`, `the_backfill_queues_items_not_indexed_under_the_current_model`, `the_cron_sweep_fills_an_item_with_no_embedding`, `with_ai_search_off_the_item_stays_pending` | process-local lock: every `trovato_semantic` queue and embedding row parked and restored under `SERIAL` | fixed: 40 of 40 processes pass |
-| `session_management_test` | `a_login_appears_in_the_session_index_with_device_metadata`, `last_seen_writes_are_throttled`, `revoke_others_keeps_the_calling_session`, `the_session_index_survives_a_cycle_id` | fixed names: fixed users `sess_index`, `sess_others`, `sess_cycle`, `sess_throttle` | fixed: a `SiteLock("session_management_test:<test>")` per test around its fixed users; sign-in accounts from `common::owned_login` (a name per call, removed by `defer_cleanup`), which a fresh database otherwise saw both copies insert at once (two at once, 20 runs: 40 of 40 processes pass) |
+| `session_management_test` | `a_login_appears_in_the_session_index_with_device_metadata`, `last_seen_writes_are_throttled`, `revoke_others_keeps_the_calling_session`, `the_session_index_survives_a_cycle_id` | fixed names: fixed users `sess_index`, `sess_others`, `sess_cycle`, `sess_throttle` | fixed: a `SiteLock("session_management_test:<test>")` per test around its fixed users; sign-in accounts from `common::owned_login` (a name per call, removed by `defer_cleanup`), which a fresh database otherwise saw both copies insert at once; the password-change account is its own, so its `password` bucket starts empty (two at once, 20 runs: 40 of 40 processes pass) |
 | `signup_link_test` | `the_login_page_links_to_sign_up_in_each_open_mode_with_the_language_prefix` | process-local lock: `user_registration` under `REGISTRATION` | fixed: 40 of 40 processes pass |
 | `site_implicit_roles_test` | `a_site_choice_plugin_runs_on_the_network_host_only_when_enabled_there`, `an_assigned_plugin_runs_on_its_site_and_on_the_network_host_only_when_enabled_there` | process-local lock: the `bg52b_routes` catalogue, policy and site rows under `PLUGIN_TURN` | fixed: 40 of 40 processes pass |
 | `site_own_config_test` | `a_site_import_stores_its_name_slogan_front_page_and_plugin_settings`, `a_plugin_variable_follows_the_sites_own_plugin_choice`, `a_plugin_reads_its_sites_own_settings` | unguarded network-wide state: the `bg52a_own_config` plugin's status row | fixed: `SiteLock("plugin_status:bg52a_own_config")` around the three tests (two at once: 2 of 2 processes pass in the full local pass) |
@@ -448,24 +450,38 @@ it is a real byte difference the gate exposes. Its own investigation.
 What BG106b fixed, by class (the table above has each target):
 
 - Process-local lock: seven more files whose locks were still in-process
-  moved to `SiteLock`, and `e2e_admin_list_users` owns its account; 59 rows.
-- Fixed names: 29 of 30 rows, by names of the run's own or a `SiteLock` per
-  test or fixture; `gather_semantic_test` is open.
-- Unguarded network-wide state: 25 of 30 rows, by a named `SiteLock` (most
-  through `common::USER_REGISTRATION` and `ai_settings`); five targets that
-  switch a plugin off or keep a process-local lock are open.
-- State left by another target: 5 of 6 rows, through the writers and the
-  fixture's shared `language_prefix_default` turn; `form_pipeline_test` is
-  open.
-- Pattern cleanup or count: all 9 rows, by exact names or a `SiteLock`
-  around the sweep.
-- Connections run out: all 3 rows, by closing each app's and fork's pool
-  and smaller private pools.
-- Counts disturbed: 5 of 6 rows, by a `SiteLock` around the counted
-  section; `group_test` is open.
-- Whole-network page size: all 7 rows, by `common::GRID_BODY_CAP`, and a
-  narrowed listing in `bulk_action_test`.
-- Shared rate-limit bucket: both rows.
+  moved to `SiteLock` (and `image_metadata_test`'s policy lock), and
+  `e2e_admin_list_users` owns its account.
+- Fixed names: names of the run's own (`common::owned_name`,
+  `common::username`, and `common::owned_login` for the account a test signs
+  in as, which replaced about 120 fixed sign-in accounts in 20 files), or a
+  `SiteLock` per fixture whose fixed ids are the point.
+- Unguarded network-wide state: a named `SiteLock` (most through
+  `common::USER_REGISTRATION` and `ai_settings`). A fixture plugin's
+  `plugin_status` row is under `SiteLock("plugin:<name>")`: the app build
+  that installs and loads it holds it alone, and a test's switch-off holds it
+  shared, so neither copy switches the plugin off between the other's
+  install and load. Two copies' timer schedulers over one plugin's timers
+  take turns (`timers:trovato_scheduled_publishing`).
+- State left by another target: through the writers and the fixture's
+  shared `language_prefix_default` turn; `scheduled_publishing_form_test` now
+  removes the scheduled items it seeds, which had pushed
+  `scheduled_publishing_page_test`'s own rows off the Scheduled page.
+- Pattern cleanup or count: exact names, or a `SiteLock` around the sweep.
+- Connections run out: each app's and fork's pool closed, smaller private
+  pools.
+- Counts disturbed: a `SiteLock` around the counted section;
+  `group_test`'s counting test holds `group_test_counts` alone and the rest of
+  the file holds it shared.
+- Whole-network page size: `common::GRID_BODY_CAP`, and a narrowed listing
+  in `bulk_action_test`.
+- Shared rate-limit bucket: an address or account per test. Two buckets
+  belong to a plugin, not a caller (`mail`, `plugin:trovato_contact` and
+  `plugin:test_plugin_api`, 100 an hour for the whole network): twenty gate
+  runs of both copies send more than that, so `contact_form_test` and
+  `plugin_mail_test` empty their plugin's bucket before each send, in their
+  `site_mail` turn. `session_management_test`'s password change counts
+  against the account, so that account is now its own.
 - Fixed Redis database: the one row.
 
 In the shared fixture (`crates/kernel-test-common/src`):
@@ -476,6 +492,8 @@ In the shared fixture (`crates/kernel-test-common/src`):
   writer of the registration mode takes.
 - `common::GRID_BODY_CAP`, 64 MiB, the read cap for pages that list the
   whole network.
+- `common::owned_login`, an account named for a prefix and the call alone,
+  signed in and removed when the test ends.
 - `TestApp` builds its `AppState` holding `SiteLock("language_prefix_default")`
   shared, since the state snapshots that setting.
 - `SiteLock::hold_shared_while`, the shared form of `hold_while`, which
@@ -485,6 +503,25 @@ In the shared fixture (`crates/kernel-test-common/src`):
   process and links its plugins in a directory per process.
 - The search index fixture's pool is 2 connections, not 4.
 
-Two at once confirmation: PENDING
+A `SiteLock` and `common::hold_across_processes` of the same name in one test
+wait on each other forever: both take the same advisory lock, on two
+connections. `item_render_parity_test` had both after a merge and hung; it
+keeps main's `hold_across_processes` alone.
+
+## Two at once, locally
+
+Every kernel integration target that reaches the shared database (426) ran
+two processes at once on one database, Redis and temporary directory,
+shuffled, four test threads each, on a database holding earlier runs' rows:
+one full pass, then 20 runs of each target changed after it. The rows above
+give each target's count. The one full pass left five failing targets; two
+were caused by a third and fourth process the local runs added, the other
+three are fixed above. A full selection of 20 runs is the gate's to make.
+
+`access_agreement_test` is not confirmed here: the PostgreSQL server of the
+machine that ran these checks restarted under it, alone as well as two at
+once, and its connections dropped ("expected to read 5 bytes, got 0 bytes at
+EOF"). It passed in the full pass, and it takes the network alone
+(`access_agreement_every_item`).
 
 `tokenizer_parity` stays out: it is not a collision.
