@@ -55,4 +55,30 @@
   } else {
     init();
   }
+
+  /**
+   * An input with `data-disabled-by="<id>"` is disabled while the checkbox
+   * with that id is ticked (the Field access table: a ticked "Anyone" makes
+   * the role boxes of its row moot). Without this script every box submits and
+   * the server decides.
+   */
+  function syncDisabled() {
+    var dependents = document.querySelectorAll('[data-disabled-by]');
+    for (var i = 0; i < dependents.length; i++) {
+      var controller = document.getElementById(dependents[i].getAttribute('data-disabled-by'));
+      if (controller) dependents[i].disabled = controller.checked;
+    }
+  }
+
+  function initDisabled() {
+    if (!document.querySelector('[data-disabled-by]')) return;
+    syncDisabled();
+    document.addEventListener('change', syncDisabled);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initDisabled);
+  } else {
+    initDisabled();
+  }
 })();

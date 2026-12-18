@@ -1,7 +1,7 @@
 name = "test_multipart_echo"
 description = "B344 fixture: echoes the fields and files of a multipart post"
-version = "0.107.0"
-api_version = "0.107"
+version = "0.108.0"
+api_version = "0.108"
 default_enabled = false
 dependencies = []
 

@@ -2114,6 +2114,18 @@ async fn delete_field_submit(
         return render_not_found();
     };
 
+    // Its field permissions go from every role first (B531): a failed revoke
+    // leaves the field in place, so a later field of the same name can never
+    // inherit an old grant.
+    if let Err(e) = state
+        .roles()
+        .revoke_field_permissions(&type_name, Some(&field_name))
+        .await
+    {
+        tracing::error!(error = %e, "failed to revoke the field's permissions");
+        return render_server_error("Failed to delete field.");
+    }
+
     match state
         .content_types()
         .delete_field(&type_name, &field_name)

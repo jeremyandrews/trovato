@@ -22,6 +22,7 @@ pub mod constraints;
 pub mod datetime;
 pub(crate) mod field_kind_taps;
 pub mod field_kinds;
+pub mod field_limits;
 pub mod field_value;
 pub mod field_values;
 pub(crate) mod file_refs;
