@@ -24,9 +24,10 @@ use crate::state::AppState;
 use crate::theme::accent;
 use crate::theme::choice::{self, SETTINGS_PREFIX, WriteError, Writer};
 use crate::theme::colour_name;
+use crate::theme::derive;
 use crate::theme::palette::Mode;
 use crate::theme::registry::{DEFAULT_THEME_KEY, ThemeInfo};
-use crate::theme::settings::{Scheme, ThemeSettings};
+use crate::theme::settings::{CustomPalette, Scheme, ThemeSettings};
 
 use super::admin_appearance::PERMISSION;
 use super::admin_form;
@@ -153,7 +154,19 @@ async fn use_theme(
 
 /// One [`choice::write`] for the asker's site, its refusal as a response.
 async fn write(state: &AppState, who: &Themer, key: &str, value: Value) -> Result<(), Response> {
-    match choice::write(
+    try_write(state, who, key, value)
+        .await
+        .map_err(|e| refused(e, key))
+}
+
+/// One [`choice::write`] for the asker's site.
+async fn try_write(
+    state: &AppState,
+    who: &Themer,
+    key: &str,
+    value: Value,
+) -> Result<(), WriteError> {
+    choice::write(
         state.db(),
         state.theme(),
         who.tenant,
@@ -161,17 +174,18 @@ async fn write(state: &AppState, who: &Themer, key: &str, value: Value) -> Resul
         key,
         value,
     )
-    .await
-    {
-        Ok(_) => {
-            tracing::info!(log_type = "config", user_id = %who.user.id, key, "theme changed");
-            Ok(())
-        }
-        Err(WriteError::NotAllowed(m)) => Err(render_forbidden(&m)),
-        Err(WriteError::Refused(m)) => Err(render_error(&m)),
-        Err(WriteError::Storage(e)) => {
+    .await?;
+    tracing::info!(log_type = "config", user_id = %who.user.id, key, "theme changed");
+    Ok(())
+}
+
+fn refused(e: WriteError, key: &str) -> Response {
+    match e {
+        WriteError::NotAllowed(m) => render_forbidden(&m),
+        WriteError::Refused(m) => render_error(&m),
+        WriteError::Storage(e) => {
             tracing::error!(error = %e, key, "failed to save a theme choice");
-            Err(render_server_error("The theme could not be saved."))
+            render_server_error("The theme could not be saved.")
         }
     }
 }
@@ -181,6 +195,18 @@ struct Wanted {
     palette: Option<String>,
     accent: Option<String>,
     scheme: Scheme,
+    own: Option<CustomPalette>,
+}
+
+impl Wanted {
+    fn saved(saved: &ThemeSettings) -> Self {
+        Self {
+            palette: saved.palette.clone(),
+            accent: saved.accent.clone(),
+            scheme: saved.scheme,
+            own: saved.custom_palette.clone(),
+        }
+    }
 }
 
 /// The fields of the form, and of the accent fragment's query.
@@ -192,11 +218,31 @@ struct Fields {
     accent: Option<String>,
     accent_custom: Option<String>,
     scheme: Option<String>,
+    /// `theme` (the palettes) or `own` (`own_page`, `own_text`, `own_accent`).
+    colours: Option<String>,
+    own_page: Option<String>,
+    own_text: Option<String>,
+    own_accent: Option<String>,
 }
 
 impl Fields {
     fn wanted(&self, saved: &ThemeSettings) -> Result<Wanted, &'static str> {
+        let own = match self.colours.as_deref() {
+            None => saved.custom_palette.clone(),
+            Some("theme") => None,
+            Some("own") => {
+                let colour = |c: &Option<String>| c.clone().ok_or("Choose all three colours.");
+                Some(CustomPalette {
+                    page: colour(&self.own_page)?,
+                    text: colour(&self.own_text)?,
+                    accent: colour(&self.own_accent)?,
+                })
+            }
+            Some(_) => return Err("Unknown choice of colours."),
+        };
+        // Own colours carry their own accent; another on top would hide it.
         let accent = match self.accent.as_deref() {
+            _ if own.is_some() => None,
             None => saved.accent.clone(),
             Some("") => None,
             Some("custom") => self.accent_custom.clone(),
@@ -210,6 +256,7 @@ impl Fields {
             palette: self.palette.clone().or_else(|| saved.palette.clone()),
             accent,
             scheme,
+            own,
         })
     }
 }
@@ -249,6 +296,8 @@ struct Compare {
     shown_name: &'static str,
     /// The palette's own accent stands in: nothing readable was near.
     fallback: bool,
+    /// Which own colour this is; its sentence is among `derive`'s.
+    own: Option<&'static str>,
 }
 
 /// What the Colours group shows for `wanted`.
@@ -326,6 +375,7 @@ fn colours(theme: &ThemeInfo, wanted: &Wanted) -> Value {
                         shown_hex: colour_name::hex(got.accent),
                         shown_name: colour_name::name(got.accent),
                         fallback: got.fallback.is_some(),
+                        own: None,
                     });
                 }
             }
@@ -342,6 +392,7 @@ fn colours(theme: &ThemeInfo, wanted: &Wanted) -> Value {
             })
         });
     let custom_name = accent::from_hex(&custom_hex).map_or("grey", colour_name::name);
+    let own = own_colours(palette, wanted.own.as_ref(), &mut compare);
     json!({
         "palettes": palettes,
         "picks": picks,
@@ -349,11 +400,69 @@ fn colours(theme: &ThemeInfo, wanted: &Wanted) -> Value {
             "hex": custom_hex, "name": custom_name,
             "checked": wanted.accent.is_some() && !in_picks,
         },
+        "own": own,
         "compare": compare,
         "schemes": Scheme::ALL.iter().map(|s| json!({
             "value": s.as_str(), "checked": *s == wanted.scheme,
         })).collect::<Vec<_>>(),
     })
+}
+
+/// The three own colour inputs, prefilled from the palette's light tokens
+/// when off; when on, a row in `compare` for each colour `derive` moved, its
+/// sentences, or the reason it refused them.
+fn own_colours(
+    palette: Option<&crate::theme::palette::Palette>,
+    own: Option<&CustomPalette>,
+    compare: &mut Vec<Compare>,
+) -> Value {
+    const LABELS: [&str; 3] = ["Page", "Text", "Accent"];
+    let asked: [Option<_>; 3] = match (own, palette) {
+        (Some(own), _) => [&own.page, &own.text, &own.accent].map(|h| accent::from_hex(h)),
+        (None, Some(p)) => [p.light.page, p.light.text, p.light.accent].map(Some),
+        (None, None) => [None; 3],
+    };
+    let inputs: Vec<Value> = LABELS
+        .iter()
+        .zip(["own_page", "own_text", "own_accent"])
+        .zip(asked)
+        .map(|((label, field), colour)| {
+            json!({
+                "label": label, "field": field,
+                "hex": colour.map_or("#000000".into(), colour_name::hex),
+                "name": colour.map_or("black", colour_name::name),
+            })
+        })
+        .collect();
+    let (mut said, mut refusal) = (Vec::new(), None);
+    match own.map(derive::derive) {
+        Some(Ok(derived)) => {
+            let light = &derived.palette.light;
+            for ((label, asked), used) in
+                LABELS
+                    .into_iter()
+                    .zip(asked)
+                    .zip([light.page, light.text, light.accent])
+            {
+                let Some(asked) = asked else { continue };
+                if colour_name::hex(asked) != colour_name::hex(used) {
+                    compare.push(Compare {
+                        mode: Mode::Light.as_str(),
+                        asked_hex: colour_name::hex(asked),
+                        asked_name: colour_name::name(asked),
+                        shown_hex: colour_name::hex(used),
+                        shown_name: colour_name::name(used),
+                        fallback: false,
+                        own: Some(label),
+                    });
+                }
+            }
+            said = derived.moved;
+        }
+        Some(Err(reason)) => refusal = Some(reason),
+        None => {}
+    }
+    json!({ "checked": own.is_some(), "inputs": inputs, "said": said, "refused": refusal })
 }
 
 #[derive(Deserialize)]
@@ -383,17 +492,25 @@ async fn customise(
         Ok(saved) => saved,
         Err(refusal) => return refusal,
     };
-    let message = page.said.as_deref().and_then(said);
+    let message = Said::Outcome(page.said.as_deref().and_then(said));
     render(
         &state,
         &session,
         &who,
         &theme,
-        &saved,
+        &Wanted::saved(&saved),
         message,
         page.confirm.is_some(),
     )
     .await
+}
+
+/// What the status region says as the page opens.
+enum Said<'a> {
+    /// The outcome of a post, by its fixed sentence.
+    Outcome(Option<&'static str>),
+    /// Why a save was refused; the controls show what was posted.
+    Refused(&'a str),
 }
 
 async fn render(
@@ -401,15 +518,10 @@ async fn render(
     session: &Session,
     who: &Themer,
     theme: &ThemeInfo,
-    saved: &ThemeSettings,
-    message: Option<&str>,
+    wanted: &Wanted,
+    said: Said<'_>,
     confirm_reset: bool,
 ) -> Response {
-    let wanted = Wanted {
-        palette: saved.palette.clone(),
-        accent: saved.accent.clone(),
-        scheme: saved.scheme,
-    };
     let is_current = state.theme().site_theme(who.tenant).theme == theme.machine_name;
     let viewer = super::helpers::user_context_for(state, &who.user).await;
     let mut context = tera::Context::new();
@@ -419,9 +531,12 @@ async fn render(
             "machine_name": theme.machine_name, "name": theme.name, "for_line": theme.for_line,
         }),
     );
-    context.insert("colours", &colours(theme, &wanted));
+    context.insert("colours", &colours(theme, wanted));
     context.insert("is_current", &is_current);
-    context.insert("message", &message);
+    match said {
+        Said::Outcome(message) => context.insert("message", &message),
+        Said::Refused(reason) => context.insert("refusal", reason),
+    }
     let customise_form = crate::form::Form::new(FORM_ID)
         .action(format!("{BASE}/customise"))
         .attribute("class", "customise")
@@ -507,6 +622,10 @@ async fn customise_submit(
             accent: posted.get("accent").map(str::to_string),
             accent_custom: posted.get("accent_custom").map(str::to_string),
             scheme: posted.get("scheme").map(str::to_string),
+            colours: posted.get("colours").map(str::to_string),
+            own_page: posted.get("own_page").map(str::to_string),
+            own_text: posted.get("own_text").map(str::to_string),
+            own_accent: posted.get("own_accent").map(str::to_string),
         },
     };
     // `admin_form::check` verifies the CSRF token, which is single use: a
@@ -546,12 +665,24 @@ async fn customise_submit(
             // Everything the screen does not own is what is saved already.
             let mut values = saved.to_stored()["values"].clone();
             values["scheme"] = json!(wanted.scheme.as_str());
-            if let Some(palette) = wanted.palette {
+            if let Some(palette) = &wanted.palette {
                 values["palette"] = json!(palette);
             }
-            values["accent"] = json!(wanted.accent.unwrap_or_default());
-            if let Err(refusal) = write(&state, &who, &key, values).await {
-                return refusal;
+            values["accent"] = json!(wanted.accent.clone().unwrap_or_default());
+            values["custom_palette"] = wanted.own.as_ref().map_or(json!(""), |own| json!(own));
+            match try_write(&state, &who, &key, values).await {
+                Ok(()) => {}
+                // The screen again, as posted, with the reason: nothing was saved.
+                Err(WriteError::Refused(reason)) => {
+                    let said = Said::Refused(&reason);
+                    let mut page =
+                        render(&state, &session, &who, &theme, &wanted, said, false).await;
+                    if page.status() == StatusCode::OK {
+                        *page.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+                    }
+                    return page;
+                }
+                Err(e) => return refused(e, &key),
             }
             if form.op == "save_use" {
                 if let Err(refusal) =

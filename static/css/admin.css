@@ -2181,9 +2181,9 @@
         scroll-padding-bottom: var(--space-6);
     }
 
-    /* The customise screen. */
+    /* The customise screen. Its action bar wraps to three rows on a phone. */
     :root:has(.action-bar) {
-        scroll-padding-bottom: 6rem;
+        scroll-padding-bottom: 11rem;
     }
 
     .customise-status:not(:empty) {
@@ -2200,7 +2200,8 @@
     }
 
     .palette-picks,
-    .accent-picks {
+    .accent-picks,
+    .own-colour-picks {
         display: flex;
         flex-wrap: wrap;
         gap: var(--space-3);
@@ -2238,6 +2239,33 @@
         gap: var(--space-2);
         min-block-size: var(--target-primary);
         margin-inline-end: var(--space-4);
+    }
+
+    .own-colours {
+        display: none;
+    }
+
+    .customise:has(input[name="colours"][value="own"]:checked) .own-colours {
+        display: block;
+    }
+
+    .customise:has(input[name="colours"][value="own"]:checked) .accent-group {
+        display: none;
+    }
+
+    .own-colour {
+        display: inline-flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--space-2);
+        padding: var(--space-2);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+    }
+
+    .own-colour input {
+        min-block-size: var(--target-primary);
+        min-inline-size: var(--target-primary);
     }
 
     .accent-compare__row {
