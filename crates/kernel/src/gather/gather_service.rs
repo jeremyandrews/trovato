@@ -2429,7 +2429,7 @@ impl GatherService {
 
     /// The query builder for `builder_def`, with everything a read of it as
     /// `viewer` needs: the field kinds and indexes, the group rules and the
-    /// blog's walls. A page reads through it and so does a background export.
+    /// site's walls. A page reads through it and so does a background export.
     async fn query_builder(
         &self,
         builder_def: QueryDefinition,
