@@ -5830,7 +5830,7 @@ impl ItemService {
     }
 
     /// The stages `user` could move some item to, in stage order: every stage
-    /// `to` for which [`Self::may_move`] holds from at least one other stage
+    /// `to` for which `may_move` holds from at least one other stage
     /// that exists. Empty when they may move nothing anywhere.
     ///
     /// What a bulk move offers before any item is chosen; each item's move is
