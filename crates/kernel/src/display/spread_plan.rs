@@ -927,6 +927,7 @@ mod tests {
                 links: serde_json::json!({ "next_url": "/x?page=3" }),
                 more_url: Some("/x".into()),
                 show_more_count: 3,
+                by_cursor: false,
             },
             heading_level: 1,
             extra_classes: Vec::new(),

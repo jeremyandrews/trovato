@@ -921,7 +921,7 @@ impl Item {
         crate::models::UrlAlias::delete_by_source_in(tx, &source).await?;
 
         // Its tag index rows and their counts go first, in this transaction.
-        crate::aggregate::tag_index::release(&mut **tx, &[id]).await?;
+        crate::aggregate::tag_index::release(tx, &[id]).await?;
         let result = sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM item WHERE id = $1{}",
             crate::tenant_scope::sql_filter("tenant_id")

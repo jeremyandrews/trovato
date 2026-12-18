@@ -17,6 +17,7 @@
 //! A delete releases the item's rows first ([`release`]); the foreign keys'
 //! cascades are the fallback, which `trovato aggregates rebuild` repairs.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, Result};
@@ -189,13 +190,16 @@ pub(crate) async fn refresh(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()>
     let mut definitions: HashMap<(Uuid, String), Vec<FieldDefinition>> = HashMap::new();
     let mut wanted = Vec::with_capacity(items.len());
     for (id, item_type, fields, tenant) in &items {
-        if !definitions.contains_key(&(*tenant, item_type.clone())) {
-            let site = (*tenant != DEFAULT_TENANT_ID).then_some(*tenant);
-            let loaded =
-                crate::content::file_refs::load_field_definitions_on(conn, item_type, site).await?;
-            definitions.insert((*tenant, item_type.clone()), loaded);
-        }
-        let defs = &definitions[&(*tenant, item_type.clone())];
+        let defs = match definitions.entry((*tenant, item_type.clone())) {
+            Entry::Occupied(found) => found.into_mut(),
+            Entry::Vacant(slot) => {
+                let site = (*tenant != DEFAULT_TENANT_ID).then_some(*tenant);
+                slot.insert(
+                    crate::content::file_refs::load_field_definitions_on(conn, item_type, site)
+                        .await?,
+                )
+            }
+        };
         wanted.push((*id, tags_in(fields, defs)));
     }
     // An id no longer stored holds nothing.
@@ -252,6 +256,8 @@ pub async fn rebuild(pool: &PgPool, tenant: Option<Uuid>) -> Result<u64> {
 }
 
 #[cfg(test)]
+// Tests are allowed to use unwrap/expect freely.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use serde_json::json;

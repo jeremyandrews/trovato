@@ -1595,8 +1595,9 @@ mod tests {
         // The design's Inventory said 82 site, 17 both, 15 operator (16 with `background_turn`) and 9
         // fixtures; `item_embed_state` (plugin `trovato_semantic`) is the
         // one site table added since it was written; `item_kind` (BG11 part 5a) is
-        // an operator table beside `item_type`.
-        assert_eq!(count(TableKind::Site), 83);
+        // an operator table beside `item_type`; `item_aggregate` and
+        // `item_tag_index` (BG11 part 7) are site tables.
+        assert_eq!(count(TableKind::Site), 85);
         assert_eq!(count(TableKind::Both), 17);
         assert_eq!(count(TableKind::Operator), 17);
         assert_eq!(count(TableKind::Fixture), 9);
