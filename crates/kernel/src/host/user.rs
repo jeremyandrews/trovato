@@ -269,8 +269,12 @@ pub fn register_user_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                 // own route guards give. Answering from the set alone was the
                 // second half of BL-33 — an administrator could open a plugin's
                 // screen through `require_permission` and then have that
-                // plugin's own check refuse them every action on it.
-                let has_perm = caller.data().request.user.can(&permission);
+                // plugin's own check refuse them every action on it. And the
+                // permission as the gate that admitted the request decides it
+                // here (`role::holds_here`): on a site's own host a network
+                // permission with a site counterpart is the counterpart.
+                let has_perm =
+                    crate::models::role::holds_here(&caller.data().request.user, &permission);
                 if has_perm { 1 } else { 0 }
             },
         )

@@ -7,6 +7,20 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## A site's owner administers the site's own group types
+
+**Who this affects:** a hosted network (`host` mode) with sites. A single
+site install is unchanged.
+
+**What changed:** the migration `20261231003365_site_group_types` gives every
+existing site's `owner` role the new permission `administer site group types`,
+and a new site's owner is seeded with it. With it, on the site's own host, the
+owner lists, adds and edits the site's own group types and their roles through
+the `trovato_groups` type screens; each type the site adds gets the site's own
+item type. `administer group types` stays network only. To withhold group
+types from a site's owner, remove it after upgrading: `trovato site role
+remove <site> owner --permission "administer site group types"`.
+
 ## Page builder ids carry the `pb-` prefix
 
 **Who this affects:** a site with page builder pages whose components write an
