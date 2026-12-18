@@ -1,0 +1,8 @@
+name = "Promo plus"
+description = "Inherits Promo's regions and adds another."
+base = "promo"
+
+[[regions]]
+name = "sidebar_third"
+label = "Third sidebar"
+landmark = "complementary"

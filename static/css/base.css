@@ -1316,17 +1316,62 @@ pre .tok-comment { color: var(--code-comment); }
    rules gets its sidebar under the content at full width on every screen. */
 .page-layout {
     display: flex;
+    flex-wrap: wrap;
     gap: var(--layout-gap);
 }
 
 .page-layout__main {
-    flex: 1;
+    flex: 1 1 20rem;
     min-width: 0;
 }
 
 .page-layout__sidebar {
     width: var(--sidebar-width);
     flex-shrink: 0;
+}
+
+/* Regions (templates/elements/region.html, docs/design/themes.md "Regions").
+   Every standard region has a style here, built from the palette's custom
+   properties only, so a theme's light and dark palettes carry through. A
+   region with no tile emits no markup, so none of these draws an empty box. */
+.region-band--top_bar {
+    background: var(--hero-fill);
+    color: var(--on-hero);
+    font-size: 0.8125rem;
+    padding: 0.5rem 0;
+}
+
+.region-band--hero {
+    background: var(--hero-fill);
+    color: var(--on-hero);
+    padding: 3rem 0;
+}
+
+.region--content_top {
+    margin-bottom: 1.5rem;
+}
+
+.region--content_bottom {
+    margin-top: 2rem;
+    padding-top: 1.5rem;
+    border-top: 1px solid var(--rule-strong);
+}
+
+.region--footer_top {
+    margin-bottom: 1.5rem;
+    padding-bottom: 1.5rem;
+    border-bottom: 1px solid currentColor;
+}
+
+.region--footer_bottom {
+    margin-top: 1.5rem;
+    padding-top: 1rem;
+    border-top: 1px solid currentColor;
+    font-size: 0.8125rem;
+}
+
+.region--sidebar_second {
+    margin-top: 0;
 }
 
 /* The closed state static/js/site-nav.js sets on the nav below 768px.
@@ -1439,6 +1484,11 @@ pre .tok-comment { color: var(--code-comment); }
 
     .page-layout {
         flex-direction: column;
+        flex-wrap: nowrap;
+    }
+
+    .page-layout__main {
+        flex: 0 1 auto;
     }
 
     .page-layout__sidebar {
@@ -1864,4 +1914,49 @@ main.error-fallback {
 .stage-preview__review {
     color: inherit;
     text-decoration: underline;
+}
+
+/* The four regions the page has always had keep their own looks (the site
+   header, the navigation band, the sidebar, the footer); these hooks are the
+   generic region class, so a theme can restyle any region by one name. */
+.region--header {
+    min-width: 0;
+}
+
+.region--navigation {
+    min-width: 0;
+}
+
+.region--sidebar {
+    min-width: 0;
+}
+
+.region--footer {
+    min-width: 0;
+}
+
+/* A tile is a card with its own surface. In the bands and the footer, which
+   set their own text colour for what they hold directly, the card keeps its
+   own text and link colours, so a tile reads the same in every region. */
+.region-band .tile,
+.site-footer .tile,
+.breadcrumb .tile {
+    background: var(--surface);
+    color: var(--gray-800);
+    text-align: left;
+}
+
+.region .tile a {
+    color: var(--primary-dark);
+    text-decoration: underline;
+}
+
+/* Beats `.site-footer a:hover` (white), which would vanish on the card. */
+.region .tile a:hover {
+    color: var(--primary-dark);
+    text-decoration: none;
+}
+
+.region--breadcrumb {
+    margin-top: 0.5rem;
 }

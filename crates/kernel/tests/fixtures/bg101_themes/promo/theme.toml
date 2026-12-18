@@ -1,0 +1,7 @@
+name = "Promo"
+description = "Adds one region to the standard set."
+
+[[regions]]
+name = "promo"
+label = "Promo strip"
+landmark = "region"

@@ -864,7 +864,7 @@ count = 1
 sql = "with event as (insert into security_audit_log (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) values ($?)) insert into api_tokens (id, user_id, name, token_hash, expires_at, scopes, tools, apply) values ($?) returning *"
 
 ["category.anonymous.cold"]
-queries = 18
+queries = 15
 cache_gets = 23
 cache_misses = 13
 cache_sets = 0
@@ -913,9 +913,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["category.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["category.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["category.anonymous.cold".statements."select:url_alias:702b69bf"]
 count = 1
@@ -934,7 +934,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["category.anonymous.warm"]
-queries = 13
+queries = 10
 cache_gets = 23
 cache_misses = 0
 cache_sets = 0
@@ -971,9 +971,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["category.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["category.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["category.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -984,7 +984,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["category.user.cold"]
-queries = 23
+queries = 20
 cache_gets = 24
 cache_misses = 14
 cache_sets = 0
@@ -1041,9 +1041,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["category.user.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["category.user.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["category.user.cold".statements."select:url_alias:702b69bf"]
 count = 1
@@ -1066,7 +1066,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["category.user.warm"]
-queries = 16
+queries = 13
 cache_gets = 24
 cache_misses = 0
 cache_sets = 0
@@ -1103,9 +1103,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["category.user.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["category.user.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["category.user.warm".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -1254,7 +1254,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["front.anonymous.cold"]
-queries = 15
+queries = 12
 cache_gets = 20
 cache_misses = 12
 cache_sets = 0
@@ -1291,9 +1291,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["front.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["front.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["front.anonymous.cold".statements."select:url_alias:2c11c267"]
 count = 1
@@ -1312,7 +1312,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["front.anonymous.warm"]
-queries = 12
+queries = 9
 cache_gets = 20
 cache_misses = 0
 cache_sets = 0
@@ -1341,9 +1341,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["front.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["front.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["front.anonymous.warm".statements."select:url_alias:2c11c267"]
 count = 1
@@ -1358,7 +1358,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["front.user.cold"]
-queries = 19
+queries = 16
 cache_gets = 21
 cache_misses = 13
 cache_sets = 0
@@ -1403,9 +1403,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["front.user.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["front.user.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["front.user.cold".statements."select:url_alias:2c11c267"]
 count = 1
@@ -1428,7 +1428,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["front.user.warm"]
-queries = 14
+queries = 11
 cache_gets = 21
 cache_misses = 0
 cache_sets = 0
@@ -1457,9 +1457,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["front.user.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["front.user.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["front.user.warm".statements."select:url_alias:2c11c267"]
 count = 1
@@ -1478,7 +1478,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["item.anonymous.cold"]
-queries = 19
+queries = 16
 cache_gets = 13
 cache_misses = 12
 cache_sets = 0
@@ -1519,9 +1519,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["item.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["item.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["item.anonymous.cold".statements."select:url_alias:d98a1798"]
 count = 1
@@ -1536,7 +1536,7 @@ count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth from comment_tree order by sort_path collate "C"'
 
 ["item.anonymous.warm"]
-queries = 11
+queries = 8
 cache_gets = 13
 cache_misses = 0
 cache_sets = 0
@@ -1565,9 +1565,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["item.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["item.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["item.anonymous.warm".statements."select:url_alias:d98a1798"]
 count = 1
@@ -1578,7 +1578,7 @@ count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth from comment_tree order by sort_path collate "C"'
 
 ["item.user.cold"]
-queries = 22
+queries = 19
 cache_gets = 14
 cache_misses = 13
 cache_sets = 0
@@ -1627,9 +1627,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["item.user.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["item.user.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["item.user.cold".statements."select:url_alias:d98a1798"]
 count = 1
@@ -1644,7 +1644,7 @@ count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth from comment_tree order by sort_path collate "C"'
 
 ["item.user.warm"]
-queries = 12
+queries = 9
 cache_gets = 14
 cache_misses = 0
 cache_sets = 0
@@ -1673,9 +1673,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["item.user.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["item.user.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["item.user.warm".statements."select:url_alias:d98a1798"]
 count = 1
@@ -1882,7 +1882,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["lens_listing_20.anonymous.cold"]
-queries = 14
+queries = 11
 cache_gets = 20
 cache_misses = 12
 cache_sets = 0
@@ -1919,9 +1919,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["lens_listing_20.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["lens_listing_20.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["lens_listing_20.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -1936,7 +1936,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["lens_listing_20.anonymous.warm"]
-queries = 11
+queries = 8
 cache_gets = 20
 cache_misses = 0
 cache_sets = 0
@@ -1965,9 +1965,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["lens_listing_20.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["lens_listing_20.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["lens_listing_20.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -1978,7 +1978,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["lens_listing_5.anonymous.cold"]
-queries = 14
+queries = 11
 cache_gets = 18
 cache_misses = 10
 cache_sets = 0
@@ -2015,9 +2015,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["lens_listing_5.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["lens_listing_5.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["lens_listing_5.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -2032,7 +2032,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["lens_listing_5.anonymous.warm"]
-queries = 11
+queries = 8
 cache_gets = 18
 cache_misses = 0
 cache_sets = 0
@@ -2061,9 +2061,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["lens_listing_5.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["lens_listing_5.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["lens_listing_5.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -2074,7 +2074,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["login.anonymous.cold"]
-queries = 10
+queries = 7
 cache_gets = 3
 cache_misses = 3
 cache_sets = 0
@@ -2103,12 +2103,12 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["login.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["login.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["login.anonymous.warm"]
-queries = 8
+queries = 5
 cache_gets = 3
 cache_misses = 0
 cache_sets = 0
@@ -2129,12 +2129,12 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["login.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["login.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["media_refs_1.anonymous.cold"]
-queries = 20
+queries = 17
 cache_gets = 14
 cache_misses = 12
 cache_sets = 0
@@ -2187,9 +2187,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["media_refs_1.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["media_refs_1.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["media_refs_1.anonymous.cold".statements."select:url_alias:d98a1798"]
 count = 1
@@ -2204,7 +2204,7 @@ count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth from comment_tree order by sort_path collate "C"'
 
 ["media_refs_1.anonymous.warm"]
-queries = 14
+queries = 11
 cache_gets = 14
 cache_misses = 0
 cache_sets = 0
@@ -2241,9 +2241,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["media_refs_1.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["media_refs_1.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["media_refs_1.anonymous.warm".statements."select:url_alias:d98a1798"]
 count = 1
@@ -2254,7 +2254,7 @@ count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth from comment_tree order by sort_path collate "C"'
 
 ["media_refs_10.anonymous.cold"]
-queries = 20
+queries = 17
 cache_gets = 23
 cache_misses = 21
 cache_sets = 0
@@ -2307,9 +2307,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["media_refs_10.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["media_refs_10.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["media_refs_10.anonymous.cold".statements."select:url_alias:d98a1798"]
 count = 1
@@ -2324,7 +2324,7 @@ count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth from comment_tree order by sort_path collate "C"'
 
 ["media_refs_10.anonymous.warm"]
-queries = 14
+queries = 11
 cache_gets = 23
 cache_misses = 0
 cache_sets = 0
@@ -2361,9 +2361,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["media_refs_10.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["media_refs_10.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["media_refs_10.anonymous.warm".statements."select:url_alias:d98a1798"]
 count = 1
@@ -2374,7 +2374,7 @@ count = 1
 sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth, array[lpad((case when $? then ? - created else created end)::text, ?) || id::text] as sort_path from comment where item_id = $? and parent_id is null and status = $? union all select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth, ct.sort_path || (lpad(c.created::text, ?) || c.id::text) from comment c join comment_tree ct on c.parent_id = ct.id where c.status = $? ) select id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tombstone, depth from comment_tree order by sort_path collate "C"'
 
 ["password_change.user.post"]
-queries = 17
+queries = 14
 cache_gets = 8
 cache_misses = 0
 cache_sets = 0
@@ -2407,9 +2407,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 3
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["password_change.user.post".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["password_change.user.post".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["password_change.user.post".statements."select:user_mail_preference:de4e6927"]
 count = 1
@@ -2428,7 +2428,7 @@ count = 1
 sql = "update users set pass = $?, pass_changed = case when $? then users.pass_changed else now() end from (select id, pass <> ? as had_password from users where id = $? for update) as before where users.id = before.id returning before.had_password"
 
 ["promoted_front_10.anonymous.cold"]
-queries = 11
+queries = 8
 cache_gets = 15
 cache_misses = 12
 cache_sets = 0
@@ -2457,9 +2457,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["promoted_front_10.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["promoted_front_10.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["promoted_front_10.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -2470,7 +2470,7 @@ count = 1
 sql = "select * from users where id = any($?)"
 
 ["promoted_front_10.anonymous.warm"]
-queries = 8
+queries = 5
 cache_gets = 15
 cache_misses = 0
 cache_sets = 0
@@ -2491,16 +2491,16 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["promoted_front_10.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["promoted_front_10.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["promoted_front_10.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
 ["promoted_front_5.anonymous.cold"]
-queries = 11
+queries = 8
 cache_gets = 13
 cache_misses = 10
 cache_sets = 0
@@ -2529,9 +2529,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["promoted_front_5.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["promoted_front_5.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["promoted_front_5.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -2542,7 +2542,7 @@ count = 1
 sql = "select * from users where id = any($?)"
 
 ["promoted_front_5.anonymous.warm"]
-queries = 8
+queries = 5
 cache_gets = 13
 cache_misses = 0
 cache_sets = 0
@@ -2563,16 +2563,16 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["promoted_front_5.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["promoted_front_5.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["promoted_front_5.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
 ["registration_form.anonymous.post"]
-queries = 21
+queries = 18
 cache_gets = 3
 cache_misses = 0
 cache_sets = 0
@@ -2613,9 +2613,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 6
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["registration_form.anonymous.post".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["registration_form.anonymous.post".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["registration_form.anonymous.post".statements."select:users:02f3357e"]
 count = 1
@@ -2626,7 +2626,7 @@ count = 1
 sql = "select * from users where lower(mail) = lower($?) and tenant_id = $?"
 
 ["search.anonymous.cold"]
-queries = 16
+queries = 13
 cache_gets = 13
 cache_misses = 7
 cache_sets = 1
@@ -2671,16 +2671,16 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["search.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["search.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["search.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
 ["search.anonymous.warm"]
-queries = 12
+queries = 9
 cache_gets = 13
 cache_misses = 0
 cache_sets = 0
@@ -2713,16 +2713,16 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["search.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["search.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["search.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
 ["search.user.cold"]
-queries = 20
+queries = 17
 cache_gets = 14
 cache_misses = 7
 cache_sets = 1
@@ -2775,9 +2775,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 2
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["search.user.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["search.user.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["search.user.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -2788,7 +2788,7 @@ count = 2
 sql = "select * from users where id = $?"
 
 ["search.user.warm"]
-queries = 14
+queries = 11
 cache_gets = 14
 cache_misses = 0
 cache_sets = 0
@@ -2821,9 +2821,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["search.user.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["search.user.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["search.user.warm".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -2876,7 +2876,7 @@ count = 1
 sql = "select * from users where lower(mail) = lower($?) and tenant_id = $?"
 
 ["spread_carousel_20.anonymous.cold"]
-queries = 14
+queries = 11
 cache_gets = 20
 cache_misses = 12
 cache_sets = 0
@@ -2913,9 +2913,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_carousel_20.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_carousel_20.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_carousel_20.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -2930,7 +2930,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_carousel_20.anonymous.warm"]
-queries = 11
+queries = 8
 cache_gets = 20
 cache_misses = 0
 cache_sets = 0
@@ -2959,9 +2959,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_carousel_20.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_carousel_20.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_carousel_20.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -2972,7 +2972,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_carousel_5.anonymous.cold"]
-queries = 14
+queries = 11
 cache_gets = 18
 cache_misses = 10
 cache_sets = 0
@@ -3009,9 +3009,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_carousel_5.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_carousel_5.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_carousel_5.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -3026,7 +3026,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_carousel_5.anonymous.warm"]
-queries = 11
+queries = 8
 cache_gets = 18
 cache_misses = 0
 cache_sets = 0
@@ -3055,9 +3055,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_carousel_5.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_carousel_5.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_carousel_5.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -3068,7 +3068,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_gallery_20.anonymous.cold"]
-queries = 15
+queries = 12
 cache_gets = 13
 cache_misses = 5
 cache_sets = 0
@@ -3109,9 +3109,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_gallery_20.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_gallery_20.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_gallery_20.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -3126,7 +3126,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_gallery_20.anonymous.warm"]
-queries = 12
+queries = 9
 cache_gets = 13
 cache_misses = 0
 cache_sets = 0
@@ -3159,9 +3159,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_gallery_20.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_gallery_20.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_gallery_20.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -3172,7 +3172,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_gallery_5.anonymous.cold"]
-queries = 15
+queries = 12
 cache_gets = 13
 cache_misses = 5
 cache_sets = 0
@@ -3213,9 +3213,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_gallery_5.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_gallery_5.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_gallery_5.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -3230,7 +3230,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_gallery_5.anonymous.warm"]
-queries = 12
+queries = 9
 cache_gets = 13
 cache_misses = 0
 cache_sets = 0
@@ -3263,9 +3263,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_gallery_5.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_gallery_5.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_gallery_5.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -3276,7 +3276,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_grid_20.anonymous.cold"]
-queries = 14
+queries = 11
 cache_gets = 20
 cache_misses = 12
 cache_sets = 0
@@ -3313,9 +3313,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_grid_20.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_grid_20.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_grid_20.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -3330,7 +3330,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_grid_20.anonymous.warm"]
-queries = 11
+queries = 8
 cache_gets = 20
 cache_misses = 0
 cache_sets = 0
@@ -3359,9 +3359,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_grid_20.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_grid_20.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_grid_20.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -3372,7 +3372,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_grid_5.anonymous.cold"]
-queries = 14
+queries = 11
 cache_gets = 18
 cache_misses = 10
 cache_sets = 0
@@ -3409,9 +3409,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_grid_5.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_grid_5.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_grid_5.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -3426,7 +3426,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_grid_5.anonymous.warm"]
-queries = 11
+queries = 8
 cache_gets = 18
 cache_misses = 0
 cache_sets = 0
@@ -3455,9 +3455,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_grid_5.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_grid_5.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_grid_5.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -3468,7 +3468,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_table_20.anonymous.cold"]
-queries = 14
+queries = 11
 cache_gets = 20
 cache_misses = 13
 cache_sets = 0
@@ -3505,9 +3505,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_table_20.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_table_20.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_table_20.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -3522,7 +3522,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_table_20.anonymous.warm"]
-queries = 11
+queries = 8
 cache_gets = 20
 cache_misses = 0
 cache_sets = 0
@@ -3551,9 +3551,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_table_20.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_table_20.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_table_20.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -3564,7 +3564,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_table_5.anonymous.cold"]
-queries = 14
+queries = 11
 cache_gets = 18
 cache_misses = 11
 cache_sets = 0
@@ -3601,9 +3601,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_table_5.anonymous.cold".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_table_5.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_table_5.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
@@ -3618,7 +3618,7 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["spread_table_5.anonymous.warm"]
-queries = 11
+queries = 8
 cache_gets = 18
 cache_misses = 0
 cache_sets = 0
@@ -3647,9 +3647,9 @@ sql = "select key, value, updated from site_config where tenant_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["spread_table_5.anonymous.warm".statements."select:tile:cc3dd263"]
-count = 4
-sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+["spread_table_5.anonymous.warm".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"
 
 ["spread_table_5.anonymous.warm".statements."select:url_alias:8f9302ee"]
 count = 1
