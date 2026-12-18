@@ -3433,3 +3433,64 @@ on for every theme with palettes.
   were checked by eye and with axe).
 - **Not built here (BG87b):** the "Your own colours" control on the
   customise screen and its preview.
+
+## Part (k), first half: what this run built
+
+The gallery and the Colours group of the customise screen, for a site's
+owner. The Type, Layout and Header and images groups (BG27kb) and the live
+preview (part (l)) are not built: this screen saves, and Discard returns the
+controls to the saved values.
+
+- **Who may use the screens.** A network administrator (`administer
+  themes`) or a member holding the `owner` role on the request's site
+  (`admin_customise::require_themer`), checked on every route; anyone else
+  is refused. `administer themes` is a network only permission, so an owner
+  never holds it: the check is the role, and no permission was added. The
+  writer is `Writer::NetworkAdmin` or `Writer::SiteRole` to match, so the
+  site role allowlist (`SITE_ROLE_KEYS` and its prefix) still decides what
+  an owner may store.
+- **One write path.** "Use this theme", Save, Save and use this theme and
+  Reset are each `choice::write` (`theme_default`, `theme_settings.<theme>`),
+  so the screen stores exactly what `ThemeSettings::validate` returns. A save
+  sends the settings already stored with the screen's three options (scheme,
+  palette, accent) replaced, so what the screen does not own is kept. Reset
+  writes `{}`: every option back to the theme's default.
+- **The gallery** (`/admin/appearance`) lists `choice::available_stored`:
+  `themes_offered` plus the site's own `themes_extra`, never another site's
+  `extra_only` theme, and the same list guards the customise routes and the
+  screenshots (`/admin/appearance/<theme>/screenshot`, `?mode=dark` for the
+  dark one). A card shows both screenshots, the name, the `for` line, "Loads
+  N KB of fonts" when the defaults load more than the default budget
+  (`font_kb` of the defaults), Customise and Use this theme. A network
+  administrator also keeps the default and administration theme form, and
+  the cards of themes that failed to load.
+- **The Colours group.** Palettes are radio buttons whose label is the
+  palette's name, with a swatch of its page, surface, text and accent in both
+  modes drawn as SVG (a presentation attribute, so no inline style). The
+  accent is a radio group of up to three suggestions (the palette's own,
+  stored as `""`, and other palettes' accents in the mode the scheme shows)
+  and "Your own colour" with a colour input; each always carries its hex and
+  its plain name (`theme/colour_name.rs`, 32 names, nearest by OKLab distance,
+  each passed through `t()`). When `accent::adjust` moves the accent, the
+  asked colour and the shown one sit side by side with their hex values and
+  one sentence; when no lightness is readable the sentence says the palette's
+  own accent is used. The scheme is Device, Light or Dark.
+- **Action bar.** Sticky, with `scroll-padding-bottom` on the root: Save (or
+  "Save and use this theme" beside "Save for later" when the theme is not the
+  site's own), Discard and "Reset to theme defaults", which opens a
+  confirmation (a second form, so Enter in the controls never resets).
+- **The status region.** One `role="status"` element, empty on load. The
+  outcome of a post arrives as a redirect key (`said=saved|used|discarded|
+  reset`, mapped to fixed sentences, never echoed) which `customise.js` puts
+  in the region; without the script a `<noscript>` paragraph shows it. A
+  change of palette, scheme or accent fetches `/admin/appearance/customise/
+  accent`, an HTML fragment rendered from the same template as the page, and
+  the region receives only the sentences it holds, so an unadjusted choice
+  clears it. The script creates no live region and calls no `alert`.
+- **Tests.** `theme_gallery_test` (the offered list, Use this theme, a save
+  equal to what `validate` returns, Save and use, Reset and Discard, another
+  site's owner refused, CSRF on every post, the one status region and the
+  script's guard); `colour_name` unit tests; the `Theme accessibility` job's
+  `owner-screens.spec.mjs` signs in as the family journal's owner and runs
+  axe, reflow, focus, forced colours and text spacing on both screens in both
+  modes at 390 and 1440, then a keyboard run.

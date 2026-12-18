@@ -3,27 +3,46 @@
 {% block page_title %}{{ t(s="Themes") }}{% endblock page_title %}
 
 {% block content %}
-<p>{{ t(s="A theme is a set of templates and styles laid over the stock theme: a page the theme does not provide a template for is drawn by the stock one. Themes are directories under {dir}, each with a {file}.", dir="THEMES_DIR", file="theme.toml") }}</p>
+<p>{{ t(s="Pick the theme your site wears. Each card shows it in light and in dark. Customise opens its colours; Use this theme makes it your site's theme.") }}</p>
 
 <section class="admin-card" aria-labelledby="installed-themes-heading">
-    <h2 id="installed-themes-heading">{{ t(s="Installed themes") }}</h2>
-    <ul class="theme-list">
+    <h2 id="installed-themes-heading">{{ t(s="Themes") }}</h2>
+    <ul class="theme-list theme-gallery">
         {% for theme in themes %}
-        <li class="theme-card{% if theme.is_default %} theme-card--default{% endif %}">
-            {% if theme.has_screenshot %}
-            <img class="theme-card__screenshot" src="/admin/appearance/{{ theme.machine_name }}/screenshot" alt="{{ t(s='Screenshot of the {name} theme', name=theme.name) }}">
-            {% else %}
-            <div class="theme-card__screenshot theme-card__screenshot--none" aria-hidden="true">{{ theme.name }}</div>
-            {% endif %}
+        <li class="theme-card{% if theme.is_current %} theme-card--default{% endif %}" data-theme="{{ theme.machine_name }}">
+            <div class="theme-card__shots">
+                {% if theme.has_screenshot %}
+                <img class="theme-card__screenshot" src="/admin/appearance/{{ theme.machine_name }}/screenshot" alt="{{ t(s='The {name} theme in light mode', name=theme.name) }}" width="320" height="200" loading="lazy">
+                {% endif %}
+                {% if theme.has_dark_screenshot %}
+                <img class="theme-card__screenshot" src="/admin/appearance/{{ theme.machine_name }}/screenshot?mode=dark" alt="{{ t(s='The {name} theme in dark mode', name=theme.name) }}" width="320" height="200" loading="lazy">
+                {% endif %}
+                {% if not theme.has_screenshot and not theme.has_dark_screenshot %}
+                <div class="theme-card__screenshot theme-card__screenshot--none" aria-hidden="true">{{ theme.name }}</div>
+                {% endif %}
+            </div>
             <div class="theme-card__body">
-                <h3 class="theme-card__name">{{ theme.name }} <code class="theme-card__machine">{{ theme.machine_name }}</code></h3>
-                {% if theme.is_default %}<span class="theme-card__badge">{{ t(s="Default theme") }}</span>{% endif %}
+                <h3 class="theme-card__name">{{ theme.name }}</h3>
+                {% if theme.is_current %}<span class="theme-card__badge">{{ t(s="In use") }}</span>{% endif %}
                 {% if theme.is_admin %}<span class="theme-card__badge theme-card__badge--admin">{{ t(s="Administration theme") }}</span>{% endif %}
+                {% if theme.for_line %}<p class="theme-card__for">{{ t(s="For: {who}", who=theme.for_line) }}</p>{% endif %}
                 <p>{{ theme.description }}</p>
+                {% if theme.heavy_kb %}<p class="theme-card__weight">{{ t(s="Loads {kb} KB of fonts", kb=theme.heavy_kb) }}</p>{% endif %}
                 {% if theme.refused %}
-                <div class="notice notice--error" role="status">
+                <div class="notice notice--error">
                     <p><strong class="notice__label">{{ t(s="Error:") }}</strong> {{ t(s="This theme cannot be activated: its templates do not load. The site uses the stock theme in its place until they are fixed and the server is restarted.") }}</p>
                     <pre class="theme-card__refusal">{{ theme.refused }}</pre>
+                </div>
+                {% else %}
+                <div class="theme-card__actions">
+                    <a class="button button--secondary" href="/admin/appearance/customise?theme={{ theme.machine_name }}">{{ t(s="Customise") }}<span class="visually-hidden"> {{ theme.name }}</span></a>
+                    {% if not theme.is_current %}
+                    <form action="/admin/appearance/use" method="post" novalidate>
+                        <input type="hidden" name="_token" value="{{ csrf_token }}">
+                        <input type="hidden" name="theme" value="{{ theme.machine_name }}">
+                        <button class="button" type="submit">{{ t(s="Use this theme") }}<span class="visually-hidden"> {{ theme.name }}</span></button>
+                    </form>
+                    {% endif %}
                 </div>
                 {% endif %}
             </div>
@@ -32,8 +51,10 @@
     </ul>
 </section>
 
+{% if form %}
 <section class="admin-card" aria-labelledby="choose-themes-heading">
-    <h2 id="choose-themes-heading">{{ t(s="Choose themes") }}</h2>
+    <h2 id="choose-themes-heading">{{ t(s="Default and administration themes") }}</h2>
     {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </section>
+{% endif %}
 {% endblock content %}

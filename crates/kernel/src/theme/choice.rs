@@ -554,6 +554,18 @@ async fn stored_extra(pool: &sqlx::PgPool, tenant: Uuid) -> anyhow::Result<Vec<S
     )
 }
 
+/// The themes `tenant` may choose, by the stored `themes_offered` and its
+/// own `themes_extra` ([`available_to_site`]).
+pub async fn available_stored(
+    pool: &sqlx::PgPool,
+    themes: &[ThemeInfo],
+    tenant: Uuid,
+) -> anyhow::Result<Vec<String>> {
+    let offered = stored_offered(pool).await?;
+    let extra = stored_extra(pool, tenant).await?;
+    Ok(available_to_site(themes, offered.as_deref(), &extra))
+}
+
 /// Whether `tenant` may choose `name`, by the stored `themes_offered` and
 /// its own `themes_extra` ([`check_site_choice`]). A store that cannot be
 /// read is an error, never an unrestricted list.
