@@ -407,7 +407,9 @@ async fn chat_handler(
     // Execute streaming request using the same resolved provider used for budget check (no TOCTOU).
     // A failed start shows a sentence: the provider's own text is in the log
     // (`log_provider_failure`), never in the browser (B55).
-    let caller = AiCaller::user(uid, CHAT_USAGE_SOURCE);
+    let caller = AiCaller::user(uid, CHAT_USAGE_SOURCE).for_profile_surface(
+        profile.surface_key(crate::services::ai_profile::Surface::Chatbot, None),
+    );
     let stream = match state
         .ai_chat()
         .execute_streaming(messages, &config, &resolved, &caller)

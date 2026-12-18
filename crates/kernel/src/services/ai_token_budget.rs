@@ -320,6 +320,23 @@ pub struct ProviderUsageSummary {
     pub request_count: i64,
 }
 
+/// One AI call whose prompt was traced: the usage page's "recent answers".
+#[derive(Debug, Clone, Serialize)]
+pub struct TracedCall {
+    /// Epoch seconds of the call.
+    pub created: i64,
+    /// Who made the call: `kernel_chat`, `kernel_assistant`.
+    pub source: String,
+    /// The person it was made for, `anonymous` for a visitor.
+    pub user_name: String,
+    /// The model that answered.
+    pub model: String,
+    /// SHA 256 of the system message sent, as lowercase hex.
+    pub prompt_hash: String,
+    /// The AI profile surface the message was assembled for.
+    pub profile_surface: String,
+}
+
 /// Summary of token usage by user.
 #[derive(Debug, Clone, Serialize)]
 pub struct UserUsageSummary {
@@ -543,13 +560,28 @@ impl AiTokenBudgetService {
 
     /// Record a usage entry in `ai_usage_log`.
     pub async fn record_usage(&self, pool: &PgPool, entry: UsageLogEntry) -> Result<()> {
+        self.record_usage_traced(pool, entry, None).await
+    }
+
+    /// Record a usage entry in `ai_usage_log`, with the prompt it came from.
+    ///
+    /// `trace` is `(prompt_hash, profile_surface)`: the SHA 256 of the system
+    /// message that was sent as lowercase hex, and the AI profile surface it
+    /// was assembled for. The prompt text is never stored.
+    pub async fn record_usage_traced(
+        &self,
+        pool: &PgPool,
+        entry: UsageLogEntry,
+        trace: Option<(String, String)>,
+    ) -> Result<()> {
+        let (prompt_hash, profile_surface) = trace.unzip();
         sqlx::query(
             r#"
             INSERT INTO ai_usage_log
                 (user_id, plugin_name, provider_id, operation, model,
                  prompt_tokens, completion_tokens, total_tokens, latency_ms,
-                 cost_estimate)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                 cost_estimate, prompt_hash, profile_surface)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             "#,
         )
         .bind(entry.user_id)
@@ -562,6 +594,8 @@ impl AiTokenBudgetService {
         .bind(entry.total_tokens)
         .bind(entry.latency_ms)
         .bind(entry.cost_estimate)
+        .bind(prompt_hash)
+        .bind(profile_surface)
         .execute(pool)
         .await
         .context("failed to insert ai_usage_log entry")?;
@@ -1034,6 +1068,39 @@ impl AiTokenBudgetService {
                     provider_id,
                     total_tokens,
                     request_count,
+                },
+            )
+            .collect())
+    }
+
+    /// The latest `limit` calls that recorded a prompt hash, newest first.
+    pub async fn recent_traced_calls(&self, limit: i64) -> Result<Vec<TracedCall>> {
+        let rows = sqlx::query_as::<_, (i64, String, Option<String>, String, String, String)>(
+            r#"
+            SELECT l.created, l.plugin_name, u.name, l.model,
+                   l.prompt_hash, COALESCE(l.profile_surface, '')
+            FROM ai_usage_log l
+            LEFT JOIN users u ON l.user_id = u.id
+            WHERE l.prompt_hash IS NOT NULL
+            ORDER BY l.created DESC
+            LIMIT $1
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.db)
+        .await
+        .context("failed to query traced calls")?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(created, source, user_name, model, prompt_hash, profile_surface)| TracedCall {
+                    created,
+                    source,
+                    user_name: user_name.unwrap_or_else(|| "anonymous".to_string()),
+                    model,
+                    prompt_hash,
+                    profile_surface,
                 },
             )
             .collect())

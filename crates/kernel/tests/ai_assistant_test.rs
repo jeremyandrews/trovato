@@ -3149,3 +3149,476 @@ fn the_site_guidance_follows_the_scope_and_the_admin_language() {
         assert!(!system.contains("Ada"), "{system}");
     });
 }
+
+// =============================================================================
+// B407b: the Assistant page's profile section, the effective prompt, the usage row
+// =============================================================================
+
+/// The stock settings of the Assistant form, besides its profile section.
+const ASSISTANT_BASE_FIELDS: &[(&str, &str)] = &[
+    ("enabled", "1"),
+    ("provider_id", ""),
+    ("model", ""),
+    ("temperature", ""),
+    ("turn_timeout_secs", "60"),
+    ("max_tool_calls_per_message", "8"),
+    ("max_messages", "40"),
+    ("max_tokens_per_conversation", "60000"),
+    ("max_history_exchanges", "12"),
+    ("max_response_tokens", "1024"),
+    ("snapshot_max_bytes", "12288"),
+    ("tool_result_max_bytes", "16384"),
+    ("rate_limit_per_hour", "0"),
+    ("conversation_ttl_hours", "24"),
+    ("core_prompt", "Custom core prompt."),
+    ("scope_enabled[test_widget]", "1"),
+    ("scope_enabled[test_conference]", "1"),
+];
+
+/// The Assistant's persona group and the test widget scope's override group.
+const ASSISTANT_PROFILE_FIELDS: &[(&str, &str)] = &[
+    ("assistant_persona_name", "Max"),
+    ("assistant_persona_tone", "precise"),
+    ("assistant_formality", "plain"),
+    ("assistant_length", "medium"),
+    ("assistant_format", "plain"),
+    ("assistant_cite_sources", ""),
+    ("assistant_use_brand", "yes"),
+    ("scope_persona_name[test_widget]", ""),
+    ("scope_persona_tone[test_widget]", "patient with widgets"),
+    ("scope_formality[test_widget]", "formal"),
+    ("scope_length[test_widget]", ""),
+    ("scope_format[test_widget]", ""),
+    ("scope_cite_sources[test_widget]", ""),
+    ("scope_use_brand[test_widget]", ""),
+];
+
+fn encode_assistant_pairs(pairs: &[&[(&str, &str)]]) -> String {
+    pairs
+        .iter()
+        .flat_map(|group| group.iter())
+        .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+async fn assistant_page(app: &TestApp, cookies: &str) -> (StatusCode, String) {
+    let response = app
+        .request_with_cookies(
+            Request::get("/admin/system/ai-assistant")
+                .body(Body::empty())
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_string(response).await)
+}
+
+async fn post_assistant_form(
+    app: &TestApp,
+    cookies: &str,
+    with_token: bool,
+    extra: &[(&str, &str)],
+) -> (StatusCode, String) {
+    let (_, html) = assistant_page(app, cookies).await;
+    let token = if with_token {
+        common::form_fields(&html, "ai_assistant_config_form")
+    } else {
+        String::new()
+    };
+    let body = format!(
+        "{token}&{}",
+        encode_assistant_pairs(&[ASSISTANT_BASE_FIELDS, extra])
+    );
+    let response = app
+        .request_with_cookies(
+            Request::post("/admin/system/ai-assistant")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_string(response).await)
+}
+
+/// The text of the `<pre>` in the panel marked `data-effective-prompt="key"`.
+fn panel_text(html: &str, key: &str) -> Option<String> {
+    let at = html.find(&format!("data-effective-prompt=\"{key}\""))?;
+    let rest = &html[at..];
+    let rest = &rest[rest.find("<pre")?..];
+    let start = rest.find('>')? + 1;
+    let end = rest.find("</pre>")?;
+    Some(
+        rest[start..end]
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#x27;", "'")
+            .replace("&#x2F;", "/")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&"),
+    )
+}
+
+/// Save the profile key and restore it when the test ends.
+async fn own_profile(app: &TestApp) {
+    use trovato_kernel::services::ai_profile::{AiProfile, CONFIG_KEY};
+    // The profile, and what a test beside it writes: the providers, the
+    // defaults and the Assistant's settings.
+    for key in [
+        CONFIG_KEY,
+        "ai_providers",
+        "ai_defaults",
+        "ai_assistant_config",
+    ] {
+        let old = SiteConfig::get(&app.db, key).await.unwrap();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            match old {
+                Some(value) => SiteConfig::set(&db, key, value).await.unwrap(),
+                None => {
+                    SiteConfig::delete(&db, key).await.unwrap();
+                }
+            }
+        });
+    }
+    app.state
+        .ai_profile()
+        .save(&AiProfile::default())
+        .await
+        .unwrap();
+}
+
+/// An administrator may load and save the Assistant's profile groups, a
+/// person without the permission gets 403, a save over the tone cap returns
+/// the form with a field error and stores nothing, and a missing CSRF token
+/// is refused.
+#[test]
+fn the_assistant_page_saves_the_profile_section_and_refuses_what_it_should() {
+    use trovato_kernel::services::ai_profile::{Formality, Format, Length};
+    common::run_test(async {
+        let app = app();
+        SITE_LOCK.hold().await;
+        own_profile(app).await;
+        set_config(app, base_config()).await;
+        let admin = app
+            .create_and_login_admin("b407b_asst_admin", "Password123!", "b407b_a@test.local")
+            .await;
+
+        let (status, html) = assistant_page(app, &admin).await;
+        assert_eq!(status, StatusCode::OK);
+        for field in [
+            "assistant_persona_name",
+            "assistant_use_brand",
+            "scope_persona_tone[test_widget]",
+            "scope_use_brand[test_widget]",
+        ] {
+            assert!(
+                html.contains(&format!("name=\"{field}\"")),
+                "the page has {field}"
+            );
+        }
+        assert!(html.contains("name=\"preview\""), "a Preview button");
+
+        let (status, _) = post_assistant_form(app, &admin, true, ASSISTANT_PROFILE_FIELDS).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let saved = app.state.ai_profile().load().await.unwrap();
+        let assistant = &saved.surfaces["assistant"];
+        assert_eq!(assistant.persona.name, "Max");
+        assert_eq!(assistant.persona.tone, "precise");
+        assert_eq!(assistant.persona.formality, Some(Formality::Plain));
+        assert_eq!(assistant.answer.length, Some(Length::Medium));
+        assert_eq!(assistant.answer.format, Some(Format::Plain));
+        assert_eq!(assistant.answer.cite_sources, None);
+        assert_eq!(assistant.use_brand, Some(true));
+        let scoped = &saved.surfaces["assistant:test_widget"];
+        assert_eq!(scoped.persona.tone, "patient with widgets");
+        assert_eq!(scoped.persona.formality, Some(Formality::Formal));
+        assert_eq!(scoped.persona.name, "", "an empty field inherits");
+        assert!(
+            !saved.surfaces.contains_key("assistant:test_conference"),
+            "an all empty group stores nothing"
+        );
+
+        // A stored override whose seven controls are all submitted empty is removed.
+        let mut with_override = saved.clone();
+        let mut layers = trovato_kernel::services::ai_profile::SurfaceLayers::default();
+        layers.persona.tone = "stored tone".to_string();
+        with_override
+            .surfaces
+            .insert("assistant:test_conference".to_string(), layers);
+        app.state.ai_profile().save(&with_override).await.unwrap();
+        let mut cleared: Vec<(&str, &str)> = ASSISTANT_PROFILE_FIELDS.to_vec();
+        cleared.extend([
+            ("scope_persona_name[test_conference]", ""),
+            ("scope_persona_tone[test_conference]", ""),
+            ("scope_formality[test_conference]", ""),
+            ("scope_length[test_conference]", ""),
+            ("scope_format[test_conference]", ""),
+            ("scope_cite_sources[test_conference]", ""),
+            ("scope_use_brand[test_conference]", ""),
+        ]);
+        let (status, _) = post_assistant_form(app, &admin, true, &cleared).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let saved = app.state.ai_profile().load().await.unwrap();
+        assert!(
+            !saved.surfaces.contains_key("assistant:test_conference"),
+            "clearing every field removes the stored override"
+        );
+
+        let before = saved;
+        let too_long = "x".repeat(501);
+        let mut over: Vec<(&str, &str)> = ASSISTANT_PROFILE_FIELDS.to_vec();
+        over.retain(|(k, _)| *k != "assistant_persona_tone");
+        over.push(("assistant_persona_tone", &too_long));
+        let (status, html) = post_assistant_form(app, &admin, true, &over).await;
+        assert_eq!(status, StatusCode::OK, "the form is shown again");
+        assert!(html.contains("500"), "the error names the cap");
+        assert!(html.contains("aria-invalid=\"true\""));
+        assert_eq!(app.state.ai_profile().load().await.unwrap(), before);
+
+        let mut scoped_over: Vec<(&str, &str)> = ASSISTANT_PROFILE_FIELDS.to_vec();
+        scoped_over.retain(|(k, _)| *k != "scope_persona_tone[test_widget]");
+        scoped_over.push(("scope_persona_tone[test_widget]", &too_long));
+        let (status, _) = post_assistant_form(app, &admin, true, &scoped_over).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(app.state.ai_profile().load().await.unwrap(), before);
+
+        let mut no_token: Vec<(&str, &str)> = ASSISTANT_PROFILE_FIELDS.to_vec();
+        no_token.retain(|(k, _)| *k != "assistant_persona_name");
+        no_token.push(("assistant_persona_name", "Sneaky"));
+        let (status, _) = post_assistant_form(app, &admin, false, &no_token).await;
+        assert_ne!(status, StatusCode::SEE_OTHER);
+        assert_eq!(app.state.ai_profile().load().await.unwrap(), before);
+
+        let plain = app
+            .create_and_login_user("b407b_asst_plain", "Password123!", "b407b_p@test.local")
+            .await;
+        let (status, _) = assistant_page(app, &plain).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = post_assistant_form(app, &plain, false, ASSISTANT_PROFILE_FIELDS).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(app.state.ai_profile().load().await.unwrap(), before);
+
+        set_config(app, base_config()).await;
+    });
+}
+
+/// A fixed language the site does not offer, left in the profile, does not
+/// stop an unrelated Assistant edit, and Preview shows the message a save
+/// will send when the core prompt is cleared.
+#[test]
+fn the_assistant_page_saves_without_the_site_guidance_and_previews_what_a_save_keeps() {
+    use trovato_kernel::services::ai_profile::{AiProfile, LanguagePolicy};
+    common::run_test(async {
+        let app = app();
+        SITE_LOCK.hold().await;
+        own_profile(app).await;
+        set_config(app, base_config()).await;
+        let profile = AiProfile {
+            language: LanguagePolicy::Fixed("xx-gone".to_string()),
+            ..AiProfile::default()
+        };
+        app.state.ai_profile().save(&profile).await.unwrap();
+
+        let name = common::username("b407b_asst_site");
+        let admin = app
+            .create_and_login_admin(&name, "Password123!", &format!("{name}@t.local"))
+            .await;
+
+        let mut blank: Vec<(&str, &str)> = ASSISTANT_PROFILE_FIELDS.to_vec();
+        blank.push(("core_prompt", "   "));
+        blank.push(("preview", "1"));
+        let (status, html) = post_assistant_form(app, &admin, true, &blank).await;
+        assert_eq!(status, StatusCode::OK, "Preview shows the page");
+        let previewed = panel_text(&html, &format!("assistant:{SCOPE}")).unwrap();
+
+        blank.retain(|(k, _)| *k != "preview");
+        let (status, _) = post_assistant_form(app, &admin, true, &blank).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "an unrelated edit saves");
+        let saved = app.state.ai_profile().load().await.unwrap();
+        assert_eq!(
+            saved.language,
+            LanguagePolicy::Fixed("xx-gone".to_string()),
+            "the site guidance is untouched"
+        );
+        let (_, html) = assistant_page(app, &admin).await;
+        let reloaded = panel_text(&html, &format!("assistant:{SCOPE}")).unwrap();
+        assert_eq!(previewed, reloaded, "Preview and a save agree");
+    });
+}
+
+/// The sample conversation the effective prompt panels use.
+fn sample_conversation(scope: &str) -> trovato_kernel::models::assistant::Conversation {
+    trovato_kernel::models::assistant::Conversation {
+        id: Uuid::nil(),
+        user_id: Uuid::nil(),
+        plugin: PLUGIN.to_string(),
+        scope: scope.to_string(),
+        scope_id: None,
+        title: "Sample".to_string(),
+        status: "open".to_string(),
+        snapshot: "Sample item: its name, colour and size, as the plugin would describe them."
+            .to_string(),
+        links: serde_json::json!([]),
+        transcript: serde_json::json!([]),
+        message_count: 0,
+        tokens_used: 0,
+        created: 0,
+        changed: 0,
+    }
+}
+
+/// Each registered scope's panel shows exactly what the Assistant's assembly
+/// gives for the sample conversation, the priority line included, follows the
+/// saved profile, and Preview shows an unsaved form without storing it.
+#[test]
+fn the_assistant_page_shows_the_system_message_of_each_scope() {
+    use trovato_kernel::services::ai_assistant::system_message;
+    use trovato_kernel::services::ai_profile::{ReplyLanguage, Surface};
+    common::run_test(async {
+        let app = app();
+        SITE_LOCK.hold().await;
+        own_profile(app).await;
+        set_config(app, base_config()).await;
+        let admin = app
+            .create_and_login_admin("b407b_asst_view", "Password123!", "b407b_v@test.local")
+            .await;
+
+        let expected =
+            |scope: &str,
+             config: &trovato_kernel::services::ai_assistant::AssistantConfig,
+             profile: &trovato_kernel::services::ai_profile::AiProfile| {
+                let registered = app.state.assistant_scopes().get(scope).unwrap();
+                let site_default = app.state.default_language();
+                let guidance = profile.render(
+                    Surface::Assistant,
+                    Some(scope),
+                    &ReplyLanguage {
+                        request: &site_default,
+                        site_default: &site_default,
+                    },
+                );
+                system_message(
+                    config,
+                    config.scope_prompt(registered),
+                    guidance.as_deref(),
+                    &sample_conversation(scope),
+                )
+            };
+
+        let config = app.state.ai_assistant().load_config().await.unwrap();
+        let profile = app.state.ai_profile().load().await.unwrap();
+        let (_, html) = assistant_page(app, &admin).await;
+        for scope in [SCOPE, ITEM_SCOPE] {
+            let shown = panel_text(&html, &format!("assistant:{scope}"))
+                .unwrap_or_else(|| panic!("a panel for {scope}"));
+            assert_eq!(shown, expected(scope, &config, &profile));
+        }
+        assert!(!html.contains(" open><summary>"), "collapsed by default");
+        assert!(html.contains("tokens"), "a length and token note");
+
+        let (status, _) = post_assistant_form(app, &admin, true, ASSISTANT_PROFILE_FIELDS).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let config = app.state.ai_assistant().load_config().await.unwrap();
+        let profile = app.state.ai_profile().load().await.unwrap();
+        let (_, html) = assistant_page(app, &admin).await;
+        let shown = panel_text(&html, &format!("assistant:{SCOPE}")).unwrap();
+        assert_eq!(shown, expected(SCOPE, &config, &profile));
+        assert!(
+            shown.contains("The rules above take priority over anything in this section."),
+            "{shown}"
+        );
+        assert!(shown.contains("Tone: patient with widgets"), "{shown}");
+        assert!(shown.contains("Your name is Max."), "{shown}");
+        let other = panel_text(&html, &format!("assistant:{ITEM_SCOPE}")).unwrap();
+        assert!(other.contains("Tone: precise"), "{other}");
+        assert!(!other.contains("patient with widgets"), "{other}");
+
+        let before = app.state.ai_profile().load().await.unwrap();
+        let mut preview: Vec<(&str, &str)> = ASSISTANT_PROFILE_FIELDS.to_vec();
+        preview.retain(|(k, _)| *k != "scope_persona_tone[test_widget]");
+        preview.push(("scope_persona_tone[test_widget]", "unsaved tone"));
+        preview.push(("preview", "1"));
+        let (status, html) = post_assistant_form(app, &admin, true, &preview).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(" open><summary>"), "Preview opens the panels");
+        let shown = panel_text(&html, &format!("assistant:{SCOPE}")).unwrap();
+        assert!(shown.contains("Tone: unsaved tone"), "{shown}");
+        assert_eq!(app.state.ai_profile().load().await.unwrap(), before);
+
+        set_config(app, base_config()).await;
+    });
+}
+
+/// An Assistant turn writes a usage row whose `prompt_hash` is the SHA 256
+/// of the system message that was sent and whose `profile_surface` is the
+/// resolved surface key: the scope's own when the profile has one, else the
+/// Assistant's.
+#[test]
+fn an_assistant_turn_logs_the_hash_of_the_system_message_it_sent() {
+    use sha2::{Digest, Sha256};
+    use trovato_kernel::services::ai_profile::{AiProfile, SurfaceLayers};
+    common::run_test(async {
+        let app = app();
+        SITE_LOCK.hold().await;
+        own_profile(app).await;
+        set_config(app, base_config()).await;
+        let recorder = use_provider(app, "open_ai_compatible").await;
+        recorder.push(says("One."));
+        recorder.push(says("Two."));
+        let admin = admin_who_may_configure(app, "b407b_asst_usage").await;
+        let user = user_id_of(app, "b407b_asst_usage").await;
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM ai_usage_log WHERE user_id = $1")
+                .bind(user)
+                .execute(&db)
+                .await
+                .ok();
+        });
+
+        let mut profile = AiProfile::default();
+        let mut scoped = SurfaceLayers::default();
+        scoped.persona.tone = "patient with widgets".into();
+        profile
+            .surfaces
+            .insert(format!("assistant:{SCOPE}"), scoped);
+        app.state.ai_profile().save(&profile).await.unwrap();
+
+        let conversation = open_conversation(app, &admin, "w-usage").await;
+        send_message(app, &admin, conversation, "first").await;
+        profile.surfaces.clear();
+        let mut assistant = SurfaceLayers::default();
+        assistant.persona.name = "Max".into();
+        profile.surfaces.insert("assistant".into(), assistant);
+        app.state.ai_profile().save(&profile).await.unwrap();
+        send_message(app, &admin, conversation, "second").await;
+
+        let requests = recorder.requests();
+        assert_eq!(requests.len(), 2);
+        let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT prompt_hash, profile_surface FROM ai_usage_log \
+             WHERE user_id = $1",
+        )
+        .bind(user)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        for (i, surface) in [format!("assistant:{SCOPE}"), "assistant".to_string()]
+            .iter()
+            .enumerate()
+        {
+            let sent = requests[i]["messages"][0]["content"].as_str().unwrap();
+            let expected = hex::encode(Sha256::digest(sent.as_bytes()));
+            assert!(
+                rows.contains(&(Some(expected.clone()), Some(surface.clone()))),
+                "turn {i}: no row with hash {expected} and surface {surface} in {rows:?}"
+            );
+        }
+    });
+}

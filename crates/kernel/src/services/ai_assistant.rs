@@ -654,6 +654,9 @@ pub struct TurnRequest {
     /// The site's guidance for this scope, rendered from its AI profile
     /// ([`crate::services::ai_profile`]), or `None` when it has none.
     pub guidance: Option<String>,
+    /// The key of the AI profile surface the guidance resolved from, recorded
+    /// with each model call in the usage log.
+    pub profile_surface: String,
 }
 
 /// One SSE event, as the client sees it.
@@ -673,7 +676,7 @@ pub fn run_turn(
     request: TurnRequest,
 ) -> impl futures_core::Stream<Item = Value> + Send {
     async_stream::stream! {
-        let TurnRequest { conversation, scope, config, resolved, user, guidance } = request;
+        let TurnRequest { conversation, scope, config, resolved, user, guidance, profile_surface } = request;
         let db = state.db().clone();
         let conversation_id = conversation.id;
         let started = Instant::now();
@@ -721,7 +724,12 @@ pub fn run_turn(
             };
             let completion: ChatCompletion = match state
                 .ai_providers()
-                .chat_once(&resolved, &AiCaller::for_context(&user, USAGE_PLUGIN), &request)
+                .chat_once(
+                    &resolved,
+                    &AiCaller::for_context(&user, USAGE_PLUGIN)
+                        .for_profile_surface(profile_surface.clone()),
+                    &request,
+                )
                 .await
             {
                 Ok(completion) => completion,

@@ -361,6 +361,23 @@ async fn render_dashboard(
     context.insert("period_label", config.period.label());
     context.insert("provider_usage", &provider_usage);
     context.insert("user_usage", &user_usage);
+    let recent: Vec<serde_json::Value> = budget_svc
+        .recent_traced_calls(20)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|call| {
+            serde_json::json!({
+                "created": call.created,
+                "source": call.source,
+                "user_name": call.user_name,
+                "model": call.model,
+                "prefix": call.prompt_hash.chars().take(8).collect::<String>(),
+                "profile_surface": call.profile_surface,
+            })
+        })
+        .collect();
+    context.insert("recent_calls", &recent);
     context.insert("form", &form_html);
     context.insert("path", BASE);
 
