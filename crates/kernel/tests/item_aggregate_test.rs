@@ -884,7 +884,7 @@ fn the_tag_page_pages_by_cursor_with_no_total() {
 }
 
 /// The tag index's keyset read visits at most one page of entries for a tag
-/// on 20,000 posts at a deep cursor, at production statistics: the rows and
+/// on 100,000 posts at a deep cursor, at production statistics: the rows and
 /// pages of a far larger table written into `pg_class` after the last
 /// `ANALYZE`, with autovacuum off so nothing writes them back. The seed skips
 /// the item table's own triggers (search text, field copies), which this read
@@ -934,7 +934,7 @@ fn the_keyset_read_visits_one_page_at_a_deep_cursor() {
                                sticky, fields, language, item_group_id, tenant_id) \
              SELECT md5('bg11p7:' || n)::uuid, 'page', 'seed ' || n, $1, 1, n, n, 0, 0, '{}', \
                     'en', md5('bg11p7:' || n)::uuid, $2 \
-             FROM generate_series(1, 20000) n",
+             FROM generate_series(1, 100000) n",
         )
         .bind(Uuid::nil())
         .bind(tenant)
@@ -956,9 +956,9 @@ fn the_keyset_read_visits_one_page_at_a_deep_cursor() {
         for sql in [
             "ALTER TABLE item_tag_index SET (autovacuum_enabled = false)",
             "ANALYZE item_tag_index",
-            // Five hundred times the rows in five hundred times the pages:
-            // what a site with ten million tagged posts reports.
-            "UPDATE pg_class SET reltuples = reltuples * 500, relpages = relpages * 500 \
+            // A hundred times the rows in a hundred times the pages: what a
+            // site with ten million tagged posts reports.
+            "UPDATE pg_class SET reltuples = reltuples * 100, relpages = relpages * 100 \
              WHERE oid IN (SELECT indexrelid FROM pg_index \
                            WHERE indrelid = 'item_tag_index'::regclass \
                            UNION SELECT 'item_tag_index'::regclass)",
@@ -966,7 +966,7 @@ fn the_keyset_read_visits_one_page_at_a_deep_cursor() {
             sqlx::query(sql).execute(pool).await.expect(sql);
         }
 
-        // A deep cursor: past 18,000 of the tag's 20,000 entries.
+        // A deep cursor: past 90,000 of the tag's 100,000 entries.
         let page: i64 = 51;
         let plan: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN (ANALYZE, FORMAT JSON) {}",
@@ -974,7 +974,7 @@ fn the_keyset_read_visits_one_page_at_a_deep_cursor() {
         )))
         .bind(tenant)
         .bind(t)
-        .bind(2_000_i64)
+        .bind(10_000_i64)
         .bind(Uuid::max())
         .bind(page)
         .fetch_one(pool)
