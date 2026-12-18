@@ -644,7 +644,7 @@ fn check_accent(value: &str) -> Result<Option<String>, SettingsError> {
 }
 
 /// `""` is off; otherwise exactly `page`, `text` and `accent`, each
-/// `#rrggbb`, lowercased, on a theme with palettes. Whether the colours can
+/// `#rrggbb`, lowercased. Whether the colours can
 /// be made readable is [`ThemeSettings::validate`]'s check, made on writes
 /// only.
 fn check_custom_palette(value: &Value) -> Result<Option<CustomPalette>, SettingsError> {
@@ -1135,7 +1135,9 @@ impl ManifestSettings {
         let fits = |font: FontId| options.fonts.contains(&font);
         let mut defaults = ThemeSettings {
             palette: match &inherited.palette {
-                Some(id) if palettes.iter().any(|p| &p.id == id) => Some(id.clone()),
+                Some(id) if !base_is_stock && palettes.iter().any(|p| &p.id == id) => {
+                    Some(id.clone())
+                }
                 _ => palettes.first().map(|p| p.id.clone()),
             },
             font_heading: if fits(inherited.font_heading) {
