@@ -857,8 +857,6 @@ Stock uses palette tokens for its chrome. The header tints the header surface an
   - `--code-punctuation` is `--text` (`--gray-900`).
   Stock uses these same values in both modes. Without a site sheet,
   administration pages use the component sheet defaults. A test
-  its first gradient's centre lies over the faint third, at any viewport;
-  stock's `pre` has no background, so code sits on the mesh). A test
   holds every role of every palette, in both modes and with every
   accent of the colour vision test, to 4.5:1 on every surface, and asserts
   the sheet itself sets the values a palette must set. Tokens differ by hue
