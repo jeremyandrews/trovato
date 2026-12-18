@@ -2471,7 +2471,10 @@ impl AdminAi {
         tz: chrono_tz::Tz,
     ) -> Self {
         let (_, notices) = state.ai_providers().switch_view(ai_switch);
-        let can_manage = viewer.can(super::admin_ai_switch::PERMISSION);
+        // The switch is an install page: on a Site's host there is nowhere
+        // to lead (BG102).
+        let can_manage =
+            viewer.can(super::admin_ai_switch::PERMISSION) && path_exists_here(AI_SWITCH_PATH);
         Self {
             notices: notices.iter().map(|n| AiNoticeView::new(n, tz)).collect(),
             can_manage,

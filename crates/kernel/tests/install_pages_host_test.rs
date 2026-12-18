@@ -309,6 +309,17 @@ fn install_pages_are_listed_on_the_install_only() {
                 );
             }
         }
+        // Nor does the line under the dashboard's heading lead to the AI
+        // switch, an install page, where it does not exist.
+        assert!(
+            !listed(&site_dashboard, "/admin/system/ai"),
+            "a Site's dashboard leads to the AI switch"
+        );
+        let (_, network_dashboard) = get(app, NETWORK_HOST, &on_network, "/admin").await;
+        assert!(
+            listed(&network_dashboard, "/admin/system/ai"),
+            "the network dashboard leads to the AI switch"
+        );
         assert!(
             site_sidebar.iter().any(|l| l == SITE_PAGE)
                 || sidebar_links(&site_dashboard)
