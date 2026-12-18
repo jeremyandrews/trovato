@@ -62,6 +62,11 @@ fn role_key(label: &str) -> String {
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
+/// The registration mode is install wide, and other tests, in this process and
+/// in any other on the database, open and restore it too. Named for the
+/// setting, as every test that changes it names its lock, so they take turns.
+static REGISTRATION: common::SiteLock = common::SiteLock::new("user_registration");
+
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
@@ -303,6 +308,10 @@ fn an_invalid_bearer_value_is_limited_per_ip() {
 fn three_registrations_an_hour_succeed_and_the_fourth_is_refused() {
     run_test(async {
         let app = app();
+        // Held until this test's cleanups have run, so the restore below is
+        // inside the turn and no other copy of this test, nor any other test
+        // that sets the mode, closes registration between the four requests.
+        REGISTRATION.hold().await;
 
         let previous = SiteConfig::get(&app.db, "user_registration")
             .await
