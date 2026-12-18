@@ -998,6 +998,49 @@ async fn run_batch_job(
     }
 }
 
+/// Run one gather export job: one window of one export.
+///
+/// The step deletes its own queue row in the transaction that records the
+/// part, so a delivery that is repeated finds nothing to do. A step that errs
+/// (storage or the database failed) is the queue's retry; the export is failed
+/// only when the retries are spent, and a retry reads the same window again.
+async fn run_gather_export_job(
+    pool: PgPool,
+    executor: Arc<crate::batch::GatherExportExecutor>,
+    job: ClaimedJob,
+) -> Result<JobOutcome> {
+    let Some((export_id, part)) = crate::batch::job_of(&job.payload) else {
+        // A kernel-produced payload is always well-formed; discard the rest.
+        warn!(
+            row_id = job.id,
+            "malformed gather export job payload; discarding"
+        );
+        mark_job_succeeded(&pool, job.id).await?;
+        return Ok(JobOutcome::Succeeded);
+    };
+    match executor.step(export_id, part, job.id).await {
+        Ok(()) => {
+            mark_job_succeeded(&pool, job.id).await?;
+            Ok(JobOutcome::Succeeded)
+        }
+        Err(e) => {
+            // The full chain (database and storage details) goes to the log and
+            // the queue row; the requester is told only that it failed.
+            let err = format!("gather export job failed: {e:#}");
+            let outcome =
+                mark_job_failed(&pool, &job, crate::batch::KERNEL_GATHER_EXPORT_PLUGIN, &err)
+                    .await?;
+            if matches!(outcome, JobOutcome::DeadLettered) {
+                warn!(%export_id, error = %err, "gather export job dead-lettered");
+                executor
+                    .abandon(export_id, part, "The export could not be completed.")
+                    .await;
+            }
+            Ok(outcome)
+        }
+    }
+}
+
 /// Redis key holding the sites `tap_cron` visits first in the next tick: those
 /// the last tick had no time for, then those it cut off.
 const TAP_CRON_RESUME_KEY: &str = "cron:tap_cron_resume";
@@ -1145,6 +1188,9 @@ pub struct CronService {
     /// `None` in a harness that builds a `CronService` on its own: the drain
     /// then claims nothing.
     batch_executor: Option<Arc<crate::batch::BatchExecutor>>,
+    /// Runs the gather export jobs of the kernel queue
+    /// ([`crate::batch::KERNEL_GATHER_EXPORT_PLUGIN`]).
+    gather_export_executor: Option<Arc<crate::batch::GatherExportExecutor>>,
     /// The gather service the background dispatch services carry for the
     /// `query` host interface. `None` only in a harness that builds a
     /// `CronService` on its own; a `query` call from `tap_cron` or
@@ -1224,6 +1270,7 @@ impl CronService {
             items: None,
             groups: None,
             batch_executor: None,
+            gather_export_executor: None,
             gather: None,
             doc_convert: None,
             pagefind_enabled: false,
@@ -1261,6 +1308,7 @@ impl CronService {
             items: None,
             groups: None,
             batch_executor: None,
+            gather_export_executor: None,
             gather: None,
             doc_convert: None,
             pagefind_enabled: false,
@@ -1410,6 +1458,14 @@ impl CronService {
     /// Set the executor the kernel batch queue is drained with.
     pub fn set_batch_executor(&mut self, executor: Arc<crate::batch::BatchExecutor>) {
         self.batch_executor = Some(executor);
+    }
+
+    /// Set the executor the kernel gather export queue is drained with.
+    pub fn set_gather_export_executor(
+        &mut self,
+        executor: Arc<crate::batch::GatherExportExecutor>,
+    ) {
+        self.gather_export_executor = Some(executor);
     }
 
     /// Set the gather service `tap_cron` and `tap_queue_worker` reach the
@@ -2111,6 +2167,40 @@ impl CronService {
                 Some(Err(e)) => warn!(error = %e, "batch queue drain failed"),
                 None => {}
             }
+            match bounded(
+                "gather_export_jobs",
+                self.drain_timeout(),
+                &mut tasks_run,
+                self.drain_gather_export_jobs(),
+            )
+            .await
+            {
+                Some(Ok(stats)) => {
+                    if stats.total() > 0 || stats.errors > 0 {
+                        tasks_run.push(format!("gather_export_jobs: {}", stats.total()));
+                    }
+                }
+                Some(Err(e)) => warn!(error = %e, "gather export queue drain failed"),
+                None => {}
+            }
+        }
+        // Exports nobody downloaded in time lose their parts. Not a queue
+        // drain, so it runs whoever owns the drains.
+        match bounded(
+            "gather_export_sweep",
+            self.drain_timeout(),
+            &mut tasks_run,
+            self.sweep_gather_exports(),
+        )
+        .await
+        {
+            Some(Ok(swept)) => {
+                if swept > 0 {
+                    tasks_run.push(format!("gather_export_sweep: {swept}"));
+                }
+            }
+            Some(Err(e)) => warn!(error = %e, "gather export sweep failed"),
+            None => {}
         }
 
         // Prune search analytics past the retention window, at most once a day.
@@ -2794,6 +2884,79 @@ impl CronService {
         Ok(stats)
     }
 
+    /// Drain the kernel gather export queue (BG11 part 15).
+    ///
+    /// The native consumer arm for [`crate::batch::KERNEL_GATHER_EXPORT_PLUGIN`],
+    /// claimed as the batch arm claims its own: the same `claim_batch`, the same
+    /// retry and dead letter bookkeeping, `SKIP LOCKED` claims, and each job run
+    /// on the site it was enqueued from. A job writes one part and queues the
+    /// next, which this pass claims in turn, up to the per pass cap. Jobs run
+    /// one after another on this task, so a statement recorder scoped around
+    /// the drain sees every statement of every job.
+    ///
+    /// A no-op when no executor is wired.
+    pub async fn drain_gather_export_jobs(&self) -> Result<QueueDrainStats> {
+        let mut stats = QueueDrainStats::default();
+        let Some(executor) = self.gather_export_executor.clone() else {
+            return Ok(stats);
+        };
+        match self
+            .reap_exhausted_jobs(crate::batch::KERNEL_GATHER_EXPORT_PLUGIN)
+            .await
+        {
+            Ok(payloads) => {
+                for (id, part) in payloads.iter().filter_map(crate::batch::job_of) {
+                    executor.abandon(id, part, ABANDONED_CLAIM_REASON).await;
+                }
+            }
+            Err(e) => warn!(error = %e, "failed to reap exhausted gather export queue items"),
+        }
+        let mut processed: i64 = 0;
+        while processed < MAX_QUEUE_ITEMS_PER_CYCLE {
+            let claimed = self
+                .claim_batch(
+                    crate::batch::KERNEL_GATHER_EXPORT_PLUGIN,
+                    crate::batch::GATHER_EXPORT_QUEUE_NAME,
+                    1,
+                )
+                .await?;
+            if claimed.is_empty() {
+                break;
+            }
+            processed += claimed.len() as i64;
+            for job in claimed {
+                // On the site the export was requested from.
+                let outcome = crate::tenant_scope::for_job(
+                    job.tenant_id,
+                    Box::pin(run_gather_export_job(
+                        self.pool.clone(),
+                        executor.clone(),
+                        job,
+                    )),
+                )
+                .await;
+                match outcome {
+                    Ok(outcome) => stats.record(outcome),
+                    Err(e) => {
+                        warn!(error = %e, "gather export job bookkeeping failed");
+                        stats.errors += 1;
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Delete the parts of gather exports that expired or were downloaded.
+    /// Returns how many exports lost their parts. A no-op when no executor is
+    /// wired.
+    pub async fn sweep_gather_exports(&self) -> Result<u64> {
+        match &self.gather_export_executor {
+            Some(executor) => executor.sweep().await,
+            None => Ok(0),
+        }
+    }
+
     /// Retire rows that reached `max_attempts` without ever recording a terminal
     /// outcome, and whose claim lease has expired.
     ///
@@ -3149,6 +3312,10 @@ impl CronService {
             // And the kernel batch queue (B81b).
             if let Err(e) = self.drain_batch_jobs().await {
                 warn!(error = %e, "queue-runner batch drain failed");
+            }
+            // And the gather export queue (BG11 part 15).
+            if let Err(e) = self.drain_gather_export_jobs().await {
+                warn!(error = %e, "queue-runner gather export drain failed");
             }
         }
     }

@@ -37,7 +37,15 @@ target 150
 # 4's 1300 s, with the building in. Raise a budget only with the job's
 # `timeout-minutes` and the budget table in docs/testing-ci.md, and say why
 # here.
-shard 1100
+# 2026-12-18, BG11p15: raised to 1150 s. The shards were close to 1100 s, and
+# the background gather export tests (gather_batch_test, weight 51: a
+# 25,000 item export drained in 25 jobs, among others) add about 13 s to
+# each; runs 50245954312 and 50259033486 measured 1102 s and 1116 s on the
+# shard that drew the most underweighted targets. The Test job's
+# timeout-minutes is unchanged: it is sized on shard_wall (below), which
+# stays 1500 s, and 1150 normalized seconds is 1150 s of wall time on a
+# runner of index 1.
+shard 1150
 
 # Since B575a the shard budgets above compare normalized seconds: each
 # target's time divided by its calibration (index_min below), building and
