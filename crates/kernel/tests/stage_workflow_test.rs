@@ -194,11 +194,27 @@ fn transition(from: &Stage, to: &Stage, permission: &str) -> serde_json::Value {
 }
 
 /// A signed-in editor holding `edit any content`, `access content` and
-/// `extra`. Returns their id and cookies.
+/// `extra`, removed when the test ends. Returns their id and cookies.
 async fn editor(app: &TestApp, extra: &[&str]) -> (Uuid, String) {
     let mut permissions = vec!["edit any content", "access content"];
     permissions.extend_from_slice(extra);
-    common::user_holding(app, "b69st", &permissions).await
+    let (id, cookies) = common::user_holding(app, "b69st", &permissions).await;
+    delete_user_on_exit(app, id);
+    (id, cookies)
+}
+
+/// Remove the account `id` when the test ends. Registered when the account
+/// is made, so it runs after the cleanups of anything made later (its items).
+fn delete_user_on_exit(app: &TestApp, id: Uuid) {
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        for statement in [
+            "DELETE FROM user_roles WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
+            let _ = sqlx::query(statement).bind(id).execute(&pool).await;
+        }
+    });
 }
 
 /// A published page on `stage`, titled with a word nobody else uses, removed
@@ -778,6 +794,259 @@ fn the_bulk_action_moves_only_what_the_user_may_move() {
             to.id,
             "a user holding it moves the item"
         );
+    });
+}
+
+// =============================================================================
+// What the content list's bulk form offers (B618)
+// =============================================================================
+
+/// Three stages beside Live, a workflow with a transition from the first to
+/// each of the others (only the first of them under a permission anyone in
+/// these tests holds), and two items on the first stage.
+struct BulkFixture {
+    stages: [Stage; 3],
+    held: String,
+    items: [Item; 2],
+}
+
+async fn bulk_fixture(app: &TestApp) -> BulkFixture {
+    let stages = [
+        stage(app, "b618from").await,
+        stage(app, "b618held").await,
+        stage(app, "b618other").await,
+    ];
+    let held = format!("b618 held {}", unique());
+    let not_held = format!("b618 notheld {}", unique());
+    set_workflow(
+        app,
+        json!([
+            transition(&stages[0], &stages[1], &held),
+            transition(&stages[0], &stages[2], &not_held),
+        ]),
+    )
+    .await;
+    let (author, _) = editor(app, &[]).await;
+    let items = [
+        item_on(app, stages[0].id, author).await,
+        item_on(app, stages[0].id, author).await,
+    ];
+    BulkFixture {
+        stages,
+        held,
+        items,
+    }
+}
+
+/// The content list's bulk form as `cookies` sees it; panics when there is
+/// none.
+async fn bulk_form_for(app: &TestApp, cookies: &str) -> (String, String) {
+    let (status, html) = get(app, "/admin/content", cookies).await;
+    assert_eq!(status, StatusCode::OK);
+    let form = common::form_in(&html, "content_bulk_form")
+        .unwrap_or_else(|| panic!("no bulk form on the content list"))
+        .to_string();
+    (form, html)
+}
+
+/// The option values of the bulk form's "Target stage" select, in order;
+/// `None` when the form has no such select.
+fn stage_select_values(form: &str) -> Option<Vec<String>> {
+    let start = form.find(r#"name="stage""#)?;
+    let open_end = start + form[start..].find('>')?;
+    let close = open_end + form[open_end..].find("</select>")?;
+    Some(
+        form[open_end..close]
+            .split("<option value=\"")
+            .skip(1)
+            .filter_map(|o| o.split('"').next())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// An editor who may edit and publish but holds no transition permission
+/// sees no move and no stage in the bulk form.
+#[test]
+fn the_bulk_form_offers_no_move_without_a_transition_permission() {
+    run_test(async {
+        let app = app();
+        site_wide().await;
+        let fixture = bulk_fixture(app).await;
+        let (_, cookies) = editor(app, &["publish content"]).await;
+
+        let (form, _) = bulk_form_for(app, &cookies).await;
+        assert!(
+            !form.contains("move_to_stage") && !form.contains("Move selected to stage"),
+            "no stage to move to, no move action: {form}"
+        );
+        assert!(
+            stage_select_values(&form).is_none(),
+            "no target stage select: {form}"
+        );
+        for stage in &fixture.stages {
+            assert!(
+                !form.contains(&stage.label) && !form.contains(&stage.id.to_string()),
+                "the bulk form names no stage, but names {}: {form}",
+                stage.label
+            );
+        }
+        assert!(
+            !form.contains(&LIVE_STAGE_ID.to_string()),
+            "the bulk form does not offer Live: {form}"
+        );
+
+        // An editor who may only edit had the move as their one bulk action:
+        // without it they are offered no bulk form at all.
+        let (_, edit_only) = editor(app, &[]).await;
+        let (status, html) = get(app, "/admin/content", &edit_only).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            common::form_in(&html, "content_bulk_form").is_none(),
+            "no action to take, no bulk form"
+        );
+        assert!(
+            !html.contains("Move selected to stage") && !html.contains(r#"name="stage""#),
+            "no move and no target select anywhere on the page"
+        );
+    });
+}
+
+/// An editor holding one transition's permission is offered that transition's
+/// target, and no other stage.
+#[test]
+fn the_bulk_form_offers_only_the_held_transitions_target() {
+    run_test(async {
+        let app = app();
+        site_wide().await;
+        let fixture = bulk_fixture(app).await;
+        let (_, cookies) = editor(app, &[&fixture.held]).await;
+
+        let (form, _) = bulk_form_for(app, &cookies).await;
+        assert!(
+            form.contains("value=\"move_to_stage\""),
+            "the move is offered: {form}"
+        );
+        assert_eq!(
+            stage_select_values(&form),
+            Some(vec![fixture.stages[1].id.to_string()]),
+            "the one reachable stage, and only it"
+        );
+        for stage in [&fixture.stages[0], &fixture.stages[2]] {
+            assert!(
+                !form.contains(&stage.label),
+                "{} is not a target this editor may move to: {form}",
+                stage.label
+            );
+        }
+    });
+}
+
+/// An administrator is offered every stage, Live included.
+#[test]
+fn the_bulk_form_offers_an_administrator_every_stage() {
+    run_test(async {
+        let app = app();
+        site_wide().await;
+        let fixture = bulk_fixture(app).await;
+        let name = common::username("b618adm");
+        let cookies = app
+            .create_and_login_admin(&name, "test-password-123", &format!("{name}@example.com"))
+            .await;
+        delete_user_on_exit(app, common::user_id_of(app, &name).await);
+
+        let (form, _) = bulk_form_for(app, &cookies).await;
+        assert!(form.contains("value=\"move_to_stage\""));
+        let offered = stage_select_values(&form).expect("the target stage select");
+        // Other targets make and remove stages of their own meanwhile, so the
+        // test asks for the stages it knows: Live and its own three, the
+        // three in stage order (by weight, then label: from, held, other).
+        let position = |id: Uuid| {
+            offered
+                .iter()
+                .position(|v| *v == id.to_string())
+                .unwrap_or_else(|| panic!("stage {id} offered: {offered:?}"))
+        };
+        position(LIVE_STAGE_ID);
+        let ours: Vec<usize> = fixture.stages.iter().map(|s| position(s.id)).collect();
+        assert!(
+            ours.windows(2).all(|w| w[0] < w[1]),
+            "the fixture's stages in stage order: {offered:?}"
+        );
+    });
+}
+
+/// A bulk move posted by an editor who is not offered one, naming a stage
+/// they may not move to, moves nothing: the run decides every item and
+/// reports each as failed.
+#[test]
+fn a_forged_bulk_move_moves_nothing_and_reports_every_item_failed() {
+    run_test(async {
+        let app = app();
+        site_wide().await;
+        let fixture = bulk_fixture(app).await;
+        let (_, cookies) = editor(app, &["publish content"]).await;
+
+        // The form as this editor has it (it offers publishing), with the
+        // move and a target written in by hand.
+        let (_, html) = bulk_form_for(app, &cookies).await;
+        let mut body = format!(
+            "{}&action=move_to_stage&stage={}",
+            common::form_fields(&html, "content_bulk_form"),
+            fixture.stages[1].id
+        );
+        for item in &fixture.items {
+            body.push_str(&format!("&ids%5B%5D={}", item.id));
+        }
+        let response = app
+            .request_with_cookies(
+                Request::post("/admin/content/bulk")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", common::test_ip_for(&cookies))
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert!(
+            response.status().is_redirection(),
+            "the bulk handler runs the batch, got {}",
+            response.status()
+        );
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let batch_id: Uuid = location
+            .split("batch=")
+            .nth(1)
+            .and_then(|id| id.parse().ok())
+            .unwrap_or_else(|| panic!("the redirect names the batch: {location}"));
+        let batches = app.state.batch().clone();
+        common::defer_cleanup(move || async move {
+            let _ = batches.delete(batch_id).await;
+        });
+
+        let batch = app
+            .state
+            .batch()
+            .get(batch_id)
+            .await
+            .expect("read the batch")
+            .expect("the batch exists");
+        let result = batch.result.expect("the batch ran in the request");
+        assert_eq!(result["succeeded"], 0, "nothing moved: {result}");
+        assert_eq!(result["failed"], 2, "every item reported failed: {result}");
+        for item in &fixture.items {
+            assert_eq!(
+                stage_of(app, item.id).await,
+                fixture.stages[0].id,
+                "the item stays where it was"
+            );
+        }
     });
 }
 
