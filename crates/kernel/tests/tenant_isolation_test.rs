@@ -14923,7 +14923,11 @@ fn an_export_of_a_copy_reimports_unchanged_and_loads_into_a_third_site() {
 fn an_import_with_no_site_keeps_every_id() {
     run_test(async {
         let app = host_app();
-        let _turn = cache_turn_read().await;
+        // Alone: it imports a network item type with a reference field, which
+        // adds a reverse reference read to every item page, and the thousand
+        // sites measurement must not see that change half way. Held until
+        // the cleanup has removed the type again.
+        common::hold_until_cleanup(cache_turn_write().await);
         let set = starter_set(app);
         // The network's own front page is not this test's to change.
         std::fs::remove_file(set.dir.path().join("variable.site_front_page.yml"))
