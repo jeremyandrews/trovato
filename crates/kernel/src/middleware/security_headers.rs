@@ -354,7 +354,7 @@ mod tests {
     #[test]
     fn every_security_header_is_written() {
         let mut headers = HeaderMap::new();
-        apply(&mut headers, &SecurityHeaders::default(), false);
+        apply(&mut headers, &SecurityHeaders::default(), false, None);
 
         assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
         assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
@@ -377,7 +377,7 @@ mod tests {
     #[test]
     fn hsts_is_written_only_over_https() {
         let mut headers = HeaderMap::new();
-        apply(&mut headers, &SecurityHeaders::default(), true);
+        apply(&mut headers, &SecurityHeaders::default(), true, None);
         assert_eq!(
             headers.get("strict-transport-security").unwrap(),
             "max-age=31536000; includeSubDomains"
@@ -393,12 +393,62 @@ mod tests {
             &mut headers,
             &from_map(&[("CSP_REPORT_ONLY", "true")]),
             false,
+            None,
         );
         assert!(headers.get(CSP_REPORT_ONLY).is_some());
         assert!(
             headers.get(CSP_ENFORCE).is_none(),
             "an enforcing policy alongside the report-only one would block anyway"
         );
+    }
+
+    #[test]
+    fn the_frame_override_lets_only_the_same_origin_frame() {
+        let mut headers = HeaderMap::new();
+        apply(
+            &mut headers,
+            &SecurityHeaders::default(),
+            false,
+            Some(FramePolicy::same_origin()),
+        );
+        assert_eq!(headers.get("x-frame-options").unwrap(), "SAMEORIGIN");
+        assert_eq!(
+            headers.get(CSP_ENFORCE).unwrap().to_str().unwrap(),
+            DEFAULT_CSP
+                .to_str()
+                .unwrap()
+                .replace("frame-ancestors 'none'", "frame-ancestors 'self'")
+        );
+    }
+
+    /// Only the response extension loosens framing: a header a route set is
+    /// overwritten.
+    #[test]
+    fn a_route_set_frame_header_is_overwritten() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
+        apply(&mut headers, &SecurityHeaders::default(), false, None);
+        assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
+    }
+
+    #[test]
+    fn the_frame_override_keeps_report_only_and_the_report_uri() {
+        let mut headers = HeaderMap::new();
+        let security = from_map(&[
+            ("CSP_REPORT_ONLY", "true"),
+            ("CSP_REPORT_URI", "https://csp.example.com/report"),
+        ]);
+        apply(
+            &mut headers,
+            &security,
+            false,
+            Some(FramePolicy::same_origin()),
+        );
+        let csp = headers.get(CSP_REPORT_ONLY).unwrap().to_str().unwrap();
+        assert!(csp.contains("frame-ancestors 'self'"), "{csp}");
+        assert!(csp.ends_with("; report-uri https://csp.example.com/report"));
+        assert!(headers.get(CSP_ENFORCE).is_none());
+        assert_eq!(headers.get("x-frame-options").unwrap(), "SAMEORIGIN");
     }
 
     // Whether `X-Forwarded-Proto` earns HSTS is decided by
