@@ -4,7 +4,7 @@
 //!
 //! A copy kept for one query, rebuildable from the items' fields, never a
 //! second source of truth. Its rows are written in each item write's own
-//! transaction ([`sync`], from
+//! transaction (`sync`, from
 //! [`crate::content::item_write::apply_row_effects`]), and each row the sync
 //! adds or removes moves the tag's [`super::TAGGED`] count by one, through
 //! [`super::apply`] in the same transaction: the index and the count move
@@ -14,7 +14,7 @@
 //! date) the rows follow. A tag is listed only when it is a tag of the
 //! item's own site.
 //!
-//! A delete releases the item's rows first ([`release`]); the foreign keys'
+//! A delete releases the item's rows first (`release`); the foreign keys'
 //! cascades are the fallback, which `trovato aggregates rebuild` repairs.
 
 use std::collections::hash_map::Entry;
