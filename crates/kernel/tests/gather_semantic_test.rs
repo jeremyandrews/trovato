@@ -279,18 +279,51 @@ fn embedding_search_feeds_gather_when_pgvector_available() {
             println!("pgvector unavailable — skipping store→gather composition test");
             return;
         }
-        app.ensure_conference_items().await;
+        app.ensure_conference_type().await;
 
-        let target: Uuid = sqlx::query_scalar(
-            "SELECT id FROM item WHERE type = 'conference' AND stage_id = $1 ORDER BY title LIMIT 1",
-        )
-        .bind(LIVE_STAGE_ID)
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
+        // A conference item of its own: the first one by title may be another
+        // test's (`semantic_relevance_order_default_and_sort_override` makes
+        // "Alpha Relevance Conf"), which that test deletes when it ends.
+        let user = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
+        let target = app
+            .state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: "conference".to_string(),
+                    title: "PF-4 Embedding Target".to_string(),
+                    author_id: Uuid::nil(),
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02" })),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                &user,
+            )
+            .await
+            .expect("create conference item")
+            .id;
+        {
+            let db = app.db.clone();
+            common::defer_cleanup(move || async move {
+                sqlx::query("DELETE FROM item_embeddings WHERE item_id = $1")
+                    .bind(target)
+                    .execute(&db)
+                    .await
+                    .ok();
+                sqlx::query("DELETE FROM item WHERE id = $1")
+                    .bind(target)
+                    .execute(&db)
+                    .await
+                    .ok();
+            });
+        }
 
         // A model of its own: the other copy of this test stores under the same
-        // item, and each removes only its own embedding.
+        // vector, and each removes only its own embedding.
         let model = format!("pf4-test-model-{}", Uuid::now_v7().simple());
         let model = model.as_str();
         let embedding = vec![0.10_f32, 0.20, 0.30, 0.40];
@@ -401,13 +434,29 @@ fn semantic_relevance_order_default_and_sort_override() {
                 )
                 .await
                 .expect("create conference item");
+            let (db, id) = (app.db.clone(), created.id);
+            common::defer_cleanup(move || async move {
+                sqlx::query("DELETE FROM item_embeddings WHERE item_id = $1")
+                    .bind(id)
+                    .execute(&db)
+                    .await
+                    .ok();
+                sqlx::query("DELETE FROM item WHERE id = $1")
+                    .bind(id)
+                    .execute(&db)
+                    .await
+                    .ok();
+            });
             item_ids.push(created.id);
         }
         let (zeta, mike, alpha) = (item_ids[0], item_ids[1], item_ids[2]);
 
         // Seed embeddings so the query vector [1,0,0,0] ranks Zeta closest,
-        // then Mike, then Alpha (ascending cosine distance).
-        let model = "pf41-relevance-model";
+        // then Mike, then Alpha (ascending cosine distance). A model of its
+        // own: the ranking reads every embedding of the model, and the other
+        // copy of this test seeds three more under the same vectors.
+        let model = common::owned_name("pf41-relevance-model");
+        let model = model.as_str();
         let q = vec![1.0_f32, 0.0, 0.0, 0.0];
         for (id, vector) in [
             (zeta, vec![1.0_f32, 0.0, 0.0, 0.0]),
@@ -493,19 +542,5 @@ fn semantic_relevance_order_default_and_sort_override() {
             vec![alpha.to_string(), mike.to_string(), zeta.to_string()],
             "explicit title sort must override relevance order"
         );
-
-        // Cleanup.
-        for id in &item_ids {
-            sqlx::query("DELETE FROM item_embeddings WHERE item_id = $1")
-                .bind(*id)
-                .execute(&app.db)
-                .await
-                .ok();
-            sqlx::query("DELETE FROM item WHERE id = $1")
-                .bind(id)
-                .execute(&app.db)
-                .await
-                .ok();
-        }
     });
 }
