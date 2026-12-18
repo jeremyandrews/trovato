@@ -795,8 +795,81 @@ use `tap_form_validate` for that.
 | `tap_queue_info` | None | `[{name, concurrency, shared_with?}]` | Declare owned queues, worker concurrency and the plugins that may `queue_push_to` a queue ([queue docs](plugin-queue.md#sharing-a-queue-with-other-plugins)) |
 | `tap_queue_worker` | Job payload, or `{sender, queue, payload}` for a job another plugin pushed | Any plain return succeeds. Result workers may return a retryable or permanent error | Process one queued job — **must be idempotent** ([queue docs](plugin-queue.md)) |
 | `tap_cache_purge` | `{tags: [string], all: bool}` | `Result<_, String>` | Edge cache purge (B303): the tags that changed, or `all: true` for everything. A notification: only enqueue delivery (`queue_push`/`queue_enqueue`) and let `tap_queue_worker` do the actual purge, so the plugin queue's retry and backoff cover a CDN that is briefly unreachable. See [docs/deployment/cdn.md](deployment/cdn.md). |
-| `tap_install` | None | `Result<(), String>` | First-time setup |
-| `tap_enable`, `tap_disable` | | | Declared in the WIT, not called by the kernel yet |
+| `tap_install` | None | `Result<(), String>` | First-time setup: once, on the first enable, after the plugin's migrations and before `tap_enable` |
+
+#### Plugin Lifecycle
+
+| Tap | Input | Output | Description |
+|-----|-------|--------|-------------|
+| `tap_enable` | None | `Result<(), String>` | After the plugin's status becomes enabled (after `tap_install` on a first enable), once on each site it then runs on. An `Err(reason)` leaves the plugin disabled and the reason is shown |
+| `tap_disable` | None | `Result<(), String>` | Before the status becomes disabled, on the same sites. An `Err` is logged and shown; the plugin is disabled anyway |
+| `tap_uninstall` | None | `Result<(), String>` | Once, for a plugin disabled everywhere, before the kernel drops the tables its migrations created and forgets its migrations and status. An `Err` is logged and shown; the uninstall completes |
+
+Every path that enables, disables or uninstalls a plugin calls these: the
+plugin admin (`/admin/plugins`, whose Uninstall button shows on a disabled
+plugin), `trovato plugin install|enable|disable|uninstall`, `trovato site
+plugin enable|disable`, the network admin's site screen, a site's own plugin
+screen, and a config import that switches a plugin. Use them to set up what
+the plugin needs when it is turned on, to stop timers and release what it
+holds when it is turned off, and to remove its settings when it is
+uninstalled (its tables the kernel drops itself). None is given a user.
+
+```rust
+use trovato_sdk::prelude::*;
+use trovato_sdk::plugin_tap_result;
+
+#[plugin_tap_result]
+pub fn tap_enable() -> Result<(), String> {
+    trovato_sdk::host::variables_set("enabled_at", "now")
+        .map_err(|code| format!("could not record the enable ({code})"))
+}
+
+#[plugin_tap_result]
+pub fn tap_disable() -> Result<(), String> {
+    trovato_sdk::host::timer_cancel("poll").map(|_| ()).map_err(|code| format!("{code}"))
+}
+```
+
+Return an `Err` through `#[plugin_tap_result]`: its reason is what the
+operator sees. A running server keeps the plugins it loaded when it started,
+so the enable or disable reaches every server when it restarts; the taps run
+at the moment of the change, on the plugin compiled for the call.
+
+In `host` mode a network wide enable or disable calls the tap on the network
+host when the plugin runs there and on each site it runs on, each in that
+site's scope (its variables, its tables' rows); an enable or disable on one
+site calls it on that site alone.
+
+#### Categories
+
+| Tap | Input | Output | Description |
+|-----|-------|--------|-------------|
+| `tap_categories_term_insert` | `TermEventData` | `Result<(), String>` | After a category tag was created and the write committed |
+| `tap_categories_term_update` | `TermEventData` | `Result<(), String>` | After a tag's fields or parents changed and the write committed, once per change |
+| `tap_categories_term_delete` | the tag's id, a JSON string | `Result<(), String>` | After a tag was deleted and the write committed |
+
+`TermEventData` is the tag as stored: `id`, `category`, `label`,
+`description`, `slug`, `parent_ids`, `weight` and `tenant` (the site the write
+was made on). The taps are notifications: an `Err` is logged and the write
+stands, and a write that rolled back calls nothing. Every writer of tags calls
+them: the categories admin, `/api/v1/tag`, config import and the workflow
+stages (tags of the `stages` category). A plugin keeping a derived index of
+tags keeps it current from these.
+
+```rust
+use trovato_sdk::plugin_tap_result;
+use trovato_sdk::types::TermEventData;
+
+#[plugin_tap_result]
+pub fn tap_categories_term_update(term: TermEventData) -> Result<(), String> {
+    reindex(&term.id, &term.label, &term.parent_ids)
+}
+
+#[plugin_tap_result]
+pub fn tap_categories_term_delete(term_id: String) -> Result<(), String> {
+    forget(&term_id)
+}
+```
 
 ---
 
@@ -3600,7 +3673,7 @@ The kernel automatically loads plugins on startup:
 
 ### Enabling/Disabling
 
-Plugins can be enabled or disabled at `/admin/plugins` or with `trovato plugin enable <name>` and `trovato plugin disable <name>`. Disabled plugins are not loaded.
+Plugins can be enabled or disabled at `/admin/plugins` or with `trovato plugin enable <name>` and `trovato plugin disable <name>`. Disabled plugins are not loaded. A disabled plugin is uninstalled with the Uninstall button at `/admin/plugins` or `trovato plugin uninstall <name>`, which drops the tables its migrations created; it is refused while the plugin is enabled. Each of these calls the plugin's lifecycle tap ([Plugin Lifecycle](#plugin-lifecycle)).
 
 ---
 

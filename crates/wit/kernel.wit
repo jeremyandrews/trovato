@@ -792,14 +792,28 @@ world plugin {
     // "(dispatch pending)". Their signatures document the intended payload shape.
     // ------------------------------------------------------------------------
 
-    // Lifecycle — `tap-install` is dispatched (state.rs); `tap-enable`,
-    // `tap-disable`, `tap-uninstall` are declared but not yet dispatched
-    // (dispatch pending). Their `() -> result<_, string>` shape is the same
-    // validated lifecycle signature `tap-install` uses, so nothing is guessed.
+    // Lifecycle. Every enable, disable and uninstall (the plugin admin,
+    // `trovato plugin`, `trovato site plugin`, the site screens, config
+    // import) goes through `plugin/lifecycle.rs`, which calls these:
+    // - `tap-install` runs once, on a plugin's first enable, after its
+    //   migrations and before `tap-enable`.
+    // - `tap-enable` runs after the plugin's status becomes enabled, once on
+    //   each site it then runs on, with that site's services (in `host` mode
+    //   the network host and every site running it; a per site enable, that
+    //   site alone). An `Err(reason)` leaves the plugin disabled, and the
+    //   reason is shown.
+    // - `tap-disable` runs before the status becomes disabled, on the same
+    //   sites. An `Err(reason)` is logged and shown, and the plugin is
+    //   disabled anyway: a broken plugin can always be turned off.
+    // - `tap-uninstall` runs once, only for a plugin disabled everywhere,
+    //   before the kernel drops the tables its migrations created and forgets
+    //   its migrations and status. An `Err(reason)` is logged and shown, and
+    //   the uninstall completes.
+    // None of them is given a user; each runs as a background tap.
     export tap-install: func() -> result<_, string>;
-    export tap-enable: func() -> result<_, string>;        // (dispatch pending)
-    export tap-disable: func() -> result<_, string>;       // (dispatch pending)
-    export tap-uninstall: func() -> result<_, string>;     // (dispatch pending)
+    export tap-enable: func() -> result<_, string>;
+    export tap-disable: func() -> result<_, string>;
+    export tap-uninstall: func() -> result<_, string>;
 
     // Content type registration (returns JSON array of ContentTypeDefinition)
     export tap-item-info: func() -> string;
@@ -837,8 +851,14 @@ world plugin {
     // default (NoOpinion / no implementer => visible).
     export tap-field-access: func(field-access-json: string) -> string;
 
-    // Categories (dispatch pending) — term-json/term-id payloads grounded by the
-    // dispatched `tap-item-*` CRUD family.
+    // Categories. Notifications, called after a category tag's write has
+    // committed, never inside its transaction, from every writer (the
+    // categories admin, `/api/v1/tag`, config import, the workflow stages);
+    // a write that rolled back calls nothing. `term-json` is the tag as
+    // stored, a `TermEventData` {id, category, label, description, slug,
+    // parent_ids, weight, tenant}: insert after a create, update after a
+    // change to its fields or parents. `term-id` is the deleted tag's id, as
+    // a JSON string. An `Err` is logged; the write stands.
     export tap-categories-term-insert: func(term-json: string) -> result<_, string>;
     export tap-categories-term-update: func(term-json: string) -> result<_, string>;
     export tap-categories-term-delete: func(term-id: string) -> result<_, string>;
