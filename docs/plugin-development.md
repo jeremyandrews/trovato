@@ -1907,6 +1907,8 @@ fn tap_menu() -> Vec<MenuDefinition> {
 }
 ```
 
+A path with a parameter (`:slug`, `*path` or `{slug}`) is a route only and never shows in navigation; only `{uid}`, filled with the viewer's id, becomes a link.
+
 ### Defining Permissions
 
 ```rust

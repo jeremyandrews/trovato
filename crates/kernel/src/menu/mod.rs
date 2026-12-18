@@ -9,4 +9,7 @@ pub mod navigation;
 mod registry;
 
 pub use navigation::{MenuTreeLink, SiteMenus, clear_local_config_menus, invalidate_config_menus};
-pub use registry::{MenuDefinition, MenuRegistry, MenuRejection, RouteMatch, nav_entry_for};
+pub use registry::{
+    MenuDefinition, MenuRegistry, MenuRejection, RouteMatch, has_route_parameter,
+    is_route_parameter, nav_entry_for,
+};
