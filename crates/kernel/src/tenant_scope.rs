@@ -220,6 +220,7 @@ pub const SITE_TAGGED_TABLES: &[&str] = &[
     "site_text_format",
     "item_unique",
     "item_reference",
+    "item_tag_index",
 ];
 
 /// Plugin owned tables that hold one site's content and name it in
@@ -271,7 +272,7 @@ pub fn is_refused_on_site_host(table: &str) -> bool {
 /// the unique field claims (`item_unique`, BG11p4) and the item reference
 /// index (`item_reference`, BG15b). A plugin's structured call over them
 /// stays refused on a site host (BG54a scopes the others instead).
-pub const KERNEL_WRITTEN_TABLES: &[&str] = &["item_unique", "item_reference"];
+pub const KERNEL_WRITTEN_TABLES: &[&str] = &["item_unique", "item_reference", "item_tag_index"];
 
 /// The tables loaded plugins declare per site (`[capabilities]
 /// site_tables`, BG54a), every plugin's together: a table one plugin

@@ -188,6 +188,7 @@ so 29 are open.
 | `import_job` | site | `tenant_id` | not exported | - | job history; transient |
 | `item` | site | `tenant_id` | `tenant_id` | - | part 2 |
 | `item_accessibility` | site | `item_id` | via item | - | derived |
+| `item_aggregate` | site | none | rebuilt | - | maintained counts (BG11 part 7); keys name per site tags and items, rebuilt by `trovato aggregates rebuild` |
 | `item_counter` | site | `item_id` | via item | - | view counts |
 | `item_embed_status` | site | none | via item | V26 | plugin `trovato_semantic` |
 | `item_embed_state` | site | none | via item | V26 | plugin `trovato_semantic`; replaced `item_embed_status` for the plugin bookkeeping (S3 found it missing) |
@@ -196,6 +197,7 @@ so 29 are open.
 | `item_kind` | operator | none (catalogue) | catalogue hash | - | the item kinds, a registry of rows seeded by the migration (BG11 part 5a) |
 | `item_reference` | site | `tenant_id` | `tenant_id` | - | written by item saves |
 | `item_revision` | site | `tenant_id` | `tenant_id` | - | part 2 |
+| `item_tag_index` | site | `tenant_id` | `tenant_id` | - | written by item saves; the tag page's ordered copy (BG11 part 7) |
 | `item_translation` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_content_translation` |
 | `item_type` | operator | none (catalogue) | catalogue hash | V7 | read live by every site |
 | `item_unique` | site | `tenant_id` | `tenant_id` | - | unique field claims |

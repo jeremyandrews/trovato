@@ -733,7 +733,21 @@ impl Item {
         if let Some(refs) = refs {
             crate::content::file_refs::sync_item_file_references(&mut tx, id, refs).await?;
         }
-        crate::content::item_write::apply_row_effects(
+        // What decides whether the row is listed under its tags, before and
+        // after: a write that moves none of it and no field rewrites nothing.
+        let listing = (
+            crate::content::item_write::Listing {
+                status: current.status,
+                stage_id: current.stage_id,
+                created: current.created,
+            },
+            crate::content::item_write::Listing {
+                status,
+                stage_id,
+                created,
+            },
+        );
+        crate::content::item_write::apply_row_effects_listed(
             &mut tx,
             Some(crate::content::item_write::ItemRow {
                 id,
@@ -746,6 +760,7 @@ impl Item {
                 fields: &fields,
             }),
             crate::content::item_write::WriteStage::Row,
+            Some(listing),
         )
         .await?;
 
@@ -905,6 +920,8 @@ impl Item {
         crate::models::MenuLink::delete_by_paths_in(tx, &paths).await?;
         crate::models::UrlAlias::delete_by_source_in(tx, &source).await?;
 
+        // Its tag index rows and their counts go first, in this transaction.
+        crate::aggregate::tag_index::release(&mut **tx, &[id]).await?;
         let result = sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM item WHERE id = $1{}",
             crate::tenant_scope::sql_filter("tenant_id")

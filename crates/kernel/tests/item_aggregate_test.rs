@@ -140,8 +140,10 @@ async fn post_type(app: &TestApp, category: &str) -> String {
     name
 }
 
+/// The fields of a post holding `tags`: a list of tag ids, as a
+/// `CategoryReference` field stores them.
 fn tags_of(tags: &[Uuid]) -> Value {
-    json!({ "field_tags": tags.iter().map(|t| json!({ "target_id": t.to_string() })).collect::<Vec<_>>() })
+    json!({ "field_tags": tags.iter().map(Uuid::to_string).collect::<Vec<_>>() })
 }
 
 fn new_post(item_type: &str, title: &str, tags: &[Uuid]) -> CreateItem {
@@ -462,7 +464,19 @@ fn another_sites_tagging_never_moves_this_sites_count() {
 
         on_site(mine, post(app, &types, &[mine_tag])).await;
         assert_eq!(tagged(app, mine_tag).await, 1);
-        let foreign = on_site(theirs, post(app, &types, &[mine_tag, theirs_tag])).await;
+        // Written by the model, past `ItemService`'s field check (which
+        // refuses a tag outside the field's vocabulary), as a writer that
+        // does not check might: the store itself must not count it.
+        let foreign = on_site(
+            theirs,
+            trovato_kernel::models::Item::create(
+                &app.db,
+                new_post(&types, "bg11p7 foreign", &[mine_tag, theirs_tag]),
+            ),
+        )
+        .await
+        .expect("the other site's post")
+        .id;
         assert_eq!(
             tagged(app, mine_tag).await,
             1,

@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod access;
+pub mod aggregate;
 pub mod assistant;
 pub mod audit;
 pub mod auth_scope;
