@@ -11,8 +11,12 @@
 //! own `GITHUB_TOKEN`, and only an image [`MIRROR_WORKFLOW`]'s
 //! `MIRROR_IMAGES` list carries; a pinned digest must be the list's. Its build arguments set
 //! `BASE_REGISTRY` to the mirror itself, the Dockerfile's base images must be
-//! in the list at the digests the Dockerfile pins, any `public.ecr.aws` text
-//! fails, and a job that names the mirror must be granted `packages: read`.
+//! in the list at the digests the Dockerfile pins (and no stage pulls around
+//! `${BASE_REGISTRY}`), any `public.ecr.aws` text or variable image fails, a
+//! job that names the mirror must be granted `packages: read` (by its own
+//! `permissions:` when it has them), a mirrored service carries
+//! `credentials:`, and the cluster starts with an override naming the
+//! mirror's copy of each of its images.
 //! The mirror workflow itself is the one file that names the sources.
 //!
 //! What stays outside the mirror, by the rules below for files outside
@@ -519,6 +523,18 @@ pub fn check_file(text: &str, file_name: &str, rel: &str, rules: Rules<'_>) -> F
     let mut done: HashSet<(usize, String)> = HashSet::new();
     let mirror = rules.mirror.unwrap_or_default();
     let mut consider = |report: &mut FileReport, n: usize, r: &Twin, how: &str| {
+        // In CI, an image named through a variable (`image: ${{ matrix.db }}`)
+        // cannot be checked against the mirror's list, so it is refused.
+        if rules.ci && ["image:", "container:", "uses:"].contains(&how) {
+            let b = bare_ref(r);
+            if (b.contains('$') || b.contains("{{")) && done.insert((n, r.o.clone())) {
+                report.problems.push(format!(
+                    "{rel}:{n}: {how} {} is a variable, which the CI mirror guard cannot check: name the mirror's copy",
+                    repr(&r.o)
+                ));
+                return;
+            }
+        }
         let Some(reg) = registry_of(r) else {
             return;
         };
@@ -624,6 +640,7 @@ pub fn check_file(text: &str, file_name: &str, rel: &str, rules: Rules<'_>) -> F
     }
     if rules.ci {
         report.problems.extend(check_packages_read(text, rel));
+        report.problems.extend(check_cluster_commands(text, rel));
     }
     report
 }
@@ -696,27 +713,68 @@ fn check_build_args(text: &str, rel: &str, ci: bool) -> Vec<String> {
 
 static JOBS_KEY: LazyLock<Regex> = LazyLock::new(|| re(r"^jobs:\s*$"));
 static JOB_KEY: LazyLock<Regex> = LazyLock::new(|| re(r"^  ([A-Za-z0-9_-]+):\s*$"));
-static PACKAGES_GRANT: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"^\s*packages:\s*(?:read|write)\s*$|permissions:\s*(?:read-all|write-all)\s*$")
-});
+static PERMISSIONS_KEY: LazyLock<Regex> = LazyLock::new(|| re(r"^(\s*)permissions:\s*(.*?)\s*$"));
+static PACKAGES_GRANT: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^\s*packages:\s*(?:read|write)\s*$"));
+static FLOW_PACKAGES_GRANT: LazyLock<Regex> =
+    LazyLock::new(|| re(r"[{,]\s*packages:\s*(?:read|write)\s*[,}]"));
+static CREDENTIALS_KEY: LazyLock<Regex> = LazyLock::new(|| re(r"^(\s*)credentials:"));
 static LOGIN_ACTION: LazyLock<Regex> =
     LazyLock::new(|| re(r#"\buses:\s*['"]?docker/login-action@"#));
 static LOGIN_GHCR: LazyLock<Regex> =
     LazyLock::new(|| re(r#"^\s*registry:\s*['"]?ghcr\.io['"]?\s*$"#));
 
-/// A job that names the mirror is granted `packages: read` (or write), on
-/// itself or on the whole workflow, since `credentials:` and
-/// `docker/login-action` pass the workflow's token, which reads a package
-/// only so granted. A build or builder that pulls from the mirror (anything
-/// naming it outside `image:` and `credentials:` service keys) follows a
-/// `docker/login-action` step for `ghcr.io` in the same job.
+fn indent_of(l: &Twin) -> usize {
+    l.s.len() - l.s.trim_start().len()
+}
+
+/// The `permissions:` mapping at exactly `indent` among `lines`: `None` when
+/// there is none, else whether it grants `packages` read or write.
+fn packages_granted(lines: &[Twin], indent: usize) -> Option<bool> {
+    let (k, c) = lines.iter().enumerate().find_map(|(k, l)| {
+        PERMISSIONS_KEY
+            .captures(&l.s)
+            .filter(|c| c[1].len() == indent)
+            .map(|c| (k, (c[2]).to_string()))
+    })?;
+    if !c.is_empty() {
+        return Some(c == "read-all" || c == "write-all" || FLOW_PACKAGES_GRANT.is_match(&c));
+    }
+    Some(
+        lines[k + 1..]
+            .iter()
+            .take_while(|l| l.s.trim().is_empty() || indent_of(l) > indent)
+            .any(|l| PACKAGES_GRANT.is_match(&l.s)),
+    )
+}
+
+/// Whether the mapping holding line `k` (its sibling keys at its indent) has
+/// a `credentials:` key.
+fn has_credentials(job: &[Twin], k: usize) -> bool {
+    let indent = indent_of(&job[k]);
+    let inside = |l: &&Twin| l.s.trim().is_empty() || indent_of(l) >= indent;
+    let sibling = |l: &Twin| {
+        CREDENTIALS_KEY
+            .captures(&l.s)
+            .is_some_and(|c| c[1].len() == indent)
+    };
+    job[k + 1..].iter().take_while(inside).any(sibling)
+        || job[..k].iter().rev().take_while(inside).any(sibling)
+}
+
+/// A job that names the mirror is granted `packages: read` (or write): by
+/// its own `permissions:`, or, when it has none, by the workflow's. The
+/// workflow's token reads a package only so granted. A service or job
+/// container from the mirror carries `credentials:` (the token), and a build
+/// or builder that pulls from the mirror (anything naming it outside an
+/// `image:` key) follows a `docker/login-action` step for `ghcr.io` in the
+/// same job.
 fn check_packages_read(text: &str, rel: &str) -> Vec<String> {
     let lines: Vec<Twin> = Twin::lines(text).iter().map(strip_comment).collect();
     let Some(jobs) = lines.iter().position(|l| JOBS_KEY.is_match(&l.s)) else {
         return Vec::new();
     };
-    let granted = |ls: &[Twin]| ls.iter().any(|l| PACKAGES_GRANT.is_match(&l.s));
-    let workflow_grants = granted(&lines[..jobs]);
+    let workflow_grants = packages_granted(&lines[..jobs], 0).unwrap_or(false);
     let mut problems = Vec::new();
     let mut start = jobs + 1;
     while start < lines.len() {
@@ -730,13 +788,15 @@ fn check_packages_read(text: &str, rel: &str) -> Vec<String> {
             .position(|l| JOB_KEY.is_match(&l.s) || l.s.starts_with(|ch: char| !ch.is_whitespace()))
             .map_or(lines.len(), |p| start + 1 + p);
         let job = &lines[start..end];
-        if job.iter().any(|l| l.s.contains(MIRROR)) && !workflow_grants && !granted(job) {
+        let granted = packages_granted(&job[1..], 4).unwrap_or(workflow_grants);
+        if job.iter().any(|l| l.s.contains(MIRROR)) && !granted {
             problems.push(format!(
                 "{rel}:{}: job {name} pulls from the CI mirror without `packages: read`",
                 start + 1
             ));
         }
         let mut logged_in = false;
+        let mut login_reported = false;
         for (k, l) in job.iter().enumerate() {
             if LOGIN_ACTION.is_match(&l.s)
                 && job[k + 1..]
@@ -746,13 +806,22 @@ fn check_packages_read(text: &str, rel: &str) -> Vec<String> {
             {
                 logged_in = true;
             }
-            let service_image = IMAGE_KEY.is_match(&l.s);
-            if !logged_in && !service_image && l.s.contains(MIRROR) {
+            if !l.s.contains(MIRROR) {
+                continue;
+            }
+            if IMAGE_KEY.is_match(&l.s) {
+                if !has_credentials(job, k) {
+                    problems.push(format!(
+                        "{rel}:{}: job {name} pulls a container from the CI mirror without `credentials:` from GITHUB_TOKEN",
+                        start + k + 1
+                    ));
+                }
+            } else if !logged_in && !login_reported {
                 problems.push(format!(
                     "{rel}:{}: job {name} pulls from the CI mirror before a docker/login-action step for ghcr.io",
                     start + k + 1
                 ));
-                break;
+                login_reported = true;
             }
         }
         start = end;
@@ -844,19 +913,40 @@ pub fn default_files(root: &Path) -> Vec<PathBuf> {
 }
 
 static DOCKERFILE_FROM: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^\s*FROM\s+\$\{BASE_REGISTRY\}/([^@\s]+)(?:@(sha256:[0-9a-f]+))?"));
+    LazyLock::new(|| re(r"(?i)^\s*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?"));
 
-/// Every `FROM ${BASE_REGISTRY}/...` in the Dockerfile is in the mirror's
-/// list at the digest the Dockerfile pins, so CI's
-/// `BASE_REGISTRY=ghcr.io/jeremyandrews/ci-mirror` resolves it.
+/// Every stage of the Dockerfile starts from an earlier stage or from
+/// `${BASE_REGISTRY}/...`, and every such base image is in the mirror's list
+/// at the digest the Dockerfile pins, so CI's
+/// `BASE_REGISTRY=ghcr.io/jeremyandrews/ci-mirror` resolves all of them. A
+/// `FROM` naming a registry itself would pull around the mirror.
 pub fn check_dockerfile(text: &str, rel: &str, mirror: &[Mirrored]) -> Vec<String> {
     let mut problems = Vec::new();
+    let mut stages: HashSet<String> = HashSet::new();
     for (i, line) in text.lines().enumerate() {
         let Some(c) = DOCKERFILE_FROM.captures(line) else {
             continue;
         };
-        let nt = &c[1];
-        let digest = c.get(2).map(|d| d.as_str());
+        let image = c[1].to_string();
+        let earlier_stage = stages.contains(&image.to_lowercase());
+        if let Some(alias) = c.get(2) {
+            stages.insert(alias.as_str().to_lowercase());
+        }
+        if earlier_stage || image == "scratch" {
+            continue;
+        }
+        let Some(rest) = image.strip_prefix("${BASE_REGISTRY}/") else {
+            problems.push(format!(
+                "{rel}:{}: FROM {} pulls around ${{BASE_REGISTRY}}, so not from the CI mirror",
+                i + 1,
+                repr(&image)
+            ));
+            continue;
+        };
+        let (nt, digest) = match rest.split_once('@') {
+            Some((nt, d)) => (nt, Some(d)),
+            None => (rest, None),
+        };
         let listed = mirror
             .iter()
             .find(|m| m.name_tag == nt)
@@ -901,21 +991,49 @@ fn compose_images(text: &str) -> Vec<(String, String)> {
 }
 
 /// Every service of the cluster compose file that pulls an image has the
-/// mirror's copy in the Cluster job's override, so `docker compose up` in CI
-/// pulls nothing from anywhere else.
+/// mirror's copy of that same image and tag in the Cluster job's override,
+/// so `docker compose up` in CI pulls nothing from anywhere else and nothing
+/// other than what the compose file names.
 pub fn check_cluster_override(compose: &str, overlay: &str) -> Vec<String> {
-    let covered: HashSet<String> = compose_images(overlay)
-        .into_iter()
-        .map(|(s, _)| s)
-        .collect();
+    let overrides: Vec<(String, String)> = compose_images(overlay);
     compose_images(compose)
         .into_iter()
-        .filter(|(s, _)| !covered.contains(s))
-        .map(|(s, image)| {
+        .filter_map(|(s, image)| {
+            let nt = image.split('@').next().unwrap_or_default();
+            let copy = format!("{MIRROR}/{}", nt.rsplit('/').next().unwrap_or(nt));
+            match overrides.iter().find(|(o, _)| *o == s) {
+                Some((_, named)) if *named == copy => None,
+                Some((_, named)) => Some(format!(
+                    "{CLUSTER_OVERRIDE}: service {s} names {}, but {CLUSTER_COMPOSE} pulls {}: \
+                     its copy is {}",
+                    repr(named),
+                    repr(&image),
+                    repr(&copy)
+                )),
+                None => Some(format!(
+                    "{CLUSTER_COMPOSE}: service {s} pulls {} in the Cluster job: \
+                     name the mirror's copy in {CLUSTER_OVERRIDE}",
+                    repr(&image)
+                )),
+            }
+        })
+        .collect()
+}
+
+static CLUSTER_PULLING_COMMAND: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"docker[ -]compose\b.*docker-compose\.cluster\.yml.*\s(?:up|pull|create|run|start)\b")
+});
+
+/// A CI command that starts or pulls the cluster lays [`CLUSTER_OVERRIDE`]
+/// over the compose file.
+fn check_cluster_commands(text: &str, rel: &str) -> Vec<String> {
+    logical_lines(text)
+        .into_iter()
+        .filter(|(_, l)| CLUSTER_PULLING_COMMAND.is_match(&l.s) && !l.s.contains(CLUSTER_OVERRIDE))
+        .map(|(n, _)| {
             format!(
-                "{CLUSTER_COMPOSE}: service {s} pulls {} in the Cluster job: \
-                 name the mirror's copy in {CLUSTER_OVERRIDE}",
-                repr(&image)
+                "{rel}:{n}: docker compose pulls the cluster's images without -f {CLUSTER_OVERRIDE}, \
+                 so not from the CI mirror"
             )
         })
         .collect()

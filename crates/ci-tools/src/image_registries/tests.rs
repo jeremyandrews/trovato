@@ -605,6 +605,9 @@ ci_case!(
     services:
       postgres:
         image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
   u:
     permissions:
       packages: read
@@ -621,7 +624,10 @@ ci_case!(
       packages: read
     services:
       postgres:
-        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16"
+        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}"
 );
 ci_case!(
     ci_packages_read_on_the_workflow_passes,
@@ -632,7 +638,101 @@ jobs:
   t:
     services:
       postgres:
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         image: ghcr.io/jeremyandrews/ci-mirror/postgres:16"
+);
+ci_case!(
+    ci_job_permissions_without_packages_replace_the_workflows,
+    1,
+    "permissions:
+  packages: read
+jobs:
+  t:
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}"
+);
+ci_case!(
+    ci_job_flow_permissions_with_packages_pass,
+    0,
+    "jobs:
+  t:
+    permissions: { contents: read, packages: read }
+    services:
+      postgres:
+        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}"
+);
+ci_case!(
+    ci_a_packages_key_outside_permissions_does_not_count,
+    1,
+    "jobs:
+  t:
+    env:
+      packages: read
+    services:
+      postgres:
+        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}"
+);
+ci_case!(
+    ci_a_service_from_the_mirror_without_credentials_fails,
+    1,
+    "jobs:
+  t:
+    permissions:
+      packages: read
+    services:
+      postgres:
+        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        env:
+          POSTGRES_USER: trovato
+      redis:
+        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}"
+);
+ci_case!(
+    ci_a_matrix_image_fails,
+    1,
+    "    strategy:
+      matrix:
+        db: [postgres:16]
+    services:
+      postgres:
+        image: ${{ matrix.db }}"
+);
+ci_case!(
+    ci_a_variable_job_container_fails,
+    1,
+    "    container: ${{ inputs.image }}"
+);
+ci_case!(
+    ci_starting_the_cluster_without_the_override_fails,
+    1,
+    "        run: docker compose -f docker-compose.cluster.yml up -d --no-build"
+);
+ci_case!(
+    ci_starting_the_cluster_with_the_override_passes,
+    0,
+    "        run: docker compose -f docker-compose.cluster.yml -f .github/docker-compose.cluster.ci.yml up -d --no-build"
+);
+ci_case!(
+    ci_stopping_the_cluster_without_the_override_passes,
+    0,
+    "        run: docker compose -f docker-compose.cluster.yml down -v"
 );
 
 /// The same text outside `.github/` keeps the rules it had: ECR Public is
@@ -762,11 +862,6 @@ fn the_repositorys_dockerfile_is_in_its_mirror_list() {
         check_dockerfile(&dockerfile, "Dockerfile", &list),
         Vec::<String>::new()
     );
-    assert_eq!(
-        dockerfile.matches("FROM ${BASE_REGISTRY}/").count(),
-        2,
-        "the Dockerfile's two base images"
-    );
 }
 
 const COMPOSE: &str = "x-kernel: &kernel
@@ -806,4 +901,73 @@ fn the_mirror_workflow_alone_is_exempt() {
     assert_eq!(SOURCE_EXEMPT.len(), 1);
     assert_eq!(SOURCE_EXEMPT[0].0, MIRROR_WORKFLOW);
     assert!(!SOURCE_EXEMPT[0].1.trim().is_empty());
+}
+
+#[test]
+fn a_dockerfile_stage_pulling_around_base_registry_fails() {
+    let text = format!(
+        "FROM ${{BASE_REGISTRY}}/rust:1-bookworm@{PIN} AS chef\nFROM chef AS cook\nFROM docker.io/library/alpine:3@{PIN} AS extra\nFROM --platform=$BUILDPLATFORM alpine:3\n"
+    );
+    let problems = check_dockerfile(&text, "Dockerfile", &test_mirror());
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems[0].starts_with("Dockerfile:3:"), "{problems:?}");
+    assert!(problems[1].starts_with("Dockerfile:4:"), "{problems:?}");
+}
+
+#[test]
+fn a_dockerfile_from_an_earlier_stage_or_scratch_passes() {
+    let text = format!(
+        "FROM ${{BASE_REGISTRY}}/rust:1-bookworm@{PIN} AS Chef\nfrom chef as cook\nFROM cook\nFROM scratch\n"
+    );
+    assert_eq!(
+        check_dockerfile(&text, "Dockerfile", &test_mirror()),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_cluster_override_naming_another_image_or_tag_fails() {
+    let overlay = "services:\n  postgres:\n    image: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg16\n  proxy:\n    image: ghcr.io/jeremyandrews/ci-mirror/redis:7-alpine\n";
+    let problems = check_cluster_override(COMPOSE, overlay);
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems[0].contains("service postgres"), "{problems:?}");
+    assert!(
+        problems[0].contains("ci-mirror/pgvector:pg17"),
+        "{problems:?}"
+    );
+    assert!(problems[1].contains("service proxy"), "{problems:?}");
+}
+
+/// The command classifies a file under `.github/` as CI's, fails it, and
+/// prints the mirror advice; the same text elsewhere passes.
+#[test]
+fn the_command_holds_files_under_github_to_the_mirror() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let workflows = root.path().join(".github/workflows");
+    std::fs::create_dir_all(&workflows).expect("the workflows directory");
+    std::fs::write(
+        root.path().join(MIRROR_WORKFLOW),
+        "env:\n  MIRROR_IMAGES: |\n    library/postgres:16\n",
+    )
+    .expect("the mirror workflow");
+    let text = "        image: public.ecr.aws/docker/library/postgres:16\n";
+    let ci_file = workflows.join("ci.yml");
+    std::fs::write(&ci_file, text).expect("a workflow");
+    let other = root.path().join("other.yml");
+    std::fs::write(&other, text).expect("a file outside .github");
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&[ci_file.into_os_string()], root.path(), &mut out, &mut err);
+    let out = String::from_utf8_lossy(&out);
+    assert!(matches!(code, Ok(1)), "{out}");
+    assert!(
+        out.contains(".github/workflows/ci.yml:1: image: 'public.ecr.aws/docker/library/postgres:16' is not from the CI mirror"),
+        "{out}"
+    );
+    assert!(out.contains(MIRROR_ADVICE), "{out}");
+    assert!(!out.contains(ADVICE), "{out}");
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&[other.into_os_string()], root.path(), &mut out, &mut err);
+    assert!(matches!(code, Ok(0)), "{}", String::from_utf8_lossy(&out));
 }

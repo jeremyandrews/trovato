@@ -43,7 +43,10 @@ env:
   # names it: `<owner>/<repo>:<tag>`, and `@sha256:<digest>` when the copy is
   # pinned. The copy is `$MIRROR/<repo>:<tag>`. An official image
   # (`library/...`) is copied from ECR Public, or Docker Hub when ECR Public
-  # refuses; any other only from Docker Hub, where its publisher puts it.
+  # refuses; any other only from Docker Hub, where its publisher puts it:
+  # pgvector and BuildKit publish nowhere else (no ECR Public or GHCR copy
+  # from their publishers), so Docker Hub is their one source. A failed
+  # refresh leaves the last good copy in place, and CI keeps pulling it.
   # Lines starting with `#` are comments.
   MIRROR_IMAGES: |
     library/postgres:16
@@ -104,7 +107,11 @@ jobs:
                   copied="$want"
                   break 2
                 fi
-                if docker buildx imagetools create --tag "$dest" "$src"; then
+                # The digest just resolved, never the tag again: a tag that
+                # moved in between would otherwise reach the copy unchecked.
+                by_digest="$src"
+                case "$src" in *@*) ;; *) by_digest="${src%:*}@$want" ;; esac
+                if docker buildx imagetools create --tag "$dest" "$by_digest"; then
                   got="$(digest_of "$dest")"
                   if [ "$got" = "$want" ]; then
                     echo "$dest = $src ($got)"
@@ -116,7 +123,9 @@ jobs:
                   echo "attempt $attempt: copying $src failed"
                 fi
               done
-              sleep $((attempt * attempt * 15))
+              # A pause before the next try only: 15, 60 and 135 seconds, so
+              # nine images failing outright still end inside the timeout.
+              [ "$attempt" -lt 4 ] && sleep $((attempt * attempt * 15))
             done
             if [ -n "$copied" ]; then
               {

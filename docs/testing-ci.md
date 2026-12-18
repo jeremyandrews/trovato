@@ -166,9 +166,12 @@ on a runner with under 40 GB free, and prints the free space at the end.
 
 ### Where CI's images come from
 
-Every container image a CI job pulls comes from the project's own registry,
-`ghcr.io/jeremyandrews/ci-mirror/<repo>:<tag>`, pulled with the workflow's own
-`GITHUB_TOKEN` (B620). Anonymous pulls fail for reasons that have nothing to
+Every container image a workflow names, every service container, the
+Cluster build's base images and builder, and the cluster's own images, comes
+from the project's own registry, `ghcr.io/jeremyandrews/ci-mirror/<repo>:<tag>`,
+pulled with the workflow's own `GITHUB_TOKEN` (B620). Three images that
+scripts pull keep their publishers' registries (MinIO, tflint and Trivy;
+see the end of this section). Anonymous pulls fail for reasons that have nothing to
 do with the change under test: Docker Hub's token service answered 504 or
 rate limited the runner (B575g), and Amazon ECR Public, which CI used next,
 caps anonymous downloads at 500 GB a month per source IP. GitHub hosted
@@ -228,12 +231,16 @@ below) holds every file under `.github/` (the workflows, the composite
 actions, the Cluster override) to the mirror: an image that is not
 `ghcr.io/jeremyandrews/ci-mirror/<repo>:<tag>` fails, as does one the
 mirror's list does not carry, a digest that is not the list's, a
-`BASE_REGISTRY` build argument that is not the mirror, any `public.ecr.aws`
-or Docker Hub text, a job naming the mirror without `packages: read`, and a
-build or builder image before a login to `ghcr.io`. It also fails when one
-of the Dockerfile's base images is not in the list at its pinned digest, and
-when a service of `docker-compose.cluster.yml` that pulls an image has no
-copy named in the override. The mirror workflow is the one file exempt: it
+`BASE_REGISTRY` build argument that is not the mirror, an image named
+through a variable (which it cannot check), any `public.ecr.aws` or Docker
+Hub text, a job naming the mirror without `packages: read` (its own
+`permissions:` replace the workflow's), a service container from the mirror
+without `credentials:`, a build or builder image before a login to
+`ghcr.io`, and a `docker compose` command that starts the cluster without
+the override. It also fails when a `FROM` in the Dockerfile pulls around
+`${BASE_REGISTRY}`, when one of its base images is not in the list at its
+pinned digest, and when a service of `docker-compose.cluster.yml` that pulls
+an image has no copy in the override, or a copy of another image or tag. The mirror workflow is the one file exempt: it
 names the sources.
 
 Outside `.github/` the rules are the ones CI had before the mirror. No
