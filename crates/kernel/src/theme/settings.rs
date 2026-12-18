@@ -370,8 +370,12 @@ impl ThemeSchema {
 }
 
 impl Default for ThemeSchema {
+    /// # Panics
+    /// Panics if the built-in colours fail validation, which the stock palette test checks.
     fn default() -> Self {
         static STOCK: std::sync::LazyLock<Palette> = std::sync::LazyLock::new(|| {
+            // Only these three constants reach this initializer.
+            #[allow(clippy::expect_used)]
             let mut palette = super::derive::derive(&CustomPalette {
                 page: "#f8fafc".into(),
                 text: "#0f172a".into(),
