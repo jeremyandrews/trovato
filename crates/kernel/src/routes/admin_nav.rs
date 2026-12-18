@@ -1374,7 +1374,7 @@ fn offered(
 /// a plugin link's plugin is never absent — it is the plugin that declared
 /// it — so there is no "no plugin required" case to fall through.
 fn offered_plugin(link: &PluginNavLink, viewer: &UserContext, enabled_plugins: &[String]) -> bool {
-    viewer.can(crate::models::role::permission_here(&link.permission))
+    crate::models::role::holds_here(viewer, &link.permission)
         && enabled_plugins.iter().any(|e| e == &link.plugin)
 }
 

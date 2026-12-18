@@ -1985,7 +1985,7 @@ with roles and assignments optionally scoped to a site:
   counterpart, `administer site group types`, opens a site's own group types
   on the site's host; there a gate a plugin declared on `administer group
   types` (the `trovato_groups` type screens and their admin link) is decided
-  by the counterpart (`models::role::SITE_COUNTERPARTS`, `permission_here`).
+  by the counterpart (`models::role::SITE_COUNTERPARTS`; every gate asks `holds_here`).
 - **Members.** `services::site_roles::add_member` adds an account by its
   exact username or email with one or more of the site's roles; it answers
   the same, from the same statements, whether or not the account exists.

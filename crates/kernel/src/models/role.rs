@@ -322,6 +322,15 @@ pub fn permission_here(permission: &str) -> &str {
         .map_or(permission, |(_, site)| site)
 }
 
+/// Whether `user` holds `permission` as a gate naming it decides here: the
+/// one answer every gate a plugin declares gets (its routes, menu links and
+/// admin links) and that `current-user-has-permission` gives the plugin, so
+/// a plugin's own check never disagrees with the gate that admitted the
+/// request. [`permission_here`] chooses the permission; `can` decides it.
+pub fn holds_here(user: &crate::tap::UserContext, permission: &str) -> bool {
+    user.can(permission_here(permission))
+}
+
 /// The site permissions that had another name before a hosted site was called
 /// a site (migration `20261231003100`), by their current names. The old name
 /// is the current one with the word `site` replaced.
@@ -905,6 +914,21 @@ mod tests {
         .await;
         assert_eq!(counterpart, ADMINISTER_SITE_GROUP_TYPES);
         assert_eq!(other, "administer site");
+        // One decision for every gate and for the plugin's own question: a
+        // site's owner holding only the site permission passes a gate naming
+        // the network one on the site's host, and nowhere else.
+        let owner = crate::tap::UserContext::authenticated(
+            uuid::Uuid::now_v7(),
+            vec![ADMINISTER_SITE_GROUP_TYPES.to_string()],
+        );
+        assert!(!holds_here(&owner, ADMINISTER_GROUP_TYPES));
+        let owner_on_site = scope(site, async { holds_here(&owner, ADMINISTER_GROUP_TYPES) }).await;
+        assert!(owner_on_site);
+        let owner_on_network = scope(network, async {
+            holds_here(&owner, ADMINISTER_GROUP_TYPES)
+        })
+        .await;
+        assert!(!owner_on_network);
         for (network, site) in SITE_COUNTERPARTS {
             assert!(is_network_only(network), "{network} is network only");
             assert!(!is_network_only(site), "{site} is a site's to hold");

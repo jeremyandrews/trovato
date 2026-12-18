@@ -635,7 +635,7 @@ pub const ADMINISTER_GROUP_TYPES: &str = crate::models::role::ADMINISTER_GROUP_T
 /// on a site's own host `administer site group types`, which opens that
 /// site's own types only (BG65); anywhere else [`ADMINISTER_GROUP_TYPES`].
 fn may_administer_types(user: &UserContext) -> bool {
-    user.can(crate::models::role::permission_here(ADMINISTER_GROUP_TYPES))
+    crate::models::role::holds_here(user, ADMINISTER_GROUP_TYPES)
 }
 
 /// `group-types`: the group types the user administers here, a JSON array,

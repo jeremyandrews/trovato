@@ -39,6 +39,42 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 /// the plugins.
 static GROUPS_TURN: common::SiteLock = common::SiteLock::new("plugin_trovato_groups");
 
+/// The plugin's whole status row, every column, or `None` with no row.
+async fn plugin_row(pool: &sqlx::PgPool) -> Option<serde_json::Value> {
+    sqlx::query_scalar("SELECT to_jsonb(p) FROM plugin_status p WHERE name = $1")
+        .bind(PLUGIN)
+        .fetch_optional(pool)
+        .await
+        .expect("read the plugin status row")
+}
+
+/// Put the plugin's status row back as [`plugin_row`] found it: every column
+/// of a row there was, or no row at all.
+async fn restore_plugin_row(pool: &sqlx::PgPool, prior: Option<&serde_json::Value>) {
+    match prior {
+        Some(row) => {
+            sqlx::query(
+                "UPDATE plugin_status p SET (status, version, installed_at, updated_at, \
+                 tap_install_called) = (r.status, r.version, r.installed_at, r.updated_at, \
+                 r.tap_install_called) \
+                 FROM jsonb_populate_record(NULL::plugin_status, $1) r WHERE p.name = $2",
+            )
+            .bind(row)
+            .bind(PLUGIN)
+            .execute(pool)
+            .await
+            .expect("restore the plugin status row");
+        }
+        None => {
+            sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                .bind(PLUGIN)
+                .execute(pool)
+                .await
+                .expect("remove the plugin status row");
+        }
+    }
+}
+
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
@@ -59,40 +95,23 @@ async fn build_app() -> TestApp {
         .expect("connect for fixture setup");
     GROUPS_TURN
         .hold_while(async {
-            let prior: Option<i16> =
-                sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
-                    .bind(PLUGIN)
-                    .fetch_optional(&pool)
-                    .await
-                    .expect("read the plugin status");
+            let prior = plugin_row(&pool).await;
             trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "0.106.0")
                 .await
                 .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
-            let app = TestApp::with_config(|config| {
+            // Built on its own task so that a panic while building still puts
+            // the row back before it is raised again.
+            let built = tokio::spawn(TestApp::with_config(move |config| {
                 if std::env::var_os("PLUGINS_DIR").is_none() {
                     config.plugins_dirs = vec![common::project_root().join("plugins")];
                 }
-            })
+            }))
             .await;
-            // The app has loaded the plugin: the shared row goes back as it was found
-            // at once, or every other target would start with the plugin enabled.
-            match prior {
-                Some(status) => {
-                    sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
-                        .bind(status)
-                        .bind(PLUGIN)
-                        .execute(&pool)
-                        .await
-                        .expect("restore the plugin status");
-                }
-                None => {
-                    sqlx::query("DELETE FROM plugin_status WHERE name = $1")
-                        .bind(PLUGIN)
-                        .execute(&pool)
-                        .await
-                        .expect("restore the plugin status");
-                }
-            }
+            // The app has loaded the plugin (or failed to): the whole shared
+            // row goes back as it was found, at once, or every other target
+            // would start with the plugin enabled or another version.
+            restore_plugin_row(&pool, prior.as_ref()).await;
+            let app = built.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
             pool.close().await;
             app
         })

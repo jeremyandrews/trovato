@@ -262,23 +262,13 @@ impl GroupService {
             }
             _ => {}
         }
-        if let Some(site) = owner {
-            let new = !stored
+        // A site's new type must end up with the site's own item type: checked
+        // once the item type below exists, so a network item type created
+        // meanwhile is caught too.
+        let new_site_type = owner.is_some()
+            && !stored
                 .iter()
                 .any(|(o, t)| *o == owner && t.machine_name == group_type.machine_name);
-            if new
-                && crate::models::ItemType::find_own(&self.pool, site, &group_type.machine_name)
-                    .await?
-                    .is_none()
-                && self
-                    .content_types
-                    .get_or_load(&group_type.machine_name)
-                    .await?
-                    .is_some()
-            {
-                return Err(GroupError::ItemTypeTaken(group_type.machine_name.clone()).into());
-            }
-        }
         // A network type is seen by every site, so it is checked against
         // every site's types: it must not nest with any of them. A site's
         // own type is checked against what that site sees.
@@ -326,6 +316,17 @@ impl GroupService {
                 Err(crate::content::CreateContentTypeError::AlreadyExists { .. }) => {}
                 Err(e) => return Err(anyhow::anyhow!("create the group item type: {e}")),
             }
+        }
+        // On a site, a new type's item type is the site's own or the name is
+        // taken (by the network's item type, which the site's type would
+        // otherwise share). Once the site owns it the network cannot take the
+        // name (`item_type_no_shadow`), so no later write undoes this.
+        if let Some(site) = owner.filter(|_| new_site_type)
+            && crate::models::ItemType::find_own(&self.pool, site, &group_type.machine_name)
+                .await?
+                .is_none()
+        {
+            return Err(GroupError::ItemTypeTaken(group_type.machine_name.clone()).into());
         }
 
         let mut config = serde_json::to_value(group_type).context("serialize group type")?;

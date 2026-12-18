@@ -39,6 +39,47 @@ const PLUGIN: &str = "trovato_groups";
 /// later target, or put the row back while this one's app is still loading
 /// the plugins.
 static GROUPS_TURN: common::SiteLock = common::SiteLock::new("plugin_trovato_groups");
+
+/// The `(found, after restore)` `trovato_groups` status rows of every app this
+/// file built, for the test that the fixture leaves the row as it found it.
+static FIXTURE_ROWS: std::sync::Mutex<Vec<(Option<serde_json::Value>, Option<serde_json::Value>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The plugin's whole status row, every column, or `None` with no row.
+async fn plugin_row(pool: &sqlx::PgPool) -> Option<serde_json::Value> {
+    sqlx::query_scalar("SELECT to_jsonb(p) FROM plugin_status p WHERE name = $1")
+        .bind(PLUGIN)
+        .fetch_optional(pool)
+        .await
+        .expect("read the plugin status row")
+}
+
+/// Put the plugin's status row back as [`plugin_row`] found it: every column
+/// of a row there was, or no row at all.
+async fn restore_plugin_row(pool: &sqlx::PgPool, prior: Option<&serde_json::Value>) {
+    match prior {
+        Some(row) => {
+            sqlx::query(
+                "UPDATE plugin_status p SET (status, version, installed_at, updated_at, \
+                 tap_install_called) = (r.status, r.version, r.installed_at, r.updated_at, \
+                 r.tap_install_called) \
+                 FROM jsonb_populate_record(NULL::plugin_status, $1) r WHERE p.name = $2",
+            )
+            .bind(row)
+            .bind(PLUGIN)
+            .execute(pool)
+            .await
+            .expect("restore the plugin status row");
+        }
+        None => {
+            sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                .bind(PLUGIN)
+                .execute(pool)
+                .await
+                .expect("remove the plugin status row");
+        }
+    }
+}
 const NETWORK_HOST: &str = "network.bg65-group-types.invalid";
 const BASE_DOMAIN: &str = "bg65-group-types.invalid";
 const PASSWORD: &str = "test-password-123";
@@ -75,16 +116,13 @@ async fn build_app(host_mode: bool) -> TestApp {
     // one is still loading the plugins, and start without the plugin.
     GROUPS_TURN
         .hold_while(async {
-            let prior: Option<i16> =
-                sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
-                    .bind(PLUGIN)
-                    .fetch_optional(&pool)
-                    .await
-                    .expect("read the plugin status");
+            let prior = plugin_row(&pool).await;
             trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "0.106.0")
                 .await
                 .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
-            let app = TestApp::with_config(|config| {
+            // Built on its own task so that a panic while building still puts
+            // the row back before it is raised again.
+            let built = tokio::spawn(TestApp::with_config(move |config| {
                 if std::env::var_os("PLUGINS_DIR").is_none() {
                     config.plugins_dirs = vec![common::project_root().join("plugins")];
                 }
@@ -94,25 +132,18 @@ async fn build_app(host_mode: bool) -> TestApp {
                     config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
                     config.database_max_connections = 8;
                 }
-            })
+            }))
             .await;
-            match prior {
-                Some(status) => {
-                    sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
-                        .bind(status)
-                        .bind(PLUGIN)
-                        .execute(&pool)
-                        .await
-                        .expect("restore the plugin status");
-                }
-                None => {
-                    sqlx::query("DELETE FROM plugin_status WHERE name = $1")
-                        .bind(PLUGIN)
-                        .execute(&pool)
-                        .await
-                        .expect("restore the plugin status");
-                }
-            }
+            // The app has loaded the plugin (or failed to): the whole shared
+            // row goes back as it was found, at once, or every other target
+            // would start with the plugin enabled or another version.
+            restore_plugin_row(&pool, prior.as_ref()).await;
+            let after = plugin_row(&pool).await;
+            FIXTURE_ROWS
+                .lock()
+                .expect("fixture rows lock")
+                .push((prior, after));
+            let app = built.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
             pool.close().await;
             app
         })
@@ -390,11 +421,17 @@ async fn site_with_owner(label: &str) -> Site {
     .await
     .expect("create site");
     let host = format!("{machine}.{BASE_DOMAIN}");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while app.state.tenant_domains().lookup(&host).map(|t| t.id) != Some(created.tenant.id) {
-        assert!(std::time::Instant::now() < deadline, "{host} never routed");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    // Routed now, not when the domain cache next refreshes.
+    app.state
+        .tenant_domains()
+        .reload_from_db(&app.db)
+        .await
+        .expect("reload the site domains");
+    assert_eq!(
+        app.state.tenant_domains().lookup(&host).map(|t| t.id),
+        Some(created.tenant.id),
+        "{host} routes to its site"
+    );
     let cookies = login_as(app, Some(&host), &owner.name).await;
     Site {
         machine,
@@ -617,8 +654,9 @@ fn another_sites_owner_never_sees_or_changes_the_sites_group_types() {
     });
 }
 
-/// (c) A site role without `administer site group types` is refused every
-/// group type screen on its site, while the owner is let in; nothing is
+/// (c) A site role without `administer site group types` is refused by the
+/// group type routes' own gate on its site (the list, a type's settings and
+/// its roles, and the add form's post), while the owner is let in; nothing is
 /// written.
 #[test]
 fn a_site_role_without_the_permission_is_refused() {
@@ -631,28 +669,47 @@ fn a_site_role_without_the_permission_is_refused() {
             .expect("make an author");
         let cookies = login_as(app, Some(&a.host), &author.name).await;
         let host = Some(a.host.as_str());
+        let own = type_name("owned");
+        let (status, _) = add_type(app, host, &a.owner, &own, "Owned").await;
+        assert!(status.is_redirection(), "the owner adds a type: {status}");
 
-        let (status, _) = get(app, host, &a.owner, LIST).await;
-        assert_eq!(status, StatusCode::OK, "the owner is let in");
-        let (status, _) = get(app, host, &cookies, LIST).await;
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "the author is refused the list"
-        );
+        for path in [
+            LIST.to_string(),
+            format!("{LIST}/{own}"),
+            format!("{LIST}/{own}/roles"),
+        ] {
+            let (status, _) = get(app, host, &a.owner, &path).await;
+            assert_eq!(status, StatusCode::OK, "the owner opens {path}");
+            let (status, _) = get(app, host, &cookies, &path).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "the author is refused {path}"
+            );
+        }
+        // The post is refused by the route's permission gate, which runs before
+        // the form's token is read: its own answer, not a token's refusal.
         let name = type_name("nope");
         let token = token_from_list(app, host, &a.owner).await;
-        let (status, _) = post(
-            app,
-            host,
-            &cookies,
-            "/admin/structure/group-types/add",
-            format!("{token}&machine_name={name}&label=Nope&add=Add+group+type"),
-        )
-        .await;
+        let response = app
+            .request_with_cookies(
+                Request::post("/admin/structure/group-types/add")
+                    .header(header::HOST, &a.host)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("accept", "application/json")
+                    .body(Body::from(format!(
+                        "{token}&machine_name={name}&label=Nope&add=Add+group+type"
+                    )))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let status = response.status();
+        let body = text_of(response).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "the author's add: {body}");
         assert!(
-            status == StatusCode::FORBIDDEN || status == StatusCode::BAD_REQUEST,
-            "the author's add is refused: {status}"
+            body.contains("\"error\":\"Access denied\""),
+            "refused by the permission gate: {body}"
         );
         assert!(type_rows(app, &name).await.is_empty(), "nothing is saved");
     });
@@ -962,4 +1019,18 @@ fn a_single_sites_group_type_screens_are_unchanged() {
             "{SITE_PERMISSION} opens nothing on a single site"
         );
     });
+}
+
+/// Each app's fixture leaves the shared `trovato_groups` status row exactly as
+/// it found it, every column (its version and times as well as its status),
+/// or no row when there was none.
+#[test]
+fn the_fixture_leaves_the_plugin_status_row_as_it_found_it() {
+    host_app();
+    single_app();
+    let rows = FIXTURE_ROWS.lock().expect("fixture rows lock").clone();
+    assert_eq!(rows.len(), 2, "one record per app: {rows:?}");
+    for (found, after) in rows {
+        assert_eq!(after, found, "the row is put back as it was found");
+    }
 }

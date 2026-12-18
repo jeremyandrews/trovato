@@ -393,7 +393,9 @@ membership as the acting user, and the group's rules decide every call:
 | `group-types`, `save-group-type` | Read and save group types, for a user holding `administer group types` (on a site's own host `administer site group types`, and only the site's own types) |
 
 Refusals are `-110` invalid, `-111` not found, `-112` denied, `-113` conflict
-(the join policy or the membership's state) and `-114` the group is full.
+(the join policy or the membership's state, or, saving a group type, a name
+taken: a network type's or, for a site's new type, a network item type's)
+and `-114` the group is full.
 `tap_group_relationship` now carries an `action` as well as the `event`:
 `create`, `add`, `remove`, `join`, `leave`, `request`, `approve`, `reject`,
 `invite`, `accept`, `decline`, `expire`, `role_change`, `content_add` or

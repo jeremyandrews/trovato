@@ -22,7 +22,7 @@
 //! type's settings and `/admin/structure/group-types/:type/roles` its roles
 //! and what each may do. On a site's own host the kernel decides that gate by
 //! `administer site group types`, which a site's owner holds, and the
-//! `group-api` calls list and save the site's own types only (BG65).
+//! `group-api` calls list and save the site's own types only.
 //!
 //! Every string a person reads is in the [`s`] module, so the strings are in
 //! one place for a translation pass; the plugin SDK has no translation call
@@ -1126,7 +1126,10 @@ fn type_add(request: &ApiRequest) -> ApiResponse {
     // Adding never replaces: a type that exists keeps its roles and settings.
     match load_types() {
         Ok(all) if all.iter().any(|t| text(t, "machine_name") == name.trim()) => {
-            return name_taken();
+            return refused(
+                host_errors::ERR_GROUP_CONFLICT,
+                "/admin/structure/group-types",
+            );
         }
         Ok(_) => {}
         Err(code) => return refused(code, "/admin/structure/group-types"),
@@ -1139,23 +1142,8 @@ fn type_add(request: &ApiRequest) -> ApiResponse {
     });
     match host::save_group_type(&new.to_string()) {
         Ok(()) => redirect(&format!("/admin/structure/group-types/{}", name.trim())),
-        // A new type the kernel refuses as a conflict is one whose name is
-        // taken: by a network type or item type, on a site's own host.
-        Err(host_errors::ERR_GROUP_CONFLICT) => name_taken(),
         Err(code) => refused(code, "/admin/structure/group-types"),
     }
-}
-
-/// The answer to an added type whose machine name is taken.
-fn name_taken() -> ApiResponse {
-    ApiResponse::themed_with_status(
-        409,
-        "Not done",
-        "<p role=\"alert\">A group type or content type with that machine name already \
-         exists. Choose another machine name.</p>\
-         <p><a href=\"/admin/structure/group-types\">Go back</a></p>"
-            .to_string(),
-    )
 }
 
 fn type_edit(request: &ApiRequest) -> ApiResponse {
