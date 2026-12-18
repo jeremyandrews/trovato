@@ -1,0 +1,18 @@
+# The Cluster job's images, from the CI mirror (B620). CI starts the cluster
+# with this file laid over docker-compose.cluster.yml:
+#
+#   docker compose -f docker-compose.cluster.yml \
+#     -f .github/docker-compose.cluster.ci.yml up -d --no-build
+#
+# Same images and tags, copied by .github/workflows/ci-image-mirror.yml and
+# pulled with the workflow's own token, so a public registry's anonymous pull
+# limit cannot fail the job. The registry guard
+# (crates/ci-tools/src/image_registries.rs) fails when a service of
+# docker-compose.cluster.yml that pulls an image is missing here.
+services:
+  postgres:
+    image: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg17
+  redis:
+    image: ghcr.io/jeremyandrews/ci-mirror/redis:7-alpine
+  proxy:
+    image: ghcr.io/jeremyandrews/ci-mirror/haproxy:2.9-alpine

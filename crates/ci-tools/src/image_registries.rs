@@ -1,5 +1,29 @@
-//! CI pulls no container image from Docker Hub when a mirror of it exists
-//! (B575g; in Rust since B575u).
+//! CI pulls every container image from its own mirror, and nothing else
+//! pulls from Docker Hub when a mirror of it exists (B575g; in Rust since
+//! B575u; the CI mirror since B620).
+//!
+//! THE CI MIRROR (B620). Anonymous pulls from Amazon ECR Public share a
+//! 500 GB a month limit per source IP, and GitHub hosted runners share IPs, so
+//! CI jobs failed with `toomanyrequests: Data limit exceeded` however often
+//! they were rerun. So a file under `.github/` (a workflow, a composite
+//! action, the Cluster job's compose override) names an image only as
+//! `ghcr.io/jeremyandrews/ci-mirror/<repo>:<tag>`, pulled with the workflow's
+//! own `GITHUB_TOKEN`, and only an image [`MIRROR_WORKFLOW`]'s
+//! `MIRROR_IMAGES` list carries; a pinned digest must be the list's. Its build arguments set
+//! `BASE_REGISTRY` to the mirror itself, the Dockerfile's base images must be
+//! in the list at the digests the Dockerfile pins, any `public.ecr.aws` text
+//! fails, and a job that names the mirror must be granted `packages: read`.
+//! The mirror workflow itself is the one file that names the sources.
+//!
+//! What stays outside the mirror, by the rules below for files outside
+//! `.github/`: the scripts CI runs that also run on a developer's machine.
+//! Each keeps its publisher's own registry, as before, which no anonymous
+//! pull limit has failed: MinIO from Chainguard
+//! (`cgr.dev`, scripts/ci-start-minio.sh, whose publisher no longer ships
+//! community images to Docker Hub), tflint and trivy from their publishers'
+//! GHCR (scripts/ci-infra-check.sh). And the compose files, which keep
+//! ECR Public and the allowlisted Docker Hub images for local use; CI starts
+//! the cluster with [`CLUSTER_OVERRIDE`] over them.
 //!
 //! An anonymous Docker Hub pull fails a job whenever Docker Hub's token
 //! service has a bad minute (runs 48864127687 and 48866682656:
@@ -42,19 +66,12 @@ use regex::Regex;
 
 use crate::pystr::{Twin, re, repr, shlex_split, strip_chars};
 
-/// `repo:tag` (no digest) and why it may still come from Docker Hub.
+/// `repo:tag` (no digest) and why it may still come from Docker Hub, in a
+/// file outside `.github/` (CI's own files pull only from the mirror).
 pub const ALLOWED: &[(&str, &str)] = &[
-    (
-        "pgvector/pgvector:pg16",
-        "pgvector publishes its images only to Docker Hub: no ECR Public or GHCR copy exists (checked 2026-12-14)",
-    ),
     (
         "pgvector/pgvector:pg17",
         "pgvector publishes its images only to Docker Hub: no ECR Public or GHCR copy exists (checked 2026-12-14)",
-    ),
-    (
-        "moby/buildkit:buildx-stable-1",
-        "docker/setup-buildx-action's builder image; BuildKit publishes it only to Docker Hub (GHCR answers 403, no ECR Public copy from its publisher, checked 2026-12-14)",
     ),
     (
         "trovato-cluster:local",
@@ -76,13 +93,135 @@ const HUB_HOSTS: &[&str] = &[
     "registry.hub.docker.com",
 ];
 
-/// The advice printed under the findings.
-pub const ADVICE: &str = "Pull it from public.ecr.aws/docker/library/<name>:<tag> (official images) or the \
+/// The workflow that copies CI's images, and holds the list of them.
+pub const MIRROR_WORKFLOW: &str = ".github/workflows/ci-image-mirror.yml";
+
+/// Where every CI image comes from.
+pub const MIRROR: &str = "ghcr.io/jeremyandrews/ci-mirror";
+
+/// The compose file the Cluster job lays over `docker-compose.cluster.yml`,
+/// naming each of its pulled images under the mirror.
+pub const CLUSTER_OVERRIDE: &str = ".github/docker-compose.cluster.ci.yml";
+
+/// The compose file [`CLUSTER_OVERRIDE`] must cover.
+const CLUSTER_COMPOSE: &str = "docker-compose.cluster.yml";
+
+/// The advice printed under the CI mirror findings.
+pub const MIRROR_ADVICE: &str =
+    "CI pulls its images from ghcr.io/jeremyandrews/ci-mirror/<repo>:<tag> only: add the 
+image to MIRROR_IMAGES in .github/workflows/ci-image-mirror.yml, run that workflow 
+(gh workflow run ci-image-mirror.yml --ref <branch>), then name the mirror's copy, with 
+`credentials:` from GITHUB_TOKEN and `packages: read` on the job (docs/testing-ci.md).";
+
+/// The advice printed under the findings in files outside `.github/`.
+pub const ADVICE: &str = "Outside .github/, pull it from public.ecr.aws/docker/library/<name>:<tag> (official images) or the \
 publisher's own registry, same tag; or add it to ALLOWED in \
 crates/ci-tools/src/image_registries.rs with the reason no mirror exists.";
 
 fn allowed(name_tag: &str) -> bool {
     ALLOWED.iter().any(|(n, _)| *n == name_tag)
+}
+
+/// One image the mirror carries: a `MIRROR_IMAGES` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mirrored {
+    /// `<repo>:<tag>`, the copy's name under [`MIRROR`].
+    pub name_tag: String,
+    /// The pinned `sha256:...` digest, when the copy is pinned.
+    pub digest: Option<String>,
+}
+
+static MIRROR_LIST_KEY: LazyLock<Regex> = LazyLock::new(|| re(r"^(\s*)MIRROR_IMAGES:\s*\|\s*$"));
+static MIRROR_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^[a-z0-9][a-z0-9._-]*/([a-z0-9][a-z0-9._-]*):([\w][\w.-]*)(?:@(sha256:[0-9a-f]{64}))?$")
+});
+
+/// The mirror's list, from the mirror workflow's text: the `MIRROR_IMAGES: |`
+/// block, one `<owner>/<repo>:<tag>[@sha256:<digest>]` a line.
+///
+/// # Errors
+///
+/// A message when the block is missing or empty, or a line is not one image.
+pub fn parse_mirror_list(text: &str) -> Result<Vec<Mirrored>, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some((start, indent)) = lines.iter().enumerate().find_map(|(i, l)| {
+        MIRROR_LIST_KEY
+            .captures(l)
+            .and_then(|c| c.get(1))
+            .map(|m| (i, m.as_str().len()))
+    }) else {
+        return Err(format!("{MIRROR_WORKFLOW}: no `MIRROR_IMAGES: |` list"));
+    };
+    let mut list = Vec::new();
+    for (i, line) in lines.iter().enumerate().skip(start + 1) {
+        let entry = line.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if line.len() - line.trim_start().len() <= indent {
+            break;
+        }
+        if entry.starts_with('#') {
+            continue;
+        }
+        let Some(c) = MIRROR_ENTRY.captures(entry) else {
+            return Err(format!(
+                "{MIRROR_WORKFLOW}:{}: {} is not `<owner>/<repo>:<tag>[@sha256:<digest>]`",
+                i + 1,
+                repr(entry)
+            ));
+        };
+        let name_tag = format!("{}:{}", &c[1], &c[2]);
+        if list.iter().any(|m: &Mirrored| m.name_tag == name_tag) {
+            return Err(format!(
+                "{MIRROR_WORKFLOW}:{}: {} is listed twice",
+                i + 1,
+                repr(&name_tag)
+            ));
+        }
+        list.push(Mirrored {
+            name_tag,
+            digest: c.get(3).map(|d| d.as_str().to_string()),
+        });
+    }
+    if list.is_empty() {
+        return Err(format!("{MIRROR_WORKFLOW}: MIRROR_IMAGES lists no image"));
+    }
+    Ok(list)
+}
+
+/// Which rules a file is held to.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Rules<'a> {
+    /// A file CI itself runs (under `.github/`): every image from the mirror.
+    pub ci: bool,
+    /// The mirror's list; `None` reads as empty.
+    pub mirror: Option<&'a [Mirrored]>,
+}
+
+/// Why a CI reference is not one the mirror serves, or `None` when it is.
+fn mirror_problem(r: &str, mirror: &[Mirrored]) -> Option<String> {
+    let Some(rest) = r.strip_prefix(MIRROR).and_then(|s| s.strip_prefix('/')) else {
+        return Some(format!("is not from the CI mirror ({MIRROR})"));
+    };
+    let (nt, digest) = match rest.split_once('@') {
+        Some((nt, d)) => (nt, Some(d)),
+        None => (rest, None),
+    };
+    let Some(entry) = mirror.iter().find(|m| m.name_tag == nt) else {
+        return Some(format!(
+            "is not in the mirror's list (MIRROR_IMAGES in {MIRROR_WORKFLOW})"
+        ));
+    };
+    match (digest, &entry.digest) {
+        (Some(d), Some(pin)) if d != pin => Some(format!(
+            "pins {d}, the mirror's list {pin} ({MIRROR_WORKFLOW})"
+        )),
+        (Some(d), None) => Some(format!(
+            "pins {d}, which the mirror's list does not ({MIRROR_WORKFLOW})"
+        )),
+        _ => None,
+    }
 }
 
 const VALUE_FLAGS: &[&str] = &[
@@ -217,6 +356,8 @@ static HUB_TEXT: LazyLock<Regex> = LazyLock::new(|| {
 });
 static BUILD_PUSH: LazyLock<Regex> =
     LazyLock::new(|| re(r#"\buses:\s*['"]?docker/build-push-action@"#));
+/// ECR Public text, the whole reference.
+static ECR_PUBLIC: LazyLock<Regex> = LazyLock::new(|| re(r"public\.ecr\.aws[\w./:@-]*"));
 static BASE_REGISTRY: LazyLock<Regex> = LazyLock::new(|| re(r#"BASE_REGISTRY=([^\s'"]+)"#));
 static SETUP_BUILDX: LazyLock<Regex> =
     LazyLock::new(|| re(r#"\buses:\s*['"]?docker/setup-buildx-action@"#));
@@ -366,11 +507,17 @@ pub struct FileReport {
     pub seen: Vec<String>,
 }
 
-/// Checks one file's text. `file_name` decides [`BUILD_ARG_EXEMPT`]; `rel` is
-/// how findings name the file.
+/// Checks one file's text, outside `.github/`. `file_name` decides
+/// [`BUILD_ARG_EXEMPT`]; `rel` is how findings name the file.
 pub fn check_text(text: &str, file_name: &str, rel: &str) -> FileReport {
+    check_file(text, file_name, rel, Rules::default())
+}
+
+/// Checks one file's text under `rules`.
+pub fn check_file(text: &str, file_name: &str, rel: &str, rules: Rules<'_>) -> FileReport {
     let mut report = FileReport::default();
     let mut done: HashSet<(usize, String)> = HashSet::new();
+    let mirror = rules.mirror.unwrap_or_default();
     let mut consider = |report: &mut FileReport, n: usize, r: &Twin, how: &str| {
         let Some(reg) = registry_of(r) else {
             return;
@@ -378,6 +525,14 @@ pub fn check_text(text: &str, file_name: &str, rel: &str) -> FileReport {
         let nt = name_tag(r);
         report.seen.push(nt.clone());
         if !done.insert((n, r.o.clone())) {
+            return;
+        }
+        if rules.ci {
+            if let Some(why) = mirror_problem(&bare_ref(r), mirror) {
+                report
+                    .problems
+                    .push(format!("{rel}:{n}: {how} {} {why}", repr(&r.o)));
+            }
             return;
         }
         if HUB_HOSTS.contains(&reg.as_str()) && !allowed(&nt) {
@@ -445,17 +600,30 @@ pub fn check_text(text: &str, file_name: &str, rel: &str) -> FileReport {
             }
         }
         for m in hub_text(line) {
-            if !allowed(&name_tag(&m)) {
+            if rules.ci || !allowed(&name_tag(&m)) {
                 report
                     .problems
                     .push(format!("{rel}:{n}: {} names Docker Hub", repr(&m.o)));
             }
         }
+        if rules.ci
+            && let Some(m) = ECR_PUBLIC.find(&line.s)
+        {
+            report.problems.push(format!(
+                "{rel}:{n}: {} names ECR Public",
+                repr(&line.slice(m.range()).o)
+            ));
+        }
     }
 
     if !BUILD_ARG_EXEMPT.iter().any(|(f, _)| *f == file_name) {
-        report.problems.extend(check_build_args(text, rel));
+        report
+            .problems
+            .extend(check_build_args(text, rel, rules.ci));
         report.problems.extend(check_buildx_builder(text, rel));
+    }
+    if rules.ci {
+        report.problems.extend(check_packages_read(text, rel));
     }
     report
 }
@@ -471,8 +639,9 @@ fn join_uncommented(lines: &[Twin]) -> Twin {
     body
 }
 
-/// Every docker/build-push-action step sets a non Docker Hub `BASE_REGISTRY`.
-fn check_build_args(text: &str, rel: &str) -> Vec<String> {
+/// Every docker/build-push-action step sets a `BASE_REGISTRY` that is not
+/// Docker Hub; in a CI file, the CI mirror itself.
+fn check_build_args(text: &str, rel: &str, ci: bool) -> Vec<String> {
     let mut problems = Vec::new();
     let lines = Twin::lines(text);
     for (i, line) in lines.iter().enumerate() {
@@ -500,6 +669,16 @@ fn check_build_args(text: &str, rel: &str) -> Vec<String> {
             )),
             Some(g) => {
                 let value = body.slice(g.range());
+                if ci {
+                    if value.o != MIRROR {
+                        problems.push(format!(
+                            "{rel}:{}: BASE_REGISTRY={} is not the CI mirror ({MIRROR})",
+                            i + 1,
+                            value.o
+                        ));
+                    }
+                    continue;
+                }
                 let mut probe = value.clone();
                 probe.push_str("/x:y");
                 if registry_of(&probe).is_some_and(|r| HUB_HOSTS.contains(&r.as_str())) {
@@ -511,6 +690,72 @@ fn check_build_args(text: &str, rel: &str) -> Vec<String> {
                 }
             }
         }
+    }
+    problems
+}
+
+static JOBS_KEY: LazyLock<Regex> = LazyLock::new(|| re(r"^jobs:\s*$"));
+static JOB_KEY: LazyLock<Regex> = LazyLock::new(|| re(r"^  ([A-Za-z0-9_-]+):\s*$"));
+static PACKAGES_GRANT: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^\s*packages:\s*(?:read|write)\s*$|permissions:\s*(?:read-all|write-all)\s*$")
+});
+static LOGIN_ACTION: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"\buses:\s*['"]?docker/login-action@"#));
+static LOGIN_GHCR: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"^\s*registry:\s*['"]?ghcr\.io['"]?\s*$"#));
+
+/// A job that names the mirror is granted `packages: read` (or write), on
+/// itself or on the whole workflow, since `credentials:` and
+/// `docker/login-action` pass the workflow's token, which reads a package
+/// only so granted. A build or builder that pulls from the mirror (anything
+/// naming it outside `image:` and `credentials:` service keys) follows a
+/// `docker/login-action` step for `ghcr.io` in the same job.
+fn check_packages_read(text: &str, rel: &str) -> Vec<String> {
+    let lines: Vec<Twin> = Twin::lines(text).iter().map(strip_comment).collect();
+    let Some(jobs) = lines.iter().position(|l| JOBS_KEY.is_match(&l.s)) else {
+        return Vec::new();
+    };
+    let granted = |ls: &[Twin]| ls.iter().any(|l| PACKAGES_GRANT.is_match(&l.s));
+    let workflow_grants = granted(&lines[..jobs]);
+    let mut problems = Vec::new();
+    let mut start = jobs + 1;
+    while start < lines.len() {
+        let Some(c) = JOB_KEY.captures(&lines[start].s) else {
+            start += 1;
+            continue;
+        };
+        let name = c[1].to_string();
+        let end = lines[start + 1..]
+            .iter()
+            .position(|l| JOB_KEY.is_match(&l.s) || l.s.starts_with(|ch: char| !ch.is_whitespace()))
+            .map_or(lines.len(), |p| start + 1 + p);
+        let job = &lines[start..end];
+        if job.iter().any(|l| l.s.contains(MIRROR)) && !workflow_grants && !granted(job) {
+            problems.push(format!(
+                "{rel}:{}: job {name} pulls from the CI mirror without `packages: read`",
+                start + 1
+            ));
+        }
+        let mut logged_in = false;
+        for (k, l) in job.iter().enumerate() {
+            if LOGIN_ACTION.is_match(&l.s)
+                && job[k + 1..]
+                    .iter()
+                    .take(6)
+                    .any(|w| LOGIN_GHCR.is_match(&w.s))
+            {
+                logged_in = true;
+            }
+            let service_image = IMAGE_KEY.is_match(&l.s);
+            if !logged_in && !service_image && l.s.contains(MIRROR) {
+                problems.push(format!(
+                    "{rel}:{}: job {name} pulls from the CI mirror before a docker/login-action step for ghcr.io",
+                    start + k + 1
+                ));
+                break;
+            }
+        }
+        start = end;
     }
     problems
 }
@@ -569,7 +814,7 @@ fn name_of(p: &Path) -> String {
 }
 
 /// The files checked when none are named: the workflows, the composite
-/// actions, the compose files, and the scripts under `scripts/` that are not
+/// actions, the compose files (the Cluster job's override under `.github/` too), and the scripts under `scripts/` that are not
 /// tests.
 pub fn default_files(root: &Path) -> Vec<PathBuf> {
     use crate::paths::{glob_name, walk};
@@ -585,6 +830,9 @@ pub fn default_files(root: &Path) -> Vec<PathBuf> {
     actions.sort();
     files.extend(actions);
     files.extend(glob_name(root, |n| is_yml(n, "docker-compose")));
+    files.extend(glob_name(&root.join(".github"), |n| {
+        is_yml(n, "docker-compose")
+    }));
     let mut scripts = walk(&root.join("scripts"));
     scripts.sort();
     files.extend(
@@ -595,8 +843,94 @@ pub fn default_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
+static DOCKERFILE_FROM: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^\s*FROM\s+\$\{BASE_REGISTRY\}/([^@\s]+)(?:@(sha256:[0-9a-f]+))?"));
+
+/// Every `FROM ${BASE_REGISTRY}/...` in the Dockerfile is in the mirror's
+/// list at the digest the Dockerfile pins, so CI's
+/// `BASE_REGISTRY=ghcr.io/jeremyandrews/ci-mirror` resolves it.
+pub fn check_dockerfile(text: &str, rel: &str, mirror: &[Mirrored]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let Some(c) = DOCKERFILE_FROM.captures(line) else {
+            continue;
+        };
+        let nt = &c[1];
+        let digest = c.get(2).map(|d| d.as_str());
+        let listed = mirror
+            .iter()
+            .find(|m| m.name_tag == nt)
+            .is_some_and(|m| m.digest.as_deref() == digest);
+        if !listed {
+            problems.push(format!(
+                "{rel}:{}: base image {} is not in the mirror's list at {} ({MIRROR_WORKFLOW})",
+                i + 1,
+                repr(nt),
+                digest.unwrap_or("its tag")
+            ));
+        }
+    }
+    problems
+}
+
+static COMPOSE_SERVICES: LazyLock<Regex> = LazyLock::new(|| re(r"^services:\s*$"));
+static COMPOSE_SERVICE: LazyLock<Regex> = LazyLock::new(|| re(r"^  ([A-Za-z0-9_.-]+):\s*$"));
+static COMPOSE_IMAGE: LazyLock<Regex> = LazyLock::new(|| re(r"^    image:\s*(\S+)"));
+
+/// The services of a compose file that name an image of their own.
+fn compose_images(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut in_services = false;
+    let mut service = None;
+    for line in text.lines() {
+        if !line.starts_with([' ', '#']) && !line.trim().is_empty() {
+            in_services = COMPOSE_SERVICES.is_match(line);
+            service = None;
+            continue;
+        }
+        if !in_services {
+            continue;
+        }
+        if let Some(c) = COMPOSE_SERVICE.captures(line) {
+            service = Some(c[1].to_string());
+        } else if let (Some(s), Some(c)) = (&service, COMPOSE_IMAGE.captures(line)) {
+            out.push((s.clone(), c[1].to_string()));
+        }
+    }
+    out
+}
+
+/// Every service of the cluster compose file that pulls an image has the
+/// mirror's copy in the Cluster job's override, so `docker compose up` in CI
+/// pulls nothing from anywhere else.
+pub fn check_cluster_override(compose: &str, overlay: &str) -> Vec<String> {
+    let covered: HashSet<String> = compose_images(overlay)
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+    compose_images(compose)
+        .into_iter()
+        .filter(|(s, _)| !covered.contains(s))
+        .map(|(s, image)| {
+            format!(
+                "{CLUSTER_COMPOSE}: service {s} pulls {} in the Cluster job: \
+                 name the mirror's copy in {CLUSTER_OVERRIDE}",
+                repr(&image)
+            )
+        })
+        .collect()
+}
+
+/// Files that name the mirror's sources, and are held to no source rule.
+pub const SOURCE_EXEMPT: &[(&str, &str)] = &[(
+    MIRROR_WORKFLOW,
+    "copies each image from ECR Public or Docker Hub into the mirror: the one place CI names them",
+)];
+
 /// Runs the check as the command line does: on `args`, or on
-/// [`default_files`] (with the stale allowlist rule) when there are none.
+/// [`default_files`] (with the stale allowlist rule, the Dockerfile's base
+/// images and the cluster override) when there are none. A file under
+/// `.github/` is held to the CI mirror rules, read from [`MIRROR_WORKFLOW`].
 /// Writes the findings to `out` and errors to `err`; returns the exit code:
 /// 0 clean, 1 a finding or an unreadable file's text, 2 a file missing.
 pub fn run(
@@ -614,6 +948,20 @@ pub fn run(
         default_files(root)
     };
     let mut problems = Vec::new();
+    let mut ci_problems = Vec::new();
+    let mirror = match std::fs::read_to_string(root.join(MIRROR_WORKFLOW)) {
+        Ok(text) => match parse_mirror_list(&text) {
+            Ok(list) => list,
+            Err(e) => {
+                ci_problems.push(e);
+                Vec::new()
+            }
+        },
+        Err(e) => {
+            ci_problems.push(format!("{MIRROR_WORKFLOW}: {e}"));
+            Vec::new()
+        }
+    };
     let mut seen = HashSet::new();
     for f in &files {
         if !f.is_file() {
@@ -632,9 +980,20 @@ pub fn run(
                 return Ok(1);
             }
         };
-        let name = name_of(f);
-        let report = check_text(&text, &name, &crate::paths::display(rel));
-        problems.extend(report.problems);
+        let rel_text = crate::paths::display(rel);
+        if SOURCE_EXEMPT.iter().any(|(p, _)| *p == rel_text) {
+            continue;
+        }
+        let rules = Rules {
+            ci: f.starts_with(root.join(".github")),
+            mirror: Some(&mirror),
+        };
+        let report = check_file(&text, &name_of(f), &rel_text, rules);
+        if rules.ci {
+            ci_problems.extend(report.problems);
+        } else {
+            problems.extend(report.problems);
+        }
         seen.extend(report.seen);
     }
     if !explicit {
@@ -650,17 +1009,34 @@ pub fn run(
                 repr(s)
             ));
         }
+        let read = |p: &str| std::fs::read_to_string(root.join(p));
+        match read("Dockerfile") {
+            Ok(text) => ci_problems.extend(check_dockerfile(&text, "Dockerfile", &mirror)),
+            Err(e) => ci_problems.push(format!("Dockerfile: {e}")),
+        }
+        match (read(CLUSTER_COMPOSE), read(CLUSTER_OVERRIDE)) {
+            (Ok(compose), Ok(overlay)) => {
+                ci_problems.extend(check_cluster_override(&compose, &overlay));
+            }
+            (Err(e), _) => ci_problems.push(format!("{CLUSTER_COMPOSE}: {e}")),
+            (_, Err(e)) => ci_problems.push(format!("{CLUSTER_OVERRIDE}: {e}")),
+        }
     }
-    for p in &problems {
+    for p in ci_problems.iter().chain(&problems) {
         writeln!(out, "{}", crate::error_line(p))?;
+    }
+    if !ci_problems.is_empty() {
+        writeln!(out, "{MIRROR_ADVICE}")?;
     }
     if !problems.is_empty() {
         writeln!(out, "{ADVICE}")?;
+    }
+    if !problems.is_empty() || !ci_problems.is_empty() {
         return Ok(1);
     }
     writeln!(
         out,
-        "no Docker Hub image outside the allowlist in {} files",
+        "every CI image from the CI mirror, and no Docker Hub image outside the allowlist, in {} files",
         files.len()
     )?;
     Ok(0)

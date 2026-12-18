@@ -26,9 +26,6 @@ name: CI image mirror
 
 on:
   workflow_dispatch:
-  # TEMPORARY B620 seeding trigger, removed before merge.
-  push:
-    branches: [b620-*]
   schedule:
     - cron: "23 4 * * 1"
 
