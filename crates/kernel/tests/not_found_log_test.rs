@@ -74,14 +74,6 @@ fn unique_path(prefix: &str) -> String {
     format!("/{prefix}-{}", Uuid::now_v7().simple())
 }
 
-/// Guards a save of the process-wide 404 log settings: every other test in
-/// this binary shares one `NotFoundLogState`, so a test that changes
-/// `enabled`, `max_rows` or the ignore list while another test is mid-flight
-/// could affect what that other test records. Held until the running test's
-/// cleanups run, the same pattern `appearance_test.rs`'s `THEMES` lock uses
-/// for the equally process-wide active theme.
-static SETTINGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// A single 404 is recorded, keyed on the path and the resolved language, its
 /// referrer cut to its own path.
 #[test]
@@ -326,9 +318,28 @@ fn the_report_lists_entries_and_is_gated() {
 /// and only `administer site` may open it.
 #[test]
 fn settings_round_trip_and_are_gated() {
+    use trovato_kernel::models::SiteConfig;
+
     run_test(async {
-        common::hold_until_cleanup(SETTINGS.lock().await);
         let app = shared_app().await;
+        // Keep another process from restoring defaults between POST and reload.
+        let key = not_found_log::SETTINGS_KEY;
+        common::hold_across_processes(&app.db, key).await;
+        let previous = SiteConfig::get(&app.db, key)
+            .await
+            .expect("read 404 settings");
+        common::defer_cleanup(move || async move {
+            if let Some(value) = previous {
+                SiteConfig::set(&app.db, key, value)
+                    .await
+                    .expect("restore 404 settings");
+            } else {
+                SiteConfig::delete(&app.db, key)
+                    .await
+                    .expect("remove test 404 settings");
+            }
+            app.state.not_found_log().reload_settings(&app.db).await;
+        });
         let (_, cookies) = user_holding(app, "b306settingsadmin", &["administer site"]).await;
 
         let get_response = app
@@ -374,17 +385,6 @@ fn settings_round_trip_and_are_gated() {
         assert_eq!(settings.max_rows, 250);
         assert_eq!(settings.ignore, vec!["foo".to_string(), "bar".to_string()]);
         assert!(settings.enabled);
-
-        // Restore the default settings so other tests in this binary are not
-        // affected by this one's save.
-        trovato_kernel::models::SiteConfig::set(
-            &app.db,
-            not_found_log::SETTINGS_KEY,
-            not_found_log::NotFoundLogSettings::default().to_value(),
-        )
-        .await
-        .unwrap();
-        app.state.not_found_log().reload_settings(&app.db).await;
 
         let (_, no_perm_cookies) = user_holding(app, "b306settingsdenied", &[]).await;
         let refused = app
