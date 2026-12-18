@@ -878,9 +878,10 @@ Any theme with palettes takes an owner's own colours in place of them: three
 light mode colours, `page`, `text` and `accent`, each `#rrggbb`, stored as
 `custom_palette` (empty is off). The `palette` setting stays as it was, so
 turning them off returns to it, and `accent` still adjusts on top of the
-derived accent exactly as on a theme palette. What is stored is the input;
-the palette is derived wherever it is needed (`theme/derive.rs`, pure
-functions), like the adjusted accent.
+derived accent exactly as on a theme palette (the customise screen stores
+`accent` as `""` while own colours are on; see part two below). What is
+stored is the input; the palette is derived wherever it is needed
+(`theme/derive.rs`, pure functions), like the adjusted accent.
 
 A theme without palettes (stock) refuses them, as it refuses `palette`:
 its own CSS draws fixed colours (a frosted white header, a dark footer, the
@@ -1495,7 +1496,8 @@ and "Customise" and "Use this theme" buttons.
   A control change announces nothing by itself, except through one
   `role="status"` region, present and empty (never hidden) from page load,
   which receives the sentence when the kernel changed the owner's choice (an
-  adjusted accent, code switched to the system monospace) and the outcome of
+  adjusted accent, own colours moved or refused, code switched to the system
+  monospace) and the outcome of
   Save, Discard and Reset. "Phone" and "Desktop" are a radio pair; "Dark" is a
   separate toggle button with `aria-pressed`. The preview frame has a title
   ("Preview of your site with unsaved changes").
@@ -2422,7 +2424,7 @@ assertion is shown failing in the pull request, then restored).
 | (e) | `static/fonts/metrics.toml` matches the font files it describes (the test recomputes the overrides from each file). |
 | (j) | Upload ownership: before BG4e merges, an upload setting written on any site but the default tenant's is refused; a deleted file, an SVG, an oversized image and another user's unattached upload are each refused; once BG4e merges, a file id from another site (by id guess or by replay) is refused, added in part (j) then; a dark mode without a dark logo renders the name as text. |
 | (j) | Serving: an unreferenced `Permanent` file stays 404 to anonymous; the current logo is 200 on its own site's host and 404 on another site's host; a replaced logo stops being served. |
-| (k) | The customise screen: every control reachable and operable by keyboard, no control change announces anything except through the one status region, which speaks only for an adjusted accent, a code font switch, and Save, Discard or Reset, axe clean. |
+| (k) | The customise screen: every control reachable and operable by keyboard, no control change announces anything except through the one status region, which speaks only for an adjusted accent, own colours moved or refused, a code font switch, and Save, Discard or Reset, axe clean. |
 | (l) | The frame override stays on one route; the preview stylesheet is never public (anonymous gets 403), never cached (`no-store`), never in the memory cache. |
 | (l) | `?path=/user/tokens`, `/admin`, `//x` and `/_theme/preview.css` are each refused by the preview route. |
 
@@ -3578,3 +3580,56 @@ controls to the saved values.
   `owner-screens.spec.mjs` signs in as the family journal's owner and runs
   axe, reflow, focus, forced colours and text spacing on both screens in both
   modes at 390 and 1440, then a keyboard run.
+
+## Owner palettes, part two: what this run built
+
+**Facts rechecked on `origin/main` at `dbbc0b75` (2026-12-18).** As the
+sections above describe them, with these differences: Foglio is still the
+only shipped theme with palettes, so the second theme in the screenshots is
+the `harbour` test fixture (Lakeside's `base.html`); `theme::derive` returns
+its sentences in `Derived::moved` without saying which colour each is for,
+so the screen pairs colours by comparing hex values and lists the sentences
+after the pairs.
+
+- **The control.** In the Colours group, after the palette swatches,
+  "Colours from" is a radio pair, "The theme's palettes" or "Your own
+  colours". The second shows three colour inputs, Page, Text and Accent,
+  each labelled with its plain colour name and hex in text, prefilled from
+  the chosen palette's light tokens. The show and hide is CSS (`:has()` on
+  the checked radio), so it works without the script. While own colours are
+  on, the accent group is hidden and a save stores `accent` as `""`: own
+  colours carry their own accent, and another on top would hide it.
+- **One write path.** A save sends `custom_palette` (the three colours, or
+  `""` for the theme's palettes) with the screen's other options through
+  `choice::write`, so what is stored is what `ThemeSettings::validate`
+  returns. "The theme's palettes" and Save clears it; `palette` was kept, so
+  the palette the owner had returns. Discard and Reset are unchanged.
+- **Adjusted and refused.** The accent fragment
+  (`/admin/appearance/customise/accent`) also renders the own colours: for
+  each colour `derive` moved, the asked and the used colour side by side in
+  the accent comparison's markup, then `derive`'s sentences, which the
+  script puts in the one status region as it does an adjusted accent. A set
+  `derive` refuses shows the reason there. A save `choice::write` refuses
+  redraws the screen with the colours as posted and "Nothing was saved."
+  and the reason in the status region (422); nothing is written.
+- **Tests.** `theme_gallery_test`: own colours stored as `validate` returns
+  them; an adjusted set shows both colours and the sentence before saving; a
+  refused set keeps the saved value and shows the reason; switching back
+  clears them; another site's owner is refused and CSRF is required on the
+  new fields and the fragment. The `Theme accessibility` job's
+  `owner-screens.spec.mjs` runs its checks with own colours on, both modes,
+  390 and 1440, and a keyboard run that chooses own colours, enters a pink
+  page the kernel lightens (asserting the sentence), saves and switches back.
+- **Screenshots** (`docs/images/bg87b/own-colours.png`): the Colours group
+  with own colours at 390 and 1440 in both modes, one adjusted set, and the
+  family demo's front page after saving on Foglio and on `harbour`, light
+  and dark, with a labelled tile in each of the twelve standard regions.
+- **Focus not covered.** The action bar wraps to three rows at 390, taller
+  than the 6rem of `scroll-padding-bottom` it had, so the job found a focused
+  scheme radio under it; the padding is now 11rem.
+- **Seen, not changed here.** The top bar and hero bands draw
+  `--hero-fill`, a fixed dark fill the compiler keeps in both modes for the
+  hero lens, so they stay dark on every palette and on own colours (the
+  tiles inside them take the owner's surfaces). `harbour` links stock's
+  sheet and so keeps stock's dark footer gradient. Neither is a palette
+  colour.
