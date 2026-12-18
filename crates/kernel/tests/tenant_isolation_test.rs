@@ -6345,10 +6345,15 @@ fn a_site_deleted_during_a_flush_never_drops_another_sites_counts() {
         }
         let db = app.db.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM tenant WHERE id = ANY($1)")
-                .bind(vec![kept, doomed])
-                .execute(&db)
-                .await;
+            // One site a statement: a batch delete takes two sites' `system`
+            // roles in its own order, and an item type insert in another
+            // process takes them in another, which deadlocks.
+            for tenant in [kept, doomed] {
+                let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
+                    .bind(tenant)
+                    .execute(&db)
+                    .await;
+            }
         });
         let query = format!("bg4hflush{}", Uuid::now_v7().simple());
         let settings = trovato_kernel::search::SearchSettings::default();
@@ -12073,9 +12078,18 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
                     "DELETE FROM item_revision WHERE tenant_id = ANY($1)",
                     "DELETE FROM item WHERE tenant_id = ANY($1)",
                     "DELETE FROM site_config WHERE tenant_id = ANY($1)",
-                    "DELETE FROM tenant WHERE id = ANY($1)",
                 ] {
                     let _ = sqlx::query(sql).bind(&ids).execute(&db).await;
+                }
+                // One site a statement, so an item type insert in another
+                // process (which locks every site's `system` role) never
+                // meets this delete holding one site's role and wanting
+                // another's: a batch delete deadlocks with it.
+                for id in &ids {
+                    let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
+                        .bind(id)
+                        .execute(&db)
+                        .await;
                 }
                 trovato_kernel::cache::generation::bump(
                     trovato_kernel::cache::generation::CacheKind::TenantDomains,
@@ -13196,10 +13210,16 @@ fn a_write_on_one_site_leaves_another_sites_cached_item_in_place() {
                     "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE tenant_id = ANY($1) OR title LIKE 'bg62 %')",
                     "DELETE FROM item WHERE tenant_id = ANY($1) OR title LIKE 'bg62 %'",
                     "DELETE FROM users WHERE tenant_id = ANY($1)",
-                    "DELETE FROM tenant WHERE id = ANY($1)",
                 ] {
                     let _ = sqlx::query(sql)
                         .bind(vec![site_a, site_b])
+                        .execute(&db)
+                        .await;
+                }
+                // One site a statement (see the thousand sites measurement).
+                for tenant in [site_a, site_b] {
+                    let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
+                        .bind(tenant)
                         .execute(&db)
                         .await;
                 }
