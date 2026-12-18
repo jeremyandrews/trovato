@@ -115,6 +115,7 @@ in the classes below that this pull request does not fix, and
 | `external_login_test` | `oidc_callback_matches_verified_email_and_rotates_the_login_session` | process-local lock: the registration mode under `REGISTRATION` | fixed: `SiteLock("user_registration")` (two at once: 2 of 2 processes pass in the full local pass) |
 | `field_access_group_roles_test` | `a_write_is_gated_by_the_tier_of_the_items_own_group`, `one_viewer_holds_a_different_tier_on_each_group` | process-local lock: `plugin.trovato_field_access_ref.field_rules` under `RULES` | fixed: 40 of 40 processes pass |
 | `field_access_write_test` | `a_denied_field_is_in_neither_the_revision_preview_nor_the_compare`, `creating_an_item_with_a_denied_field_is_refused`, `editing_a_denied_field_is_refused_and_the_stored_value_survives`, `the_edit_form_shows_neither_the_input_nor_the_value` | unguarded network-wide state: `trovato_field_access_ref`'s `plugin_status` row switched off after every test | fixed: the plugin's status row under `SiteLock("plugin:trovato_field_access_ref")`, alone for the build, shared for each switch-off (two at once, 20 runs: 40 of 40 processes pass) |
+| `field_constraints_test` | `an_update_is_judged_again_against_the_locked_row` | counts disturbed (BG106c): the item cache generation; the other copy's item writes bump it, which clears this process's item cache between the test's two reads, so the stale copy it needs is gone ("the premise: the cache was not told", lane B) | fixed: the test reads and updates through an `ItemService` of the app's parts with a cache of its own, which no generation watcher clears (a `SiteLock("cache_generation:items")` around the file was tried first and failed the gate once in 20: a bump sent before the lock changed hands still reached this process's watcher after it) |
 | `form_pipeline_test` | `a_non_admin_editor_adds_another_value`, `b83c_the_pathauto_patterns_form_is_a_pipeline_form`, `b83c_the_site_search_forms_are_get_pipeline_forms` | state left by another target: `language_prefix_default` left on; fixture plugins switched off by `restore_plugins` | fixed: `language_prefix_default` by the writers and the fixture; refusals and submit counts under `SiteLock("form_pipeline_refusals")`; the fixture plugins' status rows under `SiteLock("plugin:form_pipeline_fixtures")`, alone for the build, shared for each switch-off (two at once, 20 runs: 40 of 40 processes pass) |
 | `front_page_test` | `a_promoted_teaser_links_its_alias_with_the_language_prefix`, `a_translated_front_page_offers_its_translations`, `front_page_set_to_a_plugin_route_renders_it`, `promoted_item_behind_newer_published_items_is_listed`, `the_admin_form_saves_only_a_path_that_resolves` | process-local lock: `site_front_page` under `FRONT_PAGE` | fixed: 40 of 40 processes pass; BG106b also: the site form post holds `SiteLock("user_registration")` and the `llms.txt` test `SiteLock("llms_txt")` (two at once: 2 of 2 processes pass in the full local pass) |
 | `gather_access_test` | `whole_fields_projection_drops_denied_fields` | unguarded network-wide state: the field access plugin's `plugin_status` row restored or deleted while the other copy builds its app | fixed: the save, enable, boot and restore of the plugin's status row as one `SiteLock("plugin:trovato_field_access_ref")` turn (two at once, 20 runs: 40 of 40 processes pass) |
@@ -398,8 +399,14 @@ of a table another copy is seeding in one long transaction.
 counted one, or hold back the xmin horizon that `VACUUM ANALYZE` needs.
 
 **Fix.** A `SiteLock` around the counted section, named for what the
-writers change. BG106b did this for 5 of the 6 rows in this class (3 first
-found and 3 more); `group_test` is still open.
+writers change. BG106b did this for all 6 rows in this class (3 first
+found and 3 more), `group_test` last. BG106c added `field_constraints_test`, which
+the gate still failed on BG106b's last head (run
+[50226782812](https://github.com/jeremyandrews/trovato/actions/runs/50226782812)):
+its stale-cache test now reads through an item service of its own, whose
+cache no watcher clears. A lock does not fix this kind: the bump is sent
+from a background task and seen on the next 250 ms poll, so it can land
+after the writer has given the lock up.
 
 ## Whole-network page size
 
