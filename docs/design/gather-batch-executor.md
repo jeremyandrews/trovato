@@ -9,7 +9,7 @@ this part ships the engine and one file format, JSON Lines.
 
 `POST /api/v1/gather/{query_id}/export` (signed in, `X-CSRF-Token`) answers
 `202` with `export_id`, `batch_id` and `download_url`. The gather must be one
-the caller may run and one this blog serves. A second request while the
+the caller may run and one this site serves. A second request while the
 caller's last one is queued or running answers `409`; a gather the executor does
 not export answers `422` with the reason.
 
@@ -22,14 +22,14 @@ at its next job.
 `GET /api/v1/gather-export/{id}/download` serves the parts in order, streamed,
 with `Cache-Control: no-store, private` and an attachment
 `Content-Disposition`. It answers `200` once. The export is the requester's on
-the blog they asked from, checked in the database; anyone else, an
-administrator included, and any other blog's host, gets `404`, before and after
+the site they asked from, checked in the database; anyone else, an
+administrator included, and any other site's host, gets `404`, before and after
 the download. `409` while the export is running, `410` once it was downloaded,
 expired, failed or cancelled.
 
 ## How it runs
 
-An export is one row of `gather_export_job`: the requester, the blog, the
+An export is one row of `gather_export_job`: the requester, the site, the
 gather, a cursor (the last item id read), the number of the next part, the rows
 written and skipped, and the parts. The Redis tracker cannot hold a durable
 cursor (its record lives 24 hours from its last write), so the row is the truth
@@ -48,7 +48,7 @@ and a part number. A job:
 5. reads keyset windows after the cursor until 1,000 rows pass access or the
    source runs out (`GatherService::export_window`); a row access refuses
    counts as skipped;
-6. writes one part at a URI keyed by blog, export and part number (writing the
+6. writes one part at a URI keyed by site, export and part number (writing the
    same part twice is harmless), then, in one transaction, appends it, moves the
    cursor, queues the next job or marks the export ready and deletes its own
    queue row.
@@ -58,7 +58,7 @@ and up to 1,000 rows already kept. A
 job reads at most ten windows: a requester who may see little of a large table
 gets short parts (even empty ones) and a cursor that moves on, never one job
 that scans the table. The drain arm
-(`CronService::drain_gather_export_jobs`) runs jobs on the blog they were queued
+(`CronService::drain_gather_export_jobs`) runs jobs on the site they were queued
 from, with the same claim, retry and dead letter bookkeeping as the bulk action
 queue.
 
@@ -88,7 +88,7 @@ own unpublished item follows whatever rule the page applies to them.
 
 ## Files, expiry and the sweep
 
-Parts are private files under `data-export/gather/{blog}/{export}/` in the file
+Parts are private files under `data-export/gather/{site}/{export}/` in the file
 store. The `/files/` route refuses anything under `data-export/`, so a part has
 no public address. When the last part has been sent the export is marked
 downloaded and its parts are deleted; a download that fails part way, or whose client goes away, gives the

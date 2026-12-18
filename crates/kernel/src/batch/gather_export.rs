@@ -105,13 +105,13 @@ impl PartEncoder for JsonLines {
 /// Why an export was not started.
 #[derive(Debug)]
 pub enum ExportError {
-    /// No such gather on this blog.
+    /// No such gather on this site.
     NotFound,
     /// The requester may not run the gather.
     Denied(GatherDenied),
     /// The gather cannot be exported; the reason is for the requester.
     Unsupported(String),
-    /// The requester already has an export running on this blog.
+    /// The requester already has an export running on this site.
     Conflict,
     /// The export could not be stored or queued.
     Internal(anyhow::Error),
@@ -232,7 +232,7 @@ impl GatherExportExecutor {
         }
     }
 
-    /// Start an export of the gather `query_id` for `requester`, on the blog
+    /// Start an export of the gather `query_id` for `requester`, on the site
     /// the request came from.
     pub async fn request(
         &self,
@@ -538,7 +538,7 @@ impl GatherExportExecutor {
         }
         let Some(query) = self.gather.get_query(&job.query_id) else {
             return Ok(WindowOutcome::Failed(
-                "The gather no longer exists on this blog.".to_string(),
+                "The gather no longer exists on this site.".to_string(),
             ));
         };
         if authorize_gather(&viewer, &query).is_err() {
@@ -627,7 +627,7 @@ impl GatherExportExecutor {
     }
 
     /// Claim the download of an export for `owner` on `tenant`, and name its
-    /// parts. An export that is not the owner's on this blog is not found,
+    /// parts. An export that is not the owner's on this site is not found,
     /// whatever else is true of it.
     pub async fn begin_download(
         &self,
@@ -908,7 +908,7 @@ enum WrittenPart {
     Failed(String),
 }
 
-/// Where part `part` of an export is stored: keyed by blog, export and part
+/// Where part `part` of an export is stored: keyed by site, export and part
 /// number, so a job that runs again writes the same file.
 fn part_uri(tenant: Option<Uuid>, export_id: Uuid, part: i32, extension: &str) -> String {
     let tenant = tenant.map_or_else(|| "network".to_string(), |t| t.to_string());

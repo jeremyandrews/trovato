@@ -2466,13 +2466,13 @@ impl GatherService {
                     .predicate_expr("view", viewer, queried.as_deref())
                     .await?;
                 // A network wide gather on the network host lists every
-                // blog's rows, but the rules it reads are the network's
-                // types alone: a row a blog's own group type governs is left
+                // site's rows, but the rules it reads are the network's
+                // types alone: a row a site's own group type governs is left
                 // out, failing closed (hosted tenancy part 7).
-                let crosses_blogs = builder_def.network_wide
+                let crosses_sites = builder_def.network_wide
                     && crate::tenant_scope::current().is_some_and(|scope| scope.network_host);
-                if crosses_blogs && !crate::group::skips_group_facts(viewer) {
-                    Some(crate::group::GroupPredicate::outside_blog_types(predicate))
+                if crosses_sites && !crate::group::skips_group_facts(viewer) {
+                    Some(crate::group::GroupPredicate::outside_site_types(predicate))
                 } else {
                     predicate
                 }
@@ -2480,27 +2480,27 @@ impl GatherService {
             _ => None,
         };
 
-        // In `host` mode every gather over a per blog table lists the
-        // request's blog only, unless it is network wide and this request is
+        // In `host` mode every gather over a per site table lists the
+        // request's site only, unless it is network wide and this request is
         // on the network host: a definition that says nothing fails closed.
-        // A `category_term` gather reads `category_tag`, a per blog table,
-        // so its terms are the request's blog's too. (The network's workflow
-        // stages, which the category API also shows a blog, are not listed
-        // on a blog: failing closed.)
+        // A `category_term` gather reads `category_tag`, a per site table,
+        // so its terms are the request's site's too. (The network's workflow
+        // stages, which the category API also shows a site, are not listed
+        // on a site: failing closed.)
         let tenant_filter = crate::tenant_scope::current().filter(|scope| {
             let kernel_table = record_ctx.is_none_or(|rc| rc.name == CATEGORY_TERM_RECORD_TYPE)
-                && crate::tenant_scope::is_per_blog_table(&builder_def.base_table);
-            // A plugin table declared per blog, a record type's included, is
-            // the request's blog's on a blog's own host (BG54a).
+                && crate::tenant_scope::is_per_site_table(&builder_def.base_table);
+            // A plugin table declared per site, a record type's included, is
+            // the request's site's on a site's own host (BG54a).
             let declared = !scope.network_host
-                && crate::tenant_scope::is_declared_blog_table(
+                && crate::tenant_scope::is_declared_site_table(
                     &builder_def.base_table.to_ascii_lowercase(),
                 );
             (kernel_table || declared) && !(builder_def.network_wide && scope.network_host)
         });
-        // Joins onto a per blog table are the request's blog's whatever the
+        // Joins onto a per site table are the request's site's whatever the
         // base table is: a shared base row (a redirect, a record) must not
-        // lead to another blog's tag or item.
+        // lead to another site's tag or item.
         let join_filter = crate::tenant_scope::current()
             .filter(|scope| !(builder_def.network_wide && scope.network_host));
         let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());

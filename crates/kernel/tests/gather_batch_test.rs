@@ -115,7 +115,7 @@ async fn build_field_app() -> TestApp {
 
 static HOST_APP: OnceLock<TestApp> = OnceLock::new();
 
-/// A `host` mode app: two blogs on two hosts.
+/// A `host` mode app: two sites on two hosts.
 fn host_app() -> &'static TestApp {
     HOST_APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
@@ -170,7 +170,7 @@ async fn make_type(app: &TestApp, name: &str) {
     });
 }
 
-/// `count` published items of `item_type` on `tenant` (the default blog when
+/// `count` published items of `item_type` on `tenant` (the default site when
 /// `None`), in one statement.
 async fn seed_items(
     app: &TestApp,
@@ -772,10 +772,10 @@ fn rows_are_checked_for_item_and_field_access_as_the_requester() {
     });
 }
 
-/// An export on one blog holds that blog's rows only, and another blog's host
+/// An export on one site holds that site's rows only, and another site's host
 /// does not know it.
 #[test]
-fn an_export_never_crosses_blogs() {
+fn an_export_never_crosses_sites() {
     run_test(async {
         let _serial = serial().await;
         let app = host_app();
@@ -789,8 +789,8 @@ fn an_export_never_crosses_blogs() {
             .fetch_one(&app.db)
             .await
             .unwrap();
-        let (host_a, tenant_a) = seed_blog(app, "gbxa", owner).await;
-        let (host_b, tenant_b) = seed_blog(app, "gbxb", owner).await;
+        let (host_a, tenant_a) = seed_site(app, "gbxa", owner).await;
+        let (host_b, tenant_b) = seed_site(app, "gbxb", owner).await;
         let author_a = app.account_on(tenant_a, owner).await;
         let author_b = app.account_on(tenant_b, owner).await;
         seed_items(app, &item_type, 40, author_a, Some(tenant_a)).await;
@@ -822,13 +822,13 @@ fn an_export_never_crosses_blogs() {
         assert_eq!(
             status,
             StatusCode::NOT_FOUND,
-            "blog B knows blog A's export"
+            "site B knows site A's export"
         );
         let (status, _, body) = download(app, Some(&host_a), &cookies_a, &ip, &export_id).await;
         assert_eq!(status, StatusCode::OK);
         let ids = ids_of(&body);
         assert_eq!(ids.len(), 40);
-        assert!(ids.iter().all(|id| !ids_b.contains(id)), "a blog B row");
+        assert!(ids.iter().all(|id| !ids_b.contains(id)), "a site B row");
     });
 }
 
@@ -907,14 +907,14 @@ fn an_expired_export_is_swept() {
 }
 
 // -------------------------------------------------------------------------
-// Blogs
+// Sites
 // -------------------------------------------------------------------------
 
-/// A blog made through the production service, with its host; removed with
+/// A site made through the production service, with its host; removed with
 /// the test.
-async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
+async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
     let machine_name = format!("{label}-{}", suffix());
-    let created = trovato_kernel::services::tenant_service::create_blog(
+    let created = trovato_kernel::services::tenant_service::create_site(
         &app.db,
         label,
         &machine_name,
@@ -924,7 +924,7 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
         None,
     )
     .await
-    .expect("create blog");
+    .expect("create site");
     let tenant = created.tenant.id;
     let db = app.db.clone();
     defer_cleanup(move || async move {
