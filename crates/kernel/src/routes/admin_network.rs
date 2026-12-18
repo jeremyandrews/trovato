@@ -1170,10 +1170,12 @@ async fn switch_plugin(
         return back_to_site(
             session,
             &site.machine_name,
-            UiMessage::new("{plugin} was not enabled on this site: its tap_enable failed: {reason}")
-                .arg("plugin", &plugin)
-                .arg("reason", reason)
-                .error(),
+            UiMessage::new(
+                "{plugin} was not enabled on this site: its tap_enable failed: {reason}",
+            )
+            .arg("plugin", &plugin)
+            .arg("reason", reason)
+            .error(),
         )
         .await;
     }

@@ -41,6 +41,10 @@ pub struct DirectConfigStorage {
     field_kinds: Arc<std::sync::OnceLock<crate::content::field_kinds::FieldKinds>>,
     /// Whether the install resolves sites by host ([`ConfigStorage::host_mode`]).
     host_mode: bool,
+    /// The loaded plugins a `plugin_status` entry is enabled or disabled
+    /// through, calling their lifecycle taps (`plugin::lifecycle`). Without
+    /// it the status row is written as it is.
+    lifecycle: Option<crate::state::AppState>,
 }
 
 impl DirectConfigStorage {
@@ -52,7 +56,16 @@ impl DirectConfigStorage {
             plugins: None,
             field_kinds: Arc::new(std::sync::OnceLock::new()),
             host_mode: false,
+            lifecycle: None,
         }
+    }
+
+    /// The same storage, enabling and disabling a plugin a `plugin_status`
+    /// entry switches through [`crate::plugin::lifecycle`] with `state`, so
+    /// its `tap_enable` or `tap_disable` runs as on every other path.
+    pub fn with_lifecycle(mut self, state: crate::state::AppState) -> Self {
+        self.lifecycle = Some(state);
+        self
     }
 
     /// The same storage, for an install that resolves sites by host (`host`
@@ -99,6 +112,26 @@ impl DirectConfigStorage {
             .and_then(|p| p.info(&entry.name))
             .map(|info| info.version.clone())
             .unwrap_or_default();
+        let on_disk = self
+            .plugins
+            .as_ref()
+            .is_some_and(|p| p.info(&entry.name).is_some());
+        if let (Some(state), true) = (&self.lifecycle, on_disk) {
+            use crate::plugin::{lifecycle, status};
+            if !status::is_installed(&self.pool, &entry.name).await? {
+                status::auto_install_new_plugins(&self.pool, &[(&entry.name, &version, false)])
+                    .await?;
+            }
+            let outcome = if entry.enabled {
+                lifecycle::enable(state, &entry.name).await
+            } else {
+                lifecycle::disable(state, &entry.name).await
+            }?;
+            for warning in outcome.warnings {
+                tracing::warn!(plugin = %entry.name, %warning, "tap_disable failed in a config import");
+            }
+            return Ok(());
+        }
         plugin_config::save_status(&self.pool, entry, &version).await
     }
 

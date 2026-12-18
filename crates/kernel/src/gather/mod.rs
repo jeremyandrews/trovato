@@ -19,6 +19,7 @@ pub mod joinable;
 mod paging;
 mod query_builder;
 pub mod ranked;
+pub mod term_taps;
 pub mod types;
 
 #[allow(unused_imports)]

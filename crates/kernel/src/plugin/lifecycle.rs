@@ -321,7 +321,10 @@ pub async fn uninstall(state: &AppState, plugin: &str) -> Result<Outcome, Lifecy
     match compiled(state, plugin).await {
         Ok(compiled) => {
             let place = host_mode(state).then(|| site_scope(DEFAULT_TENANT_ID));
-            if let Some(reason) = call(state, &compiled, "tap_uninstall", place).await.failure() {
+            if let Some(reason) = call(state, &compiled, "tap_uninstall", place)
+                .await
+                .failure()
+            {
                 warnings.push(reason.to_string());
             }
         }
@@ -330,7 +333,10 @@ pub async fn uninstall(state: &AppState, plugin: &str) -> Result<Outcome, Lifecy
     let tables = on_disk
         .map(|(info, dir)| owned_tables(&info, &dir))
         .unwrap_or_default();
-    let mut tx = pool.begin().await.context("failed to start the uninstall")?;
+    let mut tx = pool
+        .begin()
+        .await
+        .context("failed to start the uninstall")?;
     for table in &tables {
         let drop = Table::drop()
             .table(Alias::new(table))
@@ -352,7 +358,9 @@ pub async fn uninstall(state: &AppState, plugin: &str) -> Result<Outcome, Lifecy
         .execute(&mut *tx)
         .await
         .context("failed to remove the plugin's status")?;
-    tx.commit().await.context("failed to commit the uninstall")?;
+    tx.commit()
+        .await
+        .context("failed to commit the uninstall")?;
     tracing::info!(plugin, tables = ?tables, "plugin uninstalled");
     Ok(Outcome {
         changed: true,

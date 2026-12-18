@@ -142,6 +142,7 @@ members = [
     # B278 precise-timer fixture: tap_timer and the `timer` host interface,
     # confined to its own timers; built with --target wasm32-wasip1.
     "plugins/test_timer",
+    "plugins/test_lifecycle_taps",
     "plugins/test_mail_slot_faulty",
     # BG54a fixture: a plugin table declared per site (`site_tables`); built
     # with --target wasm32-wasip1.

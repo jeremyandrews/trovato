@@ -362,21 +362,23 @@ impl TapDispatcher {
                 );
                 LifecycleCall::NotImplemented
             }
-            Err(ExportCallError::Failed(cause)) => match cause.downcast_ref::<QueueGuestFailure>() {
-                Some(guest) => {
-                    warn!(
-                        plugin = %plugin.info.name,
-                        tap = %tap_name,
-                        reason = %guest.0,
-                        "lifecycle tap returned an error"
-                    );
-                    LifecycleCall::Failed(guest.0.clone())
+            Err(ExportCallError::Failed(cause)) => {
+                match cause.downcast_ref::<QueueGuestFailure>() {
+                    Some(guest) => {
+                        warn!(
+                            plugin = %plugin.info.name,
+                            tap = %tap_name,
+                            reason = %guest.0,
+                            "lifecycle tap returned an error"
+                        );
+                        LifecycleCall::Failed(guest.0.clone())
+                    }
+                    None => {
+                        error!(plugin = %plugin.info.name, tap = %tap_name, error = %cause, "lifecycle tap failed");
+                        LifecycleCall::Failed(format!("{cause:#}"))
+                    }
                 }
-                None => {
-                    error!(plugin = %plugin.info.name, tap = %tap_name, error = %cause, "lifecycle tap failed");
-                    LifecycleCall::Failed(format!("{cause:#}"))
-                }
-            },
+            }
             Err(e) => {
                 error!(plugin = %plugin.info.name, tap = %tap_name, error = %e, "lifecycle tap failed");
                 LifecycleCall::Failed(e.to_string())

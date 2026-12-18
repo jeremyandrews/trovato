@@ -1503,6 +1503,9 @@ impl AppState {
         tap_services.set_gather_service(&gather);
         tap_services.set_group_service(&groups);
         tap_services.set_geo_service(&geo);
+        // The category tag taps go through this process's dispatcher from
+        // here on (`gather::term_taps`): the tag models hold no state.
+        crate::gather::term_taps::connect(tap_dispatcher.clone(), tap_services.clone());
 
         // The document conversion service, for the `doc-convert` host interface.
         // Cron holds the strong reference, as the services hold it weakly.

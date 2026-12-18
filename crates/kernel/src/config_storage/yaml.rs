@@ -909,6 +909,8 @@ pub async fn import_config_with_env(
     // Phase 3: save in dependency order. Everything here has already been
     // validated, so a failure means the storage layer rejected a valid entity.
     let mut tag_parents: Vec<(String, Uuid, Vec<Uuid>)> = Vec::new();
+    // Each imported tag, and whether it was there before the import.
+    let mut saved_tags: Vec<(Uuid, bool)> = Vec::new();
     let mut role_grants: Vec<(String, Uuid, Vec<String>)> = Vec::new();
 
     let order: Vec<&str> = ENTITY_TYPE_ORDER
@@ -954,6 +956,18 @@ pub async fn import_config_with_env(
         let mut saved_items = Vec::new();
 
         for pe in ordered {
+            // A tag's tap runs once the import has written it and its parents
+            // (below): insert for a tag that was not there before.
+            let tag_before = if entity_type == entity_types::TAG
+                && crate::gather::term_taps::wanted()
+            {
+                match pe.entity.id().parse::<Uuid>() {
+                    Ok(id) => Some((id, Tag::find_by_id(pool, id).await.ok().flatten().is_some())),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
             if let Err(e) = storage.save(&pe.entity).await {
                 failures.push(ConfigImportFailure {
                     filename: pe.filename.clone(),
@@ -962,6 +976,9 @@ pub async fn import_config_with_env(
                 continue;
             }
             count += 1;
+            if let Some(tag) = tag_before {
+                saved_tags.push(tag);
+            }
             if entity_type == entity_types::ITEM
                 && let Ok(id) = pe.entity.id().parse::<Uuid>()
             {
@@ -1036,6 +1053,15 @@ pub async fn import_config_with_env(
                 filename: filename.clone(),
                 error: format!("failed to set parents for tag {tag_id}: {e:#}"),
             });
+        }
+    }
+
+    // Every tag and its parents are written: each imported tag's tap, once.
+    for (tag_id, existed) in &saved_tags {
+        if *existed {
+            crate::gather::term_taps::updated_id(pool, *tag_id).await;
+        } else {
+            crate::gather::term_taps::inserted_id(pool, *tag_id).await;
         }
     }
 

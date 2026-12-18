@@ -2514,6 +2514,17 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
             config.runtime.tenant_resolution,
             trovato_kernel::middleware::TenantResolution::Host
         ));
+    // An import that writes calls the plugins' taps as every other writer
+    // does: a plugin status it switches through `plugin::lifecycle`, a tag it
+    // writes through `gather::term_taps`, which loading the plugins connects.
+    let storage = match &action {
+        ConfigAction::Import { dry_run: false, .. } => storage.with_lifecycle(
+            AppState::for_inspection(&config)
+                .await
+                .context("failed to load the plugins")?,
+        ),
+        _ => storage,
+    };
     // The field kinds the enabled plugins declare, so an import can check the
     // values of a plugin kind (nothing is loaded when no enabled plugin
     // declares one). An export reads no values through them, so it loads none.

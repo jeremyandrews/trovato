@@ -227,8 +227,10 @@ async fn switch(
                 flash::set(
                     session,
                     flash::Level::Warning,
-                    crate::i18n::UiMessage::new("The plugin reported a problem turning off: {reason}")
-                        .arg("reason", warning),
+                    crate::i18n::UiMessage::new(
+                        "The plugin reported a problem turning off: {reason}",
+                    )
+                    .arg("reason", warning),
                 )
                 .await;
             }
