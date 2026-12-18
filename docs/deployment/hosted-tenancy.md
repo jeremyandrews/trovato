@@ -569,7 +569,7 @@ that belong to one site. Every site starts with three:
   comment.
 - `moderator`: moderate comments.
 
-Every site also has its own `anonymous user` and `authenticated user` roles,
+Every site also has its own `anonymous` and `authenticated` roles,
 which nobody is assigned: on the site's host a visitor who is not signed in
 holds the first and every signed in account the second, in place of the network's roles of
 those names. They start with what the network's roles grant (a site created
@@ -599,7 +599,7 @@ trovato site role remove jibnotes editor
 time reports 0. `role list` shows each role of the site with the permissions
 it holds, one grant a line (`--json` for a script). `role remove` without a
 permission deletes a role the site added; the roles every site has (`owner`,
-`author`, `moderator`, `anonymous user`, `authenticated user`) are never
+`author`, `moderator`, `anonymous`, `authenticated`) are never
 deleted, only narrowed. `trovato site item list jibnotes` lists the site's
 items a page at a time ([CLI reference](../cli-reference.md)).
 

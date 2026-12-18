@@ -271,6 +271,7 @@ pub fn refusal_for(viewer: &UserContext, reason: impl Into<String>) -> crate::er
 ///
 /// Adds: `site_name`, `site_slogan`, `menus`, `user_authenticated`, `user_name`
 /// (signed-in only), `current_path`,
+/// `regions` (region name to its tiles' HTML), `region_list`, and the older
 /// `header_tiles`, `navigation_tiles`, `sidebar_tiles`, `footer_tiles`
 ///
 /// `active_language` and `text_direction` are a *fallback*, not a value: they
@@ -486,6 +487,26 @@ pub async fn inject_site_context_for(
         }
     }
 
+    // The preview banner (B431): only for a signed-in viewer whose session
+    // works in a stage, so a Live page pays nothing for it. Rendered by
+    // base.html, the wrapper every front end page shares, in every theme
+    // that keeps it.
+    // A page that shows a stage of its own choosing (an item link naming
+    // its stage) says so in `stage_ui::PAGE_STAGE_KEY`; an admin page has
+    // the stage indicator instead.
+    let page_stage = context
+        .get(super::stage_ui::PAGE_STAGE_KEY)
+        .and_then(|v| v.as_str())
+        .map(|s| s.parse::<Uuid>().ok());
+    if viewer.authenticated
+        && !crate::theme::ThemeEngine::is_admin_path(&requested_path)
+        && let Some(banner) =
+            super::stage_ui::preview_banner(state, viewer, session, &requested_path, page_stage)
+                .await
+    {
+        context.insert("stage_preview", &banner);
+    }
+
     let mut user_roles = vec![crate::models::role::well_known::ANONYMOUS_MACHINE_NAME.to_string()];
     if viewer.authenticated {
         user_roles.push(crate::models::role::well_known::AUTHENTICATED_MACHINE_NAME.to_string());
@@ -613,19 +634,40 @@ pub async fn inject_site_context_for(
         assets: &tile_assets,
         visitor_chat,
     };
-    for region in &["header", "navigation", "sidebar", "footer"] {
-        let region_html = state
-            .tiles()
-            .render_region(region, LIVE_STAGE_ID, path, &tile_render)
-            .await
-            .unwrap_or_default();
-        context.insert(format!("{region}_tiles"), &region_html);
+    // One statement loads every tile of the page; the theme's regions decide
+    // which are drawn. `regions` maps a region's machine name to its HTML,
+    // leaving out a region with nothing to show; `region_list` is the
+    // theme's regions in order, for a template that wants their labels.
+    let tenant = crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
+    let theme_regions = state.theme().front_regions(tenant);
+    let rendered = state
+        .tiles()
+        .render_regions(&theme_regions, LIVE_STAGE_ID, path, &tile_render)
+        .await
+        .unwrap_or_default();
+    // The four variables themes read before regions were declared. They go
+    // in the release after this one (UPGRADING.md); `regions` replaces them.
+    for legacy in ["header", "navigation", "sidebar", "footer"] {
+        context.insert(
+            format!("{legacy}_tiles"),
+            rendered.get(legacy).map_or("", String::as_str),
+        );
     }
+    context.insert("regions", &rendered);
+    context.insert("region_list", &theme_regions);
+    let extra: Vec<&crate::theme::regions::Region> = theme_regions
+        .iter()
+        .filter(|r| {
+            !crate::theme::regions::STANDARD
+                .iter()
+                .any(|(name, _, _)| *name == r.name)
+        })
+        .collect();
+    context.insert("extra_regions", &extra);
     // The stylesheets and modules the tiles' spreads need, beside the
     // page's own.
     let (stylesheets, scripts) = tile_assets.take();
     merge_page_assets(context, &stylesheets, &scripts);
-    // Keep sidebar_tiles for backwards compatibility (page.html uses it)
     context.insert("current_path", &path);
 
     // The status messages waiting for this session (`routes::flash`), shown
@@ -702,6 +744,14 @@ pub async fn render_admin_template(
         context.insert("csrf_token", &token);
     }
     add_site_problems_banner(state, viewer, &mut context);
+    // Where this viewer works, and the switcher (B431), for a holder of
+    // `use stages`: once per page.
+    if let Some(session) = super::flash::request_session()
+        && let Some(indicator) =
+            super::stage_ui::admin_indicator(state, viewer, &session, &path, &shell).await
+    {
+        context.insert("admin_stage", &indicator);
+    }
     // Ensure "errors" is always available for form templates that use form::errors().
     if context.get("errors").is_none() {
         let empty: Vec<String> = Vec::new();
@@ -1578,27 +1628,24 @@ fn route_page_title(state: &AppState, viewer: &UserContext, path: &str) -> Optio
         .filter(|menu| crate::plugin::site_plugins::active_here(&menu.plugin))?;
     let is_page = menu.handler_type == "page"
         && menu.method.eq_ignore_ascii_case("GET")
-        && !menu.path.contains('{')
-        && !menu.path.contains(':');
-    let may_open = menu.permission.is_empty() || viewer.can(&menu.permission);
+        && !crate::menu::has_route_parameter(&menu.path);
+    let may_open =
+        menu.permission.is_empty() || crate::models::role::holds_here(viewer, &menu.permission);
     (is_page && may_open && !menu.title.is_empty()).then(|| menu.title.clone())
 }
 
-/// The context of a visitor with no session user: the anonymous user row with
+/// The context of a visitor with no session user: the anonymous principal with
 /// the anonymous role's real permissions.
 ///
 /// This is what [`get_user_context`] returns for a request without a login, so a
 /// handler asking "could an anonymous visitor see this too?" gets exactly the
 /// answer an anonymous request would.
 pub async fn anonymous_user_context(state: &AppState) -> UserContext {
-    match crate::models::User::find_by_id(state.db(), Uuid::nil())
-        .await
-        .ok()
-        .flatten()
-    {
-        Some(user) => user_context_for(state, &user).await,
-        None => UserContext::anonymous(),
+    let mut ctx = UserContext::anonymous();
+    if let Ok(permissions) = state.permissions().anonymous_permissions().await {
+        ctx.permissions = permissions.into_iter().collect();
     }
+    ctx
 }
 
 /// The web failure policy for a permission load: **degrade to the deny-all set,

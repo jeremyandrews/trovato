@@ -62,11 +62,6 @@ fn role_key(label: &str) -> String {
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
-/// The registration mode is install wide, and other tests, in this process and
-/// in any other on the database, open and restore it too. Named for the
-/// setting, as every test that changes it names its lock, so they take turns.
-static REGISTRATION: common::SiteLock = common::SiteLock::new("user_registration");
-
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
@@ -308,9 +303,7 @@ fn an_invalid_bearer_value_is_limited_per_ip() {
 fn three_registrations_an_hour_succeed_and_the_fourth_is_refused() {
     run_test(async {
         let app = app();
-        // Held until this test's cleanups have run, so the restore below is
-        // inside the turn and no other copy of this test, nor any other test
-        // that sets the mode, closes registration between the four requests.
+        static REGISTRATION: common::SiteLock = common::SiteLock::new("user_registration");
         REGISTRATION.hold().await;
 
         let previous = SiteConfig::get(&app.db, "user_registration")
@@ -389,14 +382,9 @@ fn e2e_login_rate_limit_blocks_after_threshold() {
     run_test(async {
         let app = app();
 
-        let unique = uuid::Uuid::now_v7().simple().to_string();
-        // The random tail of the id: its head is the timestamp.
-        let username = format!("rlburst_{}", &unique[unique.len() - 12..]);
-        // A bucket of its own (the database and Redis are shared with every
-        // other run), reset to a clean slate. The leading characters of a v7
-        // uuid are its timestamp, the same for runs started together, so the
-        // address comes from the whole id.
-        let fake_ip = fresh_ip();
+        let username = common::username("rlburst");
+        // A bucket of its own per run (shared DB/Redis), reset to a clean slate.
+        let fake_ip = common::test_ip_for(&username);
         app.state.rate_limiter().reset("login", &fake_ip).await.ok();
 
         let mut statuses = Vec::new();

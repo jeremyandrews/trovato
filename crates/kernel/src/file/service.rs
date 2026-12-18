@@ -504,22 +504,23 @@ impl FileService {
         if limits.sets_nothing() {
             return Ok((limits, Vec::new()));
         }
-        let mut roles: Vec<String> = sqlx::query_scalar(
+        // The roles assigned to them, and the one every visitor or signed in
+        // account holds, in one statement: an owner with no account row, or
+        // the anonymous marker row, is a visitor who is not signed in.
+        let roles: Vec<String> = sqlx::query_scalar(
             "SELECT r.machine_name FROM roles r JOIN user_roles ur ON ur.role_id = r.id \
-             WHERE ur.user_id = $1",
+             WHERE ur.user_id = $1 \
+             UNION ALL \
+             SELECT CASE WHEN EXISTS (SELECT 1 FROM users u WHERE u.id = $1 \
+                                        AND u.service_kind IS DISTINCT FROM 'anonymous') \
+                    THEN $2 ELSE $3 END",
         )
         .bind(owner_id)
+        .bind(AUTHENTICATED_MACHINE_NAME)
+        .bind(ANONYMOUS_MACHINE_NAME)
         .fetch_all(&mut *conn)
         .await
         .context("failed to read the uploader's roles")?;
-        roles.push(
-            if owner_id == crate::models::user::ANONYMOUS_USER_ID {
-                ANONYMOUS_MACHINE_NAME
-            } else {
-                AUTHENTICATED_MACHINE_NAME
-            }
-            .to_string(),
-        );
         Ok((limits, roles))
     }
 

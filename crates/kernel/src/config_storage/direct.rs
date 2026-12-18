@@ -156,7 +156,11 @@ impl DirectConfigStorage {
         self.files()?
             .store_within_ceiling(StoreFile {
                 id: file.id,
-                owner_id: Uuid::nil(),
+                owner_id: crate::services::system_account::account_id(
+                    &self.pool,
+                    crate::tenant_scope::write_tenant(),
+                )
+                .await?,
                 filename: &file.filename,
                 mime_type: &file.filemime,
                 data,
@@ -289,6 +293,7 @@ impl DirectConfigStorage {
             title_label: item_type.title_label.clone(),
             plugin: item_type.plugin.clone(),
             settings: Some(item_type.settings.clone()),
+            kind: item_type.kind.clone(),
         };
 
         ItemType::upsert(&self.pool, input).await?;
@@ -1199,6 +1204,11 @@ impl DirectConfigStorage {
         // `Temporary` in the same transaction. Config import is operator
         // trusted and has no acting user, so the write-time check that an
         // editor may view every file they attach does not apply here.
+        let author = crate::services::system_account::account_id(
+            &self.pool,
+            crate::tenant_scope::write_tenant(),
+        )
+        .await?;
         let mut tx = self
             .pool
             .begin()
@@ -1242,6 +1252,31 @@ impl DirectConfigStorage {
                 .fetch_optional(&mut *tx)
                 .await
                 .context("failed to read the stored item")?;
+        // The upsert keeps the stored item's type, so an import under another
+        // type must not carry a different kind's fields into it: an input of
+        // the form type naming a content item's id would otherwise publish
+        // its fields as content.
+        if let Some((stored_type, _)) = &stored
+            && *stored_type != item.item_type
+        {
+            let differs: bool = sqlx::query_scalar(
+                "SELECT COALESCE((SELECT item_kind_code(kind) FROM item_type WHERE type = $1), 0) \
+                 <> COALESCE((SELECT item_kind_code(kind) FROM item_type WHERE type = $2), 0)",
+            )
+            .bind(stored_type)
+            .bind(&item.item_type)
+            .fetch_one(&mut *tx)
+            .await
+            .context("failed to compare item kinds")?;
+            if differs {
+                anyhow::bail!(
+                    "item {} is stored as type '{}', whose kind differs from the imported type '{}'",
+                    item.id,
+                    stored_type,
+                    item.item_type
+                );
+            }
+        }
         let saved = sqlx::query(
             r#"
             INSERT INTO item (id, type, title, author_id, status, fields, created, changed,
@@ -1264,7 +1299,7 @@ impl DirectConfigStorage {
         .bind(item.id)
         .bind(&item.item_type)
         .bind(&item.title)
-        .bind(Uuid::nil()) // author_id — anonymous for config-imported items
+        .bind(author) // the `system` account: config import has no acting user
         .bind(item.status)
         .bind(&item.fields)
         .bind(now)
@@ -1512,6 +1547,12 @@ impl DirectConfigStorage {
             moved.1 = sqlx::query_scalar("SELECT user_id FROM user_roles WHERE role_id = $1")
                 .bind(old)
                 .fetch_all(&mut *tx)
+                .await?;
+            // The move is the same role arriving under its file's id, so the
+            // guard that keeps the `system` role's row lets this transaction
+            // remove the old row (`20261231003202_service_account_protection.sql`).
+            sqlx::query("SELECT set_config('trovato.role_rekey', 'on', true)")
+                .execute(&mut *tx)
                 .await?;
             sqlx::query("DELETE FROM roles WHERE id = $1")
                 .bind(old)

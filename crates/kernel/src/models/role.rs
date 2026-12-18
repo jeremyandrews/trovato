@@ -30,6 +30,10 @@ pub mod well_known {
 
     /// The authenticated role's label as the migration seeds it.
     pub const AUTHENTICATED_ROLE_LABEL: &str = "authenticated user";
+
+    /// The machine name of the `system` role the background service account
+    /// holds, as the migration seeds it.
+    pub const SYSTEM_MACHINE_NAME: &str = "system";
 }
 
 /// Permissions the kernel itself defines.
@@ -128,6 +132,12 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     "administer site item types",
     "administer site gathers",
     "administer site text formats",
+    // A site's own group types and their roles on the site's own host, the
+    // `trovato_groups` type screens (BG65): what a site's owner role holds.
+    // Each type it adds gets the site's own item type; a network group type
+    // stays `administer group types`. Granted by a migration to every site's
+    // owner, and by the site owner seeding.
+    "administer site group types",
     // Enable and disable, on the site, the catalogue plugins offered to sites
     // (hosted tenancy part 10, `plugin::site_plugins`). Never install,
     // upgrade or remove plugin code, which stays the operator's. Granted by
@@ -238,8 +248,8 @@ pub const NETWORK_ONLY_PERMISSIONS: &[&str] = &[
     "bypass maintenance mode",
     "administer content",
     "administer content types",
-    // Saving a group type creates its item type, which is the network's until
-    // item types are per site (BG4l).
+    // The network's group types, which reach every site: a site's own types
+    // are `administer site group types` (BG65).
     "administer group types",
     "administer gathers",
     "administer text formats",
@@ -285,6 +295,50 @@ pub const SITE_USABLE_FORMAT_PERMISSIONS: &[&str] = &[
     "use block editor",
     "use page builder",
 ];
+
+/// The site permission that administers a site's own group types on the
+/// site's own host (BG65), where [`ADMINISTER_GROUP_TYPES`] opens nothing.
+pub const ADMINISTER_SITE_GROUP_TYPES: &str = "administer site group types";
+
+/// The network permission that administers the network's group types, on
+/// the network host and on a single site. Network only: a network group
+/// type reaches every site.
+pub const ADMINISTER_GROUP_TYPES: &str = "administer group types";
+
+/// The network permissions whose work a site does on its own host under a
+/// site permission of its own: on a site's own host a gate naming the first
+/// is decided by the second ([`permission_here`]).
+pub const SITE_COUNTERPARTS: &[(&str, &str)] =
+    &[(ADMINISTER_GROUP_TYPES, ADMINISTER_SITE_GROUP_TYPES)];
+
+/// The permission that decides a gate naming `permission` in the current
+/// scope: on a site's own host, the site counterpart of a network
+/// permission in [`SITE_COUNTERPARTS`]; anywhere else (the network host, a
+/// single site, outside a request) `permission` itself. What a plugin's
+/// route and admin link declared as one permission mean on each kind of
+/// host: `trovato_groups` gates its type screens on `administer group
+/// types`, which a site's owner never holds, and on the site's host they
+/// open for `administer site group types`.
+pub fn permission_here(permission: &str) -> &str {
+    let on_site = crate::tenant_scope::site_host_tenant()
+        .is_some_and(|site| site != crate::models::tenant::DEFAULT_TENANT_ID);
+    if !on_site {
+        return permission;
+    }
+    SITE_COUNTERPARTS
+        .iter()
+        .find(|(network, _)| *network == permission)
+        .map_or(permission, |(_, site)| site)
+}
+
+/// Whether `user` holds `permission` as a gate naming it decides here: the
+/// one answer every gate a plugin declares gets (its routes, menu links and
+/// admin links) and that `current-user-has-permission` gives the plugin, so
+/// a plugin's own check never disagrees with the gate that admitted the
+/// request. [`permission_here`] chooses the permission; `can` decides it.
+pub fn holds_here(user: &crate::tap::UserContext, permission: &str) -> bool {
+    user.can(permission_here(permission))
+}
 
 /// The site permissions that had another name before a hosted site was called
 /// a site (migration `20261231003100`), by their current names. The old name
@@ -426,6 +480,28 @@ pub fn machine_name_from_label(label: &str) -> String {
     // Room for a numeric suffix within [`MACHINE_NAME_MAX`].
     out.truncate(56);
     out.trim_end_matches('_').to_string()
+}
+
+/// The machine name a stored reference to a role means. A machine name is
+/// itself; the two implicit roles' names from before machine names
+/// (`anonymous user`, `authenticated user`) are `anonymous` and
+/// `authenticated`; any other name is read as a label and folded the way the
+/// migration derived machine names ([`machine_name_from_label`]). Applied where
+/// a caller hands the kernel a role reference to store (a group type's site
+/// roles), so a plugin or a file written against the old names keeps mapping
+/// the role it meant instead of silently mapping none.
+pub fn machine_name_of_reference(name: &str) -> String {
+    if is_valid_machine_name(name) {
+        return name.to_string();
+    }
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case(well_known::ANONYMOUS_ROLE_LABEL) {
+        return well_known::ANONYMOUS_MACHINE_NAME.to_string();
+    }
+    if trimmed.eq_ignore_ascii_case(well_known::AUTHENTICATED_ROLE_LABEL) {
+        return well_known::AUTHENTICATED_MACHINE_NAME.to_string();
+    }
+    machine_name_from_label(trimmed)
 }
 
 /// Role record.
@@ -931,5 +1007,61 @@ impl Role {
         .context("failed to get user permissions")?;
 
         Ok(permissions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tenant_scope::{Scope, scope};
+
+    #[tokio::test]
+    async fn a_network_permission_with_a_site_counterpart_is_the_counterpart_on_a_site() {
+        let site = Scope {
+            tenant: uuid::Uuid::now_v7(),
+            network_host: false,
+        };
+        let network = Scope {
+            tenant: crate::models::tenant::DEFAULT_TENANT_ID,
+            network_host: true,
+        };
+        // Outside a request and on the network host, as declared.
+        assert_eq!(
+            permission_here(ADMINISTER_GROUP_TYPES),
+            ADMINISTER_GROUP_TYPES
+        );
+        let on_network = scope(network, async { permission_here(ADMINISTER_GROUP_TYPES) }).await;
+        assert_eq!(on_network, ADMINISTER_GROUP_TYPES);
+        // On a site's own host, the site's own permission; any other is as
+        // declared.
+        let (counterpart, other) = scope(site, async {
+            (
+                permission_here(ADMINISTER_GROUP_TYPES),
+                permission_here("administer site"),
+            )
+        })
+        .await;
+        assert_eq!(counterpart, ADMINISTER_SITE_GROUP_TYPES);
+        assert_eq!(other, "administer site");
+        // One decision for every gate and for the plugin's own question: a
+        // site's owner holding only the site permission passes a gate naming
+        // the network one on the site's host, and nowhere else.
+        let owner = crate::tap::UserContext::authenticated(
+            uuid::Uuid::now_v7(),
+            vec![ADMINISTER_SITE_GROUP_TYPES.to_string()],
+        );
+        assert!(!holds_here(&owner, ADMINISTER_GROUP_TYPES));
+        let owner_on_site = scope(site, async { holds_here(&owner, ADMINISTER_GROUP_TYPES) }).await;
+        assert!(owner_on_site);
+        let owner_on_network = scope(network, async {
+            holds_here(&owner, ADMINISTER_GROUP_TYPES)
+        })
+        .await;
+        assert!(!owner_on_network);
+        for (network, site) in SITE_COUNTERPARTS {
+            assert!(is_network_only(network), "{network} is network only");
+            assert!(!is_network_only(site), "{site} is a site's to hold");
+            assert!(KERNEL_PERMISSIONS.contains(site), "{site} is listed");
+        }
     }
 }

@@ -331,13 +331,7 @@ fn site_role_grants_are_listed_counted_and_taken_back() {
         assert_eq!(count(&trovato_ok(&remove).await, "grants removed"), 0);
         assert!(listed_grants(&site, role).await.is_empty());
 
-        for seeded in [
-            "owner",
-            "author",
-            "moderator",
-            "anonymous user",
-            "authenticated user",
-        ] {
+        for seeded in ["owner", "author", "moderator", "anonymous", "authenticated"] {
             let (ok, stdout, stderr) = trovato(&["site", "role", "remove", &site, seeded]).await;
             assert!(!ok, "{seeded} must not be deleted:\n{stdout}");
             assert!(
@@ -346,15 +340,15 @@ fn site_role_grants_are_listed_counted_and_taken_back() {
             );
         }
         let still: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM roles WHERE tenant_id = $1 AND local_name = ANY($2)",
+            "SELECT COUNT(*) FROM roles WHERE tenant_id = $1 AND machine_name = ANY($2)",
         )
         .bind(tenant)
         .bind(vec![
             "owner",
             "author",
             "moderator",
-            "anonymous user",
-            "authenticated user",
+            "anonymous",
+            "authenticated",
         ])
         .fetch_one(&app.db)
         .await
@@ -609,7 +603,7 @@ fn revoking_visitor_access_delivers_one_edge_purge() {
                     "role",
                     "remove",
                     &site,
-                    "anonymous user",
+                    "anonymous",
                     "--permission",
                     "access content",
                 ],

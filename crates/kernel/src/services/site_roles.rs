@@ -267,10 +267,13 @@ async fn create_role_counted_in(
             .await
             .context("failed to look for the site role")?;
     if let Some(id) = existing {
+        let mut added = 0;
         for permission in permissions {
-            crate::models::Role::add_permission(&mut *conn, id, permission).await?;
+            if crate::models::Role::add_permission(&mut *conn, id, permission).await? {
+                added += 1;
+            }
         }
-        return Ok(id);
+        return Ok(RoleGrantsAdded { id, added });
     }
     // An existing row of the storage name is this site's role only when it
     // belongs to this site: a network role that happens to hold the name is
@@ -362,7 +365,7 @@ pub async fn add_role_counted(
 /// [`list_role_grants`] shows them.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RoleGrants {
-    /// The role's name on the site.
+    /// The role's machine name on the site.
     pub role: String,
     /// Its permissions, sorted by byte order.
     pub permissions: Vec<String>,
@@ -381,10 +384,10 @@ pub async fn list_role_grants(
 ) -> Result<Vec<RoleGrants>> {
     let tenant = find_site(pool, machine_name).await?;
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT r.local_name, p.permission FROM roles r \
+        "SELECT r.machine_name, p.permission FROM roles r \
          LEFT JOIN role_permissions p ON p.role_id = r.id \
-         WHERE r.tenant_id = $1 AND r.local_name IS NOT NULL \
-           AND ($2::text IS NULL OR r.local_name = $2)",
+         WHERE r.tenant_id = $1 AND r.machine_name IS NOT NULL \
+           AND ($2::text IS NULL OR r.machine_name = $2)",
     )
     .bind(tenant.id)
     .bind(role)
@@ -442,7 +445,7 @@ pub async fn delete_role(pool: &PgPool, machine_name: &str, name: &str) -> Resul
     }
     let tenant = find_site(pool, machine_name).await?;
     // Its grants and assignments go by the foreign keys' cascade.
-    let deleted = sqlx::query("DELETE FROM roles WHERE tenant_id = $1 AND local_name = $2")
+    let deleted = sqlx::query("DELETE FROM roles WHERE tenant_id = $1 AND machine_name = $2")
         .bind(tenant.id)
         .bind(name)
         .execute(pool)

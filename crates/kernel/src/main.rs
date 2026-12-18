@@ -555,8 +555,8 @@ enum SiteRoleAction {
     },
     /// Take permissions from one of the site's roles, printing how many it
     /// held; with no `--permission`, delete a role the site added. The roles
-    /// every site has (`owner`, `author`, `moderator`, `anonymous user`,
-    /// `authenticated user`) are never deleted.
+    /// every site has (`owner`, `author`, `moderator`, `anonymous`,
+    /// `authenticated`) are never deleted.
     Remove {
         /// The site's machine name.
         machine_name: String,

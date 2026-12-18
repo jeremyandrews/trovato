@@ -223,7 +223,7 @@ impl UserContext {
             permissions,
             actor: Actor::System(account_id),
             is_admin: false,
-            roles: vec![crate::models::role::well_known::SYSTEM_ROLE_NAME.to_string()],
+            roles: vec![crate::models::role::well_known::SYSTEM_MACHINE_NAME.to_string()],
             name: Some(crate::models::user::SYSTEM_ACCOUNT_NAME.to_string()),
             admin_ceiling: None,
             scope_limited: false,

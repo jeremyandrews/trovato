@@ -7,6 +7,20 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## A site's owner administers the site's own group types
+
+**Who this affects:** a hosted network (`host` mode) with sites. A single
+site install is unchanged.
+
+**What changed:** the migration `20261231003365_site_group_types` gives every
+existing site's `owner` role the new permission `administer site group types`,
+and a new site's owner is seeded with it. With it, on the site's own host, the
+owner lists, adds and edits the site's own group types and their roles through
+the `trovato_groups` type screens; each type the site adds gets the site's own
+item type. `administer group types` stays network only. To withhold group
+types from a site's owner, remove it after upgrading: `trovato site role
+remove <site> owner --permission "administer site group types"`.
+
 ## Page builder ids carry the `pb-` prefix
 
 **Who this affects:** a site with page builder pages whose components write an
@@ -80,6 +94,27 @@ underscores; the migration prints a notice for each one it derives.
 - A plugin that compared the roles of a user to "anonymous user" or
   "authenticated user" must compare to `anonymous` and `authenticated`.
 
+## Themes declare their regions
+
+**Who this affects:** sites with a theme of their own that reads
+`header_tiles`, `navigation_tiles`, `sidebar_tiles` or `footer_tiles` in its
+templates, and sites with tiles in Content top or Content bottom.
+
+**What changed:** a theme's regions are declared in its `theme.toml`
+(`[[regions]]`) and every theme has the standard twelve. The page context gains
+`regions` (the tiles' HTML by region name) and `region_list`. Tiles placed in
+Content top or Content bottom, which were saved and never shown, now show.
+`page.html` wraps the main column and the sidebars in one layout, and
+`page--front.html` fills the `page_body` block inside it instead of replacing
+`content`, so the front page now draws its sidebars and Content tiles too.
+
+**What to do:** nothing yet. The four `*_tiles` variables are still filled in
+this release and are removed in the next; move a theme's templates to
+`regions.sidebar` and the like, or to `{% include "elements/region.html" %}`,
+before then. A theme that overrides `page--front.html` with its own `content`
+block keeps working as before. To find out whether you have tiles that will
+now appear: `SELECT machine_name, region FROM tile WHERE region IN
+('content_top', 'content_bottom') AND status = 1`.
 
 ## Upgrading with no downtime, and rolling back
 
