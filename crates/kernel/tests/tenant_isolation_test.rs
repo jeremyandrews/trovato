@@ -10613,6 +10613,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/network/sites/{site}/plugins/assign"),
     ("POST", "/admin/network/sites/{site}/plugins/unassign"),
     ("GET", "/_theme/bg4j-missing"),
+    ("GET", "/_theme/preview"),
+    ("GET", "/_theme/preview.css"),
     ("GET", "/admin"),
     ("GET", "/admin/appearance"),
     ("GET", "/admin/appearance/customise"),
@@ -10916,6 +10918,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     // administrator too (`b_form_rows`).
     ("POST", "/admin/appearance"),
     ("POST", "/admin/appearance/customise"),
+    ("POST", "/admin/appearance/preview"),
     ("POST", "/admin/appearance/use"),
     ("POST", "/admin/config/formats/add"),
     ("POST", "/admin/config/formats/plain_text/delete"),
