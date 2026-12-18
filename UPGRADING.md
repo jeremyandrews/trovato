@@ -13,7 +13,7 @@ is you **before** you upgrade.
 items holding one tag, newest first, such as `/blog/tag/{tag}`), and anyone
 who links to a numbered page of one.
 
-**What changed:** the migration `20261231003400_item_aggregate` adds two
+**What changed:** the migration `20261231003401_item_aggregate` adds two
 tables, both written by every item save: `item_aggregate`, maintained counts
 of items (its first count, `tagged`, is the published items holding each
 tag), and `item_tag_index`, the ordered list of each tag's published items. A
