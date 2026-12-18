@@ -3279,6 +3279,91 @@ mod tests {
         assert!(!placement_here("/admin/network/overview", &[], &[]).known);
     }
 
+    // --- install pages (BG102) ---
+
+    /// The pages whose data or setting belongs to the whole install: on a
+    /// single site and the network host, never on a Site's own host.
+    const INSTALL_PAGES: &[&str] = &[
+        "/admin/plugins",
+        "/admin/system/ai",
+        "/admin/system/ai-providers",
+        "/admin/system/ai-budgets",
+        "/admin/system/ai-chat",
+        "/admin/system/ai-assistant",
+        "/admin/config/performance",
+        "/admin/reports/log",
+        "/admin/reports/status",
+        "/admin/reports/cron",
+        "/admin/reports/timers",
+        "/admin/reports/tools",
+        "/admin/reports/mail",
+    ];
+
+    #[tokio::test]
+    async fn install_pages_exist_on_a_single_site_and_the_network_host_only() {
+        for href in INSTALL_PAGES {
+            assert!(
+                LINKS.iter().any(|l| l.href == *href),
+                "{href}: a registry page"
+            );
+            assert!(offers(href), "{href}: a single site");
+            assert!(on_host(true, || offers(href)).await, "{href}: network host");
+            assert!(!on_host(false, || offers(href)).await, "{href}: a Site");
+            // "Who can do this?" knows it where it exists.
+            assert!(placement_here(href, &[], &[]).known, "{href}: who can");
+            assert!(
+                !on_host(false, || placement_here(href, &[], &[]).known).await,
+                "{href}: who can on a Site"
+            );
+        }
+        // A page that belongs to the Site stays on every host.
+        assert!(on_host(false, || offers("/admin/content")).await);
+        assert!(on_host(false, || offers("/admin/mail")).await);
+    }
+
+    #[tokio::test]
+    async fn a_site_shows_its_administrator_no_install_page_on_any_surface() {
+        let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
+        let on_site = |path: &'static str| {
+            let admin = admin.clone();
+            on_host(false, move || {
+                let sidebar: Vec<String> = sidebar(&admin, &[], path, &[])
+                    .into_iter()
+                    .flat_map(|s| s.links)
+                    .map(|l| l.href)
+                    .collect();
+                let landings: Vec<String> = GROUPS
+                    .iter()
+                    .flat_map(|g| landing(&admin, &[], g.group, &[], &[]).items)
+                    .map(|i| i.href)
+                    .collect();
+                // Each install page searched for by its own title.
+                let found: Vec<String> = LINKS
+                    .iter()
+                    .filter(|l| INSTALL_PAGES.contains(&l.href))
+                    .flat_map(|l| search(&admin, &[], &[], &[], l.label, &|s| s.to_string()))
+                    .map(|hit| hit.href)
+                    .collect();
+                (sidebar, landings, found)
+            })
+        };
+        let (sidebar, landings, found) = on_site("/admin").await;
+        for href in INSTALL_PAGES {
+            assert!(!sidebar.iter().any(|h| h == href), "{href}: sidebar");
+            assert!(!landings.iter().any(|h| h == href), "{href}: landing");
+            assert!(!found.iter().any(|h| h == href), "{href}: search");
+        }
+        // The Extend group holds nothing a Site's administrator may use here,
+        // so the dashboard offers no Extend card on a Site.
+        let cards = on_host(false, || dashboard(&admin, &[], &[], &[])).await;
+        assert!(!cards.iter().any(|c| c.group == Some(Extend)));
+        assert!(
+            dashboard(&admin, &[], &[], &[])
+                .iter()
+                .any(|c| c.group == Some(Extend))
+        );
+    }
+
     // --- icons (B245) ---
 
     #[test]
