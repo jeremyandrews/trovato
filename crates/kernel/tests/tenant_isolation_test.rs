@@ -9690,14 +9690,16 @@ fn a_site_role_cannot_install_upgrade_or_remove_plugin_code() {
         .fetch_all(&app.db)
         .await
         .expect("read the catalogue again");
+        // The plugin list is an install page (BG102): on a site's host it is
+        // the not found page, whoever asks.
         assert_eq!(
             listing,
-            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
             "a site owner listed the catalogue"
         );
         assert_eq!(
             toggled,
-            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
             "a site owner's network plugin switch"
         );
         assert_eq!(before, after, "a site owner changed the catalogue");

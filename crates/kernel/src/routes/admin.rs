@@ -1867,6 +1867,8 @@ pub fn router() -> Router<AppState> {
         // The confirmation page for destructive actions
         .merge(super::admin_confirm::router())
         .layer(axum::middleware::from_fn(super::admin_confirm::ask_first))
+        // Not found where the page does not exist (BG102, `admin_nav::At`).
+        .layer(axum::middleware::from_fn(super::admin_nav::only_where_it_exists))
 }
 
 /// Category and tag admin routes (registered when "categories" plugin is enabled).
