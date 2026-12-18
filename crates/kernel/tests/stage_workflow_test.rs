@@ -194,11 +194,27 @@ fn transition(from: &Stage, to: &Stage, permission: &str) -> serde_json::Value {
 }
 
 /// A signed-in editor holding `edit any content`, `access content` and
-/// `extra`. Returns their id and cookies.
+/// `extra`, removed when the test ends. Returns their id and cookies.
 async fn editor(app: &TestApp, extra: &[&str]) -> (Uuid, String) {
     let mut permissions = vec!["edit any content", "access content"];
     permissions.extend_from_slice(extra);
-    common::user_holding(app, "b69st", &permissions).await
+    let (id, cookies) = common::user_holding(app, "b69st", &permissions).await;
+    delete_user_on_exit(app, id);
+    (id, cookies)
+}
+
+/// Remove the account `id` when the test ends. Registered when the account
+/// is made, so it runs after the cleanups of anything made later (its items).
+fn delete_user_on_exit(app: &TestApp, id: Uuid) {
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        for statement in [
+            "DELETE FROM user_roles WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
+            let _ = sqlx::query(statement).bind(id).execute(&pool).await;
+        }
+    });
 }
 
 /// A published page on `stage`, titled with a word nobody else uses, removed
@@ -880,6 +896,20 @@ fn the_bulk_form_offers_no_move_without_a_transition_permission() {
             !form.contains(&LIVE_STAGE_ID.to_string()),
             "the bulk form does not offer Live: {form}"
         );
+
+        // An editor who may only edit had the move as their one bulk action:
+        // without it they are offered no bulk form at all.
+        let (_, edit_only) = editor(app, &[]).await;
+        let (status, html) = get(app, "/admin/content", &edit_only).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            common::form_in(&html, "content_bulk_form").is_none(),
+            "no action to take, no bulk form"
+        );
+        assert!(
+            !html.contains("Move selected to stage") && !html.contains(r#"name="stage""#),
+            "no move and no target select anywhere on the page"
+        );
     });
 }
 
@@ -924,29 +954,26 @@ fn the_bulk_form_offers_an_administrator_every_stage() {
         let cookies = app
             .create_and_login_admin(&name, "test-password-123", &format!("{name}@example.com"))
             .await;
+        delete_user_on_exit(app, common::user_id_of(app, &name).await);
 
         let (form, _) = bulk_form_for(app, &cookies).await;
         assert!(form.contains("value=\"move_to_stage\""));
         let offered = stage_select_values(&form).expect("the target stage select");
-        let every: Vec<String> = app
-            .state
-            .items()
-            .stage_view()
-            .await
-            .expect("stage view")
-            .stages()
-            .iter()
-            .map(|s| s.id.to_string())
-            .collect();
-        assert_eq!(offered, every, "every stage, in stage order");
-        for stage in &fixture.stages {
-            assert!(
-                offered.contains(&stage.id.to_string()),
-                "{} offered",
-                stage.label
-            );
-        }
-        assert!(offered.contains(&LIVE_STAGE_ID.to_string()), "Live offered");
+        // Other targets make and remove stages of their own meanwhile, so the
+        // test asks for the stages it knows: Live and its own three, the
+        // three in stage order (by weight, then label: from, held, other).
+        let position = |id: Uuid| {
+            offered
+                .iter()
+                .position(|v| *v == id.to_string())
+                .unwrap_or_else(|| panic!("stage {id} offered: {offered:?}"))
+        };
+        position(LIVE_STAGE_ID);
+        let ours: Vec<usize> = fixture.stages.iter().map(|s| position(s.id)).collect();
+        assert!(
+            ours.windows(2).all(|w| w[0] < w[1]),
+            "the fixture's stages in stage order: {offered:?}"
+        );
     });
 }
 
