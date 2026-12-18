@@ -504,6 +504,10 @@ mkshard "$WORK/d/new" 700 300 true 20 10 1
 echo "trovato-kernel::new_test 11.0" >> "$WORK/d/new/pass-1.txt"; echo "trovato-kernel::new_test 11.0" >> "$WORK/d/new/pass-2.txt"
 expect "drift: an unlisted target over twice @default passes" 0 tb drift "$WORK/d/1" "$WORK/d/new"
 tb_has "drift: notice names the target and time" "::notice::trovato-kernel::new_test measured 22.0 s"
+expect "refresh: calibrated median of both passes" 0 env BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-refresh-weights.sh" "$WORK/d/fast" "$WORK/d/new" "$WORK/d/far"
+tb_has "refresh: median" "trovato-kernel::a_test 40.0"
+tb_has "refresh: new target" "trovato-kernel::new_test 22.0"
+tb_has "refresh: preserves directives" "@per_target 3"
 mkshard "$WORK/d/new2" 700 300 true 20 10 1
 echo "trovato-kernel::new_test 9.0" >> "$WORK/d/new2/pass-1.txt"; echo "trovato-kernel::new_test 9.0" >> "$WORK/d/new2/pass-2.txt"
 expect "drift: an unlisted target under twice @default passes" 0 tb drift "$WORK/d/new2"

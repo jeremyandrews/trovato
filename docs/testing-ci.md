@@ -923,11 +923,9 @@ ways out, and a reviewer sees which one was taken:
 
 1. **Make the test faster.** The shard gate's table and the target gate's
    list say where the time went. This is the fix to try first.
-2. **Rebalance the weights.** A drift failure gives the exact line for
-   `.config/ci-test-weights.txt`; write it in the same pull request, and the
-   partition moves the target where it fits. A shard over budget while the
-   suite is inside its own usually means the weights are stale: refresh them
-   (below) and the shards even out.
+2. **Check the nightly refresh.** Feature pull requests never edit
+   `.config/ci-test-weights.txt`. Investigate listed drift and check the
+   refresh pull request for stale weights.
 3. **Raise a budget, with a reason a reviewer reads.** For one target, an
    `@target <package>::<target> | <seconds> | <reason>` line in
    `.config/slow-tests.txt` (it still fails at twice the time). For the suite,
@@ -948,6 +946,11 @@ shard gate fails shard 4 (1469 and 1392 s). B488 changed the suite line to
 normalized test time; its first baseline is in `.config/ci-budgets.txt`.
 
 ## Remeasuring
+
+Daily or on manual dispatch from `main`, the weights workflow feeds eight
+recent successful main runs to `scripts/ci-refresh-weights.sh` and updates
+one pull request from `ci/refresh-weights`. If publication fails, download
+the artifact and review the diff in the job summary.
 
 Each shard uploads its timings as the `test-timings-shard-N` artifact: one
 line per integration target per pass (`pass-N.txt`), one per integration test

@@ -564,6 +564,11 @@ trap 'rm -rf "$TMP"' EXIT
 FAILED=0
 sub=$1; shift
 case "$sub" in
+  samples)
+    for shard in "$@"; do
+      measure "$(dir "$shard")" > /dev/null
+      awk '{ printf "%s %.9f\n", $1, $2 / $4 }' "$TMP/measure"
+    done ;;
   target) cmd_target "$@" ;;
   shard) cmd_shard "$@" ;;
   drift) cmd_drift "$@" ;;
@@ -571,5 +576,5 @@ case "$sub" in
   summary) cmd_summary "$@" ;;
   calibration) cmd_calibration "$@" ;;
   fit) cmd_fit "$@" ;;
-  *) echo "unknown gate: $sub (target, shard, drift, suite, summary, calibration or fit)" >&2; exit 2 ;;
+  *) echo "unknown gate: $sub (target, shard, drift, suite, summary, calibration, samples or fit)" >&2; exit 2 ;;
 esac
