@@ -580,6 +580,25 @@ pub async fn check_stored_choice(
     check_site_choice(themes, offered.as_deref(), &extra, name).map_err(WriteError::Refused)
 }
 
+/// `value` as the settings of the theme `name` for `tenant`, checked as a save
+/// checks them: the theme offered to the site and installed, and the
+/// settings what [`ThemeSettings::validate`] returns.
+pub async fn check_settings(
+    pool: &sqlx::PgPool,
+    themes: &[ThemeInfo],
+    tenant: Uuid,
+    name: &str,
+    value: &Value,
+) -> Result<(ThemeInfo, ThemeSettings), WriteError> {
+    check_stored_choice(pool, themes, tenant, name).await?;
+    let theme = loaded(themes, name)
+        .cloned()
+        .unwrap_or_else(ThemeInfo::stock);
+    let settings = ThemeSettings::validate(&theme.schema, value)
+        .map_err(|e| WriteError::Refused(e.message))?;
+    Ok((theme, settings))
+}
+
 /// Check, store and apply one theme key for `tenant`, then tell every other
 /// server through the `Themes` generation. Returns the value stored (for
 /// `theme_settings.*`, every option resolved).
@@ -698,12 +717,7 @@ pub async fn write(
         _ => {
             // theme_settings.<machine name>
             let name = key.strip_prefix(SETTINGS_PREFIX).unwrap_or_default();
-            check_stored_choice(pool, &themes, tenant, name).await?;
-            let theme = loaded(&themes, name)
-                .cloned()
-                .unwrap_or_else(ThemeInfo::stock);
-            let settings = ThemeSettings::validate(&theme.schema, &value)
-                .map_err(|e| WriteError::Refused(e.message))?;
+            let (theme, settings) = check_settings(pool, &themes, tenant, name, &value).await?;
             let css = compile(
                 &settings,
                 SheetPalette::new(&theme.schema, &settings).as_ref(),
