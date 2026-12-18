@@ -267,6 +267,10 @@ bshard() {
     FAKE_BUNDLE="$WORK/bb/bundle" KERNEL_DIR="$K" CARGO_TARGET_DIR="$WORK/btarget" WEIGHTS="$WORK/bweights.txt" \
     SHARD=1 TOTAL_SHARDS=1 "$@" "$ROOT/scripts/ci-test-shard.sh"
 }
+echo "@default 17" > "$WORK/bweights.txt"
+expect "partition: five unlisted targets" 0 bshard
+cp "$WORK/out" "$WORK/out.copy"
+expect "partition: each gets @default" 0 grep -F "planned load, shard 1: 85 s" "$WORK/out.copy"
 echo "@default 10" > "$WORK/bweights.txt"
 logs() { # logs <name> <text>: the fake cargo and bundle were called with the text
   if grep -qF -- "$2" "$WORK/bundle.log" 2> /dev/null; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     log:    /' "$WORK/bundle.log" 2> /dev/null; fi
@@ -498,8 +502,8 @@ mkshard "$WORK/d/small" 700 300 true 20 10 6
 expect "drift: 12 s against a weight of 2 is within @default of it and passes" 0 tb drift "$WORK/d/small"
 mkshard "$WORK/d/new" 700 300 true 20 10 1
 echo "trovato-kernel::new_test 11.0" >> "$WORK/d/new/pass-1.txt"; echo "trovato-kernel::new_test 11.0" >> "$WORK/d/new/pass-2.txt"
-expect "drift: an unlisted target over twice @default fails" 1 tb drift "$WORK/d/1" "$WORK/d/new"
-tb_has "drift: the failure gives the line to add" "Add the line: trovato-kernel::new_test 22.0"
+expect "drift: an unlisted target over twice @default passes" 0 tb drift "$WORK/d/1" "$WORK/d/new"
+tb_has "drift: notice names the target and time" "::notice::trovato-kernel::new_test measured 22.0 s"
 mkshard "$WORK/d/new2" 700 300 true 20 10 1
 echo "trovato-kernel::new_test 9.0" >> "$WORK/d/new2/pass-1.txt"; echo "trovato-kernel::new_test 9.0" >> "$WORK/d/new2/pass-2.txt"
 expect "drift: an unlisted target under twice @default passes" 0 tb drift "$WORK/d/new2"
