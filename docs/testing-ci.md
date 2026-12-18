@@ -626,23 +626,30 @@ queued beside these), and kept four, the lowest pull request wall clock:
 
 More shards shorten the Test job, but not the pull request: from four shards
 up the Test shards end within a minute or two of Coverage's slowest shard and
-Cluster, and each extra shard is one more job in the runner queue.
-
-B619a (2026-12-18) went to six. The suite had grown about a quarter since
-B219 and the busiest of four shards measured 1033 to 1111 s normalized
-against the 1100 s `shard` budget on nine green `main` runs, so pull
-requests went red on the budget with every test green; the Test shards had
-also become the end of the run (27 to 31 minutes on pull requests, Coverage
-ending three to eight minutes before them). Replayed on those runs with the
-refreshed weights, five shards measure 830 to 875 s (20.5% under the budget
-at best) and six 687 to 740 s (a third under it); the Coverage job moved
-with the Test job, so it does not become the end of the run instead. The
-measurement is in `.config/ci-budgets.txt`, above `shard`. To
-measure a count again, change the Test job's matrix on a branch, push, and
-compare the runs' wall clocks and each shard's *Shard time budget* line.
+Cluster, and each extra shard is one more job in the runner queue. To
+measure a count again, change the Test job's matrix and the Coverage job's
+(the two lists must match; `scripts/ci-scripts-test.sh` checks it) on a
+branch, push, and compare the runs' wall clocks and each shard's *Shard
+time budget* line.
 A new count changes each shard's share of the targets, so set the `shard`
 budget again from that count's runs (.config/ci-budgets.txt says how it
 was set); the `@per_target` weight is per target and holds at any count.
+
+B619a (2026-12-18) went to six. The suite had grown about a quarter since
+B219, and the busiest of four shards logged 1054 to 1085 s against the
+1100 s `shard` budget on eight green `main` runs (the *Shard time budget*
+lines of 49927087467 to 50195777736), so pull requests went red on the
+budget with every test green; the Test shards had also become the end of
+the run (27 to 31 minutes on pull requests, Coverage ending three to eight
+minutes before them). Replayed on those runs with the refreshed weights,
+the busiest of five shards measures 830 to 875 s, 24.5% to 20.5% under the
+budget, and of six 687 to 740 s, at least a third under it. Five was not
+taken: a replay is not a measurement, and the suite's total moves about
+3% from run to run (4101 to 4217 s over those runs), about 25 s on a fifth
+of it, five times the 5 s by which the worst replay cleared a fifth of
+headroom. The Coverage job moved with the Test job, so it does not become
+the end of the run instead. The measurement is in `.config/ci-budgets.txt`,
+above `shard`.
 
 Run 46748047179, the same change before the `--workspace` fix below, took
 18.3, 20.7, 15.0 and 14.2 minutes. Against 45438628822, the pass 1 and 2

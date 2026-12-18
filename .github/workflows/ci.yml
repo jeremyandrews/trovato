@@ -637,16 +637,17 @@ jobs:
       # One shard's failure should not hide another's.
       fail-fast: false
       matrix:
-        # THE SHARD COUNT, the one place it is set (B219): the partition
-        # (TOTAL_SHARDS below), the job names and the Test time budgets job
-        # all read it as `strategy.job-total`. Six since B619a, chosen by
-        # measurement (docs/testing-ci.md, "Where a Test shard's minutes
-        # go"): on four the suite had outgrown the `shard` budget (1033 to
-        # 1111 s normalized against 1100 s on the green `main` runs of
-        # 2026-12-16 to 18), five left the busiest shard 1.3 points inside
-        # a fifth of headroom, six a third. To try another count, change
-        # this list and the Coverage job's, then set the `shard` budget in
-        # .config/ci-budgets.txt from that count's runs.
+        # THE SHARD COUNT (B219), here and in the Coverage job's list,
+        # which must match (scripts/ci-scripts-test.sh checks it): the
+        # partition (TOTAL_SHARDS below), the job names and the Test time
+        # budgets job all read it as `strategy.job-total`. Six since B619a,
+        # chosen by measurement (docs/testing-ci.md, "Where a Test shard's
+        # minutes go"): on four the suite had outgrown the `shard` budget
+        # (the busiest shard logged 1054 to 1085 s against 1100 s on the
+        # green `main` runs of 2026-12-16 to 18); replayed, the busiest of
+        # five cleared a fifth of headroom by 5 s at worst, of six by a
+        # third. To try another count, change both lists, then set the
+        # `shard` budget in .config/ci-budgets.txt from that count's runs.
         shard: [1, 2, 3, 4, 5, 6]
     services:
       postgres:
