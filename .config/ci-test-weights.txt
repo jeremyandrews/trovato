@@ -299,7 +299,9 @@ trovato-kernel::plugin_permissions_test 4.3
 trovato-kernel::plugin_query_test 4.5
 trovato-kernel::plugin_queue_v2_test 67.4 0.2
 trovato-kernel::plugin_surfaces_test 0.3
-trovato-kernel::plugin_test 24.6
+# Remeasured on CI run 50227055641 (shard 1): 18.4 s and 18.3 s, 36.7 s for
+# the two, divided by the runner index 1.165.
+trovato-kernel::plugin_test 31.5
 trovato-kernel::plugin_view_output_test 5.7
 trovato-kernel::plugin_multipart_echo_test 3.0
 trovato-kernel::plugin_view_render_test 1.7
@@ -374,7 +376,9 @@ trovato-kernel::site_queries_test 7.1
 trovato-kernel::site_url_ip_test 4.8
 trovato-kernel::site_word_guard_test 2.5
 trovato-kernel::sitemap_test 4.1
-trovato-kernel::slots_test 17.1
+# Remeasured on CI run 50227055641 (shard 1): 16.7 s a pass, 33.4 s for the
+# two, divided by the runner index 1.165; four of its tests start a server.
+trovato-kernel::slots_test 28.7
 trovato-kernel::text_translate_slot_test 35.0
 trovato-kernel::smtp_config_source_test 9.8
 trovato-kernel::spam_moderation_test 1.9
