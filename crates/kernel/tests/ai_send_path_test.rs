@@ -1561,7 +1561,6 @@ fn an_unanswered_or_overlapping_exchange_is_never_answered_again() {
     });
 }
 
-
 // =============================================================================
 // B407b: the chat page's profile section, the effective prompt, the usage row
 // =============================================================================
