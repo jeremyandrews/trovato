@@ -303,7 +303,7 @@ not a provenance check, and it is worth knowing which of the two it is.
 
 ### The local test gate is stronger than CI
 
-CI splits the integration tests across four shards with four separate
+CI splits the integration tests across six shards with six separate
 databases. A local `cargo test --all` runs every target against one database, so
 it catches cross-file interference through shared fixtures that CI can miss. The
 local run is the stronger gate; see CONTRIBUTING.md.

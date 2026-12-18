@@ -18,10 +18,10 @@ as their own binaries, and the binary the tests start (`trovato`).
 It packs them, the manifest that names them and the plugins
 into one artifact, `prebuilt-tests`.
 
-**Test**, four shards. Each shard is one runner with its own Postgres and
-Redis, which builds nothing. It starts with every other job, sets up (Node,
-the Pagefind CLI, MinIO), waits for the `prebuilt-tests` artifact and unpacks
-it, then:
+**Test**, six shards (four until B619a). Each shard is one runner with its
+own Postgres and Redis, which builds nothing. It starts with every other
+job, sets up (Node, the Pagefind CLI, MinIO), waits for the `prebuilt-tests`
+artifact and unpacks it, then:
 
 1. Runs its share of the integration test targets
    (`PREBUILT=<manifest> ./scripts/ci-test-shard.sh`) twice, against the same
@@ -55,14 +55,14 @@ of each shard and the suite against their budgets.
 **Cluster** builds the release image and runs `cluster_test` against two
 kernels behind a proxy, under nextest.
 
-**Coverage**, four shards, on every pull request as on every push to `main`.
+**Coverage**, six shards like the Test job, on every pull request as on every push to `main`.
 The number it reports gates nothing, but the job runs every test again under
 instrumentation and can fail like any other. It ran only after a merge until
 B371, and so failed on every push to `main` for two days while every pull
 request showed green. Shard 1 runs the library unit tests and shard 2 the
 binary targets' (no doc tests), and every shard its share of the integration
-targets over four shards, through `scripts/ci-test-shard.sh`, once,
-building its own binaries: `SHARD=1 TOTAL_SHARDS=4
+targets over six shards, through `scripts/ci-test-shard.sh`, once,
+building its own binaries: `SHARD=1 TOTAL_SHARDS=6
 ./scripts/ci-coverage-shard.sh` is the whole step. It builds under the
 environment `cargo llvm-cov show-env` sets, so plain `cargo test` and
 `cargo nextest run` build instrumented binaries, and the shard's kernel
@@ -544,7 +544,7 @@ alone. The proof that it catches each cause is
 | One test | 30 s, else on the allowlist with its time and reason | `scripts/ci-slow-tests.sh`, `.config/slow-tests.txt` |
 | An allowlisted test | twice its recorded time | the same |
 | One target's test time, twice its faster pass, calibrated | 150 s, else an `@target` line with its time and reason | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` (see "Keeping tests short") |
-| A shard's integration passes, its targets calibrated | 1100 s, and 1500 s of wall time, as measured (`shard_wall`) | the same |
+| A shard's integration passes, its targets calibrated | 1100 s, set on four shards and kept on six since B619a (the busiest measured 740 s replayed, a third under it), and 1500 s of wall time, as measured (`shard_wall`) | the same |
 | The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | the same |
 | A Test shard | 70 minutes: 40 to wait for Build tests (its own step cancel: Build tests' 25 and 15 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
@@ -626,7 +626,18 @@ queued beside these), and kept four, the lowest pull request wall clock:
 
 More shards shorten the Test job, but not the pull request: from four shards
 up the Test shards end within a minute or two of Coverage's slowest shard and
-Cluster, and each extra shard is one more job in the runner queue. To
+Cluster, and each extra shard is one more job in the runner queue.
+
+B619a (2026-12-18) went to six. The suite had grown about a quarter since
+B219 and the busiest of four shards measured 1033 to 1111 s normalized
+against the 1100 s `shard` budget on nine green `main` runs, so pull
+requests went red on the budget with every test green; the Test shards had
+also become the end of the run (27 to 31 minutes on pull requests, Coverage
+ending three to eight minutes before them). Replayed on those runs with the
+refreshed weights, five shards measure 830 to 875 s (20.5% under the budget
+at best) and six 687 to 740 s (a third under it); the Coverage job moved
+with the Test job, so it does not become the end of the run instead. The
+measurement is in `.config/ci-budgets.txt`, above `shard`. To
 measure a count again, change the Test job's matrix on a branch, push, and
 compare the runs' wall clocks and each shard's *Shard time budget* line.
 A new count changes each shard's share of the targets, so set the `shard`
@@ -912,7 +923,7 @@ export DATABASE_URL=postgres://trovato:trovato@localhost:5432/trovato_test
 export REDIS_URL=redis://127.0.0.1:6379
 
 # one shard, as CI runs it, with its timings
-time SHARD=1 TOTAL_SHARDS=4 TIMINGS_FILE=/tmp/shard1.txt ./scripts/ci-test-shard.sh
+time SHARD=1 TOTAL_SHARDS=6 TIMINGS_FILE=/tmp/shard1.txt ./scripts/ci-test-shard.sh
 ./scripts/ci-slow-tests.sh /tmp/shard1.txt
 
 # the unit tests, with the JUnit report the guard reads

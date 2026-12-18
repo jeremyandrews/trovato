@@ -643,6 +643,20 @@ awk '/^  test-budgets:/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$ROOT/.g
 if grep -qE "^    if: .*needs\.test\.result" "$WORK/budgets-job"; then fail "budgets job: runs whatever the shards' result"; else pass "budgets job: runs whatever the shards' result"; fi
 if [ "$(grep -cE "^        if: .*needs\.test\.result == 'success'" "$WORK/budgets-job")" -eq 2 ]; then pass "budgets job: drift and suite wait for green shards"; else fail "budgets job: drift and suite wait for green shards"; fi
 
+# The Test and Coverage jobs share one partition (B619a): the same shard
+# list, and each reads its count from its own matrix, so changing one list
+# without the other would run the Coverage partition over a different count.
+shard_list() { awk -v job="$1" '$0 == "  " job ":" { on = 1; next } on && /^  [a-z]/ { exit }
+  on && /^        shard: \[/ { print; exit }' "$ROOT/.github/workflows/ci.yml"; }
+test_shards=$(shard_list test)
+cov_shards=$(shard_list coverage)
+if [ -n "$test_shards" ] && [ "$test_shards" = "$cov_shards" ]; then pass "shards: Test and Coverage run the same shard list"
+else fail "shards: Test and Coverage run the same shard list (Test '$test_shards', Coverage '$cov_shards')"; fi
+awk '/^  coverage:/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$ROOT/.github/workflows/ci.yml" > "$WORK/coverage-job"
+if [ "$(grep -c 'TOTAL_SHARDS: \${{ strategy.job-total }}' "$WORK/test-job" "$WORK/coverage-job" | awk -F: '{ s += $2 } END { print s }')" -eq 2 ]; then
+  pass "shards: both jobs take TOTAL_SHARDS from their matrix"
+else fail "shards: both jobs take TOTAL_SHARDS from their matrix"; fi
+
 
 # ── ci-check-plugin-build-parity.sh ──────────────────────────────────────────
 
