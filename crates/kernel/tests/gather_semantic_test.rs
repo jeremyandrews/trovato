@@ -68,6 +68,49 @@ fn result_ids(items: &[serde_json::Value]) -> Vec<String> {
         .collect()
 }
 
+/// A live conference item of this test's own, with its embeddings removed
+/// and the item deleted when the test ends. A test that took "the first
+/// conference items by title" could get another test's, which that test (or
+/// its copy in another process) deletes while this one reads it.
+async fn own_conference(app: &common::TestApp, title: &str) -> Uuid {
+    let user = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
+    let id = app
+        .state
+        .items()
+        .create(
+            CreateItem {
+                item_type: "conference".to_string(),
+                title: title.to_string(),
+                author_id: Uuid::nil(),
+                status: Some(1),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02" })),
+                stage_id: Some(LIVE_STAGE_ID),
+                language: Some("en".to_string()),
+                log: None,
+            },
+            &user,
+        )
+        .await
+        .expect("create conference item")
+        .id;
+    let db = app.db.clone();
+    common::defer_cleanup(move || async move {
+        sqlx::query("DELETE FROM item_embeddings WHERE item_id = $1")
+            .bind(id)
+            .execute(&db)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await
+            .ok();
+    });
+    id
+}
+
 /// Read path — degradation: a `semantic_similarity` filter with no embedding
 /// provider configured must yield an empty result set (no-match), NOT widen to
 /// all items and NOT error. Proves the operator path runs end to end through
@@ -133,16 +176,13 @@ fn semantic_filter_without_provider_returns_empty_not_all() {
 fn id_in_rewrite_selects_only_listed_items() {
     run_test(async {
         let app = shared_app().await;
-        app.ensure_conference_items().await;
+        app.ensure_conference_type().await;
 
-        let ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM item WHERE type = 'conference' AND stage_id = $1 ORDER BY title LIMIT 2",
-        )
-        .bind(LIVE_STAGE_ID)
-        .fetch_all(&app.db)
-        .await
-        .expect("failed to load conference ids");
-        assert_eq!(ids.len(), 2, "need at least two seeded conferences");
+        // Two conference items of its own, beside whatever others exist.
+        let ids = vec![
+            own_conference(app, "Id In Rewrite A").await,
+            own_conference(app, "Id In Rewrite B").await,
+        ];
 
         let definition = QueryDefinition {
             base_table: "item".to_string(),
@@ -282,45 +322,8 @@ fn embedding_search_feeds_gather_when_pgvector_available() {
         app.ensure_conference_type().await;
 
         // A conference item of its own: the first one by title may be another
-        // test's (`semantic_relevance_order_default_and_sort_override` makes
-        // "Alpha Relevance Conf"), which that test deletes when it ends.
-        let user = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
-        let target = app
-            .state
-            .items()
-            .create(
-                CreateItem {
-                    item_type: "conference".to_string(),
-                    title: "PF-4 Embedding Target".to_string(),
-                    author_id: Uuid::nil(),
-                    status: Some(1),
-                    promote: Some(0),
-                    sticky: Some(0),
-                    fields: Some(serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02" })),
-                    stage_id: Some(LIVE_STAGE_ID),
-                    language: Some("en".to_string()),
-                    log: None,
-                },
-                &user,
-            )
-            .await
-            .expect("create conference item")
-            .id;
-        {
-            let db = app.db.clone();
-            common::defer_cleanup(move || async move {
-                sqlx::query("DELETE FROM item_embeddings WHERE item_id = $1")
-                    .bind(target)
-                    .execute(&db)
-                    .await
-                    .ok();
-                sqlx::query("DELETE FROM item WHERE id = $1")
-                    .bind(target)
-                    .execute(&db)
-                    .await
-                    .ok();
-            });
-        }
+        // test's, which that test deletes when it ends.
+        let target = own_conference(app, "PF-4 Embedding Target").await;
 
         // A model of its own: the other copy of this test stores under the same
         // vector, and each removes only its own embedding.
@@ -402,8 +405,6 @@ fn semantic_relevance_order_default_and_sort_override() {
         }
         app.ensure_conference_type().await;
 
-        let user = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
-
         // Three items whose alphabetical title order (Alpha, Mike, Zeta)
         // deliberately differs from their relevance order so the two
         // assertions below can't both pass by coincidence.
@@ -414,40 +415,7 @@ fn semantic_relevance_order_default_and_sort_override() {
         ];
         let mut item_ids = Vec::new();
         for title in titles {
-            let created = app
-                .state
-                .items()
-                .create(
-                    CreateItem {
-                        item_type: "conference".to_string(),
-                        title: title.to_string(),
-                        author_id: Uuid::nil(),
-                        status: Some(1),
-                        promote: Some(0),
-                        sticky: Some(0),
-                        fields: Some(serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02" })),
-                        stage_id: Some(LIVE_STAGE_ID),
-                        language: Some("en".to_string()),
-                        log: None,
-                    },
-                    &user,
-                )
-                .await
-                .expect("create conference item");
-            let (db, id) = (app.db.clone(), created.id);
-            common::defer_cleanup(move || async move {
-                sqlx::query("DELETE FROM item_embeddings WHERE item_id = $1")
-                    .bind(id)
-                    .execute(&db)
-                    .await
-                    .ok();
-                sqlx::query("DELETE FROM item WHERE id = $1")
-                    .bind(id)
-                    .execute(&db)
-                    .await
-                    .ok();
-            });
-            item_ids.push(created.id);
+            item_ids.push(own_conference(app, title).await);
         }
         let (zeta, mike, alpha) = (item_ids[0], item_ids[1], item_ids[2]);
 
