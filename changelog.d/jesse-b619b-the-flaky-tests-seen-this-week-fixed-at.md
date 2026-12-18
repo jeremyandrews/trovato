@@ -29,6 +29,8 @@ the schema is ready; and `not_found_log::clear_resolved_among` applies the
   the entries the other was about to count; they clear only their own paths
   and count exactly one. Concurrent settings saves could read back another
   process’s restored defaults. A database lock now covers the save through cleanup.
+  Other paths could crowd the report fixtures off page one. Both now rank
+  above existing entries while keeping their original hit-count difference.
 - `zz_operator_cli_test`: its HTTP client relied on another test having
   installed the TLS provider; it installs it itself.
 - `integration_test`: the pathauto tests restored `pathauto_patterns` and

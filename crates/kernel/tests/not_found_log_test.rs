@@ -274,6 +274,22 @@ fn the_report_lists_entries_and_is_gated() {
         .await
         .unwrap();
 
+        // Other tests can fill the first page with more frequent paths.
+        // Verify both counts before moving them above the existing rows,
+        // preserving their difference and leaving every other path alone.
+        assert_eq!(row(app, &path, "en").await.unwrap().0, 1);
+        assert_eq!(row(app, &popular_path, "en").await.unwrap().0, 5);
+        let ranked = sqlx::query(
+            "UPDATE not_found_log SET hits = hits + (SELECT MAX(hits) FROM not_found_log) \
+             WHERE language = 'en' AND path IN ($1, $2)",
+        )
+        .bind(&path)
+        .bind(&popular_path)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(ranked.rows_affected(), 2);
+
         let (_, cookies) = user_holding(app, "b306reportviewer", &["access site reports"]).await;
         let response = app
             .request_with_cookies(
