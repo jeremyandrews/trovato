@@ -1849,11 +1849,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v5
-        id: initial_checkout
-        continue-on-error: true
-      - name: Retry checkout after transient GitHub connection failures
-        if: steps.initial_checkout.outcome == 'failure'
-        uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -1975,11 +1970,6 @@ jobs:
       TROVATO_CLUSTER_DATABASE_URL: postgres://trovato:trovato@localhost:25432/trovato
     steps:
       - uses: actions/checkout@v5
-        id: initial_checkout
-        continue-on-error: true
-      - name: Retry checkout after transient GitHub connection failures
-        if: steps.initial_checkout.outcome == 'failure'
-        uses: actions/checkout@v5
       # Same reclaim as the Test job: a release image build and a debug test
       # build do not both fit in the runner's default free space.
       - name: Free up runner disk space
