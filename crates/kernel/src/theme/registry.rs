@@ -73,6 +73,9 @@ pub struct ThemeInfo {
     pub font_budget_reason: String,
     /// What its settings are checked against, its base's combined in.
     pub schema: super::settings::ThemeSchema,
+    /// The regions tiles can be placed in: its base's, then its own
+    /// (`[[regions]]`); the standard set for the stock theme.
+    pub regions: Vec<super::regions::Region>,
     /// The theme directories its templates and static files are looked up
     /// in, the furthest base first and this theme last; empty for stock.
     #[serde(skip)]
@@ -102,6 +105,7 @@ impl ThemeInfo {
             extra_only: false,
             font_budget_reason: String::new(),
             schema: super::settings::ThemeSchema::default(),
+            regions: super::regions::standard(),
             chain: Vec::new(),
         }
     }
@@ -193,6 +197,9 @@ struct Manifest {
     defaults: super::settings::SettingsInput,
     #[serde(default)]
     palettes: Vec<super::palette::ManifestPalette>,
+    /// `[[regions]]`: regions this theme adds to its base's.
+    #[serde(default)]
+    regions: Vec<super::regions::ManifestRegion>,
     /// `[breakpoints]`, `[gap_scale]` and `color_tokens` (B478b).
     #[serde(flatten)]
     tokens: super::tokens::ManifestTokens,
@@ -309,6 +316,7 @@ pub fn discover_with_refusals(
                 extra_only: manifest.extra_only,
                 font_budget_reason: manifest.font_budget_reason.clone(),
                 schema: super::settings::ThemeSchema::default(),
+                regions: super::regions::standard(),
                 chain: Vec::new(),
             };
             found.retain(|(t, _)| t.machine_name != machine_name);
@@ -385,8 +393,13 @@ fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(The
         let result = (|| {
             check_chain(index, found, by_name)?;
             let base = info.base.as_str();
-            let (base_schema, base_chain, base_is_stock) = if base == STOCK {
-                (super::settings::ThemeSchema::default(), Vec::new(), true)
+            let (base_schema, base_chain, base_is_stock, base_regions) = if base == STOCK {
+                (
+                    super::settings::ThemeSchema::default(),
+                    Vec::new(),
+                    true,
+                    super::regions::standard(),
+                )
             } else {
                 if !is_machine_name(base) {
                     return Err(format!("its base {base:?} is not a theme machine name"));
@@ -396,13 +409,20 @@ fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(The
                 };
                 let parent = resolve(base_index, found, by_name, done)
                     .map_err(|_| format!("its base {base} is refused"))?;
-                (parent.schema.clone(), parent.chain_dirs(), false)
+                (
+                    parent.schema.clone(),
+                    parent.chain_dirs(),
+                    false,
+                    parent.regions.clone(),
+                )
             };
             let schema = manifest.settings()?.apply(&base_schema, base_is_stock)?;
+            let regions = super::regions::combine(&base_regions, &manifest.regions)?;
             let mut chain = base_chain;
             chain.extend(info.dir.clone());
             Ok(ThemeInfo {
                 schema,
+                regions,
                 chain,
                 ..info.clone()
             })

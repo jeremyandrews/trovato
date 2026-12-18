@@ -563,6 +563,7 @@ async fn post_site_form_with(
     front_page: &str,
     llms_txt: Option<&str>,
 ) -> (StatusCode, String) {
+    common::USER_REGISTRATION.hold().await;
     let mut registration = Vec::new();
     for key in ["user_registration", "allow_user_registration"] {
         registration.push((key, SiteConfig::get(&app.db, key).await.unwrap()));
@@ -698,6 +699,8 @@ fn the_admin_form_saves_only_a_path_that_resolves() {
 #[test]
 fn the_admin_form_saves_keeps_and_clears_the_llms_txt_text() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("llms_txt");
+        TURN.hold().await;
         let app = shared_app().await;
         FRONT_PAGE.hold().await;
         clear_front_page(app).await;

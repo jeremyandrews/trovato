@@ -32,7 +32,7 @@ use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 fn unique_username(prefix: &str) -> String {
     format!(
         "{prefix}_{}",
-        &uuid::Uuid::now_v7().simple().to_string()[..12]
+        &uuid::Uuid::now_v7().simple().to_string()[20..]
     )
 }
 
@@ -141,6 +141,9 @@ async fn register_passkey(
 #[test]
 fn registers_a_passkey_end_to_end() {
     common::run_test(async {
+        static TURN: common::SiteLock =
+            common::SiteLock::new("webauthn_registration_test:registers_a_passkey_end_to_end");
+        TURN.hold().await;
         let app = common::shared_app().await;
         let username = unique_username("wa_reg_ok");
         let cookies = app
@@ -229,6 +232,10 @@ fn registers_a_passkey_end_to_end() {
 #[test]
 fn register_start_requires_an_authenticated_session() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_registration_test:register_start_requires_an_authenticated_session",
+        );
+        TURN.hold().await;
         let app = common::shared_app().await;
         let response = app
             .request(
@@ -250,6 +257,9 @@ fn register_start_requires_an_authenticated_session() {
 #[test]
 fn register_start_requires_csrf() {
     common::run_test(async {
+        static TURN: common::SiteLock =
+            common::SiteLock::new("webauthn_registration_test:register_start_requires_csrf");
+        TURN.hold().await;
         let app = common::shared_app().await;
         let username = unique_username("wa_reg_csrf");
         let cookies = app
@@ -279,6 +289,10 @@ fn register_start_requires_csrf() {
 #[test]
 fn register_finish_without_a_ceremony_is_rejected_and_audited() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_registration_test:register_finish_without_a_ceremony_is_rejected_and_audited",
+        );
+        TURN.hold().await;
         let app = common::shared_app().await;
         let username = unique_username("wa_reg_noceremony");
         let cookies = app
@@ -350,6 +364,9 @@ fn register_finish_without_a_ceremony_is_rejected_and_audited() {
 #[test]
 fn a_ceremony_is_single_use() {
     common::run_test(async {
+        static TURN: common::SiteLock =
+            common::SiteLock::new("webauthn_registration_test:a_ceremony_is_single_use");
+        TURN.hold().await;
         let app = common::shared_app().await;
         let username = unique_username("wa_reg_replay");
         let cookies = app
@@ -418,6 +435,10 @@ fn a_ceremony_is_single_use() {
 #[test]
 fn a_user_can_register_several_passkeys() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_registration_test:a_user_can_register_several_passkeys",
+        );
+        TURN.hold().await;
         let app = common::shared_app().await;
         let username = unique_username("wa_reg_multi");
         let cookies = app
@@ -465,6 +486,10 @@ fn a_user_can_register_several_passkeys() {
 #[test]
 fn registering_a_passkey_leaves_the_password_untouched() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_registration_test:registering_a_passkey_leaves_the_password_untouched",
+        );
+        TURN.hold().await;
         // D-33: credentials are PARALLEL to the password. Adding a passkey must
         // not remove, weaken, or bypass password login.
         let app = common::shared_app().await;

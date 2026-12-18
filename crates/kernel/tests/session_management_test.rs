@@ -119,6 +119,10 @@ async fn fresh_user(app: &TestApp, username: &str) -> uuid::Uuid {
 #[test]
 fn a_login_appears_in_the_session_index_with_device_metadata() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "session_management_test:a_login_appears_in_the_session_index_with_device_metadata",
+        );
+        TURN.hold().await;
         // AC-1: device/browser label, IP, creation and last-activity times.
         let app = common::shared_app().await;
         let username = "sess_index";
@@ -150,6 +154,9 @@ fn a_login_appears_in_the_session_index_with_device_metadata() {
 #[test]
 fn two_devices_produce_two_entries() {
     common::run_test(async {
+        static TURN: common::SiteLock =
+            common::SiteLock::new("session_management_test:two_devices_produce_two_entries");
+        TURN.hold().await;
         let app = common::shared_app().await;
         let username = "sess_twodev";
         let user_id = fresh_user(app, username).await;
@@ -169,6 +176,9 @@ fn two_devices_produce_two_entries() {
 #[test]
 fn a_revoked_sessions_next_request_fails() {
     common::run_test(async {
+        static TURN: common::SiteLock =
+            common::SiteLock::new("session_management_test:a_revoked_sessions_next_request_fails");
+        TURN.hold().await;
         // Invariant #2. This is the whole point of the feature.
         let app = common::shared_app().await;
         let username = "sess_revoke";
@@ -261,6 +271,10 @@ fn a_revoked_sessions_next_request_fails() {
 #[test]
 fn revoke_others_keeps_the_calling_session() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "session_management_test:revoke_others_keeps_the_calling_session",
+        );
+        TURN.hold().await;
         let app = common::shared_app().await;
         let username = "sess_others";
         let user_id = fresh_user(app, username).await;
@@ -321,6 +335,9 @@ fn revoke_others_keeps_the_calling_session() {
 #[test]
 fn a_session_can_be_renamed() {
     common::run_test(async {
+        static TURN: common::SiteLock =
+            common::SiteLock::new("session_management_test:a_session_can_be_renamed");
+        TURN.hold().await;
         let app = common::shared_app().await;
         let username = "sess_rename";
         let user_id = fresh_user(app, username).await;
@@ -354,6 +371,9 @@ fn a_session_can_be_renamed() {
 #[test]
 fn revoking_requires_csrf() {
     common::run_test(async {
+        static TURN: common::SiteLock =
+            common::SiteLock::new("session_management_test:revoking_requires_csrf");
+        TURN.hold().await;
         let app = common::shared_app().await;
         let username = "sess_csrf";
         let user_id = fresh_user(app, username).await;
@@ -386,6 +406,10 @@ fn revoking_requires_csrf() {
 #[test]
 fn one_user_cannot_revoke_another_users_session() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "session_management_test:one_user_cannot_revoke_another_users_session",
+        );
+        TURN.hold().await;
         let app = common::shared_app().await;
         let victim = "sess_victim";
         let attacker = "sess_attacker";
@@ -432,15 +456,17 @@ fn one_user_cannot_revoke_another_users_session() {
 #[test]
 fn an_admin_can_view_and_revoke_any_users_session() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "session_management_test:an_admin_can_view_and_revoke_any_users_session",
+        );
+        TURN.hold().await;
         // AC-3.
         let app = common::shared_app().await;
         let subject = "sess_admin_subject";
         let subject_id = fresh_user(app, subject).await;
         let subject_cookies = login_with_agent(app, subject, "test-password-123", UA_CHROME).await;
 
-        let admin_cookies = app
-            .create_and_login_admin("sess_admin", "test-password-123", "sess_admin@example.com")
-            .await;
+        let admin_cookies = common::owned_login(app, "sess_admin", true).await.1;
 
         let page = app
             .request_with_cookies(
@@ -509,6 +535,10 @@ fn an_admin_can_view_and_revoke_any_users_session() {
 #[test]
 fn a_non_admin_cannot_reach_the_admin_session_views() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "session_management_test:a_non_admin_cannot_reach_the_admin_session_views",
+        );
+        TURN.hold().await;
         let app = common::shared_app().await;
         let username = "sess_nonadmin";
         let user_id = fresh_user(app, username).await;
@@ -534,11 +564,27 @@ fn a_non_admin_cannot_reach_the_admin_session_views() {
 #[test]
 fn the_session_index_survives_a_cycle_id() {
     common::run_test(async {
+        static TURN: common::SiteLock =
+            common::SiteLock::new("session_management_test:the_session_index_survives_a_cycle_id");
+        TURN.hold().await;
         // AC-1's migration clause. A password change cycles the session id; the
         // device must stay ONE row, updated in place, not become a phantom pair.
         let app = common::shared_app().await;
-        let username = "sess_cycle";
+        // A name of its own: the password change is counted against the
+        // account's `password` bucket, and a fixed account keeps its id, and
+        // so its bucket, from one run to the next.
+        let owned = common::username("sess_cycle");
+        let username = owned.as_str();
         let user_id = fresh_user(app, username).await;
+        {
+            let (db, name) = (app.db.clone(), owned.clone());
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+                    .bind(&name)
+                    .execute(&db)
+                    .await;
+            });
+        }
         let cookies = login_with_agent(app, username, "test-password-123", UA_CHROME).await;
 
         let before = app.state.session_registry().list(user_id).await.unwrap();
@@ -623,6 +669,9 @@ fn the_session_index_survives_a_cycle_id() {
 #[test]
 fn last_seen_writes_are_throttled() {
     common::run_test(async {
+        static TURN: common::SiteLock =
+            common::SiteLock::new("session_management_test:last_seen_writes_are_throttled");
+        TURN.hold().await;
         // AC-4: a burst of requests must not become a burst of Redis writes.
         let app = common::shared_app().await;
         let username = "sess_throttle";
@@ -729,6 +778,10 @@ async fn admin_edit(
 #[test]
 fn a_password_change_ends_other_sessions_and_keeps_the_callers() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "session_management_test:a_password_change_ends_other_sessions_and_keeps_the_callers",
+        );
+        TURN.hold().await;
         let app = common::shared_app().await;
         let username = common::username("sess-pwchange");
         let _user_id = fresh_user(app, &username).await;
@@ -780,6 +833,10 @@ fn a_password_change_ends_other_sessions_and_keeps_the_callers() {
 #[test]
 fn a_password_reset_by_token_ends_every_session() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "session_management_test:a_password_reset_by_token_ends_every_session",
+        );
+        TURN.hold().await;
         let app = common::shared_app().await;
         let username = common::username("sess-pwreset");
         let user_id = fresh_user(app, &username).await;
@@ -820,6 +877,9 @@ fn a_password_reset_by_token_ends_every_session() {
 #[test]
 fn a_recovery_reset_ends_prior_sessions() {
     common::run_test(async {
+        static TURN: common::SiteLock =
+            common::SiteLock::new("session_management_test:a_recovery_reset_ends_prior_sessions");
+        TURN.hold().await;
         let app = common::shared_app().await;
         let username = common::username("sess-recover");
         let user_id = fresh_user(app, &username).await;
@@ -898,6 +958,10 @@ fn a_recovery_reset_ends_prior_sessions() {
 #[test]
 fn blocking_a_user_ends_their_sessions_and_deletes_their_tokens() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "session_management_test:blocking_a_user_ends_their_sessions_and_deletes_their_tokens",
+        );
+        TURN.hold().await;
         let app = common::shared_app().await;
         let admin = admin_cookies(app, "sess-blocker").await;
         let username = common::username("sess-blocked");
@@ -977,6 +1041,10 @@ fn blocking_a_user_ends_their_sessions_and_deletes_their_tokens() {
 #[test]
 fn an_admin_setting_a_users_password_ends_their_sessions() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "session_management_test:an_admin_setting_a_users_password_ends_their_sessions",
+        );
+        TURN.hold().await;
         let app = common::shared_app().await;
         let admin = admin_cookies(app, "sess-pwadmin").await;
         let username = common::username("sess-pwtarget");

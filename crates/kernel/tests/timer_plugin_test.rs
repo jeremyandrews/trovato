@@ -34,10 +34,16 @@ use trovato_kernel::timer::{self, TimerRequest, TimerService, TimerSettings};
 const FIXTURE: &str = "test_timer";
 
 static SERIAL: Mutex<()> = Mutex::new(());
+static FIXTURE_TIMERS: common::SiteLock = common::SiteLock::new("plugin:test_timer");
 
 fn serial<F: std::future::Future<Output = ()> + Send>(body: F) {
     let _guard = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    common::run_test(body);
+    // The fixture's timers belong to one owner, so a scheduler in the other
+    // process claims this process's timers too: take turns across processes.
+    common::run_test(async {
+        FIXTURE_TIMERS.hold().await;
+        body.await;
+    });
 }
 
 fn plugins_dir() -> PathBuf {

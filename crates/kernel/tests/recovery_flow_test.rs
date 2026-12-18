@@ -40,6 +40,11 @@ async fn user_id_of(app: &TestApp, username: &str) -> uuid::Uuid {
         .unwrap()
 }
 
+/// The recovery settings (`/admin/recovery`) and the recovery rate limits are
+/// network-wide, and a test here switches the built-in paths off or fills a
+/// bucket: each test takes this alone, in either copy of the target.
+static RECOVERY: common::SiteLock = common::SiteLock::new("account_recovery");
+
 /// A distinct fake IP per test so the recovery rate limit (5 per 15 minutes) is
 /// not shared between them.
 fn ip_for(tag: &str) -> String {
@@ -93,6 +98,7 @@ async fn start_recovery(
 #[test]
 fn the_full_recovery_flow_grants_only_a_scoped_reset_then_a_session() {
     common::run_test(async {
+        RECOVERY.hold().await;
         // AC-1 + D-38, the happy path and the shape of what it grants.
         let app = common::shared_app().await;
         common::hold_until_cleanup(RECOVERY_CONFIG.read().await);
@@ -261,6 +267,7 @@ fn the_full_recovery_flow_grants_only_a_scoped_reset_then_a_session() {
 #[test]
 fn a_wrong_code_is_rejected_and_burns_the_flow() {
     common::run_test(async {
+        RECOVERY.hold().await;
         let app = common::shared_app().await;
         common::hold_until_cleanup(RECOVERY_CONFIG.read().await);
         let username = "rec_wrong";
@@ -318,6 +325,7 @@ fn a_wrong_code_is_rejected_and_burns_the_flow() {
 #[test]
 fn a_redeemed_code_cannot_be_reused() {
     common::run_test(async {
+        RECOVERY.hold().await;
         let app = common::shared_app().await;
         common::hold_until_cleanup(RECOVERY_CONFIG.read().await);
         let username = "rec_reuse";
@@ -361,6 +369,7 @@ fn a_redeemed_code_cannot_be_reused() {
 #[test]
 fn recovery_start_is_generic_for_an_unknown_account() {
     common::run_test(async {
+        RECOVERY.hold().await;
         // AC-4: no account-existence oracle.
         let app = common::shared_app().await;
         common::hold_until_cleanup(RECOVERY_CONFIG.read().await);
@@ -399,6 +408,7 @@ fn recovery_start_is_generic_for_an_unknown_account() {
 #[test]
 fn recovery_initiation_is_rate_limited() {
     common::run_test(async {
+        RECOVERY.hold().await;
         // AC-4. The limiter is what stops a short code being brute-forced inside
         // the flow TTL, and what stops a victim's inbox being flooded.
         let app = common::shared_app().await;
@@ -434,6 +444,7 @@ fn recovery_initiation_is_rate_limited() {
 #[test]
 fn a_method_the_flow_did_not_choose_cannot_be_verified() {
     common::run_test(async {
+        RECOVERY.hold().await;
         // The step a hostile plugin would most want to skip. `verify` is bound
         // to the method that was actually initiated, on kernel state alone.
         let app = common::shared_app().await;
@@ -475,6 +486,7 @@ fn a_method_the_flow_did_not_choose_cannot_be_verified() {
 #[test]
 fn a_method_cannot_be_chosen_twice() {
     common::run_test(async {
+        RECOVERY.hold().await;
         // Re-choosing would let a caller mint challenges (and emails) without
         // limit inside one flow.
         let app = common::shared_app().await;
@@ -501,6 +513,7 @@ fn a_method_cannot_be_chosen_twice() {
 #[test]
 fn saved_codes_satisfy_the_one_path_invariant() {
     common::run_test(async {
+        RECOVERY.hold().await;
         // AC-3, and the closing of the loop Story 4.3 left open: with a real
         // recovery path configured, `active_recovery_path_count` is non-zero and
         // the passwordless gate opens.
@@ -561,6 +574,7 @@ fn saved_codes_satisfy_the_one_path_invariant() {
 #[test]
 fn an_admin_can_switch_a_built_in_path_off() {
     common::run_test(async {
+        RECOVERY.hold().await;
         // AC-5. A high-assurance deployment must be able to require something
         // stronger than the built-ins.
         let app = common::shared_app().await;
@@ -568,9 +582,7 @@ fn an_admin_can_switch_a_built_in_path_off() {
         let username = "rec_adminoff";
         let (user_id, _codes) = user_with_recovery_codes(app, username).await;
 
-        let admin_cookies = app
-            .create_and_login_admin("rec_admin", "test-password-123", "rec_admin@example.com")
-            .await;
+        let admin_cookies = common::owned_login(app, "rec_admin", true).await.1;
 
         // The page renders, and it says out loud that recovery is the weak link.
         let page = app
@@ -655,6 +667,7 @@ fn an_admin_can_switch_a_built_in_path_off() {
 #[test]
 fn the_recovery_settings_form_saves_both_switches() {
     common::run_test(async {
+        RECOVERY.hold().await;
         let app = common::shared_app().await;
         common::hold_until_cleanup(RECOVERY_CONFIG.write().await);
         let name = common::username("rec_form");
@@ -726,15 +739,10 @@ fn the_recovery_settings_form_saves_both_switches() {
 #[test]
 fn a_non_admin_cannot_change_the_recovery_configuration() {
     common::run_test(async {
+        RECOVERY.hold().await;
         let app = common::shared_app().await;
         common::hold_until_cleanup(RECOVERY_CONFIG.read().await);
-        let cookies = app
-            .create_and_login_user(
-                "rec_nonadmin",
-                "test-password-123",
-                "rec_nonadmin@example.com",
-            )
-            .await;
+        let cookies = common::owned_login(app, "rec_nonadmin", false).await.1;
 
         let page = app
             .request_with_cookies(
@@ -749,6 +757,7 @@ fn a_non_admin_cannot_change_the_recovery_configuration() {
 #[test]
 fn recovery_codes_are_only_ever_stored_hashed() {
     common::run_test(async {
+        RECOVERY.hold().await;
         let app = common::shared_app().await;
         common::hold_until_cleanup(RECOVERY_CONFIG.read().await);
         let username = "rec_hashed";
@@ -777,6 +786,7 @@ fn recovery_codes_are_only_ever_stored_hashed() {
 #[test]
 fn generating_codes_replaces_the_previous_batch() {
     common::run_test(async {
+        RECOVERY.hold().await;
         // A user must never be left unsure which of two printouts is live.
         let app = common::shared_app().await;
         common::hold_until_cleanup(RECOVERY_CONFIG.read().await);
@@ -810,6 +820,7 @@ fn generating_codes_replaces_the_previous_batch() {
 #[test]
 fn a_recovery_step_without_the_pages_token_is_refused() {
     common::run_test(async {
+        RECOVERY.hold().await;
         let app = common::shared_app().await;
         common::hold_until_cleanup(RECOVERY_CONFIG.read().await);
         let ip = ip_for("rec_no_token");
@@ -876,6 +887,7 @@ fn a_recovery_step_without_the_pages_token_is_refused() {
 #[test]
 fn a_recovery_whose_completed_event_fails_keeps_the_old_password() {
     common::run_test(async {
+        RECOVERY.hold().await;
         let app = common::shared_app().await;
         common::hold_until_cleanup(RECOVERY_CONFIG.read().await);
         let username = common::username("rec_refused");

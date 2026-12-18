@@ -29,6 +29,9 @@ use uuid::Uuid;
 const PLUGIN: &str = "trovato_groups";
 const AUTH: &str = "authenticated user";
 
+/// One turn at the `trovato_groups` status row, across both copies of this target.
+static PLUGIN_TURN: common::SiteLock = common::SiteLock::new("plugin_trovato_groups");
+
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
 /// The plugin's status row before this file installed it: `None` when there
@@ -125,6 +128,10 @@ struct World {
 }
 
 async fn world(tag: &str, policy: JoinPolicy, visibility: GroupVisibility) -> World {
+    // The plugin's status row is read, changed and put back around the whole
+    // test: one copy at a time, or the second reads the first's change as the
+    // row it has to restore, and leaves the plugin enabled for every later target.
+    PLUGIN_TURN.hold().await;
     let app = app();
     let sfx = Uuid::now_v7().simple().to_string();
     let sfx = &sfx[sfx.len() - 10..];

@@ -72,3 +72,45 @@ fn hold_after_hold_while_takes_a_turn_of_its_own() {
         );
     });
 }
+
+#[test]
+fn hold_shared_while_holds_the_key_shared_and_lets_it_go() {
+    run_test(async {
+        let lock = own_lock();
+        let ran = lock
+            .hold_shared_while(async {
+                assert!(
+                    !free_elsewhere(lock.name()).await,
+                    "a reader holds the advisory key while its body runs"
+                );
+                // A nested read, and a nested hold of the same turn's mode.
+                lock.hold_shared_while(async { "inner" }).await
+            })
+            .await;
+        assert_eq!(ran, "inner");
+        assert!(
+            free_elsewhere(lock.name()).await,
+            "the advisory key is free once the body returns"
+        );
+        // Taking it for writing afterwards works: the shared record is gone.
+        lock.hold_while(async {}).await;
+    });
+}
+
+#[test]
+fn an_exclusive_request_inside_hold_shared_while_is_rejected_not_deadlocked() {
+    run_test(async {
+        let lock = own_lock();
+        let nested = tokio::spawn(async move {
+            lock.hold_shared_while(async {
+                lock.hold_while(async {}).await;
+            })
+            .await;
+        });
+        let err = nested.await.expect_err("the upgrade panics");
+        assert!(err.is_panic());
+        // The record went with the unwind: the lock can be taken alone now.
+        lock.hold_while(async {}).await;
+        assert!(free_elsewhere(lock.name()).await);
+    });
+}

@@ -156,6 +156,24 @@ impl Tile {
         Ok(tiles)
     }
 
+    /// List every active tile of a stage in one statement, ordered by weight
+    /// then label: the page groups them by region (`TileService::render_regions`).
+    pub async fn list_active(pool: &PgPool, stage_id: Uuid) -> Result<Vec<Self>> {
+        let tiles = sqlx::query_as::<_, Tile>(AssertSqlSafe(scoped(
+            r#"
+            SELECT * FROM tile
+            WHERE stage_id = $1 AND status = 1 /*TENANT*/
+            ORDER BY weight ASC, label ASC
+            "#,
+        )))
+        .bind(stage_id)
+        .fetch_all(pool)
+        .await
+        .context("failed to list active tiles")?;
+
+        Ok(tiles)
+    }
+
     /// Update a tile.
     ///
     /// Uses COALESCE in a single query to apply partial updates atomically,

@@ -1619,6 +1619,22 @@ impl ThemeEngine {
         }
     }
 
+    /// The regions of the theme `tenant`'s public pages render with: what a
+    /// tile may be placed in, and what the page draws. The standard set when
+    /// the theme is not loaded.
+    pub fn front_regions(&self, tenant: uuid::Uuid) -> Vec<super::regions::Region> {
+        let name = self.map().site(tenant).theme.clone();
+        self.regions_of(&name)
+    }
+
+    /// The regions of the theme named `machine_name`; the standard set for
+    /// the stock theme and for a name not loaded.
+    pub fn regions_of(&self, machine_name: &str) -> Vec<super::regions::Region> {
+        self.loaded(machine_name)
+            .map(|info| info.regions.clone())
+            .unwrap_or_else(super::regions::standard)
+    }
+
     /// The settings this request renders with: the site's for its theme,
     /// the admin theme's defaults on `/admin`, and the stock theme's
     /// defaults outside any render scope, never the default tenant's.
@@ -4167,7 +4183,7 @@ mod tests {
         let stock = read("theme.css");
         for rule in [
             ".page-layout { display: flex;",
-            ".page-layout__main { flex: 1;",
+            ".page-layout__main { flex: 1 1 20rem;",
             ".page-layout__sidebar { width: var(--sidebar-width);",
             ".site-nav.site-nav--closed { display: none; }",
             ".field-field_body .field__label, .field-field_content .field__label { display: none; }",

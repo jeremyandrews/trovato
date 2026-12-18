@@ -608,6 +608,8 @@ fn the_registry_serves_the_page_root_fields() {
 #[test]
 fn each_footer_mode_saves_and_renders_its_footer() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("tile:pb_footer_cta");
+        TURN.hold().await;
         let app = app();
         // The tile has one machine name (its template is named for it), so two
         // processes of this test must take turns on it.

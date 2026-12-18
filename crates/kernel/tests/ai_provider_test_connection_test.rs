@@ -24,6 +24,10 @@
 
 mod common;
 
+/// The site-wide AI rows (`ai_providers`, `ai_defaults`, `ai_switch`), under the name
+/// every file that writes them takes.
+static AI_SETTINGS: common::SiteLock = common::SiteLock::new("ai_settings");
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, run_test, shared_app};
@@ -116,6 +120,9 @@ async fn provider_and_form(app: &TestApp, tag: &str) -> (String, String, String,
 #[test]
 fn a_urlencoded_post_the_fixed_script_now_sends_reaches_the_handler() {
     run_test(async {
+        // The AI providers, defaults and switch are site-wide rows: one turn at them,
+        // in this process and the other copy.
+        AI_SETTINGS.hold().await;
         let app = shared_app().await;
         let (id, cookies, token, build_id) = provider_and_form(app, "b300urlencoded").await;
 
@@ -150,6 +157,9 @@ fn a_urlencoded_post_the_fixed_script_now_sends_reaches_the_handler() {
 #[test]
 fn a_multipart_post_the_old_script_sent_still_gets_the_json_failure_shape() {
     run_test(async {
+        // The AI providers, defaults and switch are site-wide rows: one turn at them,
+        // in this process and the other copy.
+        AI_SETTINGS.hold().await;
         let app = shared_app().await;
         let (id, cookies, token, build_id) = provider_and_form(app, "b300multipart").await;
 
@@ -194,6 +204,9 @@ fn a_multipart_post_the_old_script_sent_still_gets_the_json_failure_shape() {
 #[test]
 fn a_second_post_with_the_token_the_first_answer_returned_reaches_the_handler() {
     run_test(async {
+        // The AI providers, defaults and switch are site-wide rows: one turn at them,
+        // in this process and the other copy.
+        AI_SETTINGS.hold().await;
         let app = shared_app().await;
         let (id, cookies, token, build_id) = provider_and_form(app, "b300twice").await;
 

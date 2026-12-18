@@ -47,7 +47,17 @@ fn app() -> &'static TestApp {
     })
 }
 
+/// The reference plugin's `plugin_status` row and its tables, as
+/// `record_gather_projection_test` takes it: a build installs the plugin and
+/// loads it, and a table creation runs, alone; a switch-off holds it shared, in
+/// both copies of this target.
+static PLUGIN_STATUS: common::SiteLock = common::SiteLock::new("plugin:trovato_record_ref");
+
 async fn build_app() -> TestApp {
+    PLUGIN_STATUS.hold_while(build_app_in_turn()).await
+}
+
+async fn build_app_in_turn() -> TestApp {
     trovato_test_utils::env::load_dotenv();
 
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -76,11 +86,15 @@ async fn build_app() -> TestApp {
 
 /// Leave the fixture disabled so it does not load in other test binaries.
 async fn disable_plugin(app: &TestApp) {
-    sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
-        .bind(PLUGIN)
-        .execute(&app.db)
-        .await
-        .ok();
+    PLUGIN_STATUS
+        .hold_shared_while(async {
+            sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
+                .bind(PLUGIN)
+                .execute(&app.db)
+                .await
+                .ok();
+        })
+        .await;
 }
 
 /// Create the fixture's backing tables from its own migration files.
@@ -89,6 +103,10 @@ async fn disable_plugin(app: &TestApp) {
 /// (both are `CREATE TABLE IF NOT EXISTS`) keeps these tests independent of the
 /// migration-tracking state a shared database carries over from earlier runs.
 async fn ensure_tables(app: &TestApp) {
+    PLUGIN_STATUS.hold_while(ensure_tables_in_turn(app)).await;
+}
+
+async fn ensure_tables_in_turn(app: &TestApp) {
     for file in [
         "migrations/001_create_event_record.sql",
         "migrations/002_create_legacy_record.sql",
@@ -165,13 +183,7 @@ fn bigint_keyed_record_opens_by_id() {
         let app = app();
         seed_legacy(app, 4_294_967_301, "Legacy Row One").await;
 
-        let cookies = app
-            .create_and_login_admin(
-                "recviewadmin1",
-                "correct-horse-battery-staple",
-                "rv1@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "recviewadmin", true).await.1;
 
         let response = view(app, &cookies, BIGINT_TYPE, "4294967301").await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -194,13 +206,7 @@ fn uuid_keyed_record_still_opens() {
         let id = Uuid::now_v7();
         seed_event(app, id, "Uuid Keyed Event").await;
 
-        let cookies = app
-            .create_and_login_admin(
-                "recviewadmin2",
-                "correct-horse-battery-staple",
-                "rv2@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "recviewadmin", true).await.1;
 
         let response = view(app, &cookies, UUID_TYPE, &id.to_string()).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -224,13 +230,7 @@ fn uuid_keyed_record_opens_from_an_uppercase_id() {
         let id = Uuid::now_v7();
         seed_event(app, id, "Uppercase Spelling Event").await;
 
-        let cookies = app
-            .create_and_login_admin(
-                "recviewadmin3",
-                "correct-horse-battery-staple",
-                "rv3@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "recviewadmin", true).await.1;
 
         let response = view(app, &cookies, UUID_TYPE, &id.to_string().to_uppercase()).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -252,13 +252,7 @@ fn missing_bigint_id_renders_not_found() {
         let app = app();
         ensure_tables(app).await;
 
-        let cookies = app
-            .create_and_login_admin(
-                "recviewadmin4",
-                "correct-horse-battery-staple",
-                "rv4@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "recviewadmin", true).await.1;
 
         let response = view(app, &cookies, BIGINT_TYPE, "4294967399").await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -276,13 +270,7 @@ fn non_numeric_id_on_a_bigint_key_renders_not_found() {
         let app = app();
         ensure_tables(app).await;
 
-        let cookies = app
-            .create_and_login_admin(
-                "recviewadmin5",
-                "correct-horse-battery-staple",
-                "rv5@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "recviewadmin", true).await.1;
 
         let response = view(app, &cookies, BIGINT_TYPE, "not-a-key").await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -307,13 +295,7 @@ fn view_route_still_requires_an_admin() {
             "an anonymous request is refused as nobody signed in"
         );
 
-        let cookies = app
-            .create_and_login_user(
-                "recviewreader",
-                "correct-horse-battery-staple",
-                "rvr@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "recviewreader", false).await.1;
         let forbidden = view(app, &cookies, BIGINT_TYPE, "4294967302").await;
         assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 
@@ -328,13 +310,7 @@ fn unknown_record_type_renders_not_found() {
     common::run_test(async {
         let app = app();
 
-        let cookies = app
-            .create_and_login_admin(
-                "recviewadmin6",
-                "correct-horse-battery-staple",
-                "rv6@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "recviewadmin", true).await.1;
 
         let response = view(app, &cookies, "no_such_record_type", "12345").await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);

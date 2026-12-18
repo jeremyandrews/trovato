@@ -134,6 +134,9 @@ fn assert_queued(rows: &[common::search_index::QueuedRow], id: Uuid, op: i16, re
 #[test]
 fn item_service_create_edit_unpublish_and_delete_update_the_index() {
     run_test(async {
+        // The index queue and the cron run that drains it are network-wide: a run in
+        // the other copy would take the rows this test asserts on.
+        QUEUE_TURN.hold().await;
         let app = shared_app().await;
         let index = anchored(app).await;
         let first = unique_word("first");
@@ -208,6 +211,9 @@ fn item_service_create_edit_unpublish_and_delete_update_the_index() {
 #[test]
 fn comment_create_edit_and_delete_update_the_index() {
     run_test(async {
+        // The index queue and the cron run that drains it are network-wide: a run in
+        // the other copy would take the rows this test asserts on.
+        QUEUE_TURN.hold().await;
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_comments").await;
         let index = anchored(app).await;
@@ -295,6 +301,9 @@ fn comment_create_edit_and_delete_update_the_index() {
 #[test]
 fn a_search_field_config_change_queues_every_item_of_the_type() {
     run_test(async {
+        // The index queue and the cron run that drains it are network-wide: a run in
+        // the other copy would take the rows this test asserts on.
+        QUEUE_TURN.hold().await;
         use trovato_sdk::types::{FieldDefinition, FieldType};
 
         let app = shared_app().await;
@@ -387,6 +396,9 @@ fn a_search_field_config_change_queues_every_item_of_the_type() {
 #[test]
 fn url_alias_writes_update_the_result_link() {
     run_test(async {
+        // The index queue and the cron run that drains it are network-wide: a run in
+        // the other copy would take the rows this test asserts on.
+        QUEUE_TURN.hold().await;
         let app = shared_app().await;
         let index = anchored(app).await;
         let word = unique_word("aliased");
@@ -444,6 +456,9 @@ fn url_alias_writes_update_the_result_link() {
 #[test]
 fn publishing_a_workspace_queues_its_items_with_the_move() {
     run_test(async {
+        // The index queue and the cron run that drains it are network-wide: a run in
+        // the other copy would take the rows this test asserts on.
+        QUEUE_TURN.hold().await;
         let app = shared_app().await;
         let index = anchored(app).await;
         let word = unique_word("staged");
@@ -497,6 +512,9 @@ async fn queued_row<'e, E: sqlx::PgExecutor<'e>>(db: E, id: Uuid) -> Option<(i16
 #[test]
 fn the_database_queues_a_write_in_the_write_s_own_transaction() {
     run_test(async {
+        // The index queue and the cron run that drains it are network-wide: a run in
+        // the other copy would take the rows this test asserts on.
+        QUEUE_TURN.hold().await;
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_comments").await;
         let id = create_page(app, "Trigger probe", "Body", 1, LIVE_STAGE_ID).await;
@@ -578,6 +596,7 @@ fn the_database_queues_a_write_in_the_write_s_own_transaction() {
 // `trovato_scheduled_publishing` and `test_search_enqueue`.
 // -----------------------------------------------------------------------------
 
+const SEARCH_PLUGIN: &str = "trovato_search";
 const PLUGINS: &[&str] = &["trovato_scheduled_publishing", "test_search_enqueue"];
 
 /// Serializes enabling the fixtures and building the app, as
@@ -651,10 +670,34 @@ async fn plugin_app() -> &'static TestApp {
                     .expect("enable the fixture");
             }
 
+            // The search plugin, when an earlier target left it enabled, makes the app
+            // read its own index queue: the queue rows these tests assert on are gone.
+            let search_status: Option<i16> =
+                sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
+                    .bind(SEARCH_PLUGIN)
+                    .fetch_optional(&pool)
+                    .await
+                    .expect("read the search plugin status");
+            if search_status.is_some() {
+                sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
+                    .bind(SEARCH_PLUGIN)
+                    .execute(&pool)
+                    .await
+                    .expect("turn the search plugin off");
+            }
+
             let dir = plugins_dir();
             let plugins = dir.clone();
             let app = TestApp::with_config(move |config| config.plugins_dirs = vec![plugins]).await;
 
+            if let Some(status) = search_status {
+                sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
+                    .bind(status)
+                    .bind(SEARCH_PLUGIN)
+                    .execute(&pool)
+                    .await
+                    .expect("put the search plugin status back");
+            }
             for (name, status) in saved {
                 match status {
                     Some((status, version, updated_at, called)) => {
@@ -734,6 +777,19 @@ async fn schedule(pool: &PgPool, id: Uuid, field: &str, at: i64) {
     .expect("schedule");
 }
 
+/// [`schedule`] for both dates in one statement.
+async fn schedule_both(pool: &PgPool, id: Uuid, publish_on: i64, unpublish_on: i64) {
+    sqlx::query(
+        "UPDATE item SET fields = fields || jsonb_build_object('field_publish_on', $2::text, \n         'field_unpublish_on', $3::text) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(publish_on.to_string())
+    .bind(unpublish_on.to_string())
+    .execute(pool)
+    .await
+    .expect("schedule both");
+}
+
 /// The scheduling dates an item still carries.
 async fn dates(pool: &PgPool, id: Uuid) -> (Option<String>, Option<String>) {
     sqlx::query_as(
@@ -757,6 +813,9 @@ async fn revisions(pool: &PgPool, id: Uuid) -> i64 {
 #[test]
 fn scheduled_publishing_goes_through_the_item_api_and_reaches_the_index() {
     run_test(async {
+        // The index queue and the cron run that drains it are network-wide: a run in
+        // the other copy would take the rows this test asserts on.
+        QUEUE_TURN.hold().await;
         let app = plugin_app().await;
         let index = anchored(app).await;
         let word = unique_word("scheduled");
@@ -815,14 +874,18 @@ fn scheduled_publishing_goes_through_the_item_api_and_reaches_the_index() {
 #[test]
 fn a_scheduled_date_is_applied_once_so_past_dates_do_not_repeat() {
     run_test(async {
+        // The index queue and the cron run that drains it are network-wide: a run in
+        // the other copy would take the rows this test asserts on.
+        QUEUE_TURN.hold().await;
         let app = plugin_app().await;
         // Both dates past: published, then unpublished, then left alone. Were
         // a date kept, every run would publish and unpublish the item again,
         // and items like it would fill every batch ahead of the rest.
         let id = create_page(app, "Both dates past", "Body", 0, LIVE_STAGE_ID).await;
         let past = chrono::Utc::now().timestamp() - 60;
-        schedule(&app.db, id, "field_publish_on", past).await;
-        schedule(&app.db, id, "field_unpublish_on", past).await;
+        // One statement: a cron run in the other copy can apply the first date the
+        // moment it is set, and a second write would then race its save.
+        schedule_both(&app.db, id, past, past).await;
         cron_until(app, "applied both dates", || async {
             dates(&app.db, id).await == (None, None)
         })
@@ -874,28 +937,43 @@ async fn enqueue_answer(pool: &PgPool, nonce: &str) -> Option<Value> {
     (answer.get("nonce").and_then(Value::as_str) == Some(nonce)).then_some(answer)
 }
 
+/// The fixture's `step` and `result` variables are network-wide, and a cron run
+/// in either copy may take the step: one step at a time, across both.
+/// One turn at the search index queue, across both copies of this target.
+static QUEUE_TURN: common::SiteLock = common::SiteLock::new("search_index_queue");
+
+static PLUGIN_STEP: common::SiteLock = common::SiteLock::new("search_enqueue_step");
+
 /// Have the fixture retitle `id` with raw SQL, queueing it or not, and return
 /// its answer.
 async fn plugin_retitle(app: &TestApp, id: Uuid, title: &str, enqueue: bool) -> Value {
-    let nonce = Uuid::now_v7().simple().to_string();
-    let step = json!({ "nonce": nonce, "id": id.to_string(), "title": title, "enqueue": enqueue });
-    SiteConfig::set(
-        &app.db,
-        "plugin.test_search_enqueue.step",
-        json!(step.to_string()),
-    )
-    .await
-    .expect("set the step");
-    cron_until(app, "ran the plugin step", || async {
-        enqueue_answer(&app.db, &nonce).await.is_some()
-    })
-    .await;
-    enqueue_answer(&app.db, &nonce).await.unwrap()
+    PLUGIN_STEP
+        .hold_while(async {
+            let nonce = Uuid::now_v7().simple().to_string();
+            let step =
+                json!({ "nonce": nonce, "id": id.to_string(), "title": title, "enqueue": enqueue });
+            SiteConfig::set(
+                &app.db,
+                "plugin.test_search_enqueue.step",
+                json!(step.to_string()),
+            )
+            .await
+            .expect("set the step");
+            cron_until(app, "ran the plugin step", || async {
+                enqueue_answer(&app.db, &nonce).await.is_some()
+            })
+            .await;
+            enqueue_answer(&app.db, &nonce).await.unwrap()
+        })
+        .await
 }
 
 #[test]
 fn a_plugin_raw_write_is_queued_by_the_database_and_search_index_enqueue_names_it() {
     run_test(async {
+        // The index queue and the cron run that drains it are network-wide: a run in
+        // the other copy would take the rows this test asserts on.
+        QUEUE_TURN.hold().await;
         let app = plugin_app().await;
         let index = anchored(app).await;
         let before = unique_word("before");
@@ -964,6 +1042,9 @@ async fn retitle(app: &TestApp, id: Uuid, title: &str) {
 #[test]
 fn a_cached_term_set_that_does_not_decode_is_rebuilt_not_fatal() {
     run_test(async {
+        // The index queue and the cron run that drains it are network-wide: a run in
+        // the other copy would take the rows this test asserts on.
+        QUEUE_TURN.hold().await;
         let app = shared_app().await;
         let index = anchored(app).await;
         let first = unique_word("cachedfirst");
@@ -1037,6 +1118,9 @@ impl DocumentSource for FailingSource {
 #[test]
 fn a_requested_rebuild_that_fails_stays_requested() {
     run_test(async {
+        // The index queue and the cron run that drains it are network-wide: a run in
+        // the other copy would take the rows this test asserts on.
+        QUEUE_TURN.hold().await;
         let app = shared_app().await;
         let index = anchored(app).await;
         // The plugin's status row, in the index's own schema.

@@ -187,6 +187,8 @@ fn a_recorded_query_is_stored_normalized() {
 #[test]
 fn rows_older_than_the_retention_window_are_deleted() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("search_daily_prune");
+        TURN.hold().await;
         let app = shared_app().await;
         let analytics = app.state.search().analytics();
         let old = format!("zqxold{}", Uuid::now_v7().simple());

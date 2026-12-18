@@ -61,9 +61,14 @@ fn stamp() -> String {
     format!("b161-{}", &uuid::Uuid::now_v7().simple().to_string()[20..])
 }
 
+static SPANISH: common::SiteLock = common::SiteLock::new("language_es");
+
 /// Make sure Spanish is a language of the site for this test, and remove it
 /// again afterwards if this test added it.
 async fn ensure_spanish(app: &TestApp) {
+    // The Spanish row is one network-wide row this test adds and removes: only one
+    // copy at a time may have added it.
+    SPANISH.hold().await;
     let added = sqlx::query(
         "INSERT INTO language (id, label, weight, is_default, direction) \
          VALUES ('es', 'Spanish', 1, false, 'ltr') ON CONFLICT (id) DO NOTHING",

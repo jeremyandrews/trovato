@@ -1,0 +1,37 @@
+{#- One region of the page, drawn from the page's `regions` map (region
+    machine name to the tiles' HTML, kernel built, left out when empty), in
+    the markup its landmark asks for. Set `region_name` before including; set
+    `region_class` to add a class (the layout's own). A region with nothing
+    to show emits nothing at all.
+
+    The theme's declaration (`region_list`) says what the region is called and
+    which landmark it is. The banner and contentinfo landmarks are the page's
+    own `header` and `footer` elements (templates/base.html), so a region
+    declared with one is a plain box inside it: a page has one of each. -#}
+{%- if regions is defined and regions[region_name] is defined -%}
+{%- set region_label = region_name -%}
+{%- set region_landmark = "none" -%}
+{%- for r in region_list | default(value=[]) -%}
+{%- if r.name == region_name -%}
+{%- set_global region_label = r.label -%}
+{%- set_global region_landmark = r.landmark -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if region_landmark == "complementary" -%}
+<aside class="region region--{{ region_name }}{% if region_class %} {{ region_class }}{% endif %}" aria-label="{{ t(s=region_label) }}">
+{{ regions[region_name] | safe }}{# SAFE: kernel tile render pipeline output #}
+</aside>
+{%- elif region_landmark == "navigation" -%}
+<nav class="region region--{{ region_name }}{% if region_class %} {{ region_class }}{% endif %}" aria-label="{{ t(s=region_label) }}">
+{{ regions[region_name] | safe }}{# SAFE: kernel tile render pipeline output #}
+</nav>
+{%- elif region_landmark == "region" -%}
+<section class="region region--{{ region_name }}{% if region_class %} {{ region_class }}{% endif %}" aria-label="{{ t(s=region_label) }}">
+{{ regions[region_name] | safe }}{# SAFE: kernel tile render pipeline output #}
+</section>
+{%- else -%}
+<div class="region region--{{ region_name }}{% if region_class %} {{ region_class }}{% endif %}">
+{{ regions[region_name] | safe }}{# SAFE: kernel tile render pipeline output #}
+</div>
+{%- endif -%}
+{%- endif -%}

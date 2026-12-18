@@ -88,6 +88,10 @@ async fn explain_analyze(pool: &PgPool, sql: &str) -> String {
 #[ignore = "seeds 1,000,000 items; run on purpose with --ignored --nocapture"]
 fn relationship_gathers_meet_their_budgets() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "gather_relationship_seed:relationship_gathers_meet_their_budgets",
+        );
+        TURN.hold().await;
         let app = shared_app().await;
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
         seed::register_tables();

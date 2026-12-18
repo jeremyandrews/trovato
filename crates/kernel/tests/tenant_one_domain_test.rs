@@ -123,6 +123,9 @@ async fn seed_site(app: &TestApp, machine_name: &str) -> (String, uuid::Uuid) {
 #[test]
 fn tenant_the_apex_serves_the_network() {
     run_test(async {
+        static TURN: common::SiteLock =
+            common::SiteLock::new("tenant_one_domain_test:tenant_the_apex_serves_the_network");
+        TURN.hold().await;
         let app = app();
         assert_eq!(metrics_status(app, ONE_DOMAIN).await, StatusCode::OK);
         // The apex is the network's by the network host, with no domain row.
@@ -133,6 +136,10 @@ fn tenant_the_apex_serves_the_network() {
 #[test]
 fn tenant_a_site_lives_at_its_machine_name_under_the_apex() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "tenant_one_domain_test:tenant_a_site_lives_at_its_machine_name_under_the_apex",
+        );
+        TURN.hold().await;
         let app = app();
         let (hostname, tenant) = seed_site(app, "jibnotes").await;
         assert_eq!(hostname, "jibnotes.trovato.site");
@@ -149,6 +156,10 @@ fn tenant_a_site_lives_at_its_machine_name_under_the_apex() {
 #[test]
 fn tenant_a_site_cannot_take_the_apex_or_the_network_labels() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "tenant_one_domain_test:tenant_a_site_cannot_take_the_apex_or_the_network_labels",
+        );
+        TURN.hold().await;
         let app = app();
         seed_site(app, "guarded").await;
         for host in ["trovato.site", "www.trovato.site", "admin.trovato.site"] {
@@ -166,6 +177,10 @@ fn tenant_a_site_cannot_take_the_apex_or_the_network_labels() {
 #[test]
 fn tenant_a_custom_domain_on_or_under_the_one_domain_is_refused() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "tenant_one_domain_test:tenant_a_custom_domain_on_or_under_the_one_domain_is_refused",
+        );
+        TURN.hold().await;
         let app = app();
         let owner = uuid::Uuid::nil();
         for domain in ["trovato.site", "other.trovato.site", "a.b.trovato.site"] {
@@ -198,6 +213,10 @@ fn tenant_a_custom_domain_on_or_under_the_one_domain_is_refused() {
 #[test]
 fn tenant_site_creation_refuses_the_network_labels() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "tenant_one_domain_test:tenant_site_creation_refuses_the_network_labels",
+        );
+        TURN.hold().await;
         let app = app();
         for label in ["www", "admin"] {
             let error = create_site(
