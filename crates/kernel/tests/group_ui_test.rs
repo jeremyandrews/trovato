@@ -29,18 +29,15 @@ use uuid::Uuid;
 const PLUGIN: &str = "trovato_groups";
 const AUTH: &str = "authenticated user";
 
-/// One turn at the `trovato_groups` status row, across both copies of this target.
-static PLUGIN_TURN: common::SiteLock = common::SiteLock::new("plugin_trovato_groups");
-
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
-/// The advisory lock every test that enables [`PLUGIN`] in the shared
-/// `plugin_status` holds from reading the row until it puts it back
-/// (`site_group_types_test` too). Without it another process could read the
-/// row this one installed as the state to restore, and leave the plugin
-/// enabled for every target after it, or put the row back while this one's
-/// app is still loading the plugins.
-const STATUS_LOCK: &str = "test:trovato_groups:plugin_status";
+/// One turn at the `trovato_groups` status row, across every file that moves
+/// it (`plugin_api_test`, `site_group_types_test`), held from reading the row until it
+/// is put back: another process could otherwise read the row this one
+/// installed as the state to restore and leave the plugin enabled for every
+/// later target, or put the row back while this one's app is still loading
+/// the plugins.
+static GROUPS_TURN: common::SiteLock = common::SiteLock::new("plugin_trovato_groups");
 
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
@@ -60,53 +57,46 @@ async fn build_app() -> TestApp {
         .connect(&database_url)
         .await
         .expect("connect for fixture setup");
-    let mut lock = pool.acquire().await.expect("a connection for the lock");
-    sqlx::query("SELECT pg_advisory_lock(hashtext($1))")
-        .bind(STATUS_LOCK)
-        .execute(&mut *lock)
-        .await
-        .expect("take the plugin status lock");
-    let prior: Option<i16> = sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
-        .bind(PLUGIN)
-        .fetch_optional(&pool)
-        .await
-        .expect("read the plugin status");
-    trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "0.106.0")
-        .await
-        .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
-    let app = TestApp::with_config(|config| {
-        if std::env::var_os("PLUGINS_DIR").is_none() {
-            config.plugins_dirs = vec![common::project_root().join("plugins")];
-        }
-    })
-    .await;
-    // The app has loaded the plugin: the shared row goes back as it was found
-    // at once, or every other target would start with the plugin enabled.
-    match prior {
-        Some(status) => {
-            sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
-                .bind(status)
-                .bind(PLUGIN)
-                .execute(&pool)
+    GROUPS_TURN
+        .hold_while(async {
+            let prior: Option<i16> =
+                sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
+                    .bind(PLUGIN)
+                    .fetch_optional(&pool)
+                    .await
+                    .expect("read the plugin status");
+            trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "0.106.0")
                 .await
-                .expect("restore the plugin status");
-        }
-        None => {
-            sqlx::query("DELETE FROM plugin_status WHERE name = $1")
-                .bind(PLUGIN)
-                .execute(&pool)
-                .await
-                .expect("restore the plugin status");
-        }
-    }
-    sqlx::query("SELECT pg_advisory_unlock(hashtext($1))")
-        .bind(STATUS_LOCK)
-        .execute(&mut *lock)
+                .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
+            let app = TestApp::with_config(|config| {
+                if std::env::var_os("PLUGINS_DIR").is_none() {
+                    config.plugins_dirs = vec![common::project_root().join("plugins")];
+                }
+            })
+            .await;
+            // The app has loaded the plugin: the shared row goes back as it was found
+            // at once, or every other target would start with the plugin enabled.
+            match prior {
+                Some(status) => {
+                    sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
+                        .bind(status)
+                        .bind(PLUGIN)
+                        .execute(&pool)
+                        .await
+                        .expect("restore the plugin status");
+                }
+                None => {
+                    sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                        .bind(PLUGIN)
+                        .execute(&pool)
+                        .await
+                        .expect("restore the plugin status");
+                }
+            }
+            pool.close().await;
+            app
+        })
         .await
-        .expect("release the plugin status lock");
-    drop(lock);
-    pool.close().await;
-    app
 }
 
 async fn body_text(response: axum::response::Response) -> String {
@@ -138,10 +128,6 @@ struct World {
 }
 
 async fn world(tag: &str, policy: JoinPolicy, visibility: GroupVisibility) -> World {
-    // The plugin's status row is read, changed and put back around the whole
-    // test: one copy at a time, or the second reads the first's change as the
-    // row it has to restore, and leaves the plugin enabled for every later target.
-    PLUGIN_TURN.hold().await;
     let app = app();
     let sfx = Uuid::now_v7().simple().to_string();
     let sfx = &sfx[sfx.len() - 10..];

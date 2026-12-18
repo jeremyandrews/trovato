@@ -32,9 +32,13 @@ use trovato_kernel::services::site_roles;
 use uuid::Uuid;
 
 const PLUGIN: &str = "trovato_groups";
-/// The advisory lock every test that enables [`PLUGIN`] in the shared
-/// `plugin_status` holds while it changes the row (`group_ui_test` too).
-const STATUS_LOCK: &str = "test:trovato_groups:plugin_status";
+/// One turn at the `trovato_groups` status row, across every file that moves
+/// it (`plugin_api_test`, `group_ui_test`), held from reading the row until it
+/// is put back: another process could otherwise read the row this one
+/// installed as the state to restore and leave the plugin enabled for every
+/// later target, or put the row back while this one's app is still loading
+/// the plugins.
+static GROUPS_TURN: common::SiteLock = common::SiteLock::new("plugin_trovato_groups");
 const NETWORK_HOST: &str = "network.bg65-group-types.invalid";
 const BASE_DOMAIN: &str = "bg65-group-types.invalid";
 const PASSWORD: &str = "test-password-123";
@@ -69,57 +73,50 @@ async fn build_app(host_mode: bool) -> TestApp {
     // process: another app built meanwhile (this file's other one, another
     // lane's, `group_ui_test`'s) would otherwise put the row back while this
     // one is still loading the plugins, and start without the plugin.
-    let mut lock = pool.acquire().await.expect("a connection for the lock");
-    sqlx::query("SELECT pg_advisory_lock(hashtext($1))")
-        .bind(STATUS_LOCK)
-        .execute(&mut *lock)
-        .await
-        .expect("take the plugin status lock");
-    let prior: Option<i16> = sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
-        .bind(PLUGIN)
-        .fetch_optional(&pool)
-        .await
-        .expect("read the plugin status");
-    trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "0.106.0")
-        .await
-        .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
-    let app = TestApp::with_config(|config| {
-        if std::env::var_os("PLUGINS_DIR").is_none() {
-            config.plugins_dirs = vec![common::project_root().join("plugins")];
-        }
-        if host_mode {
-            config.runtime.tenant_resolution = TenantResolution::Host;
-            config.runtime.network_host = Some(NETWORK_HOST.to_string());
-            config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
-            config.database_max_connections = 8;
-        }
-    })
-    .await;
-    match prior {
-        Some(status) => {
-            sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
-                .bind(status)
-                .bind(PLUGIN)
-                .execute(&pool)
+    GROUPS_TURN
+        .hold_while(async {
+            let prior: Option<i16> =
+                sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
+                    .bind(PLUGIN)
+                    .fetch_optional(&pool)
+                    .await
+                    .expect("read the plugin status");
+            trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "0.106.0")
                 .await
-                .expect("restore the plugin status");
-        }
-        None => {
-            sqlx::query("DELETE FROM plugin_status WHERE name = $1")
-                .bind(PLUGIN)
-                .execute(&pool)
-                .await
-                .expect("restore the plugin status");
-        }
-    }
-    sqlx::query("SELECT pg_advisory_unlock(hashtext($1))")
-        .bind(STATUS_LOCK)
-        .execute(&mut *lock)
+                .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
+            let app = TestApp::with_config(|config| {
+                if std::env::var_os("PLUGINS_DIR").is_none() {
+                    config.plugins_dirs = vec![common::project_root().join("plugins")];
+                }
+                if host_mode {
+                    config.runtime.tenant_resolution = TenantResolution::Host;
+                    config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                    config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                    config.database_max_connections = 8;
+                }
+            })
+            .await;
+            match prior {
+                Some(status) => {
+                    sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
+                        .bind(status)
+                        .bind(PLUGIN)
+                        .execute(&pool)
+                        .await
+                        .expect("restore the plugin status");
+                }
+                None => {
+                    sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                        .bind(PLUGIN)
+                        .execute(&pool)
+                        .await
+                        .expect("restore the plugin status");
+                }
+            }
+            pool.close().await;
+            app
+        })
         .await
-        .expect("release the plugin status lock");
-    drop(lock);
-    pool.close().await;
-    app
 }
 
 fn host_app() -> &'static TestApp {
