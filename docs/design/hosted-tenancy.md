@@ -1967,9 +1967,10 @@ with roles and assignments optionally scoped to a site:
   leaving the site without the role.
 - **Seeded roles.** `trovato site create` seeds `owner` (everything on the
   site's content, its categories, comments, redirects and groups, `bypass
-  group access`, `administer site members`; not `administer group types`,
-  which is network only until item types are per site, because saving a
-  group type creates its item type), `author` (create
+  group access`, `administer site members`, and `administer site group
+  types` for the site's own group types (BG65); not `administer group
+  types`, which stays network only because a network group type reaches every
+  site), `author` (create
   content, edit and delete and publish their own, comments) and `moderator`
   (moderate comments), and assigns `owner` to the owner. A site adds its own
   roles, or permissions to one, through `services::site_roles::add_role`.
@@ -1979,7 +1980,12 @@ with roles and assignments optionally scoped to a site:
   theme and template editing, whatever it is named:
   `models::role::NETWORK_ONLY_PERMISSIONS` (and every `use <format>` beyond
   a short allowlist) is refused when granted to a site role and dropped from
-  what any assignment on a site grants when it is read.
+  what any assignment on a site grants when it is read. `administer group
+  types` is one of them: a network group type reaches every site. Its site
+  counterpart, `administer site group types`, opens a site's own group types
+  on the site's host; there a gate a plugin declared on `administer group
+  types` (the `trovato_groups` type screens and their admin link) is decided
+  by the counterpart (`models::role::SITE_COUNTERPARTS`, `permission_here`).
 - **Members.** `services::site_roles::add_member` adds an account by its
   exact username or email with one or more of the site's roles; it answers
   the same, from the same statements, whether or not the account exists.
