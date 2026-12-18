@@ -21,11 +21,13 @@ pub mod background_flood;
 pub mod import_fixture;
 pub mod perf;
 pub mod plugin_copy;
+mod routes;
 pub mod search_index;
 pub mod semantic;
 pub mod site_lock;
 pub mod smtp_sink;
 
+pub use routes::{RegisteredRoute, concrete_path, registered_routes};
 pub use site_lock::SiteLock;
 
 use axum::Router;
