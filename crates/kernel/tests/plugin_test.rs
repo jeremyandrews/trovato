@@ -1376,6 +1376,9 @@ fn db_probe_state(plugin: &str) -> PluginState {
 
     let db =
         sqlx::postgres::PgPool::connect_lazy("postgres://localhost/trovato").expect("lazy pool");
+    // The client's TLS provider is the process default the app's start installs;
+    // without it the first test to build a client panics.
+    trovato_kernel::tls::install_crypto_provider();
     let services = RequestServices::for_background(db, None, None, reqwest::Client::new());
     let request = RequestState::new(UserContext::anonymous(), services);
     PluginState::with_db_policy(
@@ -1535,6 +1538,9 @@ async fn raw_probe_state(plugin: &str) -> PluginState {
         .await
         .expect("run migrations");
 
+    // The client's TLS provider is the process default the app's start installs;
+    // without it the first test to build a client panics.
+    trovato_kernel::tls::install_crypto_provider();
     let services = RequestServices::for_background(db, None, None, reqwest::Client::new());
     let request = RequestState::new(UserContext::anonymous(), services);
     PluginState::with_db_policy(
@@ -1580,18 +1586,23 @@ async fn probe_pool() -> sqlx::PgPool {
 #[tokio::test]
 async fn query_raw_cannot_delete_through_a_cte() {
     let pool = probe_pool().await;
-    sqlx::query("CREATE TABLE IF NOT EXISTS rawguard_victim (id int primary key)")
-        .execute(&pool)
-        .await
-        .expect("create victim table");
-    sqlx::query("INSERT INTO rawguard_victim (id) VALUES (1) ON CONFLICT DO NOTHING")
-        .execute(&pool)
-        .await
-        .expect("seed victim row");
+    let victim = format!("rawguard_victim_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE IF NOT EXISTS {victim} (id int primary key)"
+    )))
+    .execute(&pool)
+    .await
+    .expect("create victim table");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {victim} (id) VALUES (1) ON CONFLICT DO NOTHING"
+    )))
+    .execute(&pool)
+    .await
+    .expect("seed victim row");
 
-    let code = run_raw_probe(&query_raw_wat(
-        "WITH gone AS (DELETE FROM rawguard_victim RETURNING *) SELECT * FROM gone",
-    ))
+    let code = run_raw_probe(&query_raw_wat(&format!(
+        "WITH gone AS (DELETE FROM {victim} RETURNING *) SELECT * FROM gone"
+    )))
     .await;
     assert_eq!(
         code,
@@ -1599,16 +1610,18 @@ async fn query_raw_cannot_delete_through_a_cte() {
         "a writable CTE must be refused by query-raw"
     );
 
-    let survivors: i64 = sqlx::query_scalar("SELECT count(*) FROM rawguard_victim")
-        .fetch_one(&pool)
-        .await
-        .expect("count survivors");
+    let survivors: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM {victim}"
+    )))
+    .fetch_one(&pool)
+    .await
+    .expect("count survivors");
     assert_eq!(
         survivors, 1,
         "the row the CTE wanted to delete must survive"
     );
 
-    sqlx::query("DROP TABLE rawguard_victim")
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {victim}")))
         .execute(&pool)
         .await
         .ok();
@@ -1620,12 +1633,15 @@ async fn query_raw_cannot_delete_through_a_cte() {
 #[tokio::test]
 async fn neither_raw_path_drops_a_table_behind_a_nested_comment() {
     let pool = probe_pool().await;
-    sqlx::query("CREATE TABLE IF NOT EXISTS rawguard_target (id int primary key)")
-        .execute(&pool)
-        .await
-        .expect("create target table");
+    let target = format!("rawguard_target_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE IF NOT EXISTS {target} (id int primary key)"
+    )))
+    .execute(&pool)
+    .await
+    .expect("create target table");
 
-    let sql = "/* /* */ SELECT 1 */ DROP TABLE rawguard_target";
+    let sql = &format!("/* /* */ SELECT 1 */ DROP TABLE {target}");
     assert_eq!(
         run_raw_probe(&query_raw_wat(sql)).await,
         trovato_sdk::host_errors::ERR_DDL_REJECTED,
@@ -1637,13 +1653,15 @@ async fn neither_raw_path_drops_a_table_behind_a_nested_comment() {
         "execute-raw must refuse it"
     );
 
-    let still_there: bool = sqlx::query_scalar("SELECT to_regclass('rawguard_target') IS NOT NULL")
-        .fetch_one(&pool)
-        .await
-        .expect("check table");
+    let still_there: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT to_regclass('{target}') IS NOT NULL"
+    )))
+    .fetch_one(&pool)
+    .await
+    .expect("check table");
     assert!(still_there, "the table must not have been dropped");
 
-    sqlx::query("DROP TABLE rawguard_target")
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {target}")))
         .execute(&pool)
         .await
         .ok();
@@ -1701,36 +1719,42 @@ async fn execute_raw_cannot_change_the_session() {
 #[tokio::test]
 async fn a_read_that_writes_is_stopped_by_the_read_only_transaction() {
     let pool = probe_pool().await;
-    sqlx::query("CREATE SEQUENCE IF NOT EXISTS rawguard_seq")
-        .execute(&pool)
-        .await
-        .expect("create sequence");
-    let before: i64 = sqlx::query_scalar("SELECT last_value FROM rawguard_seq")
-        .fetch_one(&pool)
-        .await
-        .expect("read sequence");
+    let seq = format!("rawguard_seq_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE SEQUENCE IF NOT EXISTS {seq}"
+    )))
+    .execute(&pool)
+    .await
+    .expect("create sequence");
+    let before: i64 =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT last_value FROM {seq}")))
+            .fetch_one(&pool)
+            .await
+            .expect("read sequence");
 
     // The parser is happy with this one: it is a SELECT of a function call, and
     // the function is not on the denylist.
     assert!(
-        trovato_kernel::host::sql_guard::check_query_raw("SELECT nextval('rawguard_seq')").is_ok(),
+        trovato_kernel::host::sql_guard::check_query_raw(&format!("SELECT nextval('{seq}')"))
+            .is_ok(),
         "the parser must accept this, or the test is not testing the transaction"
     );
 
-    let code = run_raw_probe(&query_raw_wat("SELECT nextval('rawguard_seq')")).await;
+    let code = run_raw_probe(&query_raw_wat(&format!("SELECT nextval('{seq}')"))).await;
     assert_eq!(
         code,
         trovato_sdk::host_errors::ERR_SQL_FAILED,
         "the server must refuse the write inside a read-only transaction"
     );
 
-    let after: i64 = sqlx::query_scalar("SELECT last_value FROM rawguard_seq")
-        .fetch_one(&pool)
-        .await
-        .expect("read sequence");
+    let after: i64 =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT last_value FROM {seq}")))
+            .fetch_one(&pool)
+            .await
+            .expect("read sequence");
     assert_eq!(before, after, "the sequence must not have advanced");
 
-    sqlx::query("DROP SEQUENCE rawguard_seq")
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SEQUENCE {seq}")))
         .execute(&pool)
         .await
         .ok();

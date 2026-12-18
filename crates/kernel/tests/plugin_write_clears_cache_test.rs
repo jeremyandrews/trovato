@@ -238,11 +238,13 @@ async fn plugin_retitle(app: &TestApp, id: Uuid, from: &str, to: &str, structure
     answer_for(&app.db, &nonce).await.unwrap()
 }
 
-/// The fixture has one step slot, so the two tests take turns.
-static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The fixture has one step slot, for the whole network and for every file that
+/// uses it (`search_index_writers_test` takes the same name), so the tests take
+/// turns, in this process and the other.
+static TURN: common::SiteLock = common::SiteLock::new("search_enqueue_step");
 
 async fn assert_retitled(app: &TestApp, structured: bool) {
-    let _turn = TURN.lock().await;
+    TURN.hold().await;
     let before = format!("Before {}", Uuid::now_v7().simple());
     let after = format!("After {}", Uuid::now_v7().simple());
     let id = create_page(app, &before).await;

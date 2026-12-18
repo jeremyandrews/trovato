@@ -174,9 +174,7 @@ fn the_admin_refuses_to_disable_the_plugin_filling_a_slot() {
             .unwrap();
         })
         .await;
-        let cookies = app
-            .create_and_login_admin("b315_admin", "password123", "b315admin@test.com")
-            .await;
+        let cookies = common::owned_login(&app, "b315_admin", true).await.1;
         let page = app
             .request_with_cookies(
                 Request::get("/admin/plugins").body(Body::empty()).unwrap(),

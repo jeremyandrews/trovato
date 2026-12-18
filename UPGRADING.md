@@ -39,6 +39,28 @@ outside the page must name the prefixed id (`/about#pb-pricing`); before this ch
 stored differently: the page JSON is unchanged, and the prefix is added when
 the page is drawn.
 
+## Themes declare their regions
+
+**Who this affects:** sites with a theme of their own that reads
+`header_tiles`, `navigation_tiles`, `sidebar_tiles` or `footer_tiles` in its
+templates, and sites with tiles in Content top or Content bottom.
+
+**What changed:** a theme's regions are declared in its `theme.toml`
+(`[[regions]]`) and every theme has the standard twelve. The page context gains
+`regions` (the tiles' HTML by region name) and `region_list`. Tiles placed in
+Content top or Content bottom, which were saved and never shown, now show.
+`page.html` wraps the main column and the sidebars in one layout, and
+`page--front.html` fills the `page_body` block inside it instead of replacing
+`content`, so the front page now draws its sidebars and Content tiles too.
+
+**What to do:** nothing yet. The four `*_tiles` variables are still filled in
+this release and are removed in the next; move a theme's templates to
+`regions.sidebar` and the like, or to `{% include "elements/region.html" %}`,
+before then. A theme that overrides `page--front.html` with its own `content`
+block keeps working as before. To find out whether you have tiles that will
+now appear: `SELECT machine_name, region FROM tile WHERE region IN
+('content_top', 'content_bottom') AND status = 1`.
+
 ## Upgrading with no downtime, and rolling back
 
 These hold for every release from the one that added `trovato migrate` on.

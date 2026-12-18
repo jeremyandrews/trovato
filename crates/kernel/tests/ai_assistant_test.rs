@@ -518,9 +518,7 @@ fn a_user_without_the_permission_is_refused_and_an_admin_is_not() {
         set_config(app, base_config()).await;
         clear_widget_color(app).await;
 
-        let reader = app
-            .create_and_login_user("asst_reader", "Password123!", "asst_reader@test.local")
-            .await;
+        let reader = common::owned_login(app, "asst_reader", false).await.1;
         let response = app
             .request_with_cookies(
                 Request::get(format!("/ai/assistant/{SCOPE}/w1"))
@@ -535,13 +533,7 @@ fn a_user_without_the_permission_is_refused_and_an_admin_is_not() {
             "use ai, use ai assistant and the scope's own permission are all required"
         );
 
-        let admin = app
-            .create_and_login_admin(
-                "asst_admin_page",
-                "Password123!",
-                "asst_admin_page@test.local",
-            )
-            .await;
+        let admin = common::owned_login(app, "asst_admin_page", true).await.1;
         let response = app
             .request_with_cookies(
                 Request::get(format!("/ai/assistant/{SCOPE}/w1"))
@@ -571,14 +563,8 @@ fn a_reader_granted_all_three_permissions_gets_in() {
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
 
-        let cookies = app
-            .create_and_login_user(
-                "asst_permitted",
-                "Password123!",
-                "asst_permitted@test.local",
-            )
-            .await;
-        let user = user_id_of(app, "asst_permitted").await;
+        let (name, cookies) = common::owned_login(app, "asst_permitted", false).await;
+        let user = user_id_of(app, &name).await;
         for permission in ["use ai", "use ai assistant", PERM] {
             grant(app, user, permission).await;
         }
@@ -601,9 +587,7 @@ fn an_unknown_scope_a_stray_id_and_a_disabled_assistant_are_all_404() {
         let app = app();
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
-        let admin = app
-            .create_and_login_admin("asst_404", "Password123!", "asst_404@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_404", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -669,9 +653,7 @@ fn a_scope_id_on_a_site_wide_scope_is_a_404() {
         let app = app();
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
-        let admin = app
-            .create_and_login_admin("asst_noneid", "Password123!", "asst_noneid@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_noneid", true).await.1;
 
         // The fixture's scopes are String- and Item-kind, so this asserts the
         // rule through the registry rather than through a None-kind fixture: a
@@ -699,9 +681,7 @@ fn opening_the_same_scope_twice_returns_the_same_conversation() {
         let app = app();
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
-        let admin = app
-            .create_and_login_admin("asst_twice", "Password123!", "asst_twice@test.local")
-            .await;
+        let (account, admin) = common::owned_login(app, "asst_twice", true).await;
 
         let first = open_conversation(app, &admin, "w-twice").await;
         let second = open_conversation(app, &admin, "w-twice").await;
@@ -712,7 +692,7 @@ fn opening_the_same_scope_twice_returns_the_same_conversation() {
 
         // And the partial unique index is what makes that true rather than the
         // lookup happening to run first.
-        let user = user_id_of(app, "asst_twice").await;
+        let user = user_id_of(app, &account).await;
         let open_rows: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM ai_conversation \
              WHERE user_id = $1 AND scope = $2 AND scope_id = $3 AND status = 'open'",
@@ -754,9 +734,7 @@ fn a_message_needs_a_csrf_header_and_a_sane_length() {
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
         use_provider(app, "open_ai_compatible").await;
-        let admin = app
-            .create_and_login_admin("asst_guards", "Password123!", "asst_guards@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_guards", true).await.1;
         let conversation = open_conversation(app, &admin, "w-guards").await;
 
         let response = app
@@ -797,9 +775,7 @@ fn a_read_only_conversation_refuses_a_message() {
         let app = app();
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
-        let admin = app
-            .create_and_login_admin("asst_ro", "Password123!", "asst_ro@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_ro", true).await.1;
         let conversation = open_conversation(app, &admin, "w-readonly").await;
 
         // Age it past the site's lifetime rather than closing it: a closed
@@ -1219,9 +1195,7 @@ fn somebody_elses_proposal_is_a_404() {
 
         // Another administrator, who has every permission the site grants and
         // still cannot touch somebody else's working notes.
-        let stranger = app
-            .create_and_login_admin("asst_stranger", "Password123!", "asst_stranger@test.local")
-            .await;
+        let stranger = common::owned_login(app, "asst_stranger", true).await.1;
         let token = csrf_token(app, &stranger).await;
         let response = app
             .request_with_cookies(
@@ -1319,9 +1293,7 @@ fn the_tool_call_limit_stops_the_loop_and_says_so() {
             ));
         }
 
-        let admin = app
-            .create_and_login_admin("asst_limit", "Password123!", "asst_limit@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_limit", true).await.1;
         let conversation = open_conversation(app, &admin, "w-limit").await;
         let sse = send_message(app, &admin, conversation, "keep looking").await;
 
@@ -1360,9 +1332,7 @@ fn history_bounding_drops_old_exchanges_and_says_it_did() {
             recorder.push(says(answer));
         }
 
-        let admin = app
-            .create_and_login_admin("asst_hist", "Password123!", "asst_hist@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_hist", true).await.1;
         let conversation = open_conversation(app, &admin, "w-hist").await;
         for message in ["first", "second", "third"] {
             send_message(app, &admin, conversation, message).await;
@@ -1481,9 +1451,7 @@ fn the_message_and_token_caps_each_make_the_page_read_only() {
         recorder.push(says("ok"));
         recorder.push(says_expensively("costly", 100_000));
 
-        let admin = app
-            .create_and_login_admin("asst_caps", "Password123!", "asst_caps@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_caps", true).await.1;
         let conversation = open_conversation(app, &admin, "w-caps").await;
         send_message(app, &admin, conversation, "one").await;
 
@@ -1550,10 +1518,8 @@ fn a_denying_budget_refuses_the_turn_before_the_provider_is_called() {
         let recorder = use_provider(app, "open_ai_compatible").await;
         recorder.push(says("this must never be reached"));
 
-        let admin = app
-            .create_and_login_admin("asst_budget", "Password123!", "asst_budget@test.local")
-            .await;
-        let user = user_id_of(app, "asst_budget").await;
+        let (account, admin) = common::owned_login(app, "asst_budget", true).await;
+        let user = user_id_of(app, &account).await;
         let conversation = open_conversation(app, &admin, "w-budget").await;
 
         // A one-token limit on the role this user is alone in, so the budget
@@ -1630,9 +1596,7 @@ fn the_rate_limit_refuses_a_second_message_in_the_hour() {
         let recorder = use_provider(app, "open_ai_compatible").await;
         recorder.push(says("ok"));
 
-        let admin = app
-            .create_and_login_admin("asst_rate", "Password123!", "asst_rate@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_rate", true).await.1;
         let conversation = open_conversation(app, &admin, "w-rate").await;
         send_message(app, &admin, conversation, "one").await;
 
@@ -1661,9 +1625,7 @@ fn the_conversation_reads_back_as_json_for_its_owner_only() {
         let recorder = use_provider(app, "open_ai_compatible").await;
         recorder.push(says("hello"));
 
-        let owner = app
-            .create_and_login_admin("asst_json", "Password123!", "asst_json@test.local")
-            .await;
+        let owner = common::owned_login(app, "asst_json", true).await.1;
         let conversation = open_conversation(app, &owner, "w-json").await;
         send_message(app, &owner, conversation, "hi").await;
 
@@ -1682,9 +1644,7 @@ fn the_conversation_reads_back_as_json_for_its_owner_only() {
         assert_eq!(body["read_only"], false);
         assert!(body["limits"]["max_messages"].is_number());
 
-        let stranger = app
-            .create_and_login_admin("asst_json2", "Password123!", "asst_json2@test.local")
-            .await;
+        let stranger = common::owned_login(app, "asst_json2", true).await.1;
         let response = app
             .request_with_cookies(
                 Request::get(format!("/api/v1/assistant/{conversation}"))
@@ -1782,9 +1742,7 @@ fn the_admin_page_lists_scopes_and_saves_an_override() {
         let app = app();
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
-        let admin = app
-            .create_and_login_admin("asst_adminpg", "Password123!", "asst_adminpg@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_adminpg", true).await.1;
 
         let html = body_string(
             app.request_with_cookies(
@@ -1914,10 +1872,8 @@ fn the_launcher_appears_on_an_item_of_a_named_type_and_nowhere_else() {
         set_config(app, base_config()).await;
         app.ensure_conference_type().await;
 
-        let admin = app
-            .create_and_login_admin("asst_launch", "Password123!", "asst_launch@test.local")
-            .await;
-        let author = user_id_of(app, "asst_launch").await;
+        let (account, admin) = common::owned_login(app, "asst_launch", true).await;
+        let author = user_id_of(app, &account).await;
 
         let conference = Uuid::now_v7();
         sqlx::query(
@@ -2164,13 +2120,7 @@ fn a_blank_temperature_on_the_admin_form_saves_as_unset() {
             .as_f64()
             .expect("a stored number loads");
         assert!((before - 0.7).abs() < 1e-6, "{before}");
-        let admin = app
-            .create_and_login_admin(
-                "asst_blanktemp",
-                "Password123!",
-                "asst_blanktemp@test.local",
-            )
-            .await;
+        let admin = common::owned_login(app, "asst_blanktemp", true).await.1;
 
         let fields = form_fields_on(
             app,
@@ -2596,13 +2546,7 @@ fn b83c_the_assistant_admin_form_is_a_pipeline_form() {
         let app = app();
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
-        let admin = app
-            .create_and_login_admin(
-                "b83c_asst_admin",
-                "Password123!",
-                "b83c_asst_admin@test.local",
-            )
-            .await;
+        let admin = common::owned_login(app, "b83c_asst_admin", true).await.1;
         let path = "/admin/system/ai-assistant";
         let form_id = "ai_assistant_config_form";
 

@@ -32,6 +32,9 @@ const TYPE_SEED_LOCK: i64 = 0x_B598_0000_0001;
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
+/// One turn at the shared item type, across both copies of this target.
+static TYPE_TURN: common::SiteLock = common::SiteLock::new("llms_txt_item_type");
+
 /// One hosted app for the file.
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
@@ -73,6 +76,9 @@ fn scope_of(tenant: Uuid) -> Scope {
 static TYPE_USERS: tokio::sync::Mutex<usize> = tokio::sync::Mutex::const_new(0);
 
 async fn ensure_item_type(app: &TestApp) {
+    // The type goes when the last test of this process using it ends, which is the
+    // wrong moment while the other copy still has tests on it: one copy at a time.
+    TYPE_TURN.hold().await;
     let mut users = TYPE_USERS.lock().await;
     *users += 1;
     let db = app.db.clone();
@@ -238,6 +244,8 @@ async fn item_on(app: &TestApp, tenant: Uuid, title: &str) -> Uuid {
 #[test]
 fn each_site_serves_its_own_llms_txt() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("llms_txt");
+        TURN.hold().await;
         let app = app();
         let (host_one, one, _) = seed_site(app, "b598-one").await;
         let (host_two, two, _) = seed_site(app, "b598-two").await;
@@ -265,6 +273,8 @@ fn each_site_serves_its_own_llms_txt() {
 #[test]
 fn llms_txt_unset_is_a_404_and_a_site_never_reads_the_networks() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("llms_txt");
+        TURN.hold().await;
         let app = app();
         let (host, tenant, _) = seed_site(app, "b598-unset").await;
         // The network's own text, put back as found.
@@ -310,6 +320,8 @@ fn llms_txt_unset_is_a_404_and_a_site_never_reads_the_networks() {
 #[test]
 fn llms_txt_round_trips_through_site_config() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("llms_txt");
+        TURN.hold().await;
         let app = app();
         let (host, tenant, name) = seed_site(app, "b598-cfg").await;
         let text = format!("# Config {}\n- [Home](/)\n", suffix());

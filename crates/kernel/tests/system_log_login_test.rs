@@ -34,6 +34,8 @@ async fn rows_mentioning(db: &sqlx::PgPool, needle: &str) -> Vec<(String, String
 #[test]
 fn a_failed_login_logs_the_username_and_never_the_password_and_retention_caps_rows() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("system_log_prune");
+        TURN.hold().await;
         let app = shared_app().await;
         let (layer, receiver) = SystemLogLayer::new();
         tracing_subscriber::registry()

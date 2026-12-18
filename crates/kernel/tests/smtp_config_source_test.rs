@@ -42,10 +42,9 @@ const SMTP_KEYS: &[&str] = &[
     "smtp_from",
 ];
 
-/// Serializes the tests in this binary: they all read or write `smtp_*` rows
+/// Serializes the tests, in every process: they all read or write `smtp_*` rows
 /// in one shared `site_config` table.
-static SMTP_KEYS_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+static SMTP_KEYS_TURN: common::SiteLock = common::SiteLock::new("smtp_keys");
 
 /// An app whose environment says SMTP is configured, with a username and a
 /// password set.
@@ -131,6 +130,7 @@ async fn post_with_smtp_fields(app: &TestApp, cookies: &str) -> StatusCode {
 
 /// The POST [`post_with_smtp_fields`] makes.
 async fn post_site_form(app: &TestApp, cookies: &str) -> StatusCode {
+    common::USER_REGISTRATION.hold().await;
     let html = site_page(app, cookies).await;
     let pipeline = common::form_fields(&html, "site_settings_form");
 
@@ -214,8 +214,13 @@ async fn admin_cookies(app: &TestApp) -> String {
 /// The site settings page offers no SMTP input, and renders no password.
 #[tokio::test]
 async fn the_site_page_has_no_smtp_inputs_and_no_password() {
+    SMTP_KEYS_TURN
+        .hold_while(the_site_page_has_no_smtp_inputs_and_no_password_body())
+        .await;
+}
+
+async fn the_site_page_has_no_smtp_inputs_and_no_password_body() {
     let app = app().await;
-    let _guard = SMTP_KEYS_LOCK.lock().await;
     let cookies = admin_cookies(&app).await;
 
     let html = site_page(&app, &cookies).await;
@@ -245,8 +250,13 @@ async fn the_site_page_has_no_smtp_inputs_and_no_password() {
 /// set.
 #[tokio::test]
 async fn the_site_page_shows_the_effective_smtp_configuration() {
+    SMTP_KEYS_TURN
+        .hold_while(the_site_page_shows_the_effective_smtp_configuration_body())
+        .await;
+}
+
+async fn the_site_page_shows_the_effective_smtp_configuration_body() {
     let app = app().await;
-    let _guard = SMTP_KEYS_LOCK.lock().await;
     let cookies = admin_cookies(&app).await;
 
     let html = site_page(&app, &cookies).await;
@@ -269,8 +279,13 @@ async fn the_site_page_shows_the_effective_smtp_configuration() {
 /// A POST that still carries the old SMTP fields stores none of them.
 #[tokio::test]
 async fn a_post_carrying_smtp_fields_stores_nothing() {
+    SMTP_KEYS_TURN
+        .hold_while(a_post_carrying_smtp_fields_stores_nothing_body())
+        .await;
+}
+
+async fn a_post_carrying_smtp_fields_stores_nothing_body() {
     let app = app().await;
-    let _guard = SMTP_KEYS_LOCK.lock().await;
     delete_smtp_rows(&app).await;
     let cookies = admin_cookies(&app).await;
 
@@ -296,8 +311,13 @@ async fn a_post_carrying_smtp_fields_stores_nothing() {
 /// key, by file name or by content.
 #[tokio::test]
 async fn the_config_export_contains_no_smtp_key() {
+    SMTP_KEYS_TURN
+        .hold_while(the_config_export_contains_no_smtp_key_body())
+        .await;
+}
+
+async fn the_config_export_contains_no_smtp_key_body() {
     let app = app().await;
-    let _guard = SMTP_KEYS_LOCK.lock().await;
     let cookies = admin_cookies(&app).await;
     post_with_smtp_fields(&app, &cookies).await;
 
@@ -341,8 +361,13 @@ async fn the_config_export_contains_no_smtp_key() {
 /// read from the file that ships, to them.
 #[tokio::test]
 async fn the_migration_deletes_every_smtp_key() {
+    SMTP_KEYS_TURN
+        .hold_while(the_migration_deletes_every_smtp_key_body())
+        .await;
+}
+
+async fn the_migration_deletes_every_smtp_key_body() {
     let app = app().await;
-    let _guard = SMTP_KEYS_LOCK.lock().await;
 
     let dir = common::project_root().join("crates/kernel/migrations");
     let migration = std::fs::read_dir(&dir)

@@ -211,6 +211,90 @@ that follows the reader. Accessibility is a design input, not an audit:
 visible focus, a skip link, landmarks, navigation that works by keyboard and
 screen reader, and forced colours support. That is the design below.
 
+## Regions
+
+*Added by BG101.* A region is a place on the page a tile can be put. Before
+this change the kernel kept the list in three places that disagreed (the tile
+form offered five, `routes/helpers.rs` drew four, `page.html` knew four), so a
+tile placed in Content top or Content bottom was saved and never shown. The
+theme now declares its regions, and everything that needs the list asks the
+active theme.
+
+### Survey
+
+Read from each system's documentation; region names are the ones the
+documentation or the default theme uses.
+
+| System | What it offers | Taken |
+|---|---|---|
+| Olivero (a front end default theme) | `social`, `header`, `primary_menu`, `secondary_menu`, `hero`, `highlighted`, `breadcrumb`, `content_above`, `content`, `sidebar`, `content_below`, `footer_top`, `footer_bottom` | `hero`, `breadcrumb`, `content_top` and `content_bottom` (above and below), `footer_top`, `footer_bottom`, a sidebar |
+| Claro (an admin theme) | `header`, `pre_content`, `breadcrumb`, `highlighted`, `help`, `content`, `page_top`, `page_bottom`, `sidebar_first` | `breadcrumb`; `pre_content` is `content_top`; `highlighted` and `help` are the page's status messages, which Trovato draws from `messages`, not from a region |
+| WordPress block themes | Template parts `header` and `footer`; a theme may add its own parts; classic themes register widget areas (a `sidebar`, `footer-1` to `footer-4`) | `header`, `footer`, a sidebar, footer rows |
+| Ghost | No regions; fixed header and footer navigation, an announcement bar, a secondary navigation | `top_bar` (the announcement bar) |
+| Squarespace 7.1 | Announcement bar, header, footer, a sidebar for posts, a footer with several blocks | `top_bar`, `header`, `footer`, a sidebar |
+
+Every system has a header, a footer and one sidebar; the ones with a front
+page feature have a `hero`; other systems let a theme add more.
+No region most of them ship was left out: `social` is a menu tile in `header`
+or `footer`, and `highlighted` is the status messages.
+
+### The standard set
+
+Every built in theme supports all twelve. The names that exist today keep
+them, so no placement moves.
+
+| Machine name | Label | Landmark | Where |
+|---|---|---|---|
+| `top_bar` | Top bar | none | a thin strip above the header (notices, utility links) |
+| `header` | Header | banner (the page's `header`) | beside the site name and logo |
+| `navigation` | Navigation | `nav`, labelled | under the header |
+| `hero` | Hero | `section`, labelled | full width under the navigation, for a front page feature |
+| `breadcrumb` | Breadcrumb | `nav`, labelled `Breadcrumb`, `aria-current` on the last crumb | top of the main column, with the page's trail |
+| `content_top` | Content top | none | above the page content |
+| `content_bottom` | Content bottom | none | below the page content |
+| `sidebar` | Sidebar | `aside`, labelled (`complementary`) | the first sidebar |
+| `sidebar_second` | Second sidebar | `aside`, labelled | the second sidebar |
+| `footer_top` | Footer top | contentinfo (the page's `footer`) | above the footer's main row |
+| `footer` | Footer | contentinfo | the footer's main row |
+| `footer_bottom` | Footer bottom | contentinfo | small print, legal |
+
+There is one `header` element (the banner) and one `footer` (contentinfo) in
+`base.html`; the footer rows are plain boxes inside that one footer, never
+three landmarks. With neither sidebar the main column fills the width; with
+one or two they sit beside it, and below 768 px they stack after the content.
+A region with no visible tile emits no markup at all.
+
+### How a theme declares regions
+
+`theme.toml` takes `[[regions]]` tables, each with `name`, `label` and an
+optional `landmark` (`region` by default; `complementary`, `navigation`,
+`banner`, `contentinfo` or `none`). A theme inherits its base's regions
+(the stock theme's twelve, for a theme whose base is stock) and adds its own;
+a region named like an inherited one replaces its label and landmark in
+place. A name must be lowercase letters, digits and underscores.
+
+The page draws a region declared beyond the standard set after Content
+bottom (the `extra_regions` block), unless the theme's own layout empties
+that block and places it with
+`{% set region_name = "promo" %}{% include "elements/region.html" %}`.
+
+### What the kernel does
+
+- The page context carries `regions` (machine name to the tiles' HTML, left
+  out when empty) and `region_list` (the declared regions in order).
+  `header_tiles`, `navigation_tiles`, `sidebar_tiles` and `footer_tiles` are
+  still filled for one release and go in the next (UPGRADING.md).
+- One statement, `Tile::list_active`, loads every active tile of the page's
+  stage; the page groups them by region and judges visibility as before.
+- The tile form's region select lists the active theme's regions with their
+  labels. A tile in a region the theme does not declare is kept, listed on the
+  tiles page as "Not shown by this theme", and drawn again when a theme that
+  declares the region is enabled. Switching themes never rewrites a placement.
+- Hosted: tiles stay per site (`tile.tenant_id`), and the region list is the
+  site's own theme's.
+- The stylesheet gives every region a style in light and dark; a test fails a
+  theme in the repository that lacks a standard region.
+
 ## Design principles
 
 1. **Smallest design that gives variety.** Seven themes times three palettes

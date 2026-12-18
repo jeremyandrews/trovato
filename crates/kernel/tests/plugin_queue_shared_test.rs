@@ -119,6 +119,8 @@ async fn drain_and_read_input(
     serde_json::from_str(&text).unwrap()
 }
 
+static OWNER_QUEUE: common::SiteLock = common::SiteLock::new("plugin_queue_shared_owner");
+
 /// One test body: the queue is the owner's alone, so the cases share it in turn.
 #[test]
 fn shared_queue_push_to() {
@@ -126,6 +128,8 @@ fn shared_queue_push_to() {
 }
 
 async fn shared_queue_push_to_body() {
+    // The owner's queue is network-wide: one copy at a time.
+    OWNER_QUEUE.hold().await;
     let pool = pool().await;
     clean(&pool).await;
     // Runs on a failing assert too, so no claimable job outlives the test.

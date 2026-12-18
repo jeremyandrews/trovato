@@ -37,7 +37,22 @@ fn app() -> &'static TestApp {
     })
 }
 
+/// The plugin's `plugin_status` row: a build installs it and then loads it,
+/// and each test switches it off after, so a build holds this alone and a
+/// switch-off holds it shared, in both copies of this target.
+static PLUGIN_STATUS: common::SiteLock =
+    common::SiteLock::new("plugin:trovato_scheduled_publishing");
+
+/// Held by a test that runs the timer scheduler for the plugin's timers: the
+/// other copy's scheduler, scoped to the same plugin, claims the same due
+/// timers, and one copy's stop gives back a claim the other then waits for.
+static SCHEDULER: common::SiteLock = common::SiteLock::new("timers:trovato_scheduled_publishing");
+
 async fn build_app() -> TestApp {
+    PLUGIN_STATUS.hold_while(build_app_in_turn()).await
+}
+
+async fn build_app_in_turn() -> TestApp {
     trovato_test_utils::env::load_dotenv();
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     common::ensure_database_migrated(&database_url).await;
@@ -61,11 +76,15 @@ async fn build_app() -> TestApp {
 
 /// Put the plugin's status back so it does not load in other test binaries.
 async fn restore_plugin(app: &TestApp) {
-    sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
-        .bind(PLUGIN)
-        .execute(&app.db)
-        .await
-        .ok();
+    PLUGIN_STATUS
+        .hold_shared_while(async {
+            sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
+                .bind(PLUGIN)
+                .execute(&app.db)
+                .await
+                .ok();
+        })
+        .await;
 }
 
 /// Run one test against the fixture app, restoring plugin status after.
@@ -189,7 +208,8 @@ async fn item_status(app: &TestApp, id: Uuid) -> i16 {
 /// stored.
 async fn seed_page(app: &TestApp, author: Uuid, status: i16, fields: Value) -> Uuid {
     let user = trovato_kernel::tap::UserContext::administrator(author, vec![]);
-    app.state
+    let id = app
+        .state
         .items()
         .create(
             trovato_kernel::models::CreateItem {
@@ -208,7 +228,23 @@ async fn seed_page(app: &TestApp, author: Uuid, status: i16, fields: Value) -> U
         )
         .await
         .expect("seed item")
-        .id
+        .id;
+    // Removed with its timers when the test ends: a scheduled item left behind
+    // is listed by every later Scheduled page, ahead of that page's own rows.
+    let db = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM scheduled_timer WHERE owner = $1 AND name IN ($2, $3)")
+            .bind(PLUGIN)
+            .bind(format!("publish:{id}"))
+            .bind(format!("unpublish:{id}"))
+            .execute(&db)
+            .await;
+        let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await;
+    });
+    id
 }
 
 /// An editor who may create and edit a `page` and schedule its publishing,
@@ -1033,6 +1069,7 @@ async fn stop_scheduler(
 #[test]
 fn an_item_scheduled_through_the_form_is_published_within_a_second() {
     run(|app| async move {
+        SCHEDULER.hold().await;
         let (_uid, cookies) = editor(app, "b326e2e", "UTC").await;
         let id = seed_page(app, _uid, 0, json!({"body": "x"})).await;
 
@@ -1082,6 +1119,7 @@ fn an_item_scheduled_through_the_form_is_published_within_a_second() {
 #[test]
 fn an_item_scheduled_through_the_form_comes_down_within_a_second() {
     run(|app| async move {
+        SCHEDULER.hold().await;
         let (uid, cookies) = editor(app, "b326e2eun", "UTC").await;
         let id = seed_page(app, uid, 1, json!({"body": "x"})).await;
 

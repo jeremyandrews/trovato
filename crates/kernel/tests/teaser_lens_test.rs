@@ -425,6 +425,8 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
 #[test]
 fn every_teaser_says_what_it_said_before_lenses() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("teaser_snapshot");
+        TURN.hold().await;
         let app = shared_app().await;
         ensure_blog(app).await;
         let id = seed_post(app).await;
