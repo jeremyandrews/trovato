@@ -819,7 +819,6 @@ pub fn shared_site() -> &'static PerfSite {
 /// Whether this run regenerates expected counts.
 pub fn recording() -> bool {
     std::env::var("TROVATO_BLESS_COUNTS").as_deref() == Ok("1")
-        || std::env::var_os("TROVATO_PERF_RECORD").is_some()
 }
 
 /// Read the expected counts for one page, visitor and cache state.
@@ -861,6 +860,11 @@ pub fn check(visit: &Visit) {
 /// [`check`], for a request whose success answers `status` (a redirect after
 /// a form, `201` after a create).
 pub fn check_answered(visit: &Visit, status: u16) {
+    check_answered_in(visit, status, &expectations_path());
+}
+
+/// Check or regenerate a response in the supplied fixture directory.
+pub fn check_answered_in(visit: &Visit, status: u16, dir: &std::path::Path) {
     assert_eq!(
         visit.status, status,
         "{} answered {}: {}",
@@ -874,14 +878,14 @@ pub fn check_answered(visit: &Visit, status: u16) {
         visit.key
     );
     if recording() {
-        write_case(&expectations_path(), &visit.key, &visit.counts);
+        write_case(dir, &visit.key, &visit.counts);
         return;
     }
-    let Some(expected) = expected(&visit.key) else {
+    let Some(expected) = read_case(dir, &visit.key) else {
         panic!(
             "no expected counts for {} in {}; record them with TROVATO_BLESS_COUNTS=1.\nActual: {:#?}",
             visit.key,
-            expectations_path().display(),
+            dir.display(),
             visit.counts
         );
     };

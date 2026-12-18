@@ -290,7 +290,7 @@ described for contributors in `docs/performance-tests.md`:
 ```rust
 let site = shared_site();                       // built once per test binary
 let visit = site.visit("item", Visitor::Anonymous, Caches::Cold, &site.item_path).await;
-check(&visit);                                  // against tests/fixtures/performance_counts.toml
+check(&visit);                                  // against tests/fixtures/performance_counts/
 ```
 
 - **Deterministic.** The site is built once per test binary:
@@ -313,11 +313,11 @@ check(&visit);                                  // against tests/fixtures/perfor
 - **Pages.** Front page, an item page with comments, a category page (a tag
   page), a feed, search, the login page and the admin content list. Each is
   visited anonymous and logged in where both exist, cold and warm.
-- **Expected numbers** live in `tests/fixtures/performance_counts.toml`, one
+- **Expected numbers** live in `tests/fixtures/performance_counts/`, one
   table per `page.visitor.caches`. Each table holds the counts and every
   distinct statement by fingerprint, with how often it ran and its
   normalised text, so a change shows in review as the statement it is.
-  `TROVATO_PERF_RECORD=1` rewrites the file. A mismatch names every count and
+  `TROVATO_BLESS_COUNTS=1` rewrites each visited case file. A mismatch names every count and
   statement that changed.
 - A test proves the harness bites: it adds one `SELECT 1` to the item page
   (a header only the test router answers) and asserts that the counts go up

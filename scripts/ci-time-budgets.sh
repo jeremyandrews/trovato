@@ -402,7 +402,7 @@ EOF
     echo "inside the shard budget."
     return
   fi
-  local msg="this shard spent ${total} s normalized in its integration passes, over shard $2's ${limit} s budget in .config/ci-budgets.txt (the table above says where). Make the targets at the top faster; or, if the other shards have room, refresh their weights in .config/ci-test-weights.txt (docs/testing-ci.md, Remeasuring) so the partition moves targets off this one; or raise the budget with a reason by writing \`shard$2 <seconds>\` in .config/ci-budgets.txt, with the job's timeout-minutes"
+  local msg="this shard spent ${total} s normalized in its integration passes, over shard $2's ${limit} s budget in .config/ci-budgets.txt (the table above says where). Make the targets at the top faster; or, if the other shards have room, check the main weights refresh pull request (docs/testing-ci.md, Remeasuring) so the partition moves targets off this one; or raise the budget with a reason by writing \`shard$2 <seconds>\` in .config/ci-budgets.txt, with the job's timeout-minutes"
   if ! cache_hit "$d"; then
     echo "::warning::$msg. Not failed: this shard restored no exact cache, so its build is not comparable."
     return
@@ -448,7 +448,7 @@ cmd_drift() {
       # partition cannot place a few seconds better.
       if (m - x <= dflt && x - m <= dflt) next
       if (m > f * x || x > f * m)
-        printf "%s measured %.1f s (twice its faster pass, calibrated), against its weight of %s in .config/ci-test-weights.txt, more than %s times off. Change its line to: %s %.1f%s\n", k, m, x, f, k, m, sc[k]
+        printf "%s measured %.1f s (twice its faster pass, calibrated), against its weight of %s in .config/ci-test-weights.txt, more than %s times off. Investigate the timing change or check the main refresh pull request. Main refresh candidate: %s %.1f%s\n", k, m, x, f, k, m, sc[k]
     }' "$TMP/targets")
   if [ -n "$out" ]; then
     FAILED=0

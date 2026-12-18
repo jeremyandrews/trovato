@@ -525,7 +525,7 @@ skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
 
 ### The flake gate
 
-The gate is advisory until a full selection passes on `main`. Remove the job’s `continue-on-error: true` line then to restore blocking.
+The gate is advisory until a full selection passes on `main`. Remove the Run the flake gate step’s `continue-on-error: true` line then to restore blocking.
 
 `scripts/flake-gate.sh` (the `flake-gate` binary of `crates/ci-tools`, whose
 module docs in `src/flake_gate/mod.rs` are its specification) selects, by
@@ -931,9 +931,9 @@ ways out, and a reviewer sees which one was taken:
    `.config/slow-tests.txt` (it still fails at twice the time). For the suite,
    a new last line in `.config/ci-budgets.txt`: `suite <seconds> | <date and
    run>: <why the added time is worth it>`, the normalized seconds the gate
-   printed. A pull request that made the suite faster may add a lower one, and
-   one that refreshes the weights adds the total the gate printed for it,
-   since the weights are the index's scale. The `shard` budgets move only
+   printed. A pull request that made the suite faster may add a lower one.
+   Routine weights refreshes retain the existing suite budget. Check the
+   normalized total in the dispatched CI run before merging. The `shard` budgets move only
    with the Test job's `timeout-minutes` and the table above.
 
 The first baselines (2026-12-02), from the warm runs after B396 listed in the

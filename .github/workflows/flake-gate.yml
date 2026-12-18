@@ -50,7 +50,6 @@ env:
 jobs:
   flake-gate:
     name: Flake gate
-    continue-on-error: true
     runs-on: ubuntu-latest
     # Catches a hang only. The wait for the CI run's Build tests has its own
     # 50 minutes (the Test job's 40, and 10 for the run to appear); the gate
@@ -187,6 +186,8 @@ jobs:
           mkdir -p target/tmp
 
       - name: Run the flake gate
+        id: gate
+        continue-on-error: true
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         env:
           BASE: ${{ steps.select.outputs.base }}
@@ -196,13 +197,13 @@ jobs:
           ./scripts/flake-gate.sh --base "$BASE" --prebuilt target/ci-prebuilt/manifest.txt 2>&1 | tee "$RUNNER_TEMP/gate.log"
           echo "the flake gate's own run: $(( $(date +%s) - start )) s"
       - name: Summarize gate failures
-        if: failure()
+        if: steps.gate.outcome == 'failure'
         run: |
           if test -f "$RUNNER_TEMP/gate.log"; then
             awk '/^::error::/ { sub(/^::error::/, ""); print "    " $0 }' "$RUNNER_TEMP/gate.log" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Keep every process's output of a failed gate
-        if: ${{ failure() && steps.select.outputs.selected != '0' }}
+        if: ${{ steps.gate.outcome == 'failure' && steps.select.outputs.selected != '0' }}
         uses: actions/upload-artifact@v4
         with:
           name: flake-gate-logs

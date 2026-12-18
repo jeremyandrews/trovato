@@ -1809,6 +1809,16 @@ fn the_promoted_front_page_costs_the_same_at_5_and_10_items() {
 
 #[test]
 fn count_files_round_trip_independently() {
+    if std::env::var_os("COUNT_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "count_files_round_trip_independently"])
+            .env("TROVATO_BLESS_COUNTS", "1")
+            .env("COUNT_CHILD", "1")
+            .status()
+            .expect("run recording test");
+        assert!(status.success());
+        return;
+    }
     let dir = tempfile::tempdir().expect("temporary counts");
     let key = "item.anonymous.warm";
     let original = expected(key).expect("recorded item counts");
@@ -1818,7 +1828,16 @@ fn count_files_round_trip_independently() {
     common::perf::write_case(dir.path(), "other", &original);
     let other = dir.path().join("other.toml");
     let before = std::fs::read(&other).expect("other case");
-    common::perf::write_case(dir.path(), key, &changed);
+    common::perf::check_answered_in(
+        &common::perf::Visit {
+            status: 200,
+            counts: changed.clone(),
+            key: key.into(),
+            body: String::new(),
+        },
+        200,
+        dir.path(),
+    );
     assert_eq!(common::perf::read_case(dir.path(), key), Some(changed));
     assert_eq!(std::fs::read(other).expect("other case"), before);
     assert_eq!(dir.path().read_dir().expect("cases").count(), 2);

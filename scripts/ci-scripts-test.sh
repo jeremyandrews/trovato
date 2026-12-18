@@ -491,10 +491,19 @@ expect "shard: a missing pass report fails" 1 tb shard "$WORK/s/nopass" 1
 # Weights drift, over every shard.
 mkshard "$WORK/d/1" 700 300 true 20 10 1
 mkshard "$WORK/d/2" 700 300 true 20 10 1
+mkdir -p "$WORK/run"
+cp -R "$WORK/d/1" "$WORK/run/test-timings-shard-1"
+expect "refresh: complete one shard matrix" 0 scripts/ci-complete-timings.sh "$WORK/run" 1
+expect "refresh: missing second shard" 1 scripts/ci-complete-timings.sh "$WORK/run" 2
+rm "$WORK/run/test-timings-shard-1/pass-2.txt"
+expect "refresh: missing pass" 1 scripts/ci-complete-timings.sh "$WORK/run" 1
+expect "refresh dispatches CI" 0 grep -F 'gh workflow run ci.yml --ref "$BRANCH"' .github/workflows/refresh-weights.yml
+expect "refresh dispatches flake gate" 0 grep -F 'gh workflow run flake-gate.yml --ref "$BRANCH"' .github/workflows/refresh-weights.yml
+expect "gate step preserves failure outcome" 0 grep -F "steps.gate.outcome == 'failure'" .github/workflows/flake-gate.yml
 expect "drift: targets near their weights pass" 0 tb drift "$WORK/d/1"
 mkshard "$WORK/d/far" 700 300 true 45 10 1
 expect "drift: 90 s against a weight of 40 fails" 1 tb drift "$WORK/d/far"
-tb_has "drift: the failure gives the line to write" "Change its line to: trovato-kernel::a_test 90.0"
+tb_has "drift: the failure gives the main refresh candidate" "Main refresh candidate: trovato-kernel::a_test 90.0"
 tb_has "drift: and the file" ".config/ci-test-weights.txt"
 mkshard "$WORK/d/fast" 700 300 true 8 10 1
 expect "drift: 16 s against a weight of 40 fails too" 1 tb drift "$WORK/d/fast"
@@ -525,13 +534,13 @@ mkdrift "$WORK/d/slowrunner" 54 30
 expect "drift: 2.7 times its weight on a runner 1.5 times slower is 1.8 times at the index, and passes" 0 db drift "$WORK/d/slowrunner"
 mkdrift "$WORK/d/outlier" 50 20
 expect "drift: 2.5 times its weight with the others on theirs fails" 1 db drift "$WORK/d/outlier"
-tb_has "drift: and gives the line at the index" "Change its line to: trovato-kernel::w1_test 100.0"
+tb_has "drift: and gives the line at the index" "Main refresh candidate: trovato-kernel::w1_test 100.0"
 expect "drift: on main it warns instead" 0 env REPORT_ONLY=1 BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/far"
 tb_has "drift: and still says so" "::warning::trovato-kernel::a_test measured 90.0 s"
 expect "drift: a missing shard fails" 1 tb drift "$WORK/d/1" "$WORK/d/no-such-shard"
 mkshard "$WORK/d/with space" 700 300 true 45 10 1
 expect "drift: a directory with a space in its name is one directory" 1 tb drift "$WORK/d/with space"
-tb_has "drift: and is read" "Change its line to: trovato-kernel::a_test 90.0"
+tb_has "drift: and is read" "Main refresh candidate: trovato-kernel::a_test 90.0"
 mkshard "$WORK/d/junk" 700 300 true 20 10 1; echo "trovato-kernel::a_test soon" >> "$WORK/d/junk/pass-2.txt"
 expect "drift: a line whose time is not a number fails" 1 tb drift "$WORK/d/junk"
 
@@ -568,7 +577,7 @@ tb_has "suite: its index says so" "runner index 1.300"
 tb_has "suite: and it is normalized away" "the suite: 240 s of normalized test time"
 mksuite "$WORK/u/new" 5 5 new_test 7.5
 expect "suite: a new target adding 15 s, 6.3%, fails" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/new
-tb_has "suite: the failure gives the line to write" "suite 255 | <date and run>: <why the added time is worth it>"
+tb_has "suite: the failure gives the main refresh candidate" "suite 255 | <date and run>: <why the added time is worth it>"
 tb_has "suite: and the file" ".config/ci-budgets.txt"
 mksuite "$WORK/u/newslow" 6.5 6.5 new_test 9.75
 expect "suite: the same new target on a slow runner fails too" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/newslow

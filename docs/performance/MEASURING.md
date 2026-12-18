@@ -96,7 +96,7 @@ measure() (   # measure <label> <build>
     --label "$label" --out "$out/warm-$label.json"
 
   # Warm, signed in: the editor's content list as the administrator
-  # (performance_counts.toml's admin_content.admin rows).
+  # (performance_counts/'s admin_content.admin rows).
   sleep 45; scripts/bench.sh --pages admin --login gen_admin:bench-password-1 --runs 3 \
     --label "$label" --out "$out/warm-admin-$label.json"
 

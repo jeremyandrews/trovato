@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  actions: read
+  actions: write
   contents: write
   pull-requests: write
 
@@ -22,12 +22,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Measure recent main runs
         run: |
-          gh run list --workflow ci.yml --event push --branch main --status success --limit 8 --json databaseId --jq '.[].databaseId' > runs
-          test -s runs
+          gh run list --workflow ci.yml --event push --branch main --status success --limit 8 --json databaseId --jq '.[].databaseId' > candidates
+          : > runs
           while read -r id; do
-            gh run download "$id" -p 'test-timings-shard-*' -D "samples/$id"
-            for shard in {1..6}; do test -d "samples/$id/test-timings-shard-$shard"; done
-          done < runs
+            total=$(gh run view "$id" --json jobs --jq '[.jobs[].name | select(startswith("Test (shard "))] | length')
+            if gh run download "$id" -p "test-timings-shard-*" -D "samples/$id" &&
+               scripts/ci-complete-timings.sh "samples/$id" "$total"; then
+              echo "$id" >> runs
+            else
+              echo "::notice::Skipping incomplete timing run $id"
+              rm -rf "samples/$id"
+            fi
+          done < candidates
+          test -s runs
           scripts/ci-refresh-weights.sh samples/*/test-timings-shard-* > weights
           mv weights .config/ci-test-weights.txt
           if ! git diff --quiet -- .config/ci-test-weights.txt; then echo "changed=yes" >> "$GITHUB_ENV"; fi
@@ -51,6 +58,11 @@ jobs:
           else
             gh pr create --base main --head "$BRANCH" --title 'Refresh integration test weights' --body "$body"
           fi
+      - name: Start checks on the published branch
+        if: steps.publish.outcome == 'success'
+        run: |
+          gh workflow run ci.yml --ref "$BRANCH"
+          gh workflow run flake-gate.yml --ref "$BRANCH"
       - name: Show unpublished changes
         if: steps.publish.outcome == 'failure'
         run: |
