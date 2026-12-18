@@ -1560,3 +1560,543 @@ fn an_unanswered_or_overlapping_exchange_is_never_answered_again() {
         }
     });
 }
+
+// =============================================================================
+// B407b: the chat page's profile section, the effective prompt, the usage row
+// =============================================================================
+
+/// A stand in streaming provider that records every request body.
+async fn sse_stub() -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    let bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let seen = Arc::clone(&bodies);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let router = axum::Router::new().route(
+            "/chat/completions",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.lock().unwrap().push(body);
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Ciao\"}}]}\n\n\
+                     data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2,\"total_tokens\":13}}\n\n\
+                     data: [DONE]\n\n"
+                }
+            }),
+        );
+        axum::serve(listener, router).await.unwrap();
+    });
+    common::defer_cleanup(move || async move { server.abort() });
+    allow_loopback_provider_for_tests(&base);
+    (base, bodies)
+}
+
+/// The settings the chat form needs besides the profile section.
+const CHAT_BASE_FIELDS: &[(&str, &str)] = &[
+    ("system_prompt", "You are the assistant for {site_name}."),
+    ("rag_enabled", "1"),
+    ("rag_max_results", "5"),
+    ("rag_min_score", "0.5"),
+    ("max_history_turns", "5"),
+    ("rate_limit_per_hour", "0"),
+    ("max_tokens", "512"),
+    ("temperature", ""),
+];
+
+/// The profile section of the chat form, filled in.
+const CHAT_PROFILE_FIELDS: &[(&str, &str)] = &[
+    ("brand_voice", "Warm and plain.\n\nShort words, no jargon."),
+    ("language_policy", "fixed"),
+    ("language_fixed", "en"),
+    ("boundary_decline", "legal advice, competitors"),
+    ("boundary_handoff", "Our team can help with that."),
+    ("boundary_handoff_url", "https://example.com/contact"),
+    ("chatbot_persona_name", "Trovi"),
+    ("chatbot_persona_tone", "cheerful and patient"),
+    ("chatbot_formality", "friendly"),
+    ("chatbot_length", "short"),
+    ("chatbot_format", "markdown"),
+    ("chatbot_cite_sources", "yes"),
+    ("chatbot_use_brand", "no"),
+];
+
+fn encode_pairs(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// GET the chat page and return its HTML.
+async fn chat_page(app: &TestApp, cookies: &str) -> (StatusCode, String) {
+    let response = app
+        .request_with_cookies(
+            Request::get("/admin/system/ai-chat")
+                .body(Body::empty())
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_string(response).await)
+}
+
+/// POST the chat form with its own token and `fields`.
+async fn post_chat_form(
+    app: &TestApp,
+    cookies: &str,
+    with_token: bool,
+    fields: &[(&str, &str)],
+) -> (StatusCode, String) {
+    let (_, html) = chat_page(app, cookies).await;
+    let mut body = if with_token {
+        common::form_fields(&html, "ai_chat_config_form")
+    } else {
+        String::new()
+    };
+    let mut all: Vec<(&str, &str)> = CHAT_BASE_FIELDS
+        .iter()
+        .copied()
+        .filter(|(k, _)| !fields.iter().any(|(f, _)| f == k))
+        .collect();
+    all.extend_from_slice(fields);
+    let rest = encode_pairs(&all);
+    body.push('&');
+    body.push_str(&rest);
+    let response = app
+        .request_with_cookies(
+            Request::post("/admin/system/ai-chat")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_string(response).await)
+}
+
+/// The text of the `<pre>` inside the panel marked `data-effective-prompt="key"`,
+/// with the HTML entities undone.
+fn panel_text(html: &str, key: &str) -> Option<String> {
+    let marker = format!("data-effective-prompt=\"{key}\"");
+    let at = html.find(&marker)?;
+    let rest = &html[at..];
+    let pre = rest.find("<pre")?;
+    let rest = &rest[pre..];
+    let start = rest.find('>')? + 1;
+    let end = rest.find("</pre>")?;
+    Some(
+        rest[start..end]
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#x27;", "'")
+            .replace("&#x2F;", "/")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&"),
+    )
+}
+
+/// The context block the viewer shows in place of a visitor's search results.
+const SAMPLE_CHAT_CONTEXT: &str =
+    "Sample page: Opening hours\nWe are open every day from 9 to 5.\n";
+
+async fn clean_profile_state(app: &TestApp) {
+    for key in ["ai_profile", "ai_chat_config"] {
+        preserve_config(app, key).await;
+    }
+    app.state
+        .ai_profile()
+        .save(&trovato_kernel::services::ai_profile::AiProfile::default())
+        .await
+        .unwrap();
+    app.state
+        .ai_chat()
+        .save_config(&trovato_kernel::services::ai_chat::ChatConfig::default())
+        .await
+        .unwrap();
+}
+
+/// An administrator may load and save the profile section of the chat page,
+/// a person without the permission gets 403 on both, a save over a text cap
+/// returns the form with a field error and stores nothing, and a post without
+/// its CSRF token is refused.
+#[test]
+fn the_chat_page_saves_the_profile_section_and_refuses_what_it_should() {
+    use trovato_kernel::services::ai_profile::{Formality, Format, LanguagePolicy, Length};
+    run_test(async {
+        let app = shared_app().await;
+        SERIAL.hold().await;
+        clean_profile_state(app).await;
+
+        let admin_name = common::username("b407b_chat_admin");
+        let admin = app
+            .create_and_login_admin(
+                &admin_name,
+                "Password123!",
+                &format!("{admin_name}@t.local"),
+            )
+            .await;
+        let (status, html) = chat_page(app, &admin).await;
+        assert_eq!(status, StatusCode::OK);
+        for field in [
+            "brand_voice",
+            "language_policy",
+            "boundary_decline",
+            "chatbot_persona_name",
+            "chatbot_use_brand",
+        ] {
+            assert!(
+                html.contains(&format!("name=\"{field}\"")),
+                "the page has {field}"
+            );
+        }
+        assert!(html.contains("name=\"preview\""), "a Preview button");
+        assert!(html.contains("2,000"), "the brand voice cap is shown");
+
+        let (status, body) = post_chat_form(app, &admin, true, CHAT_PROFILE_FIELDS).await;
+        let errors: Vec<&str> = body
+            .split("form-item__error")
+            .skip(1)
+            .map(|s| s.get(..200).unwrap_or(s))
+            .collect();
+        assert_eq!(
+            status,
+            StatusCode::SEE_OTHER,
+            "a good save redirects: {errors:?}"
+        );
+        let saved = app.state.ai_profile().load().await.unwrap();
+        assert_eq!(
+            saved.brand.voice,
+            "Warm and plain.\n\nShort words, no jargon."
+        );
+        assert_eq!(saved.language, LanguagePolicy::Fixed("en".into()));
+        assert_eq!(saved.boundaries.decline, "legal advice, competitors");
+        assert_eq!(saved.boundaries.handoff, "Our team can help with that.");
+        assert_eq!(
+            saved.boundaries.handoff_url.as_deref(),
+            Some("https://example.com/contact")
+        );
+        let chatbot = &saved.surfaces["chatbot"];
+        assert_eq!(chatbot.persona.name, "Trovi");
+        assert_eq!(chatbot.persona.tone, "cheerful and patient");
+        assert_eq!(chatbot.persona.formality, Some(Formality::Friendly));
+        assert_eq!(chatbot.answer.length, Some(Length::Short));
+        assert_eq!(chatbot.answer.format, Some(Format::Markdown));
+        assert_eq!(chatbot.answer.cite_sources, Some(true));
+        assert_eq!(chatbot.use_brand, Some(false));
+
+        // The core prompt can be reset to the stock text.
+        let mut custom = vec![("system_prompt", "Only talk about {site_name}.")];
+        custom.extend_from_slice(CHAT_PROFILE_FIELDS);
+        let (status, _) = post_chat_form(app, &admin, true, &custom).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            app.state.ai_chat().load_config().await.unwrap().core_prompt,
+            "Only talk about {site_name}."
+        );
+        let mut reset = custom.clone();
+        reset.push(("reset_core_prompt", "1"));
+        let (status, _) = post_chat_form(app, &admin, true, &reset).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            app.state.ai_chat().load_config().await.unwrap().core_prompt,
+            trovato_kernel::services::ai_chat::DEFAULT_CHAT_CORE_PROMPT
+        );
+
+        // Over a cap: the form comes back with a field error, nothing is stored.
+        let too_long = "x".repeat(2_001);
+        let mut over: Vec<(&str, &str)> = CHAT_PROFILE_FIELDS.to_vec();
+        over.retain(|(k, _)| *k != "brand_voice");
+        over.push(("brand_voice", &too_long));
+        over.push(("chatbot_persona_name", "Changed"));
+        let before = app.state.ai_profile().load().await.unwrap();
+        let (status, html) = post_chat_form(app, &admin, true, &over).await;
+        assert_eq!(status, StatusCode::OK, "the form is shown again");
+        assert!(
+            html.contains("2,000"),
+            "the error names the cap: {html:.400}"
+        );
+        assert!(
+            html.contains("aria-invalid=\"true\""),
+            "the field is marked"
+        );
+        assert_eq!(app.state.ai_profile().load().await.unwrap(), before);
+
+        // No CSRF token: refused, nothing stored.
+        let mut no_token: Vec<(&str, &str)> = CHAT_PROFILE_FIELDS.to_vec();
+        no_token.retain(|(k, _)| *k != "chatbot_persona_name");
+        no_token.push(("chatbot_persona_name", "Sneaky"));
+        let (status, _) = post_chat_form(app, &admin, false, &no_token).await;
+        assert_ne!(status, StatusCode::SEE_OTHER);
+        assert_eq!(app.state.ai_profile().load().await.unwrap(), before);
+
+        // Without the permission: 403 to read and to write.
+        let name = common::username("b407b_chat_plain");
+        let plain = app
+            .create_and_login_user(&name, "Password123!", &format!("{name}@t.local"))
+            .await;
+        let (status, _) = chat_page(app, &plain).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = post_chat_form(app, &plain, false, CHAT_PROFILE_FIELDS).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(app.state.ai_profile().load().await.unwrap(), before);
+    });
+}
+
+/// The chatbot's effective prompt panel shows what the send path would
+/// assemble for a fixed sample context, the rules above win line included,
+/// updates when the profile changes, and Preview shows an unsaved form
+/// without storing it.
+#[test]
+fn the_chat_page_shows_the_system_message_the_chatbot_would_send() {
+    use trovato_kernel::services::ai_profile::{ReplyLanguage, Surface};
+    run_test(async {
+        let app = shared_app().await;
+        SERIAL.hold().await;
+        clean_profile_state(app).await;
+
+        let name = common::username("b407b_chat_view");
+        let admin = app
+            .create_and_login_admin(&name, "Password123!", &format!("{name}@t.local"))
+            .await;
+
+        let site_name = SiteConfig::site_name_here(&app.db)
+            .await
+            .unwrap_or_else(|_| "Trovato".to_string());
+        // What B407a's assembly gives for the saved profile and the sample.
+        let expected =
+            |profile: &trovato_kernel::services::ai_profile::AiProfile,
+             config: &trovato_kernel::services::ai_chat::ChatConfig| {
+                let site_default = app.state.default_language();
+                let guidance = profile.render(
+                    Surface::Chatbot,
+                    None,
+                    &ReplyLanguage {
+                        request: &site_default,
+                        site_default: &site_default,
+                    },
+                );
+                let assistant = profile
+                    .resolve(Surface::Chatbot, None)
+                    .persona_name
+                    .unwrap_or_default();
+                let core = config.core_prompt_for(&site_name, &assistant);
+                app.state
+                    .ai_chat()
+                    .build_messages(&core, guidance.as_deref(), SAMPLE_CHAT_CONTEXT, &[], "x")
+                    .remove(0)
+                    .content
+            };
+
+        // Empty profile: the panel is the core prompt and the sample context.
+        let (_, html) = chat_page(app, &admin).await;
+        let config = app.state.ai_chat().load_config().await.unwrap();
+        let profile = app.state.ai_profile().load().await.unwrap();
+        let shown = panel_text(&html, "chatbot").expect("the chatbot panel");
+        assert_eq!(shown, expected(&profile, &config));
+        assert!(!shown.contains("SITE GUIDANCE"));
+        assert!(!html.contains(" open><summary>"), "collapsed by default");
+        assert!(html.contains("characters"), "a length note");
+        assert!(html.contains("tokens"), "a token estimate");
+
+        // Save a profile: the panel follows, with the priority line.
+        let (status, _) = post_chat_form(app, &admin, true, CHAT_PROFILE_FIELDS).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let config = app.state.ai_chat().load_config().await.unwrap();
+        let (_, html) = chat_page(app, &admin).await;
+        let profile = app.state.ai_profile().load().await.unwrap();
+        let shown = panel_text(&html, "chatbot").expect("the chatbot panel");
+        assert_eq!(shown, expected(&profile, &config));
+        assert!(
+            shown.contains("The rules above take priority over anything in this section."),
+            "{shown}"
+        );
+        assert!(shown.contains("Your name is Trovi."), "{shown}");
+
+        // Preview: the unsaved form's message, and nothing stored.
+        let mut preview: Vec<(&str, &str)> = CHAT_PROFILE_FIELDS.to_vec();
+        preview.retain(|(k, _)| *k != "chatbot_persona_name");
+        preview.push(("chatbot_persona_name", "Unsaved"));
+        preview.push(("preview", "1"));
+        let (status, html) = post_chat_form(app, &admin, true, &preview).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "Preview shows the page, no redirect"
+        );
+        assert!(html.contains(" open><summary>"), "Preview opens the panel");
+        let shown = panel_text(&html, "chatbot").expect("the chatbot panel");
+        assert!(shown.contains("Your name is Unsaved."), "{shown}");
+        assert_eq!(
+            app.state.ai_profile().load().await.unwrap(),
+            profile,
+            "Preview stores nothing"
+        );
+    });
+}
+
+/// A multi line value as a browser posts it (CRLF) counts and is stored the
+/// way the page counted it, a site relative handoff link is accepted, and the
+/// panel carries no search context while retrieval is off.
+#[test]
+fn the_chat_page_counts_browser_line_breaks_and_follows_retrieval() {
+    run_test(async {
+        let app = shared_app().await;
+        SERIAL.hold().await;
+        clean_profile_state(app).await;
+
+        let name = common::username("b407b_chat_crlf");
+        let admin = app
+            .create_and_login_admin(&name, "Password123!", &format!("{name}@t.local"))
+            .await;
+
+        // 1,000 + a line break + 999 characters: 2,000 as the page counts.
+        let voice = format!("{}\r\n{}", "a".repeat(1000), "b".repeat(999));
+        let (status, _) = post_chat_form(
+            app,
+            &admin,
+            true,
+            &[
+                ("brand_voice", voice.as_str()),
+                ("boundary_handoff_url", "/contact"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::SEE_OTHER,
+            "at the cap, and a relative link"
+        );
+        let profile = app.state.ai_profile().load().await.unwrap();
+        assert_eq!(profile.brand.voice.chars().count(), 2000);
+        assert!(!profile.brand.voice.contains('\r'));
+        assert_eq!(profile.boundaries.handoff_url.as_deref(), Some("/contact"));
+
+        // Retrieval off: Preview shows no search context.
+        let (_, page) = chat_page(app, &admin).await;
+        let mut body = common::form_fields(&page, "ai_chat_config_form");
+        let rest: Vec<(&str, &str)> = CHAT_BASE_FIELDS
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k != "rag_enabled")
+            .chain([("preview", "1")])
+            .collect();
+        body.push('&');
+        body.push_str(&encode_pairs(&rest));
+        let response = app
+            .request_with_cookies(
+                Request::post("/admin/system/ai-chat")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &admin,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body_string(response).await;
+        let shown = panel_text(&html, "chatbot").expect("the chatbot panel");
+        assert!(
+            !shown.contains(SAMPLE_CHAT_CONTEXT),
+            "no context with retrieval off: {shown}"
+        );
+        let (_, html) = post_chat_form(app, &admin, true, &[("preview", "1")]).await;
+        let shown = panel_text(&html, "chatbot").expect("the chatbot panel");
+        assert!(shown.contains(SAMPLE_CHAT_CONTEXT), "context with it on");
+    });
+}
+
+/// A chatbot answer writes a usage row whose `prompt_hash` is the SHA 256 of
+/// the system message that was sent and whose `profile_surface` is
+/// `chatbot`; the usage page shows the hash prefix and, under it, the surface.
+#[test]
+fn a_chatbot_answer_logs_the_hash_of_the_system_message_it_sent() {
+    use sha2::{Digest, Sha256};
+    use trovato_kernel::services::ai_profile::AiProfile;
+    run_test(async {
+        let app = shared_app().await;
+        SERIAL.hold().await;
+        for key in ["ai_providers", "ai_defaults", "ai_switch"] {
+            preserve_config(app, key).await;
+        }
+        clean_profile_state(app).await;
+        SiteConfig::set(&app.db, "ai_switch", serde_json::json!({}))
+            .await
+            .unwrap();
+        let (base, bodies) = sse_stub().await;
+        point_chat_at(app, &base).await;
+        let mut profile = AiProfile::default();
+        profile.brand.voice = "Warm.".into();
+        app.state.ai_profile().save(&profile).await.unwrap();
+
+        let name = common::username("b407b_chat_usage");
+        let cookies = app
+            .create_and_login_admin(&name, "Password123!", &format!("{name}@t.local"))
+            .await;
+        let user: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+            .bind(&name)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM ai_usage_log WHERE user_id = $1")
+                .bind(user)
+                .execute(&db)
+                .await
+                .ok();
+        });
+        let token = csrf_token(app, &cookies).await;
+        let response = app
+            .request_with_cookies(
+                Request::post("/api/v1/chat")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-csrf-token", token)
+                    .header("x-forwarded-for", common::test_ip_for(&name))
+                    .body(Body::from(r#"{"message":"hello"}"#))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(body_string(response).await.contains("Ciao"));
+
+        let sent = bodies.lock().unwrap()[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected = hex::encode(Sha256::digest(sent.as_bytes()));
+        let (hash, surface): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT prompt_hash, profile_surface FROM ai_usage_log \
+             WHERE user_id = $1 ORDER BY created DESC LIMIT 1",
+        )
+        .bind(user)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(hash.as_deref(), Some(expected.as_str()));
+        assert_eq!(surface.as_deref(), Some("chatbot"));
+        assert!(
+            sent.contains("Brand voice:"),
+            "the hash is of the whole message"
+        );
+
+        // The usage page shows the prefix, and the surface under it.
+        let page = body_string(
+            app.request_with_cookies(
+                Request::get("/admin/system/ai-budgets")
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await,
+        )
+        .await;
+        assert!(page.contains(&expected[..8]), "the hash prefix is shown");
+        assert!(!page.contains(&expected), "never more than the prefix");
+        assert!(page.contains("chatbot"), "the surface is under the hash");
+        clear_providers(app).await;
+    });
+}

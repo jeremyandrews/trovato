@@ -115,6 +115,7 @@ in the classes below that this pull request does not fix, and
 | `external_login_test` | `oidc_callback_matches_verified_email_and_rotates_the_login_session` | process-local lock: the registration mode under `REGISTRATION` | fixed: `SiteLock("user_registration")` (two at once: 2 of 2 processes pass in the full local pass) |
 | `field_access_group_roles_test` | `a_write_is_gated_by_the_tier_of_the_items_own_group`, `one_viewer_holds_a_different_tier_on_each_group` | process-local lock: `plugin.trovato_field_access_ref.field_rules` under `RULES` | fixed: 40 of 40 processes pass |
 | `field_access_write_test` | `a_denied_field_is_in_neither_the_revision_preview_nor_the_compare`, `creating_an_item_with_a_denied_field_is_refused`, `editing_a_denied_field_is_refused_and_the_stored_value_survives`, `the_edit_form_shows_neither_the_input_nor_the_value` | unguarded network-wide state: `trovato_field_access_ref`'s `plugin_status` row switched off after every test | fixed: the plugin's status row under `SiteLock("plugin:trovato_field_access_ref")`, alone for the build, shared for each switch-off (two at once, 20 runs: 40 of 40 processes pass) |
+| `field_constraints_test` | `an_update_is_judged_again_against_the_locked_row` | counts disturbed (BG106c): the item cache generation; the other copy's item writes bump it, which clears this process's item cache between the test's two reads, so the stale copy it needs is gone ("the premise: the cache was not told", lane B) | fixed: the test reads and updates through an `ItemService` of the app's parts with a cache of its own, which no generation watcher clears (a `SiteLock("cache_generation:items")` around the file was tried first and failed the gate once in 20: a bump sent before the lock changed hands still reached this process's watcher after it) |
 | `form_pipeline_test` | `a_non_admin_editor_adds_another_value`, `b83c_the_pathauto_patterns_form_is_a_pipeline_form`, `b83c_the_site_search_forms_are_get_pipeline_forms` | state left by another target: `language_prefix_default` left on; fixture plugins switched off by `restore_plugins` | fixed: `language_prefix_default` by the writers and the fixture; refusals and submit counts under `SiteLock("form_pipeline_refusals")`; the fixture plugins' status rows under `SiteLock("plugin:form_pipeline_fixtures")`, alone for the build, shared for each switch-off (two at once, 20 runs: 40 of 40 processes pass) |
 | `front_page_test` | `a_promoted_teaser_links_its_alias_with_the_language_prefix`, `a_translated_front_page_offers_its_translations`, `front_page_set_to_a_plugin_route_renders_it`, `promoted_item_behind_newer_published_items_is_listed`, `the_admin_form_saves_only_a_path_that_resolves` | process-local lock: `site_front_page` under `FRONT_PAGE` | fixed: 40 of 40 processes pass; BG106b also: the site form post holds `SiteLock("user_registration")` and the `llms.txt` test `SiteLock("llms_txt")` (two at once: 2 of 2 processes pass in the full local pass) |
 | `gather_access_test` | `whole_fields_projection_drops_denied_fields` | unguarded network-wide state: the field access plugin's `plugin_status` row restored or deleted while the other copy builds its app | fixed: the save, enable, boot and restore of the plugin's status row as one `SiteLock("plugin:trovato_field_access_ref")` turn (two at once, 20 runs: 40 of 40 processes pass) |
@@ -122,7 +123,7 @@ in the classes below that this pull request does not fix, and
 | `gather_relationship_bench_test` | `relationship_gathers_meet_their_budgets` (ignored benchmark) | counts disturbed: the same seed and plans as `gather_relationship_plan_test` | fixed: `SiteLock("gather_relationship_seed:relationship_gathers_meet_their_budgets")` (two at once: 2 of 2 processes pass in the full local pass) |
 | `gather_relationship_plan_test` | `relationship_gathers_keep_their_indexes` | counts disturbed: the other copy's 100k row seed transaction holds the xmin horizon; the plan changes | fixed: `SiteLock("gather_relationship_seed:relationship_gathers_keep_their_indexes")` around the seed and the plans (two at once: 2 of 2 processes pass in the full local pass) |
 | `gather_relationship_sql_test` | `related_table_filters_and_sorts_return_the_right_rows` | fixed names: fixed tables `test_follow`, `test_bookmark` and type `gather_relsql_test` | fixed: `SiteLock("gather_relationship_sql_tables")` around the test, and a `defer_cleanup` that drops the tables and the type (two at once: 2 of 2 processes pass in the full local pass) |
-| `gather_semantic_test` | `embedding_search_feeds_gather_when_pgvector_available` | fixed names: the same conference item and model `pf4-test-model`; each deletes the other's embedding | fixed: an embedding model name of its own per call, removed by item and model with `defer_cleanup` (two at once, 20 runs: 40 of 40 processes pass) |
+| `gather_semantic_test` | `embedding_search_feeds_gather_when_pgvector_available` | fixed names: the same conference item and model `pf4-test-model`; each deletes the other's embedding | fixed: an embedding model name of its own per call, removed by item and model with `defer_cleanup` (two at once, 20 runs: 40 of 40 processes pass); BG106c: `semantic_relevance_order_default_and_sort_override` ranked by the fixed model `pf41-relevance-model`, so each copy read the other's three embeddings too; it now takes a model of its own from `common::owned_name`. Its neighbours `embedding_search_feeds_gather_when_pgvector_available` and `id_in_rewrite_selects_only_listed_items` took the first conference items by title, which can be the other copy's items as it deletes them ("stored embedding should be found", "exactly the two listed ids should match"); all three now create their conference items with `own_conference`, removed by `defer_cleanup` |
 | `gather_tile_test` | `a_gather_tile_costs_the_same_queries_for_one_row_as_for_six` | process-local lock: query counts under the in-process `COUNTS` lock | fixed: 40 of 40 processes pass |
 | `geo_slot_test` | `a_provider_is_never_called_faster_than_its_interval`, `failure_answers_are_not_cached`, `the_nominatim_plugin_meets_the_geocode_contract` | process-local lock: Nominatim `base_url` and `contact_email` under `NOMINATIM_TURN` | fixed: 40 of 40 processes pass |
 | `group_conversation_bench_test` | `a_million_conversations` (ignored benchmark) | fixed names: the conversation seed `group_conversation_plan_test` also uses | fixed: `SiteLock("conversation_seed:a_million_conversations")` (two at once: 2 of 2 processes pass in the full local pass) |
@@ -225,6 +226,7 @@ in the classes below that this pull request does not fix, and
 | `update_banner_test` | `an_admin_sees_an_alarm_for_a_security_release`, `no_banner_when_the_stored_release_is_older_than_the_running_one` | process-local lock: `update_status` under `BANNER_LOCK` | fixed: 40 of 40 processes pass |
 | `upload_limits_test` | `a_refused_file_record_does_not_block_its_later_deletion`, `a_role_limit_raises_the_limit_for_its_holders`, `import_refuses_an_over_limit_file_per_record_and_continues`, `nothing_set_means_ten_mebibytes`, `the_admin_page_saves_and_validates_the_limits`, `the_anonymous_role_applies_to_the_anonymous_user`, `the_block_editor_upload_enforces_the_limit`, `the_limit_the_server_reports_to_a_form_is_the_one_enforced`, `the_shown_limit_is_reachable_by_some_allowed_type`, `the_type_limit_caps_a_role_limit` | process-local lock: `upload_limits` under `LIMITS` | fixed: 40 of 40 processes pass |
 | `url_alias_test` | every test in the file | fixed names: fixed aliases (`/about-us`, `/my-page`, `/original-path`, ...) | fixed: a `SiteLock("url_alias_test:<test>")` per test (two at once: 2 of 2 processes pass in the full local pass) |
+| `user_export_plugins_test` | `large_sets_are_complete_and_a_failed_read_is_named` | fixed names (BG106c): 501 editing locks on entity ids `n1` to `n501`, the table's whole key, in both copies (duplicate key `editing_lock_pkey`) | fixed: entity ids under a prefix from `common::owned_name` |
 | `user_without_mail_test` | (whole file) | unguarded network-wide state: the registration mode saved and restored by `set_registration` with no lock | fixed: `set_registration` takes `common::USER_REGISTRATION` (two at once: 2 of 2 processes pass in the full local pass) |
 | `webauthn_authentication_test` | `a_counter_regression_is_rejected_and_flags_without_revoking` | fixed names: fixed user `wa_auth_counter`, whose credentials the other copy deletes | fixed: a `SiteLock("webauthn_authentication_test:<test>")` per test around its fixed users (two at once: 2 of 2 processes pass in the full local pass) |
 | `webauthn_management_test` | every test in the file | fixed names: the fixed users `fresh_user` clears of credentials | fixed: a `SiteLock("webauthn_management_test:<test>")` per test (two at once: 2 of 2 processes pass in the full local pass) |
@@ -315,7 +317,11 @@ point (render snapshots), a `SiteLock` around the whole test. BG106b did
 this for 29 of the 30 rows in this class (the 18 first found and 12 more):
 names from `common::username` or a UUID's random tail where the name is
 free, and a `SiteLock` per test or per fixture where the fixed name is the
-point; `gather_semantic_test` is still open.
+point; `gather_semantic_test` stayed open. BG106c fixed the two the gate
+still failed on BG106b's last head (run
+[50226782812](https://github.com/jeremyandrews/trovato/actions/runs/50226782812)):
+`gather_semantic_test`, a fixed embedding model and conference items taken by title, and
+`user_export_plugins_test`, fixed editing lock ids.
 
 ## Unguarded network-wide state
 
@@ -393,8 +399,14 @@ of a table another copy is seeding in one long transaction.
 counted one, or hold back the xmin horizon that `VACUUM ANALYZE` needs.
 
 **Fix.** A `SiteLock` around the counted section, named for what the
-writers change. BG106b did this for 5 of the 6 rows in this class (3 first
-found and 3 more); `group_test` is still open.
+writers change. BG106b did this for all 6 rows in this class (3 first
+found and 3 more), `group_test` last. BG106c added `field_constraints_test`, which
+the gate still failed on BG106b's last head (run
+[50226782812](https://github.com/jeremyandrews/trovato/actions/runs/50226782812)):
+its stale-cache test now reads through an item service of its own, whose
+cache no watcher clears. A lock does not fix this kind: the bump is sent
+from a background task and seen on the next 250 ms poll, so it can land
+after the writer has given the lock up.
 
 ## Whole-network page size
 

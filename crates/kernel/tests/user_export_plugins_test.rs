@@ -407,8 +407,12 @@ fn large_sets_are_complete_and_a_failed_read_is_named() {
             .execute(&app.db)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO editing_lock (entity_type, entity_id, user_id, expires_at) SELECT 'item', 'n' || n, $1, 4102444800 FROM generate_series(1, 501) n")
+        // Lock ids of its own: the lock table's key is the entity alone, so the
+        // other copy of this test, seeding at the same moment, must not share them.
+        let lock_prefix = format!("{}-", common::owned_name("explarge"));
+        sqlx::query("INSERT INTO editing_lock (entity_type, entity_id, user_id, expires_at) SELECT 'item', $2 || n, $1, 4102444800 FROM generate_series(1, 501) n")
             .bind(me)
+            .bind(&lock_prefix)
             .execute(&app.db)
             .await
             .unwrap();
