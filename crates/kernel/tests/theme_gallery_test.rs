@@ -442,13 +442,27 @@ fn another_sites_owner_is_refused_on_every_route() {
         let (a, b) = (blog(app, "ref-a").await, blog(app, "ref-b").await);
         // B's owner, on A's host with B's session.
         let page = format!("{CUSTOMISE}?theme=harbour");
-        let get_routes = [GALLERY, &page, "/admin/appearance/harbour/screenshot"];
+        let fragment = format!(
+            "{CUSTOMISE}/accent?theme=harbour&{}",
+            own("#f7fbfd", "#162631", "#0f5c80")
+        );
+        let get_routes = [
+            GALLERY,
+            &page,
+            "/admin/appearance/harbour/screenshot",
+            &fragment,
+        ];
+        let own_save = format!(
+            "_token=x&theme=harbour&op=save&{}",
+            own("#f7fbfd", "#162631", "#0f5c80")
+        );
         let post_routes = [
             (USE, "_token=x&theme=harbour"),
             (
                 CUSTOMISE,
                 "_token=x&theme=harbour&op=save&palette=burrasca&accent=&scheme=dark",
             ),
+            (CUSTOMISE, &own_save),
         ];
         for path in get_routes {
             let (status, _, _) =
@@ -483,12 +497,17 @@ fn every_post_needs_its_csrf_token() {
         let app = app();
         take_turn(app).await;
         let b = blog(app, "csrf").await;
+        let own_save = format!(
+            "theme=harbour&op=save&{}",
+            own("#f7fbfd", "#162631", "#0f5c80")
+        );
         for (action, fields) in [
             (USE, "theme=harbour"),
             (
                 CUSTOMISE,
                 "theme=harbour&op=save&palette=burrasca&accent=&scheme=dark",
             ),
+            (CUSTOMISE, &own_save),
             (CUSTOMISE, "theme=harbour&op=reset"),
         ] {
             let (status, _, _) = send(
@@ -568,5 +587,188 @@ fn an_unknown_scheme_is_refused_and_nothing_is_stored() {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(location, None);
         assert_eq!(stored(app, b.tenant, "theme_settings.harbour").await, None);
+    });
+}
+
+/// The form fields that choose own colours.
+fn own(page: &str, text: &str, accent: &str) -> String {
+    format!(
+        "colours=own&own_page={}&own_text={}&own_accent={}",
+        urlencoding::encode(page),
+        urlencoding::encode(text),
+        urlencoding::encode(accent)
+    )
+}
+
+/// What `ThemeSettings::validate` makes of harbour's defaults with `changes`.
+fn validated(changes: &[(&str, Value)]) -> Value {
+    let schema = app().state.theme().theme("harbour").unwrap().schema;
+    let mut wanted = schema.defaults.to_stored()["values"].clone();
+    for (key, value) in changes {
+        wanted[*key] = value.clone();
+    }
+    ThemeSettings::validate(&schema, &wanted)
+        .unwrap()
+        .to_stored()
+}
+
+#[test]
+fn own_colours_save_stores_what_validate_returns() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "own").await;
+        let page = format!("{CUSTOMISE}?theme=harbour");
+        let fields = format!(
+            "theme=harbour&op=save&palette=burrasca&accent=&scheme=device&{}",
+            own("#F7FBFD", "#162631", "#0f5c80")
+        );
+        let (status, location, body) = press(app, &b, &page, CUSTOMISE, &fields).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(
+            location.as_deref(),
+            Some("/admin/appearance/customise?theme=harbour&said=saved")
+        );
+        let custom = json!({ "page": "#F7FBFD", "text": "#162631", "accent": "#0f5c80" });
+        assert_eq!(
+            stored(app, b.tenant, "theme_settings.harbour").await,
+            Some(validated(&[
+                ("palette", json!("burrasca")),
+                ("accent", json!("")),
+                ("scheme", json!("device")),
+                ("custom_palette", custom),
+            ]))
+        );
+
+        // The screen opens on them, each with its hex value and name.
+        let (_, html) = get(app, &b, &page).await;
+        assert!(
+            html.contains("name=\"colours\" value=\"own\" checked"),
+            "{html}"
+        );
+        for hex in ["#f7fbfd", "#162631", "#0f5c80"] {
+            assert!(html.contains(&format!("<code>{hex}</code>")), "{hex}");
+        }
+    });
+}
+
+#[test]
+fn an_adjusted_set_shows_both_colours_and_the_sentence_before_saving() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "adjusted").await;
+        let asked = ("#ffb3c6", "#000000", "#c2185b");
+        let derived = trovato_kernel::theme::derive::derive(
+            &trovato_kernel::theme::settings::CustomPalette {
+                page: asked.0.into(),
+                text: asked.1.into(),
+                accent: asked.2.into(),
+            },
+        )
+        .unwrap();
+        let used = trovato_kernel::theme::colour_name::hex(derived.palette.light.page);
+        assert_ne!(used, asked.0);
+
+        let (status, html) = get(
+            app,
+            &b,
+            &format!(
+                "{CUSTOMISE}/accent?theme=harbour&{}",
+                own(asked.0, asked.1, asked.2)
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let compare = &html[html.find("id=\"accent-compare\"").unwrap()..];
+        let (at_asked, at_used) = (
+            compare.find(&format!("<code>{}</code>", asked.0)).unwrap(),
+            compare.find(&format!("<code>{used}</code>")).unwrap(),
+        );
+        assert!(at_asked < at_used, "asked, then used, side by side");
+        for sentence in &derived.moved {
+            assert!(compare.contains(sentence), "{sentence}");
+        }
+        assert_eq!(stored(app, b.tenant, "theme_settings.harbour").await, None);
+    });
+}
+
+#[test]
+fn a_refused_set_keeps_the_saved_value_and_shows_the_reason() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "refused").await;
+        let page = format!("{CUSTOMISE}?theme=harbour");
+        let save =
+            |colours: String| format!("theme=harbour&op=save&accent=&scheme=light&{colours}");
+        press(
+            app,
+            &b,
+            &page,
+            CUSTOMISE,
+            &save(own("#f7fbfd", "#162631", "#0f5c80")),
+        )
+        .await;
+        let before = stored(app, b.tenant, "theme_settings.harbour").await;
+        assert!(before.is_some());
+
+        let (status, location, html) = press(
+            app,
+            &b,
+            &page,
+            CUSTOMISE,
+            &save(own("#222222", "#eeeeee", "#ffcc00")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(location, None);
+        assert!(
+            html.contains("Your page colour must be lighter than your text colour"),
+            "{html}"
+        );
+        // The screen comes back with the colours as posted, ready to correct.
+        assert!(html.contains("<code>#222222</code>"), "{html}");
+        assert_eq!(
+            stored(app, b.tenant, "theme_settings.harbour").await,
+            before
+        );
+    });
+}
+
+#[test]
+fn switching_back_to_the_themes_palettes_clears_own_colours() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "back").await;
+        let page = format!("{CUSTOMISE}?theme=harbour");
+        let save = |colours: String| {
+            format!("theme=harbour&op=save&palette=burrasca&accent=&scheme=light&{colours}")
+        };
+        press(
+            app,
+            &b,
+            &page,
+            CUSTOMISE,
+            &save(own("#f7fbfd", "#162631", "#0f5c80")),
+        )
+        .await;
+        let on = stored(app, b.tenant, "theme_settings.harbour")
+            .await
+            .unwrap();
+        assert!(on["values"]["custom_palette"].is_object(), "{on}");
+        let (status, _, body) =
+            press(app, &b, &page, CUSTOMISE, &save("colours=theme".into())).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(
+            stored(app, b.tenant, "theme_settings.harbour").await,
+            Some(validated(&[
+                ("palette", json!("burrasca")),
+                ("accent", json!("")),
+                ("scheme", json!("light")),
+                ("custom_palette", json!("")),
+            ]))
+        );
     });
 }
