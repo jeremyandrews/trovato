@@ -35,8 +35,8 @@ use common::{TestApp, extract_cookies, run_test, shared_app};
 // the same state in another file is the same lock.
 // ---------------------------------------------------------------------------
 
-/// Tests that disable registration take a write lock; tests that
-/// enable registration take a read lock so they can run concurrently.
+/// Every test that sets the registration mode holds this alone, in any process
+/// on the database (`registration_mode_test` and others take the same name).
 static REGISTRATION_LOCK: common::SiteLock = common::SiteLock::new("user_registration");
 
 /// Set the registration mode for the running test, which holds
@@ -6073,6 +6073,40 @@ fn pathauto_generates_alias_on_item_create() {
                 .ok()
                 .flatten();
 
+        // Put the patterns back and remove what the test made when it ends,
+        // pass or fail: a restore at the bottom of the body was skipped on the
+        // run that failed, leaving this type's pattern for every later test.
+        common::defer_cleanup({
+            let pool = app.db.clone();
+            let saved_patterns = saved_patterns.clone();
+            let type_name = type_name.clone();
+            move || async move {
+                let _ = sqlx::query(
+                    "DELETE FROM url_alias WHERE source IN \
+                     (SELECT '/item/' || id::text FROM item WHERE type = $1)",
+                )
+                .bind(&type_name)
+                .execute(&pool)
+                .await;
+                let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                    .bind(&type_name)
+                    .execute(&pool)
+                    .await;
+                let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+                    .bind(&type_name)
+                    .execute(&pool)
+                    .await;
+                let _ = match saved_patterns {
+                    Some(v) => {
+                        trovato_kernel::models::SiteConfig::set(&pool, "pathauto_patterns", v).await
+                    }
+                    None => trovato_kernel::models::SiteConfig::delete(&pool, "pathauto_patterns")
+                        .await
+                        .map(|_| ()),
+                };
+            }
+        });
+
         // Create content type
         sqlx::query(
             "INSERT INTO item_type (type, label, description, plugin, settings)
@@ -6091,16 +6125,12 @@ fn pathauto_generates_alias_on_item_create() {
             .await
             .unwrap();
 
-        // Clean up stale aliases from prior test runs
-        sqlx::query("DELETE FROM url_alias WHERE alias LIKE '/test/my-test-article%'")
-            .execute(&app.db)
-            .await
-            .ok();
-
         // Create an item directly in DB and trigger pathauto
         let item_id = uuid::Uuid::now_v7();
         let now = Utc::now().timestamp();
-        let title = "My Test Article";
+        // A title of its own: a fixed one gave every copy the same alias, and a
+        // leftover alias made the next one "-1".
+        let title = format!("My Test Article {}", &unique_id[..8]);
 
         sqlx::query(
         "INSERT INTO item (id, type, title, status, author_id, created, changed, promote, sticky, fields)
@@ -6128,7 +6158,11 @@ fn pathauto_generates_alias_on_item_create() {
 
         assert!(result.is_some(), "Should generate an alias");
         let alias = result.unwrap();
-        assert_eq!(alias, "/test/my-test-article", "Alias should match pattern");
+        assert_eq!(
+            alias,
+            format!("/test/my-test-article-{}", &unique_id[..8]),
+            "Alias should match pattern"
+        );
 
         // Verify alias exists in DB
         let exists = sqlx::query_as::<_, (i64,)>(
@@ -6141,35 +6175,6 @@ fn pathauto_generates_alias_on_item_create() {
         .unwrap();
 
         assert_eq!(exists.0, 1, "Alias should be stored in database");
-
-        // Cleanup
-        sqlx::query("DELETE FROM url_alias WHERE source = $1")
-            .bind(format!("/item/{item_id}"))
-            .execute(&app.db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM item WHERE id = $1")
-            .bind(item_id)
-            .execute(&app.db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM item_type WHERE type = $1")
-            .bind(&type_name)
-            .execute(&app.db)
-            .await
-            .ok();
-
-        // Restore original pathauto patterns
-        match saved_patterns {
-            Some(v) => trovato_kernel::models::SiteConfig::set(&app.db, "pathauto_patterns", v)
-                .await
-                .ok(),
-            None => sqlx::query("DELETE FROM site_config WHERE key = 'pathauto_patterns'")
-                .execute(&app.db)
-                .await
-                .ok()
-                .map(|_| ()),
-        };
     });
 }
 
@@ -6187,6 +6192,40 @@ fn pathauto_skips_when_alias_exists() {
                 .await
                 .ok()
                 .flatten();
+
+        // Put the patterns back and remove what the test made when it ends,
+        // pass or fail: a restore at the bottom of the body was skipped on the
+        // run that failed, leaving this type's pattern for every later test.
+        common::defer_cleanup({
+            let pool = app.db.clone();
+            let saved_patterns = saved_patterns.clone();
+            let type_name = type_name.clone();
+            move || async move {
+                let _ = sqlx::query(
+                    "DELETE FROM url_alias WHERE source IN \
+                     (SELECT '/item/' || id::text FROM item WHERE type = $1)",
+                )
+                .bind(&type_name)
+                .execute(&pool)
+                .await;
+                let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                    .bind(&type_name)
+                    .execute(&pool)
+                    .await;
+                let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+                    .bind(&type_name)
+                    .execute(&pool)
+                    .await;
+                let _ = match saved_patterns {
+                    Some(v) => {
+                        trovato_kernel::models::SiteConfig::set(&pool, "pathauto_patterns", v).await
+                    }
+                    None => trovato_kernel::models::SiteConfig::delete(&pool, "pathauto_patterns")
+                        .await
+                        .map(|_| ()),
+                };
+            }
+        });
 
         // Create content type
         sqlx::query(
@@ -6247,35 +6286,6 @@ fn pathauto_skips_when_alias_exists() {
             result.is_none(),
             "Should not overwrite existing manual alias"
         );
-
-        // Cleanup
-        sqlx::query("DELETE FROM url_alias WHERE source = $1")
-            .bind(format!("/item/{item_id}"))
-            .execute(&app.db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM item WHERE id = $1")
-            .bind(item_id)
-            .execute(&app.db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM item_type WHERE type = $1")
-            .bind(&type_name)
-            .execute(&app.db)
-            .await
-            .ok();
-
-        // Restore original pathauto patterns
-        match saved_patterns {
-            Some(v) => trovato_kernel::models::SiteConfig::set(&app.db, "pathauto_patterns", v)
-                .await
-                .ok(),
-            None => sqlx::query("DELETE FROM site_config WHERE key = 'pathauto_patterns'")
-                .execute(&app.db)
-                .await
-                .ok()
-                .map(|_| ()),
-        };
     });
 }
 

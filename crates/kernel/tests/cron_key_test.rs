@@ -20,6 +20,19 @@ use common::TestApp;
 const DISABLED: &str = "HTTP cron is disabled on this site: set CRON_KEY";
 const REAL_KEY: &str = "b376-a-real-cron-key";
 
+// The capture in `a_refused_attempt_does_not_log_the_key_it_submitted` is a
+// subscriber scoped to one request. Without a process default that leaves
+// every callsite to be decided per event, another test refusing a key at the
+// same time cached the refusal's callsite as never enabled, and the capture saw
+// nothing (`common::scoped_subscribers_decide_every_event`).
+//
+// SAFETY: runs before `main`; it builds a unit struct and installs it, which
+// takes a lock and stores atomics, and uses no thread, thread local or I/O.
+#[ctor::ctor(unsafe)]
+fn every_event_is_decided_in_its_scope() {
+    common::scoped_subscribers_decide_every_event();
+}
+
 /// A `MakeWriter` that keeps everything logged.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);

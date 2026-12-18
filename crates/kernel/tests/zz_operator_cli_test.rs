@@ -1113,7 +1113,14 @@ fn bound_port(line: &str) -> Option<u16> {
     address.rsplit(':').next()?.parse().ok()
 }
 
+/// A client for the test's own `trovato serve`.
+///
+/// It installs the process TLS provider itself: these tests run on their own
+/// `#[tokio::test]` runtimes, not `common::run_test` (which installs it), so a
+/// selection of them alone had no provider and the builder panicked with "No
+/// provider set" unless another test happened to install it first.
 fn http() -> reqwest::Client {
+    trovato_kernel::tls::install_crypto_provider();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))

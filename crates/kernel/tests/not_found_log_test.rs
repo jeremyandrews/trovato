@@ -18,11 +18,6 @@ use trovato_kernel::middleware::not_found_log;
 use trovato_kernel::models::CreateItem;
 use uuid::Uuid;
 
-/// `clear_resolved` removes every resolved entry in the database, so the two
-/// tests that call it and then count what it removed must not overlap: one
-/// would remove the entry the other is about to count.
-static CLEAR_RESOLVED: common::SiteLock = common::SiteLock::new("not_found_clear_resolved");
-
 /// A tiny router: the 404 log layer wrapping a fallback that always answers
 /// 404, exactly as it sits directly outside `check_redirect` in `main.rs`.
 /// `ResolvedLanguage` is set on the request directly rather than through
@@ -464,18 +459,12 @@ fn creating_a_redirect_clears_the_matching_404_entry() {
     });
 }
 
-/// `clear_resolved` sweeps the whole log and counts what it removed, so the
-/// tests that call it, in either process, take turns.
-static SWEEP: common::SiteLock = common::SiteLock::new("not_found_log_sweep");
-
 /// `clear_resolved` removes an entry that a Live URL alias or an existing
 /// item's `/item/<uuid>` now answers for.
 #[test]
 fn clear_resolved_removes_entries_a_live_alias_or_item_now_answers_for() {
     run_test(async {
-        CLEAR_RESOLVED.hold().await;
         let app = shared_app().await;
-        SWEEP.hold().await;
 
         let alias_path = unique_path("b306aliasclear");
         forget(app, &alias_path, "en");
@@ -511,9 +500,70 @@ fn clear_resolved_removes_entries_a_live_alias_or_item_now_answers_for() {
             }
         });
 
-        let removed = not_found_log::clear_resolved(&app.db, false).await.unwrap();
-        assert!(removed >= 1);
+        // Among this test's own entry only: a whole log sweep would also take
+        // the entries other tests (and a second copy of this one) are counting.
+        let removed =
+            not_found_log::clear_resolved_among(&app.db, false, std::slice::from_ref(&alias_path))
+                .await
+                .unwrap();
+        assert_eq!(removed, 1, "the one entry the alias now answers for");
         assert!(row(app, &alias_path, "en").await.is_none());
+    });
+}
+
+/// `clear_resolved_among` clears only the entries it is given: another entry
+/// a Live alias answers for is left for the whole log sweep.
+#[test]
+fn clear_resolved_among_leaves_every_other_entry() {
+    run_test(async {
+        let app = shared_app().await;
+        let mine = unique_path("b619bclearmine");
+        let other = unique_path("b619bclearother");
+        for path in [&mine, &other] {
+            forget(app, path, "en");
+            not_found_log::insert_batch(
+                &app.db,
+                &not_found_log::coalesce(&[not_found_log::NotFoundHit {
+                    tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                    path: path.clone(),
+                    language: "en".to_string(),
+                    referrer: None,
+                    when: chrono::Utc::now().timestamp(),
+                }]),
+            )
+            .await
+            .unwrap();
+            common::defer_cleanup({
+                let pool = app.db.clone();
+                let path = path.clone();
+                move || async move {
+                    let _ = sqlx::query("DELETE FROM url_alias WHERE alias = $1")
+                        .bind(&path)
+                        .execute(&pool)
+                        .await;
+                }
+            });
+            sqlx::query(
+                "INSERT INTO url_alias (source, alias, language, stage_id, created) \
+                 VALUES ('/item/does-not-matter', $1, 'en', $2, 0)",
+            )
+            .bind(path)
+            .bind(trovato_kernel::models::stage::LIVE_STAGE_ID)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        }
+
+        let removed =
+            not_found_log::clear_resolved_among(&app.db, false, std::slice::from_ref(&mine))
+                .await
+                .unwrap();
+        assert_eq!(removed, 1, "only the entry it was given");
+        assert!(row(app, &mine, "en").await.is_none());
+        assert!(
+            row(app, &other, "en").await.is_some(),
+            "an entry it was not given stays, resolved or not"
+        );
     });
 }
 
@@ -523,9 +573,7 @@ fn clear_resolved_removes_entries_a_live_alias_or_item_now_answers_for() {
 #[test]
 fn clear_resolved_removes_an_entry_an_existing_items_item_uuid_now_answers_for() {
     run_test(async {
-        CLEAR_RESOLVED.hold().await;
         let app = shared_app().await;
-        SWEEP.hold().await;
         let item_id = app
             .state
             .items()
@@ -576,8 +624,11 @@ fn clear_resolved_removes_an_entry_an_existing_items_item_uuid_now_answers_for()
         .unwrap();
         assert!(row(app, &item_path, "en").await.is_some());
 
-        let removed = not_found_log::clear_resolved(&app.db, false).await.unwrap();
-        assert!(removed >= 1);
+        let removed =
+            not_found_log::clear_resolved_among(&app.db, false, std::slice::from_ref(&item_path))
+                .await
+                .unwrap();
+        assert_eq!(removed, 1, "the one entry the item now answers for");
         assert!(row(app, &item_path, "en").await.is_none());
     });
 }

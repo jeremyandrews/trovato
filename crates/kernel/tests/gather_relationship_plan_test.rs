@@ -29,6 +29,23 @@ fn scale() -> Scale {
     }
 }
 
+/// Whether `index`, in `schema`, reads one author's published items in feed
+/// order: keyed on `(author_id, created DESC, id DESC)`, partial on
+/// `status = 1`.
+async fn author_feed_order(pool: &sqlx::PgPool, schema: &str, index: &str) -> bool {
+    let def: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND indexname = $2",
+    )
+    .bind(schema)
+    .bind(index)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    def.is_some_and(|def| {
+        def.contains("(author_id, created DESC, id DESC)") && def.contains("(status = 1)")
+    })
+}
+
 #[test]
 fn relationship_gathers_keep_their_indexes() {
     run_test(async {
@@ -84,17 +101,34 @@ fn relationship_gathers_keep_their_indexes() {
                 }
                 let uses = |index: &str| scans.iter().any(|(_, _, i)| i.as_deref() == Some(index));
                 let required: &[&str] = if name.starts_with("Q1") {
-                    // The keyed page: one probe of the composite index per
-                    // followed author, never the backward walk of the plain
-                    // created index that EXISTS invites.
+                    // The keyed page: one probe per followed author of an
+                    // index that reads that author's items already in feed
+                    // order, never the backward walk of the plain created
+                    // index that EXISTS invites.
                     assert!(
                         !uses("idx_item_created"),
                         "{cohort} {name}: walks idx_item_created backwards"
                     );
-                    &[
-                        "idx_item_author_content_published_created",
-                        "bench_follow_key",
-                    ]
+                    // Which such index is the planner's: two of the migrated
+                    // ones have that key (`idx_item_author_published_created`
+                    // and its content only successor), every seeded item is
+                    // in both, and the planner picks either on cost alone.
+                    // Asserting one by name asserted that pick.
+                    let mut by_author = Vec::new();
+                    for (_, relation, index) in &scans {
+                        if relation.as_deref() == Some("item")
+                            && let Some(index) = index
+                            && author_feed_order(&pool, &schema, index).await
+                        {
+                            by_author.push(index.clone());
+                        }
+                    }
+                    assert!(
+                        !by_author.is_empty(),
+                        "{cohort} {name}: item is not read through an index on \
+                         (author_id, created DESC, id DESC): {scans:?}"
+                    );
+                    &["bench_follow_key"]
                 } else {
                     &[
                         "idx_item_created",

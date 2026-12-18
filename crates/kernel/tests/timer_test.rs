@@ -21,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use trovato_kernel::timer::{
-    FiredTimer, KernelHandler, MAX_ATTEMPTS, TimerRefused, TimerRequest, TimerService,
-    TimerSettings,
+    FiredTimer, KernelHandler, MAX_ATTEMPTS, SAFETY_RECHECK, TimerRefused, TimerRequest,
+    TimerService, TimerSettings,
 };
 
 /// An owner no other test uses.
@@ -268,6 +268,9 @@ fn registering_an_earlier_timer_wakes_a_sleeping_loop() {
             .set(&owner, &request("w:far", in_secs(3600)))
             .await
             .unwrap();
+        // The loop's first sleep starts after this instant, so its safety
+        // recheck can come no earlier than a minute from it.
+        let asleep_from = Utc::now();
         let (token, handle) = start(&sleeper);
         tokio::time::sleep(Duration::from_millis(1500)).await;
 
@@ -281,10 +284,19 @@ fn registering_an_earlier_timer_wakes_a_sleeping_loop() {
         let fires = log.lock().unwrap().clone();
         assert_eq!(fires.len(), 1, "{fires:?}");
         assert_eq!(fires[0].name, "w:near");
-        let late = (fires[0].seen_at - fires[0].run_at).num_milliseconds();
+        // Ordered against the two events that could have fired it, not against
+        // a number of milliseconds a loaded runner may overshoot: not before
+        // it was due, and before the sleeping loop's safety recheck, so the
+        // write woke the loop rather than the recheck finding the timer.
         assert!(
-            (0..1000).contains(&late),
-            "woke for it: {late} ms late, where the safety recheck would be up to a minute"
+            fires[0].fired_at >= fires[0].run_at,
+            "fired before it was due: {fires:?}"
+        );
+        let recheck = asleep_from + SAFETY_RECHECK;
+        assert!(
+            fires[0].fired_at < recheck,
+            "claimed at {}, not before the safety recheck at {recheck}: the write did not wake the loop",
+            fires[0].fired_at
         );
     });
 }
