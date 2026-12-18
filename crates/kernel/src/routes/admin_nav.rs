@@ -288,21 +288,40 @@ impl Link {
     }
 }
 
-/// Prefixes below a page's `also` that are the viewer's own controls, not
+/// Addresses below a page's `also` that are the viewer's own controls, not
 /// the page: served on every host whatever the page they fall under. The
-/// stage switcher in the admin header posts to `/admin/stage/select` on any
-/// host a holder of `use stages` browses, though the Stages pages are the
-/// install's.
-const ON_EVERY_HOST: &[&str] = &["/admin/stage"];
+/// stage switcher in the admin header uses these on any host a holder of
+/// `use stages` browses, though the Stages pages are the install's. Exact
+/// addresses only, so a page added below them later keeps its own [`At`].
+const ON_EVERY_HOST: &[&str] = &[
+    "/admin/stage/select",
+    "/admin/stage/switch",
+    "/admin/stage/current",
+];
 
 /// The kernel page `path` belongs to, among every [`LINKS`] entry whoever
 /// asks: the longest matching address or `also` prefix, as the sidebar's
 /// highlight finds it ([`current_page`]), with no allocation.
 fn kernel_page(path: &str) -> Option<&'static Link> {
-    let mut best: Option<(usize, &'static Link)> = None;
-    for link in LINKS {
-        let len = std::iter::once(link.href)
-            .chain(link.also.iter().copied())
+    longest_match(
+        path,
+        LINKS
+            .iter()
+            .map(|l| (std::iter::once(l.href).chain(l.also.iter().copied()), l)),
+    )
+}
+
+/// Of `entries`, each a page's address prefixes and the page, the one whose
+/// longest prefix of `path` is longest: the Dashboard's address matches only
+/// itself, and on a tie the earlier entry keeps it. The one rule
+/// [`current_page`] and [`kernel_page`] apply.
+fn longest_match<'a, T, P>(path: &str, entries: impl Iterator<Item = (P, T)>) -> Option<T>
+where
+    P: Iterator<Item = &'a str>,
+{
+    let mut best: Option<(usize, T)> = None;
+    for (prefixes, entry) in entries {
+        let len = prefixes
             .filter(|prefix| {
                 if *prefix == DASHBOARD {
                     path == DASHBOARD
@@ -313,12 +332,12 @@ fn kernel_page(path: &str) -> Option<&'static Link> {
             .map(str::len)
             .max();
         if let Some(len) = len
-            && best.is_none_or(|(b, _)| len > b)
+            && best.as_ref().is_none_or(|(b, _)| len > *b)
         {
-            best = Some((len, link));
+            best = Some((len, entry));
         }
     }
-    best.map(|(_, link)| link)
+    best.map(|(_, entry)| entry)
 }
 
 /// Whether the admin address `path` exists on this request's host: the page
@@ -326,7 +345,7 @@ fn kernel_page(path: &str) -> Option<&'static Link> {
 /// exists here by its [`At`], or it belongs to no kernel page. Reads the
 /// request's tenant scope only.
 pub fn path_exists_here(path: &str) -> bool {
-    if ON_EVERY_HOST.iter().any(|prefix| under(path, prefix)) {
+    if ON_EVERY_HOST.contains(&path) {
         return true;
     }
     kernel_page(path).is_none_or(Link::exists_here)
@@ -670,7 +689,6 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
-        at: At::Install,
         synonyms: &["pathauto", "automatic aliases", "patterns", "slugs"],
         ..page(
             Structure,
@@ -934,7 +952,6 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
-        at: At::Install,
         also: &[],
         synonyms: &[
             "search",
@@ -1693,30 +1710,15 @@ fn under(path: &str, prefix: &str) -> bool {
 /// On a tie the earlier entry keeps it: kernel entries come first, so a
 /// plugin link can never take the highlight from one.
 fn current_page<'a>(pages: &'a [PageEntry], path: &str) -> Option<&'a PageEntry> {
-    pages
-        .iter()
-        .filter_map(|e| {
-            std::iter::once(e.href.as_str())
-                .chain(e.also.iter().map(String::as_str))
-                .filter(|prefix| {
-                    if *prefix == DASHBOARD {
-                        path == DASHBOARD
-                    } else {
-                        under(path, prefix)
-                    }
-                })
-                .map(str::len)
-                .max()
-                .map(|len| (len, e))
-        })
-        .fold(
-            None,
-            |best: Option<(usize, &PageEntry)>, candidate| match best {
-                Some(b) if b.0 >= candidate.0 => Some(b),
-                _ => Some(candidate),
-            },
-        )
-        .map(|(_, e)| e)
+    longest_match(
+        path,
+        pages.iter().map(|e| {
+            (
+                std::iter::once(e.href.as_str()).chain(e.also.iter().map(String::as_str)),
+                e,
+            )
+        }),
+    )
 }
 
 /// The group whose landing page `path` is.
@@ -1938,6 +1940,13 @@ fn placement_at(
         placement.permissions = vec!["access administration pages".to_string()];
         placement.known = true;
         placement.entry = placement.title.clone();
+        return placement;
+    }
+    // An address of a page that does not exist on this host is no page here,
+    // not a path below some other page that does.
+    if let Some(here) = here
+        && kernel_page(path).is_some_and(|l| !l.at.on(here))
+    {
         return placement;
     }
     let root = Crumb {
@@ -3395,12 +3404,10 @@ mod tests {
         "/admin/reports/timers",
         "/admin/reports/tools",
         "/admin/reports/mail",
-        "/admin/config/search",
         "/admin/config/media",
         "/admin/config/languages",
         "/admin/config/people/security",
         "/admin/config/site",
-        "/admin/config/pathauto",
         "/admin/config/webhooks",
         "/admin/recovery",
         "/admin/people/rules",
@@ -3438,6 +3445,8 @@ mod tests {
             "/admin/content/stages/3",
             "/admin/reports/mail/5/retry",
             "/admin/network/sites",
+            "/admin/stage",
+            "/admin/stage/select/more",
         ] {
             assert!(!on_site(path).await, "{path} on a Site");
             assert!(
@@ -3498,7 +3507,7 @@ mod tests {
             assert!(on_host(true, || offers(href)).await, "{href}: network host");
             assert!(!on_host(false, || offers(href)).await, "{href}: a Site");
             // "Who can do this?" knows it where it exists; on a Site it is no
-            // page (at most a path below a Site's page, such as Users).
+            // page, not even a path below a Site's page such as Users.
             let label = LINKS
                 .iter()
                 .find(|l| l.href == *href)
@@ -3508,9 +3517,8 @@ mod tests {
                 label,
                 "{href}: who can"
             );
-            assert_ne!(
-                on_host(false, || placement_here(href, &[], &[]).entry).await,
-                label,
+            assert!(
+                !on_host(false, || placement_here(href, &[], &[]).known).await,
                 "{href}: who can on a Site"
             );
         }

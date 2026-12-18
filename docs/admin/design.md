@@ -119,16 +119,17 @@ is `Install` when what it shows or changes belongs to the whole install
 rather than to one Site: a setting stored once for the install, a log or
 report not filtered to the Site, a cache or queue every Site shares, or a
 service every Site uses. These are Plugins, the five AI pages, Site
-settings, Files and uploads, Performance, Languages, Search settings,
-Stages (both), Webhooks, Account recovery, Password policy, Access rules,
-Record types, URL alias patterns, and the Recent log messages, Tool
+settings, Files and uploads, Performance, Languages, Stages (both),
+Webhooks, Account recovery, Password policy, Access rules, Record types,
+and the Recent log messages, Tool
 invocations, Audit log, Status report, Cron, Timers and Mail log reports.
 `docs/admin/inventory.md` marks each of their routes. One shared check on
 the admin routers (`admin_nav::only_where_it_exists`) answers the not found
 page for any address whose page does not exist on this host, before the
 handler runs, so a page no list names on a host never serves there either;
-the stage switcher's own endpoints under `/admin/stage` serve on every
-host.
+the stage switcher's own three endpoints (`/admin/stage/select`, `switch`
+and `current`) serve on every host. "Who can do this?" knows no page on a
+host it does not exist on, not even as a path below another page.
 
 ## 3. Page anatomy
 

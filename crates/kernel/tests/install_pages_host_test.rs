@@ -207,17 +207,30 @@ fn sidebar_links(html: &str) -> Vec<String> {
         .collect()
 }
 
-/// The sidebar links of every group that holds an install page: each group's
-/// landing page draws the sidebar with its own group open.
-async fn sidebar_every_group(app: &TestApp, host: &str, cookies: &str) -> Vec<String> {
-    let mut links = Vec::new();
-    for slug in ["extend", "config", "reports"] {
-        let (_, html) = get(app, host, cookies, &format!("/admin/{slug}/overview")).await;
-        if html.contains("id=\"admin-nav\"") {
-            links.extend(sidebar_links(&html));
-        }
-    }
-    links
+/// `html` without its sidebar, so an assertion about a search result cannot
+/// be met by the sidebar's own link.
+fn without_sidebar(html: &str) -> String {
+    let marker = r#"<nav class="admin-sidebar" id="admin-nav" aria-label="Administration">"#;
+    let start = html.find(marker).expect("the admin layout has its sidebar");
+    let end = start + html[start..].find("</nav>").expect("sidebar closes");
+    format!("{}{}", &html[..start], &html[end..])
+}
+
+/// The dashboard on `host`, which must answer 200, and its sidebar's links:
+/// every group's links are in the page, open or collapsed.
+async fn dashboard(app: &TestApp, host: &str, cookies: &str) -> (String, Vec<String>) {
+    let (status, html) = get(app, host, cookies, "/admin").await;
+    assert_eq!(status, StatusCode::OK, "{host}: /admin");
+    let links = sidebar_links(&html);
+    (html, links)
+}
+
+/// Admin search on `host` for `q`, which must answer 200, without its
+/// sidebar.
+async fn search(app: &TestApp, host: &str, cookies: &str, q: &str) -> String {
+    let (status, html) = get(app, host, cookies, &format!("/admin/search?q={q}")).await;
+    assert_eq!(status, StatusCode::OK, "{host}: search for {q}");
+    without_sidebar(&html)
 }
 
 /// An administrator signed in on a Site's host gets the not found page for
@@ -287,9 +300,7 @@ fn install_pages_are_listed_on_the_install_only() {
         let on_single = login_as(single, "localhost", &single_admin.name).await;
 
         let listed = |html: &str, path: &str| html.contains(&format!("href=\"{path}\""));
-        let site_sidebar = sidebar_every_group(app, &site, &on_site).await;
-        let (status, site_dashboard) = get(app, &site, &on_site, "/admin").await;
-        assert_eq!(status, StatusCode::OK);
+        let (site_dashboard, site_sidebar) = dashboard(app, &site, &on_site).await;
         for path in INSTALL_PAGES {
             assert!(
                 !site_sidebar.iter().any(|l| l == path),
@@ -300,43 +311,196 @@ fn install_pages_are_listed_on_the_install_only() {
                 "a Site's dashboard names {path}"
             );
         }
-        for q in ["log", "providers", "plugins"] {
-            let (_, found) = get(app, &site, &on_site, &format!("/admin/search?q={q}")).await;
+        assert!(
+            site_sidebar.iter().any(|l| l == SITE_PAGE),
+            "a Site's sidebar keeps {SITE_PAGE}"
+        );
+        // Each search for an install page by its title finds nothing of the
+        // install's on a Site, and finds the page on the network host.
+        for (q, page) in [
+            ("log", "/admin/reports/log"),
+            ("providers", "/admin/system/ai-providers"),
+            ("plugins", "/admin/plugins"),
+        ] {
+            let found = search(app, &site, &on_site, q).await;
             for path in INSTALL_PAGES {
                 assert!(
                     !listed(&found, path),
                     "a Site's admin search for {q} finds {path}"
                 );
             }
+            assert!(
+                listed(&search(app, NETWORK_HOST, &on_network, q).await, page),
+                "the network host's admin search for {q} finds {page}"
+            );
         }
+        assert!(
+            listed(&search(app, &site, &on_site, "content").await, SITE_PAGE),
+            "a Site's admin search finds {SITE_PAGE}"
+        );
         // Nor does the line under the dashboard's heading lead to the AI
         // switch, an install page, where it does not exist.
         assert!(
             !listed(&site_dashboard, "/admin/system/ai"),
             "a Site's dashboard leads to the AI switch"
         );
-        let (_, network_dashboard) = get(app, NETWORK_HOST, &on_network, "/admin").await;
+        let (network_dashboard, _) = dashboard(app, NETWORK_HOST, &on_network).await;
         assert!(
             listed(&network_dashboard, "/admin/system/ai"),
             "the network dashboard leads to the AI switch"
-        );
-        assert!(
-            site_sidebar.iter().any(|l| l == SITE_PAGE)
-                || sidebar_links(&site_dashboard)
-                    .iter()
-                    .any(|l| l == SITE_PAGE),
-            "a Site's sidebar keeps {SITE_PAGE}"
         );
 
         for (app, host, cookies) in [
             (app, NETWORK_HOST, on_network.as_str()),
             (single, "localhost", on_single.as_str()),
         ] {
-            let links = sidebar_every_group(app, host, cookies).await;
+            let (_, links) = dashboard(app, host, cookies).await;
             for path in INSTALL_PAGES {
                 assert!(links.iter().any(|l| l == path), "{host}: sidebar {path}");
             }
         }
+    });
+}
+
+/// "Who can do this?" on a Site's host knows no install page, not even as a
+/// path below a page of the Site (Access rules below Users, Stages below
+/// Content); on the network host it knows each.
+#[test]
+fn who_can_knows_no_install_page_on_a_site() {
+    run_test(async {
+        let app = host_app();
+        let site = seed_site(app, "bg102-d").await;
+        let site_admin = account(app, "siteadmin", true).await;
+        let on_site = login_as(app, &site, &site_admin.name).await;
+        let network_admin = account(app, "netadmin", true).await;
+        let on_network = login_as(app, NETWORK_HOST, &network_admin.name).await;
+        // Each address, its page's title, and the Site's page it lies below.
+        for (path, title, parent) in [
+            ("/admin/people/rules", "Access rules", "Users"),
+            ("/admin/content/stages", "Stages", "Content"),
+            ("/admin/reports/log", "Recent log messages", "Dashboard"),
+        ] {
+            let ask = format!("/admin/people/who-can?path={path}");
+            let (status, html) = get(app, &site, &on_site, &ask).await;
+            assert_eq!(status, StatusCode::OK, "a Site's host: {ask}");
+            let html = without_sidebar(&html);
+            // The answer for an address it does not know is the list of every
+            // page, titled "Who can do this?".
+            let heading = html
+                .split("<h1")
+                .nth(1)
+                .and_then(|h| h.split("</h1>").next())
+                .unwrap_or_default();
+            assert!(
+                heading.contains("Who can do this?"),
+                "a Site's host: who can answers for {path}: {heading}"
+            );
+            for named in [title, parent] {
+                assert!(
+                    !heading.contains(named),
+                    "a Site's host: who can names {named} for {path}"
+                );
+            }
+            assert!(
+                !html.contains(&format!("href=\"{path}\"")),
+                "a Site's host: who can leads back to {path}"
+            );
+            let (status, html) = get(app, NETWORK_HOST, &on_network, &ask).await;
+            assert_eq!(status, StatusCode::OK, "the network host: {ask}");
+            assert!(
+                html.contains(&format!("Who can open {title}")),
+                "the network host: who can knows {path}"
+            );
+        }
+    });
+}
+
+/// The accessibility report on a Site's host counts the Site's own content
+/// only: an item of the network with an image missing its text alternative
+/// is not in the Site's total.
+#[test]
+fn a_sites_accessibility_total_counts_its_own_content_only() {
+    use trovato_kernel::models::item::CreateItem;
+    use trovato_kernel::models::stage::LIVE_STAGE_ID;
+    use trovato_kernel::tap::UserContext;
+    run_test(async {
+        let app = host_app();
+        let site = seed_site(app, "bg102-e").await;
+        let site_admin = account(app, "siteadmin", true).await;
+        let on_site = login_as(app, &site, &site_admin.name).await;
+        let author = account(app, "author", false).await;
+        let id = app
+            .state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: "page".to_string(),
+                    title: format!("bg102 missing alt {}", suffix()),
+                    author_id: author.id,
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(json!({})),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                &UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]),
+            )
+            .await
+            .expect("create the network's item")
+            .id;
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(id)
+                .execute(&db)
+                .await;
+        });
+        sqlx::query(
+            "INSERT INTO item_accessibility (item_id, images_missing_alt) VALUES ($1, 2) \
+             ON CONFLICT (item_id) DO UPDATE SET images_missing_alt = 2",
+        )
+        .bind(id)
+        .execute(&app.db)
+        .await
+        .expect("record the finding");
+
+        let (status, html) = get(app, &site, &on_site, "/admin/reports/accessibility").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains("No content has an image without a text alternative."),
+            "a Site's total counts another site's content"
+        );
+    });
+}
+
+/// The tile editor's note on the chat tile leads to the AI chat page where
+/// that page exists, and nowhere on a Site's host.
+#[test]
+fn the_chat_tile_note_links_only_where_ai_chat_exists() {
+    run_test(async {
+        let app = host_app();
+        let site = seed_site(app, "bg102-f").await;
+        let site_admin = account(app, "siteadmin", true).await;
+        let on_site = login_as(app, &site, &site_admin.name).await;
+        let network_admin = account(app, "netadmin", true).await;
+        let on_network = login_as(app, NETWORK_HOST, &network_admin.name).await;
+        let link = "href=\"/admin/system/ai-chat\"";
+        let (status, html) = get(app, &site, &on_site, "/admin/structure/tiles/add").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains("The chat widget will be rendered in this region."),
+            "the chat note is on the form"
+        );
+        assert!(!without_sidebar(&html).contains(link), "a Site's tile form");
+        let (status, html) =
+            get(app, NETWORK_HOST, &on_network, "/admin/structure/tiles/add").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            without_sidebar(&html).contains(link),
+            "the network's tile form"
+        );
     });
 }
 
