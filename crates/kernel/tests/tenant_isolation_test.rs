@@ -10615,6 +10615,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/_theme/bg4j-missing"),
     ("GET", "/admin"),
     ("GET", "/admin/appearance"),
+    ("GET", "/admin/appearance/customise"),
+    ("GET", "/admin/appearance/customise/accent"),
     ("GET", "/admin/appearance/overview"),
     ("GET", "/admin/appearance/stock/screenshot"),
     ("GET", "/admin/config"),
@@ -10913,6 +10915,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     // reached. Asked by A's owner; with B's ids by the network
     // administrator too (`b_form_rows`).
     ("POST", "/admin/appearance"),
+    ("POST", "/admin/appearance/customise"),
+    ("POST", "/admin/appearance/use"),
     ("POST", "/admin/config/formats/add"),
     ("POST", "/admin/config/formats/plain_text/delete"),
     ("POST", "/admin/config/formats/plain_text/edit"),

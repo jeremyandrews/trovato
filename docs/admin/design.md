@@ -118,7 +118,7 @@ a single site and the network host but never a Site's host (BG102). A page
 is `Install` when what it shows or changes belongs to the whole install
 rather than to one Site: a setting stored once for the install, a log or
 report not filtered to the Site, a cache or queue every Site shares, or a
-service every Site uses. These are Plugins, the five AI pages, Themes, Site
+service every Site uses. These are Plugins, the five AI pages, Site
 settings, Files and uploads, Performance, Languages, Search settings,
 Stages (both), Webhooks, Account recovery, Password policy, Access rules,
 Record types, URL alias patterns, and the Recent log messages, Tool

@@ -544,8 +544,8 @@ names them. `trovato site create` does the same from the command line.
 
 A Site's admin shows only the Site's own pages: its content, files, media,
 comments, categories, redirects, content types, gathers, menus, tiles, text
-formats, users and roles, plugins and mail. The install's pages (plugins,
-AI, themes, settings, performance, languages, search settings, stages,
+formats, theme, users and roles, plugins and mail. The install's pages
+(plugins, AI, settings, performance, languages, search settings, stages,
 webhooks, account recovery, password policy, access rules, and the log,
 status, cron, timer, tool, audit and mail reports) live on the main site:
 on a Site's own host no list names them and their addresses answer the not

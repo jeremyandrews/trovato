@@ -681,7 +681,6 @@ pub const LINKS: &[Link] = &[
     },
     // --- Appearance ---
     Link {
-        at: At::Install,
         synonyms: &["themes", "look", "design", "admin theme", "skin"],
         ..page(
             Appearance,
@@ -3407,7 +3406,6 @@ mod tests {
         "/admin/structure/stages",
         "/admin/content/stages",
         "/admin/structure/records",
-        "/admin/appearance",
         "/admin/reports/audit",
     ];
 
