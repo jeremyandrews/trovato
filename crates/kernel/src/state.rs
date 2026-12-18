@@ -977,7 +977,7 @@ impl AppState {
                     install_services.set_item_service(&items);
                     install_services.set_gather_service(&gather);
                     let install_state =
-                        RequestState::new(UserContext::anonymous(), install_services);
+                        RequestState::new(UserContext::anonymous(), install_services.clone());
                     // The claim stands whatever happens; to retry, set
                     // tap_install_called = FALSE in plugin_status and restart.
                     match tap_install_dispatcher
@@ -997,6 +997,35 @@ impl AppState {
                                 "tap_install failed; reset tap_install_called = FALSE in \
                                  plugin_status to retry"
                             );
+                        }
+                    }
+                    // A first enable at start (a plugin found on disk and
+                    // enabled by default): tap_enable follows tap_install, as
+                    // on every other enable (`plugin::lifecycle`). A failure
+                    // stores the plugin disabled, from the next start on.
+                    if let Some(plugin) = tap_install_dispatcher.runtime().get_plugin(plugin_name) {
+                        let enable_state =
+                            RequestState::new(UserContext::anonymous(), install_services.clone());
+                        if let Some(reason) = tap_install_dispatcher
+                            .call_lifecycle(&plugin, "tap_enable", enable_state)
+                            .await
+                            .failure()
+                        {
+                            warn!(
+                                plugin = %plugin_name,
+                                %reason,
+                                "tap_enable failed on a first enable at start; the plugin is \
+                                 stored disabled and stops at the next start"
+                            );
+                            if let Err(e) = plugin_status::set_status(
+                                &tap_install_db,
+                                plugin_name,
+                                plugin_status::STATUS_DISABLED,
+                            )
+                            .await
+                            {
+                                error!(plugin = %plugin_name, error = %e, "failed to disable a plugin whose tap_enable failed");
+                            }
                         }
                     }
                 }

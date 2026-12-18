@@ -98,6 +98,17 @@ pub async fn set_status(pool: &PgPool, name: &str, status: i16) -> Result<bool> 
     Ok(result.rows_affected() > 0)
 }
 
+/// Record the version of a plugin's files, leaving its status as it is.
+pub async fn set_version(pool: &PgPool, name: &str, version: &str) -> Result<()> {
+    sqlx::query("UPDATE plugin_status SET version = $1, updated_at = $2 WHERE name = $3")
+        .bind(version)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(name)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Return names of enabled plugins whose `tap_install` has not been called yet.
 ///
 /// Used at server startup to dispatch `tap_install` for newly-installed plugins

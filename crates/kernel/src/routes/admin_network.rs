@@ -1151,10 +1151,12 @@ async fn switch_plugin(
         )
         .await;
     }
+    // The one per site switch (`plugin::lifecycle`): it stores the change
+    // and calls the plugin's tap_enable or tap_disable on this site alone.
     let switched = if enabled {
         let menus: Vec<_> = state.menu_registry().all().cloned().collect();
-        site_plugins::enable_for_site(
-            state.db(),
+        crate::plugin::lifecycle::enable_on_site(
+            state,
             &site.machine_name,
             &plugin,
             &menus,
@@ -1162,8 +1164,23 @@ async fn switch_plugin(
         )
         .await
     } else {
-        site_plugins::set_for_site(state.db(), &site.machine_name, &plugin, false).await
+        crate::plugin::lifecycle::disable_on_site(state, &site.machine_name, &plugin).await
     };
+    if let Err(crate::plugin::lifecycle::LifecycleError::EnableFailed { reason, .. }) = &switched {
+        return back_to_site(
+            session,
+            &site.machine_name,
+            UiMessage::new("{plugin} was not enabled on this site: its tap_enable failed: {reason}")
+                .arg("plugin", &plugin)
+                .arg("reason", reason)
+                .error(),
+        )
+        .await;
+    }
+    let switched = switched.map_err(|e| match e {
+        crate::plugin::lifecycle::LifecycleError::Other(e) => e,
+        other => anyhow::anyhow!(other),
+    });
     if let Err(e) = &switched
         && let Some(taken) = e.downcast_ref::<site_plugins::RouteShapeTaken>()
     {
@@ -1181,7 +1198,17 @@ async fn switch_plugin(
         .await;
     }
     match switched {
-        Ok(_) => {
+        Ok(outcome) => {
+            for warning in &outcome.warnings {
+                flash::set(
+                    session,
+                    flash::Level::Warning,
+                    UiMessage::new("{plugin}'s tap_disable failed: {reason}")
+                        .arg("plugin", &plugin)
+                        .arg("reason", warning),
+                )
+                .await;
+            }
             tracing::info!(log_type = "config", user_id = %user.id, site = %site.machine_name, plugin = %plugin, enabled, "site plugin switched");
             admin_form::submitted(state, &user, &form_state, &posted).await;
             let message = if enabled {
