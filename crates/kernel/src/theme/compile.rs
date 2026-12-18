@@ -38,7 +38,7 @@ use super::webfont::{self, SYSTEM_MONO, SYSTEM_SANS, SYSTEM_SERIF};
 /// compiled output for the same settings changes, so a recompile may replace
 /// a hash an older compiler stored, and an older binary never replaces a
 /// newer one's (`choice::store_recompiled`).
-pub const COMPILER: u32 = 4;
+pub const COMPILER: u32 = 5;
 
 /// The number of rules a sheet with a palette holds: `:root` and three
 /// scheme blocks, whichever scheme the owner chose. A sheet without one is
@@ -1484,7 +1484,7 @@ mod tests {
         }
     }
 
-    /// A theme without palettes, stock included, compiles exactly the part
+    /// A theme without palettes compiles exactly the part
     /// (c) sheet: one rule and no colour, whatever scheme or accent is
     /// stored.
     #[test]
@@ -1720,7 +1720,7 @@ mod tests {
         let comments = regex::Regex::new(r"(?s)/\*.*?\*/").unwrap();
         let literal = regex::Regex::new(r"(?i)#[0-9a-f]{3,8}\b|(?:rgb|hsl)a?\(|(?:^|[ :(,])(?:white|black|red|green|blue|gray|silver|navy)(?:[ ;,)])").unwrap();
         let rules = comments.replace_all(css, "");
-        assert_eq!(literal.find(&rules), None);
+        assert!(!literal.is_match(&rules), "{:?}", literal.find(&rules));
     }
 
     /// An owner's own colours replace the chosen palette's tokens in both
