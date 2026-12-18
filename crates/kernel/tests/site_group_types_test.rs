@@ -32,6 +32,9 @@ use trovato_kernel::services::site_roles;
 use uuid::Uuid;
 
 const PLUGIN: &str = "trovato_groups";
+/// The advisory lock every test that enables [`PLUGIN`] in the shared
+/// `plugin_status` holds while it changes the row (`group_ui_test` too).
+const STATUS_LOCK: &str = "test:trovato_groups:plugin_status";
 const NETWORK_HOST: &str = "network.bg65-group-types.invalid";
 const BASE_DOMAIN: &str = "bg65-group-types.invalid";
 const PASSWORD: &str = "test-password-123";
@@ -62,6 +65,16 @@ async fn build_app(host_mode: bool) -> TestApp {
         .connect(&database_url)
         .await
         .expect("connect for fixture setup");
+    // Held from reading the status row until it is put back, in every
+    // process: another app built meanwhile (this file's other one, another
+    // lane's, `group_ui_test`'s) would otherwise put the row back while this
+    // one is still loading the plugins, and start without the plugin.
+    let mut lock = pool.acquire().await.expect("a connection for the lock");
+    sqlx::query("SELECT pg_advisory_lock(hashtext($1))")
+        .bind(STATUS_LOCK)
+        .execute(&mut *lock)
+        .await
+        .expect("take the plugin status lock");
     let prior: Option<i16> = sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
         .bind(PLUGIN)
         .fetch_optional(&pool)
@@ -99,6 +112,12 @@ async fn build_app(host_mode: bool) -> TestApp {
                 .expect("restore the plugin status");
         }
     }
+    sqlx::query("SELECT pg_advisory_unlock(hashtext($1))")
+        .bind(STATUS_LOCK)
+        .execute(&mut *lock)
+        .await
+        .expect("release the plugin status lock");
+    drop(lock);
     pool.close().await;
     app
 }

@@ -36,11 +36,39 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 /// target would see the plugin enabled.
 static PRIOR_STATUS: std::sync::OnceLock<Option<i16>> = std::sync::OnceLock::new();
 
+/// The advisory lock every test that enables [`PLUGIN`] in the shared
+/// `plugin_status` holds while it changes the row (`site_group_types_test`
+/// too): another binary's app built while this one puts the row back would
+/// otherwise start without the plugin.
+const STATUS_LOCK: &str = "test:trovato_groups:plugin_status";
+
+/// Take [`STATUS_LOCK`] on a connection of `db`, held until it is released
+/// with [`unlock_status`] or the connection closes.
+async fn lock_status(db: &sqlx::PgPool) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+    let mut conn = db.acquire().await.expect("a connection for the lock");
+    sqlx::query("SELECT pg_advisory_lock(hashtext($1))")
+        .bind(STATUS_LOCK)
+        .execute(&mut *conn)
+        .await
+        .expect("take the plugin status lock");
+    conn
+}
+
+/// Release [`STATUS_LOCK`] taken with [`lock_status`].
+async fn unlock_status(mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>) {
+    sqlx::query("SELECT pg_advisory_unlock(hashtext($1))")
+        .bind(STATUS_LOCK)
+        .execute(&mut *conn)
+        .await
+        .ok();
+}
+
 /// Put the plugin's status row back as it was found.
 async fn restore_plugin_status(db: &sqlx::PgPool) {
     let Some(prior) = PRIOR_STATUS.get() else {
         return;
     };
+    let lock = lock_status(db).await;
     match prior {
         Some(status) => {
             sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
@@ -58,6 +86,7 @@ async fn restore_plugin_status(db: &sqlx::PgPool) {
                 .ok();
         }
     }
+    unlock_status(lock).await;
 }
 
 fn app() -> &'static TestApp {
@@ -78,6 +107,7 @@ async fn build_app() -> TestApp {
         .connect(&database_url)
         .await
         .expect("connect for fixture setup");
+    let lock = lock_status(&pool).await;
     let prior: Option<i16> = sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
         .bind(PLUGIN)
         .fetch_optional(&pool)
@@ -87,13 +117,16 @@ async fn build_app() -> TestApp {
     trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "0.106.0")
         .await
         .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
-    pool.close().await;
-    TestApp::with_config(|config| {
+    let app = TestApp::with_config(|config| {
         if std::env::var_os("PLUGINS_DIR").is_none() {
             config.plugins_dirs = vec![common::project_root().join("plugins")];
         }
     })
-    .await
+    .await;
+    // Released once the app has loaded the plugin.
+    unlock_status(lock).await;
+    pool.close().await;
+    app
 }
 
 async fn body_text(response: axum::response::Response) -> String {

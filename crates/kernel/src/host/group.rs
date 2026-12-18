@@ -639,11 +639,11 @@ fn may_administer_types(user: &UserContext) -> bool {
 }
 
 /// `group-types`: the group types the user administers here, a JSON array,
-/// for a user who may administer them ([`may_administer_types`]). On a
-/// site's own host only the site's own types: a network type is not the
-/// site's to edit, and the service checks a saved type against the ones it
-/// nests with whether or not they are listed. Anywhere else every type the
-/// scope sees, as before.
+/// for a user holding `administer group types` (on a site's own host
+/// `administer site group types`). On a site's own host only the site's own
+/// types: a network type is not the site's to edit, and the service checks a
+/// saved type against the ones it nests with whether or not they are listed.
+/// Anywhere else every type the scope sees, as before.
 pub async fn list_types(services: &RequestServices, user: &UserContext) -> Result<String, i32> {
     if !may_administer_types(user) {
         return Err(host_errors::ERR_GROUP_DENIED);
@@ -660,7 +660,7 @@ pub async fn list_types(services: &RequestServices, user: &UserContext) -> Resul
 }
 
 /// `save-group-type`: save one group type's config, for a user who may
-/// administer group types here ([`may_administer_types`]). The group service
+/// administer group types here. The group service
 /// validates it, and on a site's own host stores it as the site's own.
 pub async fn save_type(
     services: &RequestServices,

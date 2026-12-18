@@ -246,6 +246,22 @@ impl GroupService {
     pub async fn save_type(&self, group_type: &GroupType) -> Result<()> {
         let owner = scope_site();
         let stored = load_types(&self.pool).await?;
+        match owner {
+            Some(_)
+                if stored
+                    .iter()
+                    .any(|(o, t)| o.is_none() && t.machine_name == group_type.machine_name) =>
+            {
+                return Err(GroupError::NetworkType(group_type.machine_name.clone()).into());
+            }
+            None if stored
+                .iter()
+                .any(|(o, t)| o.is_some() && t.machine_name == group_type.machine_name) =>
+            {
+                return Err(GroupError::SiteType(group_type.machine_name.clone()).into());
+            }
+            _ => {}
+        }
         if let Some(site) = owner {
             let new = !stored
                 .iter()
@@ -262,22 +278,6 @@ impl GroupService {
             {
                 return Err(GroupError::ItemTypeTaken(group_type.machine_name.clone()).into());
             }
-        }
-        match owner {
-            Some(_)
-                if stored
-                    .iter()
-                    .any(|(o, t)| o.is_none() && t.machine_name == group_type.machine_name) =>
-            {
-                return Err(GroupError::NetworkType(group_type.machine_name.clone()).into());
-            }
-            None if stored
-                .iter()
-                .any(|(o, t)| o.is_some() && t.machine_name == group_type.machine_name) =>
-            {
-                return Err(GroupError::SiteType(group_type.machine_name.clone()).into());
-            }
-            _ => {}
         }
         // A network type is seen by every site, so it is checked against
         // every site's types: it must not nest with any of them. A site's
