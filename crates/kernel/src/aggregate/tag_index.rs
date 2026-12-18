@@ -51,7 +51,7 @@ pub(crate) fn has_tag_fields(definitions: &[FieldDefinition]) -> bool {
 }
 
 /// Whether the field `definition` holds tags: a `CategoryReference`, or a
-/// `RecordReference` to the `category_term` record type (the blog's
+/// `RecordReference` to the `category_term` record type (the `blog` type's
 /// `field_tags`), both stored as a list of tag ids.
 fn holds_tags(definition: &FieldDefinition) -> bool {
     match &definition.field_type {

@@ -16,7 +16,7 @@
 
 use uuid::Uuid;
 
-use super::types::{FilterOperator, QueryDefinition, SortDirection};
+use super::types::{FilterOperator, FilterValue, QueryDefinition, SortDirection};
 use crate::models::stage::LIVE_STAGE_ID;
 
 /// Which way a [`Cursor`] reads from its position.
@@ -86,9 +86,11 @@ impl Cursor {
 /// The tag a gather lists by cursor, when `definition` is a tag page read on
 /// `stage_ids`: a gather over `item`, of content only, on Live alone, newest
 /// first (`created` descending, and `id` descending after it if at all),
-/// with exactly one `has_tag` filter naming one tag, at the top level, and
-/// nothing that changes the rows' order or grouping (no aggregation, no
-/// relevance order, not network wide).
+/// with exactly one `has_tag` filter naming one tag, at the top level, a
+/// top level `status` equals 1 filter (the index holds published items only,
+/// so a gather that may list unpublished ones to those who can see them keeps
+/// the counted path), and nothing that changes the rows' order or grouping
+/// (no aggregation, no relevance order, not network wide).
 pub(crate) fn plan(definition: &QueryDefinition, stage_ids: &[Uuid]) -> Option<Uuid> {
     if definition.base_table != "item"
         || stage_ids != [LIVE_STAGE_ID]
@@ -117,6 +119,19 @@ pub(crate) fn plan(definition: &QueryDefinition, stage_ids: &[Uuid]) -> Option<U
         _ => false,
     };
     if !sorted {
+        return None;
+    }
+    let published = definition.filters.iter().any(|f| {
+        f.field == "status"
+            && f.table_alias.is_none()
+            && f.operator == FilterOperator::Equals
+            && match &f.value {
+                FilterValue::Integer(1) => true,
+                FilterValue::String(s) => s == "1",
+                _ => false,
+            }
+    });
+    if !published {
         return None;
     }
     let mut tags = definition
@@ -179,6 +194,13 @@ mod tests {
         let mut comments = tag_page(tag);
         comments.kinds = vec!["comment".to_string()];
         assert_eq!(plan(&comments, &[LIVE_STAGE_ID]), None, "another kind");
+        let mut unpublished_too = tag_page(tag);
+        unpublished_too.filters.remove(0);
+        assert_eq!(
+            plan(&unpublished_too, &[LIVE_STAGE_ID]),
+            None,
+            "no status filter"
+        );
     }
 
     #[test]

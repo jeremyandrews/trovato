@@ -127,10 +127,12 @@ from the chosen tag down and tests whether the field holds any tag it finds.
 ### Tag pages by cursor
 
 A tag page, a gather over `item` of content only, read on Live, newest first
-(`created` descending, then `id`), with exactly one `has_tag` filter at the top
-level, is read from `item_tag_index` instead (BG11 part 7). That table holds
-one row per published Live content item and tag it holds, with the item's
-`created`, and every item write keeps it in the write's own transaction. The
+(`created` descending, then `id`), with exactly one `has_tag` filter and a
+`status` equals 1 filter at the top level, is read from `item_tag_index`
+instead (BG11 part 7). A gather without the status filter, which may list
+unpublished items to those who can see them, keeps the counted path.
+`item_tag_index` holds one row per published Live content item and tag it
+holds, with the item's `created`, and every item write keeps it in the write's own transaction. The
 page reads it by keyset, `(created, item_id) < ($c, $i)` in the order of the
 index `item_tag_index_listing (tag_id, created DESC, item_id DESC)`, a batch
 of the page and one more entry at a time; each entry is joined to the gather's
