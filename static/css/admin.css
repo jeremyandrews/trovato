@@ -2240,6 +2240,39 @@
         margin-inline-end: var(--space-4);
     }
 
+    .own-colours {
+        display: none;
+    }
+
+    .customise:has(input[name="colours"][value="own"]:checked) .own-colours {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-3);
+    }
+
+    .customise:has(input[name="colours"][value="own"]:checked) .accent-group {
+        display: none;
+    }
+
+    .own-colours .customise-hint {
+        flex-basis: 100%;
+    }
+
+    .own-colour {
+        display: inline-flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--space-2);
+        padding: var(--space-2);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+    }
+
+    .own-colour input {
+        min-block-size: var(--target-primary);
+        min-inline-size: var(--target-primary);
+    }
+
     .accent-compare__row {
         display: flex;
         flex-wrap: wrap;

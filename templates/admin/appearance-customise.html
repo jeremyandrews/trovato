@@ -7,8 +7,8 @@
 <h2>{{ theme.name }}</h2>
 {% if theme.for_line %}<p>{{ t(s="For: {who}", who=theme.for_line) }}</p>{% endif %}
 
-<div id="appearance-status" role="status" class="customise-status"{% if message %} data-message="{{ t(s=message) }}"{% endif %}></div>
-{% if message %}<noscript><p class="notice">{{ t(s=message) }}</p></noscript>{% endif %}
+<div id="appearance-status" role="status" class="customise-status"{% if refusal %} data-message="{{ t(s="Nothing was saved.") }} {{ refusal }}"{% elif message %} data-message="{{ t(s=message) }}"{% endif %}></div>
+{% if refusal %}<noscript><p class="notice">{{ t(s="Nothing was saved.") }} {{ refusal }}</p></noscript>{% elif message %}<noscript><p class="notice">{{ t(s=message) }}</p></noscript>{% endif %}
 
 {% if confirm_form %}{{ confirm_form | safe }}{% endif %} {# SAFE: drawn by the form renderer from a kernel built Form #}
 
