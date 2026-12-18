@@ -5,7 +5,7 @@
 //! kind of visitor it has, with cold and with warm caches, and compares the
 //! database statements, cache lookups, cache misses, cache writes, plugin
 //! calls, host calls, gathers, renders and the statements' fingerprints with
-//! `tests/fixtures/performance_counts.toml`. Counts, not timings, so the result
+//! `tests/fixtures/performance_counts/`. Counts, not timings, so the result
 //! is the same on every machine and every run.
 //!
 //! A page that starts doing more (or less) work fails here until the expected
@@ -1805,4 +1805,21 @@ fn the_promoted_front_page_costs_the_same_at_5_and_10_items() {
             assert_eq!(a.plugin_calls, b.plugin_calls, "{}", visits[ten].key);
         }
     });
+}
+
+#[test]
+fn count_files_round_trip_independently() {
+    let dir = tempfile::tempdir().expect("temporary counts");
+    let key = "item.anonymous.warm";
+    let original = expected(key).expect("recorded item counts");
+    let mut changed = original.clone();
+    changed.queries += 1;
+    common::perf::write_case(dir.path(), key, &original);
+    common::perf::write_case(dir.path(), "other", &original);
+    let other = dir.path().join("other.toml");
+    let before = std::fs::read(&other).expect("other case");
+    common::perf::write_case(dir.path(), key, &changed);
+    assert_eq!(common::perf::read_case(dir.path(), key), Some(changed));
+    assert_eq!(std::fs::read(other).expect("other case"), before);
+    assert_eq!(dir.path().read_dir().expect("cases").count(), 2);
 }

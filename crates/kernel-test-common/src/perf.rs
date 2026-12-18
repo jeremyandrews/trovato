@@ -8,7 +8,7 @@
 //! did, read from the [`RequestProfileSnapshot`] the timing layer leaves in
 //! the response.
 //!
-//! The expected numbers live in `tests/fixtures/performance_counts.toml`, one
+//! The expected numbers live in `tests/fixtures/performance_counts/`, one
 //! table per page, visitor and cache state. A change that adds or removes a
 //! query, a cache call or a plugin call fails its page's test until the
 //! expected number is changed in the same commit, so the change shows in
@@ -79,9 +79,9 @@ async fn claim_redis_db() -> u32 {
     panic!("every performance Redis database ({REDIS_DBS:?}) is in use by another process");
 }
 
-/// The expectations file.
+/// The expectations directory.
 fn expectations_path() -> std::path::PathBuf {
-    super::project_root().join("crates/kernel/tests/fixtures/performance_counts.toml")
+    super::project_root().join("crates/kernel/tests/fixtures/performance_counts/")
 }
 
 /// Who is looking.
@@ -816,45 +816,39 @@ pub fn shared_site() -> &'static PerfSite {
     })
 }
 
-/// The expectations, read once; rewritten in record mode.
-static EXPECTED: Mutex<Option<BTreeMap<String, Counts>>> = Mutex::new(None);
-
 fn recording() -> bool {
     std::env::var_os("TROVATO_PERF_RECORD").is_some()
 }
 
-/// The expected counts for `key`, or `None` if the file has none.
+/// Read the expected counts for one page, visitor and cache state.
 pub fn expected(key: &str) -> Option<Counts> {
-    let mut guard = EXPECTED.lock().unwrap_or_else(|p| p.into_inner());
-    let map = guard.get_or_insert_with(read_expectations);
-    map.get(key).cloned()
+    read_case(&expectations_path(), key)
 }
 
-/// The expectations file, parsed; empty if there is none. A file that does
-/// not parse is a failure, not an empty file: recording over it would drop
-/// every table the run did not visit.
-fn read_expectations() -> BTreeMap<String, Counts> {
-    let path = expectations_path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => toml::from_str(&text)
-            .unwrap_or_else(|e| panic!("{} does not parse: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+/// Read one case, rejecting misplaced tables and malformed files.
+pub fn read_case(dir: &std::path::Path, key: &str) -> Option<Counts> {
+    let path = dir.join(format!("{key}.toml"));
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => panic!("cannot read {}: {e}", path.display()),
-    }
+    };
+    let mut cases: BTreeMap<String, Counts> =
+        toml::from_str(&text).unwrap_or_else(|e| panic!("{} does not parse: {e}", path.display()));
+    assert_eq!(cases.len(), 1, "expected one case in {}", path.display());
+    Some(
+        cases
+            .remove(key)
+            .unwrap_or_else(|| panic!("missing {key} in {}", path.display())),
+    )
 }
 
-/// Record `counts` under `key` and rewrite the file (record mode only). The
-/// file is read first, so recording one test keeps every other table.
-fn record(key: &str, counts: &Counts) {
-    let mut guard = EXPECTED.lock().unwrap_or_else(|p| p.into_inner());
-    let map = guard.get_or_insert_with(read_expectations);
-    map.insert(key.to_string(), counts.clone());
-    let header = "# Expected work per page, read by tests/performance_test.rs.\n\
-                  # One table per page.visitor.caches. Regenerate with\n\
-                  #   TROVATO_PERF_RECORD=1 cargo test -p trovato-kernel --test performance_test -- --test-threads=1\n\
-                  # and commit the change with the code that caused it.\n\n";
-    let body = toml::to_string_pretty(map).expect("serialize expectations");
-    std::fs::write(expectations_path(), format!("{header}{body}")).expect("write expectations");
+/// Write one measured case without touching any other page.
+pub fn write_case(dir: &std::path::Path, key: &str, counts: &Counts) {
+    assert!(!key.contains(['/', '\\']));
+    let body = toml::to_string_pretty(&BTreeMap::from([(key, counts)])).expect("serialize counts");
+    std::fs::create_dir_all(dir).expect("create counts directory");
+    std::fs::write(dir.join(format!("{key}.toml")), body).expect("write counts");
 }
 
 /// Check `visit` against the file: panics with the difference, or records it.
@@ -878,7 +872,7 @@ pub fn check_answered(visit: &Visit, status: u16) {
         visit.key
     );
     if recording() {
-        record(&visit.key, &visit.counts);
+        write_case(&expectations_path(), &visit.key, &visit.counts);
         return;
     }
     let Some(expected) = expected(&visit.key) else {
@@ -891,7 +885,7 @@ pub fn check_answered(visit: &Visit, status: u16) {
     };
     if let Some(diff) = expected.mismatch(&visit.counts) {
         panic!(
-            "{} does different work than tests/fixtures/performance_counts.toml expects:\n{diff}\
+            "{} does different work than tests/fixtures/performance_counts/ expects:\n{diff}\
              If the change is intended, update the file in the same commit \
              (TROVATO_PERF_RECORD=1 rewrites it).",
             visit.key
