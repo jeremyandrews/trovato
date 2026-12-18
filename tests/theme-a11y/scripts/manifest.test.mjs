@@ -74,3 +74,10 @@ test('every theme under themes/ resolves a demo site', () => {
     assert.match(demoSiteOf(chainOf(name, [dir]), {}), /^[a-z0-9_-]+$/, name);
   }
 });
+
+test('stock, built into the kernel with no manifest, is drawn for family', (t) => {
+  const dir = themes(t, { heir: 'name = "Heir"\nbase = "stock"\ndemo_site = "kernel"\n' });
+  assert.deepEqual(chainOf('stock', [dir]), []);
+  assert.equal(demoSiteOf(chainOf('stock', [dir]), {}), 'family');
+  assert.deepEqual(chainOf('heir', [dir]).map(({ name }) => name), ['heir']);
+});

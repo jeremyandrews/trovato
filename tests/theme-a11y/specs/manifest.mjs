@@ -24,8 +24,9 @@ export function value(text, key) {
 export const list = (text, key) => text.match(new RegExp(`^${key}\\s*=\\s*\\[([^\\]]*)\\]`, 'm'))?.[1];
 
 // The theme first, then each base it inherits from, each as its name and
-// manifest text. `dirs` are absolute, a later one's theme replacing an
-// earlier one's, as the kernel's THEMES_DIR entries do.
+// manifest text, down to but not including stock, which is built into the
+// kernel and has no manifest. `dirs` are absolute, a later one's theme
+// replacing an earlier one's, as the kernel's THEMES_DIR entries do.
 export function chainOf(theme, dirs) {
   const manifestOf = (name) => {
     for (const dir of [...dirs].reverse()) {
@@ -35,7 +36,7 @@ export function chainOf(theme, dirs) {
     throw new Error(`no theme ${name} in ${dirs.join(delimiter)}`);
   };
   const chain = [];
-  for (let name = theme; name; name = value(table(chain.at(-1).text, ''), 'base')) {
+  for (let name = theme; name && name !== 'stock'; name = value(table(chain.at(-1).text, ''), 'base')) {
     chain.push({ name, text: manifestOf(name) });
   }
   return chain;
@@ -46,9 +47,11 @@ export const inheritedIn = (chain) => (read) => chain.map(({ text }) => read(tex
 
 // The demo site the theme's signature is drawn for (docs/design/themes.md,
 // "Demo content (part (f))"): `THEME_SITE`, or the manifest's `demo_site`,
-// a child taking its base's.
+// a child taking its base's. Stock, which has no manifest, is drawn for
+// `family`.
 export function demoSiteOf(chain, env = process.env) {
-  const site = env.THEME_SITE || inheritedIn(chain)((text) => value(table(text, ''), 'demo_site'));
+  const site = env.THEME_SITE ||
+    (chain.length === 0 ? 'family' : inheritedIn(chain)((text) => value(table(text, ''), 'demo_site')));
   if (!site) {
     throw new Error(
       `no demo site for ${chain[0].name}: add demo_site = "<site>" to its theme.toml, or set THEME_SITE`,
