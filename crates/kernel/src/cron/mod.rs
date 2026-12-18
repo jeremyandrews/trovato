@@ -2889,7 +2889,7 @@ impl CronService {
     /// The native consumer arm for [`crate::batch::KERNEL_GATHER_EXPORT_PLUGIN`],
     /// claimed as the batch arm claims its own: the same `claim_batch`, the same
     /// retry and dead letter bookkeeping, `SKIP LOCKED` claims, and each job run
-    /// on the blog it was enqueued from. A job writes one part and queues the
+    /// on the site it was enqueued from. A job writes one part and queues the
     /// next, which this pass claims in turn, up to the per pass cap. Jobs run
     /// one after another on this task, so a statement recorder scoped around
     /// the drain sees every statement of every job.
@@ -2925,7 +2925,7 @@ impl CronService {
             }
             processed += claimed.len() as i64;
             for job in claimed {
-                // On the blog the export was requested from.
+                // On the site the export was requested from.
                 let outcome = crate::tenant_scope::for_job(
                     job.tenant_id,
                     Box::pin(run_gather_export_job(
