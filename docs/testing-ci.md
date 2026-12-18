@@ -544,7 +544,7 @@ alone. The proof that it catches each cause is
 | One test | 30 s, else on the allowlist with its time and reason | `scripts/ci-slow-tests.sh`, `.config/slow-tests.txt` |
 | An allowlisted test | twice its recorded time | the same |
 | One target's test time, twice its faster pass, calibrated | 150 s, else an `@target` line with its time and reason | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` (see "Keeping tests short") |
-| A shard's integration passes, its targets calibrated | 1100 s, and 1500 s of wall time, as measured (`shard_wall`) | the same |
+| A shard's integration passes, its targets calibrated | 1150 s, and 1500 s of wall time, as measured (`shard_wall`) | the same |
 | The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | the same |
 | A Test shard | 70 minutes: 40 to wait for Build tests (its own step cancel: Build tests' 25 and 15 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
@@ -684,7 +684,7 @@ measured on; `scripts/ci-time-budgets.sh` is the one script that reads it.
 | Gate | Where it runs | Budget | Fails when |
 | --- | --- | --- | --- |
 | Target | each Test shard, step *Target time budget* | `target 150` | a target's tests, their own times in its faster pass, doubled and divided by its calibration, come to more than 150 s, or more than twice its `@target` line in `.config/slow-tests.txt`; or its slower pass alone does |
-| Shard | each Test shard, step *Shard time budget* | `shard 1100` | the shard's two integration passes, building and linking included as measured and each target divided by its calibration, take more than its budget, or more than `shard_wall` seconds of wall time; it prints the shard's ten most expensive targets |
+| Shard | each Test shard, step *Shard time budget* | `shard 1150` | the shard's two integration passes, building and linking included as measured and each target divided by its calibration, take more than its budget, or more than `shard_wall` seconds of wall time; it prints the shard's ten most expensive targets |
 | Weights drift | *Test time budgets* job, after the Test shards | `drift 2` | a target, twice its faster pass divided by its calibration (below), measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it), or an unlisted target measures over twice `@default` |
 | Suite ratchet | *Test time budgets* job | the last `suite` line, plus `suite_tolerance 5` percent | every Test shard's targets, both passes, each divided by its calibration, add up to more than 5% over the baseline |
 
