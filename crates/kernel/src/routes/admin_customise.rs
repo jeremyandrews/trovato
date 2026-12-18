@@ -434,7 +434,7 @@ fn own_colours(
             })
         })
         .collect();
-    let (mut said, mut refused) = (Vec::new(), None);
+    let (mut said, mut refusal) = (Vec::new(), None);
     match own.map(derive::derive) {
         Some(Ok(derived)) => {
             let light = &derived.palette.light;
@@ -459,10 +459,10 @@ fn own_colours(
             }
             said = derived.moved;
         }
-        Some(Err(reason)) => refused = Some(reason),
+        Some(Err(reason)) => refusal = Some(reason),
         None => {}
     }
-    json!({ "checked": own.is_some(), "inputs": inputs, "said": said, "refused": refused })
+    json!({ "checked": own.is_some(), "inputs": inputs, "said": said, "refused": refusal })
 }
 
 #[derive(Deserialize)]

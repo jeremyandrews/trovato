@@ -39,4 +39,4 @@ text stays readable." Colours that cannot be made readable, such as a page
 darker than its text, are not saved, and the screen says why.
 
 To go back, choose **The theme's palettes** and save: the palette you had
-returns.
+returns, with its own accent.

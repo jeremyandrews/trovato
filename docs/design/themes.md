@@ -878,9 +878,10 @@ Any theme with palettes takes an owner's own colours in place of them: three
 light mode colours, `page`, `text` and `accent`, each `#rrggbb`, stored as
 `custom_palette` (empty is off). The `palette` setting stays as it was, so
 turning them off returns to it, and `accent` still adjusts on top of the
-derived accent exactly as on a theme palette. What is stored is the input;
-the palette is derived wherever it is needed (`theme/derive.rs`, pure
-functions), like the adjusted accent.
+derived accent exactly as on a theme palette (the customise screen stores
+`accent` as `""` while own colours are on; see part two below). What is
+stored is the input; the palette is derived wherever it is needed
+(`theme/derive.rs`, pure functions), like the adjusted accent.
 
 A theme without palettes (stock) refuses them, as it refuses `palette`:
 its own CSS draws fixed colours (a frosted white header, a dark footer, the
