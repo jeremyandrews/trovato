@@ -2239,7 +2239,7 @@ expect "registries: setup-buildx without a builder image fails" 1 reg '      - u
 expect "registries: a Docker Hub builder image fails" 1 reg '      - uses: docker/setup-buildx-action@v3
         with:
           driver-opts: image=moby/buildkit:latest'
-expect "registries: the allowlisted builder image passes" 0 reg '      - uses: docker/setup-buildx-action@v3
+expect "registries: a Docker Hub builder image outside the mirror fails" 1 reg '      - uses: docker/setup-buildx-action@v3
         with:
           driver-opts: image=moby/buildkit:buildx-stable-1'
 expect "registries: the docker driver passes" 0 reg '      - uses: docker/setup-buildx-action@v3
@@ -2259,7 +2259,7 @@ expect "registries: a URL assigned to an IMAGE name passes" 0 reg 'IMAGE_URL=htt
 expect "registries: the ECR Public mirror passes" 0 reg '        image: public.ecr.aws/docker/library/postgres:16'
 expect "registries: GHCR passes" 0 reg '        image: ghcr.io/aquasecurity/trivy:0.76.2'
 expect "registries: a local registry passes" 0 reg '        image: localhost:5000/postgres:16'
-expect "registries: an allowlisted image passes" 0 reg '        image: pgvector/pgvector:pg16'
+expect "registries: an allowlisted image passes" 0 reg '        image: pgvector/pgvector:pg17'
 expect "registries: a variable passes" 0 reg '        image: ${{ matrix.image }}'
 expect "registries: a comment passes" 0 reg '        # image: postgres:16 was here'
 expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'

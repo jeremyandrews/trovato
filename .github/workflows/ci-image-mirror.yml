@@ -1,0 +1,158 @@
+name: CI image mirror
+
+# Every container image CI pulls comes from this repository's own registry,
+# ghcr.io/jeremyandrews/ci-mirror/<name>:<tag>, pulled with the workflow's own
+# GITHUB_TOKEN (B620). Anonymous pulls from Amazon ECR Public share a 500 GB
+# a month limit per source IP, and GitHub hosted runners share IPs, so jobs
+# failed with `toomanyrequests: Data limit exceeded`, and a rerun did not
+# help. Docker Hub has its own anonymous limit and token service outages.
+#
+# This workflow copies each image, every architecture, manifest digest
+# unchanged (`docker buildx imagetools create`, no annotation, so the index
+# is byte for byte the source's), from its first source that answers: ECR
+# Public, then Docker Hub, each with retries and backoff. A digest pinned entry
+# (the Dockerfile's base images) is copied at that digest, so
+# `BASE_REGISTRY=ghcr.io/jeremyandrews/ci-mirror` resolves the same
+# `@sha256` pins the Dockerfile names.
+#
+# ADDING AN IMAGE: add its line to MIRROR_IMAGES below, run this workflow
+# (`gh workflow run ci-image-mirror.yml --ref <branch>`), then name
+# `ghcr.io/jeremyandrews/ci-mirror/<name>:<tag>` in the workflow. The registry
+# guard (crates/ci-tools/src/image_registries.rs) refuses a workflow image the
+# list does not carry, and reads the list from this file.
+#
+# Weekly, so a moving tag (postgres:16, redis:7) follows its upstream's patch
+# releases; a run copies only what changed.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 4 * * 1"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ci-image-mirror
+  cancel-in-progress: false
+
+env:
+  MIRROR: ghcr.io/jeremyandrews/ci-mirror
+  # THE MIRROR LIST, the one place it lives. One image a line, as Docker Hub
+  # names it: `<owner>/<repo>:<tag>`, and `@sha256:<digest>` when the copy is
+  # pinned. The copy is `$MIRROR/<repo>:<tag>`. An official image
+  # (`library/...`) is copied from ECR Public, or Docker Hub when ECR Public
+  # refuses; any other only from Docker Hub, where its publisher puts it:
+  # pgvector and BuildKit publish nowhere else (no ECR Public or GHCR copy
+  # from their publishers), so Docker Hub is their one source. A failed
+  # refresh leaves the last good copy in place, and CI keeps pulling it.
+  # Lines starting with `#` are comments.
+  MIRROR_IMAGES: |
+    library/postgres:16
+    library/redis:7
+    library/redis:7-alpine
+    library/haproxy:2.9-alpine
+    pgvector/pgvector:pg16
+    pgvector/pgvector:pg17
+    moby/buildkit:buildx-stable-1
+    # The Dockerfile's base images, at the digests it pins.
+    library/rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
+    library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+
+jobs:
+  mirror:
+    name: Mirror CI images
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Copy every image
+        shell: bash
+        run: |
+          set -uo pipefail
+          # The manifest digest a reference resolves to, or nothing.
+          digest_of() {
+            docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$1" 2>/dev/null || true
+          }
+          failed=0
+          while read -r entry; do
+            case "$entry" in ''|'#'*) continue ;; esac
+            upstream="${entry%%@*}"
+            pinned=""
+            ref="$upstream"
+            case "$entry" in *@sha256:*) pinned="${entry#*@}"; ref="$upstream@$pinned" ;; esac
+            case "$upstream" in
+              library/*) sources="public.ecr.aws/docker/$ref docker.io/$ref" ;;
+              *) sources="docker.io/$ref" ;;
+            esac
+            dest="$MIRROR/${upstream##*/}"
+            echo "::group::$dest"
+            copied=""
+            for attempt in 1 2 3 4; do
+              for src in $sources; do
+                want="$pinned"
+                [ -n "$want" ] || want="$(digest_of "$src")"
+                if [ -z "$want" ]; then
+                  echo "attempt $attempt: $src did not answer"
+                  continue
+                fi
+                if [ "$(digest_of "$dest")" = "$want" ]; then
+                  echo "$dest is already $want"
+                  copied="$want"
+                  break 2
+                fi
+                # The digest just resolved, never the tag again: a tag that
+                # moved in between would otherwise reach the copy unchecked.
+                by_digest="$src"
+                case "$src" in *@*) ;; *) by_digest="${src%:*}@$want" ;; esac
+                if docker buildx imagetools create --tag "$dest" "$by_digest"; then
+                  got="$(digest_of "$dest")"
+                  if [ "$got" = "$want" ]; then
+                    echo "$dest = $src ($got)"
+                    copied="$got"
+                    break 2
+                  fi
+                  echo "::warning::$dest is ${got:-unreadable} after copying $src ($want)"
+                else
+                  echo "attempt $attempt: copying $src failed"
+                fi
+              done
+              # A pause before the next try only: 15, 60 and 135 seconds, so
+              # nine images failing outright still end inside the timeout.
+              [ "$attempt" -lt 4 ] && sleep $((attempt * attempt * 15))
+            done
+            if [ -n "$copied" ]; then
+              {
+                echo "$dest  $copied"
+                docker buildx imagetools inspect "$dest" | grep -E '^\s+Platform:' || true
+              } | tee -a "$RUNNER_TEMP/summary.txt"
+            else
+              echo "::error::could not mirror $entry from any of: $sources"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done <<< "$MIRROR_IMAGES"
+          {
+            echo '```'
+            cat "$RUNNER_TEMP/summary.txt" 2>/dev/null
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
+      # A pinned copy is useful only if the pin resolves under the mirror.
+      - name: Pinned digests resolve under the mirror
+        shell: bash
+        run: |
+          set -euo pipefail
+          while read -r entry; do
+            case "$entry" in *@sha256:*) ;; *) continue ;; esac
+            name="${entry%%:*}"
+            name="${name##*/}"
+            docker buildx imagetools inspect "$MIRROR/$name@${entry#*@}" > /dev/null
+            echo "$MIRROR/$name@${entry#*@} resolves"
+          done <<< "$MIRROR_IMAGES"
