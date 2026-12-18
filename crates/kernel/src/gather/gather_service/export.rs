@@ -1,7 +1,7 @@
 //! Reading a stored gather for a background export (BG11 part 15).
 //!
 //! [`GatherService::prepare_export`] makes the checks a page makes before it
-//! reads (the blog host, the definition, the base table, the contextual and
+//! reads (the site host, the definition, the base table, the contextual and
 //! `url` filters, the ranked candidates) and builds the query builder the same
 //! way a page does. [`GatherService::export_window`] then reads one keyset
 //! window ([`GatherQueryBuilder::build_keyset_window`]) and decides every row
@@ -78,7 +78,7 @@ impl GatherService {
     ) -> Result<ExportPlan, ExportRefusal> {
         let unsupported = |reason: &str| Err(ExportRefusal::Unsupported(reason.to_string()));
         // As `run_definition_inner` answers a definition not served here.
-        if crate::tenant_scope::on_blog_host()
+        if crate::tenant_scope::on_site_host()
             && (definition.network_wide
                 || crate::tenant_scope::is_network_only_table(&definition.base_table))
         {

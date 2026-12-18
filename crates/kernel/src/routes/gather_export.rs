@@ -2,7 +2,7 @@
 //!
 //! `POST /api/v1/gather/{query_id}/export` starts one for the signed in user
 //! and `GET /api/v1/gather-export/{id}/download` serves the finished file, once,
-//! to the user who asked and on the blog they asked from. Progress is the
+//! to the user who asked and on the site they asked from. Progress is the
 //! batch record, `GET /api/v1/batch/{batch_id}`. See
 //! `docs/design/gather-batch-executor.md`.
 
@@ -100,7 +100,7 @@ async fn download(
         .await
         .map_err(|e| AppError::internal_ctx(e, "start gather export download"))?;
     match start {
-        // Not the requester's, or not on this blog: as if it did not exist,
+        // Not the requester's, or not on this site: as if it did not exist,
         // for an administrator too.
         DownloadStart::NotFound => Err(AppError::not_found_id("export", id)),
         DownloadStart::Gone(message) => Err(AppError::Status {

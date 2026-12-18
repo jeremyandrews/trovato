@@ -776,8 +776,8 @@ Progress is `GET /api/v1/batch/{batch_id}` (`progress.processed` is the rows
 written; `progress.total` is `0` until the export completes).
 
 **Errors:** 401 when nobody is signed in; 403 when the CSRF token is missing or
-the user may not run the gather; 404 for a gather this blog does not serve; 409
-when the user already has an export queued or running on this blog; 422 when the
+the user may not run the gather; 404 for a gather this site does not serve; 409
+when the user already has an export queued or running on this site; 422 when the
 gather cannot be exported (not over `item`, grouped, joined or network wide).
 
 ### Download a Gather Export
@@ -788,7 +788,7 @@ GET /api/v1/gather-export/{id}/download
 
 Streams the file (JSON Lines, one row per line) with `Cache-Control: no-store,
 private` and an attachment `Content-Disposition`, once, to the user who asked,
-on the blog they asked from. 404 for anyone else, an administrator included; 409
+on the site they asked from. 404 for anyone else, an administrator included; 409
 while the export runs; 410 once it was downloaded, expired (24 hours after it
 finished), failed or cancelled.
 
