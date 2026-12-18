@@ -103,10 +103,11 @@ impl SiteTheme {
 
 impl Default for SiteTheme {
     fn default() -> Self {
+        let schema = ThemeSchema::default();
         Self::compiled(
             STOCK.to_string(),
-            Arc::new(ThemeSettings::kernel_defaults()),
-            &ThemeSchema::default(),
+            Arc::new(schema.defaults.clone()),
+            &schema,
         )
     }
 }

@@ -607,7 +607,10 @@ post_list = "cards"
         let plain = themes.iter().find(|t| t.machine_name == "plain").unwrap();
         assert_eq!(plain.base, STOCK);
         assert!(!plain.extra_only);
-        assert_eq!(plain.schema, ThemeSchema::default(), "the stock schema");
+        let mut expected = ThemeSchema::default();
+        expected.palettes.clear();
+        expected.defaults.palette = None;
+        assert_eq!(plain.schema, expected);
         assert_eq!(plain.chain, vec![root.join("plain")]);
         std::fs::remove_dir_all(&root).ok();
     }
