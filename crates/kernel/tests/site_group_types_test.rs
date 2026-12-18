@@ -421,17 +421,14 @@ async fn site_with_owner(label: &str) -> Site {
     .await
     .expect("create site");
     let host = format!("{machine}.{BASE_DOMAIN}");
-    // Routed now, not when the domain cache next refreshes.
-    app.state
-        .tenant_domains()
-        .reload_from_db(&app.db)
-        .await
-        .expect("reload the site domains");
-    assert_eq!(
-        app.state.tenant_domains().lookup(&host).map(|t| t.id),
-        Some(created.tenant.id),
-        "{host} routes to its site"
-    );
+    // The directory picks the new domain up from its generation bump, on its
+    // own task; an explicit reload here could finish behind a concurrent one
+    // that read the table before the insert and be overwritten by it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.state.tenant_domains().lookup(&host).map(|t| t.id) != Some(created.tenant.id) {
+        assert!(std::time::Instant::now() < deadline, "{host} never routed");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let cookies = login_as(app, Some(&host), &owner.name).await;
     Site {
         machine,
