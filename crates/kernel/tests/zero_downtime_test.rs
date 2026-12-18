@@ -64,7 +64,8 @@ fn kernel_migration_count() -> i64 {
 /// logged; the reader of its output calls this on each line as it arrives and
 /// keeps the first port. A port that must stay down is a [`ReservedPort`].
 fn bound_port(line: &str) -> Option<u16> {
-    if !line.contains("bound=") {
+    // Cheap before the copy; the colour codes split "bound" from its "=".
+    if !line.contains("bound") {
         return None;
     }
     let line = strip_ansi(line);
