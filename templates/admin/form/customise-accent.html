@@ -1,0 +1,37 @@
+<fieldset class="customise-field">
+    <legend>{{ t(s="Accent colour") }}</legend>
+    <p class="customise-hint">{{ t(s="Links, buttons and highlights. If your colour is hard to read on this palette, the page shows a close one that is readable.") }}</p>
+    <div class="accent-picks">
+        {% for pick in colours.picks %}
+        <label class="accent-pick">
+            <input type="radio" name="accent" value="{{ pick.value }}"{% if pick.checked %} checked{% endif %}>
+            <svg class="accent-dot" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle cx="10" cy="10" r="9" fill="{{ pick.hex }}" stroke="currentColor" stroke-width="1"/></svg>
+            <span class="accent-pick__text"><span>{% if loop.first %}{{ t(s="This palette's own") }}{% else %}{{ t(s="From another palette") }}{% endif %}</span> <span>{{ t(s=pick.name) }}, <code>{{ pick.hex }}</code></span></span>
+        </label>
+        {% endfor %}
+        <label class="accent-pick">
+            <input type="radio" name="accent" value="custom"{% if colours.custom.checked %} checked{% endif %}>
+            <svg class="accent-dot" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle cx="10" cy="10" r="9" fill="{{ colours.custom.hex }}" stroke="currentColor" stroke-width="1"/></svg>
+            <span class="accent-pick__text"><span>{{ t(s="Your own colour") }}</span> <span>{{ t(s=colours.custom.name) }}, <code>{{ colours.custom.hex }}</code></span></span>
+        </label>
+        <label class="accent-custom">{{ t(s="Pick your colour") }} <input type="color" name="accent_custom" value="{{ colours.custom.hex }}"></label>
+    </div>
+</fieldset>
+<div id="accent-compare" class="accent-compare">
+    {% for c in colours.compare %}
+    <div class="accent-compare__row" data-sentence>
+        <span class="accent-compare__pair">
+            <svg class="accent-dot" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle cx="10" cy="10" r="9" fill="{{ c.asked_hex }}" stroke="currentColor" stroke-width="1"/></svg>
+            <span>{{ t(s="You asked for") }} {{ t(s=c.asked_name) }}, <code>{{ c.asked_hex }}</code></span>
+        </span>
+        <span class="accent-compare__pair">
+            <svg class="accent-dot" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle cx="10" cy="10" r="9" fill="{{ c.shown_hex }}" stroke="currentColor" stroke-width="1"/></svg>
+            <span>{{ t(s="The page shows") }} {{ t(s=c.shown_name) }}, <code>{{ c.shown_hex }}</code></span>
+        </span>
+        <p class="accent-compare__sentence">
+        {% if c.fallback %}{{ t(s="{asked} cannot be made readable in {mode} mode on this palette, so the page shows the palette's own accent, {shown}.", asked=t(s=c.asked_name), mode=c.mode, shown=t(s=c.shown_name)) }}
+        {% else %}{{ t(s="{asked} is hard to read in {mode} mode, so the page shows {shown} instead.", asked=t(s=c.asked_name), mode=c.mode, shown=t(s=c.shown_name)) }}{% endif %}
+        </p>
+    </div>
+    {% endfor %}
+</div>

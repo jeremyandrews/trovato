@@ -48,7 +48,9 @@
 
 trovato-doc-convert::convert_test 3.5
 trovato-kernel::access_administration_pages_test 4.7
-trovato-kernel::access_agreement_test 36.9
+# BG27ka: remeasured on shard 4 of runs 49928862507 and 50065347731,
+# 46 and 54 s normalized; its weight held it under what it takes.
+trovato-kernel::access_agreement_test 50
 trovato-kernel::access_decide_test 0.0
 trovato-kernel::access_denied_page_test 4.7
 trovato-kernel::access_lean_differential_test 0.0
@@ -157,7 +159,9 @@ trovato-kernel::field_access_rest_test 14.8 0.4
 trovato-kernel::field_access_seam_test 4.0
 trovato-kernel::field_access_write_test 6.6
 trovato-kernel::field_index_template_test 1.2
-trovato-kernel::field_index_test 103.8
+# BG27ka: remeasured on shard 4 of runs 49928862507 and 50065347731,
+# 123 and 138 s normalized; its weight held it under what it takes.
+trovato-kernel::field_index_test 130
 trovato-kernel::field_kinds_check_test 0.0
 trovato-kernel::field_round_trip_test 7.6
 trovato-kernel::file_config_entity_test 4.1
@@ -385,6 +389,7 @@ trovato-kernel::term_autocomplete_test 4.6
 trovato-kernel::text_format_config_test 4.3
 trovato-kernel::text_formats_test 4.6
 trovato-kernel::theme_choice_test 32.7 0.2
+trovato-kernel::theme_gallery_test 14
 trovato-kernel::theme_sheet_test 23.9 0.3
 trovato-kernel::theme_test 0.0
 trovato-kernel::tile_audience_test 4.6

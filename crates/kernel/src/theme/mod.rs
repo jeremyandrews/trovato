@@ -6,6 +6,7 @@
 pub mod accent;
 pub mod choice;
 pub mod colour;
+pub mod colour_name;
 pub mod compile;
 pub mod derive;
 mod engine;

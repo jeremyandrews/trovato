@@ -30,7 +30,9 @@ use trovato_kernel::tools::surface_allowlist::ROUTES_ALLOWED;
 // `plugin_admin::toggle_plugin` on the same screen family; one new pending entry.
 // 146: B93b adds the six webhook admin writes (add, edit, delete, rotate, test event, redeliver),
 // new pending entries beside the redirect admin forms they are modelled on.
-const PENDING_MAX: usize = 146;
+// 148: the theme customise save and "Use this theme" are two more screen writes beside
+// `admin_appearance::appearance_submit`.
+const PENDING_MAX: usize = 148;
 
 /// The domain order the prompts that follow take (also written in
 /// `docs/design/tools-coverage.md`).

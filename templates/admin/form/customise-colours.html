@@ -1,0 +1,24 @@
+        {% if colours.palettes %}
+        <fieldset class="customise-field">
+            <legend>{{ t(s="Palette") }}</legend>
+            <div class="palette-picks">
+                {% for p in colours.palettes %}
+                <label class="palette-pick">
+                    <input type="radio" name="palette" value="{{ p.id }}"{% if p.checked %} checked{% endif %}>
+                    <svg class="palette-swatch" viewBox="0 0 80 20" aria-hidden="true" focusable="false">{% for c in p.swatch %}<rect x="{{ loop.index0 * 10 }}" y="0" width="10" height="20" fill="{{ c }}"/>{% endfor %}</svg>
+                    <span class="palette-pick__name">{{ p.name }}</span>
+                </label>
+                {% endfor %}
+            </div>
+        </fieldset>
+        {% include "admin/form/customise-accent.html" %}
+        {% endif %}
+        <fieldset class="customise-field">
+            <legend>{{ t(s="Light or dark") }}</legend>
+            {% for s in colours.schemes %}
+            <label class="scheme-pick">
+                <input type="radio" name="scheme" value="{{ s.value }}"{% if s.checked %} checked{% endif %}>
+                {% if s.value == "device" %}{{ t(s="Device") }}{% elif s.value == "light" %}{{ t(s="Light") }}{% else %}{{ t(s="Dark") }}{% endif %}
+            </label>
+            {% endfor %}
+        </fieldset>
