@@ -1,0 +1,24 @@
+<input type="hidden" name="theme" value="{{ theme.machine_name }}">
+
+<section class="admin-card" aria-labelledby="group-colours">
+    <h3 id="group-colours">{{ t(s="Colours") }}</h3>
+    {% include "admin/form/customise-colours.html" %}
+</section>
+
+{% for group in ["Type", "Layout", "Header and images"] %}
+<section class="admin-card" aria-labelledby="group-{{ loop.index }}">
+    <h3 id="group-{{ loop.index }}">{{ t(s=group) }}</h3>
+    <p class="customise-hint">{{ t(s="Nothing to change here yet.") }}</p>
+</section>
+{% endfor %}
+
+<div class="action-bar">
+    {% if is_current %}
+    <button class="button" type="submit" name="op" value="save">{{ t(s="Save") }}</button>
+    {% else %}
+    <button class="button" type="submit" name="op" value="save_use">{{ t(s="Save and use this theme") }}</button>
+    <button class="button button--secondary" type="submit" name="op" value="save">{{ t(s="Save for later") }}</button>
+    {% endif %}
+    <button class="button button--secondary" type="submit" name="op" value="discard" formnovalidate>{{ t(s="Discard") }}</button>
+    <a class="button button--secondary" href="/admin/appearance/customise?theme={{ theme.machine_name }}&amp;confirm=reset">{{ t(s="Reset to theme defaults") }}</a>
+</div>

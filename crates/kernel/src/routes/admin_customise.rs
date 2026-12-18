@@ -1,0 +1,617 @@
+//! The customise screen, `/admin/appearance/customise` (themes part (k),
+//! first half), and "Use this theme" from the gallery.
+//!
+//! Who may use these screens: a network administrator (`administer themes`)
+//! or the owner of the site the request is for. Every save is one
+//! [`choice::write`], with the writer that matches, so the screen can never
+//! store what a direct write would refuse.
+
+use crate::content::submission::PostedForm;
+use axum::extract::{Extension, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Form, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tower_sessions::Session;
+use uuid::Uuid;
+
+use crate::form::FormElement;
+use crate::models::tenant::{DEFAULT_TENANT_ID, TenantContext};
+use crate::models::{SiteConfig, User};
+use crate::state::AppState;
+use crate::theme::accent;
+use crate::theme::choice::{self, SETTINGS_PREFIX, WriteError, Writer};
+use crate::theme::colour_name;
+use crate::theme::palette::Mode;
+use crate::theme::registry::{DEFAULT_THEME_KEY, ThemeInfo};
+use crate::theme::settings::{Scheme, ThemeSettings};
+
+use super::admin_appearance::PERMISSION;
+use super::admin_form;
+use super::helpers::{
+    render_admin_template, render_error, render_forbidden, render_not_found, render_server_error,
+    require_csrf, require_login,
+};
+
+const BASE: &str = "/admin/appearance";
+const FORM_ID: &str = "customise_form";
+const RESET_FORM_ID: &str = "customise_reset_form";
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route(&format!("{BASE}/use"), post(use_theme))
+        .route(
+            &format!("{BASE}/customise"),
+            get(customise).post(customise_submit),
+        )
+        .route(&format!("{BASE}/customise/accent"), get(accent_fragment))
+}
+
+/// Who is asking, and for which site.
+pub(super) struct Themer {
+    pub user: User,
+    pub tenant: Uuid,
+    pub writer: Writer,
+}
+
+/// A network administrator, or an owner of this request's site; anyone else
+/// is refused.
+pub(super) async fn require_themer(
+    state: &AppState,
+    session: &Session,
+    tenant: Option<Extension<TenantContext>>,
+) -> Result<Themer, Response> {
+    let user = require_login(state, session).await?;
+    let tenant = tenant.map_or(DEFAULT_TENANT_ID, |Extension(t)| t.id);
+    let network = state
+        .permissions()
+        .user_has_permission(&user, PERMISSION)
+        .await
+        .unwrap_or(false);
+    let owner = !network
+        && crate::models::Role::site_assignments(state.db(), user.id, tenant)
+            .await
+            .is_ok_and(|a| {
+                a.roles
+                    .iter()
+                    .any(|r| r == crate::services::site_roles::OWNER)
+            });
+    let writer = match (network, owner) {
+        (true, _) => Writer::NetworkAdmin,
+        (_, true) => Writer::SiteRole,
+        _ => {
+            return Err(render_forbidden(
+                "You do not have permission to view this page.",
+            ));
+        }
+    };
+    Ok(Themer {
+        user,
+        tenant,
+        writer,
+    })
+}
+
+/// A theme this site may choose, as the gallery and every route here see it.
+async fn available(state: &AppState, who: &Themer, name: &str) -> Option<ThemeInfo> {
+    let themes = state.theme().themes();
+    let names = choice::available_stored(state.db(), &themes, who.tenant)
+        .await
+        .ok()?;
+    if !names.iter().any(|n| n == name) {
+        return None;
+    }
+    themes.into_iter().find(|t| t.machine_name == name)
+}
+
+/// The outcomes a redirect can ask the next page to speak, by key.
+fn said(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "saved" => "Your changes are saved.",
+        "used" => "This theme is now in use.",
+        "discarded" => "Your changes were discarded. The controls show what is saved.",
+        "reset" => "The theme's own colours and settings are back.",
+        _ => return None,
+    })
+}
+
+fn customise_url(theme: &str, said: &str) -> String {
+    format!(
+        "{BASE}/customise?theme={}&said={said}",
+        urlencoding::encode(theme)
+    )
+}
+
+#[derive(Deserialize)]
+struct UseForm {
+    #[serde(rename = "_token")]
+    token: String,
+    theme: String,
+}
+
+/// POST /admin/appearance/use
+async fn use_theme(
+    State(state): State<AppState>,
+    session: Session,
+    tenant: Option<Extension<TenantContext>>,
+    Form(form): Form<UseForm>,
+) -> Response {
+    let who = match require_themer(&state, &session, tenant).await {
+        Ok(who) => who,
+        Err(refusal) => return refusal,
+    };
+    if let Err(refusal) = require_csrf(&session, &form.token).await {
+        return refusal;
+    }
+    match write(&state, &who, DEFAULT_THEME_KEY, json!(form.theme)).await {
+        Ok(()) => Redirect::to(&customise_url(&form.theme, "used")).into_response(),
+        Err(refusal) => refusal,
+    }
+}
+
+/// One [`choice::write`] for the asker's site, its refusal as a response.
+async fn write(state: &AppState, who: &Themer, key: &str, value: Value) -> Result<(), Response> {
+    match choice::write(
+        state.db(),
+        state.theme(),
+        who.tenant,
+        who.writer,
+        key,
+        value,
+    )
+    .await
+    {
+        Ok(_) => {
+            tracing::info!(log_type = "config", user_id = %who.user.id, key, "theme changed");
+            Ok(())
+        }
+        Err(WriteError::NotAllowed(m)) => Err(render_forbidden(&m)),
+        Err(WriteError::Refused(m)) => Err(render_error(&m)),
+        Err(WriteError::Storage(e)) => {
+            tracing::error!(error = %e, key, "failed to save a theme choice");
+            Err(render_server_error("The theme could not be saved."))
+        }
+    }
+}
+
+/// What the controls hold: the saved settings, or what a request asks for.
+struct Wanted {
+    palette: Option<String>,
+    accent: Option<String>,
+    scheme: Scheme,
+}
+
+/// The fields of the form, and of the accent fragment's query.
+#[derive(Deserialize, Default)]
+struct Fields {
+    theme: String,
+    palette: Option<String>,
+    /// `""` (the palette's own), a suggested `#rrggbb`, or `custom`.
+    accent: Option<String>,
+    accent_custom: Option<String>,
+    scheme: Option<String>,
+}
+
+impl Fields {
+    fn wanted(&self, saved: &ThemeSettings) -> Result<Wanted, &'static str> {
+        let accent = match self.accent.as_deref() {
+            None => saved.accent.clone(),
+            Some("") => None,
+            Some("custom") => self.accent_custom.clone(),
+            Some(hex) => Some(hex.to_string()),
+        };
+        let scheme = match self.scheme.as_deref() {
+            None => saved.scheme,
+            Some(s) => Scheme::parse(s).ok_or("Unknown colour scheme.")?,
+        };
+        Ok(Wanted {
+            palette: self.palette.clone().or_else(|| saved.palette.clone()),
+            accent,
+            scheme,
+        })
+    }
+}
+
+/// The saved settings. A failed read is an error, never the defaults, so a
+/// save cannot overwrite what it could not see.
+async fn saved_settings(
+    state: &AppState,
+    tenant: Uuid,
+    theme: &ThemeInfo,
+) -> Result<ThemeSettings, Response> {
+    let key = format!("{SETTINGS_PREFIX}{}", theme.machine_name);
+    match SiteConfig::get_own_for_tenant(state.db(), &key, tenant).await {
+        Ok(Some(stored)) => Ok(ThemeSettings::read(&theme.schema, &stored).0),
+        Ok(None) => Ok(theme.schema.defaults.clone()),
+        Err(e) => {
+            tracing::error!(error = %e, key, "failed to read theme settings");
+            Err(render_server_error("The theme settings could not be read."))
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Pick {
+    value: String,
+    hex: String,
+    name: &'static str,
+    checked: bool,
+}
+
+#[derive(Serialize)]
+struct Compare {
+    mode: &'static str,
+    asked_hex: String,
+    asked_name: &'static str,
+    shown_hex: String,
+    shown_name: &'static str,
+    /// The palette's own accent stands in: nothing readable was near.
+    fallback: bool,
+}
+
+/// What the Colours group shows for `wanted`.
+fn colours(theme: &ThemeInfo, wanted: &Wanted) -> Value {
+    let schema = &theme.schema;
+    let mode = if wanted.scheme == Scheme::Dark {
+        Mode::Dark
+    } else {
+        Mode::Light
+    };
+    let palette = wanted
+        .palette
+        .as_deref()
+        .and_then(|id| schema.palettes.iter().find(|p| p.id == id))
+        .or_else(|| schema.palettes.first());
+    let palettes: Vec<Value> = schema
+        .palettes
+        .iter()
+        .map(|p| {
+            let swatch: Vec<String> = Mode::ALL
+                .iter()
+                .flat_map(|m| {
+                    let t = p.tokens(*m);
+                    [t.page, t.surface, t.text, t.accent]
+                })
+                .map(colour_name::hex)
+                .collect();
+            json!({
+                "id": p.id, "name": p.name, "swatch": swatch,
+                "checked": palette.is_some_and(|c| c.id == p.id),
+            })
+        })
+        .collect();
+
+    let mut picks: Vec<Pick> = Vec::new();
+    let mut compare: Vec<Compare> = Vec::new();
+    if let Some(palette) = palette {
+        let own = palette.tokens(mode).accent;
+        let mut shown = vec![(String::new(), own)];
+        shown.extend(
+            schema
+                .palettes
+                .iter()
+                .filter(|p| p.id != palette.id)
+                .map(|p| {
+                    (
+                        colour_name::hex(p.tokens(mode).accent),
+                        p.tokens(mode).accent,
+                    )
+                }),
+        );
+        let custom = wanted.accent.as_deref();
+        picks = shown
+            .into_iter()
+            .take(3)
+            .map(|(value, colour)| Pick {
+                checked: match custom {
+                    None => value.is_empty(),
+                    Some(hex) => value == hex,
+                },
+                hex: colour_name::hex(colour),
+                name: colour_name::name(colour),
+                value,
+            })
+            .collect();
+        if let Some(asked) = custom.and_then(accent::from_hex) {
+            let adjusted = accent::adjust(palette, custom);
+            for m in Mode::ALL {
+                let got = adjusted.mode(m);
+                if got.moved {
+                    compare.push(Compare {
+                        mode: m.as_str(),
+                        asked_hex: colour_name::hex(asked),
+                        asked_name: colour_name::name(asked),
+                        shown_hex: colour_name::hex(got.accent),
+                        shown_name: colour_name::name(got.accent),
+                        fallback: got.fallback.is_some(),
+                    });
+                }
+            }
+        }
+    }
+    let in_picks = picks.iter().any(|p| p.checked);
+    let custom_hex = wanted
+        .accent
+        .clone()
+        .filter(|a| accent::from_hex(a).is_some())
+        .unwrap_or_else(|| {
+            palette.map_or("#000000".into(), |p| {
+                colour_name::hex(p.tokens(mode).accent)
+            })
+        });
+    let custom_name = accent::from_hex(&custom_hex).map_or("grey", colour_name::name);
+    json!({
+        "palettes": palettes,
+        "picks": picks,
+        "custom": {
+            "hex": custom_hex, "name": custom_name,
+            "checked": wanted.accent.is_some() && !in_picks,
+        },
+        "compare": compare,
+        "schemes": Scheme::ALL.iter().map(|s| json!({
+            "value": s.as_str(), "checked": *s == wanted.scheme,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+#[derive(Deserialize)]
+struct Page {
+    theme: Option<String>,
+    said: Option<String>,
+    confirm: Option<String>,
+}
+
+/// GET `/admin/appearance/customise?theme=<machine name>`, the current theme without one
+async fn customise(
+    State(state): State<AppState>,
+    session: Session,
+    tenant: Option<Extension<TenantContext>>,
+    Query(page): Query<Page>,
+) -> Response {
+    let who = match require_themer(&state, &session, tenant).await {
+        Ok(who) => who,
+        Err(refusal) => return refusal,
+    };
+    let current = state.theme().site_theme(who.tenant).theme.clone();
+    let wanted = page.theme.as_deref().unwrap_or(&current);
+    let Some(theme) = available(&state, &who, wanted).await else {
+        return render_not_found();
+    };
+    let saved = match saved_settings(&state, who.tenant, &theme).await {
+        Ok(saved) => saved,
+        Err(refusal) => return refusal,
+    };
+    let message = page.said.as_deref().and_then(said);
+    render(
+        &state,
+        &session,
+        &who,
+        &theme,
+        &saved,
+        message,
+        page.confirm.is_some(),
+    )
+    .await
+}
+
+async fn render(
+    state: &AppState,
+    session: &Session,
+    who: &Themer,
+    theme: &ThemeInfo,
+    saved: &ThemeSettings,
+    message: Option<&str>,
+    confirm_reset: bool,
+) -> Response {
+    let wanted = Wanted {
+        palette: saved.palette.clone(),
+        accent: saved.accent.clone(),
+        scheme: saved.scheme,
+    };
+    let is_current = state.theme().site_theme(who.tenant).theme == theme.machine_name;
+    let viewer = super::helpers::user_context_for(state, &who.user).await;
+    let mut context = tera::Context::new();
+    context.insert(
+        "theme",
+        &json!({
+            "machine_name": theme.machine_name, "name": theme.name, "for_line": theme.for_line,
+        }),
+    );
+    context.insert("colours", &colours(theme, &wanted));
+    context.insert("is_current", &is_current);
+    context.insert("message", &message);
+    let customise_form = crate::form::Form::new(FORM_ID)
+        .action(format!("{BASE}/customise"))
+        .attribute("class", "customise")
+        .attribute("data-accent-url", format!("{BASE}/customise/accent"));
+    match draw(
+        state,
+        session,
+        who,
+        &context,
+        "admin/form/customise-body.html",
+        customise_form,
+    )
+    .await
+    {
+        Ok(html) => context.insert("form", &html),
+        Err(refusal) => return refusal,
+    }
+    if confirm_reset {
+        let reset_form = crate::form::Form::new(RESET_FORM_ID).action(format!("{BASE}/customise"));
+        match draw(
+            state,
+            session,
+            who,
+            &context,
+            "admin/form/customise-confirm.html",
+            reset_form,
+        )
+        .await
+        {
+            Ok(html) => context.insert("confirm_form", &html),
+            Err(refusal) => return refusal,
+        }
+    }
+    context.insert("path", &format!("{BASE}/customise"));
+    render_admin_template(state, &viewer, "admin/appearance-customise.html", context).await
+}
+
+/// `partial` as the one markup element of `form`, drawn by the form renderer
+/// so the token, build id and CSRF check are the pipeline's.
+async fn draw(
+    state: &AppState,
+    session: &Session,
+    who: &Themer,
+    context: &tera::Context,
+    partial: &str,
+    form: crate::form::Form,
+) -> Result<String, Response> {
+    let viewer = super::helpers::user_context_for(state, &who.user).await;
+    let text = super::admin_nav::AdminText::for_page(state, &viewer, "/admin/").await;
+    let html = text
+        .scope(|| state.theme().tera().render(partial, context))
+        .map_err(|e| {
+            tracing::error!(error = %e, partial, "failed to render a customise partial");
+            render_server_error("This page could not be displayed.")
+        })?;
+    let form = form.element("body", FormElement::markup(html));
+    admin_form::render(state, session, &who.user, form, &[]).await
+}
+
+struct Submit {
+    op: String,
+    fields: Fields,
+}
+
+/// POST /admin/appearance/customise
+async fn customise_submit(
+    State(state): State<AppState>,
+    session: Session,
+    tenant: Option<Extension<TenantContext>>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let who = match require_themer(&state, &session, tenant).await {
+        Ok(who) => who,
+        Err(refusal) => return refusal,
+    };
+    let posted = PostedForm(pairs);
+    let field = |name: &str| posted.get(name).unwrap_or_default().to_string();
+    let form = Submit {
+        op: field("op"),
+        fields: Fields {
+            theme: field("theme"),
+            palette: posted.get("palette").map(str::to_string),
+            accent: posted.get("accent").map(str::to_string),
+            accent_custom: posted.get("accent_custom").map(str::to_string),
+            scheme: posted.get("scheme").map(str::to_string),
+        },
+    };
+    // `admin_form::check` verifies the CSRF token, which is single use: a
+    // check here first would leave it spent.
+    let form_id = if form.op == "reset" {
+        RESET_FORM_ID
+    } else {
+        FORM_ID
+    };
+    let form_state =
+        match admin_form::check(&state, &session, &who.user, &posted, form_id, vec![]).await {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => return admin_form::refused(&errors),
+            Err(Err(refusal)) => return refusal,
+        };
+    let Some(theme) = available(&state, &who, &form.fields.theme).await else {
+        return render_not_found();
+    };
+    let key = format!("{SETTINGS_PREFIX}{}", theme.machine_name);
+    let outcome = match form.op.as_str() {
+        "discard" => "discarded",
+        "reset" => {
+            if let Err(refusal) = write(&state, &who, &key, json!({})).await {
+                return refusal;
+            }
+            "reset"
+        }
+        "save" | "save_use" => {
+            let saved = match saved_settings(&state, who.tenant, &theme).await {
+                Ok(saved) => saved,
+                Err(refusal) => return refusal,
+            };
+            let wanted = match form.fields.wanted(&saved) {
+                Ok(wanted) => wanted,
+                Err(message) => return render_error(message),
+            };
+            // Everything the screen does not own is what is saved already.
+            let mut values = saved.to_stored()["values"].clone();
+            values["scheme"] = json!(wanted.scheme.as_str());
+            if let Some(palette) = wanted.palette {
+                values["palette"] = json!(palette);
+            }
+            values["accent"] = json!(wanted.accent.unwrap_or_default());
+            if let Err(refusal) = write(&state, &who, &key, values).await {
+                return refusal;
+            }
+            if form.op == "save_use" {
+                if let Err(refusal) =
+                    write(&state, &who, DEFAULT_THEME_KEY, json!(theme.machine_name)).await
+                {
+                    return refusal;
+                }
+                "used"
+            } else {
+                "saved"
+            }
+        }
+        _ => return render_error("Unknown action."),
+    };
+    admin_form::submitted(&state, &who.user, &form_state, &posted).await;
+    Redirect::to(&customise_url(&theme.machine_name, outcome)).into_response()
+}
+
+/// GET /admin/appearance/customise/accent: the accent section for the
+/// controls as they stand, which the script swaps in as they change.
+async fn accent_fragment(
+    State(state): State<AppState>,
+    session: Session,
+    tenant: Option<Extension<TenantContext>>,
+    Query(fields): Query<Fields>,
+) -> Response {
+    let who = match require_themer(&state, &session, tenant).await {
+        Ok(who) => who,
+        Err(refusal) => return refusal,
+    };
+    let Some(theme) = available(&state, &who, &fields.theme).await else {
+        return render_not_found();
+    };
+    let saved = match saved_settings(&state, who.tenant, &theme).await {
+        Ok(saved) => saved,
+        Err(refusal) => return refusal,
+    };
+    let wanted = match fields.wanted(&saved) {
+        Ok(wanted) => wanted,
+        Err(message) => return render_error(message),
+    };
+    let mut context = tera::Context::new();
+    context.insert("colours", &colours(&theme, &wanted));
+    let viewer = super::helpers::user_context_for(&state, &who.user).await;
+    let text = super::admin_nav::AdminText::for_page(&state, &viewer, "/admin/").await;
+    match text.scope(|| {
+        state
+            .theme()
+            .tera()
+            .render("admin/form/customise-accent.html", &context)
+    }) {
+        Ok(html) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Html(html),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to render the accent section");
+            render_server_error("This page could not be displayed.")
+        }
+    }
+}

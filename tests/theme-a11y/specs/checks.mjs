@@ -76,8 +76,7 @@ export async function reflows(page) {
   expect(outside, 'boxes past an edge').toEqual([]);
 }
 
-// WCAG 1.4.12, the values of the W3C's text spacing bookmarklet. Needs a
-// context with `bypassCSP`, since the sheet is inline.
+// WCAG 1.4.12, the values of the W3C's text spacing bookmarklet.
 const SPACING =
   '* { line-height: 1.5 !important; letter-spacing: 0.12em !important; word-spacing: 0.16em !important; }' +
   ' p { margin-bottom: 2em !important; }';
@@ -87,7 +86,12 @@ const SPACING =
 export async function keepsTextSpacing(page) {
   await helpers(page);
   const before = await page.evaluate(spacingFaults);
-  await page.addStyleTag({ content: SPACING });
+  // A constructed sheet, since an inline <style> is refused by the admin pages' policy.
+  await page.evaluate((css) => {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(css);
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  }, SPACING);
   const after = await page.evaluate(spacingFaults);
   const added = (kind) => {
     const seen = new Set(before[kind]);
@@ -99,6 +103,10 @@ export async function keepsTextSpacing(page) {
 
 function spacingFaults() {
   const { tiny, name } = window.a11y;
+  // A sticky box covers whatever scrolls under it, so what it overlaps
+  // follows the scroll position, not the text: it is measured in the flow.
+  const stuck = [...document.body.querySelectorAll('*')].filter((el) => getComputedStyle(el).position === 'sticky');
+  stuck.forEach((el) => el.style.setProperty('position', 'static', 'important'));
   const shown = new Set(
     [...document.body.querySelectorAll('*')].filter(
       (el) => el.checkVisibility() && !tiny(el.getBoundingClientRect()),
@@ -132,6 +140,7 @@ function spacingFaults() {
       }
     });
   }
+  stuck.forEach((el) => el.style.removeProperty('position'));
   return { clipped, overlaps };
 }
 

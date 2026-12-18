@@ -2161,6 +2161,108 @@
         color: var(--danger);
     }
 
+    .theme-card__shots {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+    }
+
+    .theme-card__actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-2);
+    }
+
+    .theme-card__weight {
+        color: var(--text-muted);
+    }
+
+    /* Tab scrolls a control no further than the edge; leave room for its ring. */
+    :root:has(.theme-card) {
+        scroll-padding-bottom: var(--space-6);
+    }
+
+    /* The customise screen. */
+    :root:has(.action-bar) {
+        scroll-padding-bottom: 6rem;
+    }
+
+    .customise-status:not(:empty) {
+        padding: var(--space-3);
+        margin-block: var(--space-3);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+    }
+
+    .customise-field {
+        border: 0;
+        padding: 0;
+        margin-block: var(--space-4);
+    }
+
+    .palette-picks,
+    .accent-picks {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-3);
+    }
+
+    .palette-pick,
+    .accent-pick {
+        display: grid;
+        gap: var(--space-1);
+        padding: var(--space-2);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+    }
+
+    .palette-pick:has(input:checked),
+    .accent-pick:has(input:checked) {
+        border-color: var(--accent);
+        outline: 2px solid var(--accent);
+    }
+
+    .palette-swatch {
+        inline-size: 10rem;
+        block-size: auto;
+        border: 1px solid var(--border);
+    }
+
+    .accent-dot {
+        inline-size: 1.5rem;
+        block-size: 1.5rem;
+    }
+
+    .scheme-pick {
+        display: inline-flex;
+        align-items: center;
+        gap: var(--space-2);
+        min-block-size: var(--target-primary);
+        margin-inline-end: var(--space-4);
+    }
+
+    .accent-compare__row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-4);
+        align-items: center;
+    }
+
+    .accent-compare__sentence {
+        flex-basis: 100%;
+        margin: 0;
+    }
+
+    .action-bar {
+        position: sticky;
+        inset-block-end: 0;
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-2);
+        padding: var(--space-3);
+        background: var(--card-surface);
+        border-block-start: 1px solid var(--border);
+    }
+
     /* Media. */
     .media-grid {
         display: grid;
@@ -2326,6 +2428,11 @@
         .local-tasks__link[aria-current="page"]:focus-visible {
             outline: 3px solid Highlight;
             outline-offset: var(--focus-offset);
+        }
+
+        /* The section toggles are buttons, which keep an edge with the fills gone. */
+        .admin-nav__toggle {
+            border: 1px solid ButtonText;
         }
 
         .icon-chip {
