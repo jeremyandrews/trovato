@@ -125,15 +125,17 @@ async fn store(state: AppState, recompiled: Recompiled) {
 
 /// The host site's theme as its owner is previewing it, or a 403 for anyone
 /// else, an owner of another site included.
-async fn previewed(
+async fn owner_preview(
     state: &AppState,
     session: &Session,
     tenant: Option<Extension<TenantContext>>,
 ) -> Result<SiteTheme, Response<Body>> {
     let site = host_site();
+    // In `header` mode the asker's site comes from a header, the host's from
+    // the host: a preview is only ever of the site the host serves.
     match super::admin_customise::require_themer(state, session, tenant).await {
         Ok(who) if who.tenant == site => {
-            Ok(super::admin_customise::previewed(state, session, site).await)
+            Ok(super::admin_customise::previewed_theme(state, session, site).await)
         }
         _ => Err(super::helpers::render_forbidden(
             "Only this site's owner may preview its theme.",
@@ -149,12 +151,12 @@ async fn preview_page(
     tenant: Option<Extension<TenantContext>>,
     Extension(lang): Extension<ResolvedLanguage>,
 ) -> Response<Body> {
-    let site = match previewed(&state, &session, tenant).await {
+    let site = match owner_preview(&state, &session, tenant).await {
         Ok(site) => site,
         Err(refusal) => return refusal,
     };
     let page = super::front::render_front_page(&state, &session, lang.0, None);
-    let mut response = crate::theme::in_preview(site, page).await;
+    let mut response = crate::theme::in_preview(host_site(), site, page).await;
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
@@ -169,7 +171,7 @@ async fn preview_sheet(
     session: Session,
     tenant: Option<Extension<TenantContext>>,
 ) -> Response<Body> {
-    match previewed(&state, &session, tenant).await {
+    match owner_preview(&state, &session, tenant).await {
         Ok(site) => (
             [
                 (header::CONTENT_TYPE, "text/css; charset=utf-8"),
