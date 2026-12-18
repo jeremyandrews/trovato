@@ -432,12 +432,20 @@ jobs:
     if: github.event_name != 'schedule'
     name: Unit tests
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     # BUDGET: expected time plus half, to catch a hang. Expected 15 minutes
     # warm (B219).
     timeout-minutes: 25
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16
+        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -450,7 +458,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -619,6 +630,11 @@ jobs:
     if: github.event_name != 'schedule'
     name: Test (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     # BUDGET: expected time plus half, to catch a hang, not to time a run,
     # in two parts since B219. The wait for Build tests' artifact has its
     # own 40 minutes (its step below): Build tests' 25 minute cancel and
@@ -653,7 +669,10 @@ jobs:
       postgres:
         # PostgreSQL 16 with pgvector (B575k), so the pgvector gated tests run;
         # TROVATO_TEST_REQUIRE_PGVECTOR below fails them if it goes missing.
-        image: pgvector/pgvector:pg16
+        image: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -666,7 +685,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -1100,6 +1122,11 @@ jobs:
     name: Flake hunt (shard ${{ matrix.shard }}/4)
     if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.runs || '5') != '0') }}
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     continue-on-error: true
     # A hang, not a slow run: a run of a shard is about 15 minutes of passes,
     # so 20 runs fit; 360 is the most a hosted job may take.
@@ -1112,7 +1139,10 @@ jobs:
       postgres:
         # PostgreSQL 16 with pgvector (B575k), so the pgvector gated tests run;
         # TROVATO_TEST_REQUIRE_PGVECTOR below fails them if it goes missing.
-        image: pgvector/pgvector:pg16
+        image: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -1125,7 +1155,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -1213,6 +1246,11 @@ jobs:
     if: github.event_name != 'schedule'
     name: Coverage (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     # BUDGET: expected time plus half, to catch a hang. Expected 26 minutes
     # (B371, measured on its pull request); see docs/testing-ci.md.
     timeout-minutes: 40
@@ -1226,7 +1264,10 @@ jobs:
       postgres:
         # PostgreSQL 16 with pgvector (B575k), so the pgvector gated tests run;
         # TROVATO_TEST_REQUIRE_PGVECTOR below fails them if it goes missing.
-        image: pgvector/pgvector:pg16
+        image: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -1239,7 +1280,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -1646,10 +1690,18 @@ jobs:
   admin-a11y:
     name: Admin accessibility
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     timeout-minutes: 40
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16
+        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -1662,7 +1714,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -1738,6 +1793,11 @@ jobs:
   theme-a11y:
     name: Theme accessibility (${{ matrix.theme }})
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -1746,7 +1806,10 @@ jobs:
         theme: [foglio]
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16
+        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -1759,7 +1822,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -1888,6 +1954,11 @@ jobs:
     if: github.event_name != 'schedule'
     name: Cluster (two nodes)
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     # BUDGET: expected time plus half, to catch a hang, not to time a run.
     # Expected 27 minutes: the path a pull request that changes Cargo.lock
     # always takes, since the cached dependency layer is main's and no longer
@@ -1930,12 +2001,21 @@ jobs:
           # shellcheck disable=SC2016 # expanded by the inner shell, on purpose
           nohup sh -c 'cargo nextest run -p trovato-kernel --test cluster_test --no-run; \
             echo $? > "$RUNNER_TEMP/cluster-test-build.rc"' > "$RUNNER_TEMP/cluster-test-build.log" 2>&1 &
+      # The builder image, the Dockerfile's base images and the cluster's
+      # images all come from the CI mirror, a package of this repository
+      # (B620, .github/workflows/ci-image-mirror.yml), read with this
+      # workflow's token.
+      - name: Log in to the CI mirror
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       # The builder's own image, named so the registry guard sees it: the
-      # action's default, and on Docker Hub alone (allowlisted in
-      # crates/ci-tools/src/image_registries.rs).
+      # action's default, moby/buildkit, from the CI mirror.
       - uses: docker/setup-buildx-action@v3
         with:
-          driver-opts: image=moby/buildkit:buildx-stable-1
+          driver-opts: image=ghcr.io/jeremyandrews/ci-mirror/buildkit:buildx-stable-1
       # The dependency layer (the Dockerfile's `cook` stage) is the one layer
       # worth caching, and this step, on its own, is what writes it: only that
       # stage goes into the cache. Written on pushes to main alone, which every
@@ -1949,7 +2029,7 @@ jobs:
           context: .
           target: cook
           platforms: linux/amd64
-          build-args: BASE_REGISTRY=public.ecr.aws/docker/library
+          build-args: BASE_REGISTRY=ghcr.io/jeremyandrews/ci-mirror
           cache-from: type=gha,scope=cluster-cook
           cache-to: type=gha,scope=cluster-cook,mode=max
       # The release Dockerfile, as before, reading the dependency layer from
@@ -1964,9 +2044,9 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
-          # The Dockerfile's base images, same digests, from Docker's ECR
-          # Public mirror rather than Docker Hub (B575g).
-          build-args: BASE_REGISTRY=public.ecr.aws/docker/library
+          # The Dockerfile's base images, same digests, from the CI mirror
+          # (B620) rather than Docker Hub.
+          build-args: BASE_REGISTRY=ghcr.io/jeremyandrews/ci-mirror
           load: true
           tags: trovato-cluster:local
           cache-from: type=gha,scope=cluster-cook
@@ -1975,8 +2055,10 @@ jobs:
       # change to what ships shows what it cost.
       - name: Check the image contents
         run: ./scripts/ci-check-image-contents.sh trovato-cluster:local
+      # The override names each pulled image's copy in the CI mirror; the
+      # compose file itself keeps public registries for a local run.
       - name: Start the cluster
-        run: docker compose -f docker-compose.cluster.yml up -d --no-build
+        run: docker compose -f docker-compose.cluster.yml -f .github/docker-compose.cluster.ci.yml up -d --no-build
       - name: Wait for the cluster test build
         run: |
           until [ -f "$RUNNER_TEMP/cluster-test-build.rc" ]; do sleep 2; done
@@ -2014,9 +2096,17 @@ jobs:
     if: github.event_name != 'schedule'
     name: Rollback (previous binary on this schema)
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16
+        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -2029,7 +2119,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
