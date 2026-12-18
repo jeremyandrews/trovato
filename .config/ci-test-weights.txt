@@ -47,10 +47,14 @@
 @shard4 0
 
 trovato-doc-convert::convert_test 3.5
-trovato-kernel::access_administration_pages_test 4.7
-trovato-kernel::access_agreement_test 36.9
+# Remeasured on CI run 50271885312 (shard 3, over its budget): both passes over the target's calibration.
+trovato-kernel::access_administration_pages_test 10.4
+# BG27ka: remeasured on shard 4 of runs 49928862507 and 50065347731,
+# 46 and 54 s normalized; its weight held it under what it takes.
+trovato-kernel::access_agreement_test 50
 trovato-kernel::access_decide_test 0.0
-trovato-kernel::access_denied_page_test 4.7
+# Remeasured on CI run 50271885312 (shard 4, over its budget): both passes over the target's calibration.
+trovato-kernel::access_denied_page_test 11.3
 trovato-kernel::access_lean_differential_test 0.0
 trovato-kernel::access_properties_test 0.3
 trovato-kernel::access_rules_test 4.6
@@ -101,7 +105,8 @@ trovato-kernel::audit_trail_test 10.9
 trovato-kernel::background_item_api_test 26.5
 trovato-kernel::background_fairness_test 22.8
 trovato-kernel::blog_listing_test 4.2
-trovato-kernel::book_page_import_test 33.2
+# Remeasured on CI run 50271885312 (shard 4, over its budget): both passes over the target's calibration.
+trovato-kernel::book_page_import_test 47.8
 trovato-kernel::book_tree_test 7.7
 trovato-kernel::breadcrumb_trail_test 5.2
 trovato-kernel::bulk_action_test 24.8
@@ -128,6 +133,8 @@ trovato-kernel::config_storage_test 4.1
 trovato-kernel::contact_form_test 6.2
 trovato-kernel::content_lock_test 5.0
 trovato-kernel::content_moderation_test 4.9
+# Remeasured on CI run 50271885312 (shard 3, over its budget): both passes over the target's calibration.
+trovato-kernel::content_type_reload_race_test 13.0
 trovato-kernel::moderation_workflows_test 8.2
 trovato-kernel::content_type_duplicate_field_test 4.1
 trovato-kernel::content_type_edit_keeps_fields_test 4.6
@@ -142,7 +149,8 @@ trovato-kernel::delegated_admin_access_test 5.1
 trovato-kernel::drupal_extract_test 3.6 0.7
 trovato-kernel::e2e_invocation_test 4.5
 trovato-kernel::edge_cache_lean_differential_test 0.0
-trovato-kernel::edge_cache_test 44.8
+# Remeasured on CI run 50271885312 (shard 3, over its budget): both passes over the target's calibration.
+trovato-kernel::edge_cache_test 54.2
 trovato-kernel::edit_form_access_test 5.6
 trovato-kernel::erasure_rows_test 6.2
 trovato-kernel::error_page_test 4.2
@@ -157,7 +165,9 @@ trovato-kernel::field_access_rest_test 14.8 0.4
 trovato-kernel::field_access_seam_test 4.0
 trovato-kernel::field_access_write_test 6.6
 trovato-kernel::field_index_template_test 1.2
-trovato-kernel::field_index_test 103.8
+# BG27ka: remeasured on shard 4 of runs 49928862507 and 50065347731,
+# 123 and 138 s normalized; its weight held it under what it takes.
+trovato-kernel::field_index_test 130
 trovato-kernel::field_kinds_check_test 0.0
 trovato-kernel::field_round_trip_test 7.6
 trovato-kernel::file_config_entity_test 4.1
@@ -175,7 +185,8 @@ trovato-kernel::form_pipeline_test 15.0
 trovato-kernel::form_safe_save_test 4.8
 trovato-kernel::form_test 0.0
 trovato-kernel::forwarded_proto_hsts_test 4.5
-trovato-kernel::front_end_forms_unchanged_test 9.3
+# Remeasured on CI run 50271885312 (shard 3, over its budget): both passes over the target's calibration.
+trovato-kernel::front_end_forms_unchanged_test 13.0
 trovato-kernel::front_end_language_test 7.1
 trovato-kernel::front_page_test 9.6
 trovato-kernel::full_html_trusted_render_test 4.2
@@ -223,7 +234,8 @@ trovato-kernel::import_groups_test 30.0 0.3
 trovato-kernel::import_job_test 11.0 0.4
 trovato-kernel::import_long_run_test 6.3 0.7
 trovato-kernel::import_security_events_test 8.3 0.5
-trovato-kernel::import_test 18.6 0.3
+# Remeasured on CI run 50271885312 (shard 3, over its budget): both passes over the target's calibration.
+trovato-kernel::import_test 24.4 0.3
 trovato-kernel::integration_test 15.0
 trovato-kernel::interface_text_guard_test 0.4
 trovato-kernel::item_author_test 4.3
@@ -263,6 +275,7 @@ trovato-kernel::media_alt_text_test 4.4
 trovato-kernel::media_listing_access_test 5.7
 trovato-kernel::mcp_http_test 20.7
 trovato-kernel::menu_admin_test 5.0
+trovato-kernel::menu_route_pattern_test 3.8
 trovato-kernel::menu_tree_test 8.9
 trovato-kernel::metrics_access_test 4.5
 trovato-kernel::nav_landmarks_test 4.7
@@ -285,6 +298,10 @@ trovato-kernel::plugin_access_input_test 7.5
 trovato-kernel::plugin_admin_nav_test 6.4
 trovato-kernel::plugin_api_test 6.9
 trovato-kernel::plugin_background_mail_test 1.1
+# Remeasured on CI run 50271885312 (shard 3, over its budget): both passes over the target's calibration.
+trovato-kernel::plugin_raw_scope_test 16.7
+# Remeasured on CI run 50271885312 (shard 4, over its budget): both passes over the target's calibration.
+trovato-kernel::plugin_route_share_test 17.2
 trovato-kernel::plugin_site_tables_test 5.4
 trovato-kernel::plugin_crypto_jwt_test 1.7 0.4
 trovato-kernel::plugin_field_kinds_test 27.8 0.4
@@ -301,7 +318,8 @@ trovato-kernel::plugin_queue_v2_test 67.4 0.2
 trovato-kernel::plugin_surfaces_test 0.3
 # Remeasured on CI run 50227055641 (shard 1): 18.4 s and 18.3 s, 36.7 s for
 # the two, divided by the runner index 1.165.
-trovato-kernel::plugin_test 31.5
+# Remeasured on CI run 50271885312 (shard 4, over its budget): both passes over the target's calibration.
+trovato-kernel::plugin_test 34.5
 trovato-kernel::plugin_view_output_test 5.7
 trovato-kernel::plugin_multipart_echo_test 3.0
 trovato-kernel::plugin_view_render_test 1.7
@@ -365,11 +383,17 @@ trovato-kernel::security_event_atomicity_test 5.3
 trovato-kernel::server_timing_test 5.2
 trovato-kernel::session_ended_security_test 4.0
 trovato-kernel::session_management_test 6.2
+<<<<<<< HEAD
 # Remeasured on CI run 50177209898 (shard 4): 8.8 s a pass, 17.6 s for the
 # two, divided by the runner index 0.714. Its six tests are those of B488 but
 # for role names written as machine names, so the 18.7 had gone stale.
 trovato-kernel::site_cli_verbs_test 24.6
-trovato-kernel::site_limit_events_test 10.6
+=======
+trovato-kernel::site_cli_verbs_test 18.7
+trovato-kernel::site_group_types_test 14.0
+>>>>>>> origin/main
+# Remeasured on CI run 50271885312 (shard 4, over its budget): both passes over the target's calibration.
+trovato-kernel::site_limit_events_test 14.4
 trovato-kernel::site_noisy_neighbour_test 13.4
 trovato-kernel::site_operations_test 6.6 0.7
 trovato-kernel::site_queries_test 7.1
@@ -397,6 +421,7 @@ trovato-kernel::term_autocomplete_test 4.6
 trovato-kernel::text_format_config_test 4.3
 trovato-kernel::text_formats_test 4.6
 trovato-kernel::theme_choice_test 32.7 0.2
+trovato-kernel::theme_gallery_test 14
 trovato-kernel::theme_sheet_test 23.9 0.3
 trovato-kernel::theme_test 0.0
 trovato-kernel::tile_audience_test 4.6
@@ -415,6 +440,8 @@ trovato-kernel::trovato_ai_field_rules_test 4.6
 trovato-kernel::tutorial_test 7.0
 trovato-kernel::update_banner_test 4.6
 trovato-kernel::update_status_test 8.0
+# Remeasured on CI run 50271885312 (shard 3, over its budget): both passes over the target's calibration.
+trovato-kernel::upload_limits_test 14.4
 trovato-kernel::url_alias_test 4.5
 trovato-kernel::user_context_test 4.8
 trovato-kernel::user_data_coverage_test 4.6
@@ -438,5 +465,7 @@ trovato-kernel::zz_operator_cli_test 72.5 0.6
 trovato-kernel::zz_stage_review_edges_test 9.5
 trovato-kernel::zz_stage_review_test 18.1
 trovato-kernel::zz_stage_revision_test 7.6
+# Remeasured on CI run 50271885312 (shard 4, over its budget): both passes over the target's calibration.
+trovato-kernel::zz_stage_undo_test 28.1
 trovato-search-index::incremental 20.9
 trovato-search-index::name_clash 0.1

@@ -134,6 +134,7 @@ BEGIN
         WHERE machine_name IS NULL
         ORDER BY tenant_id NULLS FIRST,
                  (local_name IN ('anonymous user', 'authenticated user')) DESC NULLS LAST,
+                 (COALESCE(local_name, name) = 'system') DESC,
                  created, id
     LOOP
         base := CASE r.local_name
@@ -409,5 +410,126 @@ BEGIN
           AND site_implicit_role_may_hold(rp.permission)
         ON CONFLICT DO NOTHING;
     END LOOP;
+END;
+$$;
+
+-- 7. The `system` role background work acts with is found by its machine name,
+-- on the network and on each site, never by its label. The network role keeps
+-- the guards `20261231003202_service_account_protection.sql` gave it (no
+-- delete, no rename, no move), now keyed on the machine name. Step 3 gave the role the
+-- migration of `20261231003201_principals.sql` seeded the machine name
+-- `system` before any other role whose label reads the same.
+CREATE OR REPLACE FUNCTION seed_principals(tenant UUID) RETURNS VOID
+LANGUAGE plpgsql AS $$
+DECLARE
+    net CONSTANT UUID := '0193a5a0-0001-7000-8000-000000000001';
+    sys_id UUID;
+    site_role UUID;
+    kind TEXT;
+    wanted TEXT;
+    taken TEXT;
+    n INT;
+BEGIN
+    FOREACH kind IN ARRAY ARRAY['system', 'deleted'] LOOP
+        IF NOT EXISTS (SELECT 1 FROM users WHERE tenant_id = tenant AND service_kind = kind) THEN
+            wanted := CASE kind WHEN 'system' THEN 'system' ELSE 'deleted user' END;
+            taken := wanted;
+            n := 1;
+            WHILE EXISTS (SELECT 1 FROM users WHERE tenant_id = tenant AND LOWER(name) = LOWER(taken)) LOOP
+                taken := wanted || ' (service' || CASE WHEN n = 1 THEN '' ELSE ' ' || n::text END || ')';
+                n := n + 1;
+            END LOOP;
+            INSERT INTO users (id, name, pass, mail, is_admin, status, tenant_id, service_kind)
+            VALUES (gen_random_uuid(), taken, '', '', FALSE, 0, tenant, kind);
+        END IF;
+    END LOOP;
+
+    SELECT id INTO sys_id FROM users WHERE tenant_id = tenant AND service_kind = 'system';
+    IF tenant = net THEN
+        INSERT INTO user_roles (user_id, role_id)
+        SELECT sys_id, r.id FROM roles r WHERE r.machine_name = 'system' AND r.tenant_id IS NULL
+        ON CONFLICT DO NOTHING;
+    ELSE
+        INSERT INTO roles (id, name, tenant_id, local_name, machine_name)
+        VALUES (gen_random_uuid(), 'system@' || tenant::text, tenant, 'system', 'system')
+        ON CONFLICT DO NOTHING;
+        SELECT id INTO site_role FROM roles WHERE tenant_id = tenant AND machine_name = 'system';
+        INSERT INTO role_permissions (role_id, permission)
+        SELECT site_role, rp.permission
+        FROM role_permissions rp JOIN roles n ON n.id = rp.role_id
+        WHERE n.machine_name = 'system' AND n.tenant_id IS NULL
+          AND site_implicit_role_may_hold(rp.permission)
+        ON CONFLICT DO NOTHING;
+    END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION grant_system_create(item_type TEXT) RETURNS VOID
+LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO role_permissions (role_id, permission)
+    SELECT r.id, 'create ' || item_type || ' content'
+    FROM roles r
+    WHERE r.machine_name = 'system'
+      AND (r.tenant_id IS NULL
+           OR site_implicit_role_may_hold('create ' || item_type || ' content'))
+    -- Lock the roles in one order, the network's first and then by site, the
+    -- order a `DELETE FROM tenant` reaches its sites' roles through the
+    -- cascade, so a type made while sites are deleted waits instead of
+    -- deadlocking.
+    ORDER BY r.tenant_id NULLS FIRST, r.id
+    FOR KEY SHARE OF r
+    ON CONFLICT DO NOTHING;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION item_type_revoke_system_create() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM role_permissions rp
+    USING roles r
+    WHERE rp.role_id = r.id
+      AND rp.permission = 'create ' || OLD.type || ' content'
+      AND r.machine_name = 'system';
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION protect_system_role_assignment() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM users u WHERE u.id = OLD.user_id AND u.service_kind = 'system')
+       AND EXISTS (SELECT 1 FROM roles r WHERE r.id = OLD.role_id
+                   AND r.machine_name = 'system' AND r.tenant_id IS NULL) THEN
+        RAISE EXCEPTION 'cannot remove the system role from the system account'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN OLD;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION protect_system_role() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF current_setting('trovato.role_rekey', true) IS NOT DISTINCT FROM 'on' THEN
+        IF TG_OP = 'DELETE' THEN
+            RETURN OLD;
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF OLD.tenant_id IS NULL AND OLD.machine_name = 'system' THEN
+        IF TG_OP = 'DELETE' THEN
+            RAISE EXCEPTION 'cannot delete the system role: background work acts with it'
+                USING ERRCODE = 'check_violation';
+        END IF;
+        IF NEW.name IS DISTINCT FROM OLD.name OR NEW.tenant_id IS DISTINCT FROM OLD.tenant_id THEN
+            RAISE EXCEPTION 'cannot rename or move the system role: background work acts with it'
+                USING ERRCODE = 'check_violation';
+        END IF;
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    END IF;
+    RETURN NEW;
 END;
 $$;
