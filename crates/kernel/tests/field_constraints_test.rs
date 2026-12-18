@@ -47,13 +47,6 @@ const ERR_ITEM_INVALID_FIELDS: i32 = -65;
 /// The refusal of `code` = `toolong`, whichever way it is written.
 const TOO_LONG: &str = "Code must be at most 5 characters.";
 
-/// The item cache generation, under the name `cache_metrics_test` takes it
-/// by. Every item write here, in either process, bumps it, and a bump clears
-/// every process's item cache. `an_update_is_judged_again_against_the_locked_row`
-/// needs a stale cached copy to survive between two reads, so it holds this
-/// alone; every other test in the file writes items and holds it shared.
-static ITEM_CACHE: common::SiteLock = common::SiteLock::new("cache_generation:items");
-
 /// The field definitions of the probe type: `code` (at most 5 lowercase
 /// letters), `rank` (at least 1) and a required `name`.
 fn probe_fields() -> Value {
@@ -310,7 +303,6 @@ async fn plugin_save_item(app: &TestApp, payload: &str) -> i32 {
 #[test]
 fn the_same_bad_value_is_refused_the_same_way_on_every_path() {
     run_test(async {
-        ITEM_CACHE.hold_shared().await;
         let app = shared_app().await;
         let item_type = probe_type(app).await;
         let (admin_id, admin_name, cookies) = admin_session(app, "fc-paths").await;
@@ -439,7 +431,6 @@ fn the_same_bad_value_is_refused_the_same_way_on_every_path() {
 #[test]
 fn the_json_api_refuses_min_pattern_and_required() {
     run_test(async {
-        ITEM_CACHE.hold_shared().await;
         let app = shared_app().await;
         let item_type = probe_type(app).await;
         let (_, admin_name, cookies) = admin_session(app, "fc-api").await;
@@ -483,7 +474,6 @@ fn the_json_api_refuses_min_pattern_and_required() {
 #[test]
 fn a_create_without_fields_is_refused_for_a_required_field() {
     run_test(async {
-        ITEM_CACHE.hold_shared().await;
         let app = shared_app().await;
         let item_type = probe_type(app).await;
         let title = format!("fc no fields {}", Uuid::now_v7().simple());
@@ -557,7 +547,6 @@ async fn stored_fields(app: &TestApp, id: Uuid) -> Value {
 #[test]
 fn an_update_that_leaves_an_invalid_legacy_value_alone_saves() {
     run_test(async {
-        ITEM_CACHE.hold_shared().await;
         let app = shared_app().await;
         let item_type = probe_type(app).await;
         let (_, admin_name, cookies) = admin_session(app, "fc-legacy").await;
@@ -604,9 +593,6 @@ fn an_update_that_leaves_an_invalid_legacy_value_alone_saves() {
 #[test]
 fn an_update_is_judged_again_against_the_locked_row() {
     run_test(async {
-        // Alone: no item write in either process may clear the cache
-        // between the two reads below.
-        ITEM_CACHE.hold().await;
         let app = shared_app().await;
         let item_type = probe_type(app).await;
         let id = seed_item(
@@ -615,7 +601,19 @@ fn an_update_is_judged_again_against_the_locked_row() {
             json!({ "code": "toolong", "rank": 2, "name": "Ada" }),
         )
         .await;
-        let items = app.state.items();
+        // An item service of the app's parts with a cache of its own. The
+        // app's item cache is cleared whenever any item write in the network
+        // bumps the item cache generation (the app's watcher sees it on its
+        // next poll), so a write by another test, or by another process on
+        // the same database, could empty it between the two reads below; no
+        // watcher clears this one.
+        let items = trovato_kernel::content::ItemService::new(
+            app.db.clone(),
+            app.state.tap_dispatcher().clone(),
+            app.state.tap_services().clone(),
+            std::time::Duration::from_secs(3600),
+            app.state.metrics().clone(),
+        );
 
         // The cache holds the stored copy.
         let cached = items.load(id).await.unwrap().expect("item loads");
@@ -772,7 +770,6 @@ async fn pending_of(app: &TestApp, stage: Uuid, id: Uuid) -> (String, Value) {
 #[test]
 fn a_stage_save_continues_the_revision_committed_while_it_waited() {
     run_test(async {
-        ITEM_CACHE.hold_shared().await;
         let app = shared_app().await;
         let item_type = moderated_probe_type(app).await;
         let stage = test_stage(app).await;
@@ -858,7 +855,6 @@ fn a_stage_save_continues_the_revision_committed_while_it_waited() {
 #[test]
 fn a_forward_save_judges_against_the_draft_it_continues() {
     run_test(async {
-        ITEM_CACHE.hold_shared().await;
         let app = shared_app().await;
         let item_type = moderated_probe_type(app).await;
         let items = app.state.items();
