@@ -208,7 +208,8 @@ async fn item_status(app: &TestApp, id: Uuid) -> i16 {
 /// stored.
 async fn seed_page(app: &TestApp, author: Uuid, status: i16, fields: Value) -> Uuid {
     let user = trovato_kernel::tap::UserContext::administrator(author, vec![]);
-    app.state
+    let id = app
+        .state
         .items()
         .create(
             trovato_kernel::models::CreateItem {
@@ -227,7 +228,23 @@ async fn seed_page(app: &TestApp, author: Uuid, status: i16, fields: Value) -> U
         )
         .await
         .expect("seed item")
-        .id
+        .id;
+    // Removed with its timers when the test ends: a scheduled item left behind
+    // is listed by every later Scheduled page, ahead of that page's own rows.
+    let db = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM scheduled_timer WHERE owner = $1 AND name IN ($2, $3)")
+            .bind(PLUGIN)
+            .bind(format!("publish:{id}"))
+            .bind(format!("unpublish:{id}"))
+            .execute(&db)
+            .await;
+        let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await;
+    });
+    id
 }
 
 /// An editor who may create and edit a `page` and schedule its publishing,
