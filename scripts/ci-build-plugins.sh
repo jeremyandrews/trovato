@@ -144,7 +144,16 @@ if [ "$(git -C "$src" rev-parse HEAD 2>/dev/null)" != "$RITROVO_COMMIT" ]; then
   rm -rf "$src"
   mkdir -p "$src"
   git -C "$src" init -q
-  git -C "$src" fetch -q --depth 1 "$RITROVO_REPO" "$RITROVO_COMMIT"
+  for delay in 10 30 60 0; do
+    if git -C "$src" fetch -q --depth 1 "$RITROVO_REPO" "$RITROVO_COMMIT"; then
+      break
+    else
+      status=$?
+    fi
+    [ "$delay" -gt 0 ] || exit "$status"
+    echo "Ritrovo fetch failed, retrying in $delay seconds" >&2
+    sleep "$delay"
+  done
   git -C "$src" checkout -q FETCH_HEAD
 fi
 cp "$RITROVO_LOCK" "$src/Cargo.lock"
