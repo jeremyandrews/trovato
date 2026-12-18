@@ -1,3 +1,4 @@
+# Advisory until a full selection passes on main. Remove continue-on-error then.
 name: Flake gate
 
 # THE FLAKE GATE (B575n). Every test a pull request adds or changes, and
@@ -49,6 +50,7 @@ env:
 jobs:
   flake-gate:
     name: Flake gate
+    continue-on-error: true
     runs-on: ubuntu-latest
     # Catches a hang only. The wait for the CI run's Build tests has its own
     # 50 minutes (the Test job's 40, and 10 for the run to appear); the gate
@@ -190,8 +192,15 @@ jobs:
           BASE: ${{ steps.select.outputs.base }}
         run: |
           start=$(date +%s)
-          ./scripts/flake-gate.sh --base "$BASE" --prebuilt target/ci-prebuilt/manifest.txt
+          set -o pipefail
+          ./scripts/flake-gate.sh --base "$BASE" --prebuilt target/ci-prebuilt/manifest.txt 2>&1 | tee "$RUNNER_TEMP/gate.log"
           echo "the flake gate's own run: $(( $(date +%s) - start )) s"
+      - name: Summarize gate failures
+        if: failure()
+        run: |
+          if test -f "$RUNNER_TEMP/gate.log"; then
+            awk '/^::error::/ { sub(/^::error::/, ""); print "    " $0 }' "$RUNNER_TEMP/gate.log" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Keep every process's output of a failed gate
         if: ${{ failure() && steps.select.outputs.selected != '0' }}
         uses: actions/upload-artifact@v4

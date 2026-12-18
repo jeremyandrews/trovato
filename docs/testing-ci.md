@@ -526,6 +526,8 @@ skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
 
 ### The flake gate
 
+The gate is advisory until a full selection passes on `main`. Remove the job’s `continue-on-error: true` line then to restore blocking.
+
 `scripts/flake-gate.sh` (the `flake-gate` binary of `crates/ci-tools`, whose
 module docs in `src/flake_gate/mod.rs` are its specification) selects, by
 diff against the merge base with `origin/main` (the working tree included):
