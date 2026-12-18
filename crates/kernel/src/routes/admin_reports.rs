@@ -978,14 +978,20 @@ async fn content_missing_alt(
     state: &AppState,
     viewer: &crate::tap::UserContext,
 ) -> (i64, Vec<MissingAltItem>) {
-    let total: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM item_accessibility WHERE images_missing_alt > 0")
-            .fetch_one(state.db())
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "accessibility report: count items");
-                0
-            });
+    // This request's site's items, as the rows below: on a site's host the
+    // total never counts another site's content.
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM item_accessibility \
+         JOIN item ON item.id = item_accessibility.item_id \
+         WHERE item_accessibility.images_missing_alt > 0{}",
+        crate::tenant_scope::sql_filter("item.tenant_id")
+    )))
+    .fetch_one(state.db())
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "accessibility report: count items");
+        0
+    });
 
     let rows: Vec<(uuid::Uuid, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT item_accessibility.item_id, item_accessibility.images_missing_alt \

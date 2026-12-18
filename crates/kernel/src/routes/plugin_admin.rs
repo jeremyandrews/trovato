@@ -439,6 +439,8 @@ pub fn router() -> Router<AppState> {
             "/admin/plugins/{name}/settings",
             get(plugin_settings_form).post(plugin_settings_submit),
         )
+        // Not found where the page does not exist (BG102, `admin_nav::At`).
+        .layer(axum::middleware::from_fn(super::admin_nav::only_where_it_exists))
 }
 
 // =============================================================================

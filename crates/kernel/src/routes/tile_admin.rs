@@ -385,6 +385,9 @@ fn description_group(tile_type: &str, html: &str) -> FormElement {
     ))
 }
 
+/// The AI chat settings page the chat tile's note leads to.
+const AI_CHAT_PATH: &str = "/admin/system/ai-chat";
+
 /// The add and edit form, showing `values`. `editing` is the tile being
 /// edited, `None` for a new one.
 async fn tile_form(
@@ -523,17 +526,22 @@ async fn tile_form(
         )
         .element(
             "chat_note",
-            description_group(
-                "chat",
-                &format!(
-                    r#"{} <a href="/admin/system/ai-chat">{}</a>"#,
-                    text.html(
-                        "The chat widget will be rendered in this region. Its settings are on the AI chat page.",
-                        &[]
-                    ),
-                    text.html("Configure AI chat", &[])
-                ),
-            )
+            description_group("chat", &{
+                let note = text.html(
+                    "The chat widget will be rendered in this region. Its settings are on the AI chat page.",
+                    &[],
+                );
+                // The AI chat page is the install's: no link where it does
+                // not exist (a site's host).
+                if super::admin_nav::path_exists_here(AI_CHAT_PATH) {
+                    format!(
+                        r#"{note} <a href="{AI_CHAT_PATH}">{}</a>"#,
+                        text.html("Configure AI chat", &[])
+                    )
+                } else {
+                    note
+                }
+            })
             .weight(12),
         )
         .element(
