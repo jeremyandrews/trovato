@@ -1495,7 +1495,8 @@ and "Customise" and "Use this theme" buttons.
   A control change announces nothing by itself, except through one
   `role="status"` region, present and empty (never hidden) from page load,
   which receives the sentence when the kernel changed the owner's choice (an
-  adjusted accent, code switched to the system monospace) and the outcome of
+  adjusted accent, own colours moved or refused, code switched to the system
+  monospace) and the outcome of
   Save, Discard and Reset. "Phone" and "Desktop" are a radio pair; "Dark" is a
   separate toggle button with `aria-pressed`. The preview frame has a title
   ("Preview of your site with unsaved changes").
@@ -2422,7 +2423,7 @@ assertion is shown failing in the pull request, then restored).
 | (e) | `static/fonts/metrics.toml` matches the font files it describes (the test recomputes the overrides from each file). |
 | (j) | Upload ownership: before BG4e merges, an upload setting written on any site but the default tenant's is refused; a deleted file, an SVG, an oversized image and another user's unattached upload are each refused; once BG4e merges, a file id from another site (by id guess or by replay) is refused, added in part (j) then; a dark mode without a dark logo renders the name as text. |
 | (j) | Serving: an unreferenced `Permanent` file stays 404 to anonymous; the current logo is 200 on its own site's host and 404 on another site's host; a replaced logo stops being served. |
-| (k) | The customise screen: every control reachable and operable by keyboard, no control change announces anything except through the one status region, which speaks only for an adjusted accent, a code font switch, and Save, Discard or Reset, axe clean. |
+| (k) | The customise screen: every control reachable and operable by keyboard, no control change announces anything except through the one status region, which speaks only for an adjusted accent, own colours moved or refused, a code font switch, and Save, Discard or Reset, axe clean. |
 | (l) | The frame override stays on one route; the preview stylesheet is never public (anonymous gets 403), never cached (`no-store`), never in the memory cache. |
 | (l) | `?path=/user/tokens`, `/admin`, `//x` and `/_theme/preview.css` are each refused by the preview route. |
 
