@@ -645,11 +645,11 @@ Every response refuses to be framed (`X-Frame-Options: DENY` and
 `frame-ancestors 'none'`) except one: `/_theme/preview`, a blog's front page
 drawn with its owner's unsaved theme settings. It is sent with
 `X-Frame-Options: SAMEORIGIN` and `frame-ancestors 'self'`, so the customise
-screen can show it in a frame on the same host, and only to that blog's owner
-(anyone else gets 403), with `Cache-Control: no-store, private`. No setting,
-header or plugin can extend this to another route. In report only mode the
-policy keeps your `report-uri`, and `X-Frame-Options` is what enforces
-framing.
+screen can show it in a frame on the same host. Only that blog's owner or a
+network administrator gets it (anyone else gets 403), sent with
+`Cache-Control: no-store, private`. No setting, header or plugin can extend
+this to another route. In report only mode the policy keeps your
+`report-uri`, and `X-Frame-Options` is what enforces framing.
 
 ### More than one server
 

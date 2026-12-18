@@ -803,10 +803,14 @@ fn switching_back_to_the_themes_palettes_clears_own_colours() {
     });
 }
 
-/// Post `fields` from the customise screen as the unsaved settings.
+/// Post `fields` from the customise screen as the unsaved settings, with the
+/// token in the header a script sends it in.
 async fn preview(app: &TestApp, b: &Blog, fields: &str) -> StatusCode {
-    let page = format!("{CUSTOMISE}?theme=harbour");
-    press(app, b, &page, PREVIEW, fields).await.0
+    let (_, html) = get(app, b, &format!("{CUSTOMISE}?theme=harbour")).await;
+    let request = Request::post(PREVIEW).header("x-csrf-token", hidden(&html, "_token"));
+    send(app, &b.host, &b.cookies, request, fields.to_string())
+        .await
+        .0
 }
 
 async fn fetch(
@@ -997,7 +1001,15 @@ fn every_other_route_refuses_to_be_framed_for_the_owner_too() {
             paths.remove(PREVIEW_PAGE),
             "the walk lists the preview page"
         );
-        paths.extend([PREVIEW.to_string(), linked_sheet(&front)]);
+        // The screens around the preview, whose paths the source builds with
+        // `format!`, so the walk does not find them.
+        paths.extend([
+            PREVIEW.to_string(),
+            linked_sheet(&front),
+            GALLERY.to_string(),
+            format!("{CUSTOMISE}?theme=harbour"),
+            format!("{CUSTOMISE}/accent?theme=harbour"),
+        ]);
         // Signed out halfway, the walk would ask the rest anonymously.
         let (logout, paths): (Vec<String>, Vec<String>) =
             paths.into_iter().partition(|p| p.contains("logout"));

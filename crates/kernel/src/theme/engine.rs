@@ -64,7 +64,7 @@ tokio::task_local! {
 
 tokio::task_local! {
     /// Set by [`in_preview`].
-    static PREVIEW: Arc<super::choice::SiteTheme>;
+    static PREVIEW: Arc<(uuid::Uuid, super::choice::SiteTheme)>;
 }
 
 /// Run `f`, a request for `path`, with the theme chosen for that path: the
@@ -94,26 +94,27 @@ pub fn current_render_scope() -> Option<RenderScope> {
     RENDER_SCOPE.try_with(|scope| *scope).ok()
 }
 
-/// Run `f`, the preview page's render, drawing its site with `site`, an
+/// Run `f`, the preview page's render, drawing `tenant` with `site`, an
 /// owner's unsaved theme and settings (themes part (l)), in place of the
 /// map's entry, and linking the preview stylesheet in place of the hashed one.
 pub async fn in_preview<F: std::future::Future>(
+    tenant: uuid::Uuid,
     site: super::choice::SiteTheme,
     f: F,
 ) -> F::Output {
-    PREVIEW.scope(Arc::new(site), f).await
+    PREVIEW.scope(Arc::new((tenant, site)), f).await
 }
 
 /// `f` of the entry a front end render draws `tenant` with: the preview's
-/// inside [`in_preview`], the map's otherwise.
+/// inside [`in_preview`] for its site, the map's otherwise.
 fn with_site<R>(
     map: &super::choice::ThemeMap,
     tenant: uuid::Uuid,
     f: impl FnOnce(&super::choice::SiteTheme) -> R,
 ) -> R {
     match PREVIEW.try_with(Arc::clone) {
-        Ok(preview) => f(&preview),
-        Err(_) => f(map.site(tenant)),
+        Ok(preview) if preview.0 == tenant => f(&preview.1),
+        _ => f(map.site(tenant)),
     }
 }
 
@@ -809,10 +810,13 @@ fn read_map(shared: &SharedMap) -> Arc<super::choice::ThemeMap> {
 type ChainTable = Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>;
 
 /// The URL of a site's compiled sheet, `/_theme/{sha256}.css` (themes
-/// part (c)), from its entry in the theme map; the preview's own inside
-/// [`in_preview`].
+/// part (c)), from its entry in the theme map; the preview's own for the
+/// entry [`in_preview`] holds.
 fn site_sheet_url(entry: &super::choice::SiteTheme) -> String {
-    if PREVIEW.try_with(|_| ()).is_ok() {
+    if PREVIEW
+        .try_with(|preview| std::ptr::eq(&preview.1, entry))
+        .unwrap_or(false)
+    {
         crate::routes::theme_sheet::PREVIEW_SHEET.to_string()
     } else {
         format!("/_theme/{}.css", entry.sheet.sha256)
