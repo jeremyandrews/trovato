@@ -467,21 +467,36 @@ $$;
 CREATE OR REPLACE FUNCTION grant_system_create(item_type TEXT) RETURNS VOID
 LANGUAGE plpgsql AS $$
 BEGIN
+    -- A site's deletion takes this lock alone (tenant_delete_waits_for_grants
+    -- below) before it locks any row, so a type made while sites are deleted
+    -- waits for the deletion, or the deletion for it, and neither deadlocks on
+    -- the site `system` roles they both lock.
+    PERFORM pg_advisory_xact_lock_shared(96, 1);
     INSERT INTO role_permissions (role_id, permission)
     SELECT r.id, 'create ' || item_type || ' content'
     FROM roles r
     WHERE r.machine_name = 'system'
       AND (r.tenant_id IS NULL
            OR site_implicit_role_may_hold('create ' || item_type || ' content'))
-    -- Lock the roles in one order, the network's first and then by site, the
-    -- order a `DELETE FROM tenant` reaches its sites' roles through the
-    -- cascade, so a type made while sites are deleted waits instead of
-    -- deadlocking.
-    ORDER BY r.tenant_id NULLS FIRST, r.id
     FOR KEY SHARE OF r
     ON CONFLICT DO NOTHING;
 END;
 $$;
+
+-- The other side of grant_system_create's lock: a statement deleting sites
+-- first waits for every type being made to commit, and a type made meanwhile
+-- waits for the deletion. Taken once per statement, before any row is locked.
+CREATE OR REPLACE FUNCTION tenant_delete_waits_for_grants() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    PERFORM pg_advisory_xact_lock(96, 1);
+    RETURN NULL;
+END;
+$fn$;
+
+CREATE OR REPLACE TRIGGER tenant_delete_waits_for_grants
+    BEFORE DELETE ON tenant
+    FOR EACH STATEMENT EXECUTE FUNCTION tenant_delete_waits_for_grants();
 
 CREATE OR REPLACE FUNCTION item_type_revoke_system_create() RETURNS trigger
 LANGUAGE plpgsql AS $$
