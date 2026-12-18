@@ -220,6 +220,11 @@ pub struct AiCaller {
     /// Whether the call runs off the request path, which selects the
     /// background timeout.
     pub background: bool,
+    /// The AI profile surface this call speaks for (`chatbot`, `assistant`,
+    /// `assistant:<scope>`), set by the kernel features that send a profile
+    /// guided system message. Such a call's usage row also records the hash
+    /// of the system message it sent.
+    pub profile_surface: Option<String>,
 }
 
 /// Origin names used by kernel AI calls and their feature switches.
@@ -324,6 +329,7 @@ impl AiCaller {
             source: source.into(),
             principal: AiPrincipal::User(user_id),
             background: false,
+            profile_surface: None,
         }
     }
 
@@ -334,6 +340,7 @@ impl AiCaller {
             source: source.into(),
             principal: AiPrincipal::Anonymous,
             background: false,
+            profile_surface: None,
         }
     }
 
@@ -344,6 +351,7 @@ impl AiCaller {
             source: plugin.into(),
             principal: AiPrincipal::Plugin,
             background: true,
+            profile_surface: None,
         }
     }
 
@@ -354,7 +362,14 @@ impl AiCaller {
             source: source.into(),
             principal: AiPrincipal::Kernel,
             background,
+            profile_surface: None,
         }
+    }
+
+    /// The same caller, speaking for the AI profile surface `surface`.
+    pub fn for_profile_surface(mut self, surface: impl Into<String>) -> Self {
+        self.profile_surface = Some(surface.into());
+        self
     }
 
     /// The same caller, off the request path.
@@ -537,6 +552,20 @@ async fn check_status(
     })
 }
 
+/// The `(prompt_hash, profile_surface)` a call records: the SHA 256 of the
+/// system message `request` carries, as lowercase hex, and the surface the
+/// caller speaks for. `None` for a caller with no profile surface: the prompt
+/// of a plugin or a background job is not traced.
+fn prompt_trace(caller: &AiCaller, request: &ChatRequest) -> Option<(String, String)> {
+    use sha2::{Digest, Sha256};
+    let surface = caller.profile_surface.clone()?;
+    let system = request.messages.iter().find_map(|message| match message {
+        ChatMessage::System(text) => Some(text),
+        _ => None,
+    })?;
+    Some((hex::encode(Sha256::digest(system.as_bytes())), surface))
+}
+
 /// A `usage` count from an OpenAI-compatible response, zero when absent.
 fn usage_u32(json: &serde_json::Value, key: &str) -> u32 {
     json["usage"][key]
@@ -559,6 +588,7 @@ async fn record_call(
     served_model: &str,
     (prompt_tokens, completion_tokens, total_tokens): (u32, u32, u32),
     latency_ms: u64,
+    trace: Option<(String, String)>,
 ) -> Option<f64> {
     let clamp = |n: u32| n.min(i32::MAX as u32) as i32;
     let cost_estimate = budgets
@@ -581,7 +611,7 @@ async fn record_call(
         latency_ms: latency_ms.min(i64::MAX as u64) as i64,
         cost_estimate,
     };
-    if let Err(e) = budgets.record_usage(db, entry).await {
+    if let Err(e) = budgets.record_usage_traced(db, entry, trace).await {
         tracing::warn!(
             error = %e,
             source = %caller.source,
@@ -1506,6 +1536,7 @@ impl AiProviderService {
         served_model: &str,
         (prompt_tokens, completion_tokens, total_tokens): (u32, u32, u32),
         latency_ms: u64,
+        trace: Option<(String, String)>,
     ) -> Option<f64> {
         record_call(
             &self.budgets,
@@ -1517,6 +1548,7 @@ impl AiProviderService {
             served_model,
             (prompt_tokens, completion_tokens, total_tokens),
             latency_ms,
+            trace,
         )
         .await
     }
@@ -1584,6 +1616,7 @@ impl AiProviderService {
                 &completion.model,
                 completion.usage,
                 completion.latency_ms,
+                prompt_trace(caller, request),
             )
             .await;
         Ok(completion)
@@ -1654,6 +1687,7 @@ impl AiProviderService {
         let switch = self.switch.clone();
         let budgets = self.budgets.clone();
         let db = self.db.clone();
+        let trace = prompt_trace(caller, request);
         let caller = caller.clone();
         let provider_id = resolved.config.id.clone();
         let model = resolved.model.clone();
@@ -1685,6 +1719,7 @@ impl AiProviderService {
                         &model,
                         (*prompt_tokens, *completion_tokens, *total_tokens),
                         started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                        trace.clone(),
                     )
                     .await;
                 }
@@ -1834,6 +1869,7 @@ impl AiProviderService {
                 &result.served_model,
                 (result.prompt_tokens, 0, result.total_tokens),
                 result.latency_ms,
+                None,
             )
             .await;
         Ok(result)

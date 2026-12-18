@@ -64,6 +64,43 @@
 </section>
 {% endif %}
 
+{% if recent_calls | length > 0 %}
+<section class="admin-card" aria-labelledby="budget-recent-heading">
+    <h2 id="budget-recent-heading">{{ t(s="Recent answers and the prompt behind them") }}</h2>
+    <p id="budget-recent-hint">{{ t(s="The first characters of a fingerprint of the system message each answer was sent with. Answers with different fingerprints were certainly sent different prompts; matching first characters are a strong hint, not proof. Open one to see which part of the AI profile it came from: an Assistant scope with no settings of its own shows the Assistant as a whole. The prompt itself is not stored.") }}</p>
+    <div class="table-scroll" role="region" aria-labelledby="budget-recent-caption" tabindex="0">
+        <table class="table">
+            <caption id="budget-recent-caption">{{ t(s="Latest answers that recorded a prompt") }}</caption>
+            <thead>
+                <tr>
+                    <th scope="col">{{ t(s="When") }}</th>
+                    <th scope="col">{{ t(s="Feature") }}</th>
+                    <th scope="col">{{ t(s="User") }}</th>
+                    <th scope="col">{{ t(s="Model") }}</th>
+                    <th scope="col">{{ t(s="Prompt") }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for call in recent_calls %}
+                <tr>
+                    <td>{{ call.created | date(format="%Y-%m-%d %H:%M") }}</td>
+                    <td>{{ call.source }}</td>
+                    <td>{{ call.user_name }}</td>
+                    <td>{{ call.model }}</td>
+                    <td>
+                        <details>
+                            <summary><code>{{ call.prefix }}</code></summary>
+                            <p>{{ t(s="Profile surface: {surface}", surface=call.profile_surface) }}</p>
+                        </details>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endif %}
+
 <section class="admin-card" aria-labelledby="budget-config-heading">
     <h2 id="budget-config-heading">{{ t(s="Budget Configuration") }}</h2>
 

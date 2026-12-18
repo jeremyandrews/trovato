@@ -6,6 +6,7 @@ pub mod admin_access_rules;
 pub mod admin_ai_assistant;
 pub mod admin_ai_budget;
 pub mod admin_ai_chat;
+pub mod admin_ai_profile;
 pub mod admin_ai_provider;
 pub mod admin_ai_switch;
 pub mod admin_alias;
