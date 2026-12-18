@@ -8,7 +8,7 @@
 # time and fails the second, and until the second run existed nothing in CI
 # could see it.
 #
-#   SHARD=1 TOTAL_SHARDS=4 ./scripts/ci-test-shard.sh
+#   SHARD=1 TOTAL_SHARDS=6 ./scripts/ci-test-shard.sh
 #
 # CARGO_TEST is the command that builds and runs them, `cargo test` unless
 # set. The Coverage job runs the same partition with `cargo test` under the
@@ -24,7 +24,7 @@
 #       `ci_shard_bundle_all`, and the rest as their own binaries, in one
 #       cargo invocation, and writes <manifest>, which names each binary
 #       (below, "THE PREBUILT MANIFEST"). Runs nothing; needs no SHARD.
-#   PREBUILT=<manifest> SHARD=1 TOTAL_SHARDS=4 ./scripts/ci-test-shard.sh
+#   PREBUILT=<manifest> SHARD=1 TOTAL_SHARDS=6 ./scripts/ci-test-shard.sh
 #       Runs the shard's targets from the binaries <manifest> names, exactly
 #       as a shard runs them from its own build (the same partition, one
 #       process per target, `--exact` names from the bundle), and builds
@@ -136,7 +136,7 @@ fi
 
 # The partition. Longest first onto the least loaded shard, by the measured
 # cost of each target in .config/ci-test-weights.txt, starting from what each
-# shard's passes do besides its targets (its `@shard` line: shard 4's first
+# shard's passes do besides its targets (its `@shard` line; until B219 shard 4's first
 # pass also builds the kernel library). It balances the passes alone, which
 # is what the shard budgets count; the unit and doc steps before them are not
 # counted (B488: when they were, the shard with the shortest step got the

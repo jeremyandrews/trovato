@@ -629,6 +629,7 @@ fn page_of(visible: &[Uuid], page: u32, per_page: u32) -> Vec<Uuid> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use std::collections::HashSet;
 
     /// `n` candidates with ids 1..=n, visible at `rate` percent, either each
     /// row on its own (`clustered` false) or in runs of up to 200 rows that
@@ -731,10 +732,17 @@ mod tests {
             .chain(got.outcome.next.iter().filter_map(|n| n.anchor.as_ref()));
         for anchor in handed_out {
             if let Some(guard) = anchor.guard {
-                let i = visible.iter().position(|v| *v == guard);
+                // The guard's place among the visible rows is
+                // `visible_before`: with ids unique (`check` asserts it),
+                // the row at that place being the guard says so without
+                // searching `visible` for every anchor of every page.
+                let at = usize::try_from(anchor.visible_before)
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|i| visible.get(i));
                 assert_eq!(
-                    i.map(|i| i as u64 + 1),
-                    Some(anchor.visible_before),
+                    at,
+                    Some(&guard),
                     "an anchor's guard is the visible row it counts to: {anchor:?}"
                 );
             } else {
@@ -751,6 +759,8 @@ mod tests {
 
     /// Every property, for one candidate list, page size and set of bounds.
     fn check(cands: &[Candidate], per_page: u32, cfg: GatherAccessConfig) {
+        let unique: HashSet<Uuid> = cands.iter().map(|c| c.id).collect();
+        assert_eq!(unique.len(), cands.len(), "candidate ids are unique");
         let visible: Vec<Uuid> = cands.iter().filter(|c| c.visible).map(|c| c.id).collect();
         let size = per_page.max(1) as usize;
         let last = visible.len().div_ceil(size).max(1) as u32;
@@ -762,21 +772,27 @@ mod tests {
 
         // A reader who starts at page 1 and follows "next" sees every visible
         // row exactly once, in order, and the walk ends. Every other link
-        // each page offers holds as well.
+        // each page offers holds as well. Neighbouring pages offer mostly the
+        // same links, and `plan_page` is a function of its inputs, so each
+        // distinct link is checked once: checking it again would plan the
+        // same page and assert the same things.
         let mut seen: Vec<Uuid> = Vec::new();
+        let mut checked: HashSet<(u32, u64, Option<Uuid>, u64)> = HashSet::new();
         let mut request = PageRequest::page(1);
         let mut ended = false;
         for _ in 0..=2 * (cands.len() + 2) {
             let got = assert_page(cands, &visible, &request, per_page, cfg);
             seen.extend(&got.ids);
             for (q, anchor) in &got.outcome.anchors {
-                assert_page(
-                    cands,
-                    &visible,
-                    &PageRequest::anchored(*q, *anchor),
-                    per_page,
-                    cfg,
-                );
+                if checked.insert((*q, anchor.visible_before, anchor.guard, anchor.skip)) {
+                    assert_page(
+                        cands,
+                        &visible,
+                        &PageRequest::anchored(*q, *anchor),
+                        per_page,
+                        cfg,
+                    );
+                }
             }
             match got.outcome.next {
                 Some(next) => request = next,

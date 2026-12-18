@@ -4,7 +4,7 @@
 # shard 2 the binary targets) and its share of the integration targets, all
 # built with coverage instrumentation, then the shard's lcov report.
 #
-#   SHARD=1 TOTAL_SHARDS=4 ./scripts/ci-coverage-shard.sh
+#   SHARD=1 TOTAL_SHARDS=6 ./scripts/ci-coverage-shard.sh
 #
 # Both parts always run. A failing unit target must not hide the integration
 # targets after it, which nothing else in the shard runs (B371): the shell

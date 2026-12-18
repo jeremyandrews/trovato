@@ -643,6 +643,42 @@ awk '/^  test-budgets:/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$ROOT/.g
 if grep -qE "^    if: .*needs\.test\.result" "$WORK/budgets-job"; then fail "budgets job: runs whatever the shards' result"; else pass "budgets job: runs whatever the shards' result"; fi
 if [ "$(grep -cE "^        if: .*needs\.test\.result == 'success'" "$WORK/budgets-job")" -eq 2 ]; then pass "budgets job: drift and suite wait for green shards"; else fail "budgets job: drift and suite wait for green shards"; fi
 
+# The Test and Coverage jobs share one partition (B619a): the same shard
+# list, and each job's one TOTAL_SHARDS line reads the count from its own
+# matrix, so changing one list without the other, or setting a literal
+# count, fails. Comments are not lines.
+shard_parity() {
+  awk '
+    /^  [a-z][a-z-]*:$/ { job = $1; sub(/:$/, "", job); next }
+    job != "test" && job != "coverage" { next }
+    /^[ \t]*#/ { next }
+    /^        shard: \[/ { list[job] = $0; lists[job]++ }
+    /^[ \t]*TOTAL_SHARDS:/ {
+      if ($0 == "      TOTAL_SHARDS: ${{ strategy.job-total }}") good[job]++; else bad[job]++
+    }
+    END {
+      ok = 1
+      for (i = 1; i <= 2; i++) {
+        j = (i == 1) ? "test" : "coverage"
+        if (lists[j] != 1) { print j ": " lists[j] + 0 " shard lists"; ok = 0 }
+        if (good[j] != 1 || bad[j] > 0) { print j ": TOTAL_SHARDS is not its matrix count alone"; ok = 0 }
+      }
+      if (list["test"] != list["coverage"]) { print "the shard lists differ"; ok = 0 }
+      exit !ok
+    }' "$1"
+}
+expect "shards: the workflow as committed passes" 0 shard_parity "$ROOT/.github/workflows/ci.yml"
+awk '/^  coverage:/ { c = 1 } /^  [a-z][a-z-]*:$/ && !/^  coverage:/ { c = 0 }
+  c && /^        shard: \[/ { print "        shard: [1, 2, 3, 4]"; next } { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/shards-list.yml"
+expect "shards: a Coverage list unlike the Test list fails" 1 shard_parity "$WORK/shards-list.yml"
+awk '/^  coverage:/ { c = 1 } /^  [a-z][a-z-]*:$/ && !/^  coverage:/ { c = 0 }
+  c && /^      TOTAL_SHARDS:/ { print "      # TOTAL_SHARDS: ${{ strategy.job-total }}"; print "      TOTAL_SHARDS: 6"; next } { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/shards-literal.yml"
+expect "shards: a literal Coverage count beside a commented-out one fails" 1 shard_parity "$WORK/shards-literal.yml"
+awk '/^  coverage:/ { c = 1 } /^  [a-z][a-z-]*:$/ && !/^  coverage:/ { c = 0 }
+  c && /^      TOTAL_SHARDS:/ { next }
+  /^      TOTAL_SHARDS: \$\{\{ strategy.job-total \}\}$/ && !c { print; print; next } { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/shards-twice.yml"
+expect "shards: two count lines in Test and none in Coverage fail" 1 shard_parity "$WORK/shards-twice.yml"
+
 
 # ── ci-check-plugin-build-parity.sh ──────────────────────────────────────────
 

@@ -637,13 +637,18 @@ jobs:
       # One shard's failure should not hide another's.
       fail-fast: false
       matrix:
-        # THE SHARD COUNT, the one place it is set (B219): the partition
-        # (TOTAL_SHARDS below), the job names and the Test time budgets job
-        # all read it as `strategy.job-total`. Four, chosen by measurement
-        # (docs/testing-ci.md, "Where a Test shard's minutes go"); to try
-        # another count, change this list, then set the `shard` budget in
-        # .config/ci-budgets.txt from that count's runs.
-        shard: [1, 2, 3, 4]
+        # THE SHARD COUNT (B219), here and in the Coverage job's list,
+        # which must match (scripts/ci-scripts-test.sh checks it): the
+        # partition (TOTAL_SHARDS below), the job names and the Test time
+        # budgets job all read it as `strategy.job-total`. Six since B619a,
+        # chosen by measurement (docs/testing-ci.md, "Where a Test shard's
+        # minutes go"): on four the suite had outgrown the `shard` budget
+        # (the busiest shard logged 1054 to 1085 s against 1100 s on the
+        # green `main` runs of 2026-12-16 to 18); replayed, the busiest of
+        # five cleared a fifth of headroom by 5 s at worst, of six by a
+        # third. To try another count, change both lists, then set the
+        # `shard` budget in .config/ci-budgets.txt from that count's runs.
+        shard: [1, 2, 3, 4, 5, 6]
     services:
       postgres:
         # PostgreSQL 16 with pgvector (B575k), so the pgvector gated tests run;
@@ -1197,14 +1202,16 @@ jobs:
   # with "storage full", then `ld` dying with a Bus error), while every pull
   # request in that time showed green.
   #
-  # Four shards, the same partition as the Test job (scripts/ci-test-shard.sh)
-  # and for the same reason: one runner cannot hold every instrumented test
-  # binary. Each shard reports what its own tests covered and uploads it;
-  # Codecov merges the four uploads for the commit. One job, it took 42 to 48
-  # minutes and would have set every pull request's wall clock.
+  # As many shards as the Test job (six since B619a), the same partition
+  # (scripts/ci-test-shard.sh), and for the same reason: one runner cannot
+  # hold every instrumented test binary. Each shard reports what its own
+  # tests covered and uploads it; Codecov merges the uploads for the commit.
+  # One job, it took 42 to 48 minutes and would have set every pull
+  # request's wall clock; on four shards it took 15 to 25 minutes and, once
+  # the Test shards were six, would have been the slowest job.
   coverage:
     if: github.event_name != 'schedule'
-    name: Coverage (shard ${{ matrix.shard }}/4)
+    name: Coverage (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
     # BUDGET: expected time plus half, to catch a hang. Expected 26 minutes
     # (B371, measured on its pull request); see docs/testing-ci.md.
@@ -1213,7 +1220,8 @@ jobs:
       # One shard's failure should not hide another's.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        # The Test job's count; keep the two lists the same.
+        shard: [1, 2, 3, 4, 5, 6]
     services:
       postgres:
         # PostgreSQL 16 with pgvector (B575k), so the pgvector gated tests run;
@@ -1244,7 +1252,7 @@ jobs:
       TROVATO_TEST_REQUIRE_PGVECTOR: "1"
       REDIS_URL: redis://127.0.0.1:6379
       RUST_LOG: warn
-      TOTAL_SHARDS: 4
+      TOTAL_SHARDS: ${{ strategy.job-total }}
       # Coverage instrumentation (-C instrument-coverage) bloats every binary with
       # full debug info; line-tables-only keeps line coverage accurate while
       # shrinking the instrumented artifacts that drive this job's target/ size.

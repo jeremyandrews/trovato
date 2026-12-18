@@ -34,9 +34,28 @@ target 150
 # (48725841235, 48730882859). The budget keeps the headroom the old 1200 s
 # had over the warm shards it was set on (997 s, about a fifth): 919 s and a
 # fifth is 1103 s, rounded to 1100 s. Before B219 it was 1200 s and shard
-# 4's 1300 s, with the building in. Raise a budget only with the job's
-# `timeout-minutes` and the budget table in docs/testing-ci.md, and say why
-# here.
+# 4's 1300 s, with the building in.
+#
+# B619a (2026-12-18): the suite outgrew four shards, not the budget. On
+# the nine green `main` runs 49927087467 to 50195777736 (2026-12-16 to 18,
+# listed in .config/ci-test-weights.txt) the busiest shard's *Shard time
+# budget* line logged 1054 to 1085 s (eight runs; 49966217400's log has
+# expired), with every test green, and pull requests went red on this gate
+# for no test of their own (1115, 1122 and 1134 s). Recomputed against one
+# set of weights (those before the refresh), the four shards added up to
+# 4101 to 4217 s. The shards went from four to six (the Test and Coverage
+# matrices in .github/workflows/ci.yml) and the weights were refreshed from
+# those runs. Replayed on the same runs, six shards plan 699 s each and the
+# busiest measures 687 to 740 s, at least 32.7% under 1100 s. The busiest of
+# five would measure 830 to 875 s, 24.5% to 20.5% under it: 5 s inside a
+# fifth at worst, where the suite's total moves about 3% from run to run
+# (about 25 s on a fifth of it) and grew about 5% from 2026-12-13 to 16
+# (the `suite` lines below), so five was not taken.
+# The budget stays 1100 s: it still sits a fifth over 919 s, the shard it
+# was set on, and lowering it to a fifth over 740 s (888 s) would put the
+# gate back at the edge the suite just crossed. Raise a budget only with
+# the job's `timeout-minutes` and the budget table in docs/testing-ci.md,
+# and say why here.
 shard 1100
 
 # Since B575a the shard budgets above compare normalized seconds: each

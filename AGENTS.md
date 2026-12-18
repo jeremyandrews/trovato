@@ -51,7 +51,7 @@ Run `./scripts/ci-build-plugins.sh` once per checkout first:
 The full suite needs PostgreSQL and Redis (`docker compose up` starts both):
 `createdb trovato_test`, point `DATABASE_URL` at it, then `cargo test --all`.
 The database need not be fresh or migrated ([CONTRIBUTING.md](CONTRIBUTING.md#the-local-gate-is-stronger-than-ci)).
-CI runs the integration targets in four shards with a database each, twice;
+CI runs the integration targets in six shards with a database each, twice;
 [docs/testing-ci.md](docs/testing-ci.md) says how.
 
 Refresh the generated facts below after changing what they list:

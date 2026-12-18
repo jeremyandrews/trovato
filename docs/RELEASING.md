@@ -78,7 +78,7 @@ scripts/security-audit.sh --live        # live fetch: a release gates on today
 scripts/semver-check.sh                 # the SDK against the newest v* tag, as CI runs it
 ```
 
-CI runs the suite in four shards against a database each, so **CI green does
+CI runs the suite in six shards against a database each, so **CI green does
 not imply `cargo test --all` green**: two tests that contend for one fixture can
 land in different shards and never meet. Run the whole suite locally before
 tagging.
