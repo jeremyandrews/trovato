@@ -4,13 +4,15 @@
     <label class="scheme-pick"><input type="radio" name="colours" value="own"{% if colours.own.checked %} checked{% endif %}> {{ t(s="Your own colours") }}</label>
     <div class="own-colours">
         <p class="customise-hint">{{ t(s="Set your page, text and accent colours for light mode; dark mode is made from them. If one is hard to read, the page shows a close one that is readable.") }}</p>
-        {% for input in colours.own.inputs %}
-        <label class="own-colour">
-            <span>{{ t(s=input.label) }}</span>
-            <input type="color" name="{{ input.field }}" value="{{ input.hex }}">
-            <span class="own-colour__text">{{ t(s=input.name) }}, <code>{{ input.hex }}</code></span>
-        </label>
-        {% endfor %}
+        <div class="own-colour-picks">
+            {% for input in colours.own.inputs %}
+            <label class="own-colour">
+                <span>{{ t(s=input.label) }}</span>
+                <input type="color" name="{{ input.field }}" value="{{ input.hex }}">
+                <span class="own-colour__text">{{ t(s=input.name) }}, <code>{{ input.hex }}</code></span>
+            </label>
+            {% endfor %}
+        </div>
     </div>
 </fieldset>
 <fieldset class="customise-field accent-group">

@@ -2200,7 +2200,8 @@
     }
 
     .palette-picks,
-    .accent-picks {
+    .accent-picks,
+    .own-colour-picks {
         display: flex;
         flex-wrap: wrap;
         gap: var(--space-3);
@@ -2245,17 +2246,11 @@
     }
 
     .customise:has(input[name="colours"][value="own"]:checked) .own-colours {
-        display: flex;
-        flex-wrap: wrap;
-        gap: var(--space-3);
+        display: block;
     }
 
     .customise:has(input[name="colours"][value="own"]:checked) .accent-group {
         display: none;
-    }
-
-    .own-colours .customise-hint {
-        flex-basis: 100%;
     }
 
     .own-colour {
