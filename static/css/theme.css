@@ -271,16 +271,11 @@ html {
     font-size: 1.375rem;
     letter-spacing: -0.04em;
     text-decoration: none;
-    background: var(--gradient-primary);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    background-clip: text;
-    transition: opacity var(--transition-fast);
+    color: var(--primary);
 }
 
 .site-branding__name:hover {
     text-decoration: none;
-    opacity: 0.8;
 }
 
 .site-branding__slogan {
@@ -662,26 +657,10 @@ html {
     box-shadow: var(--shadow-sm);
 }
 
-.home-card::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    background-image:
-        linear-gradient(color-mix(in srgb, var(--page) 6%, transparent) 1px, transparent 1px),
-        linear-gradient(90deg, color-mix(in srgb, var(--page) 6%, transparent) 1px, transparent 1px);
-    background-size: 24px 24px;
-    opacity: 0;
-    transition: opacity var(--transition-slow);
-}
-
 .home-card:hover {
     transform: translateY(-4px);
     text-decoration: none;
     color: var(--page);
-}
-
-.home-card:hover::before {
-    opacity: 1;
 }
 
 .home-card--indigo {
@@ -753,15 +732,9 @@ html {
 .home-card__action {
     font-size: 0.8125rem;
     font-weight: 600;
-    opacity: 0.8;
     padding-top: 0.75rem;
     border-top: 1px solid color-mix(in srgb, var(--page) 20%, transparent);
     position: relative;
-    transition: opacity var(--transition-fast);
-}
-
-.home-card:hover .home-card__action {
-    opacity: 1;
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -1494,7 +1467,7 @@ html {
     transition: color var(--transition-fast);
 }
 
-.site-footer a:hover {
+.site-footer :is(h1, h2, h3, h4, h5, h6) {
     color: var(--page);
 }
 

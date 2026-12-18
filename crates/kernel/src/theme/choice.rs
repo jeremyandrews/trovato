@@ -1116,7 +1116,8 @@ mod tests {
         let settings = json!({ "v": 1, "values": { "density": "airy" } });
         let compiled = {
             let (s, _) = ThemeSettings::read(&ThemeInfo::stock().schema, &settings);
-            sheet_hash(&compile(&s, None, None))
+            let palette = SheetPalette::new(&themes[0].schema, &s).unwrap();
+            sheet_hash(&compile(&s, Some(&palette), None))
         };
         let with_css = |css: Value| {
             build_map(
@@ -1170,7 +1171,9 @@ mod tests {
         assert_eq!(map.site(a).sheet.sha256, compiled);
         assert!(map.site(a).sheet.needs_store);
         // Nothing saved: the defaults' sheet, nothing to store.
-        let defaults = sheet_hash(&compile(&ThemeSettings::kernel_defaults(), None, None));
+        let schema = &themes[0].schema;
+        let palette = SheetPalette::new(schema, &schema.defaults).unwrap();
+        let defaults = sheet_hash(&compile(&schema.defaults, Some(&palette), None));
         let map = build_map(&themes, &[row(a, DEFAULT_THEME_KEY, json!("stock"))]);
         assert_eq!(map.site(a).sheet.sha256, defaults);
         assert!(!map.site(a).sheet.needs_store);
