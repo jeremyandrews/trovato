@@ -61,7 +61,7 @@ jobs:
       - name: Start checks on the published branch
         if: steps.publish.outcome == 'success'
         run: |
-          gh workflow run ci.yml --ref "$BRANCH"
+          gh workflow run ci.yml --ref "$BRANCH" -f runs=0
           gh workflow run flake-gate.yml --ref "$BRANCH"
       - name: Show unpublished changes
         if: steps.publish.outcome == 'failure'

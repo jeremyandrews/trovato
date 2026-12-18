@@ -497,7 +497,7 @@ expect "refresh: complete one shard matrix" 0 scripts/ci-complete-timings.sh "$W
 expect "refresh: missing second shard" 1 scripts/ci-complete-timings.sh "$WORK/run" 2
 rm "$WORK/run/test-timings-shard-1/pass-2.txt"
 expect "refresh: missing pass" 1 scripts/ci-complete-timings.sh "$WORK/run" 1
-expect "refresh dispatches CI" 0 grep -F 'gh workflow run ci.yml --ref "$BRANCH"' .github/workflows/refresh-weights.yml
+expect "refresh dispatches CI" 0 grep -F 'gh workflow run ci.yml --ref "$BRANCH" -f runs=0' .github/workflows/refresh-weights.yml
 expect "refresh dispatches flake gate" 0 grep -F 'gh workflow run flake-gate.yml --ref "$BRANCH"' .github/workflows/refresh-weights.yml
 expect "gate step preserves failure outcome" 0 grep -F "steps.gate.outcome == 'failure'" .github/workflows/flake-gate.yml
 expect "drift: targets near their weights pass" 0 tb drift "$WORK/d/1"

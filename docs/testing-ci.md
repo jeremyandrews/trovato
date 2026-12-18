@@ -949,7 +949,9 @@ normalized test time; its first baseline is in `.config/ci-budgets.txt`.
 
 Daily or on manual dispatch from `main`, the weights workflow feeds eight
 recent successful main runs to `scripts/ci-refresh-weights.sh` and updates
-one pull request from `ci/refresh-weights`. If publication fails, download
+one pull request from `ci/refresh-weights`. It skips runs missing shard
+timings and dispatches CI and the Flake gate on the published branch.
+If publication fails, download
 the artifact and review the diff in the job summary.
 
 Each shard uploads its timings as the `test-timings-shard-N` artifact: one
