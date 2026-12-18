@@ -552,20 +552,29 @@ fn another_sites_owner_never_sees_or_changes_the_sites_group_types() {
                 "GET {path} on B leaks: {html}"
             );
         }
-        let token = token_from_list(app, bh, &b.owner).await;
-        for (path, fields) in [
+        // The settings and roles forms B renders for its own type, posted to
+        // A's type's paths: a valid form, so only the site stands between
+        // the handler and A's type.
+        let decoy = type_name("decoy");
+        let (status, _) = add_type(app, bh, &b.owner, &decoy, "Decoy").await;
+        assert!(status.is_redirection(), "B adds its own type: {status}");
+        for (form_id, own, path, fields) in [
             (
+                SETTINGS_FORM,
+                format!("{LIST}/{decoy}"),
                 format!("{LIST}/{name}"),
                 "label=Taken+from+B&visibility=public&join_policy=open&max_members=\
                  &invite_expiry_days=1&save=Save+settings",
             ),
             (
+                ROLES_FORM,
+                format!("{LIST}/{decoy}/roles"),
                 format!("{LIST}/{name}/roles"),
                 "new_role_name=thief&new_role_label=Thief&new_role_scope=individual\
                  &new_role_site_roles=&save=Save+roles",
             ),
         ] {
-            let (status, _) = post(app, bh, &b.owner, &path, format!("{token}&{fields}")).await;
+            let (status, _) = submit(app, bh, &b.owner, &own, form_id, &path, fields).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "POST {path} on B");
         }
         assert_eq!(
@@ -698,16 +707,20 @@ fn a_network_group_type_cannot_be_edited_from_a_sites_host() {
             let (status, _) = get(app, host, &a.owner, &path).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "GET {path}");
         }
-        let token = token_from_list(app, host, &a.owner).await;
-        let (status, _) = post(
+        // The settings form the owner renders for the site's own type,
+        // posted to the network type's path.
+        let own = type_name("own");
+        let (status, _) = add_type(app, host, &a.owner, &own, "Own").await;
+        assert!(status.is_redirection(), "the owner adds a type: {status}");
+        let (status, _) = submit(
             app,
             host,
             &a.owner,
+            &format!("{LIST}/{own}"),
+            SETTINGS_FORM,
             &format!("{LIST}/{net}"),
-            format!(
-                "{token}&label=Taken&visibility=private&join_policy=open&max_members=\
-                 &invite_expiry_days=1&save=Save+settings"
-            ),
+            "label=Taken&visibility=private&join_policy=open&max_members=\
+             &invite_expiry_days=1&save=Save+settings",
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "POST to the network type");

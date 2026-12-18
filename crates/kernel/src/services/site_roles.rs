@@ -91,6 +91,7 @@ pub const OWNER_PERMISSIONS: &[&str] = &[
     "administer site item types",
     "administer site gathers",
     "administer site text formats",
+    "administer site group types",
     "administer site plugins",
     "use filtered_html",
     "use page builder",
@@ -915,6 +916,9 @@ mod tests {
                     // Granted to existing sites' owners by the part 10
                     // migration, checked in `plugin::site_plugins`.
                     .filter(|p| **p != crate::plugin::site_plugins::ADMINISTER_SITE_PLUGINS)
+                    // Granted to existing sites' owners by BG65's migration,
+                    // checked below.
+                    .filter(|p| **p != crate::models::role::ADMINISTER_SITE_GROUP_TYPES)
                     .map(|p| ((*role).to_string(), (*p).to_string()))
             })
             .collect();
@@ -930,6 +934,13 @@ mod tests {
             migration.contains(&DEFAULT_TENANT_ID.to_string()),
             "the migration must skip the default tenant"
         );
+        let group_types = include_str!("../../migrations/20261231003365_site_group_types.sql");
+        assert!(group_types.contains(&format!(
+            "'{}'",
+            crate::models::role::ADMINISTER_SITE_GROUP_TYPES
+        )));
+        assert!(group_types.contains(&DEFAULT_TENANT_ID.to_string()));
+        assert!(OWNER_PERMISSIONS.contains(&crate::models::role::ADMINISTER_SITE_GROUP_TYPES));
     }
 
     #[test]

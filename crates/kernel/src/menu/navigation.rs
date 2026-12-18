@@ -420,7 +420,10 @@ pub fn viewer_may_follow(state: &AppState, viewer: &UserContext, path: &str) -> 
         return false;
     }
     match state.menu_registry().match_path(path) {
-        Some(route) => route.menu.permission.is_empty() || viewer.can(&route.menu.permission),
+        Some(route) => {
+            route.menu.permission.is_empty()
+                || viewer.can(crate::models::role::permission_here(&route.menu.permission))
+        }
         None => true,
     }
 }

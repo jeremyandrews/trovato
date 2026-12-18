@@ -1607,7 +1607,8 @@ fn route_page_title(state: &AppState, viewer: &UserContext, path: &str) -> Optio
     let is_page = menu.handler_type == "page"
         && menu.method.eq_ignore_ascii_case("GET")
         && !crate::menu::has_route_parameter(&menu.path);
-    let may_open = menu.permission.is_empty() || viewer.can(&menu.permission);
+    let may_open = menu.permission.is_empty()
+        || viewer.can(crate::models::role::permission_here(&menu.permission));
     (is_page && may_open && !menu.title.is_empty()).then(|| menu.title.clone())
 }
 
