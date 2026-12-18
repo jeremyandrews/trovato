@@ -31,63 +31,13 @@ const AUTH: &str = "authenticated user";
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
-/// The plugin's status row before this file installed it: `None` when there
-/// was none. The shared database must come back as it was, or every other
-/// target would see the plugin enabled.
-static PRIOR_STATUS: std::sync::OnceLock<Option<i16>> = std::sync::OnceLock::new();
-
 /// The advisory lock every test that enables [`PLUGIN`] in the shared
-/// `plugin_status` holds while it changes the row (`site_group_types_test`
-/// too): another binary's app built while this one puts the row back would
-/// otherwise start without the plugin.
+/// `plugin_status` holds from reading the row until it puts it back
+/// (`site_group_types_test` too). Without it another process could read the
+/// row this one installed as the state to restore, and leave the plugin
+/// enabled for every target after it, or put the row back while this one's
+/// app is still loading the plugins.
 const STATUS_LOCK: &str = "test:trovato_groups:plugin_status";
-
-/// Take [`STATUS_LOCK`] on a connection of `db`, held until it is released
-/// with [`unlock_status`] or the connection closes.
-async fn lock_status(db: &sqlx::PgPool) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
-    let mut conn = db.acquire().await.expect("a connection for the lock");
-    sqlx::query("SELECT pg_advisory_lock(hashtext($1))")
-        .bind(STATUS_LOCK)
-        .execute(&mut *conn)
-        .await
-        .expect("take the plugin status lock");
-    conn
-}
-
-/// Release [`STATUS_LOCK`] taken with [`lock_status`].
-async fn unlock_status(mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>) {
-    sqlx::query("SELECT pg_advisory_unlock(hashtext($1))")
-        .bind(STATUS_LOCK)
-        .execute(&mut *conn)
-        .await
-        .ok();
-}
-
-/// Put the plugin's status row back as it was found.
-async fn restore_plugin_status(db: &sqlx::PgPool) {
-    let Some(prior) = PRIOR_STATUS.get() else {
-        return;
-    };
-    let lock = lock_status(db).await;
-    match prior {
-        Some(status) => {
-            sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
-                .bind(status)
-                .bind(PLUGIN)
-                .execute(db)
-                .await
-                .ok();
-        }
-        None => {
-            sqlx::query("DELETE FROM plugin_status WHERE name = $1")
-                .bind(PLUGIN)
-                .execute(db)
-                .await
-                .ok();
-        }
-    }
-    unlock_status(lock).await;
-}
 
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
@@ -107,13 +57,17 @@ async fn build_app() -> TestApp {
         .connect(&database_url)
         .await
         .expect("connect for fixture setup");
-    let lock = lock_status(&pool).await;
+    let mut lock = pool.acquire().await.expect("a connection for the lock");
+    sqlx::query("SELECT pg_advisory_lock(hashtext($1))")
+        .bind(STATUS_LOCK)
+        .execute(&mut *lock)
+        .await
+        .expect("take the plugin status lock");
     let prior: Option<i16> = sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
         .bind(PLUGIN)
         .fetch_optional(&pool)
         .await
         .expect("read the plugin status");
-    let _ = PRIOR_STATUS.set(prior);
     trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "0.106.0")
         .await
         .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
@@ -123,8 +77,31 @@ async fn build_app() -> TestApp {
         }
     })
     .await;
-    // Released once the app has loaded the plugin.
-    unlock_status(lock).await;
+    // The app has loaded the plugin: the shared row goes back as it was found
+    // at once, or every other target would start with the plugin enabled.
+    match prior {
+        Some(status) => {
+            sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
+                .bind(status)
+                .bind(PLUGIN)
+                .execute(&pool)
+                .await
+                .expect("restore the plugin status");
+        }
+        None => {
+            sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                .bind(PLUGIN)
+                .execute(&pool)
+                .await
+                .expect("restore the plugin status");
+        }
+    }
+    sqlx::query("SELECT pg_advisory_unlock(hashtext($1))")
+        .bind(STATUS_LOCK)
+        .execute(&mut *lock)
+        .await
+        .expect("release the plugin status lock");
+    drop(lock);
     pool.close().await;
     app
 }
@@ -203,7 +180,6 @@ async fn world(tag: &str, policy: JoinPolicy, visibility: GroupVisibility) -> Wo
             .await
             .ok();
         let _ = ItemType::delete(&db, &gt).await;
-        restore_plugin_status(&db).await;
         let users: Vec<Uuid> = users.lock().unwrap().clone();
         sqlx::query("DELETE FROM users WHERE id = ANY($1)")
             .bind(&users)
