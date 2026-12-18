@@ -20,7 +20,9 @@
 //! Administration, for `administer group types`: `/admin/structure/group-types`
 //! lists and creates types, `/admin/structure/group-types/:type` edits one
 //! type's settings and `/admin/structure/group-types/:type/roles` its roles
-//! and what each may do.
+//! and what each may do. On a site's own host the kernel decides that gate by
+//! `administer site group types`, which a site's owner holds, and the
+//! `group-api` calls list and save the site's own types only.
 //!
 //! Every string a person reads is in the [`s`] module, so the strings are in
 //! one place for a translation pass; the plugin SDK has no translation call
@@ -37,6 +39,8 @@ use trovato_sdk::types::{AdminNavDefinition, ApiRequest, ApiResponse, MenuRoute}
 use serde_json::{Value, json};
 
 const PLUGIN_NAME: &str = "trovato_groups";
+/// The gate of the type screens. On a site's own host the kernel decides it
+/// by its site counterpart, `administer site group types`.
 const PERM_TYPES: &str = "administer group types";
 const PAGE_SIZE: u32 = 25;
 

@@ -1033,7 +1033,9 @@ async fn serve(
 
     // Permission gate. Empty `permission` means public, matching the registry's
     // convention everywhere else.
-    if !menu.permission.is_empty() && !user.can(&menu.permission) {
+    // On a site's own host a network permission with a site counterpart is
+    // decided by the counterpart (`role::holds_here`).
+    if !menu.permission.is_empty() && !crate::models::role::holds_here(&user, &menu.permission) {
         let status = if user.authenticated {
             StatusCode::FORBIDDEN
         } else {

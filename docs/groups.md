@@ -368,7 +368,13 @@ The `trovato_groups` plugin serves the pages, none of which needs JavaScript:
 | `/admin/structure/group-types` | Group types: add one, edit its settings (visibility, join policy, member limit, invitation lifetime) |
 | `/admin/structure/group-types/<type>/roles` | What each role of a type may do |
 
-The administration needs the site permission `administer group types`. The
+The administration needs the permission `administer group types` on the
+main site and a single site. On a site's own host it needs `administer site
+group types` instead, which the site's `owner` role holds: there the screens
+list, add and edit the site's own types and their roles only, a network type
+or another site's shows as not found, and a type of a name the network's
+item types already use is refused as a name clash. `administer group types`
+is network only and opens nothing on a site's host. The
 directory and "My groups" are served from the item API and the group host
 calls, which apply the same access rule as every other listing, rather than
 from stored Gather definitions.
@@ -384,10 +390,12 @@ membership as the acting user, and the group's rules decide every call:
 | `my-groups`, `group-members` | Paged lists (at most 100 a page; a reply too large for the caller's buffer is `-103`, never cut short). `group-members` lists active members, and everyone to a user who may administer members |
 | `add-relationship`, `remove-relationship` | `{kind: "member" or "content", target_id, op?, roles?, name_or_email?, create?}`. A member relationship for the acting user is a join or a request by the group's policy, or, with `op` `accept`, an acceptance; for another user an addition (by `target_id`, or with `op` `add` by `name_or_email`), an invitation, an approval, a rejection or a role change; for content a placement, or a creation with `create`. Removing one's own membership with `op` `decline`, `withdraw` or `leave` ends it only while it is an invitation, a request or an active membership, so a stale form cannot end one that changed; without `op` it ends it in any state. A background principal gets `-112` from both calls |
 | `group-info` | The group, its policy, the user's standing and what they may do; refused to a user who may not view the group |
-| `group-types`, `save-group-type` | Read and save group types, for a user holding `administer group types` |
+| `group-types`, `save-group-type` | Read and save group types, for a user holding `administer group types` (on a site's own host `administer site group types`, and only the site's own types) |
 
 Refusals are `-110` invalid, `-111` not found, `-112` denied, `-113` conflict
-(the join policy or the membership's state) and `-114` the group is full.
+(the join policy or the membership's state, or, saving a group type, a name
+taken: a network type's or, for a site's new type, a network item type's)
+and `-114` the group is full.
 `tap_group_relationship` now carries an `action` as well as the `event`:
 `create`, `add`, `remove`, `join`, `leave`, `request`, `approve`, `reject`,
 `invite`, `accept`, `decline`, `expire`, `role_change`, `content_add` or
@@ -459,9 +467,10 @@ join, count, list or reason about another site's group or grouped item.
   own groups follow. A site cannot save or delete a network type or take a
   network type's name, and the network cannot take a name a site owns (a
   trigger holds this under concurrency). Every site sees a network type, so
-  a network type may not hold any site's groups as its content. A type's
-  item type is still the network's until item types are per site. Deleting
-  a site deletes its own types.
+  a network type may not hold any site's groups as its content. A site's
+  own type gets the site's own item type, and a new site type whose name a
+  network item type already uses is refused with the same name clash item
+  types give. Deleting a site deletes its own types.
 - **Relationships on the group's site.** A group is an item, so it is its
   site's. Every write locks the group under the request's site filter
   (`GroupService::lock_group_on_site`, the one check every path uses), so
