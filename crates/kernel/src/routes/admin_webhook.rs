@@ -897,4 +897,6 @@ pub fn router() -> Router<AppState> {
             "/admin/config/webhooks/{id}/deliveries/{delivery}/redeliver",
             post(redeliver),
         )
+        // Not found where the page does not exist (BG102, `admin_nav::At`).
+        .layer(axum::middleware::from_fn(super::admin_nav::only_where_it_exists))
 }

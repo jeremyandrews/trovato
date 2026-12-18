@@ -328,3 +328,47 @@ fn install_pages_are_listed_on_the_install_only() {
         }
     });
 }
+
+/// Every page the registry tags [`At::Install`] answers the not found page
+/// on a Site's host, to an administrator signed in there, whether it is
+/// asked for or posted to: the shared host check covers each router that
+/// serves one.
+#[test]
+fn every_install_page_is_not_found_on_a_site() {
+    use trovato_kernel::routes::admin_nav::{At, LINKS};
+    run_test(async {
+        let app = host_app();
+        let site = seed_site(app, "bg102-c").await;
+        let site_admin = account(app, "siteadmin", true).await;
+        let on_site = login_as(app, &site, &site_admin.name).await;
+        let install: Vec<&str> = LINKS
+            .iter()
+            .filter(|l| l.at == At::Install)
+            .map(|l| l.href)
+            .collect();
+        assert!(install.len() >= INSTALL_PAGES.len());
+        for path in install {
+            assert_eq!(
+                get(app, &site, &on_site, path).await.0,
+                StatusCode::NOT_FOUND,
+                "a Site's host: GET {path}"
+            );
+            let response = app
+                .request_with_cookies(
+                    Request::post(path)
+                        .header(header::HOST, site.as_str())
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .header("accept", "text/html")
+                        .body(Body::from("_token=none"))
+                        .unwrap(),
+                    &on_site,
+                )
+                .await;
+            let status = response.status();
+            assert!(
+                status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED,
+                "a Site's host: POST {path} answered {status}"
+            );
+        }
+    });
+}
