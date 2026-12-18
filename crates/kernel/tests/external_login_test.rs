@@ -254,8 +254,8 @@ fn oidc_callback_matches_verified_email_and_rotates_the_login_session() {
                 .body(Body::empty())
                 .expect("GET")
         };
-        static REGISTRATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        common::hold_until_cleanup(REGISTRATION.lock().await);
+        static REGISTRATION: common::SiteLock = common::SiteLock::new("user_registration");
+        REGISTRATION.hold().await;
         let prior = SiteConfig::get(&app.db, "user_registration")
             .await
             .expect("registration setting");

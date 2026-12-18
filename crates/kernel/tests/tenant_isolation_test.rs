@@ -337,7 +337,7 @@ async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
 }
 
 async fn text_of(response: axum::response::Response) -> String {
-    let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+    let bytes = to_bytes(response.into_body(), common::GRID_BODY_CAP)
         .await
         .expect("read body");
     String::from_utf8_lossy(&bytes).into_owned()

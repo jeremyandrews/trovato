@@ -28,14 +28,16 @@ use common::{TestApp, run_test, shared_app, test_ip_for};
 use trovato_kernel::models::Role;
 use uuid::Uuid;
 
-/// Serializes the saves in this file.
+/// Serializes the tests in this file, in this process and the other copy.
 ///
 /// The permission grid is one form covering every role, so each test here reads
-/// the whole grid and writes the whole grid back. Two of them interleaving means
-/// one echoes a snapshot the other has already moved past, and the later write
-/// wins for a role it was not testing. The lock makes each read-modify-write
-/// atomic with respect to the others; nothing else in the suite posts this form.
-static GRID_SAVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// the whole grid and writes the whole grid back, and a save revokes the
+/// rendered permissions of every role it did not list, a role another test made
+/// after the render included. Two of them interleaving means one echoes a
+/// snapshot the other has already moved past. Each test holds this from its
+/// first line, before it makes a role; nothing else in the suite posts this form
+/// beside them.
+static GRID_SAVE_LOCK: common::SiteLock = common::SiteLock::new("permission_grid");
 
 async fn get(app: &TestApp, cookies: &str, path: &str) -> (StatusCode, String) {
     let response = app
@@ -48,7 +50,7 @@ async fn get(app: &TestApp, cookies: &str, path: &str) -> (StatusCode, String) {
         )
         .await;
     let status = response.status();
-    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+    let bytes = to_bytes(response.into_body(), common::GRID_BODY_CAP)
         .await
         .expect("read body");
     (status, String::from_utf8_lossy(&bytes).into_owned())
@@ -111,7 +113,7 @@ async fn save_grid_roles(
     check: impl Fn(&str) -> bool,
     forged: Option<&str>,
 ) -> StatusCode {
-    let _guard = GRID_SAVE_LOCK.lock().await;
+    GRID_SAVE_LOCK.hold().await;
     let under_test: Vec<String> = roles.iter().map(Uuid::to_string).collect();
 
     let (status, html) = get(app, cookies, "/admin/people/permissions").await;
@@ -232,6 +234,9 @@ async fn fixture(app: &TestApp) -> (String, Uuid, String) {
 #[test]
 fn a_grant_the_grid_never_rendered_survives_a_save() {
     run_test(async {
+        // Taken before the test seeds a role: a save in the other copy, rendered before
+        // the role existed, would revoke every grant the role was given.
+        GRID_SAVE_LOCK.hold().await;
         let app = shared_app().await;
         let (cookies, role_id, tag) = fixture(app).await;
 
@@ -264,6 +269,9 @@ fn a_grant_the_grid_never_rendered_survives_a_save() {
 #[test]
 fn a_rendered_permission_left_unchecked_is_removed() {
     run_test(async {
+        // Taken before the test seeds a role: a save in the other copy, rendered before
+        // the role existed, would revoke every grant the role was given.
+        GRID_SAVE_LOCK.hold().await;
         let app = shared_app().await;
         let (cookies, role_id, _tag) = fixture(app).await;
 
@@ -292,6 +300,9 @@ fn a_rendered_permission_left_unchecked_is_removed() {
 #[test]
 fn a_rendered_permission_left_checked_is_kept() {
     run_test(async {
+        // Taken before the test seeds a role: a save in the other copy, rendered before
+        // the role existed, would revoke every grant the role was given.
+        GRID_SAVE_LOCK.hold().await;
         let app = shared_app().await;
         let (cookies, role_id, _tag) = fixture(app).await;
 
@@ -314,6 +325,9 @@ fn a_rendered_permission_left_checked_is_kept() {
 #[test]
 fn ticking_one_box_does_not_disturb_an_invisible_grant() {
     run_test(async {
+        // Taken before the test seeds a role: a save in the other copy, rendered before
+        // the role existed, would revoke every grant the role was given.
+        GRID_SAVE_LOCK.hold().await;
         let app = shared_app().await;
         let (cookies, role_id, tag) = fixture(app).await;
 
@@ -359,7 +373,7 @@ fn ticking_one_box_does_not_disturb_an_invisible_grant() {
 /// they never noticed; a test asserting that a grant *survives* someone else's
 /// save has to seed under the same lock.
 async fn seed_grant(app: &TestApp, role_id: Uuid, permission: &str) {
-    let _guard = GRID_SAVE_LOCK.lock().await;
+    GRID_SAVE_LOCK.hold().await;
     Role::add_permission(&app.db, role_id, permission)
         .await
         .expect("grant");
@@ -399,6 +413,9 @@ async fn login_delegate(app: &TestApp, prefix: &str, extra: &[&str]) -> (String,
 #[test]
 fn a_delegate_cannot_grant_their_own_role_a_permission_they_lack() {
     run_test(async {
+        // Taken before the test seeds a role: a save in the other copy, rendered before
+        // the role existed, would revoke every grant the role was given.
+        GRID_SAVE_LOCK.hold().await;
         let app = shared_app().await;
         let (cookies, own_role) = login_delegate(app, "griddlg", &[]).await;
 
@@ -428,6 +445,9 @@ fn a_delegate_cannot_grant_their_own_role_a_permission_they_lack() {
 #[test]
 fn a_delegate_cannot_revoke_a_permission_they_lack() {
     run_test(async {
+        // Taken before the test seeds a role: a save in the other copy, rendered before
+        // the role existed, would revoke every grant the role was given.
+        GRID_SAVE_LOCK.hold().await;
         let app = shared_app().await;
         let (cookies, _own_role) = login_delegate(app, "griddlgrev", &[]).await;
 
@@ -455,6 +475,9 @@ fn a_delegate_cannot_revoke_a_permission_they_lack() {
 #[test]
 fn a_posted_name_the_grid_does_not_render_is_not_granted() {
     run_test(async {
+        // Taken before the test seeds a role: a save in the other copy, rendered before
+        // the role existed, would revoke every grant the role was given.
+        GRID_SAVE_LOCK.hold().await;
         let app = shared_app().await;
         let (cookies, role_id, tag) = fixture(app).await;
         let forged = format!("administer everything {tag}");
@@ -475,6 +498,9 @@ fn a_posted_name_the_grid_does_not_render_is_not_granted() {
 #[test]
 fn a_delegate_can_still_grant_a_permission_they_hold() {
     run_test(async {
+        // Taken before the test seeds a role: a save in the other copy, rendered before
+        // the role existed, would revoke every grant the role was given.
+        GRID_SAVE_LOCK.hold().await;
         let app = shared_app().await;
         let (cookies, _own_role) = login_delegate(app, "griddlgok", &["access content"]).await;
 
@@ -505,6 +531,9 @@ fn a_delegate_can_still_grant_a_permission_they_hold() {
 #[test]
 fn a_grid_save_whose_event_fails_for_one_role_changes_no_role() {
     run_test(async {
+        // Taken before the test seeds a role: a save in the other copy, rendered before
+        // the role existed, would revoke every grant the role was given.
+        GRID_SAVE_LOCK.hold().await;
         let app = shared_app().await;
         let (cookies, first, tag) = fixture(app).await;
         let second = Role::create(&app.db, &format!("gridsave_b_{tag}"))

@@ -80,7 +80,9 @@ struct Tags {
 async fn ensure_category(app: &TestApp, id: &str, label: &str) {
     let categories = app.state.categories();
     if categories.get_category(id).await.unwrap().is_none() {
-        categories
+        // The other copy of this binary may seed it between the check and the
+        // insert; the category is there to find then.
+        let created = categories
             .create_category(CreateCategory {
                 id: id.to_string(),
                 label: label.to_string(),
@@ -88,8 +90,13 @@ async fn ensure_category(app: &TestApp, id: &str, label: &str) {
                 hierarchy: Some(1),
                 weight: None,
             })
-            .await
-            .expect("create category");
+            .await;
+        if let Err(error) = created {
+            assert!(
+                categories.get_category(id).await.unwrap().is_some(),
+                "create category: {error:#}"
+            );
+        }
     }
 }
 
@@ -106,7 +113,10 @@ async fn ensure_tag(
     {
         return tag.id;
     }
-    app.state
+    // The other copy of this binary seeds the same tag: when its insert won,
+    // ours hits the unique slug and the tag is there to find.
+    let created = app
+        .state
         .categories()
         .create_tag(CreateTag {
             category_id: category.to_string(),
@@ -116,9 +126,17 @@ async fn ensure_tag(
             weight: None,
             parent_ids: parent.map(|p| vec![p]),
         })
-        .await
-        .expect("create tag")
-        .id
+        .await;
+    match created {
+        Ok(tag) => tag.id,
+        Err(error) => {
+            trovato_kernel::models::Tag::find_by_slug(&app.db, category, slug)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("create tag: {error:#}"))
+                .id
+        }
+    }
 }
 
 /// Seed the categories, tags, probe type and the gather route that gives a
@@ -576,9 +594,14 @@ fn the_json_api_saves_tags_and_answers_422_for_a_refused_value() {
 fn the_admin_form_saves_tags_and_refuses_what_the_check_refuses() {
     run_test(async {
         let app = app();
+        let admin_name = common::username("b72tagform");
         let t = tags(app).await;
         let cookies = app
-            .create_and_login_admin("b72tagform", "b72-tag-form-pass", "b72tagform@test.local")
+            .create_and_login_admin(
+                &admin_name,
+                "b72-tag-form-pass",
+                &format!("{admin_name}@test.local"),
+            )
             .await;
 
         let submit = |title: String, topics: Vec<Uuid>| {
@@ -842,6 +865,7 @@ fn gather_finds_an_item_by_an_ancestor_tag() {
 fn the_content_form_renders_the_tag_picker() {
     run_test(async {
         let app = app();
+        let admin_name = common::username("b72tagpicker");
         let t = tags(app).await;
         let id = create(
             app,
@@ -852,9 +876,9 @@ fn the_content_form_renders_the_tag_picker() {
         .unwrap();
         let cookies = app
             .create_and_login_admin(
-                "b72tagpicker",
+                &admin_name,
                 "b72-tag-picker-pass",
-                "b72tagpicker@test.local",
+                &format!("{admin_name}@test.local"),
             )
             .await;
 
@@ -896,18 +920,19 @@ fn the_content_form_renders_the_tag_picker() {
 fn the_field_screen_requires_an_existing_category() {
     run_test(async {
         let app = app();
+        let admin_name = common::username("b72tagfield");
+        let type_name = format!("b72_tfa_{}", &Uuid::now_v7().simple().to_string()[20..]);
         tags(app).await;
-        const TYPE: &str = "b72_tag_field_admin";
-        app.cleanup_content_type_on_exit(TYPE);
+        app.cleanup_content_type_on_exit(&type_name);
         sqlx::query("DELETE FROM item_type WHERE type = $1")
-            .bind(TYPE)
+            .bind(&type_name)
             .execute(&app.db)
             .await
             .unwrap();
         app.state
             .content_types()
             .create(
-                TYPE,
+                &type_name,
                 "Tag field admin",
                 None,
                 serde_json::json!({ "fields": [] }),
@@ -916,18 +941,19 @@ fn the_field_screen_requires_an_existing_category() {
             .unwrap();
         let cookies = app
             .create_and_login_admin(
-                "b72tagfield",
+                &admin_name,
                 "b72-tag-field-pass",
-                "b72tagfield@test.local",
+                &format!("{admin_name}@test.local"),
             )
             .await;
 
         let post = |category: &'static str, name: &'static str| {
             let cookies = cookies.clone();
+            let type_name = type_name.clone();
             async move {
                 let (status, html) = get_as(
                     app,
-                    &format!("/admin/structure/types/{TYPE}/fields"),
+                    &format!("/admin/structure/types/{type_name}/fields"),
                     &cookies,
                     "b72tagfield",
                 )
@@ -941,7 +967,7 @@ fn the_field_screen_requires_an_existing_category() {
                 let build = input_value(&html, "_form_build_id").unwrap();
                 let response = app
                     .request_with_cookies(
-                        Request::post(format!("/admin/structure/types/{TYPE}/fields/add"))
+                        Request::post(format!("/admin/structure/types/{type_name}/fields/add"))
                             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                             .header("x-forwarded-for", test_ip_for("b72tagfield"))
                             .body(Body::from(format!(
@@ -968,7 +994,7 @@ fn the_field_screen_requires_an_existing_category() {
         let (status, _) = post(TOPICS, "field_topics").await;
         assert!(status.is_redirection(), "{status}");
 
-        let ct = app.state.content_types().get(TYPE).unwrap();
+        let ct = app.state.content_types().get(&type_name).unwrap();
         let names: Vec<&str> = ct.fields.iter().map(|f| f.field_name.as_str()).collect();
         assert_eq!(names, vec!["field_topics"]);
         assert_eq!(
@@ -978,7 +1004,7 @@ fn the_field_screen_requires_an_existing_category() {
 
         let (status, html) = get_as(
             app,
-            &format!("/admin/structure/types/{TYPE}/fields/field_topics/edit"),
+            &format!("/admin/structure/types/{type_name}/fields/field_topics/edit"),
             &cookies,
             "b72tagfield",
         )

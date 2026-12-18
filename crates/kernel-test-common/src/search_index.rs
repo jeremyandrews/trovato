@@ -77,7 +77,7 @@ impl Index {
             .clone()
             .options([("search_path", format!("{schema},public"))]);
         let pool = PgPoolOptions::new()
-            .max_connections(4)
+            .max_connections(2)
             .connect_with(options)
             .await
             .expect("connect to the index schema");

@@ -24,6 +24,10 @@
 
 mod common;
 
+/// The site-wide AI rows (`ai_providers`, `ai_defaults`, `ai_switch`), under the name
+/// every file that writes them takes.
+static AI_SETTINGS: common::SiteLock = common::SiteLock::new("ai_settings");
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -216,6 +220,9 @@ async fn newest_usage_row(db: &PgPool) -> (String, Option<f64>) {
 #[test]
 fn an_aliased_model_is_priced_from_the_model_that_was_requested() {
     common::run_test(async {
+        // The AI providers, defaults and switch are site-wide rows: one turn at them,
+        // in this process and the other copy.
+        AI_SETTINGS.hold().await;
         let app = common::shared_app().await;
         let db = app.db.clone();
 
@@ -286,6 +293,9 @@ fn an_aliased_model_is_priced_from_the_model_that_was_requested() {
 #[test]
 fn unpriced_calls_do_not_read_as_zero_spend() {
     common::run_test(async {
+        // The AI providers, defaults and switch are site-wide rows: one turn at them,
+        // in this process and the other copy.
+        AI_SETTINGS.hold().await;
         let app = common::shared_app().await;
         let db = app.db.clone();
         let plugin = "ai_cost_unpriced_probe";

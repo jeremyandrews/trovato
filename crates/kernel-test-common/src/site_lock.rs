@@ -59,7 +59,11 @@ struct Recorded(&'static str);
 
 impl Recorded {
     fn new(name: &'static str) -> Self {
-        HELD.with(|held| held.borrow_mut().insert(name, Held::Exclusive));
+        Self::with(name, Held::Exclusive)
+    }
+
+    fn with(name: &'static str, how: Held) -> Self {
+        HELD.with(|held| held.borrow_mut().insert(name, how));
         Self(name)
     }
 }
@@ -171,6 +175,36 @@ impl SiteLock {
         let out = body.await;
         drop(recorded);
         release(self.name, Held::Exclusive, conn).await;
+        drop(guard);
+        out
+    }
+
+    /// Hold the lock shared while `body` runs and release it when `body`
+    /// returns: [`SiteLock::hold_while`] for a reader. For code that reads the
+    /// guarded state once and keeps what it read (an app that snapshots a
+    /// setting as it is built), so a writer in the other process never leaves
+    /// its value in the app. Inside a test that already holds the lock, in
+    /// either mode, just runs `body`.
+    ///
+    /// # Panics
+    ///
+    /// When the database cannot be reached.
+    pub async fn hold_shared_while<T>(
+        &'static self,
+        body: impl std::future::Future<Output = T>,
+    ) -> T {
+        if self.held().is_some() {
+            return body.await;
+        }
+        let guard = self.local.read().await;
+        let conn = self.acquire(Held::Shared).await;
+        // Recorded as held shared while `body` runs, so a nested exclusive
+        // request is rejected instead of waiting on this turn's own guard;
+        // the record goes when `body` ends, even by a panic.
+        let recorded = Recorded::with(self.name, Held::Shared);
+        let out = body.await;
+        drop(recorded);
+        release(self.name, Held::Shared, conn).await;
         drop(guard);
         out
     }

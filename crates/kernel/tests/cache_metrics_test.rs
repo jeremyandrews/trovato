@@ -68,6 +68,8 @@ async fn sample(app: &TestApp, series: &str, labels: &[&str]) -> Option<f64> {
 #[test]
 fn loading_an_item_twice_counts_a_miss_then_a_hit() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("cache_generation:items");
+        TURN.hold().await;
         let app = shared_app().await;
         app.ensure_conference_type().await;
         let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);

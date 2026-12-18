@@ -67,6 +67,7 @@ fn app_with_transport() -> &'static TestApp {
 
 /// Open registration for the test, and put the settings back after.
 async fn open_registration(app: &TestApp) {
+    common::USER_REGISTRATION.hold().await;
     let mut saved = Vec::new();
     for key in ["user_registration", "allow_user_registration"] {
         saved.push((key, SiteConfig::get(&app.db, key).await.ok().flatten()));

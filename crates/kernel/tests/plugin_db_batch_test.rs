@@ -350,6 +350,8 @@ fn a_refused_batch_writes_nothing() {
 #[test]
 fn cache_generations_bump_once_after_a_commit_and_not_after_a_rollback() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("cache_generation:lenses");
+        TURN.hold().await;
         let app = common::shared_app().await;
         let run = Run::new(app).await;
         let lens = |name: &str| {

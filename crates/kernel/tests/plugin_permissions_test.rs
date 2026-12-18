@@ -28,7 +28,7 @@ fn username(prefix: &str) -> String {
 }
 
 async fn body_text(response: axum::response::Response) -> String {
-    let bytes = axum::body::to_bytes(response.into_body(), 4_000_000)
+    let bytes = axum::body::to_bytes(response.into_body(), common::GRID_BODY_CAP)
         .await
         .unwrap();
     String::from_utf8_lossy(&bytes).to_string()
