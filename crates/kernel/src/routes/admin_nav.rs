@@ -322,8 +322,9 @@ fn kernel_page(path: &str) -> Option<&'static Link> {
 }
 
 /// Whether the admin address `path` exists on this request's host: the page
-/// it belongs to ([`kernel_page`]) exists here by its [`At`], or it belongs
-/// to no kernel page. Reads the request's tenant scope only.
+/// it belongs to (the [`LINKS`] entry with the longest matching address)
+/// exists here by its [`At`], or it belongs to no kernel page. Reads the
+/// request's tenant scope only.
 pub fn path_exists_here(path: &str) -> bool {
     if ON_EVERY_HOST.iter().any(|prefix| under(path, prefix)) {
         return true;
