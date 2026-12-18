@@ -157,6 +157,7 @@ trovato-kernel::gather_ranked_provider_test 4.9
 trovato-kernel::gather_relationship_bench_test 0.0
 trovato-kernel::gather_relationship_plan_test 8.9
 trovato-kernel::group_conversation_bench_test 0.0
+trovato-kernel::item_aggregate_test 24.0
 trovato-kernel::item_clone_test 4.9
 trovato-kernel::item_edit_post_access_test 4.5
 trovato-kernel::item_kinds_listing_test 8.5
