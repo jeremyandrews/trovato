@@ -27,18 +27,21 @@ const REAL_KEY: &str = "b376-a-real-cron-key";
 // own) cached the refusal's callsite as never enabled, and the capture saw
 // nothing. A process default that answers every callsite "sometimes" leaves
 // each event to the subscriber in scope where it fires, so nothing about
-// another thread can be cached against the capture. It is installed before
-// `main`, before any test thread reaches a callsite: installed later, a thread
-// already registering a callsite could store its "never" after the install.
-// The unit tests' capture (`trovato_kernel::test_log`) is built the same way.
+// another thread can be cached against the capture.
 //
-// SAFETY: runs before `main`; it installs a unit struct as the process
-// default, which takes a lock and stores atomics, and uses no thread, thread
-// local or I/O.
-#[ctor::ctor(unsafe)]
+// Every test here calls this first, before anything it does can log: a
+// `Once` holds the others until the install is done, so no thread of this
+// target reaches a callsite before the default exists (installed while one
+// was registering, the "never" it computed could land after the install).
+// Not a constructor before `main`: CI links every target into one binary and
+// runs each target as its own process of it, and a constructor would install
+// this default in every target's process, where others install their own.
 fn every_event_is_decided_in_its_scope() {
-    tracing::subscriber::set_global_default(EveryCallsiteSometimes)
-        .expect("nothing installs a process default subscriber before main");
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::subscriber::set_global_default(EveryCallsiteSometimes)
+            .expect("only this target installs a process default subscriber");
+    });
 }
 
 /// The process default: enables nothing, and caches no callsite as always or
@@ -123,6 +126,7 @@ fn assert_refused_as_disabled(status: StatusCode, body: &serde_json::Value) {
 
 #[test]
 fn with_no_cron_key_every_key_is_refused() {
+    every_event_is_decided_in_its_scope();
     common::run_test(async {
         let app = TestApp::with_config(|c| c.runtime.cron_key = None).await;
         for key in ["default-cron-key", "anything", "status"] {
@@ -134,6 +138,7 @@ fn with_no_cron_key_every_key_is_refused() {
 
 #[test]
 fn the_old_default_set_explicitly_is_still_refused() {
+    every_event_is_decided_in_its_scope();
     common::run_test(async {
         // `CRON_KEY=default-cron-key` in the environment, read the way the
         // server reads it; the guard is gone before anything is awaited.
@@ -156,6 +161,7 @@ fn the_old_default_set_explicitly_is_still_refused() {
 
 #[test]
 fn a_real_key_runs_cron_and_any_other_key_is_refused() {
+    every_event_is_decided_in_its_scope();
     common::run_test(async {
         let app = TestApp::with_config(|c| c.runtime.cron_key = Some(REAL_KEY.to_string())).await;
 
@@ -180,6 +186,7 @@ fn a_real_key_runs_cron_and_any_other_key_is_refused() {
 
 #[test]
 fn a_refused_attempt_does_not_log_the_key_it_submitted() {
+    every_event_is_decided_in_its_scope();
     common::run_test(async {
         let app = TestApp::with_config(|c| c.runtime.cron_key = Some(REAL_KEY.to_string())).await;
         let near_miss = "b376-a-real-cron-kez";
@@ -216,6 +223,7 @@ fn a_refused_attempt_does_not_log_the_key_it_submitted() {
 /// a POST there is still the key handler's.
 #[test]
 fn posting_to_the_status_path_is_a_key_like_any_other() {
+    every_event_is_decided_in_its_scope();
     common::run_test(async {
         let app = TestApp::with_config(|c| c.runtime.cron_key = Some("status".to_string())).await;
         let (status, body) = post_cron(&app, "status").await;
