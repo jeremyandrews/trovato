@@ -514,8 +514,9 @@ keeps main's `hold_across_processes` alone.
 Every kernel integration target that reaches the shared database (426) ran
 two processes at once on one database, Redis and temporary directory,
 shuffled, four test threads each, on a database holding earlier runs' rows:
-one full pass, then 20 runs of each target changed after it. The rows above
-give each target's count. The one full pass left five failing targets; two
+one full pass, then 20 runs of each target changed after it, and after the
+last merge of main one more pass of the 53 targets it touched and 20 runs of
+the five it added. The rows above give each target's count. The one full pass left five failing targets; two
 were caused by a third and fourth process the local runs added, the other
 three are fixed above. A full selection of 20 runs is the gate's to make.
 
