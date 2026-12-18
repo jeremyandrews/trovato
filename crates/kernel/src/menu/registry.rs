@@ -395,13 +395,33 @@ fn viewer_may_see(menu: &MenuDefinition, viewer: &crate::tap::UserContext) -> bo
     menu.permission.is_empty() || viewer.can(&menu.permission)
 }
 
+/// Whether one segment of a route path is a parameter: `:slug`, `*path`, or
+/// `{id}`.
+///
+/// The one test for it. A path with a parameter names a family of pages, not
+/// a page, so it is a route only and never a link: navigation leaves it out
+/// ([`nav_entry_for`]) and so do breadcrumbs. `{uid}` is a parameter too;
+/// navigation alone fills it with the viewer's id before asking.
+pub fn is_route_parameter(segment: &str) -> bool {
+    segment.starts_with(':')
+        || segment.starts_with('*')
+        || (segment.starts_with('{') && segment.ends_with('}'))
+}
+
+/// Whether any segment of `path` is a parameter ([`is_route_parameter`]).
+pub fn has_route_parameter(path: &str) -> bool {
+    path.split('/').any(is_route_parameter)
+}
+
 /// A menu entry as `viewer` would follow it, or `None` when they would not.
 ///
 /// The one rule for plugin entries in navigation: the entry is visible, the
 /// viewer may see it (`viewer_may_see`), and its path is a link they can
 /// follow. A `{uid}` segment becomes the signed-in viewer's id. An entry with
-/// any other `{...}` segment, or with `{uid}` for an anonymous viewer, names a
-/// page nobody can be sent to, so it is not a link at all.
+/// any other parameter ([`is_route_parameter`]: `:slug`, `*path`, `{id}`), or
+/// with `{uid}` for an anonymous viewer, names a page nobody can be sent to,
+/// so it is not a link at all: `trovato_blog`'s `/blog/:slug` is the route its
+/// posts are served under, not a "Post" link.
 pub fn nav_entry_for(
     menu: &MenuDefinition,
     viewer: &crate::tap::UserContext,
@@ -416,7 +436,7 @@ pub fn nav_entry_for(
                 return None;
             }
             segments.push(viewer.id.to_string());
-        } else if segment.starts_with('{') && segment.ends_with('}') {
+        } else if is_route_parameter(segment) {
             return None;
         } else {
             segments.push(segment.to_string());
@@ -778,5 +798,91 @@ mod tests {
         assert!(!children.iter().any(|(_, m)| m.path.contains('{')));
         assert!(!children.iter().any(|(_, m)| m.title == "Mine"));
         assert!(registry.root_menus_for(&anonymous).is_empty());
+    }
+
+    // --- route patterns are never navigation (BG78) ---
+
+    fn entry(path: &str) -> MenuDefinition {
+        serde_json::from_value(serde_json::json!({"path": path, "title": path}))
+            .expect("a menu entry")
+    }
+
+    #[test]
+    fn a_path_with_a_parameter_is_no_navigation_entry() {
+        let member = viewer(&[]);
+        for pattern in ["/blog/:slug", "/files/*path", "/item/{id}"] {
+            assert!(
+                nav_entry_for(&entry(pattern), &member).is_none(),
+                "{pattern} is a route, not a link"
+            );
+        }
+        assert_eq!(
+            nav_entry_for(&entry("/blog"), &member).map(|m| m.path),
+            Some("/blog".to_string())
+        );
+        assert_eq!(
+            nav_entry_for(&entry("/user/{uid}"), &member).map(|m| m.path),
+            Some(format!("/user/{}", member.id))
+        );
+    }
+
+    #[test]
+    fn a_parameter_is_a_whole_segment_that_opens_with_colon_star_or_brace() {
+        for path in ["/blog/:slug", "/files/*path", "/item/{id}", "/user/{uid}"] {
+            assert!(has_route_parameter(path), "{path} has a parameter");
+        }
+        // Punctuation inside a literal segment is part of an address, and a
+        // brace that is not closed is no parameter.
+        for path in ["/blog", "/time/12:30", "/a*b", "/odd/{open", "/"] {
+            assert!(!has_route_parameter(path), "{path} has no parameter");
+        }
+    }
+
+    #[test]
+    fn the_blog_plugins_post_route_is_not_a_root_entry() {
+        // `trovato_blog`'s two entries, as its `tap_menu` declares them.
+        let json = r#"[
+            {"path": "/blog", "title": "Blog", "permission": "access content"},
+            {"path": "/blog/:slug", "title": "Post", "permission": "access content"}
+        ]"#;
+        let registry =
+            MenuRegistry::from_tap_results(vec![("trovato_blog".to_string(), json.to_string())]);
+        let roots = registry.root_entries_for(&viewer(&["access content"]));
+        let paths: Vec<&str> = roots.iter().map(|(_, m)| m.path.as_str()).collect();
+        assert_eq!(paths, vec!["/blog"]);
+        assert!(
+            registry.match_path("/blog/hello").is_some(),
+            "the pattern is still a route"
+        );
+    }
+
+    #[test]
+    fn a_parameter_child_of_a_real_parent_is_dropped() {
+        let json = r#"[
+            {"path": "/stories", "title": "Stories"},
+            {"path": "/stories/latest", "title": "Latest", "parent": "/stories"},
+            {"path": "/stories/:id", "title": "Story", "parent": "/stories"},
+            {"path": "/stories/*rest", "title": "Rest", "parent": "/stories"}
+        ]"#;
+        let registry = MenuRegistry::from_tap_results(vec![("s".to_string(), json.to_string())]);
+        let children = registry.children_for("/stories", &viewer(&[]));
+        let paths: Vec<&str> = children.iter().map(|(_, m)| m.path.as_str()).collect();
+        assert_eq!(paths, vec!["/stories/latest"]);
+    }
+
+    #[test]
+    fn content_translation_routes_are_not_root_entries_even_for_an_admin() {
+        // `trovato_content_translation`'s two entries: following either from
+        // a menu answered 400, "Cannot parse `id` with value `:id`".
+        let json = r#"[
+            {"path": "/admin/content/:id/translate", "title": "Translate", "permission": "translate content"},
+            {"path": "/admin/content/:id/translate/:lang", "title": "Translate Language", "permission": "translate content"}
+        ]"#;
+        let registry = MenuRegistry::from_tap_results(vec![(
+            "trovato_content_translation".to_string(),
+            json.to_string(),
+        )]);
+        assert!(registry.root_entries_for(&admin_viewer()).is_empty());
+        assert!(registry.root_menus_for(&admin_viewer()).is_empty());
     }
 }
