@@ -363,6 +363,7 @@ trovato-kernel::server_timing_test 5.2
 trovato-kernel::session_ended_security_test 4.0
 trovato-kernel::session_management_test 6.2
 trovato-kernel::site_cli_verbs_test 18.7
+trovato-kernel::site_group_types_test 14.0
 trovato-kernel::site_limit_events_test 10.6
 trovato-kernel::site_noisy_neighbour_test 13.4
 trovato-kernel::site_operations_test 6.6 0.7

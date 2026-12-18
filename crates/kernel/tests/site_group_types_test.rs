@@ -854,6 +854,20 @@ fn the_migration_grants_the_permission_to_every_sites_owner() {
             .expect("a seeded role");
             roles.push(id);
         }
+        // The migration reads `roles`; inside this transaction that name is
+        // a temporary table holding this test's two roles alone (the session's
+        // temporary schema is searched first, and `raw_sql` is parsed afresh,
+        // never a prepared statement), so it neither touches nor races the
+        // roles of other tests' sites. Its grants still go to the real
+        // `role_permissions`, whose key names the real roles.
+        sqlx::query(
+            "CREATE TEMPORARY TABLE roles ON COMMIT DROP AS \
+             SELECT * FROM public.roles WHERE tenant_id = $1",
+        )
+        .bind(site)
+        .execute(&mut *tx)
+        .await
+        .expect("shadow the roles with this test's own");
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&mut *tx)
             .await
