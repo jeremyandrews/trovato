@@ -2140,8 +2140,11 @@ async fn wait_for_schema(
     listener
         .set_nonblocking(true)
         .context("failed to configure the listening socket")?;
+    // The address the socket really holds, as "Server listening" reports it
+    // later: a `PORT=0` server waiting here is reachable only on this port.
+    let bound = listener.local_addr().unwrap_or(addr);
     let waiting = WaitingServer::start(listener).context("failed to share the listening socket")?;
-    info!(%addr, "MIGRATE_ON_START=false: checking the schema; answering probes only until it is ready");
+    info!(%addr, %bound, "MIGRATE_ON_START=false: checking the schema; answering probes only until it is ready");
 
     let signal = signalled(stop_signal);
     tokio::pin!(signal);
