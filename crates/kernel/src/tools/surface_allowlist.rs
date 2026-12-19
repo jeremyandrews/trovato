@@ -99,6 +99,11 @@ pub const ROUTES_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "POST",
+        "/admin/appearance/preview",
+        "theme preview: keeps unsaved settings in the session alone, changes no site data",
+    ),
+    (
+        "POST",
         "/user/register",
         "sign up by a visitor: no principal exists yet; the account is made by the registration flow",
     ),

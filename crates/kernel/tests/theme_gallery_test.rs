@@ -1,23 +1,31 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Themes part (k), first half: the gallery at `/admin/appearance` and the
-//! Colours group of `/admin/appearance/customise`, for a site's owner
-//! (`docs/design/themes.md`, "Picking and customising (parts (k) and (l))").
+//! Themes parts (k) and (l), first halves: the gallery at `/admin/appearance`,
+//! the Colours group of `/admin/appearance/customise`, and the private preview
+//! (`/admin/appearance/preview`, `/_theme/preview`, `/_theme/preview.css`), for
+//! a site's owner (`docs/design/themes.md`, "Picking and customising (parts
+//! (k) and (l))").
 //!
 //! Fixture themes: `tests/fixtures/themes/lakeside` and
 //! `tests/fixtures/bg27b_themes` (`harbour` has two palettes, `cove` is
-//! `extra_only`).
+//! `extra_only`), and `tests/fixtures/bg101_themes/promo`, which declares a
+//! `promo` region the others do not.
 //!
 //! Requires Postgres + Redis. Builds its own app in `host` resolution mode.
 
 mod common;
+#[path = "common/route_walk.rs"]
+mod route_walk;
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+use axum::http::{HeaderMap, Request, StatusCode, header};
 use common::{TestApp, defer_cleanup, extract_cookies, run_test};
 use serde_json::{Value, json};
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::SiteConfig;
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::models::tile::{CreateTile, Tile};
 use trovato_kernel::theme::choice::{self, Writer};
+use trovato_kernel::theme::compile::{SheetPalette, compile};
 use trovato_kernel::theme::registry;
 use trovato_kernel::theme::settings::ThemeSettings;
 use uuid::Uuid;
@@ -30,6 +38,12 @@ const PASSWORD: &str = "test-password-123";
 const GALLERY: &str = "/admin/appearance";
 const USE: &str = "/admin/appearance/use";
 const CUSTOMISE: &str = "/admin/appearance/customise";
+const PREVIEW: &str = "/admin/appearance/preview";
+const PREVIEW_PAGE: &str = "/_theme/preview";
+const PREVIEW_SHEET: &str = "/_theme/preview.css";
+/// Unsaved settings for `harbour` that differ from its defaults in palette and
+/// scheme.
+const DARK_BURRASCA: &str = "theme=harbour&palette=burrasca&accent=&scheme=dark";
 
 static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
@@ -45,6 +59,7 @@ fn app() -> &'static TestApp {
                     config.themes_dirs = vec![
                         root.join("crates/kernel/tests/fixtures/themes"),
                         root.join("crates/kernel/tests/fixtures/bg27b_themes"),
+                        root.join("crates/kernel/tests/fixtures/bg101_themes"),
                     ];
                     config.runtime.tenant_resolution = TenantResolution::Host;
                     config.runtime.network_host = Some(NETWORK_HOST.to_string());
@@ -63,6 +78,7 @@ fn app() -> &'static TestApp {
 struct Blog {
     host: String,
     tenant: Uuid,
+    owner: String,
     cookies: String,
 }
 
@@ -147,6 +163,7 @@ async fn blog(app: &'static TestApp, label: &str) -> Blog {
     Blog {
         host,
         tenant,
+        owner,
         cookies,
     }
 }
@@ -158,6 +175,21 @@ async fn send(
     request: axum::http::request::Builder,
     body: String,
 ) -> (StatusCode, Option<String>, String) {
+    let (status, headers, body) = exchange(app, host, cookies, request, body).await;
+    let location = headers
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    (status, location, body)
+}
+
+async fn exchange(
+    app: &TestApp,
+    host: &str,
+    cookies: &str,
+    request: axum::http::request::Builder,
+    body: String,
+) -> (StatusCode, HeaderMap, String) {
     let response = app
         .request_with_cookies(
             request
@@ -169,18 +201,13 @@ async fn send(
             cookies,
         )
         .await;
-    let status = response.status();
-    let location = response
-        .headers()
-        .get(header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let (status, headers) = (response.status(), response.headers().clone());
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
         .unwrap();
     (
         status,
-        location,
+        headers,
         String::from_utf8_lossy(&bytes).replace("&#x2F;", "/"),
     )
 }
@@ -463,6 +490,10 @@ fn another_sites_owner_is_refused_on_every_route() {
                 "_token=x&theme=harbour&op=save&palette=burrasca&accent=&scheme=dark",
             ),
             (CUSTOMISE, &own_save),
+            (
+                PREVIEW,
+                "_token=x&theme=harbour&palette=burrasca&accent=&scheme=dark",
+            ),
         ];
         for path in get_routes {
             let (status, _, _) =
@@ -509,6 +540,7 @@ fn every_post_needs_its_csrf_token() {
             ),
             (CUSTOMISE, &own_save),
             (CUSTOMISE, "theme=harbour&op=reset"),
+            (PREVIEW, DARK_BURRASCA),
         ] {
             let (status, _, _) = send(
                 app,
@@ -770,5 +802,336 @@ fn switching_back_to_the_themes_palettes_clears_own_colours() {
                 ("custom_palette", json!("")),
             ]))
         );
+    });
+}
+
+/// Post `fields` from the customise screen as the unsaved settings, with the
+/// token in the header a script sends it in.
+async fn preview(app: &TestApp, b: &Blog, fields: &str) -> StatusCode {
+    let (_, html) = get(app, b, &format!("{CUSTOMISE}?theme=harbour")).await;
+    let request = Request::post(PREVIEW).header("x-csrf-token", hidden(&html, "_token"));
+    send(app, &b.host, &b.cookies, request, fields.to_string())
+        .await
+        .0
+}
+
+async fn fetch(
+    app: &TestApp,
+    host: &str,
+    cookies: &str,
+    path: &str,
+) -> (StatusCode, HeaderMap, String) {
+    exchange(app, host, cookies, Request::get(path), String::new()).await
+}
+
+fn header_of<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers.get(name).map_or("", |v| v.to_str().unwrap())
+}
+
+/// The public hashed sheet a page links.
+fn linked_sheet(html: &str) -> String {
+    let from = html.find("/_theme/").expect("a linked site sheet");
+    html[from..from + "/_theme/".len() + 64 + ".css".len()].to_string()
+}
+
+/// `harbour`'s sheet for its defaults with `values` set, validated and
+/// compiled as a save does.
+fn compiled_harbour(app: &TestApp, values: Value) -> String {
+    let schema = app.state.theme().theme("harbour").unwrap().schema;
+    let mut wanted = schema.defaults.to_stored()["values"].clone();
+    for (key, value) in values.as_object().unwrap() {
+        wanted[key] = value.clone();
+    }
+    let settings = ThemeSettings::validate(&schema, &wanted).unwrap();
+    compile(
+        &settings,
+        SheetPalette::new(&schema, &settings).as_ref(),
+        schema.font_code,
+    )
+}
+
+#[test]
+fn a_preview_is_checked_like_a_save_and_kept_only_in_the_session() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "prev").await;
+
+        assert_eq!(
+            preview(app, &b, DARK_BURRASCA).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(stored(app, b.tenant, "theme_settings.harbour").await, None);
+        assert_eq!(stored(app, b.tenant, "theme_default").await, None);
+
+        let expected = compiled_harbour(
+            app,
+            json!({ "palette": "burrasca", "accent": "", "scheme": "dark" }),
+        );
+        let (status, headers, css) = fetch(app, &b.host, &b.cookies, PREVIEW_SHEET).await;
+        assert_eq!(status, StatusCode::OK, "{css}");
+        assert_eq!(header_of(&headers, "cache-control"), "no-store, private");
+        assert_eq!(css, expected);
+
+        let hash = trovato_kernel::theme::compile::sheet_hash(&css);
+        let (_, headers, public) = fetch(app, &b.host, "", &format!("/_theme/{hash}.css")).await;
+        assert_ne!(public, css, "the public URL serves the saved sheet");
+        assert_eq!(header_of(&headers, "cache-control"), "private, max-age=300");
+        assert!(!app.state.theme().sheets().contains(b.tenant, &hash));
+
+        for refused in [
+            "theme=cove&palette=&accent=&scheme=dark",
+            "theme=harbour&palette=nope&accent=&scheme=dark",
+            "theme=harbour&palette=burrasca&accent=&scheme=dusk",
+        ] {
+            let status = preview(app, &b, refused).await;
+            assert!(status.is_client_error(), "{refused}: {status}");
+        }
+        let (_, _, css) = fetch(app, &b.host, &b.cookies, PREVIEW_SHEET).await;
+        assert_eq!(css, expected, "a refused preview leaves the last one");
+    });
+}
+
+#[test]
+fn only_the_sites_owner_sees_its_preview() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let (a, b) = (blog(app, "seen-a").await, blog(app, "seen-b").await);
+        preview(app, &a, DARK_BURRASCA).await;
+        for path in [PREVIEW_PAGE, PREVIEW_SHEET] {
+            for (who, cookies) in [("anonymous", ""), ("B's owner", b.cookies.as_str())] {
+                let (status, headers, _) = fetch(app, &a.host, cookies, path).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{who}: {path}");
+                assert_eq!(
+                    header_of(&headers, "x-frame-options"),
+                    "DENY",
+                    "{who}: {path}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn the_preview_page_is_the_front_page_in_the_unsaved_theme() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "page").await;
+        let marker = format!("promotile{}", Uuid::now_v7().simple());
+        let tile = trovato_kernel::tenant_scope::scope(
+            trovato_kernel::tenant_scope::Scope {
+                tenant: b.tenant,
+                network_host: false,
+            },
+            Tile::create(
+                &app.db,
+                CreateTile {
+                    machine_name: marker.clone(),
+                    label: format!("Label {marker}"),
+                    region: Some("promo".to_string()),
+                    tile_type: Some("custom_html".to_string()),
+                    config: Some(json!({ "body": marker, "format": "plain_text" })),
+                    visibility: None,
+                    weight: Some(0),
+                    status: Some(1),
+                    plugin: None,
+                    stage_id: Some(LIVE_STAGE_ID),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = Tile::delete(&db, tile.id).await;
+        });
+
+        let (status, headers, public) = fetch(app, &b.host, &b.cookies, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_of(&headers, "x-frame-options"), "DENY");
+        assert!(!public.contains(&marker), "stock does not declare promo");
+        let public_sheet = linked_sheet(&public);
+
+        assert_eq!(
+            preview(app, &b, "theme=promo&scheme=light").await,
+            StatusCode::NO_CONTENT
+        );
+        let (status, headers, page) = fetch(app, &b.host, &b.cookies, PREVIEW_PAGE).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page.contains(&marker), "promo declares promo");
+        assert!(page.contains(&format!("href=\"{PREVIEW_SHEET}\"")));
+        assert!(!page.contains(&public_sheet));
+        assert!(!page.contains(" style=") && !page.contains("<style"));
+        assert_eq!(header_of(&headers, "cache-control"), "no-store, private");
+        assert!(headers.get("x-trovato-page-cache").is_none());
+        assert_eq!(header_of(&headers, "x-frame-options"), "SAMEORIGIN");
+        let csp = header_of(&headers, "content-security-policy");
+        assert!(
+            csp.contains("frame-ancestors 'self'") && !csp.contains("'none'"),
+            "{csp}"
+        );
+
+        preview(app, &b, DARK_BURRASCA).await;
+        let (_, _, page) = fetch(app, &b.host, &b.cookies, PREVIEW_PAGE).await;
+        assert!(page.contains("/static/themes/harbour/css/harbour.css"));
+        assert!(page.contains("data-scheme-default=\"dark\""));
+        assert!(!page.contains(&marker), "harbour does not declare promo");
+        let (_, _, public) = fetch(app, &b.host, &b.cookies, "/").await;
+        assert!(
+            !public.contains("harbour.css"),
+            "the public page is unchanged"
+        );
+    });
+}
+
+#[test]
+fn every_other_route_refuses_to_be_framed_for_the_owner_too() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "frame").await;
+        preview(app, &b, DARK_BURRASCA).await;
+        let (_, _, front) = fetch(app, &b.host, &b.cookies, "/").await;
+
+        let mut paths: std::collections::BTreeSet<String> = route_walk::registered_routes()
+            .iter()
+            .map(|route| route_walk::concrete_path(&route.path))
+            .collect();
+        assert!(
+            paths.remove(PREVIEW_PAGE),
+            "the walk lists the preview page"
+        );
+        // The screens around the preview, whose paths the source builds with
+        // `format!`, so the walk does not find them.
+        paths.extend([
+            linked_sheet(&front),
+            GALLERY.to_string(),
+            format!("{CUSTOMISE}?theme=harbour"),
+            format!("{CUSTOMISE}/accent?theme=harbour"),
+        ]);
+        // Signed out halfway, the walk would ask the rest anonymously.
+        let (logout, paths): (Vec<String>, Vec<String>) =
+            paths.into_iter().partition(|p| p.contains("logout"));
+        let mut framed = Vec::new();
+        for path in paths.iter().chain(&logout) {
+            let (_, headers, _) = fetch(app, &b.host, &b.cookies, path).await;
+            let csp = header_of(&headers, "content-security-policy");
+            if header_of(&headers, "x-frame-options") != "DENY"
+                || !csp.contains("frame-ancestors 'none'")
+            {
+                framed.push(format!("{path}: {headers:?}"));
+            }
+        }
+        assert!(paths.len() > 100, "{} routes", paths.len());
+        assert!(framed.is_empty(), "{}", framed.join("\n"));
+    });
+}
+
+#[test]
+fn save_discard_and_logout_each_end_the_preview() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "end").await;
+        let page = format!("{CUSTOMISE}?theme=harbour");
+        let (_, _, front) = fetch(app, &b.host, &b.cookies, "/").await;
+        let (_, _, saved) = fetch(app, &b.host, "", &linked_sheet(&front)).await;
+
+        for op in [
+            "op=save&palette=bonaccia&accent=&scheme=light",
+            "op=discard",
+        ] {
+            preview(app, &b, DARK_BURRASCA).await;
+            let (_, _, css) = fetch(app, &b.host, &b.cookies, PREVIEW_SHEET).await;
+            assert_ne!(css, saved, "{op}: previewing");
+            let (status, _, _) =
+                press(app, &b, &page, CUSTOMISE, &format!("theme=harbour&{op}")).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{op}");
+            let (_, _, css) = fetch(app, &b.host, &b.cookies, PREVIEW_SHEET).await;
+            assert_eq!(css, saved, "{op} ends the preview");
+        }
+
+        preview(app, &b, DARK_BURRASCA).await;
+        let (status, _, _) = press(app, &b, &page, "/user/logout", "").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _, _) = fetch(app, &b.host, &b.cookies, PREVIEW_SHEET).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "logout ends the session");
+    });
+}
+
+#[test]
+fn a_path_to_preview_is_not_offered_yet() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "path").await;
+        for query in ["?path=/", "?path=", "?%70ath=%2Fabout"] {
+            let (status, headers, _) =
+                fetch(app, &b.host, &b.cookies, &format!("{PREVIEW_PAGE}{query}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{query}");
+            assert_eq!(header_of(&headers, "x-frame-options"), "DENY", "{query}");
+        }
+    });
+}
+
+#[test]
+fn the_preview_configured_as_the_front_page_never_frames_it() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "front").await;
+        SiteConfig::set_for_tenant(&app.db, "site_front_page", json!(PREVIEW_PAGE), b.tenant)
+            .await
+            .unwrap();
+        app.state.front_page().clear();
+        defer_cleanup(move || async move { app.state.front_page().clear() });
+
+        let (status, headers, _) = fetch(app, &b.host, &b.cookies, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_of(&headers, "x-frame-options"), "DENY");
+        let csp = header_of(&headers, "content-security-policy");
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    });
+}
+
+/// A session whose device index entry is gone (revoked while the store kept
+/// its record) is ended on its next preview request, as on any page.
+#[test]
+fn a_revoked_session_cannot_go_on_previewing() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "revoked").await;
+        let owner: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+            .bind(&b.owner)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        fetch(app, &b.host, &b.cookies, "/").await;
+        assert!(
+            !app.state
+                .session_registry()
+                .list(owner)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the session is indexed"
+        );
+        let mut redis = app
+            .state
+            .redis()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        let _: () = redis::AsyncCommands::del(&mut redis, format!("user_sessions:{owner}"))
+            .await
+            .unwrap();
+
+        let (status, _, _) = fetch(app, &b.host, &b.cookies, PREVIEW_PAGE).await;
+        assert_eq!(status, StatusCode::OK, "answered, and the session ended");
+        let (status, _, _) = fetch(app, &b.host, &b.cookies, PREVIEW_PAGE).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     });
 }

@@ -1541,7 +1541,7 @@ and "Customise" and "Use this theme" buttons.
 - The preview page carries no inline style.
 - **The one frame override.** Only the `GET /_theme/preview` handler may send
   `X-Frame-Options: SAMEORIGIN` and `frame-ancestors 'self'`. It does so by
-  inserting a response *extension* (`FramePolicy::SameOrigin`, a struct with a
+  inserting a response *extension* (`FramePolicy::same_origin()`, a struct with a
   private field and a `pub(crate)` constructor in `security_headers.rs`; a
   layer that rebuilds the response drops it and so fails safe to `DENY`, and
   the route test runs through the full router stack), not a header, so no
@@ -3633,6 +3633,96 @@ after the pairs.
   tiles inside them take the owner's surfaces). `harbour` links stock's
   sheet and so keeps stock's dark footer gradient. Neither is a palette
   colour.
+
+## Part (l), first half: what this run built
+
+**Facts rechecked on `origin/main` at `dbbc0b75` (2026-12-18).** As the
+sections above describe them, with these differences from the task: the
+owner check the customise screens use, `admin_customise::require_themer`,
+also admits a network administrator, so "owner" here means either; the
+session layer covers `/_theme/`, so the preview routes read the session
+without a new layer, while the session index and required action layers
+skipped the whole prefix and now skip only the hashed sheets
+(`theme_sheet::is_public_sheet_path`): a preview is an owner's page, so a
+revoked session is ended there and a password change that is owed blocks it; and BG101's
+regions are on `main`, so a render's regions come from its theme. Merged
+with `0e99f5e5` (BG87b): a preview carries own colours too, as Save does.
+
+- **`POST /admin/appearance/preview`** (`routes::admin_customise`): the
+  customise form's fields (`theme`, `palette`, `accent`, `accent_custom`,
+  `scheme`, `colours` and the three own colours), the token in `X-CSRF-Token` (`require_csrf_header`: spent like
+  any other, and the answer carries the next one for the following preview
+  or the Save), from a network administrator or the request site's
+  owner. The theme must be in the site's
+  `available_stored` list (another site's `extra_only` theme is 404, as on
+  every customise route), and the settings are what a save would store: the
+  saved ones with the screen's options replaced (`Wanted::values`,
+  shared with Save), checked by `choice::check_settings`, the offered and
+  installed check and `ThemeSettings::validate` that `choice::write` now
+  calls too. The result goes to the session under `theme_preview.<tenant>`
+  as `{ "theme", "settings" }`, the settings as `to_stored` writes them, and
+  the answer is 204. Nothing is written to `site_config`. Save, Save and use
+  this theme, Discard and Reset each remove the key; logout flushes the
+  session.
+- **`GET /_theme/preview`** and **`GET /_theme/preview.css`**
+  (`routes::theme_sheet`, routed before `/_theme/{name}`): the requester
+  must pass the same check for the host's site (the render scope's tenant,
+  as the hashed sheet uses), so anonymous, another site's owner and a
+  session from another host get 403. A `path` in the page's query is 404
+  until `?path=` is built, and so is the page reached as the configured
+  front page, so `/` falls back to the stock front page and is never
+  framed. The previewed theme is the session's
+  value read back through `ThemeSettings::read`, or the site's saved theme
+  when there is none. The stylesheet is `compile()` of it on every request,
+  `Cache-Control: no-store, private`, and never enters the memory cache; the
+  public `/_theme/{sha256}.css` answers only from the map, so the hash of a
+  preview's bytes gets the site's own sheet as `private`.
+- **The page.** The stock front page handler's body is
+  `front::render_front_page`; the preview calls it inside
+  `theme::in_preview`, a task local holding the previewed `SiteTheme`.
+  Every lookup a front end render makes of its site's theme (the template
+  set, settings, body classes, front page listing, stylesheets and regions)
+  goes through `engine::with_site`, which answers with the preview's entry
+  inside that scope and the map's otherwise, and `site_sheet_url` links
+  `/_theme/preview.css` there. So the preview is drawn by the same page path
+  and tiles as `/`, and a tile in a region the previewed theme does not
+  declare is left out and kept, as a theme switch does. The response carries
+  `no-store, private`, which the page and edge caches never store, and no
+  inline style.
+- **The one frame override** is as designed: `FramePolicy` in
+  `security_headers.rs`, a private field and the `pub(crate)` constructor
+  `FramePolicy::same_origin()`, called once, by `preview_page`.
+  `inject_security_headers` removes it from the response's extensions and
+  passes it to `apply`, which then sends `SAMEORIGIN` and the second policy
+  `SecurityHeaders::from_lookup` builds once by replacing
+  `frame-ancestors 'none'` with `'self'` in the assembled policy, report URI
+  and report only mode kept. A response that is not a success is never framed,
+  so an error page that replaces a failed preview keeps `DENY`. Every other
+  response's headers are unchanged; a unit test checks that the preview page
+  is the one caller of `FramePolicy::same_origin()`.
+- **Not built here (BG27lb):** `?path=`, link rewriting in the preview, and
+  the frame on the customise screen. A site whose `site_front_page` names a
+  path previews the stock front page (its promoted items) until then. The
+  preview renders in the site's default language, since `/_theme/` is
+  outside language negotiation.
+- **Tests** (`tests/theme_gallery_test.rs`, whose app now loads
+  `bg101_themes` too): a preview checked like a save and kept only in the
+  session, with its sheet never on the public URL nor in the memory cache;
+  both preview routes refused to anonymous and to another site's owner; the
+  preview page as the front page in the unsaved theme, its regions the
+  previewed theme's, with `SAMEORIGIN` and `frame-ancestors 'self'`; every
+  route the source registers, requested with an owner session that holds a
+  preview, sending `DENY` and `frame-ancestors 'none'`
+  (`route_walk::registered_routes`, the walk `permission_route_walk_test`
+  already used, now in `tests/common/route_walk.rs`); Save, Discard and logout ending the
+  preview; and the preview post in the cross site and CSRF tests. The
+  `security_headers.rs` unit tests cover the override, a route set
+  `X-Frame-Options: SAMEORIGIN` overwritten with `DENY`, and report only mode
+  keeping the report URI. Further tests: `?path=` refused, the preview
+  configured as the front page leaving `/` unframed, and a session whose
+  index entry is gone ended on its next preview request; logout is checked
+  with the signed out session's own cookie. `theme_sheet_test` no longer expects
+  `/_theme/preview.css` to be 404.
 
 ## Locanda: a base theme for local venues
 
