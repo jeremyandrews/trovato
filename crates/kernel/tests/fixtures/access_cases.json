@@ -16,7 +16,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": false
+        "published": false,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -52,7 +53,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": false
+        "published": false,
+        "kind": 0
       },
       "stage": {
         "kind": "missing"
@@ -93,7 +95,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "missing"
@@ -137,7 +140,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -184,7 +188,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -225,7 +230,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -269,7 +275,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -314,7 +321,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -357,7 +365,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -401,7 +410,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": false
+        "published": false,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -445,7 +455,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": false
+        "published": false,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -489,7 +500,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": false
+        "published": false,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -533,7 +545,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -579,7 +592,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -625,7 +639,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000007",
-        "published": false
+        "published": false,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -669,7 +684,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-0000-0000-000000000000",
-        "published": false
+        "published": false,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -712,7 +728,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000007",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -755,7 +772,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "article",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": false
+        "published": false,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -800,7 +818,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -896,7 +915,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -990,7 +1010,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": false
+        "published": false,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -1087,7 +1108,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -1182,7 +1204,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": false
+        "published": false,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -1276,7 +1299,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "club",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -1375,7 +1399,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "club",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -1475,7 +1500,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "club",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -1572,7 +1598,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -1643,7 +1670,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -1714,7 +1742,8 @@
         "id": "00000000-0000-7000-8000-000000000001",
         "item_type": "page",
         "author_id": "00000000-0000-7000-8000-000000000009",
-        "published": true
+        "published": true,
+        "kind": 0
       },
       "stage": {
         "kind": "found",
@@ -1766,6 +1795,227 @@
     "expected": {
       "allowed": false,
       "step": "group_deny"
+    }
+  },
+  {
+    "name": "form_item_closed_to_view_any_content",
+    "why": "A form submission (kind 3) is decided by the Kind step alone: no role grant for content reaches it, not view any content.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "view any content"
+        ],
+        "site_roles": [
+          "editor"
+        ]
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "contact_submission",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 3
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "kind_deny"
+    }
+  },
+  {
+    "name": "comment_item_closed_to_anonymous_access_content",
+    "why": "A published comment (kind 1) never takes the published fast path: access content opens content, and the Kind step decides first.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "comment",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 1
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "kind_deny"
+    }
+  },
+  {
+    "name": "tag_item_closed_to_edit_any_content",
+    "why": "A category tag (kind 2) is not content: edit any content does not reach it, and a plugin is never asked about it.",
+    "facts": {
+      "operation": "edit",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "edit any content",
+          "update any content",
+          "bypass group access"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "tags",
+        "author_id": "00000000-0000-7000-8000-000000000007",
+        "published": true,
+        "kind": 2
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "unreadable"
+      },
+      "plugins": [
+        "grant_unpublished"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "kind_deny"
+    }
+  },
+  {
+    "name": "admin_sees_form_item",
+    "why": "The administrator bypasses every rule, the Kind step included.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": true,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "contact_submission",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 3
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "bypass"
+    }
+  },
+  {
+    "name": "background_principal_denied_form_item",
+    "why": "The background principal bypasses nothing: its role's view any content does not reach a form submission, which the Kind step denies.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-00000000000a",
+        "authenticated": true,
+        "admin": false,
+        "background": true,
+        "permissions": [
+          "access content",
+          "view any content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "contact_submission",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 3
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "kind_deny"
     }
   }
 ]
