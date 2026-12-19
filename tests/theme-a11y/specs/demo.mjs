@@ -58,10 +58,15 @@ const optionValues = (key) =>
     .map((f) => f.slice(1, -1)) ?? [];
 // The fonts the theme offers, and the first that is a web font.
 export const fonts = optionValues('fonts');
-// Every structural value the theme offers, each as the setting choosing it.
-export const structural = ['post_list', 'header_style', 'sidebar', 'featured_images'].flatMap((key) =>
-  optionValues(key).map((value) => ({ [key]: value })),
-);
+// Every structural value the theme offers but does not default to, each as
+// the setting choosing it: the default is what every other check sees, and
+// would serve the page the previous settings did.
+export const structural = ['post_list', 'header_style', 'sidebar', 'featured_images'].flatMap((key) => {
+  const chosen = inherited((text) => value(table(text, 'defaults'), key));
+  return optionValues(key)
+    .filter((option) => option !== chosen)
+    .map((option) => ({ [key]: option }));
+});
 export const firstWebFont = fonts.find((f) => !f.startsWith('system-'));
 // The theme's default faces (the kernel's are the system sans), and whether
 // they are web fonts.
