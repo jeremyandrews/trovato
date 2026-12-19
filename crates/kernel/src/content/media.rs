@@ -1,0 +1,754 @@
+//! Media are items (BG15 part 2a).
+//!
+//! A media object is an item of a type of kind `media`
+//! ([`crate::content::kind::MEDIA_KIND`], code 5, a row of `item_kind`). Its
+//! title is the media name. A media type is an item type of that kind whose
+//! `settings.media` names its **source** and its **source field**:
+//!
+//! ```json
+//! { "media": { "source": "image", "source_field": "file" } }
+//! ```
+//!
+//! The sources are a registry, [`SOURCES`]: `image`, `file`, `video_file`,
+//! `audio_file` and `oembed`, each a plain definition (an id, a label, the
+//! kind of its source field, the MIME types it accepts and the metadata
+//! fields it writes). A type is checked against it whenever it is saved
+//! ([`check_type_settings`]): it names a known source and a field of the
+//! source's kind. The `trovato_media` plugin ships the five default types.
+//!
+//! The metadata fields are system fields of a type (`settings.system` on the
+//! field, [`is_system_field`]): never on a form, written by the source on
+//! create and whenever the source field changes ([`fill_metadata`]). An image
+//! records its width and height (read with the `image` crate the image styles
+//! use), every file source the MIME type and size `file_managed` holds. A file
+//! the reader cannot parse leaves its dimensions empty; the save goes on.
+//!
+//! The binary stays in `FileStorage`. A file names the media item that owns
+//! it, `file_managed.media_id`: [`adopt_files`] gives every file a write
+//! attaches through a `File` value, and that no media item owns yet, a new
+//! unpublished media item of its own, authored by the file's uploader and
+//! titled from its name, in the write's transaction. A media item's own source
+//! field files are owned by the item itself. Media items are Live only (until
+//! the stage work of BG15z): the media item [`adopt_files`] makes is on Live
+//! whatever stage the write is in, and `ItemService` refuses a media item's
+//! save in a stage.
+//!
+//! The usage of a media item is the item reference index: a `File` value maps
+//! through `media_id` to its media item ([`crate::content::references`]).
+
+use std::collections::BTreeSet;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sqlx::{PgConnection, PgPool};
+use tokio_stream::StreamExt;
+use tracing::{debug, warn};
+use trovato_sdk::types::{FieldDefinition, FieldType};
+use uuid::Uuid;
+
+use crate::content::field_values::{FieldValueError, InvalidFieldValues};
+use crate::content::file_refs::file_field_ids;
+use crate::content::item_write::ItemRow;
+use crate::content::kind::MEDIA_KIND;
+use crate::file::{FileStatus, FileStorage};
+use crate::models::stage::LIVE_STAGE_ID;
+
+/// The kind of field a source reads its media from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceField {
+    /// A `File` field: the media is a `file_managed` row.
+    File,
+    /// A `Link` field holding an absolute `http` or `https` address: the
+    /// media lives elsewhere.
+    ExternalLink,
+}
+
+/// One media source: how a media type's items get their media and what the
+/// source writes about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaSource {
+    /// The id a type's `settings.media.source` names.
+    pub id: &'static str,
+    /// The label shown to people.
+    pub label: &'static str,
+    /// The kind of the type's source field.
+    pub field: SourceField,
+    /// The MIME types a file source accepts: an exact type, a `type/*`
+    /// family, or `*` for any. Empty for a source that is not a file.
+    pub accepts: &'static [&'static str],
+    /// The metadata fields the source writes, by machine name.
+    pub metadata: &'static [&'static str],
+    /// The default type of the source, which [`adopt_files`] prefers over
+    /// other types on the same source.
+    pub default_type: &'static str,
+}
+
+/// The metadata field holding an image's width in pixels.
+pub const WIDTH: &str = "width";
+/// The metadata field holding an image's height in pixels.
+pub const HEIGHT: &str = "height";
+/// The metadata field holding a file's MIME type.
+pub const MIME: &str = "mime";
+/// The metadata field holding a file's size in bytes.
+pub const FILESIZE: &str = "filesize";
+/// The metadata field holding a remote media's provider (its host).
+pub const PROVIDER: &str = "provider";
+
+/// The field setting that marks a system field: written by the kernel, never
+/// shown on a form.
+pub const SYSTEM_FIELD_SETTING: &str = "system";
+
+/// The kernel's media sources. Plugin sources are a later part (BG15d).
+pub const SOURCES: &[MediaSource] = &[
+    MediaSource {
+        id: "image",
+        label: "Image",
+        field: SourceField::File,
+        accepts: &["image/*"],
+        metadata: &[WIDTH, HEIGHT, MIME, FILESIZE],
+        default_type: "image",
+    },
+    MediaSource {
+        id: "file",
+        label: "File",
+        field: SourceField::File,
+        accepts: &["*"],
+        metadata: &[MIME, FILESIZE],
+        default_type: "document",
+    },
+    MediaSource {
+        id: "video_file",
+        label: "Video file",
+        field: SourceField::File,
+        accepts: &["video/*"],
+        metadata: &[MIME, FILESIZE],
+        default_type: "video",
+    },
+    MediaSource {
+        id: "audio_file",
+        label: "Audio file",
+        field: SourceField::File,
+        accepts: &["audio/*"],
+        metadata: &[MIME, FILESIZE],
+        default_type: "audio",
+    },
+    MediaSource {
+        id: "oembed",
+        label: "Remote video (oEmbed)",
+        field: SourceField::ExternalLink,
+        accepts: &[],
+        metadata: &[PROVIDER],
+        default_type: "remote_video",
+    },
+];
+
+/// The refusal of a media item's save in a stage: media items are Live only
+/// until the stage work for them (BG15z).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaLiveOnly;
+
+impl std::fmt::Display for MediaLiveOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "media items are Live only: a media item cannot be saved in a stage or moved to one",
+        )
+    }
+}
+
+impl std::error::Error for MediaLiveOnly {}
+
+/// The type [`adopt_files`] falls back to when no media type's source accepts
+/// a file's MIME type.
+pub const FALLBACK_TYPE: &str = "document";
+
+/// The source with id `id`.
+pub fn source(id: &str) -> Option<&'static MediaSource> {
+    SOURCES.iter().find(|s| s.id == id)
+}
+
+impl MediaSource {
+    /// How closely the source accepts `mime`: `Some(2)` for an exact type,
+    /// `Some(1)` for its family (`image/*`), `Some(0)` for any (`*`), `None`
+    /// when it does not.
+    pub fn accepts(&self, mime: &str) -> Option<u8> {
+        let mime = mime.trim().to_ascii_lowercase();
+        let family = mime.split('/').next().unwrap_or_default();
+        self.accepts
+            .iter()
+            .filter_map(|pattern| {
+                if *pattern == "*" {
+                    Some(0)
+                } else if let Some(prefix) = pattern.strip_suffix("/*") {
+                    (prefix == family).then_some(1)
+                } else {
+                    (*pattern == mime).then_some(2)
+                }
+            })
+            .max()
+    }
+
+    /// Whether a field of type `field_type` can be this source's field.
+    fn takes(&self, field_type: &FieldType) -> bool {
+        match self.field {
+            SourceField::File => matches!(field_type, FieldType::File),
+            SourceField::ExternalLink => matches!(field_type, FieldType::Link),
+        }
+    }
+}
+
+/// What a media type's `settings.media` holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaTypeSettings {
+    /// The source's id ([`SOURCES`]).
+    pub source: String,
+    /// The machine name of the type's source field.
+    pub source_field: String,
+}
+
+impl MediaTypeSettings {
+    /// The `media` settings of a type's `settings`, when they parse.
+    pub fn of(settings: &Value) -> Option<Self> {
+        serde_json::from_value(settings.get("media")?.clone()).ok()
+    }
+
+    /// The source these settings name, when it is known.
+    pub fn source(&self) -> Option<&'static MediaSource> {
+        source(&self.source)
+    }
+}
+
+/// Check a media type's `settings`: `settings.media` names a known source and
+/// a field of `settings.fields` of the source's kind. What every save of a
+/// type of kind media runs.
+///
+/// # Errors
+///
+/// What is wrong, naming the type.
+pub fn check_type_settings(type_name: &str, settings: &Value) -> Result<MediaTypeSettings> {
+    let Some(media) = settings.get("media") else {
+        anyhow::bail!(
+            "media type '{type_name}': settings.media must name a source and its source field"
+        );
+    };
+    let parsed: MediaTypeSettings = serde_json::from_value(media.clone()).with_context(|| {
+        format!("media type '{type_name}': settings.media must be {{\"source\", \"source_field\"}}")
+    })?;
+    let Some(source) = parsed.source() else {
+        let known: Vec<&str> = SOURCES.iter().map(|s| s.id).collect();
+        anyhow::bail!(
+            "media type '{type_name}': '{}' is not a media source (known: {})",
+            parsed.source,
+            known.join(", ")
+        );
+    };
+    let fields: Vec<FieldDefinition> = settings
+        .get("fields")
+        .and_then(Value::as_array)
+        .map(|defs| {
+            defs.iter()
+                .filter_map(|d| serde_json::from_value(d.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(field) = fields.iter().find(|f| f.field_name == parsed.source_field) else {
+        anyhow::bail!(
+            "media type '{type_name}': its source field '{}' is not one of its fields",
+            parsed.source_field
+        );
+    };
+    if !source.takes(&field.field_type) {
+        let wanted = match source.field {
+            SourceField::File => "a File field",
+            SourceField::ExternalLink => "a Link field",
+        };
+        anyhow::bail!(
+            "media type '{type_name}': the {} source needs {wanted} as its source field, \
+             and '{}' is not one",
+            source.id,
+            parsed.source_field
+        );
+    }
+    Ok(parsed)
+}
+
+/// Whether `field` is a system field: written by the kernel (a media
+/// source's metadata), never shown on a form.
+pub fn is_system_field(field: &FieldDefinition) -> bool {
+    field.settings.get(SYSTEM_FIELD_SETTING) == Some(&Value::Bool(true))
+}
+
+/// How much of a file [`image_dimensions`] reads: enough for the header of
+/// every format the image crate reads, JPEG's after a large EXIF block too.
+const DIMENSIONS_READ_LIMIT: usize = 1024 * 1024;
+
+/// The width and height of the image stored at `uri`, from at most its
+/// first [`DIMENSIONS_READ_LIMIT`] bytes; `None` when it cannot be read or
+/// parsed.
+async fn image_dimensions(storage: &dyn FileStorage, uri: &str) -> Option<(u32, u32)> {
+    let mut stream = match storage.read_stream(uri, None).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            debug!(%uri, %error, "media: the image could not be read for its dimensions");
+            return None;
+        }
+    };
+    let mut head: Vec<u8> = Vec::new();
+    while head.len() < DIMENSIONS_READ_LIMIT {
+        match stream.stream.next().await {
+            Some(Ok(chunk)) => head.extend_from_slice(&chunk),
+            Some(Err(error)) => {
+                debug!(%uri, %error, "media: the image could not be read for its dimensions");
+                return None;
+            }
+            None => break,
+        }
+    }
+    let reader = image::ImageReader::new(std::io::Cursor::new(head))
+        .with_guessed_format()
+        .ok()?;
+    match reader.into_dimensions() {
+        Ok(dimensions) => Some(dimensions),
+        Err(error) => {
+            debug!(%uri, %error, "media: the image's dimensions could not be parsed");
+            None
+        }
+    }
+}
+
+/// One file, as [`file_metadata`] and [`adopt_files`] read it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct ManagedFile {
+    id: Uuid,
+    owner_id: Uuid,
+    filename: String,
+    filemime: String,
+    filesize: i64,
+    uri: String,
+}
+
+/// The metadata `source` writes for `file`.
+async fn file_metadata(
+    storage: Option<&dyn FileStorage>,
+    source: &MediaSource,
+    file: &ManagedFile,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    if source.metadata.contains(&MIME) {
+        out.insert(MIME.to_string(), Value::from(file.filemime.clone()));
+    }
+    if source.metadata.contains(&FILESIZE) {
+        out.insert(FILESIZE.to_string(), Value::from(file.filesize));
+    }
+    if source.metadata.contains(&WIDTH)
+        && let Some(storage) = storage
+        && let Some((width, height)) = image_dimensions(storage, &file.uri).await
+    {
+        out.insert(WIDTH.to_string(), Value::from(width));
+        out.insert(HEIGHT.to_string(), Value::from(height));
+    }
+    out
+}
+
+/// The host of an absolute `http` or `https` address, or `None` for any
+/// other value (a local path included).
+fn external_host(uri: &str) -> Option<String> {
+    let parsed = url::Url::parse(uri).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    parsed.host_str().map(str::to_string)
+}
+
+/// Write the metadata of a media item's source into `fields`, before the
+/// item is stored, for an item of a media type with `settings`.
+///
+/// On an update whose source field is unchanged (`previous` holds the same
+/// value) the stored metadata is kept, whatever the write sent. Otherwise
+/// each metadata field is written from the source: a file's MIME type and
+/// size from `file_managed` (the file of the item's site only), an image's
+/// dimensions from its stored bytes, a remote media's provider from its
+/// address. What cannot be read is left empty.
+///
+/// # Errors
+///
+/// [`InvalidFieldValues`] when an `oembed` source field is not an absolute
+/// `http` or `https` address; or a statement's failure.
+pub async fn fill_metadata(
+    pool: &PgPool,
+    storage: Option<&dyn FileStorage>,
+    settings: &MediaTypeSettings,
+    fields: &mut Value,
+    previous: Option<&Value>,
+) -> Result<()> {
+    let Some(source) = settings.source() else {
+        return Ok(());
+    };
+    let Some(map) = fields.as_object_mut() else {
+        return Ok(());
+    };
+    let value = map.get(&settings.source_field).cloned();
+    if let Some(previous) = previous
+        && previous.get(&settings.source_field) == value.as_ref()
+    {
+        for name in source.metadata {
+            match previous.get(*name) {
+                Some(stored) => map.insert((*name).to_string(), stored.clone()),
+                None => map.remove(*name),
+            };
+        }
+        return Ok(());
+    }
+    for name in source.metadata {
+        map.remove(*name);
+    }
+    match source.field {
+        SourceField::File => {
+            let Some(id) = file_field_ids(value.as_ref()).into_iter().next() else {
+                return Ok(());
+            };
+            let row: Option<ManagedFileWithTenant> = sqlx::query_as(
+                "SELECT id, owner_id, filename, filemime, filesize, uri, tenant_id \
+                 FROM file_managed WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .context("failed to read the media item's file")?;
+            let Some(row) = row else {
+                return Ok(());
+            };
+            if !crate::tenant_scope::admits(row.tenant_id) {
+                return Ok(());
+            }
+            map.extend(file_metadata(storage, source, &row.file).await);
+        }
+        SourceField::ExternalLink => {
+            let Some(value) = value.filter(|v| !v.is_null()) else {
+                return Ok(());
+            };
+            let uri = value.get("uri").and_then(Value::as_str).unwrap_or_default();
+            let Some(host) = external_host(uri) else {
+                return Err(InvalidFieldValues(vec![FieldValueError::coded(
+                    &settings.source_field,
+                    "shape",
+                    "must be an absolute http or https address: a remote media lives on \
+                     another site.",
+                )])
+                .into());
+            };
+            if source.metadata.contains(&PROVIDER) {
+                map.insert(PROVIDER.to_string(), Value::from(host));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`ManagedFile`] with the site that holds it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct ManagedFileWithTenant {
+    #[sqlx(flatten)]
+    file: ManagedFile,
+    tenant_id: Uuid,
+}
+
+/// What a writer hands an item model write so it runs [`adopt_files`] in its
+/// transaction: the write's `File` values and the store their bytes are in.
+#[derive(Clone, Copy)]
+pub struct Adoption<'a> {
+    /// The file ids the write's `File` fields hold.
+    pub file_ids: &'a [Uuid],
+    /// The file store, for an image's dimensions; `None` leaves them empty.
+    pub storage: Option<&'a dyn FileStorage>,
+}
+
+impl Adoption<'_> {
+    /// [`adopt_files`] for `item` with this write's files.
+    ///
+    /// # Errors
+    ///
+    /// A statement's failure.
+    pub async fn run(self, conn: &mut PgConnection, item: ItemRow<'_>) -> Result<Vec<Uuid>> {
+        adopt_files(conn, item, self.file_ids, self.storage).await
+    }
+}
+
+/// A media type as [`adopt_files`] chooses among them.
+struct MediaType {
+    name: String,
+    settings: MediaTypeSettings,
+    source: &'static MediaSource,
+}
+
+/// The media type a file of `mime` is adopted into: the type whose source
+/// accepts the MIME type most closely (an exact type, then its family, then
+/// any), the source's default type first among equals, then by name; else
+/// [`FALLBACK_TYPE`] when it is a media type.
+fn type_for<'a>(types: &'a [MediaType], mime: &str) -> Option<&'a MediaType> {
+    types
+        .iter()
+        .filter(|t| t.source.field == SourceField::File)
+        .filter_map(|t| t.source.accepts(mime).map(|rank| (rank, t)))
+        .max_by(|(ra, a), (rb, b)| {
+            ra.cmp(rb)
+                .then_with(|| {
+                    (a.name == a.source.default_type).cmp(&(b.name == b.source.default_type))
+                })
+                .then_with(|| b.name.cmp(&a.name))
+        })
+        .map(|(_, t)| t)
+        .or_else(|| types.iter().find(|t| t.name == FALLBACK_TYPE))
+}
+
+/// Give every file of `file_ids` that `item` attaches through a `File` value,
+/// and that no media item owns, a media item that owns it, inside the write's
+/// transaction on `conn`, after the item's row is written and before its
+/// side effects ([`crate::content::item_write::apply_row_effects`]), so the
+/// reference index maps the `File` value to its media item.
+///
+/// `file_ids` are the `File` values of the write (what
+/// [`crate::content::file_refs::extract_file_references`] found). A file
+/// another site holds, or that a media item owns already, is left as it is:
+/// a file is owned once. On a media item, the files of its own source field
+/// become its own. Any other file gets a new media item: of the media type
+/// whose source accepts its MIME type ([`type_for`]), unpublished, on Live,
+/// authored by the file's uploader, titled from the file name, in the
+/// item's site and language, with its source field and metadata written,
+/// and a `file_reference` row of its own. A file no media type accepts (no
+/// media type is installed) stays unowned.
+///
+/// No statement runs when `file_ids` is empty; otherwise one locks the
+/// unowned files, and when there are any, one reads the media types and one
+/// writes each new media item with its revision and the file's owner.
+///
+/// Returns the media items made.
+///
+/// # Errors
+///
+/// A statement's failure; the caller's transaction rolls back.
+pub async fn adopt_files(
+    conn: &mut PgConnection,
+    item: ItemRow<'_>,
+    file_ids: &[Uuid],
+    storage: Option<&dyn FileStorage>,
+) -> Result<Vec<Uuid>> {
+    if file_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Locked, so a concurrent write of the same file waits here and then
+    // finds it owned.
+    let unowned: Vec<ManagedFile> = sqlx::query_as(
+        "SELECT f.id, f.owner_id, f.filename, f.filemime, f.filesize, f.uri \
+         FROM file_managed f JOIN item i ON i.id = $1 AND f.tenant_id = i.tenant_id \
+         WHERE f.id = ANY($2) AND f.media_id IS NULL ORDER BY f.id FOR UPDATE OF f",
+    )
+    .bind(item.id)
+    .bind(file_ids)
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to read the files the item attaches")?;
+    if unowned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(String, Value)> =
+        sqlx::query_as("SELECT type, settings FROM item_type WHERE kind = $1 ORDER BY type")
+            .bind(MEDIA_KIND)
+            .fetch_all(&mut *conn)
+            .await
+            .context("failed to read the media types")?;
+    let types: Vec<MediaType> = rows
+        .into_iter()
+        .filter_map(|(name, settings)| {
+            let settings = check_type_settings(&name, &settings).ok()?;
+            let source = settings.source()?;
+            Some(MediaType {
+                name,
+                settings,
+                source,
+            })
+        })
+        .collect();
+
+    // A media item's own source field files are its own.
+    let own: BTreeSet<Uuid> = types
+        .iter()
+        .find(|t| t.name == item.item_type)
+        .map(|t| {
+            file_field_ids(item.fields.get(&t.settings.source_field))
+                .into_iter()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mine: Vec<Uuid> = unowned
+        .iter()
+        .filter(|f| own.contains(&f.id))
+        .map(|f| f.id)
+        .collect();
+    if !mine.is_empty() {
+        sqlx::query(
+            "UPDATE file_managed SET media_id = $1 WHERE id = ANY($2) AND media_id IS NULL",
+        )
+        .bind(item.id)
+        .bind(&mine)
+        .execute(&mut *conn)
+        .await
+        .context("failed to give the media item its files")?;
+    }
+
+    let mut made = Vec::new();
+    for file in unowned.iter().filter(|f| !own.contains(&f.id)) {
+        let Some(media_type) = type_for(&types, &file.filemime) else {
+            debug!(file = %file.id, mime = %file.filemime, "media: no media type accepts the file");
+            continue;
+        };
+        let mut fields = Map::new();
+        fields.insert(
+            media_type.settings.source_field.clone(),
+            Value::from(file.id.to_string()),
+        );
+        fields.extend(file_metadata(storage, media_type.source, file).await);
+        let id = Uuid::now_v7();
+        let revision = Uuid::now_v7();
+        let now = chrono::Utc::now().timestamp();
+        let title: String = file.filename.chars().take(255).collect();
+        // One statement: the media item on Live with its revision, its own
+        // file reference, and the file's owner, all in the item's site.
+        let written = sqlx::query(
+            "WITH src AS (SELECT language, tenant_id FROM item WHERE id = $1), \
+             made AS ( \
+                 INSERT INTO item (id, current_revision_id, type, title, author_id, status, \
+                                   created, changed, promote, sticky, fields, stage_id, language, \
+                                   item_group_id, tenant_id, retention_days) \
+                 SELECT $2, $3, $4, $5, $6, 0, $7, $7, 0, 0, $8, $9, src.language, $2, \
+                        src.tenant_id, (SELECT data_retention_days FROM users WHERE id = $6) \
+                 FROM src RETURNING id, tenant_id, retention_days), \
+             rev AS ( \
+                 INSERT INTO item_revision (id, item_id, author_id, title, status, fields, \
+                                            created, log, tenant_id, retention_days) \
+                 SELECT $3, made.id, $6, $5, 0, $8, $7, 'Made for an attached file', \
+                        made.tenant_id, made.retention_days \
+                 FROM made RETURNING item_id), \
+             referenced AS ( \
+                 INSERT INTO file_reference (file_id, item_id, tenant_id) \
+                 SELECT $10, made.id, made.tenant_id FROM made \
+                 ON CONFLICT DO NOTHING RETURNING item_id) \
+             UPDATE file_managed SET media_id = $2, status = $11, changed = $7 \
+             WHERE id = $10 AND media_id IS NULL AND EXISTS (SELECT 1 FROM rev)",
+        )
+        .bind(item.id)
+        .bind(id)
+        .bind(revision)
+        .bind(&media_type.name)
+        .bind(&title)
+        .bind(file.owner_id)
+        .bind(now)
+        .bind(Value::Object(fields))
+        .bind(LIVE_STAGE_ID)
+        .bind(file.id)
+        .bind(FileStatus::Permanent as i16)
+        .execute(&mut *conn)
+        .await
+        .context("failed to make the media item of an attached file")?;
+        if written.rows_affected() != 1 {
+            warn!(file = %file.id, item = %item.id, "media: the attached file was not adopted");
+            anyhow::bail!("failed to give file {} a media item", file.id);
+        }
+        made.push(id);
+    }
+    if !made.is_empty() {
+        debug!(item = %item.id, count = made.len(), "media: made media items for attached files");
+    }
+    Ok(made)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fields(source_field: Value) -> Value {
+        json!({ "fields": [source_field], "media": { "source": "image", "source_field": "file" } })
+    }
+
+    #[test]
+    fn a_type_names_a_known_source_and_a_field_of_its_kind() {
+        let file = json!({ "field_name": "file", "field_type": "File", "label": "File" });
+        assert!(check_type_settings("t", &fields(file.clone())).is_ok());
+
+        let mut unknown = fields(file.clone());
+        unknown["media"]["source"] = json!("nope");
+        assert!(check_type_settings("t", &unknown).is_err());
+
+        let mut missing = fields(file);
+        missing["media"]["source_field"] = json!("other");
+        assert!(check_type_settings("t", &missing).is_err());
+
+        let text = json!({ "field_name": "file", "field_type": { "Text": { "max_length": null } },
+                           "label": "File" });
+        assert!(check_type_settings("t", &fields(text)).is_err());
+        assert!(check_type_settings("t", &json!({ "fields": [] })).is_err());
+
+        let link = json!({ "field_name": "url", "field_type": "Link", "label": "URL" });
+        let remote =
+            json!({ "fields": [link], "media": { "source": "oembed", "source_field": "url" } });
+        assert!(check_type_settings("t", &remote).is_ok());
+    }
+
+    #[test]
+    fn sources_accept_by_mime_family_and_the_file_source_takes_any() {
+        let image = source("image").unwrap();
+        assert_eq!(image.accepts("image/png"), Some(1));
+        assert_eq!(image.accepts("IMAGE/JPEG"), Some(1));
+        assert_eq!(image.accepts("application/pdf"), None);
+        assert_eq!(source("file").unwrap().accepts("application/pdf"), Some(0));
+        assert_eq!(source("oembed").unwrap().accepts("video/mp4"), None);
+    }
+
+    fn media_type(name: &str, source_id: &str) -> MediaType {
+        MediaType {
+            name: name.to_string(),
+            settings: MediaTypeSettings {
+                source: source_id.to_string(),
+                source_field: "file".to_string(),
+            },
+            source: source(source_id).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_file_goes_to_the_closest_source_and_its_default_type() {
+        let types = vec![
+            media_type("a_photo", "image"),
+            media_type("document", "file"),
+            media_type("image", "image"),
+            media_type("video", "video_file"),
+        ];
+        assert_eq!(type_for(&types, "image/png").unwrap().name, "image");
+        assert_eq!(type_for(&types, "video/mp4").unwrap().name, "video");
+        assert_eq!(
+            type_for(&types, "application/pdf").unwrap().name,
+            "document"
+        );
+        assert_eq!(type_for(&types, "audio/mpeg").unwrap().name, "document");
+        assert!(type_for(&[], "image/png").is_none());
+    }
+
+    #[test]
+    fn only_an_external_address_has_a_provider() {
+        assert_eq!(
+            external_host("https://video.example.com/watch?v=1").as_deref(),
+            Some("video.example.com")
+        );
+        assert_eq!(external_host("/item/123"), None);
+        assert_eq!(external_host("ftp://example.com/x"), None);
+    }
+
+    #[test]
+    fn a_system_field_is_marked_in_its_settings() {
+        let mut field = FieldDefinition::new("width", FieldType::Integer);
+        assert!(!is_system_field(&field));
+        field.settings = json!({ "system": true });
+        assert!(is_system_field(&field));
+    }
+}
