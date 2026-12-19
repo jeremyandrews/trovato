@@ -183,7 +183,6 @@ pub fn kernel_router(state: &AppState) -> Router<AppState> {
         .merge(admin::router())
         .merge(password_reset::router())
         .merge(mail_webhook::router())
-        .merge(inbound::router())
         .merge(webauthn::router())
         .merge(sessions::router())
         .merge(recovery::router())

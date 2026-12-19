@@ -796,11 +796,11 @@ fn with_a_network_host_the_intake_answers_there_and_nowhere_else() {
     run_test(async {
         let app = host_app();
         let (id, _) = routed_endpoint(&app.db, "none", json!({}), vec![]).await;
-        let blog = tenant(&app.db).await;
-        let blog_host = format!("blog-{}.b484a-inbound.invalid", suffix());
+        let site = tenant(&app.db).await;
+        let site_host = format!("site-{}.b484a-inbound.invalid", suffix());
         sqlx::query("INSERT INTO tenant_domain (tenant_id, hostname) VALUES ($1, $2)")
-            .bind(blog)
-            .bind(&blog_host)
+            .bind(site)
+            .bind(&site_host)
             .execute(&app.db)
             .await
             .unwrap();
@@ -813,7 +813,7 @@ fn with_a_network_host_the_intake_answers_there_and_nowhere_else() {
         let db = app.db.clone();
         defer_cleanup(move || async move {
             sqlx::query("DELETE FROM tenant_domain WHERE tenant_id = $1")
-                .bind(blog)
+                .bind(site)
                 .execute(&db)
                 .await
                 .unwrap();
@@ -824,19 +824,19 @@ fn with_a_network_host_the_intake_answers_there_and_nowhere_else() {
                 .unwrap();
         });
         assert!(
-            app.state.tenant_domains().contains(&blog_host),
-            "the blog host is a real site"
+            app.state.tenant_domains().contains(&site_host),
+            "the site host names a real site"
         );
         assert_eq!(
             post(app, &id, b"{}", &[("host", NETWORK_HOST)]).await,
             StatusCode::OK
         );
         assert_eq!(
-            post(app, &id, b"[]", &[("host", &blog_host)]).await,
+            post(app, &id, b"[]", &[("host", &site_host)]).await,
             StatusCode::NOT_FOUND
         );
         for (path, host) in [
-            (format!("/it/_in/{id}"), blog_host.as_str()),
+            (format!("/it/_in/{id}"), site_host.as_str()),
             (format!("/it/_in/{id}"), NETWORK_HOST),
             (format!("/_in/{id}"), ALIAS_HOST),
         ] {

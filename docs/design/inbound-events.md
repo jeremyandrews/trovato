@@ -42,7 +42,7 @@ CLI and plugin host calls are B484b's.
 | - | - |
 | 200 | stored, duplicate, or unrouted |
 | 400 | unsigned, bad signature, no usable event id, or a body a routing rule needs as JSON that is not JSON |
-| 404 | unknown or disabled endpoint (same body), or a blog host in `host` mode with `NETWORK_HOST` set |
+| 404 | unknown or disabled endpoint (same body), or any host but the network host in `host` mode with `NETWORK_HOST` set |
 | 413 | body over 1 MB |
 | 429 | rate limited (bucket `inbound`, 600 a minute per client address), or a `none` endpoint's queued cap |
 | 503 | the database failed, a key variable is unset, or maintenance mode, so the provider retries |
@@ -113,7 +113,7 @@ that the event's Connect account belongs to that tenant.
 | A connected account claims another tenant | Routing is a claim; the plugin checks it again. An unknown or disabled tenant falls to the next rule. |
 | Key read from the environment | `key_env` must start `TROVATO_INBOUND_`, so no endpoint can read `DATABASE_URL`. |
 | Credentials stored with an event | `cookie`, `authorization` and `proxy-authorization` are never kept. |
-| A blog host takes events | With `NETWORK_HOST` set in `host` resolution, `/_in/` answers 404 on any other host; otherwise it answers on any host. The path is exempt from host based tenant resolution, since the endpoint names the tenant. |
+| A hosted site's host takes events | With `NETWORK_HOST` set in `host` resolution, `/_in/` answers 404 on any other host; otherwise it answers on any host. The path is exempt from host based tenant resolution, since the endpoint names the tenant. |
 
 ## Layers `/_in/` skips
 
@@ -133,7 +133,7 @@ retention; an admin report; the CLI.
 
 ## What this part built
 
-Migration `20261231003400_inbound_events.sql` (`inbound_endpoint`,
+Migration `20261231003502_inbound_events.sql` (`inbound_endpoint`,
 `inbound_event`, `inbound_route`); `crates/kernel/src/inbound/` (`endpoint`,
 `scheme`, `route`, `intake`); `routes/inbound.rs`; `enqueue_for_tenant` beside
 `insert_job` in `host/queue.rs`, which `push` and `enqueue` do not use; the
