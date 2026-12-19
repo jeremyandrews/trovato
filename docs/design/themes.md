@@ -3733,7 +3733,7 @@ is still the only shipped theme, so Bolina is the second shard of the
 are not, so Bolina styles the twelve standard regions and leaves menus as
 they are. The demo's sailing log had no categories, so it had no trips for
 a trip index; the seed now gives it three, and the job's sweep covered
-token options only, so it now sweeps every structural value too.
+token options only, so it now sweeps every other structural value too.
 
 - **The log cells, for every theme.** `display::log::Log` holds what a log
   entry shows beside its title: the date (`YYYY-MM-DD`), its weekday and the
@@ -3826,9 +3826,10 @@ token options only, so it now sweeps every structural value too.
   sailing log (front page, search, login, register) and the shared thread
   and code pages, in the three palettes, light and dark, at 390 and 1440.
   `sweep.spec.mjs` now also sweeps each structural value the theme declares
-  (`demo.mjs` reads them from the manifest, as it reads the fonts): axe in
-  both modes at 390 and 1440, then reflow and text spacing at 320 by 256.
-  So Foglio's shard sweeps its `titles`, `full` and `plain` too.
+  other than its default, which every other check already sees (`demo.mjs`
+  reads them from the manifest, as it reads the fonts): axe in both modes
+  at 390 and 1440, then reflow and text spacing at 320 by 256. So Foglio's
+  shard sweeps its `full` list too.
 - **Tests.** `display/log.rs` (each cell read and a missing one left out,
   the place falling back to the category; the map link from every valid
   position and from no malformed one), `display/catalogue_tests.rs` (a row
