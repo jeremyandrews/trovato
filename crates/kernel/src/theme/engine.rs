@@ -1707,6 +1707,15 @@ impl ThemeEngine {
         self.loaded(&name).and_then(|info| info.schema.signature)
     }
 
+    /// Whether the default front page lifts its lead item out of the list
+    /// for this request's theme to draw as a photo; never outside a site.
+    pub fn current_lead_photo(&self) -> bool {
+        match current_render_scope() {
+            Some(scope) if !scope.admin => self.map().site(scope.tenant).lead_photo,
+            _ => false,
+        }
+    }
+
     /// The theme `tenant` renders with, and its settings for it.
     pub fn site_theme(&self, tenant: uuid::Uuid) -> super::choice::SiteTheme {
         self.map().site(tenant).clone()

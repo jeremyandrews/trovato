@@ -195,6 +195,9 @@ pub struct Drawn {
     pub html: String,
     /// The behaviour modules the rows need.
     pub scripts: Vec<String>,
+    /// The `also_files` the viewer may be served, from the rows' one file
+    /// lookup.
+    pub files: HashMap<Uuid, serde_json::Value>,
 }
 
 /// How many stories a front page with the `lead` signature draws above its
@@ -207,15 +210,18 @@ pub const LEAD_STORIES: usize = 3;
 /// labels, only for `sections`. With `lead`, the first [`LEAD_STORIES`]
 /// rows are drawn above the list instead of in it, so none appears twice,
 /// and through the summary lens whatever the list's, in the same batch.
+/// `also_files` are resolved in the rows' file lookup and returned in
+/// [`Drawn::files`].
 pub async fn render(
     state: &crate::state::AppState,
     viewer: &crate::tap::UserContext,
     rows: Vec<Row>,
     language: &str,
     stage_ids: &[Uuid],
+    also_files: &[Uuid],
     lead: bool,
 ) -> Drawn {
-    if rows.is_empty() {
+    if rows.is_empty() && also_files.is_empty() {
         return Drawn::default();
     }
     let settings = state.theme().current_settings();
@@ -231,6 +237,7 @@ pub async fn render(
     // Under a heading of its own each post's title is one level further down.
     options.heading_level = if labelled || held > 0 { 2 } else { 1 };
     options.image = Some(shape.image);
+    options.also_files = also_files;
     // The lead stories keep their shape whatever the list's: a summary, with
     // its photo unless list images are off.
     if held > 0 {
@@ -263,7 +270,8 @@ pub async fn render(
         }
         html.push_str("</section>");
     }
-    if listing.rows.len() > held {
+    // Without a lead the wrapper is always drawn, as it always was.
+    if held == 0 || listing.rows.len() > held {
         html.push_str(&format!("<div class=\"{}\">", shape.class()));
         if held > 0 && !labelled {
             html.push_str(&format!(
@@ -289,6 +297,7 @@ pub async fn render(
     Drawn {
         html,
         scripts: listing.scripts(),
+        files: listing.files,
     }
 }
 

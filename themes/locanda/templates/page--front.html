@@ -1,0 +1,66 @@
+{% extends "page.html" %}
+{#- Locanda's front page (docs/design/themes.md, "Locanda"): the lead photo
+    with the site's name on the dark ground below it, or a palette band
+    without one; then the key facts, the hours and the address, the
+    `content_top` tiles (a venue's price list and gallery), the news and
+    `content_bottom`. Every block without a source is left out. -#}
+
+{% block title %}{{ site_name | default(value="Trovato") }}{% endblock %}
+
+{% block hero %}
+<section class="locanda-hero{% if front_hero is not defined %} locanda-hero--band{% endif %}" aria-labelledby="locanda-hero-title">
+    {% if front_hero is defined %}
+    <div class="locanda-hero__frame"><img class="locanda-hero__photo" src="{{ front_hero.url }}" alt="{{ front_hero.alt | default(value='') }}" fetchpriority="high"></div>
+    {% endif %}
+    <div class="locanda-hero__ground">
+        <div class="container">
+            <h1 class="locanda-hero__title" id="locanda-hero-title">{{ site_name | default(value="Trovato") }}</h1>
+            {% if site_slogan %}<p class="locanda-hero__slogan">{{ site_slogan }}</p>{% endif %}
+        </div>
+    </div>
+</section>
+{{ super() }}
+{% endblock %}
+
+{% block content %}
+<div class="page-layout">
+    <div class="page-layout__main locanda-front">
+        {# The front page has no trail, but a site may still place tiles in
+           the breadcrumb region, as on every other page. #}
+        {% if regions is defined and regions.breadcrumb is defined %}
+        {% set region_name = "breadcrumb" %}{% set region_class = "breadcrumb" %}
+        {% include "elements/region.html" %}
+        {% endif %}
+        {% if venue is defined and venue.facts %}<p class="locanda-facts">{{ venue.facts }}</p>{% endif %}
+        {% if venue is defined and (venue.address or venue.hours) %}
+        <div class="locanda-venue">
+            {% include "locanda/hours.html" %}
+            {% include "locanda/address.html" %}
+        </div>
+        {% endif %}
+        {% set region_name = "content_top" %}{% set region_class = "" %}
+        {% include "elements/region.html" %}
+        {% if content %}
+        <section class="locanda-news" aria-labelledby="locanda-news-title">
+            <h2 class="locanda-news__title" id="locanda-news-title">{{ t(s="News") }}</h2>
+            {{ content | safe }} {# SAFE: kernel render pipeline output, HTML sanitized via SAFE_TAGS and Tera autoescape #}
+        </section>
+        {% endif %}
+        {% set region_name = "content_bottom" %}{% set region_class = "" %}
+        {% include "elements/region.html" %}
+        {% block extra_regions %}
+        {% for r in extra_regions | default(value=[]) %}
+        {% set region_name = r.name %}{% set region_class = "" %}
+        {% include "elements/region.html" %}
+        {% endfor %}
+        {% endblock extra_regions %}
+    </div>
+    {% set region_name = "sidebar" %}{% set region_class = "page-layout__sidebar" %}
+    {% include "elements/region.html" %}
+    {% set region_name = "sidebar_second" %}{% set region_class = "page-layout__sidebar" %}
+    {% include "elements/region.html" %}
+</div>
+{% endblock %}
+
+{# The address and hours are in the body above; the footer does not repeat them. #}
+{% block locanda_footer_venue %}{% endblock locanda_footer_venue %}

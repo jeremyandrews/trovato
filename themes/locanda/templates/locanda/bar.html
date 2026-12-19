@@ -1,0 +1,15 @@
+{#- The phone's quick actions, fixed to the foot of the screen below 48rem
+    and hidden above it (locanda.css): booking, then calling and messaging
+    when the site gives a number. Plain links; only when booking is set. The
+    booking link says it is the bar's, so it is not named like the header's. -#}
+{%- if venue is defined and venue.book %}
+<nav class="locanda-bar" aria-label="{{ t(s='Quick actions') }}">
+    <ul class="locanda-bar__cells">
+        <li><a class="locanda-bar__book" href="{% if venue.book.local %}{{ language_prefix | default(value="") }}{% endif %}{{ venue.book.href }}"><span class="locanda-bar__label">{% if venue.book.label %}{{ venue.book.label }}{% else %}{{ t(s="Book") }}{% endif %}</span><span class="visually-hidden"> {{ t(s="(quick actions)") }}</span></a></li>
+        {%- if venue.phone %}
+        <li><a class="locanda-bar__call" href="{{ venue.phone.tel }}">{{ t(s="Call") }}</a></li>
+        <li><a class="locanda-bar__message" href="{{ venue.phone.sms }}">{{ t(s="Message") }}</a></li>
+        {%- endif %}
+    </ul>
+</nav>
+{%- endif %}

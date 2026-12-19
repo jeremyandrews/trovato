@@ -17,6 +17,7 @@ mod render;
 pub mod settings;
 pub mod sheet;
 pub mod tokens;
+pub mod venue;
 mod viewer;
 pub mod webfont;
 

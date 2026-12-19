@@ -1810,7 +1810,7 @@ jobs:
       fail-fast: false
       matrix:
         # One shard per shipped theme; each theme part adds its own.
-        theme: [foglio, rivista]
+        theme: [foglio, locanda, rivista]
     services:
       postgres:
         image: ghcr.io/jeremyandrews/ci-mirror/postgres:16

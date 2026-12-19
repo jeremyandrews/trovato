@@ -333,6 +333,10 @@ pub struct ThemeSchema {
     pub titles_per_page: Option<u32>,
     /// Its front page signature, when the kernel draws one.
     pub signature: Option<Signature>,
+    /// Whether the theme's front page draws its lead item's photo
+    /// (`lead_photo`), which a `photo` header style then lifts out of the
+    /// list ([`ThemeSchema::lifts_lead_photo`]).
+    pub lead_photo: bool,
     /// Its breakpoints, gap scale and colour tokens, which display settings
     /// are checked against (`theme::tokens`).
     pub tokens: super::tokens::ThemeTokens,
@@ -355,6 +359,14 @@ impl ThemeSchema {
             _ => DEFAULT_FRONT_PAGE_LISTING,
         }
     }
+
+    /// Whether the default front page lifts its lead item out of the list
+    /// for the theme to draw as a photo: only a theme that says it draws one
+    /// (`lead_photo`), with the `photo` header style chosen. Any other theme
+    /// that offers `photo` keeps its lead in the list.
+    pub fn lifts_lead_photo(&self, settings: &ThemeSettings) -> bool {
+        self.lead_photo && settings.header_style == Some(HeaderStyle::Photo)
+    }
 }
 
 impl Default for ThemeSchema {
@@ -369,6 +381,7 @@ impl Default for ThemeSchema {
             font_code: None,
             titles_per_page: None,
             signature: None,
+            lead_photo: false,
             tokens: super::tokens::ThemeTokens::default(),
         }
     }
@@ -962,6 +975,8 @@ pub struct ManifestSettings {
     pub titles_per_page: Option<u32>,
     /// `signature`.
     pub signature: Option<Signature>,
+    /// `lead_photo`.
+    pub lead_photo: Option<bool>,
     /// `[breakpoints]`, `[gap_scale]` and `color_tokens`.
     pub tokens: super::tokens::ManifestTokens,
 }
@@ -1099,6 +1114,7 @@ impl ManifestSettings {
         let font_code = self.font_code.or(base.font_code);
         let titles_per_page = self.titles_per_page.or(base.titles_per_page);
         let signature = self.signature.or(base.signature);
+        let lead_photo = self.lead_photo.unwrap_or(base.lead_photo);
 
         // The inherited defaults, each moved into the narrowed lists: the
         // first value offered when the base's default is no longer offered.
@@ -1140,6 +1156,7 @@ impl ManifestSettings {
             font_code,
             titles_per_page,
             signature,
+            lead_photo,
             tokens,
         };
         // The manifest's own defaults, each within its own lists.
@@ -1271,6 +1288,52 @@ mod tests {
             };
             assert!(bad.apply(&ThemeSchema::default(), true).is_err(), "{n}");
         }
+    }
+
+    #[test]
+    fn only_a_theme_that_draws_the_lead_photo_lifts_it_out_of_the_list() {
+        let photo = ThemeSettings {
+            header_style: Some(HeaderStyle::Photo),
+            ..ThemeSettings::kernel_defaults()
+        };
+        let plain = ThemeSettings {
+            header_style: Some(HeaderStyle::Plain),
+            ..ThemeSettings::kernel_defaults()
+        };
+        let options = || ManifestOptions {
+            header_style: Some(vec![HeaderStyle::Plain, HeaderStyle::Photo]),
+            ..Default::default()
+        };
+        // Offering `photo` (an uploaded header image) is not drawing a lead
+        // photo: the front page keeps its lead in the list.
+        let offers = ManifestSettings {
+            options: options(),
+            ..Default::default()
+        }
+        .apply(&ThemeSchema::default(), true)
+        .unwrap();
+        assert!(!offers.lifts_lead_photo(&photo));
+        assert!(!ThemeSchema::default().lifts_lead_photo(&photo));
+
+        let draws = ManifestSettings {
+            options: options(),
+            lead_photo: Some(true),
+            ..Default::default()
+        }
+        .apply(&ThemeSchema::default(), true)
+        .unwrap();
+        assert!(draws.lifts_lead_photo(&photo));
+        assert!(!draws.lifts_lead_photo(&plain), "only in the photo style");
+        // A child inherits it, and may say it does not draw one.
+        let child = ManifestSettings::default().apply(&draws, false).unwrap();
+        assert!(child.lifts_lead_photo(&photo));
+        let declines = ManifestSettings {
+            lead_photo: Some(false),
+            ..Default::default()
+        }
+        .apply(&draws, false)
+        .unwrap();
+        assert!(!declines.lifts_lead_photo(&photo));
     }
 
     #[test]
