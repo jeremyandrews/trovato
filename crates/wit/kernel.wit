@@ -792,9 +792,13 @@ world plugin {
     // "(dispatch pending)". Their signatures document the intended payload shape.
     // ------------------------------------------------------------------------
 
-    // Lifecycle. Every enable, disable and uninstall (the plugin admin,
-    // `trovato plugin`, `trovato site plugin`, the site screens, config
-    // import) goes through `plugin/lifecycle.rs`, which calls these:
+    // Lifecycle. Enables, disables and uninstalls (the plugin admin,
+    // `trovato plugin`, `trovato site plugin`, the site screens, a site
+    // policy change, config import, a server's first enable of a plugin
+    // enabled by default) go through `plugin/lifecycle.rs`, which calls
+    // these. A plugin whose files the process cannot see, and a
+    // `trovato plugin disable` that cannot load the plugins, change its
+    // status without calling it, and say so:
     // - `tap-install` runs once, on a plugin's first enable, after its
     //   migrations and before `tap-enable`.
     // - `tap-enable` runs after the plugin's status becomes enabled, once on
@@ -806,9 +810,11 @@ world plugin {
     //   sites. An `Err(reason)` is logged and shown, and the plugin is
     //   disabled anyway: a broken plugin can always be turned off.
     // - `tap-uninstall` runs once, only for a plugin disabled everywhere,
-    //   before the kernel drops the tables its migrations created and forgets
-    //   its migrations and status. An `Err(reason)` is logged and shown, and
-    //   the uninstall completes.
+    //   before the kernel drops the tables its applied migrations created
+    //   and forgets those migrations. An `Err(reason)` is logged and shown,
+    //   and the uninstall completes. The plugin stays installed and
+    //   disabled; its next enable runs its migrations, `tap-install` and
+    //   `tap-enable` again.
     // None of them is given a user; each runs as a background tap.
     export tap-install: func() -> result<_, string>;
     export tap-enable: func() -> result<_, string>;

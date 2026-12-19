@@ -11,14 +11,21 @@
 //!
 //! The taps are notifications: an `Err` from a plugin is logged and changes
 //! nothing, since the write has already happened. Each runs in the scope of
-//! the write (the site whose tag it is), with the services every tap gets and
-//! no user.
+//! the write, with the services every tap gets and no user. The payload is
+//! the tag as stored once the write committed, read with its parents in one
+//! statement; its `tenant` is the site whose tag it is.
+//!
+//! A delete that takes other tags with it announces each: deleting a
+//! category announces every tag it held, and deleting a parent announces an
+//! update of each child it leaves.
 //!
 //! The dispatcher is the running process's, connected once its plugins are
 //! loaded ([`connect`], from `AppState`): the models write through a pool and
 //! hold no state, so the connection is process wide, as the cache generation
-//! bump is. With none connected (a command that loaded no plugins) nothing is
-//! called. A write when no loaded plugin implements the tap costs no query.
+//! bump is: a process runs one set of loaded plugins, and the last state
+//! built connects it. With none connected (a command that loaded no plugins)
+//! nothing is called. A write when no loaded plugin implements the tap costs
+//! no query.
 
 use std::sync::Arc;
 
@@ -54,25 +61,43 @@ fn sink_for(tap: &str) -> Option<Arc<Sink>> {
     sink.dispatcher.registry().has_tap(tap).then_some(sink)
 }
 
-/// The payload of an insert or update of `tag`.
-async fn payload(pool: &PgPool, tag: &Tag) -> TermEventData {
-    let parent_ids = match Tag::get_parents(pool, tag.id).await {
-        Ok(parents) => parents.into_iter().map(|p| p.id.to_string()).collect(),
-        Err(e) => {
-            tracing::warn!(tag = %tag.id, error = %e, "failed to read a tag's parents for its tap");
-            Vec::new()
-        }
-    };
-    TermEventData {
-        id: tag.id.to_string(),
-        category: tag.category_id.clone(),
-        label: tag.label.clone(),
-        description: tag.description.clone(),
-        slug: tag.slug.clone(),
-        parent_ids,
-        weight: tag.weight,
-        tenant: crate::tenant_scope::write_tenant().to_string(),
-    }
+/// The payload of an insert or update of the tag `id`, as stored now: its
+/// fields and its parents read in one statement, so the two agree. `None`
+/// for a tag that is gone (deleted since its write, whose delete is
+/// announced in turn). A failed read is an error, never a payload with no
+/// parents.
+async fn payload(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<TermEventData>> {
+    type Row = (
+        Uuid,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        i16,
+        Uuid,
+        Vec<Uuid>,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.tenant_id, \
+         ARRAY(SELECT h.parent_id FROM category_tag_hierarchy h \
+               WHERE h.tag_id = t.id AND h.parent_id IS NOT NULL ORDER BY h.parent_id) \
+         FROM category_tag t WHERE t.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(id, category, label, description, slug, weight, tenant, parents)| TermEventData {
+            id: id.to_string(),
+            category,
+            label,
+            description,
+            slug,
+            parent_ids: parents.iter().map(Uuid::to_string).collect(),
+            weight,
+            tenant: tenant.to_string(),
+        },
+    ))
 }
 
 async fn dispatch(sink: &Sink, tap: &str, input: &str) {
@@ -88,11 +113,18 @@ async fn dispatch(sink: &Sink, tap: &str, input: &str) {
     }
 }
 
-async fn announce(tap: &str, pool: &PgPool, tag: &Tag) {
+async fn announce(tap: &str, pool: &PgPool, id: Uuid) {
     let Some(sink) = sink_for(tap) else {
         return;
     };
-    let payload = payload(pool, tag).await;
+    let payload = match payload(pool, id).await {
+        Ok(Some(payload)) => payload,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::error!(tag = %id, tap, error = %e, "failed to read a tag for its tap; the tap was not called");
+            return;
+        }
+    };
     match serde_json::to_string(&payload) {
         Ok(input) => dispatch(&sink, tap, &input).await,
         Err(e) => tracing::error!(error = %e, "failed to serialize a tag for its tap"),
@@ -101,13 +133,13 @@ async fn announce(tap: &str, pool: &PgPool, tag: &Tag) {
 
 /// `tag` was created and the write committed: `tap_categories_term_insert`.
 pub async fn inserted(pool: &PgPool, tag: &Tag) {
-    announce("tap_categories_term_insert", pool, tag).await;
+    inserted_id(pool, tag.id).await;
 }
 
 /// `tag` was changed (its fields or its parents) and the write committed:
 /// `tap_categories_term_update`.
 pub async fn updated(pool: &PgPool, tag: &Tag) {
-    announce("tap_categories_term_update", pool, tag).await;
+    updated_id(pool, tag.id).await;
 }
 
 /// The tag `id` was deleted and the write committed:
@@ -128,26 +160,23 @@ pub fn wanted() -> bool {
         || sink_for("tap_categories_term_update").is_some()
 }
 
-/// [`inserted`] for the tag `id`, read again first; nothing when it is gone.
-pub async fn inserted_id(pool: &PgPool, id: Uuid) {
-    if sink_for("tap_categories_term_insert").is_none() {
-        return;
-    }
-    match Tag::find_by_id(pool, id).await {
-        Ok(Some(tag)) => inserted(pool, &tag).await,
-        Ok(None) => {}
-        Err(e) => tracing::warn!(tag = %id, error = %e, "failed to read a tag for its tap"),
-    }
+/// Whether a loaded plugin implements the delete tap: a writer that must
+/// read something to announce a cascade of deletes asks first.
+pub fn delete_wanted() -> bool {
+    sink_for("tap_categories_term_delete").is_some()
 }
 
-/// [`updated`] for the tag `id`, read again first; nothing when it is gone.
+/// Whether a loaded plugin implements the update tap.
+pub fn update_wanted() -> bool {
+    sink_for("tap_categories_term_update").is_some()
+}
+
+/// [`inserted`] for the tag `id`, as stored now; nothing when it is gone.
+pub async fn inserted_id(pool: &PgPool, id: Uuid) {
+    announce("tap_categories_term_insert", pool, id).await;
+}
+
+/// [`updated`] for the tag `id`, as stored now; nothing when it is gone.
 pub async fn updated_id(pool: &PgPool, id: Uuid) {
-    if sink_for("tap_categories_term_update").is_none() {
-        return;
-    }
-    match Tag::find_by_id(pool, id).await {
-        Ok(Some(tag)) => updated(pool, &tag).await,
-        Ok(None) => {}
-        Err(e) => tracing::warn!(tag = %id, error = %e, "failed to read a tag for its tap"),
-    }
+    announce("tap_categories_term_update", pool, id).await;
 }

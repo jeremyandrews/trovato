@@ -5,6 +5,9 @@
 //!   name to the `lifecycle` variable (a JSON array), which is per site. Each
 //!   returns `Err(reason)` when the variable `fail_<name>` (`fail_enable`,
 //!   ...) holds a reason.
+//! - `tap_enable` and `tap_uninstall` record in `enable_table` and
+//!   `uninstall_table` whether the plugin's table `tlt_marker` existed when
+//!   they ran (`present` or `absent`).
 //! - `tap_categories_term_insert`, `_update` and `_delete` append
 //!   `{tap, term, committed}` to the `t.<id>` variable (the id without its
 //!   dashes: a `site_config` key holds 64 characters), where `committed`
@@ -26,9 +29,27 @@ fn append(key: &str, entry: Value) {
     let _ = host::variables_set(key, &Value::Array(calls).to_string());
 }
 
+/// Whether the plugin's own table exists now: `present` or `absent`.
+fn own_table() -> &'static str {
+    let present = host::query_raw(
+        "SELECT to_regclass('tlt_marker') IS NOT NULL AS present",
+        &[],
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+    .and_then(|rows| rows.first()?.get("present")?.as_bool())
+    .unwrap_or(false);
+    if present { "present" } else { "absent" }
+}
+
 /// Record a lifecycle tap, then fail with the reason `fail_<name>` holds.
+/// `tap_enable` and `tap_uninstall` also record, in `<name>_table`, whether
+/// the plugin's table existed when they ran.
 fn lifecycle(name: &str) -> Result<(), String> {
     append("lifecycle", json!(name));
+    if name == "enable" || name == "uninstall" {
+        let _ = host::variables_set(&format!("{name}_table"), own_table());
+    }
     let reason = host::variables_get(&format!("fail_{name}"), "").unwrap_or_default();
     if reason.is_empty() {
         Ok(())

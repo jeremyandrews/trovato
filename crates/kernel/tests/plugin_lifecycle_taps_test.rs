@@ -13,7 +13,9 @@
 //! The lifecycle tests change the fixture's `plugin_status` row and its
 //! network variables, so each takes `SiteLock("plugin_test_lifecycle_taps")`
 //! and puts the row back as a fresh, disabled install. The tag tests own
-//! their category and tags, and read only their own tags' records.
+//! their category and tags, and read only their own tags' records; they take
+//! the same lock, since building an app (as some tests here do) connects the
+//! process's category tag taps to that app's plugins.
 
 mod common;
 
@@ -79,6 +81,40 @@ async fn shared_app() -> &'static TestApp {
         .join()
         .expect("app init thread panicked")
     })
+}
+
+/// A `host` mode app over the shared database with the fixture on its
+/// plugin search path.
+async fn host_app() -> &'static TestApp {
+    static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+    APP.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        let dir = fixture_plugins_dir();
+        std::thread::spawn(move || {
+            handle.block_on(TestApp::with_config(move |config| {
+                config.plugins_dirs = vec![dir];
+                config.runtime.tenant_resolution =
+                    trovato_kernel::middleware::TenantResolution::Host;
+                config.runtime.network_host = Some("lifecycle-network.test".to_string());
+                config.runtime.base_domain = Some("lifecycle.test".to_string());
+                config.database_max_connections = 8;
+            }))
+        })
+        .join()
+        .expect("host app init thread panicked")
+    })
+}
+
+/// The configuration of an app that finds the fixture, as a CLI command run
+/// in the repository would load it.
+fn fixture_config() -> trovato_kernel::config::Config {
+    let root = common::project_root();
+    let mut config = trovato_kernel::config::Config::from_env().unwrap();
+    config.plugins_dirs = vec![fixture_plugins_dir()];
+    config.templates_dirs = vec![root.join("templates")];
+    config.runtime.static_dirs = vec![root.join("static")];
+    config.database_max_connections = 4;
+    config
 }
 
 /// The fixture's recorded variable `name` on `tenant`, as JSON.
@@ -204,8 +240,8 @@ fn admin_enable_and_disable_call_their_taps_once() {
 
         let listing = admin_page(app, &cookies, "/admin/plugins").await;
         assert!(
-            listing.contains(&format!("act-uninstall-{PLUGIN}")),
-            "a disabled plugin offers Uninstall"
+            !listing.contains(&format!("act-uninstall-{PLUGIN}")),
+            "a plugin never enabled has nothing to uninstall"
         );
         admin_toggle(app, &cookies, "enable").await;
         assert_eq!(stored_status(app).await, Some(status::STATUS_ENABLED));
@@ -223,11 +259,15 @@ fn admin_enable_and_disable_call_their_taps_once() {
         lifecycle::enable(&app.state, PLUGIN).await.unwrap();
         assert_eq!(lifecycle_calls(app).await, json!(["install", "enable"]));
 
-        admin_toggle(app, &cookies, "disable").await;
+        let listing = admin_toggle(app, &cookies, "disable").await;
         assert_eq!(stored_status(app).await, Some(status::STATUS_DISABLED));
         assert_eq!(
             lifecycle_calls(app).await,
             json!(["install", "enable", "disable"])
+        );
+        assert!(
+            listing.contains(&format!("act-uninstall-{PLUGIN}")),
+            "a disabled plugin that was set up offers Uninstall"
         );
     });
 }
@@ -299,9 +339,43 @@ fn a_failing_enable_stays_disabled_and_a_failing_disable_still_disables() {
     });
 }
 
+async fn own_table_exists(app: &TestApp) -> bool {
+    sqlx::query_scalar::<_, Option<String>>("SELECT to_regclass('tlt_marker')::text")
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+async fn applied_migrations(app: &TestApp) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM plugin_migration WHERE plugin = $1")
+        .bind(PLUGIN)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
+/// The fixture's variable `name` on the network's own site, as stored.
+async fn variable(app: &TestApp, name: &str) -> Option<String> {
+    match SiteConfig::get_for_tenant(
+        &app.db,
+        &format!("plugin.{PLUGIN}.{name}"),
+        DEFAULT_TENANT_ID,
+    )
+    .await
+    .unwrap()
+    {
+        Some(Value::String(raw)) => Some(raw),
+        Some(other) => Some(other.to_string()),
+        None => None,
+    }
+}
+
 /// Uninstall is refused while the plugin is enabled; once disabled it calls
-/// `tap_uninstall` once, then drops the plugin's table and forgets its
-/// migrations and status.
+/// `tap_uninstall` once, while the plugin's table still exists, then drops
+/// the table and forgets its migrations. The plugin stays installed and
+/// disabled with nothing left to uninstall (no Uninstall button, a second
+/// uninstall calls nothing), and its next enable sets it up afresh.
 #[test]
 fn uninstall_is_refused_while_enabled_then_calls_tap_uninstall_once() {
     run_test(async {
@@ -309,6 +383,11 @@ fn uninstall_is_refused_while_enabled_then_calls_tap_uninstall_once() {
         own_fixture(app).await;
 
         lifecycle::enable(&app.state, PLUGIN).await.unwrap();
+        assert_eq!(
+            variable(app, "enable_table").await.as_deref(),
+            Some("present"),
+            "tap_enable ran after the migrations"
+        );
         match lifecycle::uninstall(&app.state, PLUGIN).await {
             Err(LifecycleError::Refused(reason)) => assert!(reason.contains("disable it")),
             other => panic!("uninstall of an enabled plugin must be refused: {other:?}"),
@@ -324,28 +403,125 @@ fn uninstall_is_refused_while_enabled_then_calls_tap_uninstall_once() {
         let cookies = common::owned_login(app, "lifecycle_uninstall", true)
             .await
             .1;
-        admin_toggle(app, &cookies, "uninstall").await;
+        let listing = admin_toggle(app, &cookies, "uninstall").await;
         assert_eq!(
             lifecycle_calls(app).await,
             json!(["install", "enable", "disable", "uninstall"])
         );
         assert_eq!(
-            stored_status(app).await,
-            None,
-            "the plugin is not installed"
+            variable(app, "uninstall_table").await.as_deref(),
+            Some("present"),
+            "tap_uninstall ran before the kernel dropped the table"
         );
-        let table: Option<String> = sqlx::query_scalar("SELECT to_regclass('tlt_marker')::text")
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
-        assert!(table.is_none(), "its table was dropped");
-        let migrations: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM plugin_migration WHERE plugin = $1")
-                .bind(PLUGIN)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
-        assert_eq!(migrations, 0, "its migrations were forgotten");
+        assert_eq!(
+            stored_status(app).await,
+            Some(status::STATUS_DISABLED),
+            "the plugin stays installed, disabled"
+        );
+        assert!(!status::tap_install_called(&app.db, PLUGIN).await.unwrap());
+        assert!(!own_table_exists(app).await, "its table was dropped");
+        assert_eq!(
+            applied_migrations(app).await,
+            0,
+            "its migrations were forgotten"
+        );
+        assert!(
+            !listing.contains(&format!("act-uninstall-{PLUGIN}")),
+            "nothing is left to uninstall"
+        );
+
+        // Nothing left to uninstall: nothing is called.
+        let again = lifecycle::uninstall(&app.state, PLUGIN).await.unwrap();
+        assert!(!again.changed);
+        assert_eq!(
+            lifecycle_calls(app).await,
+            json!(["install", "enable", "disable", "uninstall"])
+        );
+
+        // Its next enable sets it up afresh.
+        lifecycle::enable(&app.state, PLUGIN).await.unwrap();
+        assert_eq!(
+            lifecycle_calls(app).await,
+            json!([
+                "install",
+                "enable",
+                "disable",
+                "uninstall",
+                "install",
+                "enable"
+            ])
+        );
+        assert!(own_table_exists(app).await, "its migrations ran again");
+    });
+}
+
+/// An `Err` from `tap_uninstall` is reported and the uninstall completes.
+#[test]
+fn a_failing_uninstall_still_uninstalls() {
+    run_test(async {
+        let app = shared_app().await;
+        own_fixture(app).await;
+        lifecycle::enable(&app.state, PLUGIN).await.unwrap();
+        lifecycle::disable(&app.state, PLUGIN).await.unwrap();
+        set_variable(app, "fail_uninstall", "the archive is read only").await;
+
+        let outcome = lifecycle::uninstall(&app.state, PLUGIN).await.unwrap();
+        assert!(outcome.changed);
+        assert_eq!(
+            outcome.warnings,
+            vec!["the archive is read only".to_string()]
+        );
+        assert!(!own_table_exists(app).await, "its table was dropped anyway");
+        assert_eq!(applied_migrations(app).await, 0);
+    });
+}
+
+/// An uninstall whose applied migration can no longer be read is refused
+/// before anything runs: the tables it created are not known.
+#[test]
+fn an_uninstall_that_cannot_know_its_tables_is_refused_before_its_tap() {
+    run_test(async {
+        let app = shared_app().await;
+        own_fixture(app).await;
+        lifecycle::enable(&app.state, PLUGIN).await.unwrap();
+        lifecycle::disable(&app.state, PLUGIN).await.unwrap();
+        sqlx::query(
+            "INSERT INTO plugin_migration (plugin, migration, applied_at) VALUES ($1, 'migrations/999_gone.sql', 0)",
+        )
+        .bind(PLUGIN)
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+        match lifecycle::uninstall(&app.state, PLUGIN).await {
+            Err(LifecycleError::Refused(reason)) => {
+                assert!(reason.contains("999_gone.sql"), "{reason}");
+            }
+            other => panic!("expected a refusal: {other:?}"),
+        }
+        assert_eq!(
+            lifecycle_calls(app).await,
+            json!(["install", "enable", "disable"]),
+            "tap_uninstall was not called"
+        );
+        assert!(own_table_exists(app).await, "nothing was dropped");
+    });
+}
+
+/// Two enables at once (two administrators, a CLI and the admin) run the
+/// plugin's taps once: the second waits for the first, then finds it enabled.
+#[test]
+fn two_enables_at_once_call_the_taps_once() {
+    run_test(async {
+        let app = shared_app().await;
+        own_fixture(app).await;
+        let (first, second) = tokio::join!(
+            lifecycle::enable(&app.state, PLUGIN),
+            lifecycle::enable(&app.state, PLUGIN)
+        );
+        let changed = [first.unwrap().changed, second.unwrap().changed];
+        assert_eq!(changed.iter().filter(|c| **c).count(), 1, "{changed:?}");
+        assert_eq!(lifecycle_calls(app).await, json!(["install", "enable"]));
     });
 }
 
@@ -423,6 +599,129 @@ fn per_site_enable_and_disable_call_their_taps_on_that_site_only() {
             json!(["install", "enable"]),
             "the network's own site saw only its own enable"
         );
+
+        // A site that chose the plugin itself, then the operator enabling it
+        // there: only who enabled it changes, so nothing is called, and a
+        // failing tap_enable cannot switch off a plugin that runs.
+        site_plugins::set_policy(&app.db, PLUGIN, SitePolicy::SiteChoice)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO plugin_tenant (plugin, tenant_id, enabled, set_by, updated_at) \
+             VALUES ($1, $2, TRUE, 'site', 0) \
+             ON CONFLICT (plugin, tenant_id) DO UPDATE SET enabled = TRUE, set_by = 'site'",
+        )
+        .bind(PLUGIN)
+        .bind(site)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        site_plugins::reload(&app.db).await.unwrap();
+        assert!(site_plugins::active_on(site, PLUGIN));
+        SiteConfig::set_for_tenant(
+            &app.db,
+            &format!("plugin.{PLUGIN}.fail_enable"),
+            Value::String("no".to_string()),
+            site,
+        )
+        .await
+        .unwrap();
+        let outcome = lifecycle::enable_on_site(
+            &app.state,
+            &machine,
+            PLUGIN,
+            &menus,
+            &app.state.plugin_route_skips(),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.changed, "who enabled it changed");
+        assert_eq!(
+            recorded(app, site, "lifecycle").await,
+            json!(["install", "enable", "enable", "disable"]),
+            "nothing was called"
+        );
+        assert!(site_plugins::active_on(site, PLUGIN), "it still runs there");
+    });
+}
+
+/// In `host` mode a change of the plugin's site policy calls `tap_disable`
+/// on each site the change stops it running on and `tap_enable` on each it
+/// starts running on.
+#[test]
+fn a_policy_change_calls_the_taps_where_it_starts_and_stops_the_plugin() {
+    run_test(async {
+        let app = shared_app().await;
+        own_fixture(app).await;
+        let host = host_app().await;
+        // Offered by the operator only, and assigned nowhere: enabling it
+        // runs it nowhere, so no tap_enable is called.
+        site_plugins::set_policy(&host.db, PLUGIN, SitePolicy::OperatorAssigned)
+            .await
+            .unwrap();
+        lifecycle::enable(&host.state, PLUGIN).await.unwrap();
+        assert_eq!(lifecycle_calls(host).await, json!(["install"]));
+
+        let machine = format!("policy-{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let site = Tenant::create(&host.db, "Policy site", &machine)
+            .await
+            .unwrap()
+            .id;
+        let db = host.db.clone();
+        defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM plugin_tenant WHERE tenant_id = $1",
+                "DELETE FROM user_tenant_role WHERE tenant_id = $1",
+                "DELETE FROM user_tenant WHERE tenant_id = $1",
+                "DELETE FROM role_permissions WHERE role_id IN (SELECT id FROM roles WHERE tenant_id = $1)",
+                "DELETE FROM roles WHERE tenant_id = $1",
+                "DELETE FROM site_config WHERE tenant_id = $1",
+                "DELETE FROM tenant WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(site).execute(&db).await;
+            }
+            let _ = site_plugins::reload(&db).await;
+        });
+        let menus: Vec<_> = host.state.menu_registry().all().cloned().collect();
+        lifecycle::enable_on_site(
+            &host.state,
+            &machine,
+            PLUGIN,
+            &menus,
+            &host.state.plugin_route_skips(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            recorded(host, site, "lifecycle").await,
+            json!(["install", "enable"])
+        );
+
+        // Network only: the site loses it, the network host gains it.
+        let (changed, warnings) =
+            lifecycle::set_policy(&host.state, PLUGIN, SitePolicy::NetworkOnly)
+                .await
+                .unwrap();
+        assert!(changed);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            recorded(host, site, "lifecycle").await,
+            json!(["install", "enable", "disable"])
+        );
+        assert_eq!(lifecycle_calls(host).await, json!(["install", "enable"]));
+
+        // Back: the site gains it again, the network host loses it.
+        lifecycle::set_policy(&host.state, PLUGIN, SitePolicy::OperatorAssigned)
+            .await
+            .unwrap();
+        assert_eq!(
+            recorded(host, site, "lifecycle").await,
+            json!(["install", "enable", "disable", "enable"])
+        );
+        assert_eq!(
+            lifecycle_calls(host).await,
+            json!(["install", "enable", "disable"])
+        );
     });
 }
 
@@ -430,25 +729,40 @@ fn per_site_enable_and_disable_call_their_taps_on_that_site_only() {
 // Category tags
 // =============================================================================
 
-/// Dispatch the category tag taps to the fixture in this process: the shared
-/// app loaded only the plugins enabled at its start.
+/// Take the fixture's lock and dispatch the category tag taps to the
+/// fixture in this process: the shared app loaded only the plugins enabled
+/// at its start, and an app another test built may have connected its own.
 async fn connect_fixture(app: &TestApp) {
-    static CONNECTED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-    CONNECTED
+    FIXTURE.hold().await;
+    static RUNTIME: tokio::sync::OnceCell<Arc<PluginRuntime>> = tokio::sync::OnceCell::const_new();
+    let runtime = RUNTIME
         .get_or_init(|| async {
             let mut runtime = PluginRuntime::new(&PluginConfig::default()).unwrap();
             runtime
                 .load_plugin(&fixture_plugins_dir().join(PLUGIN))
                 .expect("build the fixture first: ./scripts/ci-build-plugins.sh");
-            let runtime = Arc::new(runtime);
-            let registry = Arc::new(TapRegistry::from_plugins(&runtime));
-            let dispatcher = Arc::new(TapDispatcher::new(Arc::clone(&runtime), registry));
-            let services =
-                RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new())
-                    .with_plugin_runtime(runtime);
-            trovato_kernel::gather::term_taps::connect(dispatcher, services);
+            Arc::new(runtime)
         })
-        .await;
+        .await
+        .clone();
+    let registry = Arc::new(TapRegistry::from_plugins(&runtime));
+    let dispatcher = Arc::new(TapDispatcher::new(Arc::clone(&runtime), registry));
+    let services =
+        RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new())
+            .with_plugin_runtime(runtime);
+    trovato_kernel::gather::term_taps::connect(dispatcher, services);
+}
+
+/// Dispatch the category tag taps to no plugin in this process, so a test
+/// sees only the calls its own code connects.
+fn connect_nothing(app: &TestApp) {
+    let runtime = Arc::new(PluginRuntime::new(&PluginConfig::default()).unwrap());
+    let registry = Arc::new(TapRegistry::from_plugins(&runtime));
+    let dispatcher = Arc::new(TapDispatcher::new(Arc::clone(&runtime), registry));
+    let services =
+        RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new())
+            .with_plugin_runtime(runtime);
+    trovato_kernel::gather::term_taps::connect(dispatcher, services);
 }
 
 /// A category of this test's own, removed with its tags when it ends.
@@ -769,5 +1083,250 @@ fn config_import_calls_the_category_taps_once() {
             .await
             .unwrap();
         assert_eq!(term_taps(app, child).await, vec!["insert", "update"]);
+    });
+}
+
+/// Deleting a category announces a delete of every tag it held; deleting a
+/// parent announces the delete and an update of each child it leaves, whose
+/// parents no longer name it. A re-parent that fails after the tag's fields
+/// were stored still announces that change.
+#[test]
+fn cascades_and_a_failed_reparent_are_announced() {
+    run_test(async {
+        let app = shared_app().await;
+        connect_fixture(app).await;
+        let category = own_category(app, 1).await;
+        let tag = |label: &str, parents: Option<Vec<Uuid>>| CreateTag {
+            category_id: category.clone(),
+            label: label.to_string(),
+            description: None,
+            slug: None,
+            weight: None,
+            parent_ids: parents,
+        };
+        let categories = app.state.categories();
+        let parent = categories.create_tag(tag("Parent", None)).await.unwrap();
+        let child = categories
+            .create_tag(tag("Child", Some(vec![parent.id])))
+            .await
+            .unwrap();
+        assert_eq!(term_taps(app, child.id).await, vec!["insert"]);
+
+        // A parent that does not exist: the label is stored, the parents not.
+        let refused = categories
+            .update_tag_with_parents(
+                child.id,
+                UpdateTag {
+                    label: Some("Child renamed".to_string()),
+                    description: None,
+                    slug: None,
+                    weight: None,
+                },
+                Some(&[Uuid::now_v7()]),
+            )
+            .await;
+        assert!(refused.is_err(), "the re-parent failed");
+        assert_eq!(term_taps(app, child.id).await, vec!["insert", "update"]);
+        assert_eq!(
+            term_calls(app, child.id).await[1]["term"]["label"],
+            json!("Child renamed")
+        );
+
+        assert!(categories.delete_tag(parent.id).await.unwrap());
+        forget_term(app, parent.id);
+        assert_eq!(term_taps(app, parent.id).await, vec!["insert", "delete"]);
+        assert_eq!(
+            term_taps(app, child.id).await,
+            vec!["insert", "update", "update"]
+        );
+        assert_eq!(
+            term_calls(app, child.id).await[2]["term"]["parent_ids"],
+            json!([])
+        );
+
+        // The category goes, and its last tag with it.
+        assert!(categories.delete_category(&category).await.unwrap());
+        forget_term(app, child.id);
+        assert_eq!(
+            term_taps(app, child.id).await,
+            vec!["insert", "update", "update", "delete"]
+        );
+    });
+}
+
+/// A server started with the fixture enabled calls its tag taps through its
+/// own plugins (no connection made by the test), and a config import that
+/// enables the fixture and writes a tag in one run enables it through its
+/// lifecycle and calls its tag tap with the plugins enabled by then.
+#[test]
+fn a_started_server_and_an_import_reach_the_enabled_plugins_tag_taps() {
+    run_test(async {
+        let app = shared_app().await;
+        own_fixture(app).await;
+        let category = own_category(app, 0).await;
+        connect_nothing(app);
+
+        // An import that enables the plugin and writes a tag.
+        let tag = Uuid::now_v7();
+        forget_term(app, tag);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(format!("plugin_status.{PLUGIN}.yml")),
+            format!("name: {PLUGIN}\nenabled: true\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(format!("tag.{tag}.yml")),
+            format!(
+                "id: {tag}\ncategory_id: {category}\nlabel: Imported\ndescription: null\n\
+                 slug: null\nweight: 0\n"
+            ),
+        )
+        .unwrap();
+        let config = fixture_config();
+        let storage = trovato_kernel::config_storage::DirectConfigStorage::new(app.db.clone())
+            .with_plugins(
+                trovato_kernel::config_storage::PluginConfigSet::discover(&config.plugins_dirs)
+                    .await,
+            )
+            .with_lifecycle(config.clone());
+        trovato_kernel::config_storage::yaml::import_config(&storage, &app.db, dir.path(), false)
+            .await
+            .unwrap();
+        assert_eq!(stored_status(app).await, Some(status::STATUS_ENABLED));
+        assert_eq!(lifecycle_calls(app).await, json!(["install", "enable"]));
+        assert_eq!(term_taps(app, tag).await, vec!["insert"]);
+
+        // A server started now loads the fixture and calls it.
+        connect_nothing(app);
+        let started = TestApp::with_config(|c| {
+            c.plugins_dirs = vec![fixture_plugins_dir()];
+            c.database_max_connections = 4;
+        })
+        .await;
+        let written = started
+            .state
+            .categories()
+            .create_tag(CreateTag {
+                category_id: category.clone(),
+                label: "Started".to_string(),
+                description: None,
+                slug: None,
+                weight: None,
+                parent_ids: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(term_taps(app, written.id).await, vec!["insert"]);
+    });
+}
+
+/// A config import that writes a stage again announces it changed: a stage
+/// is a tag of the `stages` category.
+#[test]
+fn a_reimported_stage_is_announced_changed() {
+    run_test(async {
+        let app = shared_app().await;
+        connect_fixture(app).await;
+        let id = Uuid::now_v7();
+        let machine = format!("tlt_{}", &id.simple().to_string()[20..]);
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM stage_config WHERE tag_id = $1")
+                .bind(id)
+                .execute(&db)
+                .await;
+            let _ = sqlx::query("DELETE FROM category_tag WHERE id = $1")
+                .bind(id)
+                .execute(&db)
+                .await;
+            let _ = sqlx::query("DELETE FROM site_config WHERE key = $1")
+                .bind(format!("plugin.{PLUGIN}.t.{}", id.simple()))
+                .execute(&db)
+                .await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(format!("stage.{id}.yml")),
+            format!(
+                "id: {id}\nlabel: Lifecycle review\ndescription: null\nmachine_name: {machine}\n\
+                 visibility: internal\nis_default: false\nweight: 40\ncreated: 1\nchanged: 1\n"
+            ),
+        )
+        .unwrap();
+        let storage = trovato_kernel::config_storage::DirectConfigStorage::new(app.db.clone());
+        for _ in 0..2 {
+            trovato_kernel::config_storage::yaml::import_config(
+                &storage,
+                &app.db,
+                dir.path(),
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(term_taps(app, id).await, vec!["insert", "update"]);
+        assert_eq!(
+            term_calls(app, id).await[1]["term"]["category"],
+            json!("stages")
+        );
+    });
+}
+
+/// A server that finds the fixture enabled by default runs its first
+/// enable through the lifecycle: `tap_install`, then `tap_enable`; when
+/// that fails the plugin is stored disabled and stops on that server.
+#[test]
+fn a_first_enable_at_start_that_fails_stops_the_plugin() {
+    run_test(async {
+        let app = shared_app().await;
+        own_fixture(app).await;
+        // Enabled by default, and not installed yet: the start installs it.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(PLUGIN);
+        std::fs::create_dir_all(target.join("migrations")).unwrap();
+        for file in [
+            format!("{PLUGIN}.wasm"),
+            "migrations/001_tlt_schema.sql".to_string(),
+        ] {
+            std::fs::copy(
+                fixture_plugins_dir().join(PLUGIN).join(&file),
+                target.join(&file),
+            )
+            .unwrap();
+        }
+        let manifest = std::fs::read_to_string(
+            fixture_plugins_dir()
+                .join(PLUGIN)
+                .join(format!("{PLUGIN}.info.toml")),
+        )
+        .unwrap()
+        .replace("default_enabled = false", "default_enabled = true");
+        std::fs::write(target.join(format!("{PLUGIN}.info.toml")), manifest).unwrap();
+        sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+            .bind(PLUGIN)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        set_variable(app, "fail_enable", "no licence").await;
+
+        let plugins = dir.path().to_path_buf();
+        let started = TestApp::with_config(move |c| {
+            c.plugins_dirs = vec![plugins];
+            c.database_max_connections = 4;
+        })
+        .await;
+        let mut disabled = false;
+        for _ in 0..600 {
+            if stored_status(app).await == Some(status::STATUS_DISABLED)
+                && !started.state.is_plugin_enabled(PLUGIN)
+            {
+                disabled = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(disabled, "the failed first enable stopped the plugin");
+        assert_eq!(lifecycle_calls(app).await, json!(["install", "enable"]));
     });
 }

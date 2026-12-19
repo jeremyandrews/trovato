@@ -1410,8 +1410,10 @@ async fn save_policies(
             Err(Ok(errors)) => return render_plugins(&state, &session, &user, &errors).await,
             Err(Err(response)) => return response,
         };
-    match site_plugins::set_policies(state.db(), &changes).await {
-        Ok(_) => {}
+    // A policy changes which sites run a plugin: its tap_disable runs where
+    // it stops and its tap_enable where it starts (`plugin::lifecycle`).
+    let warnings = match crate::plugin::lifecycle::set_policies(&state, &changes).await {
+        Ok((_, warnings)) => warnings,
         Err(e) => {
             if let Some(site_plugins::PoliciesRefusal::Stale(plugins)) =
                 e.downcast_ref::<site_plugins::PoliciesRefusal>()
@@ -1431,7 +1433,7 @@ async fn save_policies(
             tracing::error!(error = %e, "failed to set the plugins' site policies");
             return render_server_error("The policies could not be saved. None was changed.");
         }
-    }
+    };
     for change in &changes {
         tracing::info!(log_type = "config", user_id = %user.id, plugin = %change.plugin, policy = %change.policy, "plugin site policy set");
     }
@@ -1442,6 +1444,14 @@ async fn save_policies(
         "The plugin policies have been saved.",
     )
     .await;
+    for warning in warnings {
+        flash::set(
+            &session,
+            flash::Level::Warning,
+            UiMessage::new("{reason}").arg("reason", warning),
+        )
+        .await;
+    }
     Redirect::to(PLUGINS).into_response()
 }
 

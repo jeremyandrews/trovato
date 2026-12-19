@@ -918,9 +918,15 @@ impl AppState {
         let mut tap_install_items: Option<
             tokio::sync::oneshot::Sender<(Arc<ItemService>, Arc<GatherService>)>,
         > = None;
+        // The plugins whose tap_install this server claimed: their first
+        // tap_enable follows, through `plugin::lifecycle` once the state is
+        // built (per site, and stopping the plugin if it fails).
+        let mut first_enables: Option<tokio::sync::oneshot::Receiver<Vec<String>>> = None;
         if !pending.is_empty() {
             let (items_tx, items_rx) = tokio::sync::oneshot::channel();
             tap_install_items = Some(items_tx);
+            let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel();
+            first_enables = Some(claimed_rx);
             let tap_install_db = db.clone();
             let tap_install_dispatcher = tap_dispatcher.clone();
             let tap_install_limiter = rate_limiter.clone();
@@ -942,11 +948,12 @@ impl AppState {
                     );
                     return;
                 };
+                let mut claimed = Vec::new();
                 for plugin_name in &pending {
                     // Claim before dispatching: with several servers starting
                     // together, only the one whose claim lands runs it.
                     match plugin_status::claim_tap_install(&tap_install_db, plugin_name).await {
-                        Ok(true) => {}
+                        Ok(true) => claimed.push(plugin_name.clone()),
                         Ok(false) => {
                             info!(plugin = %plugin_name, "tap_install already claimed by another server");
                             continue;
@@ -999,36 +1006,8 @@ impl AppState {
                             );
                         }
                     }
-                    // A first enable at start (a plugin found on disk and
-                    // enabled by default): tap_enable follows tap_install, as
-                    // on every other enable (`plugin::lifecycle`). A failure
-                    // stores the plugin disabled, from the next start on.
-                    if let Some(plugin) = tap_install_dispatcher.runtime().get_plugin(plugin_name) {
-                        let enable_state =
-                            RequestState::new(UserContext::anonymous(), install_services.clone());
-                        if let Some(reason) = tap_install_dispatcher
-                            .call_lifecycle(&plugin, "tap_enable", enable_state)
-                            .await
-                            .failure()
-                        {
-                            warn!(
-                                plugin = %plugin_name,
-                                %reason,
-                                "tap_enable failed on a first enable at start; the plugin is \
-                                 stored disabled and stops at the next start"
-                            );
-                            if let Err(e) = plugin_status::set_status(
-                                &tap_install_db,
-                                plugin_name,
-                                plugin_status::STATUS_DISABLED,
-                            )
-                            .await
-                            {
-                                error!(plugin = %plugin_name, error = %e, "failed to disable a plugin whose tap_enable failed");
-                            }
-                        }
-                    }
                 }
+                let _ = claimed_tx.send(claimed);
             });
         }
 
@@ -2110,6 +2089,18 @@ impl AppState {
                 async move { state.clear_local_invalidation(invalidation).await }
             },
         );
+
+        if let Some(claimed) = first_enables {
+            let starting = state.clone();
+            tokio::spawn(async move {
+                let Ok(claimed) = claimed.await else {
+                    return;
+                };
+                for plugin in claimed {
+                    crate::plugin::lifecycle::enable_at_start(&starting, &plugin).await;
+                }
+            });
+        }
 
         Ok(state)
     }

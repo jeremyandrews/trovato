@@ -756,8 +756,11 @@ async fn call_export_function(
     let output_len = (result & 0xFFFFFFFF) as i32;
 
     let failed = output_len < 0;
-    // Only the queue consumes guest error text. Other exports keep their
-    // existing numeric diagnostic, including plugin to plugin calls.
+    // Two callers consume guest error text: the queue worker and the
+    // lifecycle taps (`tap_enable`, `tap_disable`, `tap_uninstall`), whose
+    // reason the operator is shown. Both carry it as a `QueueGuestFailure`.
+    // Other exports keep their existing numeric diagnostic, including plugin
+    // to plugin calls.
     if failed && !queue_worker && !lifecycle {
         anyhow::bail!("tap returned error code: {output_len}");
     }

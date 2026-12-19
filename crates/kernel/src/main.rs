@@ -2403,10 +2403,14 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
             let state = lifecycle_state(&config).await?;
             plugin::cli::cmd_plugin_enable(&state, &name).await?;
         }
-        PluginAction::Disable { name } => {
-            let state = lifecycle_state(&config).await?;
-            plugin::cli::cmd_plugin_disable(&state, &config.slots, &name).await?;
-        }
+        PluginAction::Disable { name } => match lifecycle_state(&config).await {
+            Ok(state) => plugin::cli::cmd_plugin_disable(&state, &config.slots, &name).await?,
+            // A plugin that stops the plugins loading must still be possible
+            // to turn off: disabled without its tap_disable, which says so.
+            Err(e) => {
+                plugin::cli::cmd_plugin_disable_unloaded(&pool, &config.slots, &name, &e).await?;
+            }
+        },
         PluginAction::Uninstall { name } => {
             let state = lifecycle_state(&config).await?;
             plugin::cli::cmd_plugin_uninstall(&state, &name).await?;
@@ -2440,7 +2444,22 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
                      operator_assigned"
                 )
             })?;
-            let changed = plugin::site_plugins::set_policy(&pool, &name, parsed).await?;
+            // In `host` mode a policy changes which sites run the plugin, so
+            // its tap_enable and tap_disable run there (`plugin::lifecycle`).
+            let changed = if matches!(
+                config.runtime.tenant_resolution,
+                trovato_kernel::middleware::TenantResolution::Host
+            ) {
+                let state = lifecycle_state(&config).await?;
+                let (changed, warnings) =
+                    plugin::lifecycle::set_policy(&state, &name, parsed).await?;
+                for warning in warnings {
+                    eprintln!("Warning: {warning}");
+                }
+                changed
+            } else {
+                plugin::site_plugins::set_policy(&pool, &name, parsed).await?
+            };
             println!(
                 "{name} is {parsed} on sites{}.",
                 if changed { "" } else { " (it already was)" }

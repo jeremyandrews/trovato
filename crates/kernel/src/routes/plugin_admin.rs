@@ -56,6 +56,10 @@ struct PluginRow {
     dependencies: String,
     status: String,
     is_installed: bool,
+    /// Installed and set up (enabled at least once since it was installed or
+    /// last uninstalled, or holding applied migrations): something to
+    /// uninstall, so a disabled one offers Uninstall.
+    set_up: bool,
     default_enabled: bool,
     /// The manifest grants `raw_sql`; the listing marks it.
     raw_sql: bool,
@@ -160,6 +164,17 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
     };
     let status_map: std::collections::HashMap<String, &status::PluginStatus> =
         statuses.iter().map(|s| (s.name.clone(), s)).collect();
+    let migrated: std::collections::HashSet<String> =
+        sqlx::query_scalar("SELECT DISTINCT plugin FROM plugin_migration")
+            .fetch_all(state.db())
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "failed to read the plugins' applied migrations");
+                Vec::new()
+            })
+            .into_iter()
+            .collect();
+    let set_up = |s: &status::PluginStatus| s.tap_install_called || migrated.contains(&s.name);
 
     let live_tools = state.plugin_tools().live_names_by_plugin();
     let mut rows: Vec<PluginRow> = Vec::new();
@@ -188,6 +203,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
                 .view(),
             status: status_str,
             is_installed,
+            set_up: status_map.get(name).is_some_and(|s| set_up(s)),
             default_enabled: info.default_enabled,
             raw_sql: info.holds_raw_sql(),
             pending_restart: status_map
@@ -215,6 +231,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
                     .view(),
                 status: status_str.to_string(),
                 is_installed: true,
+                set_up: set_up(ps),
                 default_enabled: true,
                 raw_sql: false,
                 pending_restart: (ps.status == STATUS_ENABLED) != state.is_plugin_enabled(&ps.name),

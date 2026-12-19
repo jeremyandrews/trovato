@@ -148,8 +148,20 @@ impl CategoryService {
 
     /// Delete a category.
     pub async fn delete_category(&self, id: &str) -> Result<bool> {
+        // Its tags go with it: each is announced deleted.
+        let tags: Vec<Uuid> = if super::term_taps::delete_wanted() {
+            sqlx::query_scalar("SELECT id FROM category_tag WHERE category_id = $1")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            Vec::new()
+        };
         let deleted = Category::delete(&self.pool, id).await?;
         if deleted {
+            for tag in tags {
+                super::term_taps::deleted(tag).await;
+            }
             if crate::tenant_scope::tenant().is_some() {
                 self.category_cache.invalidate_all();
                 self.tag_cache.invalidate_all();
@@ -274,7 +286,12 @@ impl CategoryService {
         };
         if let Some(parent_ids) = parent_ids {
             if Self::reparentable_here(Some(&tag)) {
-                Tag::set_parents(&self.pool, id, parent_ids).await?;
+                if let Err(e) = Tag::set_parents(&self.pool, id, parent_ids).await {
+                    // The fields were stored: that change is announced, and
+                    // the failed re-parent reported.
+                    super::term_taps::updated(&self.pool, &tag).await;
+                    return Err(e);
+                }
                 self.invalidate_cache(&tag.category_id);
             } else {
                 tracing::warn!(%id, "tag parents not set: not this site's tag");
@@ -310,9 +327,21 @@ impl CategoryService {
     pub async fn delete_tag(&self, id: Uuid) -> Result<bool> {
         // Get tag to know which category cache to invalidate
         let tag = Tag::find_by_id(&self.pool, id).await?;
+        // Its children lose it as a parent: each is announced changed.
+        let children: Vec<Uuid> = if super::term_taps::update_wanted() {
+            sqlx::query_scalar("SELECT tag_id FROM category_tag_hierarchy WHERE parent_id = $1")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            Vec::new()
+        };
         let deleted = Tag::delete(&self.pool, id).await?;
         if deleted {
             super::term_taps::deleted(id).await;
+            for child in children {
+                super::term_taps::updated_id(&self.pool, child).await;
+            }
         }
 
         if let Some(t) = tag {

@@ -566,13 +566,53 @@ pub async fn cmd_plugin_disable(
     Ok(())
 }
 
+/// Disable `name` when the plugins could not be loaded (`why`): the status
+/// is stored disabled without calling its tap_disable, so a plugin that stops
+/// the plugins loading can still be turned off. Refused for a plugin filling
+/// a slot, as [`cmd_plugin_disable`] is.
+pub async fn cmd_plugin_disable_unloaded(
+    pool: &PgPool,
+    slots: &crate::slots::SlotChoices,
+    name: &str,
+    why: &anyhow::Error,
+) -> Result<()> {
+    if !status::is_installed(pool, name).await? {
+        bail!("plugin '{name}' is not installed.");
+    }
+    if let Some(refusal) = slots.disable_refusal(name) {
+        bail!("{refusal}");
+    }
+    eprintln!("Warning: {name}'s tap_disable was not called: {why:#}");
+    if status::set_status(pool, name, status::STATUS_DISABLED).await? {
+        println!("Plugin '{name}' disabled.");
+        crate::system_log::record_info(
+            pool,
+            "plugin",
+            &format!("plugin disabled from the CLI without its tap_disable: {name}"),
+            &[("plugin", name)],
+        )
+        .await;
+    }
+    Ok(())
+}
+
 /// Uninstall a disabled plugin through [`lifecycle::uninstall`]: its
 /// `tap_uninstall` runs, then the tables its migrations created are dropped
-/// and its migrations and status forgotten. Refused while it is enabled.
+/// and its migrations forgotten; it stays installed and disabled. Refused
+/// while it is enabled.
 pub async fn cmd_plugin_uninstall(state: &AppState, name: &str) -> Result<()> {
     let outcome = lifecycle::uninstall(state, name).await?;
     print_warnings(name, "tap_uninstall", &outcome.warnings);
-    println!("Plugin '{name}' uninstalled.");
+    if !outcome.changed {
+        println!(
+            "Plugin '{name}' has nothing to uninstall: it has not been enabled since it was installed."
+        );
+        return Ok(());
+    }
+    println!(
+        "Plugin '{name}' uninstalled: its tables are dropped and it stays installed, disabled. \
+         Enabling it sets it up afresh."
+    );
     crate::system_log::record_info(
         state.db(),
         "plugin",

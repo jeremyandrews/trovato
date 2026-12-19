@@ -803,16 +803,27 @@ use `tap_form_validate` for that.
 |-----|-------|--------|-------------|
 | `tap_enable` | None | `Result<(), String>` | After the plugin's status becomes enabled (after `tap_install` on a first enable), once on each site it then runs on. An `Err(reason)` leaves the plugin disabled and the reason is shown |
 | `tap_disable` | None | `Result<(), String>` | Before the status becomes disabled, on the same sites. An `Err` is logged and shown; the plugin is disabled anyway |
-| `tap_uninstall` | None | `Result<(), String>` | Once, for a plugin disabled everywhere, before the kernel drops the tables its migrations created and forgets its migrations and status. An `Err` is logged and shown; the uninstall completes |
+| `tap_uninstall` | None | `Result<(), String>` | Once, for a plugin disabled everywhere, before the kernel drops the tables its applied migrations created and forgets those migrations. An `Err` is logged and shown; the uninstall completes. The plugin stays installed and disabled, and its next enable sets it up afresh (migrations, `tap_install`, `tap_enable`) |
 
-Every path that enables, disables or uninstalls a plugin calls these: the
-plugin admin (`/admin/plugins`, whose Uninstall button shows on a disabled
-plugin), `trovato plugin install|enable|disable|uninstall`, `trovato site
-plugin enable|disable`, the network admin's site screen, a site's own plugin
-screen, and a config import that switches a plugin. Use them to set up what
-the plugin needs when it is turned on, to stop timers and release what it
-holds when it is turned off, and to remove its settings when it is
-uninstalled (its tables the kernel drops itself). None is given a user.
+These are called by the plugin admin (`/admin/plugins`, whose Uninstall
+button shows on a disabled plugin that has been set up),
+`trovato plugin install|enable|disable|uninstall|policy`, `trovato site
+plugin enable|disable`, the network admin's site and policy screens, a site's
+own plugin screen, a config import that switches a plugin, and a server's
+first enable of a plugin enabled by default. One action on a plugin runs at
+a time, across servers. Two cases change the status without calling the
+plugin, and say so: an installed plugin whose files the process cannot see,
+and a `trovato plugin disable` run where the plugins cannot be loaded (so a
+plugin that breaks loading can still be turned off).
+
+Uninstall drops only the tables the plugin's applied migrations created that
+no kernel migration and no other plugin's migrations create, without
+`CASCADE`; it is refused before anything runs when those tables cannot be
+known (the plugin's files are gone, or a migration file is missing from its
+manifest or cannot be read). Use these taps to set up what the plugin needs
+when it is turned on, to stop timers and release what it holds when it is
+turned off, and to remove its settings when it is uninstalled (its tables the
+kernel drops itself). None is given a user.
 
 ```rust
 use trovato_sdk::prelude::*;
@@ -848,13 +859,16 @@ site calls it on that site alone.
 | `tap_categories_term_update` | `TermEventData` | `Result<(), String>` | After a tag's fields or parents changed and the write committed, once per change |
 | `tap_categories_term_delete` | the tag's id, a JSON string | `Result<(), String>` | After a tag was deleted and the write committed |
 
-`TermEventData` is the tag as stored: `id`, `category`, `label`,
-`description`, `slug`, `parent_ids`, `weight` and `tenant` (the site the write
-was made on). The taps are notifications: an `Err` is logged and the write
-stands, and a write that rolled back calls nothing. Every writer of tags calls
-them: the categories admin, `/api/v1/tag`, config import and the workflow
-stages (tags of the `stages` category). A plugin keeping a derived index of
-tags keeps it current from these.
+`TermEventData` is the tag as stored once the write committed, read with its
+parents in one statement: `id`, `category`, `label`, `description`, `slug`,
+`parent_ids`, `weight` and `tenant` (the site whose tag it is). The taps are
+notifications: an `Err` is logged and the write stands, and a write that
+rolled back calls nothing. Every writer of tags calls them: the categories
+admin, `/api/v1/tag`, config import, the workflow stages (tags of the
+`stages` category) and `trovato generate`. Deleting a category announces a
+delete of each tag it held, and deleting a parent tag an update of each child
+it leaves. A plugin keeping a derived index of tags keeps it current from
+these.
 
 ```rust
 use trovato_sdk::plugin_tap_result;
