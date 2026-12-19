@@ -36,7 +36,7 @@ use uuid::Uuid;
 use crate::audit::{SecurityAudit, SecurityEvent, SecurityEventKind};
 use crate::file::UploadRejected;
 use crate::slots::{self, Provider};
-use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher, UserContext};
+use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher};
 
 /// Default `FILE_SCAN_MAX_BYTES`: 5 MiB. Below [`FileScanConfig::max_possible_bytes`].
 pub const DEFAULT_MAX_BYTES: u64 = 5 * 1024 * 1024;
@@ -393,7 +393,10 @@ impl FileScanService {
         let Some(tap) = slots::slot(slots::FILE_SCAN).map(|s| s.tap) else {
             return Answer::Error("the file.scan slot is not registered".into());
         };
-        let state = RequestState::new(UserContext::background(), self.services.clone());
+        let state = RequestState::new(
+            crate::services::system_account::context_or_unloaded(&self.services.db).await,
+            self.services.clone(),
+        );
         let output = match self
             .dispatcher
             .dispatch_to_plugin_outcome(tap, input, plugin, state)
