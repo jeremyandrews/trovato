@@ -932,10 +932,18 @@ impl AppState {
         //
         // Runs in a background task so the HTTP server starts immediately rather
         // than blocking for up to 150 s per plugin.
-        let pending = if writes {
+        //
+        // Only plugins this server loaded: another server, or a plugin
+        // enabled after this one read the statuses, is not ours to install.
+        // Claiming it would spend its tap_install on a server that has no
+        // handler for it and run its first tap_enable from here.
+        let pending: Vec<String> = if writes {
             plugin_status::get_pending_tap_install(&db)
                 .await
                 .context("failed to query pending tap_install")?
+                .into_iter()
+                .filter(|name| plugin_runtime.get_plugin(name).is_some())
+                .collect()
         } else {
             Vec::new()
         };
@@ -947,9 +955,15 @@ impl AppState {
         let mut tap_install_items: Option<
             tokio::sync::oneshot::Sender<(Arc<ItemService>, Arc<GatherService>)>,
         > = None;
+        // The plugins whose tap_install this server claimed: their first
+        // tap_enable follows, through `plugin::lifecycle` once the state is
+        // built (per site, and stopping the plugin if it fails).
+        let mut first_enables: Option<tokio::sync::oneshot::Receiver<Vec<String>>> = None;
         if !pending.is_empty() {
             let (items_tx, items_rx) = tokio::sync::oneshot::channel();
             tap_install_items = Some(items_tx);
+            let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel();
+            first_enables = Some(claimed_rx);
             let tap_install_db = db.clone();
             let tap_install_dispatcher = tap_dispatcher.clone();
             let tap_install_limiter = rate_limiter.clone();
@@ -971,11 +985,12 @@ impl AppState {
                     );
                     return;
                 };
+                let mut claimed = Vec::new();
                 for plugin_name in &pending {
                     // Claim before dispatching: with several servers starting
                     // together, only the one whose claim lands runs it.
                     match plugin_status::claim_tap_install(&tap_install_db, plugin_name).await {
-                        Ok(true) => {}
+                        Ok(true) => claimed.push(plugin_name.clone()),
                         Ok(false) => {
                             info!(plugin = %plugin_name, "tap_install already claimed by another server");
                             continue;
@@ -1006,7 +1021,7 @@ impl AppState {
                     install_services.set_item_service(&items);
                     install_services.set_gather_service(&gather);
                     let install_state =
-                        RequestState::new(UserContext::anonymous(), install_services);
+                        RequestState::new(UserContext::anonymous(), install_services.clone());
                     // The claim stands whatever happens; to retry, set
                     // tap_install_called = FALSE in plugin_status and restart.
                     match tap_install_dispatcher
@@ -1029,6 +1044,7 @@ impl AppState {
                         }
                     }
                 }
+                let _ = claimed_tx.send(claimed);
             });
         }
 
@@ -1503,6 +1519,9 @@ impl AppState {
         tap_services.set_gather_service(&gather);
         tap_services.set_group_service(&groups);
         tap_services.set_geo_service(&geo);
+        // The category tag taps go through this process's dispatcher from
+        // here on (`gather::term_taps`): the tag models hold no state.
+        crate::gather::term_taps::connect(tap_dispatcher.clone(), tap_services.clone());
 
         // The document conversion service, for the `doc-convert` host interface.
         // Cron holds the strong reference, as the services hold it weakly.
@@ -2107,6 +2126,18 @@ impl AppState {
                 async move { state.clear_local_invalidation(invalidation).await }
             },
         );
+
+        if let Some(claimed) = first_enables {
+            let starting = state.clone();
+            tokio::spawn(async move {
+                let Ok(claimed) = claimed.await else {
+                    return;
+                };
+                for plugin in claimed {
+                    crate::plugin::lifecycle::enable_at_start(&starting, &plugin).await;
+                }
+            });
+        }
 
         Ok(state)
     }

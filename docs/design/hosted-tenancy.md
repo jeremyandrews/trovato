@@ -124,9 +124,10 @@ that migration did not reach (`book_page`, `doc_ingest_mapping`,
 `doc_ingest_status`, `external_identity`, `pagefind_index_status`,
 `record_event`, `record_leak`, `record_legacy`): 114 tables. The
 `trovato_record_ref` tables are a reference plugin's (off by default, but it
-ships). The nine tables of the test plugins under `plugins/test_*`
+ships). The ten tables of the test plugins under `plugins/test_*`
 (`b71_form_submits`, `b83b_form_submits`, `b83b_refuse_forms`, `bg54_coded`,
-`bg54_note`, `callee_owned`, `tov_club`, `tov_manager`, `tpa_notes`) are test
+`bg54_note`, `callee_owned`, `tlt_marker`, `tov_club`, `tov_manager`,
+`tpa_notes`) are test
 fixtures, never on an install, and are not counted; the guard of part S3
 names them as fixtures so it still covers every table a migration creates.
 

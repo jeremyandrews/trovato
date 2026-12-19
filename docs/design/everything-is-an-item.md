@@ -173,7 +173,9 @@ or were wrong are marked **changed**.
   whose `tag_category` parameter resolves a slug. A built in record type,
   `category_term`, lists one category's tags in a gather.
 - **Changed**: `tap_categories_term_insert`, `_update` and `_delete` are
-  declared in `crates/wit/kernel.wit` but **never dispatched**.
+  dispatched (B611a) from every tag writer, after the write commits, with
+  a `TermEventData` (`id`, `category`, `label`, `description`, `slug`,
+  `parent_ids`, `weight`, `tenant`) or, for a delete, the tag's id.
   `tap_vocabulary_owner_access` is dispatched to the owning plugin.
 - **Changed**: stages are tags of the built in `stages` category, and
   `item.stage_id` (and the stage column of `url_alias`, `menu_link` and
@@ -1155,10 +1157,11 @@ only in a 2.0.
   comment type are added under `fields`, an addition.
 - `tap_comment_access` keeps its payload and its place in the comment rule:
   asked for edit and delete, not for view, as today.
-- `tap_categories_term_insert`, `_update` and `_delete` were never dispatched;
-  the tag items part starts dispatching them from tag item writes with the
-  payload `rules.md` planned (`term_id`, `vocabulary`, `name`, `parent_id`, and
-  `fields`). That is new behaviour on declared taps, not a change.
+- `tap_categories_term_insert`, `_update` and `_delete` are dispatched since
+  B611a, from the tag writers of today (`gather::term_taps`), with a
+  `TermEventData`. The tag items part dispatches them from tag item writes
+  with the same payload, so a plugin written against today's taps keeps
+  working, and may add the tag's `fields` by addition.
 - `tap_vocabulary_owner_access` keeps its payload.
 - `tap_item_insert`, `_update`, `_delete`, `_presave`, `_view`, `_access` fire for
   kind `content` only, exactly as today, so a plugin that mails on every new

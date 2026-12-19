@@ -200,8 +200,10 @@ async fn switch(
         };
     let plugin = posted.get("plugin").unwrap_or_default().to_string();
     let viewer = super::helpers::user_context_for(state, &user).await;
-    let result = site_plugins::set_by_member(
-        state.db(),
+    // The one per site switch (`plugin::lifecycle`): it stores the change
+    // and calls the plugin's tap_enable or tap_disable on this site.
+    let result = crate::plugin::lifecycle::switch_by_member(
+        state,
         &viewer,
         &state.network_enabled_plugins(),
         &plugin,
@@ -209,7 +211,7 @@ async fn switch(
     )
     .await;
     match result {
-        Ok(_) => {
+        Ok(outcome) => {
             tracing::info!(
                 log_type = "config", user_id = %user.id, plugin = %plugin, enabled,
                 "site plugin switched by a member"
@@ -221,15 +223,41 @@ async fn switch(
                 "The plugin is off for this site."
             };
             flash::set(session, flash::Level::Status, message).await;
+            for warning in outcome.warnings {
+                let message = if enabled {
+                    crate::i18n::UiMessage::new(
+                        "The plugin reported a problem turning on: {reason}",
+                    )
+                } else {
+                    crate::i18n::UiMessage::new(
+                        "The plugin reported a problem turning off: {reason}",
+                    )
+                };
+                flash::set(
+                    session,
+                    flash::Level::Warning,
+                    message.arg("reason", warning),
+                )
+                .await;
+            }
         }
-        Err(MemberRefusal::Denied) => {
+        Err(Ok(reason)) => {
+            flash::set(
+                session,
+                flash::Level::Error,
+                crate::i18n::UiMessage::new("The plugin could not be turned on: {reason}")
+                    .arg("reason", reason),
+            )
+            .await;
+        }
+        Err(Err(MemberRefusal::Denied)) => {
             return super::helpers::render_forbidden(refusal_message(&MemberRefusal::Denied));
         }
-        Err(MemberRefusal::Failed) => {
+        Err(Err(MemberRefusal::Failed)) => {
             tracing::error!(plugin = %plugin, "failed to store a site's plugin switch");
             return render_server_error(refusal_message(&MemberRefusal::Failed));
         }
-        Err(refusal) => {
+        Err(Err(refusal)) => {
             flash::set(session, flash::Level::Error, refusal_message(&refusal)).await;
         }
     }

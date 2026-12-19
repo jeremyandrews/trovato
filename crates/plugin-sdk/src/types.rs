@@ -3050,6 +3050,41 @@ impl AiResponse {
     }
 }
 
+/// A category tag as `tap_categories_term_insert` and
+/// `tap_categories_term_update` receive it, after the write committed.
+/// `tap_categories_term_delete` receives the deleted tag's id alone, as a
+/// JSON string.
+///
+/// ```ignore
+/// #[plugin_tap_result]
+/// pub fn tap_categories_term_update(term: TermEventData) -> Result<(), String> {
+///     reindex(&term.id, &term.label, &term.parent_ids)
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermEventData {
+    /// The tag's id (a UUID).
+    pub id: String,
+    /// The machine name of the category (vocabulary) the tag is in.
+    pub category: String,
+    /// The tag's label.
+    pub label: String,
+    /// The tag's description, if any.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The tag's slug, if any.
+    #[serde(default)]
+    pub slug: Option<String>,
+    /// The ids of the tag's parents; empty for a tag at the top level.
+    #[serde(default)]
+    pub parent_ids: Vec<String>,
+    /// The tag's weight among its siblings.
+    pub weight: i16,
+    /// The site the write was made on (a UUID): the default tenant outside
+    /// hosted tenancy.
+    pub tenant: String,
+}
+
 /// Data contributed by a plugin to a user's GDPR data export.
 ///
 /// Plugins implementing `tap_user_export` return this with their

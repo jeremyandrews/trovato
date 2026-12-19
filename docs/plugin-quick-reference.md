@@ -118,7 +118,11 @@ refuses the call with a documented error rather than truncating it.
 | **Slots** | `tap_slot_geo_geocode` | `GeocodeRequest {v, address (at most 512 chars), country?, language?}` | `GeocodeResponse`: `found {latitude, longitude, label, accuracy}`, `not_found`, `temporary` (falls over), `permanent`. Called only on a plugin the operator chose (`SLOT_GEO_GEOCODE`); manifest `[slots] provides = ["geo.geocode"]`, optional `[slots.min_interval_ms] "geo.geocode" = 1000`. See [design/slots.md](design/slots.md), [deployment/geocoding.md](deployment/geocoding.md) |
 | **Slots** | `tap_slot_file_scan` | `FileScanRequest {v, sha256, size, content_type, filename, bytes? (base64)}` | `FileScanResponse`: `clean`, `infected {signature}`, `error {message}`. Called only on a plugin the operator chose (`SLOT_FILE_SCAN`); manifest `[slots] provides = ["file.scan"]` and `[slots.input] "file.scan" = "bytes"` or `"hash"` (default `hash`: no bytes). Must not declare `db` or `mail`. See [design/slots.md](design/slots.md) |
 | **Lifecycle** | `tap_install` | - | `Result<(), String>` |
-| **Lifecycle** | `tap_enable`, `tap_disable` | declared in the WIT, not called by the kernel yet | |
+| **Lifecycle** | `tap_enable` | - | `Result<(), String>`: after the status becomes enabled, per site it runs on; `Err` leaves it disabled |
+| **Lifecycle** | `tap_disable` | - | `Result<(), String>`: before the status becomes disabled; `Err` is shown, the disable completes |
+| **Lifecycle** | `tap_uninstall` | - | `Result<(), String>`: once, before the kernel drops the plugin's tables; `Err` is shown, the uninstall completes |
+| **Categories** | `tap_categories_term_insert`, `_update` | `TermEventData {id, category, label, description, slug, parent_ids, weight, tenant}` | `Result<(), String>`, after the write committed |
+| **Categories** | `tap_categories_term_delete` | the tag's id (a JSON string) | `Result<(), String>`, after the delete committed |
 
 ---
 

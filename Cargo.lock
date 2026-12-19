@@ -6504,6 +6504,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_lifecycle_taps"
+version = "0.107.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_mail_slot_faulty"
 version = "0.107.0"
 dependencies = [

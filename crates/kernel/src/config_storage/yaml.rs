@@ -909,6 +909,8 @@ pub async fn import_config_with_env(
     // Phase 3: save in dependency order. Everything here has already been
     // validated, so a failure means the storage layer rejected a valid entity.
     let mut tag_parents: Vec<(String, Uuid, Vec<Uuid>)> = Vec::new();
+    // Each imported tag, and whether it was there before the import.
+    let mut saved_tags: Vec<(Uuid, bool)> = Vec::new();
     let mut role_grants: Vec<(String, Uuid, Vec<String>)> = Vec::new();
 
     let order: Vec<&str> = ENTITY_TYPE_ORDER
@@ -940,12 +942,34 @@ pub async fn import_config_with_env(
         let Some(entities) = parsed.get(entity_type) else {
             continue;
         };
+        // The category tag taps are loaded before the first tag or stage is
+        // written; when they cannot be, those files are not written.
+        if (entity_type == entity_types::TAG || entity_type == entity_types::STAGE)
+            && let Err(e) = storage.prepare_taps().await
+        {
+            for pe in entities {
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!("not written: {e:#}"),
+                });
+            }
+            continue;
+        }
 
         // `menu_link.parent_id` is a foreign key onto the same table, so a child
         // saved before its parent is rejected by the database. The group arrives
-        // sorted by filename, which says nothing about tree order.
+        // sorted by filename, which says nothing about tree order. A plugin is
+        // enabled after the plugins it depends on, which enabling checks.
         let ordered: Vec<&ParsedEntity> = if entity_type == entity_types::MENU_LINK {
             order_menu_links_parents_first(entities)
+        } else if entity_type == entity_types::PLUGIN_STATUS {
+            order_plugins_dependencies_first(entities, |name| {
+                storage
+                    .plugins()
+                    .and_then(|p| p.info(name))
+                    .map(|info| info.dependencies.clone())
+                    .unwrap_or_default()
+            })
         } else {
             entities.iter().collect()
         };
@@ -954,6 +978,29 @@ pub async fn import_config_with_env(
         let mut saved_items = Vec::new();
 
         for pe in ordered {
+            // A tag's tap runs once the import has written it and its parents
+            // (below): insert for a tag that was not there before.
+            let tag_before = if entity_type == entity_types::TAG
+                && crate::gather::term_taps::wanted()
+            {
+                match pe.entity.id().parse::<Uuid>() {
+                    // A failed read cannot say the tag is new: it is
+                    // announced as changed, never as a false insert.
+                    Ok(id) => Some((
+                        id,
+                        Tag::find_by_id(pool, id).await.map_or_else(
+                            |e| {
+                                tracing::warn!(tag = %id, error = %e, "failed to read a tag before importing it");
+                                true
+                            },
+                            |found| found.is_some(),
+                        ),
+                    )),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
             if let Err(e) = storage.save(&pe.entity).await {
                 failures.push(ConfigImportFailure {
                     filename: pe.filename.clone(),
@@ -962,6 +1009,9 @@ pub async fn import_config_with_env(
                 continue;
             }
             count += 1;
+            if let Some(tag) = tag_before {
+                saved_tags.push(tag);
+            }
             if entity_type == entity_types::ITEM
                 && let Ok(id) = pe.entity.id().parse::<Uuid>()
             {
@@ -1036,6 +1086,15 @@ pub async fn import_config_with_env(
                 filename: filename.clone(),
                 error: format!("failed to set parents for tag {tag_id}: {e:#}"),
             });
+        }
+    }
+
+    // Every tag and its parents are written: each imported tag's tap, once.
+    for (tag_id, existed) in &saved_tags {
+        if *existed {
+            crate::gather::term_taps::updated_id(pool, *tag_id).await;
+        } else {
+            crate::gather::term_taps::inserted_id(pool, *tag_id).await;
         }
     }
 
@@ -3082,6 +3141,46 @@ async fn validate_menu_link_parents(
 /// still emits whatever is left if it ever does not: an ordering helper that can
 /// spin is worse than one that hands the database an order it rejects with a
 /// message.
+/// `plugin_status` entities ordered so each plugin comes after the plugins
+/// it depends on (`dependencies_of`, from its manifest), names otherwise in
+/// file order. A dependency cycle, which no plugin can be enabled through,
+/// keeps file order for the plugins in it.
+fn order_plugins_dependencies_first<F>(
+    entities: &[ParsedEntity],
+    dependencies_of: F,
+) -> Vec<&ParsedEntity>
+where
+    F: Fn(&str) -> Vec<String>,
+{
+    let names: Vec<String> = entities.iter().map(|pe| pe.entity.id()).collect();
+    let mut placed = HashSet::new();
+    let mut ordered = Vec::with_capacity(entities.len());
+    while ordered.len() < entities.len() {
+        let before = ordered.len();
+        for (pe, name) in entities.iter().zip(&names) {
+            if placed.contains(name) {
+                continue;
+            }
+            let waiting = dependencies_of(name)
+                .iter()
+                .any(|dep| dep != name && names.contains(dep) && !placed.contains(dep));
+            if !waiting {
+                placed.insert(name.clone());
+                ordered.push(pe);
+            }
+        }
+        if ordered.len() == before {
+            // A cycle: the rest in file order.
+            for (pe, name) in entities.iter().zip(&names) {
+                if placed.insert(name.clone()) {
+                    ordered.push(pe);
+                }
+            }
+        }
+    }
+    ordered
+}
+
 fn order_menu_links_parents_first(entities: &[ParsedEntity]) -> Vec<&ParsedEntity> {
     let in_set: HashSet<Uuid> = entities
         .iter()
@@ -4627,5 +4726,49 @@ parents:
         assert_eq!(vars.len(), 2);
         assert_eq!(vars[0].filename, "variable.aaa_first.yml");
         assert_eq!(vars[1].filename, "variable.zzz_last.yml");
+    }
+
+    fn plugin_status(name: &str) -> ParsedEntity {
+        ParsedEntity {
+            filename: format!("plugin_status.{name}.yml"),
+            entity: ConfigEntity::PluginStatus(super::super::ConfigPluginStatus {
+                name: name.to_string(),
+                enabled: true,
+            }),
+            tag_parents: Vec::new(),
+            role_permissions: None,
+        }
+    }
+
+    /// A plugin is enabled after the plugins it depends on, whatever its file
+    /// sorts as: `trovato_config_translation` depends on `trovato_locale`.
+    #[test]
+    fn plugin_statuses_are_saved_dependencies_first() {
+        let entities = vec![
+            plugin_status("trovato_config_translation"),
+            plugin_status("trovato_locale"),
+            plugin_status("unrelated"),
+        ];
+        let ordered = order_plugins_dependencies_first(&entities, |name| match name {
+            "trovato_config_translation" => vec!["trovato_locale".to_string()],
+            _ => Vec::new(),
+        });
+        let names: Vec<String> = ordered.iter().map(|pe| pe.entity.id()).collect();
+        assert_eq!(
+            names,
+            ["trovato_locale", "unrelated", "trovato_config_translation"]
+        );
+    }
+
+    /// A cycle keeps file order rather than dropping a plugin.
+    #[test]
+    fn a_dependency_cycle_keeps_every_plugin_in_file_order() {
+        let entities = vec![plugin_status("a"), plugin_status("b")];
+        let ordered = order_plugins_dependencies_first(&entities, |name| match name {
+            "a" => vec!["b".to_string()],
+            _ => vec!["a".to_string()],
+        });
+        let names: Vec<String> = ordered.iter().map(|pe| pe.entity.id()).collect();
+        assert_eq!(names, ["a", "b"]);
     }
 }
