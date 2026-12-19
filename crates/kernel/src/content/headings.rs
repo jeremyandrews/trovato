@@ -33,6 +33,8 @@ pub struct Heading {
 }
 
 /// A comment, or a whole start or end tag with its attributes.
+// A literal pattern, so the `expect` can only fail in development.
+#[allow(clippy::expect_used)]
 static TAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?s)<!--.*?-->|<(/?)([A-Za-z][A-Za-z0-9-]*)((?:\s+[^\s"'>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*/?>"#,
@@ -41,6 +43,8 @@ static TAG: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// One attribute of a start tag.
+// A literal pattern, so the `expect` can only fail in development.
+#[allow(clippy::expect_used)]
 static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?"#)
         .expect("the attribute pattern is valid")
@@ -209,10 +213,12 @@ fn slug(text: &str, n: usize) -> String {
 /// `id`, or `id-2`, `id-3` and so on: the first not in `taken`, which is
 /// then taken.
 fn unique(id: &str, taken: &mut HashSet<String>) -> String {
-    let chosen = std::iter::once(id.to_string())
-        .chain((2..).map(|n| format!("{id}-{n}")))
-        .find(|candidate| !taken.contains(candidate))
-        .expect("an unbounded range has a free suffix");
+    let mut chosen = id.to_string();
+    let mut n = 1;
+    while taken.contains(&chosen) {
+        n += 1;
+        chosen = format!("{id}-{n}");
+    }
     taken.insert(chosen.clone());
     chosen
 }

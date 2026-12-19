@@ -1007,7 +1007,9 @@ async fn view_item(
         .render_page(&item_path, &item.title, &item_html, &mut context)
         .map_err(|e| AppError::internal_ctx(e, "render item page"))?;
 
-    Ok(Html(crate::content::headings::settle(&page_html, &headings)))
+    Ok(Html(crate::content::headings::settle(
+        &page_html, &headings,
+    )))
 }
 
 /// Render an item's fields as its page shows them, through the display plan
