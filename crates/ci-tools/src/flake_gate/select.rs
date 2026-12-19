@@ -728,9 +728,48 @@ fn low(s: &BTreeSet<usize>) -> usize {
 /// The tests the change set since `base` selects, and notes for the printout.
 pub fn select(root: &Path, base: &str) -> Result<(Vec<Pick>, Vec<String>), Fail> {
     let pkgs = workspace_packages(root)?;
+    let (changes, anchors) = changed_lines(root, base)?;
+    let files = changed_files(root, base)?;
+    select_changes(root, &pkgs, &changes, &anchors, &files)
+}
+
+/// The shared test fixture's Rust files, as git tracks them: every file of
+/// [`SHARED_HELPER_DIRS`] and of a package's `tests/common/`.
+pub fn shared_fixture_files(root: &Path, pkgs: &[Package]) -> Result<Vec<String>, Fail> {
+    Ok(splitlines(&git(root, &["ls-files", "--", "*.rs"])?)
+        .into_iter()
+        .filter(|f| {
+            SHARED_HELPER_DIRS.iter().any(|d| f.starts_with(d))
+                || owning_package(pkgs, f).is_some_and(|p| p.rel(f).starts_with("tests/common/"))
+        })
+        .filter(|f| root.join(f).is_file())
+        .map(str::to_string)
+        .collect())
+}
+
+/// The full selection (`--all`): what a change to every line of the shared
+/// test fixture selects, by the same rules as [`select`], whatever the diff.
+/// Every test that uses a shared helper, directly or through another, and
+/// the shared helper crates' own unit tests.
+pub fn select_all(root: &Path) -> Result<(Vec<Pick>, Vec<String>), Fail> {
+    let pkgs = workspace_packages(root)?;
+    let files = shared_fixture_files(root, &pkgs)?;
+    let changes: Changes = files.iter().map(|f| (f.clone(), None)).collect();
+    select_changes(root, &pkgs, &changes, &Anchors::new(), &files)
+}
+
+/// The tests a change set selects: `changes` and `anchors` as
+/// [`changed_lines`] gives them, `files` as [`changed_files`] does.
+fn select_changes(
+    root: &Path,
+    pkgs: &[Package],
+    changes: &Changes,
+    anchors: &Anchors,
+    files: &[String],
+) -> Result<(Vec<Pick>, Vec<String>), Fail> {
+    let pkgs = pkgs.to_vec();
     let by_name: BTreeMap<String, Package> =
         pkgs.iter().map(|p| (p.name.clone(), p.clone())).collect();
-    let (changes, anchors) = changed_lines(root, base)?;
     let mut s = Selector {
         root,
         src: Sources::new(root),
@@ -745,7 +784,7 @@ pub fn select(root: &Path, base: &str) -> Result<(Vec<Pick>, Vec<String>), Fail>
     let mut unit_seeds: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let none = BTreeSet::new();
 
-    for (path, lines) in &changes {
+    for (path, lines) in changes {
         let Some(pkg) = owning_package(&pkgs, path) else {
             continue;
         };
@@ -1012,7 +1051,7 @@ pub fn select(root: &Path, base: &str) -> Result<(Vec<Pick>, Vec<String>), Fail>
     // that name the file, a directory it is in, or the plugin are selected;
     // a shared helper that names one counts as changed.
     let mut fixture_tokens: BTreeMap<String, String> = BTreeMap::new();
-    for f in changed_files(root, base)? {
+    for f in files.iter().cloned() {
         if let Some(m) = TEST_PLUGIN.captures(&f) {
             let t = m.get(1).map_or("", |g| g.as_str()).to_string();
             fixture_tokens.entry(t).or_insert(f);

@@ -9,6 +9,8 @@
 #   ./scripts/flake-gate.sh                      # against origin/main
 #   ./scripts/flake-gate.sh --base <ref>         # against another base
 #   ./scripts/flake-gate.sh --select-only        # print the selection only
+#   ./scripts/flake-gate.sh --all                # what a change to the whole shared
+#                                                # test fixture selects, whatever the diff
 #
 # FLAKE_GATE_SEED=<n> repeats a failed gate's shuffle order.
 set -euo pipefail
