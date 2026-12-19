@@ -5,6 +5,6 @@
 --
 -- CONCURRENTLY, alone in this no-transaction file, so building it does not
 -- block writes to `file_managed`. It sorts after
--- `20261231003500_media_kind.sql`, which adds the column.
+-- `20261231003600_media_kind.sql`, which adds the column.
 CREATE INDEX CONCURRENTLY idx_file_managed_media_id
     ON file_managed (media_id) WHERE media_id IS NOT NULL;

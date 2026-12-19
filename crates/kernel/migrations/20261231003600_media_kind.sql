@@ -15,7 +15,7 @@
 -- Compatible: a new row, a nullable column with no default, which the
 -- previous release never reads, and a trigger that only acts on a file a
 -- media item owns. The index is
--- 20261231003501_file_managed_media_id_index.sql, built concurrently.
+-- 20261231003601_file_managed_media_id_index.sql, built concurrently.
 
 INSERT INTO item_kind (name, code, searchable) VALUES ('media', 5, false)
 ON CONFLICT (name) DO NOTHING;
