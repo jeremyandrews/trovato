@@ -4,7 +4,10 @@
 #
 #   ci-wait-prebuilt.sh RUN_ID ATTEMPT   that run's artifact, Build tests of that attempt
 #   ci-wait-prebuilt.sh --sha SHA EVENT  the newest ci.yml run of commit SHA for EVENT
-#                                        (the Flake gate's own workflow), its latest attempt
+#                                        (the Flake gate's own workflow), its latest attempt;
+#                                        EVENT may be a comma-separated list, asked in order
+#                                        on each poll (`push,workflow_dispatch` on `main`,
+#                                        whose push run a Markdown-only commit skips)
 #
 # Polls the run's artifacts every 20 s and Build tests' conclusion every
 # third poll: about 30 calls for a build of eight minutes, so several runs at
@@ -26,8 +29,12 @@ if [ "${1:-}" = --sha ]; then
   # The CI run starts from the same push; it may take a moment to appear.
   n=0
   while :; do
-    run=$(gh api "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&event=$event&per_page=1" \
-      --jq '.workflow_runs[0].id // ""' 2> /dev/null || true)
+    run=""
+    for e in ${event//,/ }; do
+      run=$(gh api "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&event=$e&per_page=1" \
+        --jq '.workflow_runs[0].id // ""' 2> /dev/null || true)
+      [ -n "$run" ] && break
+    done
     [ -n "$run" ] && break
     n=$((n + 1))
     if [ "$n" -ge 30 ]; then

@@ -32,7 +32,7 @@ on:
   # to the whole shared test fixture selects (`flake-gate --all`), so the
   # gate's state on `main` can be checked: `gh workflow run flake-gate.yml
   # --ref main -f select=all`. On `main` it waits for the push CI run of the
-  # head commit. A pull request ignores the input.
+  # head commit, or one dispatched on it. A pull request ignores the input.
   workflow_dispatch:
     inputs:
       select:
@@ -187,8 +187,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          # `main` has no dispatched CI run of its head, but its push run.
-          EVENT: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'push' || github.event_name }}
+          # On `main`, its push run of the head, else one dispatched on it
+          # (a Markdown-only commit gets no push run).
+          EVENT: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'push,workflow_dispatch' || github.event_name }}
         run: ./scripts/ci-wait-prebuilt.sh --sha "$SHA" "$EVENT"
       - uses: actions/download-artifact@v4
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
