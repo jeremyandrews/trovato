@@ -169,7 +169,7 @@ async fn create_administrator(
     Ok(user)
 }
 
-/// The role the installer's account holds: `administrator` when it is
+/// The role the installer's account holds, found by its machine name: `administrator` when it is
 /// already a role with the every permission setting or has no members (the
 /// migration creates it), else a role of a free name, so installing never
 /// promotes the existing members of an ordinary role of that name.
@@ -181,7 +181,7 @@ pub async fn administrator_role_in(tx: &mut sqlx::PgConnection) -> Result<uuid::
     use crate::models::role::ADMINISTRATOR_ROLE_NAME as NAME;
     let existing = sqlx::query_as::<_, (uuid::Uuid, bool, bool)>(
         "SELECT r.id, r.is_admin, EXISTS (SELECT 1 FROM user_roles ur WHERE ur.role_id = r.id) \
-         FROM roles r WHERE r.name = $1",
+         FROM roles r WHERE r.machine_name = $1 AND r.tenant_id IS NULL",
     )
     .bind(NAME)
     .fetch_optional(&mut *tx)

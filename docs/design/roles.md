@@ -134,6 +134,15 @@ them.
 Before and after, over seeded users and sites, every account holds the same
 permissions, which `role_machine_names_migration_test` asserts.
 
+## Administrator
+
+A role also carries `is_admin` (BG94): holding any role with it grants every
+permission, and the network's administrators hold the role whose machine name
+is `administrator`, which `20261231003500_incompatible_administrator_role.sql`
+finds by that machine name and creates when it is missing. Its label is free to
+change like any other. See [Design-Web-Layer.md](Design-Web-Layer.md) for the
+permission rule and the last administrator guard.
+
 ## Not in this change
 
-Administrator as a role (BG94), principals (BG95) and new permissions.
+Principals (BG95) and new permissions.
