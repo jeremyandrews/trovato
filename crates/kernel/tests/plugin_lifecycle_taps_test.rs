@@ -147,6 +147,25 @@ async fn set_variable(app: &TestApp, name: &str, value: &str) {
     .unwrap();
 }
 
+/// The fixture's status row and every variable it holds, on any site: what
+/// a failed assertion on its recorded calls prints.
+async fn fixture_state(app: &TestApp) -> String {
+    let status: Option<(i16, bool)> =
+        sqlx::query_as("SELECT status, tap_install_called FROM plugin_status WHERE name = $1")
+            .bind(PLUGIN)
+            .fetch_optional(&app.db)
+            .await
+            .unwrap();
+    let variables: Vec<(String, Uuid, Value)> = sqlx::query_as(
+        "SELECT key, tenant_id, value FROM site_config WHERE key LIKE $1 ORDER BY key, tenant_id",
+    )
+    .bind(format!("plugin.{PLUGIN}.%"))
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    format!("status (status, tap_install_called): {status:?}; variables: {variables:?}")
+}
+
 async fn stored_status(app: &TestApp) -> Option<i16> {
     sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
         .bind(PLUGIN)
@@ -1307,7 +1326,12 @@ fn a_first_enable_at_start_that_fails_stops_the_plugin() {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(disabled, "the failed first enable stopped the plugin");
-        assert_eq!(lifecycle_calls(app).await, json!(["install", "enable"]));
+        assert_eq!(
+            lifecycle_calls(app).await,
+            json!(["install", "enable"]),
+            "{}",
+            fixture_state(app).await
+        );
     });
 }
 
@@ -1374,7 +1398,12 @@ fn a_server_without_the_plugin_leaves_its_install_to_one_that_has_it() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert_eq!(calls, json!(["install", "enable"]));
+        assert_eq!(
+            calls,
+            json!(["install", "enable"]),
+            "{}",
+            fixture_state(app).await
+        );
         assert_eq!(stored_status(app).await, Some(status::STATUS_ENABLED));
     });
 }
