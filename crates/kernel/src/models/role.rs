@@ -16,15 +16,24 @@ pub mod well_known {
     /// Authenticated user role (assigned to all logged-in users).
     pub const AUTHENTICATED_ROLE_ID: Uuid = Uuid::from_u128(2);
 
-    /// The anonymous role's name, as the migration seeds it.
-    pub const ANONYMOUS_ROLE_NAME: &str = "anonymous user";
+    /// The anonymous role's machine name: what kernel code, group role
+    /// mappings, limits and budgets refer to it by. It never changes, whatever
+    /// the role is called.
+    pub const ANONYMOUS_MACHINE_NAME: &str = "anonymous";
 
-    /// The authenticated role's name, as the migration seeds it.
-    pub const AUTHENTICATED_ROLE_NAME: &str = "authenticated user";
+    /// The authenticated role's machine name, as above.
+    pub const AUTHENTICATED_MACHINE_NAME: &str = "authenticated";
 
-    /// The `system` role the background service account holds, as the
-    /// migration seeds it.
-    pub const SYSTEM_ROLE_NAME: &str = "system";
+    /// The anonymous role's label as the migration seeds it, which an
+    /// administrator may change. Only ever shown, never matched.
+    pub const ANONYMOUS_ROLE_LABEL: &str = "anonymous user";
+
+    /// The authenticated role's label as the migration seeds it.
+    pub const AUTHENTICATED_ROLE_LABEL: &str = "authenticated user";
+
+    /// The machine name of the `system` role the background service account
+    /// holds, as the migration seeds it.
+    pub const SYSTEM_MACHINE_NAME: &str = "system";
 }
 
 /// Permissions the kernel itself defines.
@@ -392,7 +401,7 @@ pub fn implicit_grant_holds_on_site(from_network: bool, tenant: Uuid, permission
 /// and the permissions they grant, network only permissions already removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SiteAssignments {
-    /// The names of the site's own roles the user holds there (`local_name`).
+    /// The machine names of the site's own roles the user holds there.
     pub roles: Vec<String>,
     /// Whether one of the roles assigned there has `is_admin`: the user then
     /// holds every permission on this site, and on no other.
@@ -441,10 +450,80 @@ impl GrantDiff {
     }
 }
 
+/// The longest a machine name may be.
+pub const MACHINE_NAME_MAX: usize = 64;
+
+/// Whether `name` is a well formed role machine name: lowercase letters,
+/// digits and underscores, starting with a letter or digit, at most
+/// [`MACHINE_NAME_MAX`] long.
+pub fn is_valid_machine_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MACHINE_NAME_MAX
+        && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// A label as a machine name: lowercased, every run of other characters one
+/// underscore, none at either end. The database applies the same rule
+/// (`role_machine_name_slug`) to a role inserted without one, except for a
+/// label with no letter or digit: this returns an empty string, so the admin
+/// form and a config import ask for a name, while the database falls back to
+/// `role` for code that inserts a role directly.
+pub fn machine_name_from_label(label: &str) -> String {
+    let mut out = String::new();
+    for c in label.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    // Room for a numeric suffix within [`MACHINE_NAME_MAX`].
+    out.truncate(56);
+    out.trim_end_matches('_').to_string()
+}
+
+/// The machine name a stored reference to a role means. A machine name is
+/// itself; the two implicit roles' names from before machine names
+/// (`anonymous user`, `authenticated user`) are `anonymous` and
+/// `authenticated`; any other name is read as a label and folded the way the
+/// migration derived machine names ([`machine_name_from_label`]). Applied where
+/// a caller hands the kernel a role reference to store (a group type's site
+/// roles), so a plugin or a file written against the old names keeps mapping
+/// the role it meant instead of silently mapping none.
+pub fn machine_name_of_reference(name: &str) -> String {
+    if is_valid_machine_name(name) {
+        return name.to_string();
+    }
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case(well_known::ANONYMOUS_ROLE_LABEL) {
+        return well_known::ANONYMOUS_MACHINE_NAME.to_string();
+    }
+    if trimmed.eq_ignore_ascii_case(well_known::AUTHENTICATED_ROLE_LABEL) {
+        return well_known::AUTHENTICATED_MACHINE_NAME.to_string();
+    }
+    machine_name_from_label(trimmed)
+}
+
 /// Role record.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Role {
     pub id: Uuid,
+    /// The role's machine name: lowercase letters, digits and underscores,
+    /// unique among the network's roles (and among a site's own), fixed once
+    /// the role exists. Every reference to a role (a group rule's site roles,
+    /// an upload limit, an AI budget, a rate limit, a config file) names it by
+    /// this and never by the label. A config file written before machine names
+    /// existed omits it, and one is derived from the label on import.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub machine_name: String,
+    /// The label: what a person reads, free to change. Stored in the `name`
+    /// column and written as `label` in a config file (`name` is read as an
+    /// alias, for files from before machine names).
+    #[serde(rename = "label", alias = "name")]
     pub name: String,
     /// Defaults to the time of deserialization, so a hand-written config file
     /// may omit it the way it may for every other config entity.
@@ -475,7 +554,7 @@ impl Role {
         id: Uuid,
     ) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
-            "SELECT id, name, created, is_admin FROM roles WHERE id = $1 AND tenant_id IS NULL",
+            "SELECT id, machine_name, name, created, is_admin FROM roles WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(id)
         .fetch_optional(pool)
@@ -485,10 +564,29 @@ impl Role {
         Ok(role)
     }
 
-    /// Find a network role by name (never a site's own role).
+    /// Find a network role by its machine name (never a site's own role).
+    pub async fn find_by_machine_name<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        machine_name: &str,
+    ) -> Result<Option<Self>> {
+        let role = sqlx::query_as::<_, Role>(
+            "SELECT id, machine_name, name, created, is_admin FROM roles \
+             WHERE machine_name = $1 AND tenant_id IS NULL",
+        )
+        .bind(machine_name)
+        .fetch_optional(pool)
+        .await
+        .context("failed to fetch role by machine name")?;
+
+        Ok(role)
+    }
+
+    /// Find a network role by its label (never a site's own role). A label
+    /// is for people: it is how a duplicate label is refused, never how a
+    /// role is referred to.
     pub async fn find_by_name(pool: &PgPool, name: &str) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
-            "SELECT id, name, created, is_admin FROM roles WHERE name = $1 AND tenant_id IS NULL",
+            "SELECT id, machine_name, name, created, is_admin FROM roles WHERE name = $1 AND tenant_id IS NULL",
         )
         .bind(name)
         .fetch_optional(pool)
@@ -513,7 +611,9 @@ impl Role {
             .collect())
     }
 
-    /// Create a new role.
+    /// Create a role from its label; the database derives its machine name
+    /// from the label, made unique with a numeric suffix when the name is
+    /// taken. Use [`Self::create_with_machine_name`] to choose it.
     pub async fn create<'e, E: sqlx::PgExecutor<'e>>(pool: E, name: &str) -> Result<Self> {
         let id = Uuid::now_v7();
 
@@ -545,7 +645,35 @@ impl Role {
         .context("failed to set the administrator property of a role")
     }
 
-    /// Update a role's name.
+    /// Create a role with the machine name given, which must be well formed
+    /// ([`is_valid_machine_name`]) and unused among the network's roles. It
+    /// is the role's for good.
+    pub async fn create_with_machine_name<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        machine_name: &str,
+        label: &str,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            is_valid_machine_name(machine_name),
+            "a role's machine name is lowercase letters, digits and underscores"
+        );
+        let id = Uuid::now_v7();
+
+        let role = sqlx::query_as::<_, Role>(
+            "INSERT INTO roles (id, machine_name, name) VALUES ($1, $2, $3) RETURNING *",
+        )
+        .bind(id)
+        .bind(machine_name)
+        .bind(label)
+        .fetch_one(pool)
+        .await
+        .context("failed to create role")?;
+
+        Ok(role)
+    }
+
+    /// Change a role's label. Its machine name is not an argument and is not
+    /// written: nothing that refers to the role reads the label.
     pub async fn update<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
         id: Uuid,
@@ -759,8 +887,9 @@ impl Role {
         Ok(roles)
     }
 
-    /// The role names each of `user_ids` holds, `(user_id, name)` by name: one
-    /// query for a page of the people list.
+    /// The labels of the roles each of `user_ids` holds, `(user_id, label)` by
+    /// label: one query for a page of the people list. A label is unique among
+    /// roles (`roles.name`), so a caller tells a role by it.
     pub async fn names_for_users(pool: &PgPool, user_ids: &[Uuid]) -> Result<Vec<(Uuid, String)>> {
         sqlx::query_as::<_, (Uuid, String)>(
             "SELECT ur.user_id, r.name FROM user_roles ur \
@@ -822,7 +951,7 @@ impl Role {
     ) -> Result<SiteAssignments> {
         let rows = sqlx::query_as::<_, (String, bool, Option<String>)>(
             r#"
-            SELECT COALESCE(r.local_name, r.name), r.is_admin, rp.permission
+            SELECT r.machine_name, r.is_admin, rp.permission
             FROM user_tenant_role utr
             JOIN user_tenant ut
               ON ut.user_id = utr.user_id AND ut.tenant_id = utr.tenant_id AND ut.is_active
@@ -830,15 +959,15 @@ impl Role {
             LEFT JOIN role_permissions rp ON rp.role_id = r.id
             WHERE utr.user_id = $1 AND utr.tenant_id = $2
             UNION ALL
-            SELECT r.local_name, false, rp.permission
+            SELECT r.machine_name, false, rp.permission
             FROM roles r
             LEFT JOIN role_permissions rp ON rp.role_id = r.id
-            WHERE r.tenant_id = $2 AND r.local_name = $3
+            WHERE r.tenant_id = $2 AND r.machine_name = $3
             "#,
         )
         .bind(user_id)
         .bind(tenant)
-        .bind(well_known::AUTHENTICATED_ROLE_NAME)
+        .bind(well_known::AUTHENTICATED_MACHINE_NAME)
         .fetch_all(pool)
         .await
         .context("failed to get the user's roles on the site")?;
@@ -873,11 +1002,11 @@ impl Role {
         let rows = sqlx::query_as::<_, (bool, String)>(
             "SELECT r.tenant_id IS NULL, rp.permission FROM roles r \
              JOIN role_permissions rp ON rp.role_id = r.id \
-             WHERE r.id = $1 OR (r.tenant_id = $2 AND r.local_name = $3)",
+             WHERE r.id = $1 OR (r.tenant_id = $2 AND r.machine_name = $3)",
         )
         .bind(well_known::ANONYMOUS_ROLE_ID)
         .bind(tenant)
-        .bind(well_known::ANONYMOUS_ROLE_NAME)
+        .bind(well_known::ANONYMOUS_MACHINE_NAME)
         .fetch_all(pool)
         .await
         .context("failed to get the anonymous permissions on the site")?;

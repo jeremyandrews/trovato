@@ -503,12 +503,14 @@ pub async fn inject_site_context_for(
         context.insert("stage_preview", &banner);
     }
 
-    // The viewer's real role names: `administrator` is a role like any other.
+    // The viewer's real role machine names: `administrator` is a role like
+    // any other.
     let mut user_roles = viewer.roles().to_vec();
     if user_roles.is_empty() {
-        user_roles.push("anonymous user".to_string());
+        user_roles.push(crate::models::role::well_known::ANONYMOUS_MACHINE_NAME.to_string());
         if viewer.authenticated {
-            user_roles.push("authenticated user".to_string());
+            user_roles
+                .push(crate::models::role::well_known::AUTHENTICATED_MACHINE_NAME.to_string());
         }
     }
     // Whether to show the "Admin" link, so it asks the question `/admin` itself
