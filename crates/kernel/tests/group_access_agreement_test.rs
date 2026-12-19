@@ -1495,10 +1495,10 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_sites() {
                     sqlx::query(sql).bind(&sites).execute(&db).await.ok();
                 }
                 // One statement per site, never `id = ANY`: deleting a site
-                // locks its `system` role, and creating or deleting a network
-                // type (the `item_type` grant triggers) locks every site's
-                // `system` role in another order. Two sites in one statement
-                // deadlock with a concurrent type seed (BG106e).
+                // locks its `system` role and that role's grants, while creating
+                // a network type locks every site's `system` role, and deleting
+                // one every site's grant for it, in another order. Two sites in
+                // one statement deadlock with a concurrent type seed (BG106e).
                 for site in &sites {
                     sqlx::query("DELETE FROM tenant WHERE id = $1")
                         .bind(site)

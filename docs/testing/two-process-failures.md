@@ -30,11 +30,12 @@ runs, so a target that is not here may still collide on a later run.
 | [Whole-network page size](#whole-network-page-size) | 3 | the permission grid, which lists every role, past a 4 MiB read cap |
 | [Shared rate-limit bucket](#shared-rate-limit-bucket) | 2 | a rate-limit key both copies fill |
 | [Fixed Redis database](#fixed-redis-database) | 1 | `performance_test`'s Redis database 13 |
-| [Lock order across sites](#lock-order-across-sites) | 1 | every site's `system` role, which a network type's triggers lock in another order than a multi-site delete |
 | [Not a collision](#not-a-collision) | 1 | `tokenizer_parity` fails the same way in both lanes |
 
 The counts are of the two first runs. BG106b added 51 rows for targets it
 changed for the same reasons; each class section gives the new total.
+BG106e found one more class, outside those runs:
+[lock order across sites](#lock-order-across-sites).
 
 ## The gate on this pull request
 
@@ -453,7 +454,7 @@ life, and links its plugins in a directory of its own.
 
 ## Lock order across sites
 
-**Shared thing.** The `system` role of every site. Inserting a network
+**Shared thing.** The `system` role of every site, and its grants. Inserting a network
 item type runs `item_type_grant_system_create`, which grants `create
 <type> content` to every `system` role, network and site, `FOR KEY SHARE`
 of each role in the order it scans `roles`. Deleting a network type runs
@@ -463,7 +464,7 @@ grants.
 
 **Why.** A cleanup that deleted two sites in one statement
 (`DELETE FROM tenant WHERE id = ANY($1)`) locked the first site's roles and
-then waited for the second's, while a concurrent type insert or delete held
+grants and then waited for the second's, while a concurrent type insert or delete held
 the second and waited for the first: a deadlock. With
 `log_lock_waits = on` and `deadlock_timeout = 100ms`, 20 two process runs
 of `tenant_isolation_test` alone (before the fix) logged two:
