@@ -721,7 +721,9 @@ impl Sql<'_> {
 /// given the types governing `op` ([`GroupTypeSet::predicate_applies`]):
 /// [`rule::group_decision`] as SQL. The predicate is false exactly on the
 /// rows it denies, and the governed expression true exactly on the rows it
-/// allows or denies.
+/// allows or denies. A row of any kind but content is neither: the
+/// Kind step decides it first, so the predicate is false on it and it is
+/// never governed.
 fn predicate_sql(
     set: &GroupTypeSet,
     op: &str,
@@ -774,7 +776,12 @@ fn predicate_sql(
         "(item.type NOT IN {governing_list} OR EXISTS (SELECT 1 FROM item g {join} \
          WHERE g.id = item.id AND {allowed_by}))"
     ));
-    let template = format!("({})", parts.join(" AND "));
+    // The Kind step decides an item of any kind but content before group
+    // rules (BG11 part 6): such a row is neither admitted by the predicate
+    // nor governed, whatever a group grants. The literal `item.kind = 0`,
+    // never a bound parameter, so no placeholder shifts.
+    let content = crate::content::kind::listable_predicate_qualified();
+    let template = format!("({content} AND {})", parts.join(" AND "));
     let values = sql.params.values;
     let unpublished = sql.unpublished;
 
@@ -810,7 +817,7 @@ fn predicate_sql(
     }
     let governing_list = g.params.list(&group_types);
     governed.push(format!("item.type IN {governing_list}"));
-    let governed_template = format!("({})", governed.join(" OR "));
+    let governed_template = format!("({content} AND ({}))", governed.join(" OR "));
     let governed_values = g.params.values;
 
     if viewer.admin || !rule::has_permission(viewer, BYPASS_GROUP_ACCESS) {
@@ -1955,6 +1962,7 @@ mod tests {
             item_group_id: id,
             retention_days: None,
             comment_mode: None,
+            kind: 0,
         }
     }
 

@@ -301,6 +301,9 @@ pub struct RegionRow {
     pub status: i16,
     /// Its stage.
     pub stage_id: Uuid,
+    /// Its kind's code (`item.kind`). The region holds content alone, so
+    /// the judge reads it to keep the Kind step's answer on every row.
+    pub kind: i16,
     /// The fields plugins declared they read for its type, with their
     /// stored values (B411); JSON null when none are declared for it.
     #[sqlx(default)]
@@ -428,7 +431,7 @@ impl SearchVisibility {
             // condition, whose names and ids the query builder escaped, and
             // compile-time constants: no raw input.
             AssertSqlSafe(format!(
-                "SELECT id, type, author_id, status, stage_id{fields} FROM item \
+                "SELECT id, type, author_id, status, stage_id, kind{fields} FROM item \
                  WHERE stage_id = ANY($1){tenant} AND ({region}){ungoverned} AND ({candidates}) \
                  LIMIT $2",
                 // The declared keys of the declared types alone, as search
@@ -539,7 +542,7 @@ impl SearchVisibility {
             // predicate, whose names and ids the query builder escaped: no
             // raw input.
             AssertSqlSafe(format!(
-                "SELECT id, type, author_id, status, stage_id{fields} FROM item \
+                "SELECT id, type, author_id, status, stage_id, kind{fields} FROM item \
                  WHERE search_vector @@ to_tsquery('english', $1) \
                  AND stage_id = ANY($2){tenant} AND ({region}){ungoverned} \
                  AND {restriction} LIMIT $3",

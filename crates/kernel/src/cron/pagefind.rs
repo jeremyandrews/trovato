@@ -309,7 +309,7 @@ fn candidate_sql(group: Option<&str>) -> String {
     format!(
         r#"
         SELECT id, current_revision_id, type, title, author_id, status, created, changed,
-               promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode
+               promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind
         FROM item
         WHERE status = 1 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2)){group}
         "#
@@ -1103,7 +1103,7 @@ mod group_tests {
             candidate_sql(None),
             r#"
         SELECT id, current_revision_id, type, title, author_id, status, created, changed,
-               promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode
+               promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind
         FROM item
         WHERE status = 1 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2))
         "#

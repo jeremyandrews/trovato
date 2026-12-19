@@ -2,8 +2,9 @@
 //! for an item no group governs and no plugin has an opinion on, as a
 //! boolean expression over the `item` row.
 //!
-//! Built from the same pieces the pure rule reads: step 2's Internal stage
-//! rule, step 4's published fast path and step 6's [`ROLE_GRANTS`], each
+//! Built from the same pieces the pure rule reads: the Kind step (content
+//! only, the literal `item.kind = 0`), step 2's Internal stage rule, step
+//! 4's published fast path and step 6's [`ROLE_GRANTS`], each
 //! grant read back from the viewer's permissions with
 //! [`super::decide::RoleGrant::granted_types`]. The agreement test
 //! (`tests/access_agreement_test.rs`) holds the two to the same answers.
@@ -20,6 +21,12 @@ use uuid::Uuid;
 use super::decide::{
     ACCESS_CONTENT, GrantedTypes, ROLE_GRANTS, VIEW_OWN_UNPUBLISHED, ViewerFacts, has_permission,
 };
+
+/// The Kind step as SQL: the row is content. Every allowing branch of the
+/// site rule and the plugin region carries it, so no row of another kind is
+/// ever admitted to a viewer the bypass does not admit, as
+/// [`super::decide::step_kind`] decides.
+const CONTENT: &str = crate::content::kind::listable_predicate_qualified();
 
 /// What the viewer's role permissions grant `op` on, as SQL needs it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -137,7 +144,7 @@ impl SiteRule {
 /// What [`site_rule_sql`] gives a viewer whose only grant is `access
 /// content`, on stages none of which is Internal: published items, the
 /// status rule listings used before B401.
-pub const PUBLISHED_ONLY: &str = "(item.status = 1)";
+pub const PUBLISHED_ONLY: &str = "(item.kind = 0 AND item.status = 1)";
 
 /// The site rule for `viewer` and `op` over the `item` row. Type names and
 /// stage ids are inlined and escaped by the query builder; the viewer's id
@@ -148,6 +155,8 @@ pub const PUBLISHED_ONLY: &str = "(item.status = 1)";
 /// For a row whose stage exists, no group governs and no plugin answers, it
 /// is true exactly when [`super::decide_item_access`] allows:
 ///
+/// - the Kind step: a row of any kind but content is refused (every allowing
+///   branch carries `item.kind = 0`);
 /// - step 2: an anonymous viewer is refused every Internal stage;
 /// - step 4: viewing a published item on a stage that is not Internal, with
 ///   `access content`;
@@ -193,10 +202,14 @@ pub fn site_rule_sql(
         ));
     }
 
-    let allowed = if allowed.is_empty() {
-        "FALSE".to_string()
-    } else {
-        format!("({})", allowed.join(" OR "))
+    // The Kind step: every allowing branch holds for content alone, as the
+    // literal `item.kind = 0` (never a bound parameter, so a generic plan can
+    // still prove a partial index on `kind`). No role grant reaches an item
+    // of another kind.
+    let allowed = match allowed.as_slice() {
+        [] => "FALSE".to_string(),
+        [one] => format!("({CONTENT} AND {one})"),
+        many => format!("({CONTENT} AND ({}))", many.join(" OR ")),
     };
     let sql = match (&not_internal, viewer.authenticated) {
         (Some(n), false) => format!("({n} AND {allowed})"),
@@ -214,9 +227,11 @@ pub fn site_rule_sql(
 /// [`super::decide_item_access`] answers for every ungoverned row.
 pub fn plugin_region_sql(viewer: &ViewerFacts, op: &str, internal_stages: &[Uuid]) -> String {
     let not_internal = not_internal(internal_stages);
+    // No plugin is asked about an item of a kind but content: the Kind step
+    // decides it before the plugins.
     match fast_path(viewer, op, not_internal.as_deref()) {
-        Some(fast) => format!("NOT ({fast})"),
-        None => "TRUE".to_string(),
+        Some(fast) => format!("({CONTENT} AND NOT ({fast}))"),
+        None => CONTENT.to_string(),
     }
 }
 
@@ -305,7 +320,10 @@ mod tests {
             &[],
             "$3",
         );
-        assert_eq!(rule.as_sql(), r"(item.type IN (E'x\') OR TRUE --'))");
+        assert_eq!(
+            rule.as_sql(),
+            r"(item.kind = 0 AND item.type IN (E'x\') OR TRUE --'))"
+        );
     }
 
     /// The viewer's id is a placeholder, never part of the text: two
@@ -361,13 +379,57 @@ mod tests {
     fn the_plugin_region_is_what_the_fast_path_leaves() {
         assert_eq!(
             plugin_region_sql(&viewer(false, &["access content"]), "view", &[]),
-            "NOT (item.status = 1)"
+            "(item.kind = 0 AND NOT (item.status = 1))"
         );
         assert_eq!(
             plugin_region_sql(&viewer(true, &["access content"]), "edit", &[]),
-            "TRUE"
+            "item.kind = 0"
         );
-        assert_eq!(plugin_region_sql(&viewer(true, &[]), "view", &[]), "TRUE");
+        assert_eq!(
+            plugin_region_sql(&viewer(true, &[]), "view", &[]),
+            "item.kind = 0"
+        );
+    }
+
+    /// The Kind step in SQL: every rule that admits anything admits content
+    /// alone, through the literal `item.kind = 0` and never a bound
+    /// parameter; whatever grants for content the viewer holds.
+    #[test]
+    fn every_admitting_rule_is_for_content_alone() {
+        let stage = Uuid::from_u128(3);
+        let perms = [
+            "access content",
+            "view any content",
+            "view any article",
+            "view article content",
+            "view own content",
+            "view own article",
+            VIEW_OWN_UNPUBLISHED,
+            "edit any content",
+            "edit own content",
+            "delete any article",
+        ];
+        for authenticated in [false, true] {
+            for op in ["view", "edit", "update", "delete"] {
+                for stages in [&[][..], &[stage][..]] {
+                    let rule = site_rule_sql(&viewer(authenticated, &perms), op, stages, "$3");
+                    let sql = rule.as_sql();
+                    if sql != "FALSE" && !sql.ends_with("AND FALSE)") {
+                        assert!(sql.contains("(item.kind = 0 AND "), "{op}: {sql}");
+                    }
+                    assert!(!sql.contains("kind = $"), "{sql}");
+                    let region = plugin_region_sql(&viewer(authenticated, &perms), op, stages);
+                    assert!(
+                        region.starts_with("(item.kind = 0 AND ") || region == "item.kind = 0",
+                        "{region}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            site_rule_sql(&viewer(false, &["access content"]), "view", &[], "$3").as_sql(),
+            "(item.kind = 0 AND item.status = 1)"
+        );
     }
 
     #[test]

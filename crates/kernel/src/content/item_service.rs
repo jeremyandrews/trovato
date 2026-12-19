@@ -3974,6 +3974,13 @@ impl ItemService {
             return Ok(facts);
         }
 
+        // The Kind step reads the item's kind alone: an item of any kind but
+        // content is decided there, and nothing below is read for it (no
+        // plugin is asked about it).
+        if decide::step_kind(&facts).is_some() {
+            return Ok(facts);
+        }
+
         // Step 2 reads the stage, from Postgres: a stage change on any
         // server must hold on every server at once. Live is always Public
         // and needs no read. A stage that cannot be found or read must not
@@ -4220,11 +4227,17 @@ impl ItemService {
                     item_type: row.item_type,
                     author_id: row.author_id,
                     published: row.status == 1,
+                    kind: row.kind,
                 },
                 stage,
                 groups: GroupAccessFacts::none(),
                 plugins: Vec::new(),
             };
+            // No plugin is asked about an item of a kind but content: the
+            // Kind step has decided it (the region leaves such rows out).
+            if crate::access::decide::step_kind(&facts).is_some() {
+                continue;
+            }
             let without = decide_item_access(&facts).allowed;
             facts.plugins = match self
                 .plugin_verdicts(
@@ -5574,7 +5587,7 @@ impl ItemService {
             .unwrap_or_default();
         sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
-             promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
+             promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
              FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{tenant}{group} \
              ORDER BY title LIMIT $3",
             tenant = crate::tenant_scope::sql_filter("tenant_id")
@@ -6332,6 +6345,7 @@ mod tests {
             item_group_id: Uuid::nil(),
             retention_days: None,
             comment_mode: None,
+            kind: 0,
         }
     }
 
@@ -6547,6 +6561,7 @@ mod tests {
                     item_type: "page".into(),
                     author_id: Uuid::from_u128(2),
                     published: true,
+                    kind: 0,
                 },
                 stage: StageFacts::live(),
                 groups: GroupAccessFacts::none(),

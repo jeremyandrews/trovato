@@ -1329,21 +1329,25 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
     });
 }
 
-/// The site rule's SQL agrees with the rule on every kind (BG11 part 6): an
-/// item of a kind other than content is denied to every viewer the bypass
-/// does not admit, by the Kind step and by `access::sql::site_rule_sql`
-/// alike, whatever role grant for content the viewer holds; content is
-/// decided as before. Each item is loaded through `Item::find_by_ids`, so its
-/// facts carry the kind the database copied onto the row, and the rule is
-/// also asked through `ItemService::check_access`.
+/// The site rule's SQL and the group predicate agree with the rule on every
+/// kind (BG11 part 6): an item of a kind other than content is denied to
+/// every viewer the bypass does not admit, by the Kind step and by
+/// `access::sql::site_rule_sql` with the group predicate alike, whatever role
+/// grant for content the viewer holds and whatever a group grants them;
+/// content is decided as before. The items no one wrote are listed in a
+/// public group whose outsiders may view, update and delete its content.
+/// Each item is loaded through `Item::find_by_ids`, so its facts carry the
+/// kind the database copied onto the row; the facts are gathered as
+/// `check_access` gathers them, and `check_access` is asked too.
 #[test]
 fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
-    use trovato_kernel::access::{
-        AccessFacts, GroupAccessFacts, ItemFacts, StageFacts, ViewerFacts,
-    };
+    use trovato_kernel::access::ViewerFacts;
     use trovato_kernel::models::CreateItemType;
 
     run_test(async {
+        // Its group type and items are on the whole site, which the main
+        // agreement test lists.
+        EVERY_ITEM.hold().await;
         let app = shared_app().await;
         let sfx = Uuid::now_v7().simple().to_string();
         let sfx = &sfx[sfx.len() - 10..];
@@ -1361,24 +1365,36 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
             .iter()
             .map(|(name, _)| format!("b6{}{sfx}", &name[..2]))
             .collect();
+        let group_t = format!("b6gr{sfx}");
         {
             let db = app.db.clone();
-            let types = types.clone();
+            let mut all_types = types.clone();
+            all_types.push(group_t.clone());
             let made = made.clone();
             let registry = Arc::clone(app.state.content_types());
+            let groups = app.state.groups().clone();
+            let group_t = group_t.clone();
             defer_cleanup(move || async move {
-                for t in &types {
+                let mut failed = Vec::new();
+                if let Err(e) = groups.delete_type(&group_t).await {
+                    failed.push(format!("delete group type {group_t}: {e:#}"));
+                }
+                for t in &all_types {
                     registry.invalidate(t);
                 }
                 let users: Vec<Uuid> = made.lock().unwrap().clone();
-                let mut failed = Vec::new();
                 for sql in [
+                    "DELETE FROM group_relationship WHERE group_id IN \
+                     (SELECT id FROM item WHERE type = ANY($1)) OR (target_type = 'item' \
+                     AND target_id IN (SELECT id FROM item WHERE type = ANY($1)))",
+                    "DELETE FROM group_stats WHERE group_id IN \
+                     (SELECT id FROM item WHERE type = ANY($1))",
                     "DELETE FROM item_revision WHERE item_id IN \
                      (SELECT id FROM item WHERE type = ANY($1))",
                     "DELETE FROM item WHERE type = ANY($1)",
                     "DELETE FROM item_type WHERE type = ANY($1)",
                 ] {
-                    if let Err(e) = sqlx::query(sql).bind(&types).execute(&db).await {
+                    if let Err(e) = sqlx::query(sql).bind(&all_types).execute(&db).await {
                         failed.push(format!("{sql}: {e}"));
                     }
                 }
@@ -1388,6 +1404,21 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
                     .await
                 {
                     failed.push(format!("delete users: {e}"));
+                }
+                let left: Result<i64, sqlx::Error> = sqlx::query_scalar(
+                    "SELECT (SELECT COUNT(*) FROM item WHERE type = ANY($1)) \
+                     + (SELECT COUNT(*) FROM item_type WHERE type = ANY($1)) \
+                     + (SELECT COUNT(*) FROM group_type WHERE machine_name = ANY($1)) \
+                     + (SELECT COUNT(*) FROM users WHERE id = ANY($2))",
+                )
+                .bind(&all_types)
+                .bind(&users)
+                .fetch_one(&db)
+                .await;
+                match left {
+                    Ok(0) => {}
+                    Ok(n) => failed.push(format!("{n} rows left behind")),
+                    Err(e) => failed.push(format!("count leftovers: {e}")),
                 }
                 assert!(failed.is_empty(), "cleanup failed:\n{}", failed.join("\n"));
             });
@@ -1439,13 +1470,58 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
         let items = Item::find_by_ids(&app.db, &ids).await.expect("load items");
         assert_eq!(items.len(), ids.len());
 
+        // A public group type governing every operation, whose outsiders
+        // (anonymous or signed in) may view, update and delete its content
+        // of every kind; the items no one wrote are listed in one group.
+        let mut group_type = GroupType::new(&group_t, "B6 group", GroupVisibility::Public);
+        group_type.content_types = types
+            .iter()
+            .map(|t| GroupContentType {
+                item_type: t.clone(),
+                cardinality: 1,
+            })
+            .collect();
+        group_type.governs = vec!["view".into(), "update".into(), "delete".into()];
+        group_type.roles = vec![role(
+            "everyone",
+            RoleScope::Outsider,
+            &[ANON, AUTH],
+            &[
+                "view content",
+                "view unpublished content",
+                "update any content",
+                "delete any content",
+            ],
+        )];
+        let groups = app.state.groups();
+        groups
+            .save_type(&group_type)
+            .await
+            .expect("save the group type");
+        let group = groups
+            .create_group(
+                &group_t,
+                "b6 group",
+                1,
+                &UserContext::administrator(author, Vec::new()),
+            )
+            .await
+            .expect("create the group")
+            .id;
+        let mut grouped = BTreeSet::new();
+        for item in items.iter().filter(|i| i.author_id.is_nil()) {
+            groups
+                .add_content(group, item.id)
+                .await
+                .expect("list the item in the group");
+            grouped.insert(item.id);
+        }
+
         let perms = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut anonymous = UserContext::anonymous();
+        anonymous.permissions = perms(&["access content"]);
         let mut viewers = vec![
-            ("anonymous, access content", {
-                let mut v = UserContext::anonymous();
-                v.permissions = perms(&["access content"]);
-                v
-            }),
+            ("anonymous, access content", anonymous),
             (
                 "view any content",
                 UserContext::authenticated(
@@ -1455,7 +1531,8 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
                         "view any content",
                         "view own unpublished content",
                     ]),
-                ),
+                )
+                .with_roles(vec![AUTH.to_string()]),
             ),
             (
                 "edit and delete any content",
@@ -1466,17 +1543,28 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
                         "update any content",
                         "delete any content",
                     ]),
-                ),
+                )
+                .with_roles(vec![AUTH.to_string()]),
             ),
             (
                 "own content",
                 UserContext::authenticated(
                     author,
                     perms(&["view own content", "edit own content", "delete own content"]),
-                ),
+                )
+                .with_roles(vec![AUTH.to_string()]),
+            ),
+            (
+                "bypass group access",
+                UserContext::authenticated(
+                    author,
+                    perms(&["access content", "view any content", "bypass group access"]),
+                )
+                .with_roles(vec![AUTH.to_string()]),
             ),
         ];
-        // `{op} any {type}` and `{op} {type} content` for every type.
+        // `{op} any {type}`, `{op} {type} content` and `{op} own {type}` for
+        // every type.
         let mut typed = Vec::new();
         for t in &types {
             for op in ["view", "edit", "update", "delete"] {
@@ -1487,7 +1575,7 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
         }
         viewers.push((
             "every type grant",
-            UserContext::authenticated(author, typed),
+            UserContext::authenticated(author, typed).with_roles(vec![AUTH.to_string()]),
         ));
         viewers.push((
             "the administrator",
@@ -1497,13 +1585,25 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
         let service = app.state.items();
         let mut failures = Vec::new();
         let mut checked = 0;
+        let mut allowed_content = 0;
         for (name, ctx) in &viewers {
             let viewer = ViewerFacts::of(ctx);
             for op in ["view", "edit", "update", "delete"] {
-                let rule = trovato_kernel::access::sql::site_rule_sql(&viewer, op, &[], "$2");
+                let site = trovato_kernel::access::sql::site_rule_sql(&viewer, op, &[], "$2");
+                // A governed row by the group predicate, an ungoverned one by
+                // the site rule, as listings combine them.
+                let rule = match service
+                    .group_rules()
+                    .predicate_expr(op, ctx, None)
+                    .await
+                    .expect("group predicate")
+                {
+                    Some(group) => group.deciding_governed_rows(site.as_sql()),
+                    None => format!("({})", site.as_sql()),
+                };
                 let admitted: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                    "SELECT id FROM item WHERE id = ANY($1) AND ({}) AND $2::uuid IS NOT DISTINCT FROM $2",
-                    rule.as_sql()
+                    "SELECT id FROM item WHERE id = ANY($1) AND {rule} \
+                     AND $2::uuid IS NOT DISTINCT FROM $2"
                 )))
                 .bind(&ids)
                 .bind(ctx.id)
@@ -1512,14 +1612,10 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
                 .expect("run the site rule");
                 let admitted: BTreeSet<Uuid> = admitted.into_iter().collect();
                 for item in &items {
-                    let facts = AccessFacts {
-                        operation: op.to_string(),
-                        viewer: viewer.clone(),
-                        item: ItemFacts::of(item),
-                        stage: StageFacts::live(),
-                        groups: GroupAccessFacts::none(),
-                        plugins: Vec::new(),
-                    };
+                    let facts = service
+                        .access_facts(item, op, ctx)
+                        .await
+                        .expect("gather the facts");
                     let decided = decide_item_access(&facts);
                     let checked_access = service
                         .check_access(item, op, ctx)
@@ -1542,10 +1638,11 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
                     let sql_allows = ctx.is_admin() || admitted.contains(&item.id);
                     if sql_allows != decided.allowed || checked_access != decided.allowed {
                         failures.push(format!(
-                            "{name}, {op} on kind {kind_code} (status {}, own {}): rule {decided:?}, \
-                             SQL {sql_allows}, check_access {checked_access}",
+                            "{name}, {op} on kind {kind_code} (status {}, own {}, grouped {}): \
+                             rule {decided:?}, SQL {sql_allows}, check_access {checked_access}",
                             item.status,
-                            item.author_id == author
+                            item.author_id == author,
+                            grouped.contains(&item.id)
                         ));
                     }
                     if kind_code != 0 && !ctx.is_admin() && decided.allowed {
@@ -1553,11 +1650,32 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
                             "{name}, {op}: an item of kind {kind_code} was allowed ({decided:?})"
                         ));
                     }
+                    if kind_code == 0 && !ctx.is_admin() && decided.allowed {
+                        allowed_content += 1;
+                    }
                     checked += 1;
                 }
             }
         }
         assert_eq!(checked, viewers.len() * 4 * items.len());
+        // Content is still allowed where a grant reaches it, so the agreement
+        // is not won by denying everything; the group's grant among them.
+        assert!(allowed_content > 0, "no content item was allowed to anyone");
+        let listed_content = items
+            .iter()
+            .find(|i| i.kind == 0 && i.author_id.is_nil() && i.status == 0)
+            .expect("an unpublished content item in the group");
+        assert!(
+            service
+                .check_access(listed_content, "update", &viewers[0].1)
+                .await
+                .expect("check_access")
+                || service
+                    .check_access(listed_content, "update", &viewers[3].1)
+                    .await
+                    .expect("check_access"),
+            "the group lets its outsiders update its content"
+        );
         assert!(
             failures.is_empty(),
             "{} disagreements over kinds:\n{}",
