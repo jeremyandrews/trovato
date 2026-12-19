@@ -550,6 +550,14 @@ fn a_search_result_lens_draws_the_fields_it_names() {
                 trovato_kernel::display::store::delete(&pool, SEARCH_TYPE, "search_result").await;
         });
         let _ = trovato_kernel::display::store::delete(&app.db, SEARCH_TYPE, "search_result").await;
+        // The registry from the rows as they are now. Another process's run
+        // of this test (the flake gate's other lane) saved this lens and
+        // removed it again; this process learns of that from a generation
+        // bump up to 250 ms later, and the delete above removed nothing, so
+        // it reloaded nothing.
+        trovato_kernel::display::store::reload(&app.db)
+            .await
+            .expect("reload the lens configurations");
         let token = format!("zqlens{}", &Uuid::now_v7().simple().to_string()[20..]);
         let item = put_chain_item(
             app,

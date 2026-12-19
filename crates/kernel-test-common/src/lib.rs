@@ -1115,6 +1115,18 @@ impl TestApp {
                 .unwrap();
 
         if exists {
+            tx.commit().await.expect("commit conference type seed");
+            // Another process on this database (the flake gate's other lane)
+            // may have seeded the row after this app loaded its types: that
+            // process cached it, this app has not, and its pages would list
+            // no conference type.
+            if !self.state.content_types().exists("conference") {
+                self.state
+                    .content_types()
+                    .reload_from_db()
+                    .await
+                    .expect("load the conference type another process seeded");
+            }
             return;
         }
 
