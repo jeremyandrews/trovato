@@ -228,12 +228,20 @@ fn item() -> impl Strategy<Value = ItemFacts> {
         prop::sample::select(ITEM_TYPES.to_vec()),
         uuid(),
         prop::bool::weighted(0.5),
+        // Content nine draws in ten; otherwise a registered kind or any
+        // other code, which the Kind step denies alike.
+        prop_oneof![
+            18 => Just(0_i16),
+            1 => 1_i16..=4,
+            1 => any::<i16>(),
+        ],
     )
-        .prop_map(|(id, t, author_id, published)| ItemFacts {
+        .prop_map(|(id, t, author_id, published, kind)| ItemFacts {
             id,
             item_type: t.to_string(),
             author_id,
             published,
+            kind,
         })
 }
 
@@ -605,7 +613,10 @@ impl Counts {
         ) = (&facts.groups, normalize_operation(&facts.operation))
             && !matches!(
                 decision.step,
-                AccessStep::Bypass | AccessStep::StageMissing | AccessStep::InternalStageAnonymous
+                AccessStep::Bypass
+                    | AccessStep::KindDeny
+                    | AccessStep::StageMissing
+                    | AccessStep::InternalStageAnonymous
             )
         {
             let viewer = &facts.viewer;
@@ -655,6 +666,7 @@ macro_rules! steps {
 }
 steps!(
     Bypass,
+    KindDeny,
     StageMissing,
     InternalStageAnonymous,
     GroupUnreadable,
@@ -869,6 +881,7 @@ fn own_unpublished_line(author: &str) -> String {
             item_type: "page".to_string(),
             author_id: viewer,
             published: false,
+            kind: 0,
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),
@@ -987,6 +1000,7 @@ fn the_lean_decoder_assigns_each_serde_field() {
                 author_id: Uuid::from_u128(3),
                 published: i == 3,
                 item_type: "item type".into(),
+                kind: i16::try_from(i).expect("a small index"),
             },
             stage: if i == 12 {
                 StageFacts::Missing

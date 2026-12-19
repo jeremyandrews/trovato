@@ -1328,3 +1328,241 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
         );
     });
 }
+
+/// The site rule's SQL agrees with the rule on every kind (BG11 part 6): an
+/// item of a kind other than content is denied to every viewer the bypass
+/// does not admit, by the Kind step and by `access::sql::site_rule_sql`
+/// alike, whatever role grant for content the viewer holds; content is
+/// decided as before. Each item is loaded through `Item::find_by_ids`, so its
+/// facts carry the kind the database copied onto the row, and the rule is
+/// also asked through `ItemService::check_access`.
+#[test]
+fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
+    use trovato_kernel::access::{
+        AccessFacts, GroupAccessFacts, ItemFacts, StageFacts, ViewerFacts,
+    };
+    use trovato_kernel::models::CreateItemType;
+
+    run_test(async {
+        let app = shared_app().await;
+        let sfx = Uuid::now_v7().simple().to_string();
+        let sfx = &sfx[sfx.len() - 10..];
+        let made: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(Vec::new()));
+        // A type of each kind the registry seeds: content, comment, tag, form
+        // and profile.
+        let kinds: Vec<(String, i16)> = sqlx::query_as(
+            "SELECT name, code FROM item_kind WHERE code BETWEEN 0 AND 4 ORDER BY code",
+        )
+        .fetch_all(&app.db)
+        .await
+        .expect("the kind registry");
+        assert_eq!(kinds.len(), 5, "the five seeded kinds: {kinds:?}");
+        let types: Vec<String> = kinds
+            .iter()
+            .map(|(name, _)| format!("b6{}{sfx}", &name[..2]))
+            .collect();
+        {
+            let db = app.db.clone();
+            let types = types.clone();
+            let made = made.clone();
+            let registry = Arc::clone(app.state.content_types());
+            defer_cleanup(move || async move {
+                for t in &types {
+                    registry.invalidate(t);
+                }
+                let users: Vec<Uuid> = made.lock().unwrap().clone();
+                let mut failed = Vec::new();
+                for sql in [
+                    "DELETE FROM item_revision WHERE item_id IN \
+                     (SELECT id FROM item WHERE type = ANY($1))",
+                    "DELETE FROM item WHERE type = ANY($1)",
+                    "DELETE FROM item_type WHERE type = ANY($1)",
+                ] {
+                    if let Err(e) = sqlx::query(sql).bind(&types).execute(&db).await {
+                        failed.push(format!("{sql}: {e}"));
+                    }
+                }
+                if let Err(e) = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+                    .bind(&users)
+                    .execute(&db)
+                    .await
+                {
+                    failed.push(format!("delete users: {e}"));
+                }
+                assert!(failed.is_empty(), "cleanup failed:\n{}", failed.join("\n"));
+            });
+        }
+        for ((kind, _), t) in kinds.iter().zip(&types) {
+            ItemType::create(
+                &app.db,
+                CreateItemType {
+                    type_name: t.clone(),
+                    label: t.clone(),
+                    description: None,
+                    has_title: Some(true),
+                    title_label: Some("Title".to_string()),
+                    plugin: "core".to_string(),
+                    settings: Some(serde_json::json!({ "fields": [] })),
+                    kind: kind.clone(),
+                },
+            )
+            .await
+            .expect("create a type of this kind");
+        }
+
+        let author = real_user(app, &made).await;
+        let now = chrono::Utc::now().timestamp();
+        let mut ids = Vec::new();
+        for t in &types {
+            for status in [0_i16, 1] {
+                for by in [author, Uuid::nil()] {
+                    let id = Uuid::now_v7();
+                    sqlx::query(
+                        "INSERT INTO item (id, type, title, status, author_id, created, changed, \
+                         stage_id, fields, promote, sticky) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $6, $7, '{}'::jsonb, 0, 0)",
+                    )
+                    .bind(id)
+                    .bind(t)
+                    .bind(format!("b6 {t}"))
+                    .bind(status)
+                    .bind(by)
+                    .bind(now)
+                    .bind(LIVE_STAGE_ID)
+                    .execute(&app.db)
+                    .await
+                    .expect("insert an item");
+                    ids.push(id);
+                }
+            }
+        }
+        let items = Item::find_by_ids(&app.db, &ids).await.expect("load items");
+        assert_eq!(items.len(), ids.len());
+
+        let perms = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut viewers = vec![
+            ("anonymous, access content", {
+                let mut v = UserContext::anonymous();
+                v.permissions = perms(&["access content"]);
+                v
+            }),
+            (
+                "view any content",
+                UserContext::authenticated(
+                    author,
+                    perms(&[
+                        "access content",
+                        "view any content",
+                        "view own unpublished content",
+                    ]),
+                ),
+            ),
+            (
+                "edit and delete any content",
+                UserContext::authenticated(
+                    author,
+                    perms(&[
+                        "edit any content",
+                        "update any content",
+                        "delete any content",
+                    ]),
+                ),
+            ),
+            (
+                "own content",
+                UserContext::authenticated(
+                    author,
+                    perms(&["view own content", "edit own content", "delete own content"]),
+                ),
+            ),
+        ];
+        // `{op} any {type}` and `{op} {type} content` for every type.
+        let mut typed = Vec::new();
+        for t in &types {
+            for op in ["view", "edit", "update", "delete"] {
+                typed.push(format!("{op} any {t}"));
+                typed.push(format!("{op} {t} content"));
+                typed.push(format!("{op} own {t}"));
+            }
+        }
+        viewers.push((
+            "every type grant",
+            UserContext::authenticated(author, typed),
+        ));
+        viewers.push((
+            "the administrator",
+            UserContext::administrator(author, Vec::new()),
+        ));
+
+        let service = app.state.items();
+        let mut failures = Vec::new();
+        let mut checked = 0;
+        for (name, ctx) in &viewers {
+            let viewer = ViewerFacts::of(ctx);
+            for op in ["view", "edit", "update", "delete"] {
+                let rule = trovato_kernel::access::sql::site_rule_sql(&viewer, op, &[], "$2");
+                let admitted: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT id FROM item WHERE id = ANY($1) AND ({}) AND $2::uuid IS NOT DISTINCT FROM $2",
+                    rule.as_sql()
+                )))
+                .bind(&ids)
+                .bind(ctx.id)
+                .fetch_all(&app.db)
+                .await
+                .expect("run the site rule");
+                let admitted: BTreeSet<Uuid> = admitted.into_iter().collect();
+                for item in &items {
+                    let facts = AccessFacts {
+                        operation: op.to_string(),
+                        viewer: viewer.clone(),
+                        item: ItemFacts::of(item),
+                        stage: StageFacts::live(),
+                        groups: GroupAccessFacts::none(),
+                        plugins: Vec::new(),
+                    };
+                    let decided = decide_item_access(&facts);
+                    let checked_access = service
+                        .check_access(item, op, ctx)
+                        .await
+                        .expect("check_access");
+                    let kind_code = kinds
+                        .iter()
+                        .zip(&types)
+                        .find(|(_, t)| **t == item.item_type)
+                        .map(|((_, code), _)| *code)
+                        .expect("a type of the test");
+                    if facts.item.kind != kind_code {
+                        failures.push(format!(
+                            "{}: loaded with kind {}, the row's kind is {kind_code}",
+                            item.item_type, facts.item.kind
+                        ));
+                    }
+                    // The bypass needs no predicate: an administrator's
+                    // listings run without the site rule.
+                    let sql_allows = ctx.is_admin() || admitted.contains(&item.id);
+                    if sql_allows != decided.allowed || checked_access != decided.allowed {
+                        failures.push(format!(
+                            "{name}, {op} on kind {kind_code} (status {}, own {}): rule {decided:?}, \
+                             SQL {sql_allows}, check_access {checked_access}",
+                            item.status,
+                            item.author_id == author
+                        ));
+                    }
+                    if kind_code != 0 && !ctx.is_admin() && decided.allowed {
+                        failures.push(format!(
+                            "{name}, {op}: an item of kind {kind_code} was allowed ({decided:?})"
+                        ));
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, viewers.len() * 4 * items.len());
+        assert!(
+            failures.is_empty(),
+            "{} disagreements over kinds:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}

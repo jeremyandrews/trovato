@@ -274,13 +274,18 @@ async fn register(app: &TestApp, query: &GatherQuery) {
 }
 
 async fn run_gather(app: &TestApp, id: &str) -> Value {
+    run_gather_as(app, id, admin()).await
+}
+
+/// [`run_gather`] for `viewer`: the rows it may see after the access check.
+async fn run_gather_as(app: &TestApp, id: &str, viewer: UserContext) -> Value {
     let params = serde_json::from_value(json!({})).expect("default params");
     let result = trovato_kernel::routes::gather::execute_query_only(
         &app.state,
         id,
         params,
         None,
-        admin(),
+        viewer,
         Some(50),
         None,
     )
@@ -367,6 +372,53 @@ fn a_gather_of_kind_form_lists_the_form_item_only() {
                 "{kind} listed: {text}"
             );
         }
+    });
+}
+
+/// A gather naming `kinds: ["form"]` is checked row by row by the Kind step
+/// (BG11 part 6): a holder of `view any content` and `access content`, not
+/// the administrator, gets no row, published or not; the administrator gets
+/// both form items.
+#[test]
+fn a_gather_of_kind_form_is_closed_to_all_but_the_administrator() {
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let seed = seed(app).await;
+        let query = gather_over_stamp(
+            &seed,
+            &format!("k6_form_{}", seed.stamp),
+            Some(vec!["form"]),
+        );
+        register(app, &query).await;
+
+        let editor = UserContext::authenticated(
+            Uuid::now_v7(),
+            vec![
+                "access content".to_string(),
+                "view any content".to_string(),
+                "edit any content".to_string(),
+            ],
+        );
+        let out = run_gather_as(app, &query.query_id, editor).await;
+        eprintln!("kinds [form] as a holder of view any content: {out}");
+        assert_eq!(
+            out["items"].as_array().map(Vec::len),
+            Some(0),
+            "a holder of view any content sees no form item: {out}"
+        );
+        let text = out.to_string();
+        assert!(
+            !text.contains(&seed.published("form")) && !text.contains(&seed.draft("form")),
+            "{text}"
+        );
+
+        let out = run_gather_as(app, &query.query_id, admin()).await;
+        eprintln!("kinds [form] as the administrator: {out}");
+        let text = out.to_string();
+        assert!(text.contains(&seed.published("form")), "{text}");
+        assert!(text.contains(&seed.draft("form")), "{text}");
+        assert_eq!(out["items"].as_array().map(Vec::len), Some(2), "{out}");
     });
 }
 
