@@ -133,11 +133,11 @@ async fn who_can(
         let mut rows: Vec<RoleRow> = Vec::new();
         if !place.permissions.is_empty() {
             let held: Vec<(uuid::Uuid, String, String, Option<String>)> = sqlx::query_as(
-                "SELECT r.id, r.name, rp.permission, \
-                        CASE WHEN r.tenant_id IS NOT NULL THEN r.local_name END \
+                "SELECT r.id, COALESCE(r.local_name, r.name), rp.permission, \
+                        CASE WHEN r.tenant_id IS NOT NULL THEN r.machine_name END \
                  FROM roles r \
                  JOIN role_permissions rp ON rp.role_id = r.id \
-                 WHERE rp.permission = ANY($1) ORDER BY lower(r.name), rp.permission",
+                 WHERE rp.permission = ANY($1) ORDER BY lower(COALESCE(r.local_name, r.name)), rp.permission",
             )
             .bind(&place.permissions)
             .fetch_all(state.db())
@@ -188,10 +188,11 @@ async fn who_can(
 /// as the network's are elsewhere (BG52b). The anonymous role's grants are
 /// never a signed in account's.
 fn everyone_holding(id: uuid::Uuid, site_role: Option<&str>) -> Option<&'static str> {
-    if id == well_known::ANONYMOUS_ROLE_ID || site_role == Some(well_known::ANONYMOUS_ROLE_NAME) {
+    if id == well_known::ANONYMOUS_ROLE_ID || site_role == Some(well_known::ANONYMOUS_MACHINE_NAME)
+    {
         Some("Everyone who is not signed in")
     } else if id == well_known::AUTHENTICATED_ROLE_ID
-        || site_role == Some(well_known::AUTHENTICATED_ROLE_NAME)
+        || site_role == Some(well_known::AUTHENTICATED_MACHINE_NAME)
     {
         Some("Everyone who is signed in")
     } else {
@@ -208,7 +209,7 @@ mod tests {
         let site_role = uuid::Uuid::now_v7();
         for (id, name) in [
             (well_known::ANONYMOUS_ROLE_ID, None),
-            (site_role, Some(well_known::ANONYMOUS_ROLE_NAME)),
+            (site_role, Some(well_known::ANONYMOUS_MACHINE_NAME)),
         ] {
             assert_eq!(
                 everyone_holding(id, name),
@@ -218,7 +219,7 @@ mod tests {
         }
         for (id, name) in [
             (well_known::AUTHENTICATED_ROLE_ID, None),
-            (site_role, Some(well_known::AUTHENTICATED_ROLE_NAME)),
+            (site_role, Some(well_known::AUTHENTICATED_MACHINE_NAME)),
         ] {
             assert_eq!(
                 everyone_holding(id, name),

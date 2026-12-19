@@ -1319,8 +1319,8 @@ fn roles(request: &ApiRequest) -> ApiResponse {
     );
     elements.insert(
         "new_role_site_roles".into(),
-        json!({"type": "textfield", "title": "New role: site roles (comma separated)",
-               "description": "For an insider or outsider role.", "weight": 8}),
+        json!({"type": "textfield", "title": "New role: site roles (machine names, comma separated)",
+               "description": "For an insider or outsider role: site role machine names such as anonymous or authenticated.", "weight": 8}),
     );
     elements.insert(
         "save".into(),

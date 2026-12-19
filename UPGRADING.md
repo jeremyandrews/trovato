@@ -39,6 +39,61 @@ outside the page must name the prefixed id (`/about#pb-pricing`); before this ch
 stored differently: the page JSON is unchanged, and the prefix is added when
 the page is drawn.
 
+## Roles have a machine name and a label; this upgrade needs downtime
+
+**Who this affects:** every install. The migration is named
+`20261231003401_incompatible_role_machine_names`, so a binary from before it
+refuses to start on the new schema and the upgrade cannot be rolled over with
+the old and new servers running side by side. Stop the servers, deploy, and
+start them.
+
+**What changed:** a role's name used to be both what people read and what
+everything else found it by. Now each role has a **machine name** (lowercase
+letters, digits and underscores, fixed for good) and a **label** (what people
+read, free to change). Renaming a role, a built in one included, changes only
+the label. The two built in roles are `anonymous` and `authenticated`.
+
+**What the migration does:** it gives every role a machine name made from its
+current name (lowercase, other characters become underscores, a number is added
+when two names would collide, the older role keeping the plain one) and keeps
+the current name as the label. It then rewrites every stored reference that
+used the old name: the site roles a group role is mapped from, the upload
+limits, the AI token budgets, the `rate_limit.<bucket>.<role>` settings and the
+roles a tile is shown to. A network role named like a built in one is merged
+into it when it grants nothing the built in role does not; otherwise it stays
+and gets a suffixed machine name. Nobody gains or loses a permission.
+
+**The AI budget table** had listed a role "authenticated user" and a second,
+invented "authenticated" column. The migration merges the two stored limits
+into one `authenticated` limit, keeping the more generous (`0`, unlimited,
+wins).
+
+**Before you upgrade, find out what changes for you:** list your roles at
+`/admin/people/roles`, or run `trovato config export` and read the `role.*.yml`
+files. The machine name of each role will be its name in lowercase with
+underscores; the migration prints a notice for each one it derives.
+
+**What you must change yourself:**
+
+- Environment variables for per role rate limits are read as written. Rename
+  `TROVATO_RATE_LIMIT_<BUCKET>__ANONYMOUS_USER` to `...__ANONYMOUS` and
+  `...__AUTHENTICATED_USER` to `...__AUTHENTICATED`, and any other role's to its
+  machine name in upper case. The `rate_limit.*` site settings are rewritten for
+  you.
+- `trovato user role-add`, `role-remove` and `trovato import` user files name a
+  role by machine name. A role that was `editor` is still `editor`.
+- Config files: a `role.<id>.yml` now carries `machine_name` and `label`. A
+  file with only `name` still imports, as a label, and the machine name is
+  made from it. A file that names a stored role with a different machine name
+  is refused.
+- A site's role is named by its machine name too: `trovato site role` takes
+  lowercase letters, digits and underscores, so a new role named `Editor` is
+  refused. A site role that already exists keeps working under the machine name
+  the migration gave it (`Editor` became `editor`), and `trovato site role
+  editor ...` adds to it.
+- A plugin that compared the roles of a user to "anonymous user" or
+  "authenticated user" must compare to `anonymous` and `authenticated`.
+
 ## Themes declare their regions
 
 **Who this affects:** sites with a theme of their own that reads

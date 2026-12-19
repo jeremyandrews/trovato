@@ -229,13 +229,13 @@ pub struct RateLimitConfig {
 /// Who a rate-limit check is counting, for choosing the count.
 #[derive(Debug, Clone, Copy)]
 pub enum RateLimitCaller<'a> {
-    /// A request that presents no credential: the `anonymous user` role's count.
+    /// A request that presents no credential: the `anonymous` role's count.
     Anonymous,
     /// A request that presents a session user or a `Bearer` header, counted per
     /// client IP before authentication has said whose it is: the most generous
     /// count the bucket has for anyone.
     PresentsCredential,
-    /// An authenticated user holding these roles (by name): the most generous of
+    /// An authenticated user holding these roles (by machine name): the most generous of
     /// their roles' counts.
     User(&'a [String]),
 }
@@ -291,23 +291,12 @@ pub struct SiteBudget {
     pub is_write: bool,
 }
 
-/// The key a role is configured under: its name, lower-cased, with every run of
-/// characters other than an ASCII letter or digit replaced by one underscore,
-/// and none at either end. `anonymous user` is `anonymous_user`, `Site editor`
-/// is `site_editor`.
-pub fn role_key(role_name: &str) -> String {
-    let mut key = String::with_capacity(role_name.len());
-    for c in role_name.chars() {
-        if c.is_ascii_alphanumeric() {
-            key.push(c.to_ascii_lowercase());
-        } else if !key.is_empty() && !key.ends_with('_') {
-            key.push('_');
-        }
-    }
-    while key.ends_with('_') {
-        key.pop();
-    }
-    key
+/// The key a role is configured under: its machine name, which is already
+/// lowercase letters, digits and underscores, so only the case of an
+/// environment variable name and stray spaces are folded away. Two machine
+/// names never share a key (`editor` and `editor_` are different roles).
+pub fn role_key(machine_name: &str) -> String {
+    machine_name.trim().to_ascii_lowercase()
 }
 
 /// The environment variable that overrides `bucket`'s count for `role`
@@ -540,9 +529,9 @@ impl RateLimitConfig {
     /// open-ended: the roles a site has are its own. A key whose bucket is not in
     /// [`BUCKETS`], or whose value is not a count of at least 1, is ignored with a
     /// warning. A key naming a role nobody holds is harmless: it matches no
-    /// request. The role half is normalized through [`role_key`], so
-    /// `rate_limit.api.Site Editor` and `rate_limit.api.site_editor` are the same
-    /// key.
+    /// request. The role half is a machine name, folded to lower case by
+    /// [`role_key`], so `TROVATO_RATE_LIMIT_API__SITE_EDITOR` and
+    /// `rate_limit.api.site_editor` are the same key.
     pub fn apply_role_overrides(&mut self, env: &[(String, String)], config: &[(String, String)]) {
         let config_entries = config.iter().filter_map(|(key, raw)| {
             let rest = key.strip_prefix("rate_limit.")?;
@@ -563,8 +552,11 @@ impl RateLimitConfig {
                 continue;
             }
             let role = role_key(role);
-            if role.is_empty() {
-                warn!(source = %source, "rate limit override names no role, ignoring it");
+            if !crate::models::role::is_valid_machine_name(&role) {
+                warn!(
+                    source = %source,
+                    "rate limit override does not name a role by machine name, ignoring it"
+                );
                 continue;
             }
             match raw.trim().parse::<u32>() {
@@ -597,7 +589,7 @@ impl RateLimitConfig {
 
     /// The count `caller` gets in `bucket`. The one place a count is chosen.
     ///
-    /// - [`RateLimitCaller::Anonymous`]: the `anonymous user` role's count, or
+    /// - [`RateLimitCaller::Anonymous`]: the `anonymous` role's count, or
     ///   the bucket default.
     /// - [`RateLimitCaller::User`]: the most generous count among the user's
     ///   roles, or the bucket default if none of them has one. No role, the
@@ -621,7 +613,7 @@ impl RateLimitConfig {
         match caller {
             RateLimitCaller::Anonymous => by_role
                 .get(&role_key(
-                    crate::models::role::well_known::ANONYMOUS_ROLE_NAME,
+                    crate::models::role::well_known::ANONYMOUS_MACHINE_NAME,
                 ))
                 .copied()
                 .unwrap_or(default),
@@ -1201,7 +1193,7 @@ pub fn rate_limit_response(retry_after: u64) -> Response {
 /// know whose a credential is; it knows only whether one is presented:
 ///
 /// - **No credential** (no session user, no `Authorization: Bearer`): counted
-///   per client IP at the `anonymous user` role's count. This is the whole of
+///   per client IP at the `anonymous` role's count. This is the whole of
 ///   an anonymous client's limit.
 /// - **A credential**: counted per client IP, in a budget of its own, at the
 ///   most generous count the bucket gives anyone. It never refuses what the
@@ -2120,20 +2112,13 @@ mod tests {
     }
 
     #[test]
-    fn a_role_key_is_its_name_lower_cased_with_underscores() {
-        assert_eq!(role_key("anonymous user"), "anonymous_user");
-        assert_eq!(role_key("Site Editor"), "site_editor");
-        assert_eq!(role_key("  api -- client "), "api_client");
-        assert_eq!(role_key("editor"), "editor");
-        assert_eq!(role_key("!!!"), "");
-        assert_eq!(
-            role_env_key("api", "anonymous_user"),
-            "TROVATO_RATE_LIMIT_API__ANONYMOUS_USER"
-        );
-        assert_eq!(
-            role_config_key("api", "anonymous_user"),
-            "rate_limit.api.anonymous_user"
-        );
+    fn a_role_key_is_its_machine_name_and_distinct_names_stay_distinct() {
+        assert_eq!(role_key("anonymous"), "anonymous");
+        assert_eq!(role_key("SITE_EDITOR"), "site_editor");
+        assert_eq!(role_key(" editor "), "editor");
+        assert_ne!(role_key("editor"), role_key("editor_"));
+        assert_ne!(role_key("editor_team"), role_key("editor__team"));
+        assert_eq!(role_key("   "), "");
     }
 
     /// The example the docs give: 60 a minute anonymous, 300 authenticated.
@@ -2143,16 +2128,13 @@ mod tests {
         config.apply_role_overrides(
             &[],
             &pairs(&[
-                ("rate_limit.api.anonymous_user", "60"),
-                ("rate_limit.api.authenticated_user", "300"),
+                ("rate_limit.api.anonymous", "60"),
+                ("rate_limit.api.authenticated", "300"),
             ]),
         );
         assert_eq!(config.count_for("api", RateLimitCaller::Anonymous), 60);
         assert_eq!(
-            config.count_for(
-                "api",
-                RateLimitCaller::User(&roles(&["authenticated user"]))
-            ),
+            config.count_for("api", RateLimitCaller::User(&roles(&["authenticated"]))),
             300
         );
         assert_eq!(
@@ -2173,16 +2155,16 @@ mod tests {
                 ("rate_limit.api.reviewer", "40"),
             ]),
         );
-        let both = roles(&["reviewer", "editor", "authenticated user"]);
+        let both = roles(&["reviewer", "editor", "authenticated"]);
         assert_eq!(config.count_for("api", RateLimitCaller::User(&both)), 150);
         // A single configured role applies even below the default: the role
         // count replaces the default for its holders.
-        let reviewer = roles(&["reviewer", "authenticated user"]);
+        let reviewer = roles(&["reviewer", "authenticated"]);
         assert_eq!(
             config.count_for("api", RateLimitCaller::User(&reviewer)),
             40
         );
-        let neither = roles(&["authenticated user"]);
+        let neither = roles(&["authenticated"]);
         assert_eq!(
             config.count_for("api", RateLimitCaller::User(&neither)),
             100
@@ -2211,7 +2193,7 @@ mod tests {
     fn a_bucket_with_an_underscore_reads_from_the_environment() {
         let mut config = RateLimitConfig::default();
         config.apply_role_overrides(
-            &pairs(&[("TROVATO_RATE_LIMIT_VERIFY_EMAIL__ANONYMOUS_USER", "2")]),
+            &pairs(&[("TROVATO_RATE_LIMIT_VERIFY_EMAIL__ANONYMOUS", "2")]),
             &[],
         );
         assert_eq!(
@@ -2243,7 +2225,7 @@ mod tests {
     #[test]
     fn an_unknown_bucket_is_counted_as_api() {
         let mut config = RateLimitConfig::default();
-        config.apply_role_overrides(&[], &pairs(&[("rate_limit.api.anonymous_user", "60")]));
+        config.apply_role_overrides(&[], &pairs(&[("rate_limit.api.anonymous", "60")]));
         assert_eq!(config.count_for("nope", RateLimitCaller::Anonymous), 60);
     }
 }
