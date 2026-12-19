@@ -867,6 +867,10 @@ async fn view_item(
             // Fallback if template rendering fails
             format!("<h1>{}</h1>{}", html_escape(&item.title), children_html)
         });
+    // Every `h2` and `h3` of the rendered item gets an anchor, and an "On
+    // this page" tile lists them.
+    let (item_html, headings) = crate::content::headings::anchor_headings(&item_html);
+    context.insert("page_headings", &headings);
 
     // Wrap in page layout with site context.
     //

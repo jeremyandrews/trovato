@@ -1,0 +1,23 @@
+name = "Handbook"
+description = "Places the three docs tiles, naming the docs menu, the first time a site uses it."
+
+[[tiles]]
+machine_name = "docs_tree"
+label = "Documentation"
+region = "sidebar"
+tile_type = "menu"
+config = { menu_name = "docs", display = "docs_tree" }
+
+[[tiles]]
+machine_name = "docs_contents"
+label = "On this page"
+region = "sidebar_second"
+tile_type = "menu"
+config = { menu_name = "docs", display = "page_contents" }
+
+[[tiles]]
+machine_name = "docs_pager"
+label = "Previous and next"
+region = "content_bottom"
+tile_type = "menu"
+config = { menu_name = "docs", display = "docs_pager" }

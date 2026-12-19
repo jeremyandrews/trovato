@@ -3137,6 +3137,50 @@ fn menu_links_and_tiles_render_per_site() {
             .await
             .expect("create tile");
         }
+        // A `docs` menu on each site, both linking A's page and each its own,
+        // and a docs tree naming it on each (BG46b).
+        for (tenant, title, own) in [
+            (tenant_a, format!("ALPHADOCS{m}"), item_a),
+            (tenant_b, format!("BRAVODOCS{m}"), item_b),
+        ] {
+            tenant_scope::scope(scope_of(tenant), async {
+                for path in [format!("/item/{item_a}"), format!("/item/{own}")] {
+                    MenuLink::create(
+                        &app.db,
+                        CreateMenuLink {
+                            menu_name: Some("docs".to_string()),
+                            path,
+                            title: title.clone(),
+                            parent_id: None,
+                            weight: Some(0),
+                            hidden: Some(false),
+                            plugin: None,
+                            stage_id: Some(LIVE_STAGE_ID),
+                        },
+                    )
+                    .await
+                    .expect("create docs link");
+                }
+                Tile::create(
+                    &app.db,
+                    CreateTile {
+                        machine_name: format!("bg46b_docs_{m}"),
+                        label: "Docs".to_string(),
+                        region: Some("sidebar".to_string()),
+                        tile_type: Some("menu".to_string()),
+                        config: Some(json!({ "menu_name": "docs", "display": "docs_tree" })),
+                        visibility: None,
+                        weight: Some(1),
+                        status: Some(1),
+                        plugin: None,
+                        stage_id: Some(LIVE_STAGE_ID),
+                    },
+                )
+                .await
+                .expect("create docs tile");
+            })
+            .await;
+        }
         trovato_kernel::menu::invalidate_config_menus();
 
         // An item page draws the sidebar; the account page draws the menu.
@@ -3160,6 +3204,18 @@ fn menu_links_and_tiles_render_per_site() {
                 &item_html_b,
                 format!("BRAVOTILE{m}"),
                 format!("ALPHATILE{m}"),
+            ),
+            (
+                "A's docs menu on A",
+                &item_html_a,
+                format!("ALPHADOCS{m}"),
+                format!("BRAVODOCS{m}"),
+            ),
+            (
+                "B's docs menu on B",
+                &item_html_b,
+                format!("BRAVODOCS{m}"),
+                format!("ALPHADOCS{m}"),
             ),
             (
                 "A's menu link on A",

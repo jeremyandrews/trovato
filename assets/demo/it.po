@@ -1,5 +1,5 @@
-# Italian for the interface the theme demo's farm stay shows (the venue site
-# of `trovato generate --demo themes`), so its Italian pages are Italian:
+# Italian for the interface the theme demo shows in Italian (the farm stay,
+# and the project site's docs tiles, of `trovato generate --demo themes`):
 #   trovato locale import --language it assets/demo/it.po
 msgid ""
 msgstr ""
@@ -29,6 +29,9 @@ msgstr "Dispositivo"
 msgid "Directions in Apple Maps"
 msgstr "Indicazioni stradali con Apple Maps"
 
+msgid "Documentation"
+msgstr "Documentazione"
+
 msgid "Find on OpenStreetMap"
 msgstr "Trova su OpenStreetMap"
 
@@ -54,11 +57,29 @@ msgstr "Altro"
 msgid "News"
 msgstr "Notizie"
 
+msgid "Next"
+msgstr "Successiva"
+
+msgid "On this page"
+msgstr "In questa pagina"
+
 msgid "Opening hours"
 msgstr "Orari di apertura"
 
+msgid "Previous"
+msgstr "Precedente"
+
+msgid "Previous and next page"
+msgstr "Pagina precedente e successiva"
+
 msgid "Quick actions"
 msgstr "Azioni rapide"
+
+msgid "Second sidebar"
+msgstr "Seconda barra laterale"
+
+msgid "Sidebar"
+msgstr "Barra laterale"
 
 msgid "Skip to main content"
 msgstr "Vai al contenuto principale"

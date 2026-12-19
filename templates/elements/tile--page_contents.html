@@ -1,0 +1,15 @@
+{#
+  A `menu` tile shown as the page's contents, on a page its menu links to
+  with at least three second and third level headings. Override it for one
+  tile with `elements/tile--page_contents--{machine_name}.html`.
+
+  Given: `tile` (the tile row) and `headings`, each `{ level, id, text }`.
+#}
+<nav class="page-contents" aria-label="{{ t(s='On this page') }}">
+<p class="page-contents__title" aria-hidden="true">{{ t(s='On this page') }}</p>
+<ul class="page-contents__list">
+{%- for heading in headings %}
+<li class="page-contents__item page-contents__item--h{{ heading.level }}"><a href="#{{ heading.id }}">{{ heading.text }}</a></li>
+{%- endfor %}
+</ul>
+</nav>

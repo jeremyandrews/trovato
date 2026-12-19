@@ -8,6 +8,7 @@ pub mod choice;
 pub mod colour;
 pub mod colour_name;
 pub mod compile;
+pub mod default_tiles;
 pub mod derive;
 mod engine;
 pub mod palette;

@@ -36,6 +36,7 @@ pub mod moderation;
 pub mod owned_vocabulary;
 pub mod page_builder;
 pub mod page_builder_components;
+pub mod headings;
 pub mod page_meta;
 pub mod preview;
 mod record_type;

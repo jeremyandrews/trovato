@@ -109,6 +109,8 @@ export const pages = [
     url('kernel', item('kernel', 'Merge window notes: a new reclaim heuristic lands in mm')),
     'pre code',
   ],
+  // A docs page: the docs tree, contents and pager tiles, and code blocks.
+  ['docs', url('progetto', '/docs/reference'), 'nav.docs-tree'],
   ['search', url(signature, '/search?q=fig'), 'h1:text("Search")'],
   ['login', url(signature, '/user/login'), 'input[type=password]'],
   ['register', url(signature, '/user/register'), 'input[type=password]'],
