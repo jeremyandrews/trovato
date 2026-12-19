@@ -636,3 +636,8 @@ button.form-submit {
         border: 0.125rem solid ButtonText;
     }
 }
+
+/* The hero says the slogan under the name; the header need not too. */
+body:has(.locanda-hero) .site-branding__slogan {
+    display: none;
+}
