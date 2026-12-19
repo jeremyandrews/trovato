@@ -14,14 +14,19 @@ use serde_json::Value;
 /// nothing usable for it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Venue {
+    /// The key facts line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub facts: Option<String>,
+    /// The address, with its map links.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<Address>,
+    /// The phone number, with its call and message links.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone: Option<Phone>,
+    /// The opening hours, in the order given.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hours: Vec<Hours>,
+    /// The booking link.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub book: Option<Book>,
 }
@@ -29,6 +34,7 @@ pub struct Venue {
 /// The address's lines and the two map addresses for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Address {
+    /// The address's lines, each as given.
     pub lines: Vec<String>,
     /// Directions in Apple Maps.
     pub apple_maps: String,
@@ -39,21 +45,27 @@ pub struct Address {
 /// The phone number as written, and its `tel:` and `sms:` addresses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Phone {
+    /// The number as the site wrote it.
     pub text: String,
+    /// The `tel:` address: a leading `+` and digits.
     pub tel: String,
+    /// The `sms:` address: a leading `+` and digits.
     pub sms: String,
 }
 
 /// One row of opening hours.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hours {
+    /// The days the row covers, as written.
     pub days: String,
+    /// The hours on those days, as written.
     pub time: String,
 }
 
 /// The booking link.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Book {
+    /// The link's address: a local path or an `http(s)` address.
     pub href: String,
     /// A path on this site, which a template prefixes with the page's
     /// language.
@@ -150,8 +162,13 @@ fn phone(text: &str) -> Option<Phone> {
 }
 
 /// A local path (`/…`, never `//…`) or an `http(s)` address, and whether it
-/// is local; anything else is no link.
+/// is local; anything else is no link. A control character is refused
+/// anywhere, since a browser drops a tab or newline and `/\t/host` would be
+/// `//host`.
 fn book_href(url: &str) -> Option<(String, bool)> {
+    if url.chars().any(char::is_control) {
+        return None;
+    }
     if url.starts_with('/') && !url.starts_with("//") && !url.contains('\\') {
         return Some((url.to_string(), true));
     }
@@ -192,6 +209,8 @@ mod tests {
             ),
             ("//elsewhere.example/book", None),
             ("/\\elsewhere.example", None),
+            ("/\t/elsewhere.example", None),
+            ("/\n/elsewhere.example", None),
             ("javascript:alert(1)", None),
             ("data:text/html,x", None),
             ("mailto:a@example.com", None),

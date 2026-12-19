@@ -3722,7 +3722,9 @@ left out when its source is empty, never drawn as an empty box.
   then leaves the news list so its photo is not shown twice. The photo is
   60% of the viewport height on a phone and 70% from 48rem, never more than
   85% (`svh` units, so a phone's toolbar does not change it), cropped with
-  `object-fit: cover`, with `width` and `height` attributes. Its foot fades
+  `object-fit: cover`. The kernel stores no file's width or height, so the
+  box is sized by the viewport, never by the image, and nothing moves when
+  it arrives. Its foot fades
   through a gradient into a fixed dark ground on which the white headline
   and slogan sit: the gradient is drawn on the photo, the words on the
   ground below it, so the headline keeps at least 7:1 whatever the photo, and
@@ -3757,7 +3759,8 @@ left out when its source is empty, never drawn as an empty box.
   none. Each is styled in its character, light and dark, phone and desktop:
   the top bar and hero bands on the dark ground, sidebars as quiet cards that
   stack under the content below 48rem, the footer rows in the footer's
-  three column grid beside the address and hours, which collapses with no
+  three column grid beside the address and hours (on every page but the
+  front, which shows them in its body), which collapses with no
   empty column when a region is empty. The six standard menus are
   `[BG100]`'s and are not on `main` yet; that run adds them to every theme.
 - **A venue site is a child.** A farm stay's own look is a theme with
@@ -3778,9 +3781,11 @@ template overrides, each because the markup must differ, not only its look:
   of the same name and cannot extend it. It differs in four places: the
   wordmark is the `locanda/wordmark.html` partial, in its own block so the
   slogan beside it is not the sentence the link sits in; the book button
-  after the navigation; the address and hours in the footer; the quick
+  after the navigation; the address and hours in the footer, in a block
+  the front page empties since its body shows them; the quick
   actions bar before the logout form.
-- `page--front.html`: extends `page.html` and replaces the hero and content
+- `page--front.html`: extends `page.html` and replaces the hero, content
+  and footer venue
   blocks with the front page order above.
 - `locanda/wordmark.html`, `locanda/address.html`, `locanda/hours.html`,
   `locanda/bar.html`: partials, so the front page and the footer share one
@@ -3796,7 +3801,9 @@ never shown on a site, since a venue is one place. The front page, when the
 active theme's `header_style` is `photo`, lifts the lead sticky item out of
 the promoted list and resolves its image in the listing's own file lookup
 (`also_files` on `display::listing::Options`), so `front_hero` costs no
-statement. Stock and every other theme have no `header_style`, and their
+statement. Should that file prove not to be an image the viewer may be
+served, the list is drawn again with the lead in it, so no item goes
+missing; only that case pays for a second lookup. Stock and every other theme have no `header_style`, and their
 front page is unchanged.
 
 **Palette values moved** to pass part (d), each from the first draft:

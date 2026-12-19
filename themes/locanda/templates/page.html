@@ -39,7 +39,7 @@
            reveals the button and toggles the nav. With JavaScript off the
            button stays hidden and the nav stays open. #}
         <button type="button" class="site-nav__toggle" aria-expanded="false" aria-controls="site-nav" hidden>{{ t(s="Menu") }}</button>
-        {# Labelled because the page has four navs — site, two breadcrumbs, footer —
+        {# Labelled because the page has four navs (site, two breadcrumbs, footer)
            and a screen reader lists them by label. #}
         <nav class="site-nav" id="site-nav" aria-label="{{ t(s='Main', ctx='navigation') }}">
             {# main_menu_owned: the site has a main menu of its own, even when
@@ -135,7 +135,7 @@
            one by putting it in `page_heading`; see routes::plugin_api. #}
         {% if page_heading is defined and page_heading %}<h1 class="page-title">{{ page_heading }}</h1>{% endif %}
         {% block page_body %}
-        {{ content | safe }} {# SAFE: kernel render pipeline output — HTML sanitized via SAFE_TAGS and Tera autoescape #}
+        {{ content | safe }} {# SAFE: kernel render pipeline output, HTML sanitized via SAFE_TAGS and Tera autoescape #}
         {% endblock page_body %}
         {% set region_name = "content_bottom" %}{% set region_class = "" %}
         {% include "elements/region.html" %}
@@ -158,12 +158,16 @@
 {% block footer %}
 {# ═══ Footer Slot ═══ #}
 <div class="site-footer">
+    {# The front page shows the address and hours in its body, so it
+       empties this block rather than say them twice. #}
+    {% block locanda_footer_venue %}
     {% if venue is defined and (venue.address or venue.hours) %}
     <div class="locanda-footer__venue">
         {% include "locanda/address.html" %}
         {% include "locanda/hours.html" %}
     </div>
     {% endif %}
+    {% endblock locanda_footer_venue %}
     {% if footer_menu is defined and footer_menu %}
     <nav class="footer-nav" aria-label="{{ t(s='Footer') }}">
         {% for link in footer_menu %}

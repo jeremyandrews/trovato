@@ -37,7 +37,7 @@
         {% if content %}
         <section class="locanda-news" aria-labelledby="locanda-news-title">
             <h2 class="locanda-news__title" id="locanda-news-title">{{ t(s="News") }}</h2>
-            {{ content | safe }} {# SAFE: kernel render pipeline output — HTML sanitized via SAFE_TAGS and Tera autoescape #}
+            {{ content | safe }} {# SAFE: kernel render pipeline output, HTML sanitized via SAFE_TAGS and Tera autoescape #}
         </section>
         {% endif %}
         {% set region_name = "content_bottom" %}{% set region_class = "" %}
@@ -55,3 +55,6 @@
     {% include "elements/region.html" %}
 </div>
 {% endblock %}
+
+{# The address and hours are in the body above; the footer does not repeat them. #}
+{% block locanda_footer_venue %}{% endblock locanda_footer_venue %}

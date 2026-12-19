@@ -447,7 +447,8 @@ fn insert_language_context(context: &mut tera::Context, active_language: &str) {
 ///
 /// With a `photo` header style the front page opens with its lead item's
 /// photo (docs/design/themes.md, "Locanda"): the lead leaves the list, and
-/// its image is resolved in the list's own file lookup and returned.
+/// its image is resolved in the list's own file lookup and returned; a lead
+/// whose file is not an image the viewer may be served stays in the list.
 async fn render_promoted_listing(
     state: &AppState,
     viewer: &UserContext,
@@ -476,23 +477,54 @@ async fn render_promoted_listing(
     let photo_header = state.theme().current_settings().header_style
         == Some(crate::theme::settings::HeaderStyle::Photo);
     let lead = photo_header.then(|| lead_photo(&promoted)).flatten();
-    if lead.is_some() {
-        promoted.remove(0);
-    }
-    if promoted.is_empty() && lead.is_none() {
+    if promoted.is_empty() {
         return (crate::display::post_list::Drawn::default(), None);
     }
+    let Some(lead) = lead else {
+        return (
+            draw_promoted(state, viewer, promoted, language, &[]).await,
+            None,
+        );
+    };
 
+    // The lead leaves the list, and its file rides the list's own lookup.
+    // Should that file prove not to be an image the viewer may be served,
+    // the list is drawn again with the lead in it, so no item goes missing;
+    // that case alone costs the second lookup.
+    let all = promoted.clone();
+    promoted.remove(0);
+    let mut drawn = draw_promoted(state, viewer, promoted, language, &[lead]).await;
+    let photo = drawn.files.remove(&lead).filter(|file| {
+        file["mime"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("image/"))
+    });
+    if photo.is_none() {
+        return (draw_promoted(state, viewer, all, language, &[]).await, None);
+    }
+    (drawn, photo)
+}
+
+/// The promoted `items` drawn as the front page's list, with the files of
+/// `also` resolved in the same lookup and returned in `files`; the HTML is
+/// empty when there are no items.
+async fn draw_promoted(
+    state: &AppState,
+    viewer: &UserContext,
+    items: Vec<crate::models::Item>,
+    language: &str,
+    also: &[Uuid],
+) -> crate::display::post_list::Drawn {
     // Each item's address: its alias when it has one, `/item/{id}`
     // otherwise, one query for the whole listing (never one per item), the
     // same resolver a gather row and a search result use. Its author's
     // byline likewise, one lookup for every author.
-    let ids: Vec<String> = promoted.iter().map(|item| item.id.to_string()).collect();
+    let ids: Vec<String> = items.iter().map(|item| item.id.to_string()).collect();
     let urls = UrlAlias::canonical_urls_for_ids(state.db(), &ids, &[LIVE_STAGE_ID], language).await;
-    let author_ids: Vec<Uuid> = promoted.iter().map(|item| item.author_id).collect();
+    let author_ids: Vec<Uuid> = items.iter().map(|item| item.author_id).collect();
     let authors = state.users().author_views(&author_ids, viewer).await;
 
-    let rows: Vec<crate::display::listing::Row> = promoted
+    let rows: Vec<crate::display::listing::Row> = items
         .into_iter()
         .map(|item| crate::display::listing::Row {
             id: Some(item.id),
@@ -516,21 +548,15 @@ async fn render_promoted_listing(
         })
         .collect();
     let has_rows = !rows.is_empty();
-    let also: Vec<Uuid> = lead.into_iter().collect();
     let mut drawn =
-        crate::display::post_list::render(state, viewer, rows, language, &[LIVE_STAGE_ID], &also)
+        crate::display::post_list::render(state, viewer, rows, language, &[LIVE_STAGE_ID], also)
             .await;
-    let photo = lead.and_then(|id| drawn.files.remove(&id)).filter(|file| {
-        file["mime"]
-            .as_str()
-            .is_some_and(|m| m.starts_with("image/"))
-    });
     drawn.html = if has_rows {
         format!("<div class=\"front-listing\">{}</div>", drawn.html)
     } else {
         String::new()
     };
-    (drawn, photo)
+    drawn
 }
 
 /// The image of the front page's lead item, the first promoted item when it
