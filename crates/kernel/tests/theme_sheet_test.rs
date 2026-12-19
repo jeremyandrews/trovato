@@ -669,7 +669,6 @@ fn another_sites_hash_gets_this_sites_sheet_privately() {
             format!("/_theme/{hash_a}"),
             format!("/_theme/{hash_a}.css.map"),
             format!("/_theme/{hash_a}x.css"),
-            "/_theme/preview.css".to_string(),
         ] {
             let got = get(app, &host_a, &bad, None).await;
             assert_eq!(got.status, StatusCode::NOT_FOUND, "{bad}");

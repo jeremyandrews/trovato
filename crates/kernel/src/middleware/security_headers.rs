@@ -20,6 +20,7 @@ use crate::state::AppState;
 
 /// Static header values — constructed at compile time from string literals.
 static DENY: HeaderValue = HeaderValue::from_static("DENY");
+static SAMEORIGIN: HeaderValue = HeaderValue::from_static("SAMEORIGIN");
 static NOSNIFF: HeaderValue = HeaderValue::from_static("nosniff");
 static REFERRER: HeaderValue = HeaderValue::from_static("strict-origin-when-cross-origin");
 static NO_REFERRER: HeaderValue = HeaderValue::from_static("no-referrer");
@@ -80,6 +81,9 @@ pub struct SecurityHeaders {
     csp_header_name: &'static str,
     /// The assembled policy, including `report-uri` when one is configured.
     csp: HeaderValue,
+    /// The same policy with `frame-ancestors 'self'`, for the one response
+    /// that carries [`FramePolicy`].
+    csp_same_origin: HeaderValue,
 }
 
 impl SecurityHeaders {
@@ -118,9 +122,18 @@ impl SecurityHeaders {
             _ => DEFAULT_CSP.clone(),
         };
 
+        // ASCII replaced by ASCII, so this cannot fail; were it to, the page
+        // would refuse every frame, which is safe.
+        let csp_same_origin = csp
+            .to_str()
+            .ok()
+            .map(|policy| policy.replace("frame-ancestors 'none'", "frame-ancestors 'self'"))
+            .and_then(|policy| HeaderValue::from_str(&policy).ok())
+            .unwrap_or_else(|| csp.clone());
         Self {
             csp_header_name,
             csp,
+            csp_same_origin,
         }
     }
 }
@@ -128,10 +141,22 @@ impl SecurityHeaders {
 impl Default for SecurityHeaders {
     /// The enforcing default policy with no `report-uri`.
     fn default() -> Self {
-        Self {
-            csp_header_name: CSP_ENFORCE,
-            csp: DEFAULT_CSP.clone(),
-        }
+        Self::from_lookup(&|_| None)
+    }
+}
+
+/// A response extension: this response may be framed by pages of its own
+/// origin. Only `routes::theme_sheet`'s preview page inserts it (themes part
+/// (l), "The one frame override"). An extension, not a header, so nothing
+/// that sets headers can ask for it, and a layer that rebuilds the response
+/// drops it and so fails safe to `DENY`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FramePolicy(());
+
+impl FramePolicy {
+    /// `X-Frame-Options: SAMEORIGIN` and `frame-ancestors 'self'`.
+    pub(crate) fn same_origin() -> Self {
+        Self(())
     }
 }
 
@@ -139,7 +164,8 @@ impl Default for SecurityHeaders {
 ///
 /// Headers set:
 /// - `Content-Security-Policy` (or `Content-Security-Policy-Report-Only`)
-/// - `X-Frame-Options: DENY`
+/// - `X-Frame-Options: DENY`, or `SAMEORIGIN` with `frame-ancestors 'self'` in
+///   the policy for a response carrying `FramePolicy`
 /// - `X-Content-Type-Options: nosniff`
 /// - `Referrer-Policy: strict-origin-when-cross-origin`, unless the route set
 ///   `no-referrer`
@@ -170,10 +196,12 @@ pub async fn inject_security_headers(
     );
 
     let mut response = next.run(request).await;
+    let frame = response.extensions_mut().remove::<FramePolicy>();
     apply(
         response.headers_mut(),
         &state.runtime().security_headers,
         is_https,
+        frame,
     );
     response
 }
@@ -183,9 +211,18 @@ pub async fn inject_security_headers(
 /// A pure core so the header set is testable without a router or an `AppState`:
 /// the middleware above is a thin wrapper that decides `is_https` and hands the
 /// response headers over.
-pub(crate) fn apply(headers: &mut HeaderMap, security: &SecurityHeaders, is_https: bool) {
-    headers.insert(security.csp_header_name, security.csp.clone());
-    headers.insert("x-frame-options", DENY.clone());
+pub(crate) fn apply(
+    headers: &mut HeaderMap,
+    security: &SecurityHeaders,
+    is_https: bool,
+    frame: Option<FramePolicy>,
+) {
+    let (csp, frame_options) = match frame {
+        Some(FramePolicy(())) => (&security.csp_same_origin, &SAMEORIGIN),
+        None => (&security.csp, &DENY),
+    };
+    headers.insert(security.csp_header_name, csp.clone());
+    headers.insert("x-frame-options", frame_options.clone());
     headers.insert("x-content-type-options", NOSNIFF.clone());
     // A page whose URL carries a secret (a reset or unsubscribe token) sends
     // `no-referrer` so no link on it leaks the token; overwriting that with the
@@ -354,7 +391,7 @@ mod tests {
     #[test]
     fn every_security_header_is_written() {
         let mut headers = HeaderMap::new();
-        apply(&mut headers, &SecurityHeaders::default(), false);
+        apply(&mut headers, &SecurityHeaders::default(), false, None);
 
         assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
         assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
@@ -377,7 +414,7 @@ mod tests {
     #[test]
     fn hsts_is_written_only_over_https() {
         let mut headers = HeaderMap::new();
-        apply(&mut headers, &SecurityHeaders::default(), true);
+        apply(&mut headers, &SecurityHeaders::default(), true, None);
         assert_eq!(
             headers.get("strict-transport-security").unwrap(),
             "max-age=31536000; includeSubDomains"
@@ -393,12 +430,62 @@ mod tests {
             &mut headers,
             &from_map(&[("CSP_REPORT_ONLY", "true")]),
             false,
+            None,
         );
         assert!(headers.get(CSP_REPORT_ONLY).is_some());
         assert!(
             headers.get(CSP_ENFORCE).is_none(),
             "an enforcing policy alongside the report-only one would block anyway"
         );
+    }
+
+    #[test]
+    fn the_frame_override_lets_only_the_same_origin_frame() {
+        let mut headers = HeaderMap::new();
+        apply(
+            &mut headers,
+            &SecurityHeaders::default(),
+            false,
+            Some(FramePolicy::same_origin()),
+        );
+        assert_eq!(headers.get("x-frame-options").unwrap(), "SAMEORIGIN");
+        assert_eq!(
+            headers.get(CSP_ENFORCE).unwrap().to_str().unwrap(),
+            DEFAULT_CSP
+                .to_str()
+                .unwrap()
+                .replace("frame-ancestors 'none'", "frame-ancestors 'self'")
+        );
+    }
+
+    /// Only the response extension loosens framing: a header a route set is
+    /// overwritten.
+    #[test]
+    fn a_route_set_frame_header_is_overwritten() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
+        apply(&mut headers, &SecurityHeaders::default(), false, None);
+        assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
+    }
+
+    #[test]
+    fn the_frame_override_keeps_report_only_and_the_report_uri() {
+        let mut headers = HeaderMap::new();
+        let security = from_map(&[
+            ("CSP_REPORT_ONLY", "true"),
+            ("CSP_REPORT_URI", "https://csp.example.com/report"),
+        ]);
+        apply(
+            &mut headers,
+            &security,
+            false,
+            Some(FramePolicy::same_origin()),
+        );
+        let csp = headers.get(CSP_REPORT_ONLY).unwrap().to_str().unwrap();
+        assert!(csp.contains("frame-ancestors 'self'"), "{csp}");
+        assert!(csp.ends_with("; report-uri https://csp.example.com/report"));
+        assert!(headers.get(CSP_ENFORCE).is_none());
+        assert_eq!(headers.get("x-frame-options").unwrap(), "SAMEORIGIN");
     }
 
     // Whether `X-Forwarded-Proto` earns HSTS is decided by
