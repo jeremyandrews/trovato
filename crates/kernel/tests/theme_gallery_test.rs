@@ -1006,7 +1006,6 @@ fn every_other_route_refuses_to_be_framed_for_the_owner_too() {
         // The screens around the preview, whose paths the source builds with
         // `format!`, so the walk does not find them.
         paths.extend([
-            PREVIEW.to_string(),
             linked_sheet(&front),
             GALLERY.to_string(),
             format!("{CUSTOMISE}?theme=harbour"),
@@ -1035,7 +1034,7 @@ fn save_discard_and_logout_each_end_the_preview() {
     run_test(async {
         let app = app();
         take_turn(app).await;
-        let mut b = blog(app, "end").await;
+        let b = blog(app, "end").await;
         let page = format!("{CUSTOMISE}?theme=harbour");
         let (_, _, front) = fetch(app, &b.host, &b.cookies, "/").await;
         let (_, _, saved) = fetch(app, &b.host, "", &linked_sheet(&front)).await;
@@ -1057,8 +1056,82 @@ fn save_discard_and_logout_each_end_the_preview() {
         preview(app, &b, DARK_BURRASCA).await;
         let (status, _, _) = press(app, &b, &page, "/user/logout", "").await;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        b.cookies = sign_in(app, &b.host, &b.owner).await;
-        let (_, _, css) = fetch(app, &b.host, &b.cookies, PREVIEW_SHEET).await;
-        assert_eq!(css, saved, "logout ends the preview");
+        let (status, _, _) = fetch(app, &b.host, &b.cookies, PREVIEW_SHEET).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "logout ends the session");
+    });
+}
+
+#[test]
+fn a_path_to_preview_is_not_offered_yet() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "path").await;
+        for query in ["?path=/", "?path=", "?%70ath=%2Fabout"] {
+            let (status, headers, _) =
+                fetch(app, &b.host, &b.cookies, &format!("{PREVIEW_PAGE}{query}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{query}");
+            assert_eq!(header_of(&headers, "x-frame-options"), "DENY", "{query}");
+        }
+    });
+}
+
+#[test]
+fn the_preview_configured_as_the_front_page_never_frames_it() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "front").await;
+        SiteConfig::set_for_tenant(&app.db, "site_front_page", json!(PREVIEW_PAGE), b.tenant)
+            .await
+            .unwrap();
+        app.state.front_page().clear();
+        defer_cleanup(move || async move { app.state.front_page().clear() });
+
+        let (status, headers, _) = fetch(app, &b.host, &b.cookies, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_of(&headers, "x-frame-options"), "DENY");
+        let csp = header_of(&headers, "content-security-policy");
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    });
+}
+
+/// A session whose device index entry is gone (revoked while the store kept
+/// its record) is ended on its next preview request, as on any page.
+#[test]
+fn a_revoked_session_cannot_go_on_previewing() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let b = blog(app, "revoked").await;
+        let owner: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+            .bind(&b.owner)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        fetch(app, &b.host, &b.cookies, "/").await;
+        assert!(
+            !app.state
+                .session_registry()
+                .list(owner)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the session is indexed"
+        );
+        let mut redis = app
+            .state
+            .redis()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        let _: () = redis::AsyncCommands::del(&mut redis, format!("user_sessions:{owner}"))
+            .await
+            .unwrap();
+
+        let (status, _, _) = fetch(app, &b.host, &b.cookies, PREVIEW_PAGE).await;
+        assert_eq!(status, StatusCode::OK, "answered, and the session ended");
+        let (status, _, _) = fetch(app, &b.host, &b.cookies, PREVIEW_PAGE).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     });
 }

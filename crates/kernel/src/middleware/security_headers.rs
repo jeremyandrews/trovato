@@ -196,7 +196,7 @@ pub async fn inject_security_headers(
     );
 
     let mut response = next.run(request).await;
-    let frame = response.extensions_mut().remove::<FramePolicy>();
+    let frame = frame_policy(&mut response);
     apply(
         response.headers_mut(),
         &state.runtime().security_headers,
@@ -204,6 +204,14 @@ pub async fn inject_security_headers(
         frame,
     );
     response
+}
+
+/// The response's [`FramePolicy`], taken out, honoured only on a success:
+/// an error page that replaced the body (`middleware::error_page`) keeps
+/// the response's extensions and must not be framed.
+fn frame_policy(response: &mut Response) -> Option<FramePolicy> {
+    let frame = response.extensions_mut().remove::<FramePolicy>();
+    frame.filter(|_| response.status().is_success())
 }
 
 /// Write the security headers onto a response.
@@ -486,6 +494,49 @@ mod tests {
         assert!(csp.ends_with("; report-uri https://csp.example.com/report"));
         assert!(headers.get(CSP_ENFORCE).is_none());
         assert_eq!(headers.get("x-frame-options").unwrap(), "SAMEORIGIN");
+    }
+
+    #[test]
+    fn an_error_response_is_never_framed() {
+        use axum::http::StatusCode;
+        for (status, framed) in [
+            (StatusCode::OK, true),
+            (StatusCode::INTERNAL_SERVER_ERROR, false),
+        ] {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = status;
+            response.extensions_mut().insert(FramePolicy::same_origin());
+            assert_eq!(frame_policy(&mut response).is_some(), framed, "{status}");
+            assert!(response.extensions().get::<FramePolicy>().is_none());
+        }
+    }
+
+    /// The route walk in `theme_gallery_test` sees what each route answers
+    /// to a GET; this sees every handler: the preview page alone asks.
+    #[test]
+    fn only_the_preview_page_asks_to_be_framed() {
+        fn callers(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    callers(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && !path.ends_with("middleware/security_headers.rs")
+                {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    for _ in source.matches("FramePolicy::same_origin()") {
+                        found.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        callers(&src, &mut found);
+        assert_eq!(
+            found,
+            [src.join("routes/theme_sheet.rs").display().to_string()]
+        );
     }
 
     // Whether `X-Forwarded-Proto` earns HSTS is decided by

@@ -810,16 +810,12 @@ fn read_map(shared: &SharedMap) -> Arc<super::choice::ThemeMap> {
 type ChainTable = Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>;
 
 /// The URL of a site's compiled sheet, `/_theme/{sha256}.css` (themes
-/// part (c)), from its entry in the theme map; the preview's own for the
-/// entry [`in_preview`] holds.
-fn site_sheet_url(entry: &super::choice::SiteTheme) -> String {
-    if PREVIEW
-        .try_with(|preview| std::ptr::eq(&preview.1, entry))
-        .unwrap_or(false)
-    {
-        crate::routes::theme_sheet::PREVIEW_SHEET.to_string()
-    } else {
-        format!("/_theme/{}.css", entry.sheet.sha256)
+/// part (c)), from its entry in the theme map; the preview's own inside
+/// [`in_preview`] for its site, decided as [`with_site`] decides.
+fn site_sheet_url(map: &super::choice::ThemeMap, tenant: uuid::Uuid) -> String {
+    match PREVIEW.try_with(|preview| preview.0 == tenant) {
+        Ok(true) => crate::routes::theme_sheet::PREVIEW_SHEET.to_string(),
+        _ => format!("/_theme/{}.css", map.site(tenant).sheet.sha256),
     }
 }
 
@@ -895,7 +891,7 @@ fn site_stylesheets(
         None => (None, None, None),
         Some(scope) => with_site(&map, scope.tenant, |entry| {
             (
-                Some(site_sheet_url(entry)),
+                Some(site_sheet_url(&map, scope.tenant)),
                 entry
                     .palette
                     .is_some()
@@ -1216,10 +1212,10 @@ impl ThemeEngine {
     fn register_site_stylesheet(tera: &mut Tera, map: SharedMap) {
         fn site_value(
             map: &SharedMap,
-            value: fn(&super::choice::SiteTheme) -> String,
+            value: fn(&super::choice::ThemeMap, uuid::Uuid) -> String,
         ) -> tera::Result<tera::Value> {
             Ok(tera::Value::String(match current_render_scope() {
-                Some(scope) if !scope.admin => with_site(&read_map(map), scope.tenant, value),
+                Some(scope) if !scope.admin => value(&read_map(map), scope.tenant),
                 _ => String::new(),
             }))
         }
@@ -1233,7 +1229,9 @@ impl ThemeEngine {
         tera.register_function(
             "theme_body_classes",
             move |_: &std::collections::HashMap<String, tera::Value>| {
-                site_value(&map, |entry| entry.body_class.clone())
+                site_value(&map, |map, tenant| {
+                    with_site(map, tenant, |entry| entry.body_class.clone())
+                })
             },
         );
     }
