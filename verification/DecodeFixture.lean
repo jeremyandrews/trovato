@@ -9,7 +9,7 @@ private def field [BEq α] [Repr α] (name : String) (actual expected : α) : Ex
   unless actual == expected do throw s!"{name}: expected {repr expected}, decoded {repr actual}"
 
 private def steps : Array AccessStep := #[
-  .Bypass, .StageMissing, .InternalStageAnonymous, .GroupUnreadable, .GroupAllow,
+  .Bypass, .KindDeny, .StageMissing, .InternalStageAnonymous, .GroupUnreadable, .GroupAllow,
   .GroupDeny, .PublishedFastPath, .PluginDeny, .PluginGrant, .RoleAny, .RoleOwn,
   .RoleOwnUnpublished, .NoGrant]
 
@@ -32,6 +32,7 @@ private def checkFixture (i : Nat) (j : Json) : Except String Unit := do
   field "item.author_id" f.item.author_id "00000000-0000-0000-0000-000000000003"
   field "item.item_type" f.item.item_type "item type"
   field "item.published" f.item.published (i == 3)
+  field "item.kind" f.item.kind (i : Int)
   field "plugins" f.plugins [.Neutral, .Deny, .GrantUnpublished, .Grant]
   field "decision.allowed" d.allowed (i == 7)
   field "decision.step" d.step steps[i]!

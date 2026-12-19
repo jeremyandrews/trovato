@@ -95,7 +95,11 @@ instance : FromJson ItemFacts where
     id := ← getUuid j "id"
     item_type := ← j.getObjValAs? String "item_type"
     author_id := ← getUuid j "author_id"
-    published := ← j.getObjValAs? Bool "published" }
+    published := ← j.getObjValAs? Bool "published"
+    -- serde's `#[serde(default)]`: a fact file without `kind` is content.
+    kind := ← match j.getObjVal? "kind" with
+      | .ok k => fromJson? k
+      | .error _ => pure CONTENT_CODE }
 
 instance : FromJson StageFacts where
   fromJson? j := do
@@ -183,7 +187,8 @@ instance : ToJson ItemFacts where
     ("id", toJson f.id),
     ("item_type", toJson f.item_type),
     ("author_id", toJson f.author_id),
-    ("published", toJson f.published)]
+    ("published", toJson f.published),
+    ("kind", toJson f.kind)]
 
 instance : ToJson StageFacts where
   toJson

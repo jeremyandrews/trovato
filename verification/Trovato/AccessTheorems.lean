@@ -20,6 +20,8 @@ open AccessDecision
 theorem decide_eq (f : AccessFacts) : decide_item_access f =
     match step_bypass f with
     | some d => d
+    | none => match step_kind f with
+    | some d => d
     | none => match step_stage f with
       | some d => d
       | none => match step_groups f with
@@ -30,7 +32,7 @@ theorem decide_eq (f : AccessFacts) : decide_item_access f =
             | some d => d
             | none => step_roles f := by
   unfold decide_item_access
-  cases step_bypass f <;> cases step_stage f <;> cases step_groups f <;>
+  cases step_bypass f <;> cases step_kind f <;> cases step_stage f <;> cases step_groups f <;>
     cases step_published f <;> cases step_plugins f <;> rfl
 
 theorem step_bypass_some {f d} (h : step_bypass f = some d) :
@@ -39,6 +41,13 @@ theorem step_bypass_some {f d} (h : step_bypass f = some d) :
 
 theorem step_bypass_none {f} : step_bypass f = none ↔ f.viewer.admin = false := by
   unfold step_bypass; split <;> rename_i h <;> cases ha : f.viewer.admin <;> simp_all
+
+theorem step_kind_some {f d} (h : step_kind f = some d) :
+    d = deny .KindDeny ∧ f.item.kind ≠ CONTENT_CODE := by
+  unfold step_kind at h; split at h <;> simp_all
+
+theorem step_kind_none {f} : step_kind f = none ↔ f.item.kind = CONTENT_CODE := by
+  unfold step_kind; split <;> simp_all
 
 theorem step_stage_some {f d} (h : step_stage f = some d) :
     d = deny .StageMissing ∨ d = deny .InternalStageAnonymous := by
@@ -141,9 +150,12 @@ theorem step_roles_cases (f : AccessFacts) :
     by_cases h1 : f.viewer.id = f.item.author_id <;> by_cases h2 : f.operation = "view" <;>
     simp [h1, h2, allow, deny]
 
-/-- The six ways the rule can end. -/
+/-- The seven ways the rule can end: the Kind step, then the six steps it
+leaves a content item to. The six are stated as before the Kind step; on an
+item the Kind step decides, the first holds. -/
 theorem decide_cases (f : AccessFacts) :
-    step_bypass f = some (decide_item_access f)
+    (step_bypass f = none ∧ step_kind f = some (decide_item_access f))
+    ∨ step_bypass f = some (decide_item_access f)
     ∨ (step_bypass f = none ∧ step_stage f = some (decide_item_access f))
     ∨ (step_bypass f = none ∧ step_stage f = none ∧ step_groups f = some (decide_item_access f))
     ∨ (step_bypass f = none ∧ step_stage f = none ∧ step_groups f = none
@@ -153,7 +165,7 @@ theorem decide_cases (f : AccessFacts) :
     ∨ (step_bypass f = none ∧ step_stage f = none ∧ step_groups f = none
         ∧ step_published f = none ∧ step_plugins f = none ∧ decide_item_access f = step_roles f) := by
   rw [decide_eq]
-  cases step_bypass f <;> cases step_stage f <;> cases step_groups f <;>
+  cases step_bypass f <;> cases step_kind f <;> cases step_stage f <;> cases step_groups f <;>
     cases step_published f <;> cases step_plugins f <;> simp
 
 /-- The steps that allow. -/
@@ -164,7 +176,8 @@ def allowing : AccessStep → Bool
 
 theorem allowed_iff_step (f : AccessFacts) :
     (decide_item_access f).allowed = allowing (decide_item_access f).step := by
-  rcases decide_cases f with h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
+  rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
+  · obtain ⟨h, _⟩ := step_kind_some h; rw [h]; rfl
   · obtain ⟨h, _⟩ := step_bypass_some h; rw [h]; rfl
   · rcases step_stage_some h with h | h <;> rw [h] <;> rfl
   · rcases step_groups_some h with h | ⟨h, _⟩ | ⟨h, _⟩ <;> rw [h] <;> rfl
@@ -317,7 +330,8 @@ theorem default_deny (f : AccessFacts)
         ∧ has_permission f.viewer VIEW_OWN_UNPUBLISHED = true)) :
     (decide_item_access f).allowed = false := by
   rw [allowed_iff_step]
-  rcases decide_cases f with h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
+  rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
+  · rw [(step_kind_some h).1]; rfl
   · have := (step_bypass_some h).2; simp_all
   · rcases step_stage_some h with h | h <;> rw [h] <;> rfl
   · rcases step_groups_some h with h | ⟨h, hg⟩ | ⟨h, _⟩
@@ -336,10 +350,13 @@ theorem default_deny (f : AccessFacts)
 
 /-! ## Theorem 2: Internal stages -/
 
-/-- The anonymous visitor is denied every operation on an item on an Internal stage. -/
+/-- The anonymous visitor is denied every operation on an item on an Internal
+stage: by the stage step on content, by the Kind step, which decides first, on
+any other kind. -/
 theorem anonymous_never_on_internal_stage (f : AccessFacts) (anon : anonymous f.viewer)
     (internal : stage_is_internal f.stage = true) :
-    decide_item_access f = deny .InternalStageAnonymous := by
+    decide_item_access f =
+      deny (if f.item.kind = CONTENT_CODE then .InternalStageAnonymous else .KindDeny) := by
   obtain ⟨hauth, hadmin, hbg⟩ := anon
   have hb : step_bypass f = none := step_bypass_none.mpr hadmin
   have hs : step_stage f = some (deny .InternalStageAnonymous) := by
@@ -347,7 +364,10 @@ theorem anonymous_never_on_internal_stage (f : AccessFacts) (anon : anonymous f.
     cases hst : f.stage with
     | Missing => simp [hst, stage_is_internal] at internal
     | Found _ v => cases v <;> simp_all [stage_is_internal]
-  rw [decide_eq, hb, hs]
+  by_cases hk : f.item.kind = CONTENT_CODE
+  · rw [decide_eq, hb, step_kind_none.mpr hk, hs]; simp [hk]
+  · have hkd : step_kind f = some (deny .KindDeny) := by unfold step_kind; simp [hk]
+    rw [decide_eq, hb, hkd]; simp [hk]
 
 /-! ## Theorem 3: unpublished items -/
 
@@ -378,7 +398,8 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
         ∧ has_permission f.viewer VIEW_OWN_UNPUBLISHED = true)) := by
   have cases' := decide_cases f
   constructor
-  · rcases cases' with h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
+  · rcases cases' with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
+    · rw [(step_kind_some h).1]; decide
     · rw [(step_bypass_some h).1]; decide
     · rcases step_stage_some h with h | h <;> rw [h] <;> decide
     · rcases step_groups_some h with h | ⟨h, _⟩ | ⟨h, _⟩ <;> rw [h] <;> decide
@@ -387,7 +408,8 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
     · rw [h]; rcases step_roles_cases f with ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ <;> rw [h] <;> decide
   constructor
   · intro hallowed
-    rcases cases' with h | ⟨_, h⟩ | ⟨_, hs, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, hg, _, h⟩ | ⟨_, _, _, _, _, h⟩
+    rcases cases' with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, hs, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, hg, _, h⟩ | ⟨_, _, _, _, _, h⟩
+    · rw [(step_kind_some h).1] at hallowed; simp [deny] at hallowed
     · obtain ⟨hd, hc⟩ := step_bypass_some h; left; rw [hd]; exact ⟨rfl, hc⟩
     · rcases step_stage_some h with hd | hd <;> rw [hd] at hallowed <;> simp [deny] at hallowed
     · rcases step_groups_some h with hd | ⟨hd, hc⟩ | ⟨hd, _⟩
@@ -450,9 +472,10 @@ theorem step_groups_of_allow {f : AccessFacts} (h : group_decision f = .Allow) :
     · simp [hfg, GroupAccessFacts.is_unreadable] at hu
   · rw [h]
 
-/-- Viewing an unpublished item is allowed whenever the facts open one of the six ways in and no earlier step closes it: the converse of `unpublished_view`, read from the facts alone. -/
+/-- Viewing an unpublished item is allowed whenever the facts open one of the six ways in and no earlier step closes it: the converse of `unpublished_view`, read from the facts alone. The Kind step closes every item but content to every viewer but the administrator. -/
 theorem unpublished_view_allowed_when (f : AccessFacts) (view : f.operation = "view")
     (unpublished : f.item.published = false)
+    (kind_content : f.viewer.admin = true ∨ f.item.kind = CONTENT_CODE)
     (opens :
       -- Bypass: the administrator.
       (f.viewer.admin = true)
@@ -484,7 +507,8 @@ theorem unpublished_view_allowed_when (f : AccessFacts) (view : f.operation = "v
       rw [this]; rfl
     · have hbn : step_bypass f = none := step_bypass_none.mpr (by
         cases ha : f.viewer.admin <;> simp_all)
-      rw [decide_eq, hbn, step_stage_none_of found hint, step_groups_of_allow hg]; rfl
+      rw [decide_eq, hbn, step_kind_none.mpr (kind_content.resolve_left hb),
+        step_stage_none_of found hint, step_groups_of_allow hg]; rfl
   · by_cases hb : f.viewer.admin = true
     · rw [decide_eq]
       have : step_bypass f = some (allow .Bypass) := by
@@ -494,7 +518,8 @@ theorem unpublished_view_allowed_when (f : AccessFacts) (view : f.operation = "v
         cases ha : f.viewer.admin <;> simp_all)
       have hpub : step_published f = none :=
         step_published_none_of (fun ⟨_, _, h, _⟩ => by simp [unpublished] at h)
-      rw [decide_eq, hbn, step_stage_none_of found hint, step_groups_none_iff.mpr hu, hpub]
+      rw [decide_eq, hbn, step_kind_none.mpr (kind_content.resolve_left hb),
+        step_stage_none_of found hint, step_groups_none_iff.mpr hu, hpub]
       by_cases hgr : PluginVerdict.GrantUnpublished ∈ f.plugins
       · have hr := (grant_reaches_unpublished unpublished).mpr hgr
         have : step_plugins f = some (allow .PluginGrant) := by
@@ -526,14 +551,16 @@ theorem unpublished_view_allowed_when (f : AccessFacts) (view : f.operation = "v
 
 /-! ## Theorem 4: a plugin's Deny -/
 
-/-- A plugin's Deny beats every role grant: the answer is that Deny unless the bypass, the stage step, group rules on a governed item or the published fast path decided first, and on an item none of those decide, it is that Deny. -/
+/-- A plugin's Deny beats every role grant: the answer is that Deny unless the bypass, the Kind step, the stage step, group rules on a governed item or the published fast path decided first, and on an item none of those decide, it is that Deny. -/
 theorem plugin_deny_wins (f : AccessFacts) (deny_in : .Deny ∈ f.plugins) :
     (decide_item_access f = deny .PluginDeny
       ∨ (decide_item_access f).step = .Bypass
       ∨ step_stage f = some (decide_item_access f)
       ∨ (group_decision f ≠ .Ungoverned ∧ step_groups f = some (decide_item_access f))
-      ∨ (decide_item_access f).step = .PublishedFastPath)
+      ∨ (decide_item_access f).step = .PublishedFastPath
+      ∨ step_kind f = some (decide_item_access f))
     ∧ (f.viewer.admin = false
+      → f.item.kind = CONTENT_CODE
       → f.stage ≠ .Missing
       → ¬(stage_is_internal f.stage = true ∧ f.viewer.authenticated = false)
       → group_decision f = .Ungoverned
@@ -543,17 +570,18 @@ theorem plugin_deny_wins (f : AccessFacts) (deny_in : .Deny ∈ f.plugins) :
   have hp : step_plugins f = some (deny .PluginDeny) := by
     simp [step_plugins, deny_in]
   constructor
-  · rcases decide_cases f with h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, hn, _⟩
+  · rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, hn, _⟩
+    · right; right; right; right; right; exact h
     · right; left; rw [(step_bypass_some h).1]; rfl
     · right; right; left; exact h
     · right; right; right; left
       refine ⟨fun hu => ?_, h⟩
       rw [step_groups_none_iff.mpr hu] at h; cases h
-    · right; right; right; right; rw [(step_published_some h).1]; rfl
+    · right; right; right; right; left; rw [(step_published_some h).1]; rfl
     · left; rw [hp] at h; exact (Option.some.inj h).symm
     · rw [hp] at hn; cases hn
-  · intro ha found hint hg hpub
-    rw [decide_eq, step_bypass_none.mpr ha, step_stage_none_of found hint,
+  · intro ha hk found hint hg hpub
+    rw [decide_eq, step_bypass_none.mpr ha, step_kind_none.mpr hk, step_stage_none_of found hint,
       step_groups_none_iff.mpr hg, step_published_none_of hpub, hp]
 
 /-! ## Theorem 5: private groups -/
@@ -655,7 +683,8 @@ theorem private_groups (f : AccessFacts) (view : f.operation = "view")
           cases own_decision f t own_standing "view" <;> simp [combine]
     have hgs : step_groups f ≠ none := fun h => by
       have := step_groups_none h; rcases key.1 with k | k <;> rw [k] at this <;> cases this
-    rcases decide_cases f with h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, hn, _⟩ | ⟨_, _, hn, _⟩ | ⟨_, _, hn, _⟩
+    rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, hn, _⟩ | ⟨_, _, hn, _⟩ | ⟨_, _, hn, _⟩
+    · rw [(step_kind_some h).1] at hallowed; cases hallowed
     · have := (step_bypass_some h).2; simp_all
     · rcases step_stage_some h with hd | hd <;> rw [hd] at hallowed <;> cases hallowed
     · rcases step_groups_some h with hd | ⟨hd, hg⟩ | ⟨hd, _⟩ <;> rw [hd] at hallowed
@@ -739,7 +768,8 @@ theorem bypass_never_denies (f : AccessFacts)
     (bypass : has_permission f.viewer BYPASS_GROUP_ACCESS = true) :
     group_decision f ≠ .Deny ∧ (decide_item_access f).step ≠ .GroupDeny := by
   refine ⟨group_decision_ne_deny_of_bypass bypass, fun hstep => ?_⟩
-  rcases decide_cases f with h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
+  rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
+  · rw [(step_kind_some h).1] at hstep; cases hstep
   · rw [(step_bypass_some h).1] at hstep; cases hstep
   · rcases step_stage_some h with hd | hd <;> rw [hd] at hstep <;> cases hstep
   · rcases step_groups_some h with hd | ⟨hd, _⟩ | ⟨_, hg⟩
@@ -1015,6 +1045,9 @@ theorem MoreGrants.group_ungoverned (h : group_decision f = .Ungoverned) :
 theorem MoreGrants.bypass_eq : step_bypass f' = step_bypass f := by
   unfold step_bypass; rw [m.admin]
 
+theorem MoreGrants.kind_eq : step_kind f' = step_kind f := by
+  unfold step_kind; rw [m.item]
+
 theorem MoreGrants.stage_eq : step_stage f' = step_stage f := by
   unfold step_stage; rw [m.stage, m.authenticated]
 
@@ -1090,6 +1123,15 @@ theorem more_grants_never_deny (f f' : AccessFacts) (more : MoreGrants f f')
     (allowed : (decide_item_access f).allowed = true) :
     (decide_item_access f').allowed = true := by
   have m := more
+  -- An allowed `f` is the administrator's or content: past the bypass, the
+  -- Kind step leaves it to the later steps, and `f'` too.
+  have kind_none : step_bypass f = none → step_kind f = none := by
+    intro hb
+    cases hk : step_kind f with
+    | none => rfl
+    | some d =>
+      have : decide_item_access f = d := by rw [decide_eq, hb, hk]
+      rw [this, (step_kind_some hk).1] at allowed; cases allowed
   -- Once `f` passes steps 1 to 3, `f'` passes steps 1 and 2 and group rules
   -- either allow it or pass it on; if the fast path then allows `f'`, it is
   -- allowed.
@@ -1102,12 +1144,13 @@ theorem more_grants_never_deny (f f' : AccessFacts) (more : MoreGrants f f')
       · exact k hg' hp'
       · rename_i d'
         have : decide_item_access f' = d' := by
-          rw [decide_eq, m.bypass_eq, hb, m.stage_eq, hs, hg', hp']
+          rw [decide_eq, m.bypass_eq, hb, m.kind_eq, kind_none hb, m.stage_eq, hs, hg', hp']
         rw [this, (step_published_some hp').1]; rfl
     · have : decide_item_access f' = allow .GroupAllow := by
-        rw [decide_eq, m.bypass_eq, hb, m.stage_eq, hs, hg']
+        rw [decide_eq, m.bypass_eq, hb, m.kind_eq, kind_none hb, m.stage_eq, hs, hg']
       rw [this]; rfl
-  rcases decide_cases f with h | ⟨hb, h⟩ | ⟨hb, hs, h⟩ | ⟨hb, hs, hg, h⟩ | ⟨hb, hs, hg, hp, h⟩ | ⟨hb, hs, hg, hp, hpl, h⟩
+  rcases decide_cases f with ⟨_, h⟩ | h | ⟨hb, h⟩ | ⟨hb, hs, h⟩ | ⟨hb, hs, hg, h⟩ | ⟨hb, hs, hg, hp, h⟩ | ⟨hb, hs, hg, hp, hpl, h⟩
+  · rw [(step_kind_some h).1] at allowed; cases allowed
   · have : decide_item_access f' = decide_item_access f := by rw [decide_eq f', m.bypass_eq, h]
     rw [this]; exact allowed
   · rcases step_stage_some h with hd | hd <;> rw [hd] at allowed <;> cases allowed
@@ -1115,18 +1158,18 @@ theorem more_grants_never_deny (f f' : AccessFacts) (more : MoreGrants f f')
     · rw [hd] at allowed; cases allowed
     · have hsg' := m.groups_allow (by rw [h, hd])
       have : decide_item_access f' = allow .GroupAllow := by
-        rw [decide_eq, m.bypass_eq, hb, m.stage_eq, hs, hsg']
+        rw [decide_eq, m.bypass_eq, hb, m.kind_eq, kind_none hb, m.stage_eq, hs, hsg']
       rw [this]; rfl
     · rw [hd] at allowed; cases allowed
   · refine past_groups hb hs hg fun _ hp' => ?_
     rw [m.published_mono h] at hp'; cases hp'
   · refine past_groups hb hs hg fun hg' hp' => ?_
     have : decide_item_access f' = decide_item_access f := by
-      rw [decide_eq f', m.bypass_eq, hb, m.stage_eq, hs, hg', hp', m.plugins_eq, h]
+      rw [decide_eq f', m.bypass_eq, hb, m.kind_eq, kind_none hb, m.stage_eq, hs, hg', hp', m.plugins_eq, h]
     rw [this]; exact allowed
   · refine past_groups hb hs hg fun hg' hp' => ?_
     have : decide_item_access f' = step_roles f' := by
-      rw [decide_eq f', m.bypass_eq, hb, m.stage_eq, hs, hg', hp', m.plugins_eq, hpl]
+      rw [decide_eq f', m.bypass_eq, hb, m.kind_eq, kind_none hb, m.stage_eq, hs, hg', hp', m.plugins_eq, hpl]
     rw [this]; rw [h] at allowed; exact m.roles_mono allowed
 
 /-- A club type whose outsider role grants `view content` and which has no
@@ -1305,5 +1348,36 @@ theorem group_floor (f : AccessFacts) (anon : ViewerFacts) (ha : anon.authentica
         (by simp [AccessFacts.as_anonymous, haa])] at h
       cases h
   all_goals rw [group_decision_of_skip (by simp [hfa])]; simp
+
+/-! ## Theorem 8: the Kind step (BG11 part 6) -/
+
+/-- Every item of a kind but content is denied, at the Kind step, to every
+viewer but the administrator, whom the bypass lets through: whatever they
+hold, no role grant for content (`view any content`, `edit any content`,
+`{op} any {type}`), no plugin, no group and no stage reaches it, and the
+background principal is no exception. A form submission is such an item, so it
+is never visible to a viewer without a grant on its form, the administrator
+aside: no kind has a grant yet. -/
+theorem non_content_denied (f : AccessFacts) (not_admin : f.viewer.admin = false)
+    (other_kind : f.item.kind ≠ CONTENT_CODE) :
+    decide_item_access f = deny .KindDeny := by
+  have hk : step_kind f = some (deny .KindDeny) := by unfold step_kind; simp [other_kind]
+  rw [decide_eq, step_bypass_none.mpr not_admin, hk]
+
+/-- Whatever the rule allows is the administrator's or a content item's. -/
+theorem allowed_only_admin_or_content (f : AccessFacts)
+    (allowed : (decide_item_access f).allowed = true) :
+    f.viewer.admin = true ∨ f.item.kind = CONTENT_CODE := by
+  cases ha : f.viewer.admin
+  · right
+    by_cases hk : f.item.kind = CONTENT_CODE
+    · exact hk
+    · rw [non_content_denied f ha hk] at allowed; cases allowed
+  · left; rfl
+
+/-- On a content item the Kind step decides nothing: the rule is the six steps
+it was before the Kind step. -/
+theorem content_passes_the_kind_step (f : AccessFacts) (content : f.item.kind = CONTENT_CODE) :
+    step_kind f = none := step_kind_none.mpr content
 
 end Trovato.Access

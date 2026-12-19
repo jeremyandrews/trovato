@@ -60,6 +60,9 @@ private theorem list_roundtrip [ToJson α] [FromJson α]
 
 @[simp] private theorem bool_roundtrip (x : Bool) : fromJson? (toJson x) = .ok x := rfl
 
+@[simp] private theorem int_roundtrip (x : Int) : fromJson? (toJson x) = .ok x := by
+  cases x <;> rfl
+
 @[simp] private theorem ViewerFacts_roundtrip (f : ViewerFacts)
     (h0 : canonicalUuid f.id = .ok f.id)
     : fromJson? (toJson f) = .ok f := by
@@ -80,7 +83,8 @@ private theorem list_roundtrip [ToJson α] [FromJson α]
     id := ← canonicalUuid f.id
     item_type := ← fromJson? (toJson f.item_type)
     author_id := ← canonicalUuid f.author_id
-    published := ← fromJson? (toJson f.published) } : Except String ItemFacts) = _
+    published := ← fromJson? (toJson f.published)
+    kind := ← fromJson? (toJson f.kind) } : Except String ItemFacts) = _
   simp [h0, h1] <;> rfl
 
 @[simp] private theorem stage_roundtrip (s : StageFacts) : fromJson? (toJson s) = .ok s := by
