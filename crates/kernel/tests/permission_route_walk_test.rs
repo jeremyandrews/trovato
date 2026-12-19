@@ -25,6 +25,8 @@
 //! Requires Postgres and Redis.
 
 mod common;
+#[path = "common/route_walk.rs"]
+mod route_walk;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -109,7 +111,7 @@ struct Write {
 /// Every `.route("path", get(..).post(..))` under `src`, one entry per write
 /// method.
 fn registered_writes() -> (Vec<Write>, usize) {
-    let routes = common::registered_routes();
+    let routes = route_walk::registered_routes();
     let mut writes = BTreeSet::new();
     for route in &routes {
         let call = route.call.as_str();
@@ -189,7 +191,7 @@ async fn send(app: &TestApp, write: &Write, bearer: Option<&str>) -> Answer {
     );
     let mut builder = Request::builder()
         .method(write.method.as_str())
-        .uri(common::concrete_path(&write.path))
+        .uri(route_walk::concrete_path(&write.path))
         .header("x-forwarded-for", &ip)
         .header(header::CONTENT_TYPE, "application/json");
     let mut cookies = String::new();

@@ -1,5 +1,10 @@
 //! The kernel's routes as its source registers them, for tests that walk
-//! every route: the router does not list its own.
+//! every route: the router does not list its own. Included by `#[path]` in
+//! the targets that walk them, not in the shared fixture, so a change here
+//! selects only those targets in the flake gate.
+
+// Each target reads only the fields its walk needs.
+#![allow(dead_code)]
 
 /// One `.route("path", …)` call under `crates/kernel/src`.
 pub struct RegisteredRoute {
@@ -15,7 +20,7 @@ pub struct RegisteredRoute {
 /// Every `.route("/path", …)` with a literal path under `crates/kernel/src`,
 /// in file order.
 pub fn registered_routes() -> Vec<RegisteredRoute> {
-    let root = super::project_root().join("crates/kernel/src");
+    let root = crate::common::project_root().join("crates/kernel/src");
     let mut files = Vec::new();
     let mut stack = vec![root];
     while let Some(dir) = stack.pop() {

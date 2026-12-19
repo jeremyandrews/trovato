@@ -13,6 +13,8 @@
 //! Requires Postgres + Redis. Builds its own app in `host` resolution mode.
 
 mod common;
+#[path = "common/route_walk.rs"]
+mod route_walk;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
@@ -993,9 +995,9 @@ fn every_other_route_refuses_to_be_framed_for_the_owner_too() {
         preview(app, &b, DARK_BURRASCA).await;
         let (_, _, front) = fetch(app, &b.host, &b.cookies, "/").await;
 
-        let mut paths: std::collections::BTreeSet<String> = common::registered_routes()
+        let mut paths: std::collections::BTreeSet<String> = route_walk::registered_routes()
             .iter()
-            .map(|route| common::concrete_path(&route.path))
+            .map(|route| route_walk::concrete_path(&route.path))
             .collect();
         assert!(
             paths.remove(PREVIEW_PAGE),
