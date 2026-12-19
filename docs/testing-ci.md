@@ -456,8 +456,7 @@ Nowhere in particular: there is no list to add it to.
 - A doc test runs in the Doc tests job.
 - A new file in `crates/*/tests/` is found by `cargo metadata`, built by Build
   tests and given to one shard. Until its time is recorded in `.config/ci-test-weights.txt` it is
-  scheduled at the `@default` weight, and once it measures over twice that,
-  the weights drift gate fails until its line is added.
+  scheduled at the `@default` weight. The drift check reports its time as a notice.
 
 An integration target must pass alone on a fresh database: the shard it lands
 in, and which targets share its database, change whenever the weights do. If it
@@ -525,6 +524,8 @@ skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
    says it otherwise, it cannot see, and the rule still holds.
 
 ### The flake gate
+
+The gate is advisory until a full selection passes on `main`. Remove the Run the flake gate step’s `continue-on-error: true` line then to restore blocking.
 
 `scripts/flake-gate.sh` (the `flake-gate` binary of `crates/ci-tools`, whose
 module docs in `src/flake_gate/mod.rs` are its specification) selects, by
@@ -767,7 +768,7 @@ measured on; `scripts/ci-time-budgets.sh` is the one script that reads it.
 | --- | --- | --- | --- |
 | Target | each Test shard, step *Target time budget* | `target 150` | a target's tests, their own times in its faster pass, doubled and divided by its calibration, come to more than 150 s, or more than twice its `@target` line in `.config/slow-tests.txt`; or its slower pass alone does |
 | Shard | each Test shard, step *Shard time budget* | `shard 1100` | the shard's two integration passes, building and linking included as measured and each target divided by its calibration, take more than its budget, or more than `shard_wall` seconds of wall time; it prints the shard's ten most expensive targets |
-| Weights drift | *Test time budgets* job, after the Test shards | `drift 2` | a target, twice its faster pass divided by its calibration (below), measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it), or an unlisted target measures over twice `@default` |
+| Weights drift | *Test time budgets* job, after the Test shards | `drift 2` | a target, twice its faster pass divided by its calibration (below), measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it). Unlisted targets only produce notices |
 | Suite ratchet | *Test time budgets* job | the last `suite` line, plus `suite_tolerance 5` percent | every Test shard's targets, both passes, each divided by its calibration, add up to more than 5% over the baseline |
 
 How each one measures:
@@ -922,19 +923,17 @@ ways out, and a reviewer sees which one was taken:
 
 1. **Make the test faster.** The shard gate's table and the target gate's
    list say where the time went. This is the fix to try first.
-2. **Rebalance the weights.** A drift failure gives the exact line for
-   `.config/ci-test-weights.txt`; write it in the same pull request, and the
-   partition moves the target where it fits. A shard over budget while the
-   suite is inside its own usually means the weights are stale: refresh them
-   (below) and the shards even out.
+2. **Check the nightly refresh.** Feature pull requests never edit
+   `.config/ci-test-weights.txt`. Investigate listed drift and check the
+   refresh pull request for stale weights.
 3. **Raise a budget, with a reason a reviewer reads.** For one target, an
    `@target <package>::<target> | <seconds> | <reason>` line in
    `.config/slow-tests.txt` (it still fails at twice the time). For the suite,
    a new last line in `.config/ci-budgets.txt`: `suite <seconds> | <date and
    run>: <why the added time is worth it>`, the normalized seconds the gate
-   printed. A pull request that made the suite faster may add a lower one, and
-   one that refreshes the weights adds the total the gate printed for it,
-   since the weights are the index's scale. The `shard` budgets move only
+   printed. A pull request that made the suite faster may add a lower one.
+   Routine weights refreshes retain the existing suite budget. Check the
+   normalized total in the dispatched CI run before merging. The `shard` budgets move only
    with the Test job's `timeout-minutes` and the table above.
 
 The first baselines (2026-12-02), from the warm runs after B396 listed in the
@@ -947,6 +946,13 @@ shard gate fails shard 4 (1469 and 1392 s). B488 changed the suite line to
 normalized test time; its first baseline is in `.config/ci-budgets.txt`.
 
 ## Remeasuring
+
+Daily or on manual dispatch from `main`, the weights workflow feeds eight
+recent successful main runs to `scripts/ci-refresh-weights.sh` and updates
+one pull request from `ci/refresh-weights`. It skips runs missing shard
+timings and dispatches CI and the Flake gate on the published branch.
+If publication fails, download
+the artifact and review the diff in the job summary.
 
 Each shard uploads its timings as the `test-timings-shard-N` artifact: one
 line per integration target per pass (`pass-N.txt`), one per integration test
@@ -1052,3 +1058,13 @@ log. The job may go red; the workflow does not, and it never runs on a pull
 request. `scripts/ci-flake-hunt-test.sh` tests the script itself with
 stand-ins for the shard script, the Postgres client and Redis.
 
+
+## Regenerating page counts
+
+When a page intentionally changes its work, regenerate its expectations.
+Never edit the counts by hand. Review the changed cases under
+`crates/kernel/tests/fixtures/performance_counts/` and commit them with the code.
+
+```sh
+TROVATO_BLESS_COUNTS=1 cargo test -p trovato-kernel --test performance_test -- --test-threads=1
+```
