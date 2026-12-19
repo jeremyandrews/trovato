@@ -260,6 +260,13 @@ pub enum SecurityEventKind {
     TotpEnrolled,
     /// A TOTP factor (and its recovery codes) was removed.
     TotpRemoved,
+
+    // ── Files (B321a) ───────────────────────────────────────────────────────
+    /// A file was refused before it was stored. `details` holds the file's
+    /// `filename`, `sha256` and `size`, the `reason` (`infected`, `scan_error`,
+    /// `oversize` or `unscannable`) and, when a scanner gave one, its `provider`
+    /// and the `signature` it found. Never the bytes.
+    FileUploadRefused,
 }
 
 impl SecurityEventKind {
@@ -307,6 +314,8 @@ impl SecurityEventKind {
             Self::PasswordPolicyChanged => "password.policy_changed",
             Self::TotpEnrolled => "totp.enrolled",
             Self::TotpRemoved => "totp.removed",
+
+            Self::FileUploadRefused => "file.upload_refused",
         }
     }
 }
@@ -915,6 +924,8 @@ mod tests {
             SecurityEventKind::RolePermissionsChanged,
             SecurityEventKind::TimerChanged,
             SecurityEventKind::TimerSettingsChanged,
+            SecurityEventKind::PasswordPolicyChanged,
+            SecurityEventKind::FileUploadRefused,
         ];
         let mut seen = std::collections::HashSet::new();
         for k in kinds {
