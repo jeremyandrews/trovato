@@ -135,7 +135,15 @@ fn tokens(text: &str, page: &Page<'_>, escape: &dyn Fn(&str) -> String) -> Strin
             "{argument}",
             &escape(page.argument.as_deref().unwrap_or("")),
         )
-        .replace("{total}", &page.result.total.to_string())
+        // A page read by cursor has no total to show.
+        .replace(
+            "{total}",
+            &if page.result.cursor.is_some() {
+                String::new()
+            } else {
+                page.result.total.to_string()
+            },
+        )
 }
 
 /// The context every row of a page is planned in.
@@ -610,6 +618,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             links: page.links.pager.clone(),
             more_url: page.links.more_url.clone(),
             show_more_count: wrapper.show_more_count.unwrap_or(5),
+            by_cursor: page.result.cursor.is_some(),
         },
         heading_level: page.heading_level,
         extra_classes: shape.1,

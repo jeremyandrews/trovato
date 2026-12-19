@@ -311,34 +311,63 @@ pub async fn prune(pool: &PgPool, days: i64, max_rows: i64) -> Result<u64, sqlx:
 /// as a Live URL alias in its language, an existing item's `/item/<uuid>`, or
 /// (only when `redirects_enabled`) a redirect source in its language.
 pub async fn clear_resolved(pool: &PgPool, redirects_enabled: bool) -> Result<u64, sqlx::Error> {
+    clear_resolved_where(pool, redirects_enabled, None).await
+}
+
+/// [`clear_resolved`] among the rows for `paths` only, every language and
+/// site: the same rule, without touching any other entry.
+///
+/// For a caller that owns some entries and must not sweep the rest, as a test
+/// sharing the database with others does: a whole log sweep removed the
+/// entries another test had just written and was about to count.
+pub async fn clear_resolved_among(
+    pool: &PgPool,
+    redirects_enabled: bool,
+    paths: &[String],
+) -> Result<u64, sqlx::Error> {
+    clear_resolved_where(pool, redirects_enabled, Some(paths)).await
+}
+
+/// [`clear_resolved`], limited to `paths` when given.
+async fn clear_resolved_where(
+    pool: &PgPool,
+    redirects_enabled: bool,
+    paths: Option<&[String]>,
+) -> Result<u64, sqlx::Error> {
     let mut removed = sqlx::query(
-        "DELETE FROM not_found_log n WHERE EXISTS ( \
+        "DELETE FROM not_found_log n WHERE ($2::text[] IS NULL OR n.path = ANY($2)) \
+            AND EXISTS ( \
             SELECT 1 FROM url_alias a \
             WHERE a.stage_id = $1 AND a.alias = n.path AND a.language = n.language \
               AND a.tenant_id = n.tenant_id)",
     )
     .bind(crate::models::stage::LIVE_STAGE_ID)
+    .bind(paths)
     .execute(pool)
     .await?
     .rows_affected();
 
     removed += sqlx::query(
-        "DELETE FROM not_found_log n WHERE n.path ~* '^/item/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+        "DELETE FROM not_found_log n WHERE ($1::text[] IS NULL OR n.path = ANY($1)) \
+            AND n.path ~* '^/item/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
             AND EXISTS ( \
             SELECT 1 FROM item i WHERE i.tenant_id = n.tenant_id AND i.id = \
                 CASE WHEN n.path ~* '^/item/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
                      THEN substring(n.path from 7)::uuid END)",
     )
+    .bind(paths)
     .execute(pool)
     .await?
     .rows_affected();
 
     if redirects_enabled {
         removed += sqlx::query(
-            "DELETE FROM not_found_log n WHERE EXISTS ( \
+            "DELETE FROM not_found_log n WHERE ($1::text[] IS NULL OR n.path = ANY($1)) \
+                AND EXISTS ( \
                 SELECT 1 FROM redirect r WHERE r.source = n.path AND r.tenant_id = n.tenant_id \
                   AND (r.language = n.language OR r.language = ''))",
         )
+        .bind(paths)
         .execute(pool)
         .await?
         .rows_affected();

@@ -265,6 +265,22 @@ impl GatherQueryBuilder {
         sql
     }
 
+    /// The SELECT of one row of a tag page read by cursor (BG11 part 7):
+    /// the projection and every predicate, narrowed to the item the outer
+    /// statement's `k.item_id` names. No order, no limit.
+    pub(crate) fn build_for_keyed_item(&self) -> String {
+        let mut query = self.build_select();
+        query.and_where(Expr::cust(format!(
+            "{}.id = k.item_id",
+            self.definition.base_table
+        )));
+        let mut sql = query.to_string(PostgresQueryBuilder);
+        if (self.language.is_some() || self.pending_stage().is_some()) && self.is_item_table() {
+            sql = self.apply_translation_coalesce(sql);
+        }
+        sql
+    }
+
     /// The SELECT every window is cut from: projection, joins, every
     /// predicate, and any grouping. No order, no limit.
     fn build_select(&self) -> SelectStatement {

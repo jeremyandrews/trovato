@@ -116,6 +116,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
 - Kernel version, `[workspace.package]` in `Cargo.toml`: `0.107.0`
 - Plugin API, `KERNEL_API_VERSION` in `crates/kernel/src/plugin/mod.rs`: `(0, 107)`, declared in a manifest as `api_version = "0.107"`
 - CLI subcommands, from `crates/kernel/src/main.rs`:
+  - `trovato aggregates`: `rebuild`
   - `trovato ai`: `off`, `on`, `status`
   - `trovato cache`: `clear`
   - `trovato config`: `export`, `import`

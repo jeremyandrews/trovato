@@ -256,6 +256,7 @@ fn shapes_that_cannot_be_scoped_are_refused() {
         "INSERT INTO url_alias (alias) SELECT * FROM item",
         // No site column, or the network only; hidden functions; renamed columns.
         "SELECT * FROM group_stats",
+        "SELECT value FROM item_aggregate WHERE name = 'tagged'",
         "SELECT * FROM audit_log",
         "SELECT item_search_vector($1)",
         "SELECT 1 FROM item AS x(tenant_id, id)",
@@ -264,6 +265,7 @@ fn shapes_that_cannot_be_scoped_are_refused() {
         // The kernel alone writes these.
         "INSERT INTO item_unique (value) VALUES ($1)",
         "DELETE FROM item_reference",
+        "UPDATE item_aggregate SET value = 0",
     ] {
         let reason = match scope(sql, SITE) {
             Err(reason) => reason,
