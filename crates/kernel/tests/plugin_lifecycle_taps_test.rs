@@ -368,6 +368,35 @@ fn cli_enable_and_disable_call_their_taps_once() {
     });
 }
 
+/// The lifecycle lock takes no connection from the pool: on a server whose
+/// pool holds a single connection, an enable's own queries and the taps' host
+/// calls still get it, so every tap runs and records its call.
+#[test]
+fn the_lifecycle_lock_leaves_the_pool_to_the_action_and_its_taps() {
+    run_test(async {
+        let app = shared_app().await;
+        own_fixture(app).await;
+        let one = TestApp::with_config(|c| {
+            c.plugins_dirs = vec![fixture_plugins_dir()];
+            c.database_max_connections = 1;
+        })
+        .await;
+
+        let outcome = lifecycle::enable(&one.state, PLUGIN).await.unwrap();
+        assert!(outcome.changed);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        let outcome = lifecycle::disable(&one.state, PLUGIN).await.unwrap();
+        assert!(outcome.changed);
+        assert_eq!(stored_status(app).await, Some(status::STATUS_DISABLED));
+        assert_eq!(
+            lifecycle_calls(app).await,
+            json!(["install", "enable", "disable"]),
+            "{}",
+            fixture_state(app).await
+        );
+    });
+}
+
 /// An `Err` from `tap_enable` leaves the plugin disabled and the admin shows
 /// the reason; an `Err` from `tap_disable` is shown and the plugin is
 /// disabled anyway.

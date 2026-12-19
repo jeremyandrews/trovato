@@ -131,32 +131,45 @@ fn not_found_warning(plugin: &str) -> String {
     format!("it was not called: no files for {plugin} are on the plugin search path")
 }
 
-/// A plugin's lifecycle lock, held until [`Held::release`] (or, should the
-/// action's future be dropped, until its connection rolls back).
-struct Held(sqlx::Transaction<'static, sqlx::Postgres>);
+/// Plugins' lifecycle locks, held on a connection of their own until
+/// [`Held::release`] (or, should the action's future be dropped, until that
+/// connection closes and the server ends its session).
+///
+/// The connection is opened beside the pool, not taken from it: the action
+/// runs the plugin's taps, whose host calls take pool connections, and a lock
+/// holding one of a small or busy pool's connections would leave a tap
+/// waiting on the pool for as long as the pool is full.
+struct Held(sqlx::PgConnection);
 
 impl Held {
     async fn release(self) {
-        if let Err(e) = self.0.rollback().await {
+        use sqlx::Connection;
+        // Closing the session releases every lock it holds.
+        if let Err(e) = self.0.close().await {
             tracing::warn!(error = %e, "failed to release a plugin lifecycle lock");
         }
     }
 }
 
-/// Take `plugin`'s lifecycle lock, waiting for an action on it in another
+/// Take the lifecycle locks of `plugins`, in the order given, on a
+/// connection of their own, waiting for an action on any of them in another
 /// request or process to finish.
-async fn hold(state: &AppState, plugin: &str) -> anyhow::Result<Held> {
-    let mut tx = state
+async fn hold(state: &AppState, plugins: &[&str]) -> anyhow::Result<Held> {
+    use sqlx::ConnectOptions;
+    let mut conn = state
         .db()
-        .begin()
+        .connect_options()
+        .connect()
         .await
-        .context("failed to start the plugin lifecycle lock")?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("trovato.plugin_lifecycle.{plugin}"))
-        .execute(&mut *tx)
-        .await
-        .context("failed to take the plugin lifecycle lock")?;
-    Ok(Held(tx))
+        .context("failed to open the plugin lifecycle lock's connection")?;
+    for plugin in plugins {
+        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+            .bind(format!("trovato.plugin_lifecycle.{plugin}"))
+            .execute(&mut conn)
+            .await
+            .context("failed to take the plugin lifecycle lock")?;
+    }
+    Ok(Held(conn))
 }
 
 /// Run `action` holding the lifecycle lock of each of `plugins`, taken in
@@ -169,14 +182,9 @@ where
     let mut names: Vec<&str> = plugins.to_vec();
     names.sort_unstable();
     names.dedup();
-    let mut held = Vec::with_capacity(names.len());
-    for name in names {
-        held.push(hold(state, name).await?);
-    }
+    let held = hold(state, &names).await?;
     let result = action.await;
-    for lock in held.into_iter().rev() {
-        lock.release().await;
-    }
+    held.release().await;
     result
 }
 
@@ -814,7 +822,7 @@ pub async fn switch_by_member(
     plugin: &str,
     enabled: bool,
 ) -> Result<Outcome, Result<String, MemberRefusal>> {
-    let held = hold(state, plugin).await.map_err(|e| {
+    let held = hold(state, &[plugin]).await.map_err(|e| {
         tracing::error!(plugin, error = %e, "failed to take a plugin lifecycle lock");
         Err(MemberRefusal::Failed)
     })?;
