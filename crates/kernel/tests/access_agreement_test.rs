@@ -1363,7 +1363,7 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
         assert_eq!(kinds.len(), 5, "the five seeded kinds: {kinds:?}");
         let types: Vec<String> = kinds
             .iter()
-            .map(|(name, _)| format!("b6{}{sfx}", &name[..2]))
+            .map(|(_, code)| format!("b6k{code}{sfx}"))
             .collect();
         let group_t = format!("b6gr{sfx}");
         {
@@ -1389,6 +1389,7 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
                      AND target_id IN (SELECT id FROM item WHERE type = ANY($1)))",
                     "DELETE FROM group_stats WHERE group_id IN \
                      (SELECT id FROM item WHERE type = ANY($1))",
+                    "UPDATE item SET current_revision_id = NULL WHERE type = ANY($1)",
                     "DELETE FROM item_revision WHERE item_id IN \
                      (SELECT id FROM item WHERE type = ANY($1))",
                     "DELETE FROM item WHERE type = ANY($1)",
