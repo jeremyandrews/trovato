@@ -331,7 +331,14 @@ async fn run_with_env(database_url: &str, args: &[&str], stdin: &str, env: &[(&s
 /// A scratch database with every kernel migration applied, copied from one
 /// migrated template per test process. Migrating took most of the time a test
 /// spent before it began; Postgres copies the migrated files in a fraction.
+///
+/// It also installs the process TLS provider: these tests run on their own
+/// `#[tokio::test]` runtimes, not `common::run_test` (which installs it), and
+/// the kernel services a test builds here (`CronService`, `AppState`) make
+/// HTTP clients that panic with "No provider set" without one. Every test
+/// starts here, so none depends on another having installed it first.
 async fn migrated(label: &str) -> ScratchDb {
+    trovato_kernel::tls::install_crypto_provider();
     const TEMPLATE: &str = "cli_migrated_template";
     static NAME: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
     let template = NAME
@@ -1113,7 +1120,10 @@ fn bound_port(line: &str) -> Option<u16> {
     address.rsplit(':').next()?.parse().ok()
 }
 
+/// A client for the test's own `trovato serve`, with the process TLS provider
+/// installed first (see [`migrated`]).
 fn http() -> reqwest::Client {
+    trovato_kernel::tls::install_crypto_provider();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))

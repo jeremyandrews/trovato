@@ -1466,7 +1466,17 @@ every kind is an item.
    there is no kind step), and the Lean differential test.
    Depends on: 5.
 
-7. **The aggregate store (BG11h).**
+7. **The aggregate store (BG11h).** **Built (BG11p7):** `item_aggregate`
+   and `item_tag_index` (migration `20261231003402_item_aggregate`),
+   `aggregate::apply` called from `content::item_write::apply_row_effects`
+   (and before a delete, and after a stage publish moves items made in the
+   stage), `tagged` shown on the tags admin screen to holders of `administer
+   categories` and used to order it, the tag page read by cursor with no
+   total, and `trovato aggregates rebuild [name] [--site]`. The listing index
+   is `(tag_id, created DESC, item_id DESC) INCLUDE (tenant_id)`: the keyset
+   reads ties newest id first, and the site rides in the index. A
+   `has_tag_or_descendants` page keeps the counted path. The text below is
+   the part as first planned.
    Scope: `item_aggregate` as specified, `item_tag_index`, `aggregate::apply` called by
    `ItemService` with per kind deltas, `trovato aggregates rebuild`; its first
    consumer is `tagged` (published Live content items per tag) from

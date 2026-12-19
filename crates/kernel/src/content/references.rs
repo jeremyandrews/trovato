@@ -71,7 +71,7 @@ pub(crate) fn references_in(
 }
 
 /// Add each id `value` names to `out`.
-fn ids_in(value: &Value, out: &mut BTreeSet<Uuid>) {
+pub(crate) fn ids_in(value: &Value, out: &mut BTreeSet<Uuid>) {
     match value {
         Value::String(s) => {
             if let Ok(id) = s.trim().parse::<Uuid>() {

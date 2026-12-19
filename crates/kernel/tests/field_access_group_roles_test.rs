@@ -38,7 +38,7 @@ use uuid::Uuid;
 
 const PLUGIN: &str = "trovato_field_access_ref";
 const RULES_KEY: &str = "plugin.trovato_field_access_ref.field_rules";
-const ANON: &str = "anonymous user";
+const ANON: &str = "anonymous";
 const PERMS: [&str; 2] = ["access content", "search content"];
 
 /// The rules are one site wide variable: one test at a time holds them, in

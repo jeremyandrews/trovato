@@ -140,7 +140,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 117 tables: 83 site, 17 both, 17 operator (item_kind, BG11 part 5a; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
+**Counts.** 119 tables: 85 site, 17 both, 17 operator (item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -188,6 +188,7 @@ so 29 are open.
 | `import_job` | site | `tenant_id` | not exported | - | job history; transient |
 | `item` | site | `tenant_id` | `tenant_id` | - | part 2 |
 | `item_accessibility` | site | `item_id` | via item | - | derived |
+| `item_aggregate` | site | none | rebuilt | - | maintained counts (BG11 part 7); keys name per site tags and items, rebuilt by `trovato aggregates rebuild` |
 | `item_counter` | site | `item_id` | via item | - | view counts |
 | `item_embed_status` | site | none | via item | V26 | plugin `trovato_semantic` |
 | `item_embed_state` | site | none | via item | V26 | plugin `trovato_semantic`; replaced `item_embed_status` for the plugin bookkeeping (S3 found it missing) |
@@ -196,6 +197,7 @@ so 29 are open.
 | `item_kind` | operator | none (catalogue) | catalogue hash | - | the item kinds, a registry of rows seeded by the migration (BG11 part 5a) |
 | `item_reference` | site | `tenant_id` | `tenant_id` | - | written by item saves |
 | `item_revision` | site | `tenant_id` | `tenant_id` | - | part 2 |
+| `item_tag_index` | site | `tenant_id` | `tenant_id` | - | written by item saves; the tag page's ordered copy (BG11 part 7) |
 | `item_translation` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_content_translation` |
 | `item_type` | operator | none (catalogue) | catalogue hash | V7 | read live by every site |
 | `item_unique` | site | `tenant_id` | `tenant_id` | - | unique field claims |
@@ -1203,7 +1205,7 @@ would reuse.
 
 ## What S3 built
 
-`crates/kernel/src/tenant_scope/inventory.rs` holds the `### Tables` table as code: `TABLES` names every table a kernel or in tree plugin migration creates with its kind (`Site`, `Both`, `Operator`, `Fixture`), its export key, its violation and which hand kept list it is in, and `EXPORT_ORDER` lists the 100 site and both tables parents first. Counts: 83 site, 17 both, 16 operator, 9 fixture. One correction: `item_embed_state` was missing here (the design counted 82 site). `item.current_revision_id` and `item_revision.item_id` reference each other, so the order writes `item` first and `DEFERRED_REFERENCES` names that one edge.
+`crates/kernel/src/tenant_scope/inventory.rs` holds the `### Tables` table as code: `TABLES` names every table a kernel or in tree plugin migration creates with its kind (`Site`, `Both`, `Operator`, `Fixture`), its export key, its violation and which hand kept list it is in, and `EXPORT_ORDER` lists the 102 site and both tables parents first. Counts: 85 site, 17 both, 17 operator, 9 fixture. One correction: `item_embed_state` was missing here (the design counted 82 site). `item.current_revision_id` and `item_revision.item_id` reference each other, so the order writes `item` first and `DEFERRED_REFERENCES` names that one edge.
 
 The guard is a unit test that scans every `CREATE TABLE` in `crates/kernel/migrations/` and `plugins/*/migrations/` (minus tables a later migration drops, renames followed). It needs no database, so it covers `item_embeddings` and the plugins whose migrations a scratch `trovato migrate` does not run. It fails naming each table the registry lacks or names without a migration. `PER_SITE_TABLES`, `SITE_TAGGED_TABLES`, `PLUGIN_SITE_TABLES`, `KERNEL_WRITTEN_TABLES` and `NETWORK_ONLY_TABLES` stay constants (the callers use them as slices); a test checks each against the registry flags, so none can drift. Deriving them is left for the part that makes a table per site and changes its list.
 
@@ -1761,7 +1763,7 @@ another site's, and rolls back and refuses with `item-access-denied` if one is
 
 **Refused shapes.** The rewriter fails closed: a shape it cannot scope is refused
 with `table-not-declared` and logged with the statement and the reason, never
-run unscoped. The guard rejects `TABLE x` first, with `ddl-rejected`. The rewriter refuses `ts_stat` (SQL text in a string), `item_search_vector` (reads items inside the database), `group_stats`, `group_membership_role` (no site column) and `audit_log` (the network only);
+run unscoped. The guard rejects `TABLE x` first, with `ddl-rejected`. The rewriter refuses `ts_stat` (SQL text in a string), `item_search_vector` (reads items inside the database), `group_stats`, `group_membership_role`, `item_aggregate` (no site column) and `audit_log` (the network only);
 a column alias list or an aliased join over a scoped table; a scoped
 table used as a function; a `FULL JOIN`, or an outer join with `USING` or
 `NATURAL`, over a scoped table; an `INSERT` with no column list, `DEFAULT

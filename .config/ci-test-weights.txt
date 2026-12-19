@@ -157,6 +157,7 @@ trovato-kernel::gather_ranked_provider_test 4.9
 trovato-kernel::gather_relationship_bench_test 0.0
 trovato-kernel::gather_relationship_plan_test 8.9
 trovato-kernel::group_conversation_bench_test 0.0
+trovato-kernel::item_aggregate_test 24.0
 trovato-kernel::item_clone_test 4.9
 trovato-kernel::item_edit_post_access_test 4.5
 trovato-kernel::item_kinds_listing_test 8.5
@@ -318,7 +319,7 @@ trovato-kernel::password_reset_pages_test 3.8
 trovato-kernel::password_reset_test 4.1
 trovato-kernel::permission_route_walk_test 127.6
 trovato-kernel::performance_test 151.2 0.0
-trovato-kernel::permission_grid_save_test 24.0
+trovato-kernel::permission_grid_save_test 11.9
 trovato-kernel::plugin_access_input_test 7.9
 trovato-kernel::plugin_admin_nav_test 6.1
 trovato-kernel::plugin_api_headers_test 5.7
@@ -384,6 +385,9 @@ trovato-kernel::request_timing_test 3.7
 trovato-kernel::retention_test 5.3
 trovato-kernel::revision_history_test 5.0
 trovato-kernel::ritrovo_paired_consumer_test 0.8
+# New in BG96. Measured on CI run 50177209898 (shard 4): 1.4 s a pass, 2.8 s
+# for the two, divided by the runner index 0.714.
+trovato-kernel::role_machine_names_test 3.9
 trovato-kernel::roles_admin_test 4.4
 trovato-kernel::scheduled_publishing_form_test 11.2 0.5
 trovato-kernel::scheduled_publishing_page_test 12.2
@@ -418,7 +422,10 @@ trovato-kernel::server_timing_test 3.2
 trovato-kernel::session_ended_security_test 3.9
 trovato-kernel::session_management_test 5.7
 trovato-kernel::signup_link_test 4.3
-trovato-kernel::site_cli_verbs_test 21.4
+# Remeasured on CI run 50177209898 (shard 4): 8.8 s a pass, 17.6 s for the
+# two, divided by the runner index 0.714. Its six tests are those of B488 but
+# for role names written as machine names, so the old weight is stale here.
+trovato-kernel::site_cli_verbs_test 24.6
 trovato-kernel::site_group_types_test 14.0
 trovato-kernel::site_implicit_roles_test 9.7
 trovato-kernel::site_limit_events_test 14.7

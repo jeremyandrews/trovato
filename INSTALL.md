@@ -367,18 +367,18 @@ TROVATO_RATE_LIMIT_STATIC=5000
 A bucket can give the holders of a role their own count, set by the environment
 variable `TROVATO_RATE_LIMIT_<BUCKET>__<ROLE>` (two underscores) or the site
 configuration key `rate_limit.<bucket>.<role>`, with the same precedence and the
-same handling of a bad value as the bucket default. `<role>` is the role's name,
+same handling of a bad value as the bucket default. `<role>` is the role's machine name,
 lower-cased, with each run of characters other than a letter or a digit written
-as one underscore: `anonymous user` is `anonymous_user`, `Site Editor` is
-`site_editor` (upper-cased in the environment variable). A key naming a role
+as one underscore (a machine name is already in that form: `anonymous`,
+`authenticated`, `site_editor`; upper-cased in the environment variable). A key naming a role
 nobody holds has no effect.
 
 Which count a request gets:
 
 - **No credential** (no session, no `Authorization: Bearer`): the
-  `anonymous_user` count, or the bucket default, per client IP.
+  `anonymous` count, or the bucket default, per client IP.
 - **Signed in**, by cookie or by token: the most generous count among the user's
-  roles, every signed-in user holding `authenticated_user` as well as their own,
+  roles, every signed-in user holding `authenticated` as well as their own,
   or the bucket default if none of them has one, per user. No role is exempt,
   administrators included.
 
@@ -391,15 +391,15 @@ For example, 60 API requests a minute for anonymous clients and 300 for any
 signed-in user:
 
 ```bash
-TROVATO_RATE_LIMIT_API__ANONYMOUS_USER=60
-TROVATO_RATE_LIMIT_API__AUTHENTICATED_USER=300
+TROVATO_RATE_LIMIT_API__ANONYMOUS=60
+TROVATO_RATE_LIMIT_API__AUTHENTICATED=300
 ```
 
 or, stored in the site configuration:
 
 ```text
-rate_limit.api.anonymous_user = 60
-rate_limit.api.authenticated_user = 300
+rate_limit.api.anonymous = 60
+rate_limit.api.authenticated = 300
 ```
 
 `login` and `register` are counted once per request, by the per-IP check, so

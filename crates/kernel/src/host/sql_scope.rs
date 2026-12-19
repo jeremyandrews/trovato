@@ -110,9 +110,10 @@ enum Class {
 }
 
 /// Kernel tables listed as site tagged whose rows carry no `tenant_id` of
-/// their own (their site is their group's): a raw statement cannot be scoped
+/// their own (their site is their group's, or for `item_aggregate` its
+/// key's subject): a raw statement cannot be scoped
 /// over them, and the structured calls refuse them too.
-const NO_SITE_COLUMN: &[&str] = &["group_stats", "group_membership_role"];
+const NO_SITE_COLUMN: &[&str] = &["group_stats", "group_membership_role", "item_aggregate"];
 
 /// Functions that read site tables inside the database, past the relation
 /// walk and without a site predicate.

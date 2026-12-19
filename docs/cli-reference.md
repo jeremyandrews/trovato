@@ -58,6 +58,7 @@ account; the content importer keeps each record's own author.
 | `trovato cache clear [--kind <kind>]...` | Tell every running server to drop its in-memory caches (all kinds, or the ones named). |
 | `trovato item revision-delete <item> <revision>` | Delete a past revision of an item. |
 | `trovato item delete <id>...` | Delete items through the kernel's delete, as the admin delete button does. |
+| `trovato aggregates rebuild [<name>] [--site <name>]` | Recount the aggregate store (`tagged`: published items per tag) and rewrite the tag index from the items' fields, for every site or one; online, idempotent. |
 | `trovato references rebuild [--site <name>]` | Rewrite the item reference index (which items reference which) from the items' fields, for every site or one; online, idempotent. |
 | `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
@@ -380,8 +381,8 @@ type maps to them by name there.
   prints `grants removed: <n>`, the grants it held; a rerun prints
   `grants removed: 0`. Without `--permission` it deletes a role the site
   added, with its grants and every member's assignment of it. The roles
-  every site has, `owner`, `author`, `moderator`, `anonymous user` and
-  `authenticated user`, are refused with the reason; take permissions from
+  every site has, `owner`, `author`, `moderator`, `anonymous` and
+  `authenticated`, are refused with the reason; take permissions from
   them instead. When a role or grant is removed the command sends a purge
   to the configured edge cache plugin before it exits.
 - `disable` makes the site answer `503` "not available" to every visitor but
@@ -655,6 +656,38 @@ not this item's, or one that does not exist.
 
 Bumps the `Items` cache generation, the same as any other write to an item or
 its revisions, so a running server's cached copy of the item drops.
+
+## `trovato aggregates rebuild`
+
+```
+trovato aggregates rebuild [<name>] [--site <machine_name>]
+```
+
+Recounts the aggregate store (`item_aggregate`: counts of items kept as the
+items change, one row per name, key and scope) from its source. Its one name
+so far is `tagged`, the published Live content items holding each tag, which
+moves with the tag index (`item_tag_index`, the ordered copy a tag page reads
+by cursor). Every item write keeps both exact in its own transaction, so this
+is for after the upgrade that adds them (they start empty), after a rollback
+and upgrade again, after a type's field definitions change which fields hold
+tags, and for repair.
+
+For `tagged` it first rewrites the tag index from the items' fields, 1,000
+items per transaction with the batch's rows locked, then walks the tags by
+id and recounts each in its own short transaction: it locks the count's row,
+counts the tag's index rows, and writes the count. A save that moves the
+count meanwhile waits for that lock or is already in the count, so nothing is
+lost or counted twice: it runs on a live site, and a second run changes
+nothing. Without a name it rebuilds every name; without `--site`, every site,
+and it then deletes the counts of tags that no longer exist. It prints:
+
+```
+Indexed the tags of 1204 items.
+Recounted 37 keys of 'tagged'.
+```
+
+A failure stops the run with a nonzero exit; what was rebuilt before it stays
+written, and running it again starts over.
 
 ## `trovato references rebuild`
 

@@ -1423,7 +1423,7 @@ impl DirectConfigStorage {
     async fn load_role(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
         let row = sqlx::query_as::<_, crate::models::Role>(
-            "SELECT id, name, created FROM roles WHERE id = $1 AND tenant_id IS NULL",
+            "SELECT id, machine_name, name, created FROM roles WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(uuid)
         .fetch_optional(&self.pool)
@@ -1432,83 +1432,163 @@ impl DirectConfigStorage {
         Ok(row.map(ConfigEntity::Role))
     }
 
-    /// Save a role. A role of the same name under another id (one a plugin
-    /// migration seeded with a random id, say) becomes this one: its grants
-    /// and members move to this id and the old row goes, so an exported role
-    /// arrives under the id its file names.
+    /// Save a role. A role's machine name is its identity and never changes:
+    /// the file for a stored id must carry the machine name the row has (a
+    /// file from before machine names has none, and takes the stored one),
+    /// and only its label and creation time are written. A role of the same
+    /// machine name under another id (one a plugin migration seeded with a
+    /// random id, say) becomes this one: its grants and members move to this
+    /// id and the old row goes, so an exported role arrives under the id its
+    /// file names.
     async fn save_role(&self, role: &crate::models::Role) -> Result<()> {
+        use crate::models::role::{is_valid_machine_name, machine_name_from_label};
         let mut tx = self.pool.begin().await?;
         // A site's own role is the site's, never a config entity: an import
-        // naming its id is refused before anything is written, or the rekey
-        // below would move a network role's grants onto the site's role.
-        let site: Option<Option<Uuid>> =
-            sqlx::query_scalar("SELECT tenant_id FROM roles WHERE id = $1 FOR UPDATE")
+        // naming its id is refused before anything is written, or the move
+        // below would put a network role's grants on the site's role.
+        let stored: Option<(Option<Uuid>, Option<String>)> =
+            sqlx::query_as("SELECT tenant_id, machine_name FROM roles WHERE id = $1 FOR UPDATE")
                 .bind(role.id)
                 .fetch_optional(&mut *tx)
                 .await
                 .context("failed to look up the role by id")?;
-        if let Some(Some(_)) = site {
+        if let Some((Some(_), _)) = stored {
             anyhow::bail!(
                 "role {} is a site's own role and is not imported as a network role",
                 role.id
             );
         }
-        let old: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM roles WHERE name = $1 AND id <> $2 AND tenant_id IS NULL",
+        let stored_machine = stored.and_then(|(_, machine)| machine);
+        let file_names_machine = !role.machine_name.is_empty();
+        let machine_name = if !role.machine_name.is_empty() {
+            role.machine_name.clone()
+        } else if let Some(machine) = &stored_machine {
+            machine.clone()
+        } else {
+            machine_name_from_label(&role.name)
+        };
+        anyhow::ensure!(
+            is_valid_machine_name(&machine_name),
+            "role {}: {machine_name:?} is not a machine name (lowercase letters, digits and underscores)",
+            role.id
+        );
+        if let Some(stored_machine) = &stored_machine {
+            anyhow::ensure!(
+                *stored_machine == machine_name,
+                "role {} has the machine name {stored_machine:?} and a role's machine name \
+                 cannot be changed (the file says {machine_name:?})",
+                role.id
+            );
+        }
+        // The two built in roles keep their fixed ids: the permission service
+        // loads their grants by id, so another id under their machine name
+        // would orphan every implicit grant.
+        if machine_name == crate::models::role::well_known::ANONYMOUS_MACHINE_NAME
+            || machine_name == crate::models::role::well_known::AUTHENTICATED_MACHINE_NAME
+        {
+            let canonical =
+                if machine_name == crate::models::role::well_known::ANONYMOUS_MACHINE_NAME {
+                    crate::models::role::well_known::ANONYMOUS_ROLE_ID
+                } else {
+                    crate::models::role::well_known::AUTHENTICATED_ROLE_ID
+                };
+            anyhow::ensure!(
+                role.id == canonical,
+                "role {}: {machine_name:?} is a built in role and keeps the id {canonical}",
+                role.id
+            );
+        }
+        // The label is unique among network roles.
+        let label_taken: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM roles WHERE name = $1 AND id <> $2 AND machine_name <> $3 \
+             AND tenant_id IS NULL",
         )
         .bind(&role.name)
+        .bind(role.id)
+        .bind(&machine_name)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to look up the role by label")?;
+        anyhow::ensure!(
+            label_taken.is_none(),
+            "role {}: the label {:?} belongs to another role",
+            role.id,
+            role.name
+        );
+        let old: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, name FROM roles WHERE machine_name = $1 AND id <> $2 \
+             AND tenant_id IS NULL FOR UPDATE",
+        )
+        .bind(&machine_name)
         .bind(role.id)
         .fetch_optional(&mut *tx)
         .await
-        .context("failed to look up the role by name")?;
-        if let Some(old) = old {
+        .context("failed to look up the role by machine name")?;
+        let mut moved: (Vec<String>, Vec<Uuid>) = (Vec::new(), Vec::new());
+        if let Some((old, old_label)) = old {
+            // A file from before machine names derives its machine name from
+            // the label; two labels can derive the same one, and the second
+            // is a different role, not the first under a new id.
+            anyhow::ensure!(
+                file_names_machine || old_label == role.name,
+                "role {}: the machine name {machine_name:?} derived from {:?} is already the \
+                 role {old_label:?}; name it in the file",
+                role.id,
+                role.name
+            );
+            // The old row is locked above, so an assignment or a grant cannot
+            // commit between this read and the delete. Read what it holds,
+            // then free its names for the row being saved.
+            moved.0 =
+                sqlx::query_scalar("SELECT permission FROM role_permissions WHERE role_id = $1")
+                    .bind(old)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            moved.1 = sqlx::query_scalar("SELECT user_id FROM user_roles WHERE role_id = $1")
+                .bind(old)
+                .fetch_all(&mut *tx)
+                .await?;
             // The move is the same role arriving under its file's id, so the
-            // guard that keeps the `system` role's name and row lets this
-            // transaction rename and remove the old row
-            // (`20261231003202_service_account_protection.sql`).
+            // guard that keeps the `system` role's row lets this transaction
+            // remove the old row (`20261231003202_service_account_protection.sql`).
             sqlx::query("SELECT set_config('trovato.role_rekey', 'on', true)")
                 .execute(&mut *tx)
                 .await?;
-            // Free the name for the row being saved.
-            sqlx::query("UPDATE roles SET name = '__rekey_' || id::text WHERE id = $1")
-                .bind(old)
-                .execute(&mut *tx)
-                .await?;
-        }
-        sqlx::query(
-            "INSERT INTO roles (id, name, created) VALUES ($1, $2, $3) \
-             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created \
-             WHERE roles.tenant_id IS NULL",
-        )
-        .bind(role.id)
-        .bind(&role.name)
-        .bind(role.created)
-        .execute(&mut *tx)
-        .await
-        .context("failed to save role")?;
-        if let Some(old) = old {
-            for table in ["role_permissions", "user_roles"] {
-                let key = if table == "role_permissions" {
-                    "permission"
-                } else {
-                    "user_id"
-                };
-                let sql = format!(
-                    "INSERT INTO {table} (role_id, {key}) SELECT $1, {key} FROM {table} \
-                     WHERE role_id = $2 ON CONFLICT DO NOTHING"
-                );
-                sqlx::query(sqlx::AssertSqlSafe(sql))
-                    .bind(role.id)
-                    .bind(old)
-                    .execute(&mut *tx)
-                    .await
-                    .with_context(|| format!("failed to move {table} to the imported role"))?;
-            }
             sqlx::query("DELETE FROM roles WHERE id = $1")
                 .bind(old)
                 .execute(&mut *tx)
                 .await?;
         }
+        sqlx::query(
+            "INSERT INTO roles (id, machine_name, name, created) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created \
+             WHERE roles.tenant_id IS NULL",
+        )
+        .bind(role.id)
+        .bind(&machine_name)
+        .bind(&role.name)
+        .bind(role.created)
+        .execute(&mut *tx)
+        .await
+        .context("failed to save role")?;
+        sqlx::query(
+            "INSERT INTO role_permissions (role_id, permission) \
+             SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(role.id)
+        .bind(&moved.0)
+        .execute(&mut *tx)
+        .await
+        .context("failed to move the grants to the imported role")?;
+        sqlx::query(
+            "INSERT INTO user_roles (user_id, role_id) \
+             SELECT unnest($1::uuid[]), $2 ON CONFLICT DO NOTHING",
+        )
+        .bind(&moved.1)
+        .bind(role.id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to move the members to the imported role")?;
         tx.commit().await?;
         Ok(())
     }
@@ -1526,7 +1606,7 @@ impl DirectConfigStorage {
 
     async fn list_roles(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
         let rows: Vec<crate::models::Role> = sqlx::query_as(
-            "SELECT id, name, created FROM roles WHERE tenant_id IS NULL ORDER BY name",
+            "SELECT id, machine_name, name, created FROM roles WHERE tenant_id IS NULL ORDER BY name",
         )
         .fetch_all(&self.pool)
         .await

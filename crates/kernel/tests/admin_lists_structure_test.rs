@@ -430,7 +430,10 @@ fn the_category_and_tag_listings_filter_and_sort() {
         let tags = format!("/admin/structure/categories/{alpha_id}/tags");
         let html = page(app, &cookies, &tags).await;
         assert!(html.contains(&format!("first-{t}")) && html.contains(&format!("second-{t}")));
-        assert!(!html.contains("aria-sort"));
+        // An administrator may sort them by use; the default, weight
+        // ascending, is the order they are kept in, and its header says so.
+        assert_sorted(&html, "weight", "ascending", &tags);
+        assert_before(&html, &format!("first-{t}"), &format!("second-{t}"), &tags);
         assert!(html.contains("table--stack"));
         let html = page(app, &cookies, &format!("{tags}?q=first-{t}")).await;
         assert!(html.contains(&format!("first-{t}")));
