@@ -3672,15 +3672,17 @@ with three stories after the lead three, so no section could fill a row.
   a hairline above; the accent only there and on links. The lead's photo
   fills the inline start half beside its headline and summary from 48rem
   (`:has()` on the photo, so a lead with none runs its words the full
-  width); the two stories after it stand beside the lead from 75rem and in
-  two columns under it from 48rem, headline and summary with no photo.
+  width); the two stories after it stand beside the lead from 75rem when
+  the page has no sidebar, and in two columns under it otherwise from 48rem,
+  headline and summary with no photo.
   Sections are a grid, three items a row from 60rem, two from 40rem, one on
   a phone, each label a row of its own; an item is photo, headline,
   summary, then date and byline on one line. `masthead` centres the name
   large over the navigation between a heavy and a hairline rule (the
   front page's `h1` is then visually hidden, the masthead naming the site);
   `compact` puts name and navigation on one row. With a sidebar the page is
-  a two column grid from 48rem, the second sidebar stacked under the first;
+  a two column grid from 48rem, the content spanning both rows and the
+  second sidebar stacked right under the first;
   on a phone both follow the content. Every standard region has a rule in
   the sheet: tiles are plain words between rules, not cards.
 - **Options:** `post_list` `sections` (default), `cards`, `dense`;
@@ -3723,6 +3725,9 @@ with three stories after the lead three, so no section could fill a row.
   the sidebar names each author's latest story once, and nothing with the
   sidebar off), and Rivista's palettes, signature and default faces in
   `registry.rs`'s `the_shipped_themes_load_whole`.
-- **Screenshots:** `docs/images/bg27ia/rivista.png`,
-  `docs/images/bg27ia/rivista-regions.png` and
-  `docs/images/bg27ia/five-themes.png`.
+- **Screenshots:** `docs/images/bg27ia/rivista.png` (front page and post in
+  each palette, light and dark, at 390, 800 and 1440; each header style and
+  the author sidebar at 1440), `docs/images/bg27ia/rivista-regions.png` (a
+  labelled tile in every standard region) and `docs/images/bg27ia/themes.png`
+  (the front pages of the three themes shipped on `main`: stock, which has
+  no dark scheme, Foglio and Rivista).
