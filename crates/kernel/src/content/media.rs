@@ -508,11 +508,11 @@ fn type_for<'a>(types: &'a [MediaType], mime: &str) -> Option<&'a MediaType> {
 /// reference index maps the `File` value to its media item.
 ///
 /// `file_ids` are the `File` values of the write (what
-/// [`crate::content::file_refs::extract_file_references`] found). A file
+/// `file_refs::extract_file_references` found). A file
 /// another site holds, or that a media item owns already, is left as it is:
 /// a file is owned once. On a media item, the files of its own source field
 /// become its own. Any other file gets a new media item: of the media type
-/// whose source accepts its MIME type ([`type_for`]), unpublished, on Live,
+/// whose source accepts its MIME type most closely, unpublished, on Live,
 /// authored by the file's uploader, titled from the file name, in the
 /// item's site and language, with its source field and metadata written,
 /// and a `file_reference` row of its own. A file no media type accepts (no
@@ -663,6 +663,8 @@ pub async fn adopt_files(
 }
 
 #[cfg(test)]
+// Tests may unwrap: a failure is the report.
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use serde_json::json;
