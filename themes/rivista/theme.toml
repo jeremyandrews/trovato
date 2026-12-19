@@ -1,6 +1,6 @@
 name = "Rivista"
-description = "A magazine front page: a lead story and two more beside it, then a section for each of the four busiest categories, Newsreader headlines over Public Sans, light and dark."
-for = "Group and multi topic blogs"
+description = "A magazine front page: a lead story and the two after it, then a section for each of the four busiest categories, Newsreader headlines over Public Sans, light and dark."
+for = "Group and multi topic sites"
 screenshot = "screenshot.png"
 screenshot_dark = "screenshot-dark.png"
 font_budget_kb = 155
