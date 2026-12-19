@@ -1,0 +1,1 @@
+Item access now checks an item's kind right after the administrator bypass: every kind but content (comments, category tags, form submissions, profiles) is denied to everyone else until its own rule lands, in the Rust rule, its SQL forms and the Lean proof.

@@ -493,8 +493,18 @@ function.
 The decision order, each step a small named function; the first that decides
 is the answer:
 
-1. **Bypass.** The site administrator and the kernel's background principal
-   are allowed everything.
+1. **Bypass.** The site administrator is allowed everything. The kernel's
+   background principal (the `system` account) is not: it is decided by the
+   steps below from its role's grants.
+
+   **Kind**, right after Bypass (BG11 part 6): an item of any kind but content
+   (a comment, a category tag, a form submission, a profile; `item.kind`, a
+   row of the `item_kind` registry) is decided by its kind's rule alone, and
+   none of the steps below sees it: no stage, no group, no plugin, and no role
+   grant for content (`view any content`, `edit any content`, `{op} any
+   {type}`). No kind has its rule yet, so every one is denied
+   (`AccessStep::KindDeny`); each kind's own part replaces the deny with its
+   rule.
 2. **Stage.** An item whose stage cannot be found is denied. An item on an
    Internal stage is denied to the anonymous visitor.
 3. **Groups.** An item a group type governs for the operation (it is in a
@@ -517,8 +527,10 @@ is the answer:
    item. Nothing granting is a deny.
 
 `check_access` reads each fact only when the steps before the one that needs
-it have not decided: an administrator costs no read, the stage row is read off
-Live only, the group facts past step 2, and plugins are asked past step 4.
+it have not decided: an administrator costs no read, an item of another kind
+costs none past its kind, the stage row is read off Live only, the group facts
+past step 2, and plugins are asked past step 4 (never about an item of another
+kind).
 
 #### The SQL predicates
 
@@ -528,6 +540,10 @@ approximation** that a `check_access` pass then narrows. The site rule's SQL
 (`crate::access::sql::site_rule_sql`) is generated from the same table of role
 grants (`ROLE_GRANTS`) step 6 reads; the group predicate
 (`GroupRules::predicate_expr`) from the same group clause table step 3 reads.
+The Kind step is the literal `item.kind = 0` (never a bound parameter) on every
+allowing branch of the site rule, on the plugin region and on the group
+predicate, which also never counts a row of another kind as governed: no SQL
+form of the rule admits such a row to a viewer the bypass does not admit.
 
 | Listing | Predicate | Kind |
 |---|---|---|
@@ -567,14 +583,19 @@ finally list, which shows they never leave out an item the rule allows; the
 items are of types no plugin answers for.
 `crates/kernel/tests/search_plugin_access_test.rs` holds search's plugin
 answers, a Grant and a Deny, to the check. `crates/kernel/tests/access_properties_test.rs` checks properties of
-the rule itself, and `crates/kernel/tests/fixtures/access_cases.json` holds 29
-hand written cases with their answers.
+the rule itself, and `crates/kernel/tests/fixtures/access_cases.json` holds 34
+hand written cases with their answers. `the_site_rule_sql_agrees_with_the_rule_on_every_kind`
+in the agreement test holds the site rule and the group predicate to the rule on
+an item of each seeded kind.
 
 #### Proven properties
 
 A Lean 4 model of the rule (`verification/Trovato/Access.lean`, B400a) mirrors
-`decide_item_access` step for step, and the Lean kernel proves six properties
-of it (`verification/Trovato/AccessTheorems.lean`): default deny; the anonymous
+`decide_item_access` step for step, and the Lean kernel proves its properties
+(`verification/Trovato/AccessTheorems.lean`): default deny; every item of a
+kind but content is denied to every viewer but the administrator
+(`non_content_denied`), so a form submission is never visible without a grant
+on its form; the anonymous
 visitor never gets an item on an Internal stage; exactly which steps can show an
 unpublished item; a plugin's Deny beats every role grant unless the bypass, the
 stage, group rules or the published fast path decided first; private groups
@@ -584,8 +605,7 @@ active member of that group item;
 and more grants, `bypass group access` among them, never take access away. One
 principle holds across group rules: an exemption from them (the bypass
 permission, or active membership of a group item for the groups it is listed
-in) drops a group's Deny but never its Allow (B480). The administrator and the
-background principal skip group rules, and a type that does not govern `view`
+in) drops a group's Deny but never its Allow (B480). The administrator skips group rules, and a type that does not govern `view`
 hides nothing. The proofs are about the model. A differential test
 (`crates/kernel/tests/access_lean_differential_test.rs`) holds the Rust function
 to it, comparing the two on generated facts in CI: agreement on every case
