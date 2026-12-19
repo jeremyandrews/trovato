@@ -139,13 +139,8 @@ fn the_cli_refuses_to_disable_the_plugin_filling_a_slot() {
         take_turn().await;
         let app = shared_app().await;
         store_status(app, true).await;
-        // The CLI disables through the state the command loads, which
-        // carries the operator's slot choices (`plugin::lifecycle`).
-        let with_slot = TestApp::with_config(|c| {
-            c.slots = choice("plugin:trovato_mail_postmark,builtin");
-        })
-        .await;
-        let e = trovato_kernel::plugin::cli::cmd_plugin_disable(&with_slot.state, POSTMARK)
+        let slots = choice("plugin:trovato_mail_postmark,builtin");
+        let e = trovato_kernel::plugin::cli::cmd_plugin_disable(&app.state, &slots, POSTMARK)
             .await
             .unwrap_err();
         let msg = format!("{e:#}");
@@ -159,9 +154,13 @@ fn the_cli_refuses_to_disable_the_plugin_filling_a_slot() {
             "still enabled"
         );
         // With no slot setting the same call disables it.
-        trovato_kernel::plugin::cli::cmd_plugin_disable(&app.state, POSTMARK)
-            .await
-            .unwrap();
+        trovato_kernel::plugin::cli::cmd_plugin_disable(
+            &app.state,
+            &SlotChoices::default(),
+            POSTMARK,
+        )
+        .await
+        .unwrap();
     });
 }
 

@@ -340,10 +340,10 @@ async fn toggle_plugin(
             let msg = format!("Plugin '{plugin_name}' {action_word}. {RESTART_NOTICE}");
             flash::set(&session, flash::Level::Status, msg).await;
             for warning in outcome.warnings {
-                let tap = if action == "uninstall" {
-                    "tap_uninstall"
-                } else {
-                    "tap_disable"
+                let tap = match action.as_str() {
+                    "enable" => "tap_enable",
+                    "uninstall" => "tap_uninstall",
+                    _ => "tap_disable",
                 };
                 flash::set(
                     &session,

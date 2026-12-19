@@ -2405,7 +2405,7 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
         }
         PluginAction::Disable { name } => {
             let state = lifecycle_state(&config).await?;
-            plugin::cli::cmd_plugin_disable(&state, &name).await?;
+            plugin::cli::cmd_plugin_disable(&state, &config.slots, &name).await?;
         }
         PluginAction::Uninstall { name } => {
             let state = lifecycle_state(&config).await?;
@@ -2517,12 +2517,21 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
     // An import that writes calls the plugins' taps as every other writer
     // does: a plugin status it switches through `plugin::lifecycle`, a tag it
     // writes through `gather::term_taps`, which loading the plugins connects.
+    // Plugins that cannot be loaded here (a template directory this command
+    // cannot see, say) do not stop the import: it then stores plugin
+    // statuses and tags as it did before the taps were called, and says so.
     let storage = match &action {
-        ConfigAction::Import { dry_run: false, .. } => storage.with_lifecycle(
-            AppState::for_inspection(&config)
-                .await
-                .context("failed to load the plugins")?,
-        ),
+        ConfigAction::Import { dry_run: false, .. } => {
+            match AppState::for_inspection(&config).await {
+                Ok(state) => storage.with_lifecycle(state),
+                Err(e) => {
+                    eprintln!(
+                        "Warning: the plugins could not be loaded ({e:#}); this import calls no plugin taps."
+                    );
+                    storage
+                }
+            }
+        }
         _ => storage,
     };
     // The field kinds the enabled plugins declare, so an import can check the

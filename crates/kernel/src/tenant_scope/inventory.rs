@@ -945,6 +945,13 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
+        name: "tlt_marker",
+        kind: TableKind::Fixture,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "tool_invocation",
         kind: TableKind::Site,
         export: ExportKey::ViaUser,
@@ -1579,6 +1586,6 @@ mod tests {
         assert_eq!(count(TableKind::Site), 83);
         assert_eq!(count(TableKind::Both), 17);
         assert_eq!(count(TableKind::Operator), 17);
-        assert_eq!(count(TableKind::Fixture), 9);
+        assert_eq!(count(TableKind::Fixture), 10);
     }
 }

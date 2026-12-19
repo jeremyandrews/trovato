@@ -224,13 +224,19 @@ async fn switch(
             };
             flash::set(session, flash::Level::Status, message).await;
             for warning in outcome.warnings {
-                flash::set(
-                    session,
-                    flash::Level::Warning,
+                let message = if enabled {
+                    crate::i18n::UiMessage::new(
+                        "The plugin reported a problem turning on: {reason}",
+                    )
+                } else {
                     crate::i18n::UiMessage::new(
                         "The plugin reported a problem turning off: {reason}",
                     )
-                    .arg("reason", warning),
+                };
+                flash::set(
+                    session,
+                    flash::Level::Warning,
+                    message.arg("reason", warning),
                 )
                 .await;
             }

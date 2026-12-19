@@ -229,9 +229,21 @@ pub async fn enable(state: &AppState, plugin: &str) -> Result<Outcome, Lifecycle
     if !status::is_disabled(pool, plugin).await? {
         return Ok(Outcome::default());
     }
-    let (info, dir) = find_on_disk(state, plugin)
-        .await
-        .ok_or_else(|| LifecycleError::NotFound(plugin.to_string()))?;
+    // An installed plugin whose files this process cannot see (another
+    // search path, files not deployed yet) is enabled as before the taps were
+    // called: nothing can be called, and a start that finds no files for it
+    // skips it. The warning says so.
+    let Some((info, dir)) = find_on_disk(state, plugin).await else {
+        if !status::set_status(pool, plugin, status::STATUS_ENABLED).await? {
+            return Err(LifecycleError::NotInstalled(plugin.to_string()));
+        }
+        return Ok(Outcome {
+            changed: true,
+            warnings: vec![format!(
+                "it was not called: no files for {plugin} are on the plugin search path"
+            )],
+        });
+    };
     info.check_api_compatibility()
         .map_err(|e| LifecycleError::Refused(format!("{e:#}")))?;
     let enabled = status::get_enabled_names(pool).await?;
@@ -291,7 +303,7 @@ pub async fn disable(state: &AppState, plugin: &str) -> Result<Outcome, Lifecycl
             let places = network_places(state, plugin).await?;
             disable_taps(state, &compiled, &places).await
         }
-        Err(e) => vec![format!("tap_disable was not called: {e}")],
+        Err(e) => vec![format!("it was not called: {e}")],
     };
     status::set_status(pool, plugin, status::STATUS_DISABLED).await?;
     Ok(Outcome {
@@ -328,7 +340,7 @@ pub async fn uninstall(state: &AppState, plugin: &str) -> Result<Outcome, Lifecy
                 warnings.push(reason.to_string());
             }
         }
-        Err(e) => warnings.push(format!("tap_uninstall was not called: {e}")),
+        Err(e) => warnings.push(format!("it was not called: {e}")),
     }
     let tables = on_disk
         .map(|(info, dir)| owned_tables(&info, &dir))
@@ -393,21 +405,31 @@ async fn network_enabled(state: &AppState, plugin: &str) -> anyhow::Result<bool>
 
 /// Run `tap_enable` on the site `site` after its switch to `plugin` was
 /// stored (`changed`), when the plugin is enabled network wide; on a failure
-/// `revert` puts the switch back and the reason is returned.
+/// `revert` puts the switch back and the reason is returned. A plugin whose
+/// files this process cannot see stays switched on, uncalled, with a warning,
+/// as [`enable`] leaves one.
 async fn after_site_enable<F, Fut>(
     state: &AppState,
     plugin: &str,
     site: Uuid,
     revert: F,
-) -> Result<(), LifecycleError>
+) -> Result<Vec<String>, LifecycleError>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
     if !network_enabled(state, plugin).await? {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let compiled = compiled(state, plugin).await?;
+    let compiled = match compiled(state, plugin).await {
+        Ok(compiled) => compiled,
+        Err(LifecycleError::NotFound(_)) => {
+            return Ok(vec![format!(
+                "it was not called: no files for {plugin} are on the plugin search path"
+            )]);
+        }
+        Err(e) => return Err(e),
+    };
     if let Err(reason) = enable_taps(state, &compiled, &[Some(site_scope(site))]).await {
         revert().await?;
         return Err(LifecycleError::EnableFailed {
@@ -415,7 +437,7 @@ where
             reason,
         });
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 /// Run `tap_disable` on the site `site` before `plugin` is switched off
@@ -423,14 +445,14 @@ where
 async fn before_site_disable(state: &AppState, plugin: &str, site: Uuid) -> Vec<String> {
     let runs = match network_enabled(state, plugin).await {
         Ok(enabled) => enabled && site_runs(site, plugin).await,
-        Err(e) => return vec![format!("tap_disable was not called: {e}")],
+        Err(e) => return vec![format!("it was not called: {e}")],
     };
     if !runs {
         return Vec::new();
     }
     match compiled(state, plugin).await {
         Ok(compiled) => disable_taps(state, &compiled, &[Some(site_scope(site))]).await,
-        Err(e) => vec![format!("tap_disable was not called: {e}")],
+        Err(e) => vec![format!("it was not called: {e}")],
     }
 }
 
@@ -456,18 +478,16 @@ pub async fn enable_on_site(
     let site = site_id(state, machine_name).await?;
     let changed =
         site_plugins::enable_for_site(state.db(), machine_name, plugin, menus, skips).await?;
+    let mut warnings = Vec::new();
     if changed {
-        after_site_enable(state, plugin, site, || async {
+        warnings = after_site_enable(state, plugin, site, || async {
             site_plugins::set_for_site(state.db(), machine_name, plugin, false)
                 .await
                 .map(|_| ())
         })
         .await?;
     }
-    Ok(Outcome {
-        changed,
-        warnings: Vec::new(),
-    })
+    Ok(Outcome { changed, warnings })
 }
 
 /// The operator disables `plugin` on the site `machine_name`: `tap_disable`
@@ -514,6 +534,7 @@ pub async fn switch_by_member(
         let changed = site_plugins::set_by_member(pool, user, installed, plugin, true)
             .await
             .map_err(Err)?;
+        let mut warnings = Vec::new();
         if changed {
             let revert = || async {
                 site_plugins::set_by_member(pool, user, installed, plugin, false)
@@ -522,7 +543,7 @@ pub async fn switch_by_member(
                     .map_err(|e| anyhow::anyhow!("{e}"))
             };
             match after_site_enable(state, plugin, site, revert).await {
-                Ok(()) => {}
+                Ok(found) => warnings = found,
                 Err(LifecycleError::EnableFailed { reason, .. }) => return Err(Ok(reason)),
                 Err(e) => {
                     tracing::error!(plugin, error = %e, "tap_enable on a site failed");
@@ -530,10 +551,7 @@ pub async fn switch_by_member(
                 }
             }
         }
-        return Ok(Outcome {
-            changed,
-            warnings: Vec::new(),
-        });
+        return Ok(Outcome { changed, warnings });
     }
     // Only a switch the member may make calls the plugin: the same checks
     // `set_by_member` makes again under its lock.

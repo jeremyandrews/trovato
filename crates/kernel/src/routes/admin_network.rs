@@ -1202,12 +1202,15 @@ async fn switch_plugin(
     match switched {
         Ok(outcome) => {
             for warning in &outcome.warnings {
+                let message = if enabled {
+                    UiMessage::new("{plugin}'s tap_enable failed: {reason}")
+                } else {
+                    UiMessage::new("{plugin}'s tap_disable failed: {reason}")
+                };
                 flash::set(
                     session,
                     flash::Level::Warning,
-                    UiMessage::new("{plugin}'s tap_disable failed: {reason}")
-                        .arg("plugin", &plugin)
-                        .arg("reason", warning),
+                    message.arg("plugin", &plugin).arg("reason", warning),
                 )
                 .await;
             }

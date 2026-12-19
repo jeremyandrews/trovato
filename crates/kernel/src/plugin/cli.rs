@@ -516,6 +516,7 @@ pub async fn cmd_plugin_migrate(
 /// when they restart.
 pub async fn cmd_plugin_enable(state: &AppState, name: &str) -> Result<()> {
     let outcome = lifecycle::enable(state, name).await?;
+    print_warnings(name, "tap_enable", &outcome.warnings);
     if outcome.changed {
         println!("Plugin '{name}' enabled.");
         crate::system_log::record_info(
@@ -535,7 +536,18 @@ pub async fn cmd_plugin_enable(state: &AppState, name: &str) -> Result<()> {
 /// Disable a plugin through [`lifecycle::disable`], which calls its
 /// `tap_disable` first; a failed tap is printed and the plugin is disabled
 /// anyway.
-pub async fn cmd_plugin_disable(state: &AppState, name: &str) -> Result<()> {
+pub async fn cmd_plugin_disable(
+    state: &AppState,
+    slots: &crate::slots::SlotChoices,
+    name: &str,
+) -> Result<()> {
+    // A plugin the operator put in a slot cannot be disabled out from under
+    // it: `slots` is the operator's setting as this command read it.
+    if status::is_installed(state.db(), name).await?
+        && let Some(refusal) = slots.disable_refusal(name)
+    {
+        bail!("{refusal}");
+    }
     let outcome = lifecycle::disable(state, name).await?;
     print_warnings(name, "tap_disable", &outcome.warnings);
     if outcome.changed {

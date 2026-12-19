@@ -243,7 +243,7 @@ fn cli_enable_and_disable_call_their_taps_once() {
         trovato_kernel::plugin::cli::cmd_plugin_enable(&app.state, PLUGIN)
             .await
             .unwrap();
-        trovato_kernel::plugin::cli::cmd_plugin_disable(&app.state, PLUGIN)
+        trovato_kernel::plugin::cli::cmd_plugin_disable(&app.state, app.state.slots(), PLUGIN)
             .await
             .unwrap();
         trovato_kernel::plugin::cli::cmd_plugin_enable(&app.state, PLUGIN)
