@@ -66,10 +66,10 @@ pub async fn track_session(
     }
 
     // A probe that carries a cookie must not cost a session load from Redis,
-    // nor a stylesheet (`/_theme/`, themes part (c)), whose response must
-    // never set a cookie.
+    // nor a hashed stylesheet (themes part (c)), whose response must never
+    // set a cookie. The preview routes read the session and are tracked.
     if crate::routes::health::is_probe(req.method(), req.uri().path())
-        || req.uri().path().starts_with("/_theme/")
+        || crate::routes::theme_sheet::is_public_sheet_path(req.uri().path())
     {
         return next.run(req).await;
     }

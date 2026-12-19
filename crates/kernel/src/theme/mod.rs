@@ -27,8 +27,8 @@ mod fonts_tests;
 
 pub use engine::{
     ActiveThemes, BrokenTemplate, RenderScope, TemplateParseError, ThemeEngine,
-    current_render_scope, current_site_scope, in_render_scope, render_markdown, scope_request,
-    scope_request_for,
+    current_render_scope, current_site_scope, in_preview, in_render_scope, render_markdown,
+    scope_request, scope_request_for,
 };
 pub(crate) use engine::{
     format_date_localized, format_date_time_localized, is_allowed_markdown_class,
