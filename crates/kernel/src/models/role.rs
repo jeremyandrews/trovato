@@ -913,8 +913,8 @@ impl Role {
 }
 
 /// The name of the role the installer and the migration create with
-/// [`Role::is_admin`] set. Nothing reads the name for a decision: the
-/// property decides. It exists so the installer, the command line and a
+/// [`Role::is_admin`] set, as its machine name. Nothing reads the name for a
+/// decision: the property decides. It exists so the installer, the command line and a
 /// person can find the role.
 pub const ADMINISTRATOR_ROLE_NAME: &str = "administrator";
 
