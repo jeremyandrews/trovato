@@ -3801,7 +3801,19 @@ token options only, so it now sweeps every structural value too.
   values and every other token derived by the rules under "The seven
   themes". Moved, because a part (d) rule refused the value:
 
-MOVED_TABLE
+  | Palette, mode | Token | By the rule | Shipped | Why |
+  |---|---|---|---|---|
+  | Bonaccia light | `accent` | `oklch(0.5 0.11 230)` (the design's) | `oklch(0.5 0.098 230)` | outside sRGB; chroma reduced to the gamut |
+  | Tramonto light | `accent` | `oklch(0.52 0.12 40)` (the design's) | `oklch(0.51 0.12 40)` | 4.42:1 on `--surface-quote` under deuteranopia |
+  | Bonaccia, Maestrale, Tramonto light | `text-muted`, `text-faint` | L 0.507, 0.511, 0.501 | L 0.497, 0.501, 0.491 | 4.43, 4.40, 4.44:1 on the secondary button fill |
+  | Bonaccia, Tramonto dark | `text-muted`, `text-faint` | L 0.661, 0.668 | L 0.666, 0.673 | 4.47, 4.45:1 on the same fill |
+  | every light set | `ok` | about `oklch(0.495 0.11 145)` | `oklch(0.34 0.105 145)` | under 0.08 from `error` in protanopia (Bonaccia, Maestrale), 4.47:1 on its own fill (Tramonto) |
+  | every dark set | `ok` | about `oklch(0.645 0.12 145)` | `oklch(0.78 0.12 145)` | under 0.08 from `error` in deuteranopia, 4.48:1 on its fill (Tramonto) |
+  | every light set | `diff-add`, `diff-del` | 0.03 apart | 0.09 apart | as Foglio: 0.03 apart leaves `diff-del` out of gamut |
+  | every dark set | `diff-add`, `diff-del` | 0.03 apart | 0.12 apart | as Foglio: 0.012 apart in protanopia |
+
+  Each move was checked by putting the rule's value back alone: every one
+  is refused by discovery, so none is kept without a failing rule.
 
 - **The job.** The `bolina` shard runs every check of the job on the
   sailing log (front page, search, login, register) and the shared thread
