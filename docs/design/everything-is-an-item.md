@@ -1467,7 +1467,7 @@ every kind is an item.
    Depends on: 5.
 
 7. **The aggregate store (BG11h).** **Built (BG11p7):** `item_aggregate`
-   and `item_tag_index` (migration `20261231003401_item_aggregate`),
+   and `item_tag_index` (migration `20261231003402_item_aggregate`),
    `aggregate::apply` called from `content::item_write::apply_row_effects`
    (and before a delete, and after a stage publish moves items made in the
    stage), `tagged` shown on the tags admin screen to holders of `administer

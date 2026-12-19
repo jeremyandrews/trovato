@@ -62,7 +62,7 @@ use crate::models::Item;
 use crate::models::tenant::DEFAULT_TENANT_ID;
 // The unit tests below name the implied site roles.
 #[cfg(test)]
-use crate::models::role::well_known::AUTHENTICATED_ROLE_NAME;
+use crate::models::role::well_known::AUTHENTICATED_MACHINE_NAME;
 use crate::tap::UserContext;
 
 use crate::access::decide::{
@@ -1924,13 +1924,13 @@ mod tests {
             role(
                 "visitor",
                 RoleScope::Outsider,
-                &[AUTHENTICATED_ROLE_NAME],
+                &[AUTHENTICATED_MACHINE_NAME],
                 &["view content"],
             ),
             role(
                 "member",
                 RoleScope::Insider,
-                &[AUTHENTICATED_ROLE_NAME],
+                &[AUTHENTICATED_MACHINE_NAME],
                 &["view content"],
             ),
         ];
@@ -1962,9 +1962,9 @@ mod tests {
     fn facts_answer_only_for_their_viewer_operation_and_items() {
         let set = set();
         let member = UserContext::authenticated(Uuid::now_v7(), vec![])
-            .with_roles(vec![AUTHENTICATED_ROLE_NAME.into()]);
+            .with_roles(vec![AUTHENTICATED_MACHINE_NAME.into()]);
         let other = UserContext::authenticated(Uuid::now_v7(), vec![])
-            .with_roles(vec![AUTHENTICATED_ROLE_NAME.into()]);
+            .with_roles(vec![AUTHENTICATED_MACHINE_NAME.into()]);
         let asked = page(Uuid::now_v7());
         let missing = page(Uuid::now_v7());
         let mut facts = GroupFacts::new("view", &member);
@@ -2058,7 +2058,7 @@ mod tests {
         let set = set();
         let governing = set.governing("view");
         let user = UserContext::authenticated(Uuid::now_v7(), vec![])
-            .with_roles(vec![AUTHENTICATED_ROLE_NAME.into()]);
+            .with_roles(vec![AUTHENTICATED_MACHINE_NAME.into()]);
         let viewer = Viewer::of(&user);
         let grants = |member: bool| GroupGrants {
             by_type: governing
@@ -2116,7 +2116,7 @@ mod tests {
     #[test]
     fn a_site_rule_applies_to_ungoverned_rows() {
         let user = UserContext::authenticated(Uuid::nil(), vec![])
-            .with_roles(vec![AUTHENTICATED_ROLE_NAME.into()]);
+            .with_roles(vec![AUTHENTICATED_MACHINE_NAME.into()]);
         let p = set().predicate_expr_for("view", &user, None).unwrap();
         assert!(!p.may_allow_unpublished());
         assert_eq!(
@@ -2213,7 +2213,7 @@ mod tests {
             Uuid::now_v7(),
             vec!["access content".into(), BYPASS_GROUP_ACCESS.into()],
         )
-        .with_roles(vec![AUTHENTICATED_ROLE_NAME.to_string()]);
+        .with_roles(vec![AUTHENTICATED_MACHINE_NAME.to_string()]);
         assert_eq!(set.predicate_for("view", &bypass, None), None);
         let expr = set.predicate_expr_for("view", &bypass, None).unwrap();
         assert_eq!(expr.to_sql(), "TRUE");

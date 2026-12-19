@@ -1,0 +1,57 @@
+["admin_people.admin.cold"]
+queries = 14
+cache_gets = 9
+cache_misses = 3
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 0
+renders = 1
+
+["admin_people.admin.cold".statements."select:admin_preference:f8d9bdb0"]
+count = 2
+sql = "select prefs from admin_preference where user_id = $?"
+
+["admin_people.admin.cold".statements."select:category_tag:66719876"]
+count = 1
+sql = "select ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed, sc.machine_name, sc.visibility, sc.is_default from category_tag ct join stage_config sc on ct.id = sc.tag_id where ct.category_id = ? order by ct.weight asc, ct.label asc"
+
+["admin_people.admin.cold".statements."select:role_permissions:2e8fbc1c"]
+count = 1
+sql = "select distinct rp.permission from role_permissions rp join user_roles ur on rp.role_id = ur.role_id where ur.user_id = $?"
+
+["admin_people.admin.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["admin_people.admin.cold".statements."select:roles:1bee9f41"]
+count = 1
+sql = "select * from roles order by name"
+
+["admin_people.admin.cold".statements."select:roles:e4ee5500"]
+count = 1
+sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
+
+["admin_people.admin.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_people.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
+
+["admin_people.admin.cold".statements."select:user_roles:931698ea"]
+count = 1
+sql = "select ur.user_id, r.name from user_roles ur join roles r on r.id = ur.role_id where ur.user_id = any($?) order by r.name"
+
+["admin_people.admin.cold".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["admin_people.admin.cold".statements."select:users:395b5ac3"]
+count = 1
+sql = "select count(*) from users where ?=?"
+
+["admin_people.admin.cold".statements."select:users:77ad2a07"]
+count = 1
+sql = "select * from users where ?=? order by lower(name) collate trovato_natural asc, id limit $? offset $?"

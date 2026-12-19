@@ -226,7 +226,12 @@ impl RoleService {
         Role::find_by_id(&self.inner.pool, id).await
     }
 
-    /// Find a role by name.
+    /// Find a role by its machine name.
+    pub async fn find_by_machine_name(&self, machine_name: &str) -> Result<Option<Role>> {
+        Role::find_by_machine_name(&self.inner.pool, machine_name).await
+    }
+
+    /// Find a role by its label.
     pub async fn find_by_name(&self, name: &str) -> Result<Option<Role>> {
         Role::find_by_name(&self.inner.pool, name).await
     }
@@ -238,8 +243,19 @@ impl RoleService {
 
     /// Create a new role. The role and `role.created` commit together.
     pub async fn create(&self, name: &str) -> Result<Role> {
+        self.create_with(None, name).await
+    }
+
+    /// Create a role, with the machine name given or one derived from the
+    /// label, and record it once.
+    async fn create_with(&self, machine_name: Option<&str>, label: &str) -> Result<Role> {
         let mut tx = self.inner.pool.begin().await?;
-        let role = Role::create(&mut *tx, name).await?;
+        let role = match machine_name {
+            Some(machine_name) => {
+                Role::create_with_machine_name(&mut *tx, machine_name, label).await?
+            }
+            None => Role::create(&mut *tx, label).await?,
+        };
         self.inner
             .audit
             .security_in(
@@ -248,12 +264,19 @@ impl RoleService {
             )
             .await?;
         tx.commit().await?;
-        info!(role_id = %role.id, name = %role.name, "role created");
+        info!(role_id = %role.id, machine_name = %role.machine_name, name = %role.name, "role created");
         self.record_role("create", role.id, &role.name).await;
         Ok(role)
     }
 
-    /// Update a role's name. The rename and `role.changed` commit together.
+    /// Create a role with the machine name given. The role and `role.created`
+    /// commit together.
+    pub async fn create_with_machine_name(&self, machine_name: &str, label: &str) -> Result<Role> {
+        self.create_with(Some(machine_name), label).await
+    }
+
+    /// Change a role's label. The machine name stays, so nothing that refers
+    /// to the role is affected. The rename and `role.changed` commit together.
     pub async fn update(&self, id: Uuid, name: &str) -> Result<Option<Role>> {
         let mut tx = self.inner.pool.begin().await?;
         let role = Role::update(&mut *tx, id, name).await?;
@@ -268,7 +291,8 @@ impl RoleService {
         }
         tx.commit().await?;
         if let Some(ref r) = role {
-            // Cached access carries role names, so a rename changes it.
+            // Cached access carries machine names, which a rename leaves; the
+            // cache is dropped anyway so nothing shows the old label.
             self.inner.permissions.invalidate_all();
             info!(role_id = %r.id, name = %r.name, "role updated");
             self.record_role("update", r.id, &r.name).await;

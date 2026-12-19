@@ -507,9 +507,9 @@ pub async fn inject_site_context_for(
         context.insert("stage_preview", &banner);
     }
 
-    let mut user_roles = vec!["anonymous user".to_string()];
+    let mut user_roles = vec![crate::models::role::well_known::ANONYMOUS_MACHINE_NAME.to_string()];
     if viewer.authenticated {
-        user_roles.push("authenticated user".to_string());
+        user_roles.push(crate::models::role::well_known::AUTHENTICATED_MACHINE_NAME.to_string());
     }
     if viewer.is_admin() {
         user_roles.push("administrator".to_string());

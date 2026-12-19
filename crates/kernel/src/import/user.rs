@@ -183,13 +183,13 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     let mut roles = Vec::new();
     for role in &r.roles {
         let id: Option<Uuid> = if run.tenant == crate::models::tenant::DEFAULT_TENANT_ID {
-            sqlx::query_scalar("SELECT id FROM roles WHERE name = $1 AND tenant_id IS NULL")
+            sqlx::query_scalar("SELECT id FROM roles WHERE machine_name = $1 AND tenant_id IS NULL")
                 .bind(role)
                 .fetch_optional(&mut *run.tx)
                 .await
         } else {
             // A site's account holds the site's own roles.
-            sqlx::query_scalar("SELECT id FROM roles WHERE local_name = $1 AND tenant_id = $2")
+            sqlx::query_scalar("SELECT id FROM roles WHERE machine_name = $1 AND tenant_id = $2")
                 .bind(role)
                 .bind(run.tenant)
                 .fetch_optional(&mut *run.tx)

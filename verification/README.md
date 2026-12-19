@@ -94,14 +94,14 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    these grants: an active member holds the insider roles and not the
    outsider ones (beyond the anonymous floor of theorem 7), and a type
    configures the two independently, so `active_membership_can_deny` gives a
-   page an outsider sees, through a role mapped from `authenticated user`,
+   page an outsider sees, through a role mapped from `authenticated`,
    and an active member does not.
 7. **Nobody sees less than the anonymous visitor** (B485a). In a type that is
-   not private, what its outsider roles mapped from `anonymous user` grant is
+   not private, what its outsider roles mapped from `anonymous` grant is
    a floor every viewer holds (`anonymous_floor_has`). `role_floor`: whatever
    group permission a viewer who is not signed in holds in a type as a non
    member, every viewer holds there whatever their standing. (A viewer who is
-   not signed in holds the site role `anonymous user` and no other, whatever
+   not signed in holds the site role `anonymous` and no other, whatever
    roles their facts list: `holds_site_role`.) `group_floor`: where group rules
    allow the anonymous visitor, a member of nothing, an operation on an item,
    they never deny it to the viewer of the same facts, signed in or not and

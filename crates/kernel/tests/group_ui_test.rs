@@ -27,7 +27,7 @@ use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
 const PLUGIN: &str = "trovato_groups";
-const AUTH: &str = "authenticated user";
+const AUTH: &str = "authenticated";
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 

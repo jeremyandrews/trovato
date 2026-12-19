@@ -198,6 +198,19 @@ account rather than the management of any one. No migration grants it; an
 administrator holds it implicitly. A user administrator creating an account a
 rule blocks is warned on `/admin/people`, not refused.
 
+### Roles: machine name and label
+
+A role has a machine name and a label. The machine name (`editor`, `club_members`)
+is lowercase letters, digits and underscores, set when the role is added and
+never changed; everything that refers to the role (a group role's site roles,
+upload limits, AI token budgets, rate limits, tile visibility, config files,
+`trovato user role-add`) uses it. The label is what the screens show, and the
+edit form at `/admin/people/roles/{id}/edit` changes the label only: the
+machine name is shown there as text. Leaving the machine name empty on the add
+form makes one from the label. The two built in roles are `anonymous` and
+`authenticated`, and their labels can be renamed like any other. See
+[docs/design/roles.md](design/roles.md).
+
 **Role membership is delegable; the permissions it can carry are not.**
 The user add and edit forms carry a checkbox per role. `administer users` is a
 grantable permission and roles carry permissions, so without a guard a delegated

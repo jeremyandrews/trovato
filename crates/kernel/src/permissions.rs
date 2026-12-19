@@ -179,12 +179,12 @@ impl PermissionService {
             let mut names: Vec<String> = Role::get_user_roles(&self.inner.pool, user_id)
                 .await?
                 .into_iter()
-                .map(|role| role.name)
+                .map(|role| role.machine_name)
                 .collect();
-            names.push(well_known::AUTHENTICATED_ROLE_NAME.to_string());
+            names.push(well_known::AUTHENTICATED_MACHINE_NAME.to_string());
             names
         } else {
-            vec![well_known::ANONYMOUS_ROLE_NAME.to_string()]
+            vec![well_known::ANONYMOUS_MACHINE_NAME.to_string()]
         };
         let network_roles = Arc::new(network_roles);
         let roles = match on_site {
