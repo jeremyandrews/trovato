@@ -293,11 +293,14 @@ fn a_site_with_no_saved_settings_links_the_stock_defaults_sheet() {
                 sheet.body
             );
         }
+        let schema = trovato_kernel::theme::settings::ThemeSchema::default();
+        let palette =
+            trovato_kernel::theme::compile::SheetPalette::new(&schema, &schema.defaults).unwrap();
         assert_eq!(
             hash,
             trovato_kernel::theme::compile::sheet_hash(&trovato_kernel::theme::compile::compile(
-                &trovato_kernel::theme::settings::ThemeSettings::kernel_defaults(),
-                None,
+                &schema.defaults,
+                Some(&palette),
                 None,
             ))
         );
@@ -323,7 +326,7 @@ fn the_site_sheets_keep_the_head_bytes_they_always_had() {
             "trovato-appicon-180.png\">\n    \n    \
              <link rel=\"stylesheet\" href=\"/static/css/base.css?v={version}\">\n    \n    \n    \
              <link rel=\"stylesheet\" href=\"/static/css/theme.css?v={version}\">\n    \n    \n    \n    \n    \
-             <link rel=\"stylesheet\" href=\"/_theme/{hash}.css\">\n"
+             <link rel=\"stylesheet\" href=\"/_theme/{hash}.css\"><script src=\"/static/js/scheme.js?v={version}\"></script>\n"
         );
         assert!(page.body.contains(&expected), "{}", page.body);
     });

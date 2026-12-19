@@ -348,13 +348,41 @@ impl ThemeSchema {
 }
 
 impl Default for ThemeSchema {
-    /// The stock theme's: no structural options, no palettes, the kernel's
-    /// defaults.
+    /// # Panics
+    /// Panics if the built-in colours fail validation, which the stock palette test checks.
     fn default() -> Self {
+        static STOCK: std::sync::LazyLock<Palette> = std::sync::LazyLock::new(|| {
+            const ACCENT: &str = "#6366f1";
+            // Only these constants reach this initializer.
+            #[allow(clippy::expect_used)]
+            let mut palette = super::derive::derive(&CustomPalette {
+                page: "#f8fafc".into(),
+                text: "#0f172a".into(),
+                accent: ACCENT.into(),
+            })
+            .expect("stock colours must pass the palette rules")
+            .palette;
+            // Stock's cards and header have always been white on the page,
+            // where derived surfaces step darker; the accent is adjusted to them again.
+            let white = super::colour::Oklch {
+                l: 1.0,
+                c: 0.0,
+                h: 0.0,
+            };
+            palette.light.surface = white;
+            palette.light.surface_header = white;
+            palette.light.accent = super::accent::adjust(&palette, Some(ACCENT)).light.accent;
+            palette.id = "stock".into();
+            palette.name = "Stock".into();
+            palette
+        });
         Self {
             options: ThemeOptions::default(),
-            palettes: Vec::new(),
-            defaults: ThemeSettings::kernel_defaults(),
+            palettes: vec![STOCK.clone()],
+            defaults: ThemeSettings {
+                palette: Some(STOCK.id.clone()),
+                ..ThemeSettings::kernel_defaults()
+            },
             font_budget_kb: DEFAULT_FONT_BUDGET_KB,
             font_code: None,
             titles_per_page: None,
@@ -607,23 +635,12 @@ fn check_accent(value: &str) -> Result<Option<String>, SettingsError> {
 }
 
 /// `""` is off; otherwise exactly `page`, `text` and `accent`, each
-/// `#rrggbb`, lowercased, on a theme with palettes. Whether the colours can
+/// `#rrggbb`, lowercased. Whether the colours can
 /// be made readable is [`ThemeSettings::validate`]'s check, made on writes
 /// only.
-fn check_custom_palette(
-    schema: &ThemeSchema,
-    value: &Value,
-) -> Result<Option<CustomPalette>, SettingsError> {
+fn check_custom_palette(value: &Value) -> Result<Option<CustomPalette>, SettingsError> {
     if value.as_str() == Some("") {
         return Ok(None);
-    }
-    // Such a theme (stock) draws fixed colours of its own, a white header
-    // and a dark footer, which no palette's tokens are checked against.
-    if schema.palettes.is_empty() {
-        return Err(SettingsError::field(
-            "custom_palette",
-            "This theme offers no palettes, so it takes no colours of your own.",
-        ));
     }
     let refused = || {
         SettingsError::field(
@@ -734,7 +751,7 @@ impl ThemeSettings {
             out.accent = check_accent(accent)?;
         }
         if let Some(own) = &input.custom_palette {
-            out.custom_palette = check_custom_palette(schema, own)?;
+            out.custom_palette = check_custom_palette(own)?;
         }
         if let Some(v) = input.font_heading {
             out.font_heading = check_font(schema, "font_heading", v)?;
@@ -1071,7 +1088,12 @@ impl ManifestSettings {
                 FeaturedImages::as_str,
             )?,
         };
-        let mut palettes = base.palettes.clone();
+        // A root theme supplies its own stylesheet and colour choices.
+        let mut palettes = if base_is_stock {
+            Vec::new()
+        } else {
+            base.palettes.clone()
+        };
         for palette in &self.palettes {
             if palettes.iter().any(|p| p.id == palette.id) {
                 return Err(format!(
@@ -1098,7 +1120,9 @@ impl ManifestSettings {
         let fits = |font: FontId| options.fonts.contains(&font);
         let mut defaults = ThemeSettings {
             palette: match &inherited.palette {
-                Some(id) if palettes.iter().any(|p| &p.id == id) => Some(id.clone()),
+                Some(id) if !base_is_stock && palettes.iter().any(|p| &p.id == id) => {
+                    Some(id.clone())
+                }
                 _ => palettes.first().map(|p| p.id.clone()),
             },
             font_heading: if fits(inherited.font_heading) {
@@ -1617,10 +1641,10 @@ mod tests {
             (off.custom_palette, off.palette.as_deref()),
             (None, Some("burrasca"))
         );
-        // Not a theme without palettes, whose own CSS draws fixed colours.
-        let e = ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": own }))
-            .unwrap_err();
-        assert_eq!(e.field.as_deref(), Some("custom_palette"));
+        let stock =
+            ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": own }))
+                .unwrap();
+        assert_eq!(stock.custom_palette.as_ref(), Some(&want));
         assert!(
             ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": "" }))
                 .is_ok()

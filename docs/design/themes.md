@@ -739,6 +739,8 @@ scheduled theme changes, settings import and export (BL candidates later).
 
 ### Colour and contrast (part (d))
 
+Stock uses palette tokens for its chrome. The header tints the header surface and the footer reverses page and text.
+
 - Each palette is designed in **OKLCH** for light and dark and defines these
   tokens per mode: `--page`, `--surface` (cards), `--surface-quote`,
   `--surface-code`, `--surface-header`, `--text`, `--text-muted`,
@@ -853,16 +855,8 @@ scheduled theme changes, settings import and export (BL candidates later).
     `--text-muted` sits on), with the least share of `--text` that reaches
     4.5:1 against every surface in both modes, declared once.
   - `--code-punctuation` is `--text` (`--gray-900`).
-
-  They are derived when the sheet compiles, never written in `theme.toml`.
-  The stock theme, which has one mode, gives `--code-l`, `--code-c`,
-  `--code-comment` and `--code-keyword` fixed values in `base.css`: its
-  `--primary` is `theme.css`'s #6366f1, which reads 4.27:1 on its greys, so
-  the keyword is its own indigo. They are held to 4.5:1 on the page and
-  card greys of `base.css` alone and of `base.css` under `theme.css`, and
-  on the darkest point of `theme.css`'s background mesh (#ecedfa, where
-  its first gradient's centre lies over the faint third, at any viewport;
-  stock's `pre` has no background, so code sits on the mesh). A test
+  Stock uses these same values in both modes. Without a site sheet,
+  administration pages use the component sheet defaults. A test
   holds every role of every palette, in both modes and with every
   accent of the colour vision test, to 4.5:1 on every surface, and asserts
   the sheet itself sets the values a palette must set. Tokens differ by hue
@@ -883,11 +877,8 @@ derived accent exactly as on a theme palette (the customise screen stores
 stored is the input; the palette is derived wherever it is needed
 (`theme/derive.rs`, pure functions), like the adjusted accent.
 
-A theme without palettes (stock) refuses them, as it refuses `palette`:
-its own CSS draws fixed colours (a frosted white header, a dark footer, the
-hero gradients) that no palette's tokens are checked against, so the
-derived `--gray-400` came out at about 2.4:1 on stock's footer. A theme's
-`[defaults]` may not set `custom_palette` either: a theme offers palettes
+Stock accepts the same three colours as Foglio. A theme's
+`[defaults]` cannot set `custom_palette`. A theme offers palettes
 by name, and own colours are the owner's.
 
 **Derivation.** In OKLCH, from the light page `P`, text `T` and accent `A`:
@@ -1353,7 +1344,7 @@ while BG27kb is still in progress; (n5) is the only part that waits on it.
   kernel schema does not have.
 - A child theme is no longer needed for brand colours on a theme with
   palettes: any site using it sets its own (`custom_palette`, "An owner's
-  own palette"); stock takes none. A child is still for
+  own palette"). A child is still for
   what settings cannot say: template overrides (a wordmark that is
   markup), its own CSS, options narrowed and defaults changed, and named
   palettes it offers to every site that uses it.
@@ -3456,7 +3447,7 @@ is not on `main` yet. syntect's default syntaxes have no TOML, so a fenced
 
 **Facts rechecked on `origin/main` at `eb290c31` (2026-12-16).** As the
 sections above describe them, with these differences from the task: the
-only shipped theme is Foglio (`bianco`, `seppia`, `inchiostro`), stock has
+only shipped theme is Foglio (`bianco`, `seppia`, `inchiostro`), stock originally had
 no palettes; the site role allowlist is by key
 (`SITE_ROLE_KEY_PREFIXES` = `theme_settings.`), not by option, so a site
 role already writes every option in its settings and nothing was added for
@@ -3480,10 +3471,7 @@ on for every theme with palettes.
   colours`, which no theme palette may hold, as its space is not allowed in
   one.
 - **Compiling:** `SheetPalette::new` takes the derived palette when the
-  settings hold one that derives, else the chosen theme palette. Stock
-  refuses own colours: compiled light only, as first built here, they left
-  its dark footer's text at about 2.4:1, and in dark mode
-  its frosted white header carried light text.
+  settings hold one that derives, else the chosen theme palette. Stock now uses the same path.
   `build_map_reusing` keys its shared palettes by theme, palette, accent
   and own colours, and keeps a site's derived palette across rebuilds while
   they are unchanged. `SheetPalette` also holds the code colours'
@@ -3631,5 +3619,31 @@ after the pairs.
   `--hero-fill`, a fixed dark fill the compiler keeps in both modes for the
   hero lens, so they stay dark on every palette and on own colours (the
   tiles inside them take the owner's surfaces). `harbour` links stock's
-  sheet and so keeps stock's dark footer gradient. Neither is a palette
+  sheet; stock's footer now reads its palette (below). The fill is not a palette
   colour.
+
+## Stock palette aware: what this run built
+
+Stock offers one palette, `stock`. The kernel derives it once from the
+original slate page, dark heading ink and indigo link colour. It checks
+the result under the same rules as an owner's colours. The footer uses
+the text colour as its background and the page colour for its text, so
+it keeps the body contrast ratio in either mode. The header mixes its
+surface with transparency.
+
+In light mode the palette keeps stock's white cards and header over the
+slate page; the derivation would step them darker. The sign in band
+reverses the same pair as the footer. Links in running text are
+underlined, so colour is not their only signal, and a submit button's
+label reads `--on-primary` in both modes. What moved, each for a rule:
+the link colour from `#6366f1` to about `#4f46e5` (4.5:1 on every
+surface), the meta and muted greys darker (4.5:1 for text), the borders
+darker (3:1 for a control's edge), and the indigo gradients, the
+background mesh and the footer gradient flat or gone, since a gradient's
+lighter end is a colour no rule checks. The contact sheet is
+`docs/images/bg87c/stock.png`: main, then the branch with no own colours,
+then the four owner sets, light and dark at 1440 and 390.
+
+A theme based directly on stock supplies its own palette list because
+it replaces the stock stylesheet. Its children still inherit that list.
+Compiler revision 5 refreshes cached site sheets.

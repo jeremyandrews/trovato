@@ -38,7 +38,7 @@ use super::webfont::{self, SYSTEM_MONO, SYSTEM_SANS, SYSTEM_SERIF};
 /// compiled output for the same settings changes, so a recompile may replace
 /// a hash an older compiler stored, and an older binary never replaces a
 /// newer one's (`choice::store_recompiled`).
-pub const COMPILER: u32 = 4;
+pub const COMPILER: u32 = 5;
 
 /// The number of rules a sheet with a palette holds: `:root` and three
 /// scheme blocks, whichever scheme the owner chose. A sheet without one is
@@ -1427,20 +1427,13 @@ mod tests {
     /// Every code token reads at 4.5:1 on every ground code may sit on: for
     /// every palette with every accent an owner might enter, in both modes,
     /// on every surface, with the values the sheet must set set by it; and
-    /// stock's fixed values on the page and card greys and the darkest point
-    /// of `theme.css`'s background mesh (stock has one mode), with and
-    /// without `theme.css` over `base.css`.
+    /// the component defaults with and without the stock stylesheet.
     #[test]
     fn every_code_token_reaches_4_5_to_1_on_its_ground() {
         let base = css_root("base.css");
         let mut stock = base.clone();
         stock.extend(css_root("theme.css"));
-        // The mesh is `theme.css`'s, so only the stock case has it. Code in
-        // stock sits on the body's fixed mesh (`pre` has no background), and
-        // the darkest point is the first gradient's centre, where it is 8%
-        // over the third's 0.43% (`--gray-50` then sRGB 236.06, 237.42,
-        // 250.49), the same at any viewport since both gradients are circles
-        // in the box's own proportions; each channel is rounded down here.
+        // Keep the former mesh minimum as a regression bound for the fallback colours.
         let greys = ["var(--gray-50)", "var(--gray-100)"].map(String::from);
         let stock_grounds = ["var(--gray-50)", "var(--gray-100)", "#ecedfa"].map(String::from);
         let surfaces = SURFACES.map(|name| format!("var(--{name})"));
@@ -1485,7 +1478,7 @@ mod tests {
         }
     }
 
-    /// A theme without palettes, stock included, compiles exactly the part
+    /// A theme without palettes compiles exactly the part
     /// (c) sheet: one rule and no colour, whatever scheme or accent is
     /// stored.
     #[test]
@@ -1707,6 +1700,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stock_palette_passes_in_both_modes() {
+        let schema = ThemeSchema::default();
+        let palette = schema.palette(&schema.defaults).unwrap();
+        assert_eq!(palette.id, "stock");
+        palette.check().unwrap();
+    }
+
+    #[test]
+    fn stock_styles_use_tokens_for_every_colour() {
+        let css = include_str!("../../../../static/css/theme.css");
+        let comments = regex::Regex::new(r"(?s)/\*.*?\*/").unwrap();
+        let literal = regex::Regex::new(r"(?i)#[0-9a-f]{3,8}\b|(?:rgb|hsl)a?\(|(?:^|[ :(,])(?:white|black|red|green|blue|gray|silver|navy|orange|purple|teal|yellow|pink|lime|aqua|maroon|olive|fuchsia)(?:[ ;,)])").unwrap();
+        let schema = ThemeSchema::default();
+        let palette = SheetPalette::new(&schema, &schema.defaults).unwrap();
+        let sheet = compile(&schema.defaults, Some(&palette), None);
+        let combined = format!("{css}\n{sheet}");
+        let rules = comments.replace_all(&combined, "");
+        assert!(!literal.is_match(&rules), "{:?}", literal.find(&rules));
+    }
+
     /// An owner's own colours replace the chosen palette's tokens in both
     /// modes; the sheet holds the derived numbers and none of the owner's
     /// strings. Unset, the theme's palette compiles as before.
@@ -1718,31 +1732,32 @@ mod tests {
             accent: "#b5451b".into(),
         };
         let derived = crate::theme::derive::derive(&own).unwrap().palette;
-        let schema = rich();
-        let unset = schema.defaults.clone();
-        assert_eq!(
-            SheetPalette::new(&schema, &unset)
-                .map(|p| p.palette)
-                .as_ref(),
-            schema.palette(&unset)
-        );
-        let settings = ThemeSettings {
-            custom_palette: Some(own.clone()),
-            ..unset
-        };
-        let palette = SheetPalette::new(&schema, &settings).unwrap();
-        assert_eq!(palette.palette, derived);
-        let css = compile(&settings, Some(&palette), None);
-        check_sheet(&css, RULE_COUNT);
-        for mode in Mode::ALL {
-            let props = resolve(&css, Some(mode.as_str()), mode);
-            let tokens = derived.tokens(mode);
-            assert_eq!(props["--page"], tokens.page.css(), "{}", mode.as_str());
-            assert_eq!(props["--text"], tokens.text.css(), "{}", mode.as_str());
-            assert_eq!(props["--accent"], tokens.accent.css(), "{}", mode.as_str());
-        }
-        for hex in [&own.page, &own.text, &own.accent] {
-            assert!(!css.contains(hex.as_str()), "{hex} reached the sheet");
+        for schema in [rich(), ThemeSchema::default()] {
+            let unset = schema.defaults.clone();
+            assert_eq!(
+                SheetPalette::new(&schema, &unset)
+                    .map(|p| p.palette)
+                    .as_ref(),
+                schema.palette(&unset)
+            );
+            let settings = ThemeSettings {
+                custom_palette: Some(own.clone()),
+                ..unset
+            };
+            let palette = SheetPalette::new(&schema, &settings).unwrap();
+            assert_eq!(palette.palette, derived);
+            let css = compile(&settings, Some(&palette), None);
+            check_sheet(&css, RULE_COUNT);
+            for mode in Mode::ALL {
+                let props = resolve(&css, Some(mode.as_str()), mode);
+                let tokens = derived.tokens(mode);
+                assert_eq!(props["--page"], tokens.page.css(), "{}", mode.as_str());
+                assert_eq!(props["--text"], tokens.text.css(), "{}", mode.as_str());
+                assert_eq!(props["--accent"], tokens.accent.css(), "{}", mode.as_str());
+            }
+            for hex in [&own.page, &own.text, &own.accent] {
+                assert!(!css.contains(hex.as_str()), "{hex} reached the sheet");
+            }
         }
     }
 

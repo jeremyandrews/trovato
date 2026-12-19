@@ -38,14 +38,14 @@ function table(text, name) {
 const value = (text, key) => text.match(new RegExp(`^${key} = "?([^"\\n]+?)"?\\s*$`, 'm'))?.[1];
 // The theme first, then each base it inherits from.
 const chain = [];
-for (let name = theme; name; name = value(table(chain.at(-1), ''), 'base')) {
+for (let name = theme; name && name !== 'stock'; name = value(table(chain.at(-1), ''), 'base')) {
   chain.push(manifestOf(name));
 }
 // What the theme says, or the nearest base that says it.
 const inherited = (read) => chain.map(read).find((found) => found !== undefined);
 
 // A base's palettes first, then each child's additions.
-export const palettes = process.env.THEME_PALETTES?.split(',') ??
+export const palettes = process.env.THEME_PALETTES?.split(',') ?? (theme === 'stock' ? ['stock'] : undefined) ??
   [...chain].reverse().flatMap((text) =>
     [...text.matchAll(/^\[\[palettes\]\]\nid = "([a-z0-9_-]+)"/gm)].map((m) => m[1]));
 if (palettes.length === 0) throw new Error(`no palettes for ${theme}: set THEME_PALETTES`);
@@ -66,7 +66,7 @@ export const defaultsLoadFonts = Object.values(defaultFaces).some((font) => !fon
 
 // The site each theme's signature is drawn for (docs/design/themes.md,
 // "Demo content (part (f))").
-const signature = process.env.THEME_SITE || { foglio: 'family' }[theme];
+const signature = process.env.THEME_SITE || { foglio: 'family', stock: 'family' }[theme];
 if (!signature) throw new Error(`no signature site for ${theme}: set THEME_SITE`);
 
 const port = process.env.THEME_A11Y_PORT || '3000';
