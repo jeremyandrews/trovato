@@ -942,6 +942,11 @@ pub async fn import_config_with_env(
         let Some(entities) = parsed.get(entity_type) else {
             continue;
         };
+        // The plugins' taps are loaded before the first tag or plugin status
+        // is written, so a tag write and a plugin switch can call them.
+        if entity_type == entity_types::TAG || entity_type == entity_types::PLUGIN_STATUS {
+            storage.prepare_taps().await;
+        }
 
         // `menu_link.parent_id` is a foreign key onto the same table, so a child
         // saved before its parent is rejected by the database. The group arrives

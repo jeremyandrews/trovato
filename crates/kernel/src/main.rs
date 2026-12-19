@@ -2517,21 +2517,8 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
     // An import that writes calls the plugins' taps as every other writer
     // does: a plugin status it switches through `plugin::lifecycle`, a tag it
     // writes through `gather::term_taps`, which loading the plugins connects.
-    // Plugins that cannot be loaded here (a template directory this command
-    // cannot see, say) do not stop the import: it then stores plugin
-    // statuses and tags as it did before the taps were called, and says so.
     let storage = match &action {
-        ConfigAction::Import { dry_run: false, .. } => {
-            match AppState::for_inspection(&config).await {
-                Ok(state) => storage.with_lifecycle(state),
-                Err(e) => {
-                    eprintln!(
-                        "Warning: the plugins could not be loaded ({e:#}); this import calls no plugin taps."
-                    );
-                    storage
-                }
-            }
-        }
+        ConfigAction::Import { dry_run: false, .. } => storage.with_lifecycle(config.clone()),
         _ => storage,
     };
     // The field kinds the enabled plugins declare, so an import can check the

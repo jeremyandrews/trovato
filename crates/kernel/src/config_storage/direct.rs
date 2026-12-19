@@ -41,10 +41,17 @@ pub struct DirectConfigStorage {
     field_kinds: Arc<std::sync::OnceLock<crate::content::field_kinds::FieldKinds>>,
     /// Whether the install resolves sites by host ([`ConfigStorage::host_mode`]).
     host_mode: bool,
-    /// The loaded plugins a `plugin_status` entry is enabled or disabled
-    /// through, calling their lifecycle taps (`plugin::lifecycle`). Without
-    /// it the status row is written as it is.
-    lifecycle: Option<crate::state::AppState>,
+    /// The plugins a `plugin_status` entry is enabled or disabled through,
+    /// calling their lifecycle taps (`plugin::lifecycle`), and whose tag taps
+    /// a tag write calls: loaded on the import's first tag or plugin status.
+    /// Without it the status row is written as it is.
+    lifecycle: Option<Arc<Lifecycle>>,
+}
+
+/// The plugins loaded from `config` when an import first needs their taps.
+struct Lifecycle {
+    config: crate::config::Config,
+    state: tokio::sync::OnceCell<Option<crate::state::AppState>>,
 }
 
 impl DirectConfigStorage {
@@ -60,12 +67,41 @@ impl DirectConfigStorage {
         }
     }
 
-    /// The same storage, enabling and disabling a plugin a `plugin_status`
-    /// entry switches through [`crate::plugin::lifecycle`] with `state`, so
-    /// its `tap_enable` or `tap_disable` runs as on every other path.
-    pub fn with_lifecycle(mut self, state: crate::state::AppState) -> Self {
-        self.lifecycle = Some(state);
+    /// The same storage, loading the plugins of `config` the first time an
+    /// import writes a tag or a plugin status: a `plugin_status` entry then
+    /// switches through [`crate::plugin::lifecycle`], so its `tap_enable` or
+    /// `tap_disable` runs as on every other path, and a tag write calls the
+    /// category tag taps. An import that writes neither loads nothing.
+    pub fn with_lifecycle(mut self, config: crate::config::Config) -> Self {
+        self.lifecycle = Some(Arc::new(Lifecycle {
+            config,
+            state: tokio::sync::OnceCell::new(),
+        }));
         self
+    }
+
+    /// The loaded plugins, loading them on the first call. Plugins that
+    /// cannot be loaded here (a template directory this process cannot see,
+    /// say) do not stop the import: it then stores plugin statuses and tags
+    /// as it did before the taps were called, and says so.
+    async fn lifecycle_state(&self) -> Option<&crate::state::AppState> {
+        let lifecycle = self.lifecycle.as_ref()?;
+        lifecycle
+            .state
+            .get_or_init(|| async {
+                match crate::state::AppState::for_inspection(&lifecycle.config).await {
+                    Ok(state) => Some(state),
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %format!("{e:#}"),
+                            "the plugins could not be loaded: this import calls no plugin taps"
+                        );
+                        None
+                    }
+                }
+            })
+            .await
+            .as_ref()
     }
 
     /// The same storage, for an install that resolves sites by host (`host`
@@ -116,7 +152,7 @@ impl DirectConfigStorage {
             .plugins
             .as_ref()
             .is_some_and(|p| p.info(&entry.name).is_some());
-        if let (Some(state), true) = (&self.lifecycle, on_disk) {
+        if let (true, Some(state)) = (on_disk, self.lifecycle_state().await) {
             use crate::plugin::{lifecycle, status};
             if !status::is_installed(&self.pool, &entry.name).await? {
                 status::auto_install_new_plugins(&self.pool, &[(&entry.name, &version, false)])
@@ -2036,6 +2072,10 @@ impl ConfigStorage for DirectConfigStorage {
 
     fn host_mode(&self) -> bool {
         self.host_mode
+    }
+
+    async fn prepare_taps(&self) {
+        let _ = self.lifecycle_state().await;
     }
 
     fn upload_ceiling(&self) -> u64 {
