@@ -408,7 +408,9 @@ a {
     color: var(--text-muted);
 }
 
-.log-entry__data > * + *::before {
+/* The visible separators; a screen reader hears the hidden "; " instead. */
+.log-entry__date ~ :is(.log-entry__place, .log-entry__conditions)::before,
+.log-entry__place ~ .log-entry__conditions::before {
     content: "·" / "";
     margin-inline: 0.5em;
 }
@@ -433,7 +435,7 @@ a {
         display: contents;
     }
 
-    .log-entry__data > * + *::before {
+    .log-entry__data ::before {
         content: none;
     }
 

@@ -249,27 +249,33 @@ pub async fn render(
     let shape = Shape::of(settings.post_list, settings.featured_images);
     let (groups, categories) = shape_groups(state, viewer, shape, &rows).await;
     let grouped = groups.iter().any(|g| g.label.is_some());
-    let newest_title = rows[0].title.clone();
+    let newest = (rows[0].id, rows[0].title.clone());
     let mut options = super::listing::Options::new(shape.lens(), language, stage_ids);
     // Under a group heading each post's title is one level further down.
     options.heading_level = if grouped { 2 } else { 1 };
     options.image = Some(shape.image);
     options.categories = Some(&categories);
     let listing = super::listing::render(state, viewer, rows, options).await;
-    let latest = listing.rows.first().map(|row| Latest {
-        title: newest_title,
-        url: row.tree.lens.url.clone(),
-        log: row.log.clone(),
-        image: (settings.featured_images != Some(FeaturedImages::Off))
-            .then(|| {
-                row.tree
-                    .lens
-                    .fields()
-                    .find(|f| super::listing::IMAGE_LOOKS.contains(&f.look.as_str()))
-                    .map(|f| f.html.clone())
-            })
-            .flatten(),
-    });
+    // A row the listing could not draw is left out of it, so the strip
+    // pairs the title with the drawn row only when they are one post.
+    let latest = listing
+        .rows
+        .first()
+        .filter(|row| row.id == newest.0)
+        .map(|row| Latest {
+            title: newest.1,
+            url: row.tree.lens.url.clone(),
+            log: row.log.clone(),
+            image: (settings.featured_images != Some(FeaturedImages::Off))
+                .then(|| {
+                    row.tree
+                        .lens
+                        .fields()
+                        .find(|f| super::listing::IMAGE_LOOKS.contains(&f.look.as_str()))
+                        .map(|f| f.html.clone())
+                })
+                .flatten(),
+        });
     let mut html = format!("<div class=\"{}\">", shape.class());
     for group in groups {
         if let Some(label) = &group.label {

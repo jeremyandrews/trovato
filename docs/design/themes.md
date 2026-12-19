@@ -3745,7 +3745,9 @@ token options only, so it now sweeps every structural value too.
   for a `log` list with a post that has no place, in the batched load
   `sections` already makes (`post_list::shape_groups`), so the sailing
   front page, and every page `performance_test` counts, runs no new
-  statement.
+  statement; a Bolina `log` list holding a post with no place runs that
+  one batched statement. The post page reads `field_place` only, with no
+  category fallback, since it makes no term load of its own.
 - **The map link** is built by `log::Position`, a private type: `parse`
   takes `field_position` only as two plain decimals (`-?digits[.digits]`)
   separated by a comma, latitude within 90 and longitude within 180, and
@@ -3765,7 +3767,10 @@ token options only, so it now sweeps every structural value too.
 - **Bolina,** `themes/bolina/`: `theme.toml`, `static/css/bolina.css` and
   three templates. `lens/summary.html` is the log row: the row's fields as
   the kernel draws them, then a line of its log cells, each left out when
-  the entry has none (and the line when it has none). On desktop the date
+  the entry has none (and the line when it has none), with a visually
+  hidden "; " between cells so a screen reader pauses where the visible
+  "·" or the column stands. Being the theme's `summary` template, it draws
+  every summary lens listing on a Bolina site as log rows. On desktop the date
   is a column of its own (weekday over date, tabular figures), the title
   above the place and conditions, the 4.5rem square thumbnail at the row's
   end, one rule between rows; on phones the three cells are one line, then
@@ -3775,7 +3780,8 @@ token options only, so it now sweeps every structural value too.
   list style is chosen, with the newest entry's photo at the inline start
   (3:2, half the band) beside its place, title, date and conditions on
   desktop and above them on phones, and no photo slot when the entry has
-  none. `elements/item-log.html` puts the place, the conditions and the map
+  none. The strip repeats the newest entry, which also heads the log, as
+  the design asks. `elements/item-log.html` puts the place, the conditions and the map
   link under a post's title. A post's words sit at `--measure`; its lead
   photo and every figure in its body break out to `min(100%, 72rem)` of the
   main column (a container query, so a sidebar narrows them too), captions
@@ -3793,7 +3799,8 @@ token options only, so it now sweeps every structural value too.
   Cyclades in October) and, from a site's `index` label in
   `assets/demo/themes.toml`, a `custom_html` tile listing its categories,
   each linked to its first entry and followed by its number of entries.
-  Bolina draws a sidebar list as rows with the count at the end.
+  Bolina draws a sidebar list as rows with the count at the end. The tile
+  is content, so the sailing site shows it under every theme.
 - **Fonts.** Atkinson Hyperlegible Next headings (roman, 49 KB) over
   Literata roman and italic (98 and 99 KB): 246 KB, so `font_budget_kb =
   250`, the most a theme may declare, with the reason in `theme.toml`.

@@ -5,7 +5,7 @@
 {%- if log is defined and (log.day or log.place or log.conditions) %}
 <p class="log-entry__data">
 {%- if log.day %}<time class="log-entry__date" datetime="{{ log.date }}"><span class="log-entry__weekday">{{ log.weekday }}</span> {{ log.day }}</time>{% endif %}
-{%- if log.place %} <span class="log-entry__place">{{ log.place }}</span>{% endif %}
-{%- if log.conditions %} <span class="log-entry__conditions">{{ log.conditions }}</span>{% endif -%}
+{%- if log.place %}{% if log.day %}<span class="visually-hidden">; </span>{% endif %} <span class="log-entry__place">{{ log.place }}</span>{% endif %}
+{%- if log.conditions %}{% if log.day or log.place %}<span class="visually-hidden">; </span>{% endif %} <span class="log-entry__conditions">{{ log.conditions }}</span>{% endif -%}
 </p>
 {%- endif %}</article>
