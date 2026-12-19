@@ -72,12 +72,15 @@ async fn author(app: &'static TestApp, name: &str, tenant: Option<Uuid>) -> Uuid
     id
 }
 
+/// Take the network's theme keys, which the theme test binaries change in
+/// turns and every site's theme is chosen against, until the test ends.
+async fn take_turn(app: &'static TestApp) {
+    common::hold_across_processes(&app.db, "theme_test:site_config_theme_keys").await;
+}
+
 /// A routed site on `theme` with `settings`; it and every row put on it go
 /// when the test ends.
 async fn site(app: &'static TestApp, theme: &str, settings: serde_json::Value) -> (String, Uuid) {
-    // Themes are chosen against the network's theme keys, which the theme
-    // test binaries change in turns.
-    common::hold_across_processes(&app.db, "theme_test:site_config_theme_keys").await;
     let label = format!("bg27ia-{}", suffix());
     let owner = author(app, &format!("{label}-owner"), None).await;
     let created = trovato_kernel::services::tenant_service::create_site(
@@ -200,6 +203,7 @@ fn order<'a>(html: &str, titles: &[&'a str]) -> Vec<&'a str> {
 fn the_lead_is_the_newest_sticky_story_else_the_newest_and_none_repeats() {
     run_test(async {
         let app = app();
+        take_turn(app).await;
         let cases: [(&str, Option<usize>, [&str; 3], [&str; 2]); 3] = [
             ("rivista", Some(0), ["a", "e", "d"], ["c", "b"]),
             ("rivista", None, ["e", "d", "c"], ["b", "a"]),
@@ -259,6 +263,7 @@ fn the_lead_is_the_newest_sticky_story_else_the_newest_and_none_repeats() {
 fn the_sidebar_names_each_authors_latest_story() {
     run_test(async {
         let app = app();
+        take_turn(app).await;
         for (sidebar, shown) in [("right", true), ("none", false)] {
             let (host, tenant) = site(app, "rivista", json!({ "sidebar": sidebar })).await;
             let m = suffix();

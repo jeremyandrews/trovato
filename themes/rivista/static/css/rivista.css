@@ -343,18 +343,20 @@ img {
     }
 }
 
+/* Beside a sidebar the main column is too narrow for the lead and the two
+   after it side by side; they stay one under the other. */
 @media (min-width: 75rem) {
-    .lead-stories {
+    body:not(.theme-sidebar--right) .lead-stories {
         grid-template-columns: minmax(0, 3fr) minmax(0, 1fr);
     }
 
-    .lead-stories__more {
+    body:not(.theme-sidebar--right) .lead-stories__more {
         display: block;
         padding-inline-start: var(--rv-gap);
         border-inline-start: var(--rv-rule);
     }
 
-    .lead-stories__more .lens--summary + .lens--summary {
+    body:not(.theme-sidebar--right) .lead-stories__more .lens--summary + .lens--summary {
         margin-block-start: var(--rv-gap);
         padding-block-start: var(--rv-gap);
         padding-inline-start: 0;

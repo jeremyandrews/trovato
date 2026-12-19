@@ -282,6 +282,7 @@ trovato-kernel::language_admin_test 4.0
 trovato-kernel::language_context_test 4.1
 trovato-kernel::language_navigation_test 8.3
 trovato-kernel::language_switcher_tile_test 4.1
+trovato-kernel::lead_stories_test 4.5
 trovato-kernel::lens_config_test 4.4
 trovato-kernel::link_list_telephone_fields_test 4.8
 trovato-kernel::link_list_telephone_import_test 6.2 0.7

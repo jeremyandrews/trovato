@@ -3633,3 +3633,96 @@ after the pairs.
   tiles inside them take the owner's surfaces). `harbour` links stock's
   sheet and so keeps stock's dark footer gradient. Neither is a palette
   colour.
+
+## Part (i), first half: what this run built
+
+**Facts rechecked on `origin/main` at `46c4a96c` (2026-12-19).** As the
+sections above describe them, with these differences. The front page lists
+`list_promoted` in `sticky DESC, created DESC` order, so its first row is
+already the newest sticky story, else the newest; the lead takes the list's
+first three rows and adds no query. `[BG101]` is on `main` (every theme
+inherits the twelve standard regions); `[BG100]` is not, so Rivista styles
+the menus the page has today and none of the six standard menus. The
+magazine demo had ten posts over four categories, which left no category
+with three stories after the lead three, so no section could fill a row.
+
+- **`signature = "lead"`** in `theme.toml` (`settings::Signature`, a closed
+  enum, inherited by a child like `titles_per_page`;
+  `ThemeEngine::current_signature`). On the default front page
+  (`routes/front.rs`) the first three rows of the list are drawn above it
+  by `post_list::render`, in `<section class="lead-stories">` under a
+  visually hidden "Top stories" `h2`: `.lead-stories__lead` holds the
+  first, `.lead-stories__more` the next two, and the list's groups are made
+  from the rows after them, so none appears twice. Every title on the page
+  is then an `h3` under an `h2` (a section label, or "More stories" for a
+  `cards` or `dense` list). A theme without the signature draws exactly what
+  it did: the rows, the groups and the heading levels are unchanged.
+- **The author sidebar.** With the lead signature and `sidebar` `right`,
+  the front page puts "Latest from each author" first in the `sidebar`
+  region, before its tiles: each author's first row of the same list,
+  linked, under the author's name. It is built from rows already loaded, so
+  an author whose latest story is not among the front page's ten is not
+  named. The sidebar repeats titles from the lead and sections by design:
+  it is a list of links by author, not a story.
+- **Rivista,** `themes/rivista/`: `theme.toml` and
+  `static/css/rivista.css`, no template of its own. Newsreader Bold headlines
+  over Public Sans; three heading sizes (the lead and a post's title,
+  section labels, every other headline); section labels in capitals of the
+  body face at 0.08em with a rule in the accent on the inline start side and
+  a hairline above; the accent only there and on links. The lead's photo
+  fills the inline start half beside its headline and summary from 48rem
+  (`:has()` on the photo, so a lead with none runs its words the full
+  width); the two stories after it stand beside the lead from 75rem and in
+  two columns under it from 48rem, headline and summary with no photo.
+  Sections are a grid, three items a row from 60rem, two from 40rem, one on
+  a phone, each label a row of its own; an item is photo, headline,
+  summary, then date and byline on one line. `masthead` centres the name
+  large over the navigation between a heavy and a hairline rule (the
+  front page's `h1` is then visually hidden, the masthead naming the site);
+  `compact` puts name and navigation on one row. With a sidebar the page is
+  a two column grid from 48rem, the second sidebar stacked under the first;
+  on a phone both follow the content. Every standard region has a rule in
+  the sheet: tiles are plain words between rules, not cards.
+- **Options:** `post_list` `sections` (default), `cards`, `dense`;
+  `header_style` `masthead` (default), `compact`; `sidebar` `none`
+  (default), `right`; `featured_images` `on` (default), `off`, which hides
+  list and lead photos in the sheet too, since the demo's stored `summary`
+  lens draws its image whatever the rule. Fonts: Newsreader, Public Sans,
+  Atkinson Hyperlegible Next and the two system stacks.
+- **Font budget:** `font_budget_kb = 155`. The defaults load 123 KB
+  (Newsreader Bold 53, Public Sans roman 34 and italic 36); the sweep sets
+  Atkinson Hyperlegible Next as the body under Newsreader, 155 KB.
+- **Palettes.** Edicola, Notturno and Primavera carry the design's key
+  values and the rest derived by the rules, except these, moved because a
+  part (d) rule or the job refused the derived value:
+
+  | Palette, mode | Token | By the rule | Shipped | Why |
+  |---|---|---|---|---|
+  | Primavera light | `accent` | `oklch(0.47 0.11 165)` | `oklch(0.47 0.095 165)` | the design's value is outside sRGB |
+  | Edicola, Primavera light | `text-muted`, `text-faint` | 0.512, 0.507 | 0.502 | under 4.5:1 on the secondary button fill |
+  | Notturno light | `text-muted`, `text-faint` | 0.506 | 0.496 | as above |
+  | Edicola, Primavera dark | `text-muted`, `text-faint` | 0.653 | 0.658 | as above |
+  | Notturno dark | `text-muted`, `text-faint` | 0.645 | 0.65 | as above |
+  | every light set | `ok` | about 0.52 | 0.35 | under 0.08 from `error` in deuteranopia (Foglio's value) |
+  | every light set | `warn`, `error` | about 0.54, 0.555 | 0.517 to 0.527, `error`; `warn` 0.517 (Notturno 0.50, chroma 0.10) | under 4.5:1 on their message fill; Notturno's `warn` also measured 4.4:1 by axe on the register page's notice |
+  | every dark set | `ok` | about 0.61 | 0.749, 0.754 | under 0.08 from `error` in deuteranopia |
+  | every dark set | `warn`, `error` | about 0.62, 0.64 | 0.646 to 0.651, 0.66 to 0.665 | under 4.5:1 on their message fill |
+  | every set | `diff-del` | 0.03 from `diff-add` | 0.09 (light), 0.12 (dark) | as Foglio: under 0.08 apart in achromatopsia |
+
+- **The demo:** two City stories added to the magazine ("The tram depot
+  opens its doors for one weekend", no photo, and "Where the city parks its
+  bicycles"), so City has three stories after the lead three.
+- **The job:** a `rivista` shard in the `Theme accessibility` matrix, on the
+  magazine site. `sweep.spec.mjs` also sweeps every structural value the
+  theme's manifest offers, each alone: axe in light and dark at 390 and
+  1440, then reflow and text spacing at 320 by 256, so Foglio's shard now
+  sweeps its `post_list` and `header_style` values too.
+- **Tests:** `tests/lead_stories_test.rs` (the lead is the newest sticky
+  story, else the newest; the two after it follow; none appears again in
+  the list; a lead with no photo has no image box; stock draws none of it;
+  the sidebar names each author's latest story once, and nothing with the
+  sidebar off), and Rivista's palettes, signature and default faces in
+  `registry.rs`'s `the_shipped_themes_load_whole`.
+- **Screenshots:** `docs/images/bg27ia/rivista.png`,
+  `docs/images/bg27ia/rivista-regions.png` and
+  `docs/images/bg27ia/five-themes.png`.
