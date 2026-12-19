@@ -3640,16 +3640,19 @@ after the pairs.
 sections above describe them, with these differences from the task: the
 owner check the customise screens use, `admin_customise::require_themer`,
 also admits a network administrator, so "owner" here means either; the
-session layer covers `/_theme/` (only the session index layer skips it), so
-the preview routes read the session without a new layer; and BG101's
+session layer covers `/_theme/`, so the preview routes read the session
+without a new layer, while the session index and required action layers
+skipped the whole prefix and now skip only the hashed sheets
+(`theme_sheet::is_public_sheet_path`): a preview is an owner's page, so a
+revoked session is ended there and a password change that is owed blocks it; and BG101's
 regions are on `main`, so a render's regions come from its theme. Merged
 with `0e99f5e5` (BG87b): a preview carries own colours too, as Save does.
 
 - **`POST /admin/appearance/preview`** (`routes::admin_customise`): the
   customise form's fields (`theme`, `palette`, `accent`, `accent_custom`,
-  `scheme`, `colours` and the three own colours), the token in `X-CSRF-Token` (`require_csrf_header`, whose
-  answer carries the next token, so a preview never spends the one the
-  screen's Save posts), from a network administrator or the request site's
+  `scheme`, `colours` and the three own colours), the token in `X-CSRF-Token` (`require_csrf_header`: spent like
+  any other, and the answer carries the next one for the following preview
+  or the Save), from a network administrator or the request site's
   owner. The theme must be in the site's
   `available_stored` list (another site's `extra_only` theme is 404, as on
   every customise route), and the settings are what a save would store: the
@@ -3665,7 +3668,10 @@ with `0e99f5e5` (BG87b): a preview carries own colours too, as Save does.
   (`routes::theme_sheet`, routed before `/_theme/{name}`): the requester
   must pass the same check for the host's site (the render scope's tenant,
   as the hashed sheet uses), so anonymous, another site's owner and a
-  session from another host get 403. The previewed theme is the session's
+  session from another host get 403. A `path` in the page's query is 404
+  until `?path=` is built, and so is the page reached as the configured
+  front page, so `/` falls back to the stock front page and is never
+  framed. The previewed theme is the session's
   value read back through `ThemeSettings::read`, or the site's saved theme
   when there is none. The stylesheet is `compile()` of it on every request,
   `Cache-Control: no-store, private`, and never enters the memory cache; the
@@ -3690,7 +3696,10 @@ with `0e99f5e5` (BG87b): a preview carries own colours too, as Save does.
   passes it to `apply`, which then sends `SAMEORIGIN` and the second policy
   `SecurityHeaders::from_lookup` builds once by replacing
   `frame-ancestors 'none'` with `'self'` in the assembled policy, report URI
-  and report only mode kept. Every other response's headers are unchanged.
+  and report only mode kept. A response that is not a success is never framed,
+  so an error page that replaces a failed preview keeps `DENY`. Every other
+  response's headers are unchanged; a unit test checks that the preview page
+  is the one caller of `FramePolicy::same_origin()`.
 - **Not built here (BG27lb):** `?path=`, link rewriting in the preview, and
   the frame on the customise screen. A site whose `site_front_page` names a
   path previews the stock front page (its promoted items) until then. The
@@ -3709,5 +3718,8 @@ with `0e99f5e5` (BG87b): a preview carries own colours too, as Save does.
   preview; and the preview post in the cross site and CSRF tests. The
   `security_headers.rs` unit tests cover the override, a route set
   `X-Frame-Options: SAMEORIGIN` overwritten with `DENY`, and report only mode
-  keeping the report URI. `theme_sheet_test` no longer expects
+  keeping the report URI. Further tests: `?path=` refused, the preview
+  configured as the front page leaving `/` unframed, and a session whose
+  index entry is gone ended on its next preview request; logout is checked
+  with the signed out session's own cookie. `theme_sheet_test` no longer expects
   `/_theme/preview.css` to be 404.
