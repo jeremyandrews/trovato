@@ -26,6 +26,9 @@
             <tr>
                 <th scope="row">
                     <a id="row-{{ role.id }}" href="/admin/people/roles/{{ role.id }}/edit">{{ role.name }}</a>
+                    {% if role.is_admin %}
+                    <span class="badge">{{ t(s="Administrator role") }}</span>
+                    {% endif %}
                     {% if role.built_in %}
                     <span class="badge">{{ t(s="Built-in") }}</span>
                     {% endif %}

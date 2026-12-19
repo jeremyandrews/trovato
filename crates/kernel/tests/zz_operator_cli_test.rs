@@ -364,11 +364,41 @@ struct Account {
 }
 
 async fn account(pool: &PgPool, name: &str) -> Option<Account> {
-    sqlx::query_as("SELECT id, mail, pass, status, is_admin FROM users WHERE name = $1")
-        .bind(name)
-        .fetch_optional(pool)
-        .await
-        .unwrap()
+    sqlx::query_as(
+        "SELECT id, mail, pass, status, EXISTS (SELECT 1 FROM user_roles ur \
+         JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = users.id AND r.is_admin) AS is_admin \
+         FROM users WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+/// Make `user` an administrator the only way there is: hold the role with the
+/// every permission property.
+async fn give_administrator(pool: &PgPool, user: Uuid) {
+    sqlx::query(
+        "INSERT INTO user_roles (user_id, role_id) \
+         SELECT $1, id FROM roles WHERE is_admin AND tenant_id IS NULL ORDER BY name LIMIT 1 \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(user)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn holds_role_named(pool: &PgPool, user: Uuid, role: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id \
+         WHERE ur.user_id = $1 AND r.name = $2 AND r.is_admin)",
+    )
+    .bind(user)
+    .bind(role)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 async fn user_count(pool: &PgPool) -> i64 {
@@ -784,12 +814,12 @@ async fn install_completes_a_half_installed_site() {
             name: "existing_admin".to_string(),
             password: INSTALL_PASSWORD.to_string(),
             mail: "existing@example.com".to_string(),
-            is_admin: true,
             display_name: String::new(),
         },
     )
     .await
     .unwrap();
+    give_administrator(db.pool(), existing.id).await;
     assert!(!installed(db.pool()).await, "the site step has not run yet");
 
     let ran = run(
@@ -1415,6 +1445,10 @@ async fn installer_admin_step_audits_account_created() {
         .expect("the installer's admin account exists");
     assert_eq!(admin.status, 1);
     assert!(admin.is_admin);
+    assert!(
+        holds_role_named(db.pool(), admin.id, "administrator").await,
+        "the web installer gives the account the administrator role"
+    );
 
     let details: serde_json::Value = sqlx::query_scalar(
         "SELECT details FROM security_audit_log WHERE kind = 'account.created' AND user_id = $1",
@@ -1588,7 +1622,9 @@ fn unique_name(prefix: &str) -> String {
 /// The number of administrators, the anonymous account aside.
 async fn admin_count(pool: &PgPool) -> i64 {
     sqlx::query_scalar(
-        "SELECT COUNT(*) FROM users WHERE is_admin AND id != '00000000-0000-0000-0000-000000000000'",
+        "SELECT COUNT(DISTINCT u.id) FROM users u JOIN user_roles ur ON ur.user_id = u.id \
+         JOIN roles r ON r.id = ur.role_id \
+         WHERE r.is_admin AND u.id != '00000000-0000-0000-0000-000000000000'",
     )
     .fetch_one(pool)
     .await
@@ -1883,8 +1919,8 @@ async fn import_delete_refuses_the_site_s_last_active_superuser() {
     let second = Uuid::now_v7();
     for (id, name) in [(first, "cli_admin_one"), (second, "cli_admin_two")] {
         sqlx::query(
-            "INSERT INTO users (id, name, pass, mail, is_admin, status, created) \
-             VALUES ($1, $2, 'x', $3, true, 1, NOW())",
+            "INSERT INTO users (id, name, pass, mail, status, created) \
+             VALUES ($1, $2, 'x', $3, 1, NOW())",
         )
         .bind(id)
         .bind(name)
@@ -1892,6 +1928,7 @@ async fn import_delete_refuses_the_site_s_last_active_superuser() {
         .execute(db.pool())
         .await
         .unwrap();
+        give_administrator(db.pool(), id).await;
     }
 
     let delete_line =
@@ -1906,7 +1943,12 @@ async fn import_delete_refuses_the_site_s_last_active_superuser() {
     // The other: now the site's only one.
     let ran = run(&db.url(), &["import", "-"], &delete_line(second)).await;
     assert_ne!(ran.code, Some(0), "{}", ran.all());
-    assert!(ran.all().contains("last active superuser"), "{}", ran.all());
+    assert!(
+        ran.all()
+            .contains("no active user holding an administrator role"),
+        "{}",
+        ran.all()
+    );
     assert!(
         account(db.pool(), "cli_admin_two").await.is_some(),
         "nothing was written"
@@ -2977,6 +3019,10 @@ async fn install_without_an_admin_mail_creates_an_administrator_with_none() {
         .expect("the administrator exists");
     assert_eq!(admin.mail.as_deref(), Some(""));
     assert!(admin.is_admin);
+    assert!(
+        holds_role_named(db.pool(), admin.id, "administrator").await,
+        "`trovato install` gives the account the administrator role"
+    );
     assert!(password_verifies(db.pool(), "b413_cli_admin", INSTALL_PASSWORD).await);
     assert_eq!(
         ran.stdout
@@ -3130,6 +3176,13 @@ async fn an_installer_admin_and_a_cli_account_with_no_mail_coexist_and_stay_empt
         &[("name", "b413_second"), ("mail", ""), ("status", "1")],
     )
     .await;
+    // The form's role boxes: a box left out unticks the role, so the
+    // administrator role is ticked to keep it.
+    let administrator: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE is_admin")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let administrator_box = format!("role_{administrator}");
     edit_with_no_mail(
         &server,
         &cookies,
@@ -3138,7 +3191,7 @@ async fn an_installer_admin_and_a_cli_account_with_no_mail_coexist_and_stay_empt
             ("name", "b413_first"),
             ("mail", ""),
             ("status", "1"),
-            ("is_admin", "1"),
+            (administrator_box.as_str(), "1"),
         ],
     )
     .await;
@@ -3754,4 +3807,53 @@ async fn a_server_binds_its_own_port_and_reports_it() {
         "the reported port is the one the server holds"
     );
     server.stop().await;
+}
+
+/// The way back in when nobody holds an administrator role is a command that
+/// needs shell access (`user grant-role`, the same as `role-add`), and the
+/// way out is refused for the last holder, with the reason.
+#[tokio::test]
+async fn grant_role_is_the_way_back_and_role_remove_keeps_the_last_administrator() {
+    let _redis = IsolatedRedis::claim();
+    let db = migrated("bg94_cli_recovery").await;
+
+    let ran = run(
+        &db.url(),
+        &["user", "create", "rescuer"],
+        &format!("{PASSWORD}\n"),
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    let rescuer = account(db.pool(), "rescuer").await.unwrap();
+    assert!(
+        !rescuer.is_admin,
+        "a new account holds no administrator role"
+    );
+
+    let ran = run(
+        &db.url(),
+        &["user", "grant-role", "rescuer", "administrator"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(account(db.pool(), "rescuer").await.unwrap().is_admin);
+
+    let ran = run(
+        &db.url(),
+        &["user", "role-remove", "rescuer", "administrator"],
+        "",
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "the last administrator keeps the role");
+    assert!(
+        ran.all()
+            .contains("no active user holding an administrator role"),
+        "{}",
+        ran.all()
+    );
+    assert!(
+        account(db.pool(), "rescuer").await.unwrap().is_admin,
+        "the refused removal changed nothing"
+    );
 }

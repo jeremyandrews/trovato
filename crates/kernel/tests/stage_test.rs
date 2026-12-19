@@ -322,8 +322,8 @@ async fn create_test_author(app: &common::TestApp) -> Uuid {
     // Use INSERT without ON CONFLICT to get exact ID back
     sqlx::query(
         r#"
-        INSERT INTO users (id, name, pass, mail, status, is_admin)
-        VALUES ($1, $2, 'test', $3, 1, false)
+        INSERT INTO users (id, name, pass, mail, status)
+        VALUES ($1, $2, 'test', $3, 1)
         "#,
     )
     .bind(author_id)

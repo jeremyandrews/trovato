@@ -437,13 +437,25 @@ fn a_delegated_administrator_can_grant_a_role_within_their_permissions() {
     });
 }
 
-/// A non-superuser cannot make anyone a superuser through the form.
+/// The box that keeps the administrator role on the user form: a box left out
+/// unticks the role.
+async fn administrator_box(app: &TestApp) -> String {
+    let id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM roles WHERE is_admin AND tenant_id IS NULL ORDER BY name LIMIT 1",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    format!("role_{id}=1")
+}
+
+/// A user who is not an administrator cannot make anyone one through the form.
 ///
-/// The `is_admin` checkbox is on the same form as the roles, and
-/// `administer users` is grantable, so honouring it for a non-superuser would
-/// make the permission a self-escalation.
+/// The administrator role is one of the form's role boxes, and
+/// `administer users` is grantable, so honouring it for a non-administrator
+/// would make the permission a self-escalation.
 #[test]
-fn a_delegated_administrator_cannot_set_the_superuser_flag() {
+fn a_delegated_administrator_cannot_give_the_administrator_role() {
     run_test(async {
         let app = shared_app().await;
         let tag = Uuid::now_v7().simple().to_string();
@@ -456,19 +468,25 @@ fn a_delegated_administrator_cannot_set_the_superuser_flag() {
             app,
             &cookies,
             &path,
-            format!("{token}&name={delegate}&mail={delegate}%40example.com&status=1&is_admin=1"),
+            format!(
+                "{token}&name={delegate}&mail={delegate}%40example.com&status=1&{}",
+                administrator_box(app).await
+            ),
             "rolesuper",
         )
         .await;
 
-        let is_admin: bool = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
-            .bind(delegate_id)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let is_admin: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id \
+             WHERE ur.user_id = $1 AND r.is_admin)",
+        )
+        .bind(delegate_id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert!(
             !is_admin,
-            "a non-superuser must not be able to make themselves one"
+            "a non-administrator must not be able to make themselves one"
         );
     });
 }
@@ -600,8 +618,9 @@ fn a_delegate_cannot_change_a_superusers_password() {
             &cookies,
             &format!("/admin/people/{target_id}/edit"),
             format!(
-                "{}&is_admin=1&password=taken-over-password-1",
-                edit_body(&token, &target, &format!("{target}@example.com"), &[])
+                "{}&{}&password=taken-over-password-1",
+                edit_body(&token, &target, &format!("{target}@example.com"), &[]),
+                administrator_box(app).await
             ),
             "dlgpass",
         )
@@ -632,8 +651,9 @@ fn a_delegate_cannot_change_a_superusers_mail() {
             &cookies,
             &format!("/admin/people/{target_id}/edit"),
             format!(
-                "{}&is_admin=1",
-                edit_body(&token, &target, &format!("taken_{tag}@example.com"), &[])
+                "{}&{}",
+                edit_body(&token, &target, &format!("taken_{tag}@example.com"), &[]),
+                administrator_box(app).await
             ),
             "dlgmail",
         )
@@ -660,7 +680,8 @@ fn a_delegate_cannot_block_a_superuser() {
         let token = listing_token(app, &cookies, own_id, "dlgblock").await;
         let body = edit_body(&token, &target, &format!("{target}@example.com"), &[])
             .replace("&status=1", "")
-            + "&is_admin=1";
+            + "&"
+            + &administrator_box(app).await;
         let status = post(
             app,
             &cookies,
@@ -852,8 +873,9 @@ fn a_superuser_can_still_edit_and_delete_another_superuser() {
             &cookies,
             &path,
             format!(
-                "{}&is_admin=1&password=a-new-password-123",
-                edit_body(&token, &target, &format!("su_new_{tag}@example.com"), &[])
+                "{}&{}&password=a-new-password-123",
+                edit_body(&token, &target, &format!("su_new_{tag}@example.com"), &[]),
+                administrator_box(app).await
             ),
             "suactor",
         )

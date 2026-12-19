@@ -40,13 +40,18 @@ pub enum CreateAdminError {
     Failed(anyhow::Error),
 }
 
-/// How many administrators exist (excluding the anonymous account).
+/// How many users hold a role with the every permission setting (excluding the
+/// anonymous account), active or not.
 ///
 /// Zero means the installer's admin step has not run yet; the web installer
 /// and `trovato install` both use this to decide whether to create one.
 pub async fn admin_count(pool: &sqlx::PgPool) -> Result<i64> {
     let count = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM users WHERE is_admin = true AND id != '00000000-0000-0000-0000-000000000000'"
+        "SELECT COUNT(DISTINCT u.id) FROM users u \
+         JOIN user_roles ur ON ur.user_id = u.id \
+         JOIN roles r ON r.id = ur.role_id \
+         WHERE r.is_admin AND r.tenant_id IS NULL \
+           AND u.id != '00000000-0000-0000-0000-000000000000'",
     )
     .fetch_one(pool)
     .await?;
@@ -124,18 +129,92 @@ pub async fn create_admin(
         name: username.to_string(),
         password,
         mail: email.to_string(),
-        is_admin: true,
         display_name: String::new(),
     };
 
     // Anonymous context: no user exists yet to act as.
     let anon = UserContext::anonymous();
-    let created = state.users().create(input, &anon, path).await;
+    let created = create_administrator(state, input, &anon, path).await;
     // The account is written (or not): the next caller may count.
     if let Err(e) = lock.commit().await {
         tracing::warn!(error = %e, "failed to release the installer's admin lock");
     }
     created.map_err(CreateAdminError::Failed)
+}
+
+/// Create the account and give it the `administrator` role, in one
+/// transaction: the role is reused when it exists (the migration creates it)
+/// and created with the every permission setting when it does not. No
+/// account is an administrator but by holding it.
+async fn create_administrator(
+    state: &AppState,
+    input: CreateUser,
+    acting: &UserContext,
+    path: &str,
+) -> Result<User> {
+    let pass = crate::models::user::stored_password(&input.password)?;
+    let mut tx = state.db().begin().await?;
+    let user = state
+        .users()
+        .create_in(&mut tx, input, &pass, 1, acting, path)
+        .await?;
+    let role = administrator_role_in(&mut tx).await?;
+    let change = state.roles().assign_in(&mut tx, user.id, role).await?;
+    tx.commit().await?;
+    state.users().created_with_status(&user, 1, acting).await;
+    state
+        .roles()
+        .membership_committed(user.id, change.as_ref())
+        .await;
+    Ok(user)
+}
+
+/// The role the installer's account holds, found by its machine name: `administrator` when it is
+/// already a role with the every permission setting or has no members (the
+/// migration creates it), else a role of a free name, so installing never
+/// promotes the existing members of an ordinary role of that name.
+///
+/// # Errors
+///
+/// Fails when a statement fails.
+pub async fn administrator_role_in(tx: &mut sqlx::PgConnection) -> Result<uuid::Uuid> {
+    use crate::models::role::ADMINISTRATOR_ROLE_NAME as NAME;
+    let existing = sqlx::query_as::<_, (uuid::Uuid, bool, bool)>(
+        "SELECT r.id, r.is_admin, EXISTS (SELECT 1 FROM user_roles ur WHERE ur.role_id = r.id) \
+         FROM roles r WHERE r.machine_name = $1 AND r.tenant_id IS NULL",
+    )
+    .bind(NAME)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let name = match existing {
+        Some((id, true, _)) => return Ok(id),
+        Some((id, false, false)) => {
+            sqlx::query("UPDATE roles SET is_admin = true WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            return Ok(id);
+        }
+        Some(_) => "site administrator",
+        None => NAME,
+    };
+    let mut candidate = name.to_string();
+    let mut n = 1;
+    while sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM roles WHERE name = $1)")
+        .bind(&candidate)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        n += 1;
+        candidate = format!("{name} {n}");
+    }
+    Ok(sqlx::query_scalar::<_, uuid::Uuid>(
+        "INSERT INTO roles (id, name, is_admin) VALUES ($1, $2, true) RETURNING id",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(candidate)
+    .fetch_one(&mut *tx)
+    .await?)
 }
 
 /// Why [`finish_site_setup`] could not complete the site step.

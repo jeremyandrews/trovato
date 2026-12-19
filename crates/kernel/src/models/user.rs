@@ -58,7 +58,6 @@ pub struct User {
     /// paths always use `name`. See [`User::shown_name`].
     #[serde(default)]
     pub display_name: String,
-    pub is_admin: bool,
     pub created: DateTime<Utc>,
     pub access: Option<DateTime<Utc>>,
     pub login: Option<DateTime<Utc>>,
@@ -84,14 +83,6 @@ pub struct User {
     #[sqlx(skip)]
     #[serde(skip)]
     pub credential_grant: Option<crate::auth_scope::TokenGrant>,
-
-    /// Whether the account is an administrator, kept when a token without
-    /// `full` clears [`User::is_admin`] for the request, so the rights the
-    /// grant does allow are still computed for an administrator (an
-    /// administrator holds `access content` without a role granting it).
-    #[sqlx(skip)]
-    #[serde(skip)]
-    pub underlying_admin: bool,
 
     /// Whether the user has given consent (GDPR).
     #[serde(default)]
@@ -129,7 +120,6 @@ pub struct CreateUser {
     /// password, which cannot sign in with one until a password is set.
     pub password: String,
     pub mail: String,
-    pub is_admin: bool,
     /// The name to show readers in place of `name`. Empty for "not set".
     #[serde(default)]
     pub display_name: String,
@@ -140,7 +130,6 @@ pub struct CreateUser {
 pub struct UpdateUser {
     pub name: Option<String>,
     pub mail: Option<String>,
-    pub is_admin: Option<bool>,
     pub status: Option<i16>,
     pub timezone: Option<String>,
     pub language: Option<String>,
@@ -161,8 +150,6 @@ pub struct AccountBefore {
     pub mail: String,
     /// `1` active, `0` blocked.
     pub status: i16,
-    /// The superuser flag.
-    pub is_admin: bool,
 }
 
 impl AccountBefore {
@@ -172,7 +159,6 @@ impl AccountBefore {
             name: user.name.clone(),
             mail: user.mail.clone(),
             status: user.status,
-            is_admin: user.is_admin,
         }
     }
 }
@@ -325,8 +311,8 @@ impl User {
 
         let user = sqlx::query_as::<_, User>(
             r#"
-            INSERT INTO users (id, name, pass, mail, is_admin, display_name, pass_changed, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $3 = '' THEN NULL ELSE NOW() END, $7)
+            INSERT INTO users (id, name, pass, mail, display_name, pass_changed, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, CASE WHEN $3 = '' THEN NULL ELSE NOW() END, $6)
             RETURNING *
             "#,
         )
@@ -334,7 +320,6 @@ impl User {
         .bind(&input.name)
         .bind(&pass)
         .bind(&input.mail)
-        .bind(input.is_admin)
         .bind(&input.display_name)
         .bind(crate::tenant_scope::write_tenant())
         .fetch_one(pool)
@@ -367,8 +352,8 @@ impl User {
         let id = Uuid::now_v7();
         let user = sqlx::query_as::<_, User>(
             r#"
-            INSERT INTO users (id, name, pass, mail, is_admin, status, display_name, pass_changed, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $3 = '' THEN NULL ELSE NOW() END, $8)
+            INSERT INTO users (id, name, pass, mail, status, display_name, pass_changed, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $3 = '' THEN NULL ELSE NOW() END, $7)
             RETURNING *
             "#,
         )
@@ -376,7 +361,6 @@ impl User {
         .bind(&input.name)
         .bind(pass)
         .bind(&input.mail)
-        .bind(input.is_admin)
         .bind(status)
         .bind(&input.display_name)
         .bind(crate::tenant_scope::write_tenant())
@@ -416,6 +400,34 @@ impl User {
         id: Uuid,
         input: UpdateUser,
     ) -> Result<Option<(Self, AccountBefore)>> {
+        // Blocking the last active holder of an administrator role is
+        // refused, on every path that updates an account. The guard needs a
+        // transaction (its lock and its rollback), which a savepoint gives when
+        // the caller has none of its own.
+        if !input.status.is_some_and(|status| status != 1) {
+            return Self::update_unguarded(conn, id, input).await;
+        }
+        use sqlx::Connection;
+        let mut tx = conn
+            .begin()
+            .await
+            .context("failed to begin the account update")?;
+        let guard = crate::models::role::AdminGuard::begin(&mut tx).await?;
+        let updated = Self::update_unguarded(&mut tx, id, input).await?;
+        if updated.is_some() {
+            guard.finish(&mut tx, "blocking this user").await?;
+        }
+        tx.commit()
+            .await
+            .context("failed to commit the account update")?;
+        Ok(updated)
+    }
+
+    async fn update_unguarded(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+        input: UpdateUser,
+    ) -> Result<Option<(Self, AccountBefore)>> {
         // Build dynamic update query
         let mut query = String::from("UPDATE users SET ");
         let mut params: Vec<String> = Vec::new();
@@ -427,10 +439,6 @@ impl User {
         }
         if input.mail.is_some() {
             params.push(format!("mail = ${param_idx}"));
-            param_idx += 1;
-        }
-        if input.is_admin.is_some() {
-            params.push(format!("is_admin = ${param_idx}"));
             param_idx += 1;
         }
         if input.status.is_some() {
@@ -473,11 +481,11 @@ impl User {
 
         query.push_str(&params.join(", "));
         query.push_str(&format!(
-            " FROM (SELECT id, name, mail, status, is_admin FROM users WHERE id = ${param_idx} \
+            " FROM (SELECT id, name, mail, status FROM users WHERE id = ${param_idx} \
              FOR UPDATE) \
              AS before WHERE users.id = before.id \
              RETURNING users.*, before.name AS before_name, before.mail AS before_mail, \
-             before.status AS before_status, before.is_admin AS before_is_admin"
+             before.status AS before_status"
         ));
 
         let mut query_builder = sqlx::query(AssertSqlSafe(query));
@@ -487,9 +495,6 @@ impl User {
         }
         if let Some(ref mail) = input.mail {
             query_builder = query_builder.bind(mail);
-        }
-        if let Some(is_admin) = input.is_admin {
-            query_builder = query_builder.bind(is_admin);
         }
         if let Some(status) = input.status {
             query_builder = query_builder.bind(status);
@@ -524,7 +529,6 @@ impl User {
             name: row.try_get("before_name")?,
             mail: row.try_get("before_mail")?,
             status: row.try_get("before_status")?,
-            is_admin: row.try_get("before_is_admin")?,
         };
         Ok(Some((user, before)))
     }
@@ -759,11 +763,15 @@ impl User {
                 .context("failed to read the account")?
                 .flatten();
         anyhow::ensure!(service.is_none(), "cannot delete a service account");
+        // Deleting the last active holder of an administrator role is
+        // refused, on every path that deletes an account.
+        let guard = crate::models::role::AdminGuard::begin(tx).await?;
         let result = sqlx::query("DELETE FROM users WHERE id = $1")
             .bind(id)
             .execute(&mut **tx)
             .await
             .context("failed to delete user")?;
+        guard.finish(tx, "deleting this user").await?;
 
         Ok(result.rows_affected() > 0)
     }
@@ -839,15 +847,14 @@ impl User {
         Ok(())
     }
 
-    /// How many active administrators the site has.
+    /// How many active users hold a network role with `is_admin`.
     ///
     /// Service accounts are not administrators and are blocked, so none is counted.
     pub async fn active_admin_count(pool: &PgPool) -> Result<i64> {
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_admin = true AND status = 1")
-                .fetch_one(pool)
-                .await
-                .context("failed to count active administrators")?;
+        let count: i64 = sqlx::query_scalar(crate::models::role::ACTIVE_ADMIN_COUNT)
+            .fetch_one(pool)
+            .await
+            .context("failed to count active administrators")?;
 
         Ok(count)
     }
@@ -1087,7 +1094,6 @@ mod tests {
             pass: pass.to_string(),
             mail: "u@example.com".to_string(),
             display_name: String::new(),
-            is_admin: false,
             created: Utc::now(),
             access: None,
             login: None,
@@ -1103,7 +1109,6 @@ mod tests {
             service_kind: None,
             tenant_id: crate::models::tenant::DEFAULT_TENANT_ID,
             credential_grant: None,
-            underlying_admin: false,
         }
     }
 

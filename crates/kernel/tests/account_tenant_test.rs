@@ -358,7 +358,6 @@ fn member_add_finds_the_sites_own_accounts_only() {
                     name: "bob".into(),
                     password: String::new(),
                     mail: String::new(),
-                    is_admin: false,
                     display_name: String::new(),
                 },
             )
@@ -382,7 +381,6 @@ fn member_add_finds_the_sites_own_accounts_only() {
                     name: "bob".into(),
                     password: String::new(),
                     mail: String::new(),
-                    is_admin: false,
                     display_name: String::new(),
                 },
             )

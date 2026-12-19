@@ -1777,7 +1777,7 @@ async fn show_batch(
 
     let id = uuid::Uuid::parse_str(id?).ok()?;
     let operation = state.batch().get(id).await.ok().flatten()?;
-    if operation.owner_id != viewer.id && !viewer.is_admin() {
+    if operation.owner_id != viewer.id && !viewer.is_network_admin() {
         return None;
     }
     let progress = &operation.progress;

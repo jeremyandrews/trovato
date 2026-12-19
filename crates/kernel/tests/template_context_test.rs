@@ -278,7 +278,7 @@ fn an_administrator_is_named_with_their_id_and_roles() {
         let uid = common::user_id_of(app, &name).await;
 
         let html = page(app, &format!("/item/{id}"), &cookies).await;
-        assert_viewer(&html, Some(uid), true, &["authenticated"]);
+        assert_viewer(&html, Some(uid), true, &["administrator", "authenticated"]);
     });
 }
 

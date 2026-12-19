@@ -426,14 +426,17 @@ omitting it is silent and nothing at the type level or in a router layer forces
 a new admin handler to carry one. The posture rests on roughly 111 correct call
 sites.
 
-**The superuser short circuit.** `users.is_admin` bypasses every permission
-check, at three layers (`permissions.rs:57-64`, `routes/helpers.rs:115-118`,
-`tap/request_state.rs:163-165`). There is no "user 1" magic; the column is set
-by the installer on the first user and thereafter only by an existing
-superuser. It is not grantable through a role, not in `KERNEL_PERMISSIONS`, and
-not writable by config import or the CLI. BL-33 (fixed at `7ef8c15`) separated
-this from the permission string `administer site`, which had been a forgeable
-authority and is now an ordinary permission.
+**The administrator short circuit.** Holding a role with `roles.is_admin` (the
+`administrator` role the installer and the BG94 migration create) bypasses every
+permission check, at the layers that read `UserAccess.is_admin`
+(`permissions.rs`, `routes/helpers.rs`, `tap/request_state.rs`). There is no
+"user 1" magic and no flag on the account; the property is cached with the
+user's roles. It is set on a role by an administrator only (the role form, config
+import, the CLI), and a change that would leave no active holder is refused
+(`models::role::AdminGuard`). On a site's host a network role with it grants
+nothing. BL-33 (fixed at `7ef8c15`) separated this from the permission string
+`administer site`, which had been a forgeable authority and is now an ordinary
+permission.
 
 **Admin routes still gated on `is_admin`.** This is the list a reviewer should
 have, because `docs/admin-permissions.md` claims at line 160 that exactly two
@@ -901,7 +904,7 @@ background epoch budget moved into `ResourceLimits`).
 | Date | Entry | Commit |
 |---|---|---|
 | 2026-09-20 | New permission `access administration pages` gates `/admin`; migration grants it once to roles holding `administer site` | `ed6732e` |
-| 2026-09-20 | **BL-33: the kernel had two notions of administrator.** `UserContext::is_admin()` was derived from the permission string `administer site`, a forgeable authority; now reads the `users.is_admin` column | `7ef8c15` |
+| 2026-09-20 | **BL-33: the kernel had two notions of administrator.** `UserContext::is_admin()` was derived from the permission string `administer site`, a forgeable authority; read the `users.is_admin` column (since BG94, a role with `roles.is_admin`) | `7ef8c15` |
 | 2026-09-19 | **The permission grid stopped deleting grants it does not render** (it had destroyed 29 plugin grants on a live 0.102.0 site); plus a guard that a non superuser may only grant a role whose permissions they already hold, and only a superuser may set `is_admin` | `9859d11` |
 | 2026-09-19 | `tap_perm` dispatched at boot; plugin permissions become visible and grantable; a malformed declaration is dropped and cannot claim a kernel permission | `6420e5f` |
 | 2026-09-19 | **111 admin handlers across 17 files moved from `require_admin` to `require_permission`** | `1a4e6fa` |

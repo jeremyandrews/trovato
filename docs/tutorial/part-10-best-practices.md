@@ -96,10 +96,11 @@ and confers nothing inside it; every screen there asks for its own permission
 `editor` and `publisher` roles are split so promoting and publishing are two
 people ([Part 4](part-04-editorial-engine.md)).
 
-**The administrator is a flag on the account, not a role.** `users.is_admin`
-passes every item access check before any permission is read (`check_access`
-in `crates/kernel/src/content/item_service.rs`). Give it to as few accounts as
-you can, and do day-to-day work as a user with a role.
+**Administrator is a role with an every permission setting.** A user holding a
+role with `is_admin` (the `administrator` role, by default) passes every item
+access check before any permission is read (`check_access` in
+`crates/kernel/src/content/item_service.rs`). Give that role to as few accounts
+as you can, and do day-to-day work as a user with an ordinary role.
 
 **Enable a plugin and restart before you grant its permissions.** The kernel
 learns a plugin's permissions from its `tap_perm` when it boots with the plugin

@@ -75,7 +75,7 @@ so a rerun gives the same ids and a second import changes nothing. The built in
 Permissions: a name in the kernel's permission list is kept. `use text format
 <x>` becomes `use <x>` when the format exists in the output or is built in
 (`use text format plain_text` is dropped, since everyone may use plain text).
-An `is_admin` role is granted `administer site`, and a note says so. Every
+An `is_admin` role carries across as a role with the same property (`is_admin` in the role file), and a note says so. Every
 other permission is reported once, with the roles that held it.
 
 Text formats: an enabled `filter_html` becomes "limit to allowed tags", its
