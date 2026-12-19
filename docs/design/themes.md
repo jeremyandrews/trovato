@@ -3619,7 +3619,7 @@ after the pairs.
   `--hero-fill`, a fixed dark fill the compiler keeps in both modes for the
   hero lens, so they stay dark on every palette and on own colours (the
   tiles inside them take the owner's surfaces). `harbour` links stock's
-  sheet and so keeps stock's dark footer gradient. Neither is a palette
+  sheet; stock's footer now reads its palette (below). The fill is not a palette
   colour.
 
 ## Stock palette aware: what this run built
@@ -3630,6 +3630,19 @@ the result under the same rules as an owner's colours. The footer uses
 the text colour as its background and the page colour for its text, so
 it keeps the body contrast ratio in either mode. The header mixes its
 surface with transparency.
+
+In light mode the palette keeps stock's white cards and header over the
+slate page; the derivation would step them darker. The sign in band
+reverses the same pair as the footer. Links in running text are
+underlined, so colour is not their only signal, and a submit button's
+label reads `--on-primary` in both modes. What moved, each for a rule:
+the link colour from `#6366f1` to about `#4f46e5` (4.5:1 on every
+surface), the meta and muted greys darker (4.5:1 for text), the borders
+darker (3:1 for a control's edge), and the indigo gradients, the
+background mesh and the footer gradient flat or gone, since a gradient's
+lighter end is a colour no rule checks. The contact sheet is
+`docs/images/bg87c/stock.png`: main, then the branch with no own colours,
+then the four owner sets, light and dark at 1440 and 390.
 
 A theme based directly on stock supplies its own palette list because
 it replaces the stock stylesheet. Its children still inherit that list.
