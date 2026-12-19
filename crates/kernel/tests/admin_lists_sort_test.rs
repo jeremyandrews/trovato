@@ -116,6 +116,12 @@ const LISTINGS: &[(&str, &str, &[&str])] = &[
         "/admin/reports/timers",
         &["next", "owner", "name", "status", "fired"],
     ),
+    // A category's tags; `{category}` is one the test creates.
+    (
+        "TAG_SORTS",
+        "/admin/structure/categories/{category}/tags",
+        &["weight", "uses"],
+    ),
 ];
 
 /// Every `*_SORTS` list in the route sources and its keys, read from the
@@ -236,6 +242,24 @@ fn every_listing_answers_every_sort_key_both_ways() {
                 &format!("{name}@test.local"),
             )
             .await;
+        // The tag listing is a category's: one of the test's own.
+        let category = format!("sort_{}", &uuid::Uuid::new_v4().simple().to_string()[..20]);
+        let create =
+            serde_json::from_value(serde_json::json!({ "id": category, "label": category }))
+                .unwrap();
+        app.state
+            .categories()
+            .create_category(create)
+            .await
+            .expect("create category");
+        let (cleanup, pool) = (category.clone(), app.db.clone());
+        common::defer_cleanup(move || async move {
+            app.state.categories().delete_category(&cleanup).await.ok();
+            let _ = sqlx::query("DELETE FROM audit_log WHERE entity_id = $1")
+                .bind(&cleanup)
+                .execute(&pool)
+                .await;
+        });
         let lists = sort_lists();
         assert_eq!(
             lists.len(),
@@ -252,6 +276,7 @@ fn every_listing_answers_every_sort_key_both_ways() {
             assert_eq!(keys, expected, "{name}: the keys read from the source");
             for key in keys {
                 for sort in [key.clone(), format!("-{key}")] {
+                    let path = path.replace("{category}", &category);
                     let uri = format!("{path}?sort={sort}");
                     assert_eq!(status(app, &cookies, &uri).await, StatusCode::OK, "{uri}");
                     checked += 1;
