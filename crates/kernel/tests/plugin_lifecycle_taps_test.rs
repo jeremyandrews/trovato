@@ -69,6 +69,7 @@ fn fixture_plugins_dir() -> std::path::PathBuf {
 /// An app over the shared database whose plugins directory holds the
 /// fixture: the shared app discovers no plugins.
 async fn shared_app() -> &'static TestApp {
+    capture_warnings();
     static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
@@ -163,7 +164,58 @@ async fn fixture_state(app: &TestApp) -> String {
     .fetch_all(&app.db)
     .await
     .unwrap();
-    format!("status (status, tap_install_called): {status:?}; variables: {variables:?}")
+    format!(
+        "status (status, tap_install_called): {status:?}; variables: {variables:?}; \
+         kernel warnings: {:#?}",
+        kernel_warnings()
+    )
+}
+
+/// The kernel's warnings and errors, from any thread, since [`capture_warnings`].
+static WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Collect every kernel warning and error this process logs, background
+/// tasks' included, so a failed assertion can print what the servers said.
+fn capture_warnings() {
+    use tracing_subscriber::layer::SubscriberExt;
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let _ =
+            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Warnings));
+    });
+}
+
+fn kernel_warnings() -> Vec<String> {
+    WARNINGS.lock().unwrap().clone()
+}
+
+struct Warnings;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let meta = event.metadata();
+        if *meta.level() > tracing::Level::WARN || !meta.target().starts_with("trovato_kernel") {
+            return;
+        }
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        WARNINGS
+            .lock()
+            .unwrap()
+            .push(format!("{} {}:{}", meta.level(), meta.target(), fields.0));
+    }
+}
+
+struct Fields(String);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!(" {}={value:?}", field.name()));
+    }
 }
 
 async fn stored_status(app: &TestApp) -> Option<i16> {
