@@ -89,7 +89,7 @@
             {% endif %}
             </ul>
         </nav>
-        {% if venue is defined and venue.book %}<a class="locanda-book" href="{% if venue.book.local %}{{ language_prefix | default(value="") }}{% endif %}{{ venue.book.href }}">{% if venue.book.label %}{{ venue.book.label }}{% else %}{{ t(s="Book") }}{% endif %}</a>{% endif %}
+        {% if venue is defined and venue.book %}<div class="locanda-book-slot"><a class="locanda-book" href="{% if venue.book.local %}{{ language_prefix | default(value="") }}{% endif %}{{ venue.book.href }}">{% if venue.book.label %}{{ venue.book.label }}{% else %}{{ t(s="Book") }}{% endif %}</a></div>{% endif %}
     </div>
     {% set region_name = "header" %}{% set region_class = "container" %}
     {% include "elements/region.html" %}
