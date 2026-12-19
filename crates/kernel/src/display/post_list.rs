@@ -205,7 +205,8 @@ pub const LEAD_STORIES: usize = 3;
 /// filter) as the active theme's `post_list` asks: through its lens, with
 /// or without the list image, grouped. One more query, for the category
 /// labels, only for `sections`. With `lead`, the first [`LEAD_STORIES`]
-/// rows are drawn above the list instead of in it, so none appears twice.
+/// rows are drawn above the list instead of in it, so none appears twice,
+/// and through the summary lens whatever the list's, in the same batch.
 pub async fn render(
     state: &crate::state::AppState,
     viewer: &crate::tap::UserContext,
@@ -230,30 +231,35 @@ pub async fn render(
     // Under a heading of its own each post's title is one level further down.
     options.heading_level = if labelled || held > 0 { 2 } else { 1 };
     options.image = Some(shape.image);
+    // The lead stories keep their shape whatever the list's: a summary, with
+    // its photo unless list images are off.
+    if held > 0 {
+        options.lead = Some(super::listing::Lead {
+            rows: held,
+            lens: lens::SUMMARY,
+            image: Some(Shape::of(Some(PostList::Sections), settings.featured_images).image),
+        });
+    }
     let listing = super::listing::render(state, viewer, rows, options).await;
-    let drawn = |range: std::ops::Range<usize>| -> String {
-        listing
-            .rows
-            .iter()
-            .skip(range.start)
-            .take(range.len())
-            .map(|r| r.html.as_str())
-            .collect()
-    };
     let mut html = String::new();
     if held > 0 {
+        let lead = |html: &mut String, range: std::ops::Range<usize>| {
+            for row in listing.rows.iter().skip(range.start).take(range.len()) {
+                html.push_str(&row.html);
+            }
+        };
         html.push_str(&format!(
             "<section class=\"lead-stories\" aria-labelledby=\"lead-stories\">\
              <h2 class=\"visually-hidden\" id=\"lead-stories\">{}</h2>\
-             <div class=\"lead-stories__lead\">{}</div>",
-            crate::i18n::html("Top stories", &[]),
-            drawn(0..1)
+             <div class=\"lead-stories__lead\">",
+            crate::i18n::html("Top stories", &[])
         ));
+        lead(&mut html, 0..1);
+        html.push_str("</div>");
         if held > 1 {
-            html.push_str(&format!(
-                "<div class=\"lead-stories__more\">{}</div>",
-                drawn(1..held)
-            ));
+            html.push_str("<div class=\"lead-stories__more\">");
+            lead(&mut html, 1..held);
+            html.push_str("</div>");
         }
         html.push_str("</section>");
     }

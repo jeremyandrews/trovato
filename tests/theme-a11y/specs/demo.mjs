@@ -35,7 +35,9 @@ function table(text, name) {
   const end = lines.findIndex((line, i) => i >= start && line.startsWith('['));
   return lines.slice(start, end < 0 ? undefined : end).join('\n');
 }
-const value = (text, key) => text.match(new RegExp(`^${key} = "?([^"\\n]+?)"?\\s*$`, 'm'))?.[1];
+const value = (text, key) => text.match(new RegExp(`^${key}\\s*=\\s*"?([^"\\n]+?)"?\\s*$`, 'm'))?.[1];
+// An array's entries, which TOML lets run over several lines.
+const list = (text, key) => text.match(new RegExp(`^${key}\\s*=\\s*\\[([^\\]]*)\\]`, 'm'))?.[1];
 // The theme first, then each base it inherits from.
 const chain = [];
 for (let name = theme; name; name = value(table(chain.at(-1), ''), 'base')) {
@@ -53,17 +55,19 @@ export const fontBudget =
   1000 * Number(inherited((text) => value(table(text, ''), 'font_budget_kb')) ?? 120);
 // The fonts the theme offers, and the first that is a web font.
 export const fonts =
-  inherited((text) => table(text, 'options').match(/^fonts = \[(.*)\]/m)?.[1])
+  inherited((text) => list(table(text, 'options'), 'fonts'))
     ?.match(/"([a-z0-9-]+)"/g)
     .map((f) => f.slice(1, -1)) ?? [];
 export const firstWebFont = fonts.find((f) => !f.startsWith('system-'));
 // Each structural option the theme offers, with its values.
 export const structural = Object.fromEntries(
   ['header_style', 'post_list', 'sidebar', 'featured_images'].flatMap((key) => {
-    const list = inherited((text) => table(text, 'options').match(new RegExp(`^${key} = \\[(.*)\\]`, 'm'))?.[1]);
-    return list ? [[key, list.match(/"([a-z_]+)"/g).map((v) => v.slice(1, -1))]] : [];
+    const values = inherited((text) => list(table(text, 'options'), key));
+    return values ? [[key, values.match(/"([a-z_]+)"/g).map((v) => v.slice(1, -1))]] : [];
   }),
 );
+// Whether the kernel draws the theme a lead story (`signature = "lead"`).
+export const drawsLead = inherited((text) => value(table(text, ''), 'signature')) === 'lead';
 // The theme's default faces (the kernel's are the system sans), and whether
 // they are web fonts.
 export const defaultFaces = Object.fromEntries(
@@ -73,7 +77,7 @@ export const defaultFaces = Object.fromEntries(
 const defaults = Object.assign(
   {},
   ...[...chain].reverse().map((text) =>
-    Object.fromEntries([...table(text, 'defaults').matchAll(/^([a-z_]+) = "([^"]*)"/gm)].map((m) => [m[1], m[2]]))),
+    Object.fromEntries([...table(text, 'defaults').matchAll(/^([a-z_]+)\s*=\s*"([^"]*)"/gm)].map((m) => [m[1], m[2]]))),
 );
 // Settings as the kernel resolves them: a key left out takes its default.
 const effective = (settings) =>

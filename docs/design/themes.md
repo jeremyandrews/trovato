@@ -3653,7 +3653,10 @@ with three stories after the lead three, so no section could fill a row.
   by `post_list::render`, in `<section class="lead-stories">` under a
   visually hidden "Top stories" `h2`: `.lead-stories__lead` holds the
   first, `.lead-stories__more` the next two, and the list's groups are made
-  from the rows after them, so none appears twice. Every title on the page
+  from the rows after them, so none appears twice. The three are drawn
+  through the `summary` lens whatever `post_list` the list uses, in the same
+  batch as the list (`listing::Options::lead`), so a `cards` or `dense`
+  list keeps the lead's shape and runs no extra query. Every title on the page
   is then an `h3` under an `h2` (a section label, or "More stories" for a
   `cards` or `dense` list). A theme without the signature draws exactly what
   it did: the rows, the groups and the heading levels are unchanged.
@@ -3689,7 +3692,8 @@ with three stories after the lead three, so no section could fill a row.
 - **Options:** `post_list` `sections` (default), `cards`, `dense`;
   `header_style` `masthead` (default), `compact`; `sidebar` `none`
   (default), `right`; `featured_images` `on` (default), `off`, which hides
-  list and lead photos in the sheet too, since the demo's stored `summary`
+  every list's and the lead's photos in the sheet too (the post page keeps
+  its own), since the demo's stored `summary`
   lens draws its image whatever the rule. Fonts: Newsreader, Public Sans,
   Atkinson Hyperlegible Next and the two system stacks.
 - **Font budget:** `font_budget_kb = 155`. The defaults load 123 KB
@@ -3707,7 +3711,7 @@ with three stories after the lead three, so no section could fill a row.
   | Edicola, Primavera dark | `text-muted`, `text-faint` | 0.653 | 0.658 | as above |
   | Notturno dark | `text-muted`, `text-faint` | 0.645 | 0.65 | as above |
   | every light set | `ok` | about 0.52 | 0.35 | under 0.08 from `error` in deuteranopia (Foglio's value) |
-  | every light set | `warn`, `error` | about 0.54, 0.555 | 0.517 to 0.527, `error`; `warn` 0.517 (Notturno 0.50, chroma 0.10) | under 4.5:1 on their message fill; Notturno's `warn` also measured 4.4:1 by axe on the register page's notice |
+  | every light set | `warn`, `error` | about 0.54, 0.555 | `error` 0.527 (Edicola 0.532); `warn` 0.517 (Notturno 0.50, chroma 0.10) | under 4.5:1 on their message fill; Notturno's `warn` also measured 4.4:1 by axe on the register page's notice |
   | every dark set | `ok` | about 0.61 | 0.749, 0.754 | under 0.08 from `error` in deuteranopia |
   | every dark set | `warn`, `error` | about 0.62, 0.64 | 0.646 to 0.651, 0.66 to 0.665 | under 4.5:1 on their message fill |
   | every set | `diff-del` | 0.03 from `diff-add` | 0.09 (light), 0.12 (dark) | as Foglio: under 0.08 apart in achromatopsia |
@@ -3724,10 +3728,16 @@ with three stories after the lead three, so no section could fill a row.
   no change of sheet.
 - **Tests:** `tests/lead_stories_test.rs` (the lead is the newest sticky
   story, else the newest; the two after it follow; none appears again in
-  the list; a lead with no photo has no image box; stock draws none of it;
-  the sidebar names each author's latest story once, and nothing with the
-  sidebar off), and Rivista's palettes, signature and default faces in
-  `registry.rs`'s `the_shipped_themes_load_whole`.
+  the list; two sticky stories lead newest first; a lead with no photo has
+  no image box; stock draws none of it; the lead is three summaries under
+  `sections`, `cards` and `dense`; the sidebar names each author's newest
+  story once even when an older one is sticky, and nothing with the
+  sidebar off), Rivista's palettes, signature and default faces in
+  `registry.rs`'s `the_shipped_themes_load_whole`, and the job's
+  `lead.spec.mjs`, for a theme with the lead signature: a lead with no
+  stories after it keeps the whole row at 1440, and with list images off
+  the lead's words take its width and no list shows a photo, a list drawn
+  outside the front page included.
 - **Screenshots:** `docs/images/bg27ia/rivista.png` (front page and post in
   each palette, light and dark, at 390, 800 and 1440; each header style and
   the author sidebar at 1440), `docs/images/bg27ia/rivista-regions.png` (a

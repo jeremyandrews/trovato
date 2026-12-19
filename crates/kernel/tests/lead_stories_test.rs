@@ -197,17 +197,18 @@ fn order<'a>(html: &str, titles: &[&'a str]) -> Vec<&'a str> {
     found.into_iter().map(|(_, t)| t).collect()
 }
 
-/// Stories `a` (oldest) to `e` (newest), the sticky one given; the lead,
+/// Stories `a` (oldest) to `e` (newest), the sticky ones given; the lead,
 /// the two after it and the rest of the list, for each theme.
 #[test]
 fn the_lead_is_the_newest_sticky_story_else_the_newest_and_none_repeats() {
     run_test(async {
         let app = app();
         take_turn(app).await;
-        let cases: [(&str, Option<usize>, [&str; 3], [&str; 2]); 3] = [
-            ("rivista", Some(0), ["a", "e", "d"], ["c", "b"]),
-            ("rivista", None, ["e", "d", "c"], ["b", "a"]),
-            ("stock", Some(0), ["", "", ""], ["", ""]),
+        let cases: [(&str, &[usize], [&str; 3], [&str; 2]); 4] = [
+            ("rivista", &[0], ["a", "e", "d"], ["c", "b"]),
+            ("rivista", &[0, 2], ["c", "a", "e"], ["d", "b"]),
+            ("rivista", &[], ["e", "d", "c"], ["b", "a"]),
+            ("stock", &[0], ["", "", ""], ["", ""]),
         ];
         for (theme, sticky, lead, rest) in cases {
             let (host, tenant) = site(app, theme, json!({})).await;
@@ -218,7 +219,7 @@ fn the_lead_is_the_newest_sticky_story_else_the_newest_and_none_repeats() {
                 .map(|t| format!("Story {t} {m}"))
                 .collect();
             for (i, title) in titles.iter().enumerate() {
-                story(app, tenant, by, title, 10 - i as i64, sticky == Some(i)).await;
+                story(app, tenant, by, title, 10 - i as i64, sticky.contains(&i)).await;
             }
             let named = |letters: &[&str]| -> Vec<String> {
                 letters
@@ -287,6 +288,34 @@ fn the_sidebar_names_each_authors_latest_story() {
             want.reverse();
             assert_eq!(order(aside, &titles), want, "sidebar {sidebar}");
             assert_eq!(page.contains("author-latest"), shown, "sidebar {sidebar}");
+        }
+    });
+}
+
+/// The lead and the two after it are summaries whatever the list's shape:
+/// the signature belongs to the theme, not to the list.
+#[test]
+fn the_lead_keeps_its_shape_under_every_list() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        for (post_list, list_lens) in [
+            ("sections", "class=\"lens lens--summary "),
+            ("cards", "class=\"lens lens--card "),
+            ("dense", "class=\"lens lens--compact "),
+        ] {
+            let (host, tenant) = site(app, "rivista", json!({ "post_list": post_list })).await;
+            let by = author(app, &format!("bg27ia-by-{}", suffix()), Some(tenant)).await;
+            let m = suffix();
+            for i in 0..5 {
+                story(app, tenant, by, &format!("Story {i} {m}"), 10 - i, false).await;
+            }
+            let page = front(app, &host).await;
+            let block = between(&page, "<section class=\"lead-stories\"", "</section>");
+            let list = between(&page, "<div class=\"post-list", "<footer");
+            let summaries = block.matches("class=\"lens lens--summary ").count();
+            assert_eq!(summaries, 3, "{post_list}: lead");
+            assert_eq!(list.matches(list_lens).count(), 2, "{post_list}: list");
         }
     });
 }

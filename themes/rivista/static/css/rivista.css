@@ -349,9 +349,10 @@ img {
 }
 
 /* Beside a sidebar the main column is too narrow for the lead and the two
-   after it side by side; they stay one under the other. */
+   after it side by side; they stay one under the other. A lead with no
+   stories after it keeps the whole row. */
 @media (min-width: 75rem) {
-    .page-layout:not(:has(> .page-layout__sidebar)) .lead-stories {
+    .page-layout:not(:has(> .page-layout__sidebar)) .lead-stories:has(> .lead-stories__more) {
         grid-template-columns: minmax(0, 3fr) minmax(0, 1fr);
     }
 
@@ -430,7 +431,9 @@ img {
     border-block-end: var(--rv-rule);
 }
 
-.theme-images--off .front-listing .field--look-image {
+/* A stored lens draws its image whatever the list rule: every list hides
+   it, the post page keeps it. */
+.theme-images--off :is(.lead-stories, .post-list) .field--look-image {
     display: none;
 }
 

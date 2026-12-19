@@ -1,1 +1,1 @@
-Rivista, a magazine base theme for group and multi topic sites: Newsreader headlines over Public Sans, a lead story with the two after it above sections of the four categories with the newest stories, a masthead or compact header, the Edicola, Notturno and Primavera palettes in light and dark, and an optional "latest from each author" sidebar. A theme declares the lead with `signature = "lead"` in `theme.toml`; on every other theme the front page is unchanged.
+Rivista, a magazine base theme for group and multi topic sites.

@@ -147,6 +147,21 @@ pub struct Options<'a> {
     /// without full content reads the summary alone, so the content after
     /// it is never formatted. `None` draws every entry.
     pub first_entries: Option<usize>,
+    /// The first rows drawn through a lens and image rule of their own (a
+    /// front page's lead stories), planned in the same batch as the rest.
+    /// `None` draws every row through `lens`.
+    pub lead: Option<Lead<'a>>,
+}
+
+/// The first rows of a listing drawn their own way ([`Options::lead`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Lead<'a> {
+    /// How many of the first rows.
+    pub rows: usize,
+    /// Their lens.
+    pub lens: &'a str,
+    /// Their list image rule, as [`Options::image`].
+    pub image: Option<bool>,
 }
 
 impl<'a> Options<'a> {
@@ -161,6 +176,7 @@ impl<'a> Options<'a> {
             templates: true,
             image: None,
             first_entries: None,
+            lead: None,
         }
     }
 }
@@ -332,9 +348,12 @@ pub async fn render(
     if rows.is_empty() {
         return Listing::default();
     }
-    // Each type's definitions and lens, once.
+    // Each type's definitions and lens, once; and the lead rows' lens, for a
+    // type a lead row has.
     let mut by_type: HashMap<String, (Vec<FieldDefinition>, ResolvedLens, Option<String>)> =
         HashMap::new();
+    let mut lead_by_type: HashMap<String, ResolvedLens> = HashMap::new();
+    let lead_rows = options.lead.map_or(0, |lead| lead.rows);
     for item_type in rows
         .iter()
         .map(|r| r.item_type.clone())
@@ -349,6 +368,20 @@ pub async fn render(
         );
         if let Some(first) = options.first_entries {
             resolved.config.fields.truncate(first);
+        }
+        if let Some(lead) = options.lead
+            && rows[..lead_rows.min(rows.len())]
+                .iter()
+                .any(|r| r.item_type == item_type)
+        {
+            lead_by_type.insert(
+                item_type.clone(),
+                with_image_rule(
+                    store::resolve(&item_type, lead.lens, &definitions),
+                    lead.image,
+                    &definitions,
+                ),
+            );
         }
         let label = state
             .content_types()
@@ -372,9 +405,13 @@ pub async fn render(
     let mut trail = false;
     let mut link_sources: Vec<String> = Vec::new();
     let mut wanted = Vec::new();
-    for row in &rows {
+    for (index, row) in rows.iter().enumerate() {
         let Some((definitions, resolved, _)) = by_type.get(&row.item_type) else {
             continue;
+        };
+        let resolved = match lead_by_type.get(&row.item_type) {
+            Some(lead) if index < lead_rows => lead,
+            _ => resolved,
         };
         support
             .files
@@ -457,9 +494,13 @@ pub async fn render(
     let theme = state.theme();
     let tera = theme.tera();
     let mut listing = Listing::default();
-    for row in rows {
+    for (index, row) in rows.into_iter().enumerate() {
         let Some((definitions, resolved, type_label)) = by_type.get(&row.item_type) else {
             continue;
+        };
+        let resolved = match lead_by_type.get(&row.item_type) {
+            Some(lead) if index < lead_rows => lead,
+            _ => resolved,
         };
         let mut meta = row.meta;
         if meta.type_label.is_none() {
