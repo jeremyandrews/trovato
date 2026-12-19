@@ -1303,8 +1303,8 @@ store), BG11u (stages for non content kinds).
 
 1. **The item reference index (BG15b).** Done.
    Scope: `item_reference` as specified, written by `apply_row_effects` from
-   `RecordReference` fields (the `File` and `Media` mappings join in BG15c
-   and BG15k; `Link` values with `target_item` moved to BG15s, which adds the
+   `RecordReference` fields (the `File` mapping joined in BG15ca, the
+   `Media` mapping joins in BG15k; `Link` values with `target_item` moved to BG15s, which adds the
    key); `source_live_published` kept on status and stage changes; stage
    revisions' rows with their stage; `trovato references rebuild`, which is
    the backfill of existing `RecordReference` values (`UPGRADING.md` says to
@@ -1322,30 +1322,49 @@ store), BG11u (stages for non content kinds).
 
 ### Media
 
-2. **Media kind, types and the published image rule (BG15c).**
-   Scope: kind 5 (`item_type.kind = 'media'`); `file_managed.media_id` and its
-   index; `settings.media` naming a source and its source field, with the
-   kernel's five sources as plain definitions (metadata extraction for
-   `image`'s width and height and every file's MIME and size); the two
-   additions to BG11c's rule grammar (`when` lists, `status` in a condition);
-   the five default types shipped as `trovato_media` config with the image
-   rule; `File` values mapped into `item_reference` through `media_id`;
+2. **Media kind, types and the published image rule (BG15c), in two pull
+   requests.** Split as planned below; BG15d and BG15e need only 2a.
+
+   **2a. Media kind, media types and file ownership (BG15ca).**
+   Scope: the kind `media` (code 5) as one row of `item_kind`;
+   `file_managed.media_id` and its concurrent index, with a file's deletion
+   taking the media item whose source it is; `settings.media` naming a
+   source and its source field, checked on every save of a media type, with
+   the kernel's five sources as plain definitions (`content::media::SOURCES`)
+   and metadata written on save (`image`'s width and height, read with the
+   `image` crate, and every file's MIME type and size); the five default
+   types shipped as `trovato_media` configuration (its migration
+   `005_media_types.sql`, which skips a name a site already uses and warns),
+   their metadata fields system fields (`settings.system`) left off every
+   form; `File` values mapped into `item_reference` through `media_id`, a
+   media item's own source field naming itself and so writing no row;
    `content::media::adopt_files` creating the unpublished media item of a
-   `File` value, called by `ItemService`, `trovato import` and config import;
-   media Live only until BG15z; `trovato generate --media N`.
+   `File` value, called by `ItemService`, `trovato import` and config
+   import; media Live only until BG15z (`ItemService` refuses a media item's
+   save in a stage).
    Migration: additive.
-   Tests first: `crates/kernel/tests/media_items_test.rs`: an image media item
-   from an upload gets `width`, `height`, `mime`, `filesize`; a published
-   image without `alt` and not decorative is refused with the `required_when`
-   code through the form, the JSON API, MCP and plugin `save-item`; the same
-   unpublished saves, and publishing it is refused; a decorative image saves;
-   a plugin `save-item`, a `trovato import` and a config import each with a
-   new image in a `File` field save and create one unpublished media item
-   owning the file; media items are absent from
-   every listing of BG11f's listing test. Fails on `main`: no kind 5.
-   **Split if needed**: the kind, `media_id` and the five types first; the
-   rule grammar additions and the image rule second.
-   Waits on: BG15b, BG11c, BG11f. Unblocks: BG15d, BG15e.
+   Tests first: `crates/kernel/tests/media_items_test.rs`: the five types
+   with their `settings.media`, and a type naming an unknown source refused;
+   an image media item from an upload gets `width`, `height`, `mime`,
+   `filesize`, and a document `mime` and `filesize`; a plugin `save-item`, a
+   `trovato import` and a config import each with a new image in a `File`
+   field save and create one unpublished media item owning the file, once;
+   the item's one `item_reference` row targets the media item; a media item
+   is refused in a stage; and media items are absent from every listing of
+   BG11f's listing test (`item_kinds_listing_test`, extended with a media
+   type). Fails on `main`: no `content::media`, no kind `media`.
+   Waits on: BG15b, BG11f. Unblocks: BG15cb, BG15d, BG15e.
+
+   **2b. The rule grammar and the published image rule (BG15cb).**
+   Scope: the two additions to BG11c's rule grammar (`when` lists, `status`
+   in a condition); the `image` type's rule (a published image has `alt` or
+   is decorative); `trovato generate --media N`.
+   Migration: none.
+   Tests first: a published image without `alt` and not decorative is
+   refused with the `required_when` code through the form, the JSON API, MCP
+   and plugin `save-item`; the same unpublished saves, and publishing it is
+   refused; a decorative image saves.
+   Waits on: BG15ca, BG11c. Unblocks: nothing else in this plan.
 
 3. **Media sources for plugins (BG15d).**
    Scope: the source registry; `MediaSourceDefinition`, `tap_media_source`
@@ -1358,7 +1377,7 @@ store), BG11u (stages for non content kinds).
    saves, and its metadata fields arrive after the queue runs; a source naming
    a MIME type the kernel refuses to store is refused at boot with the plugin
    named. Fails on `main`: no tap.
-   Waits on: BG15c. Unblocks: plugin sources (oEmbed providers, document
+   Waits on: BG15ca. Unblocks: plugin sources (oEmbed providers, document
    previews).
 
 4. **Media access and permissions (BG15e).**
@@ -1372,7 +1391,7 @@ store), BG11u (stages for non content kinds).
    published post is visible to its readers; a holder of `view any content`
    sees no unused media; `edit own media` edits own and not others'. Fails on
    `main`: no kind 5.
-   Waits on: BG15c, BG11g. Unblocks: BG15f.
+   Waits on: BG15ca, BG11g. Unblocks: BG15f.
 
 5. **Files move into media: the migration (BG15f).**
    Scope: the `_incompatible_` batched move of [Upgrades](#upgrades) up to,
@@ -1769,7 +1788,8 @@ store), BG11u (stages for non content kinds).
 | Part | Scope | Estimate | Migration | Waits on | Unblocks |
 |---|---|---|---|---|---|
 | 1 BG15b | item reference index | 1.5 h | additive | BG11e | 2, 18 |
-| 2 BG15c | media kind, types, published image rule | 1.75 h | additive | 1, BG11c, BG11f | 3, 4 |
+| 2a BG15ca | media kind, types, file ownership | 1.75 h | additive | 1, BG11f | 2b, 3, 4 |
+| 2b BG15cb | rule grammar, published image rule, `--media N` | 1 h | none | 2a, BG11c | none |
 | 3 BG15d | media sources for plugins | 1.5 h | none | 2 | plugin sources |
 | 4 BG15e | media access and permissions | 1.5 h | none | 2, BG11g | 5 |
 | 5 BG15f | files move: migration | 1.75 h | `_incompatible_` | 4 | 6 |
