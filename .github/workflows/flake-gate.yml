@@ -170,6 +170,7 @@ jobs:
       - name: Install the pinned Pagefind CLI for the index gates
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         run: |
+          set -o pipefail
           curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
             | tar xz -C "$RUNNER_TEMP" pagefind
           echo "PAGEFIND_BIN=$RUNNER_TEMP/pagefind" >> "$GITHUB_ENV"
@@ -201,6 +202,7 @@ jobs:
       - name: Unpack the tests
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         run: |
+          set -o pipefail
           zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
           rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
           mkdir -p target/tmp
