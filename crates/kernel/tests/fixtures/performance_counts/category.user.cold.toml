@@ -36,9 +36,9 @@ sql = "select permission from role_permissions where role_id = $?"
 count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
-["category.user.cold".statements."select:select:6f638508"]
+["category.user.cold".statements."select:select:ac99c3d0"]
 count = 1
-sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days, i.comment_mode from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, array_position($?, stage_id), case when language = $? then ? when language = ? then ? else ? end, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
+sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days, i.comment_mode, i.kind from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, array_position($?, stage_id), case when language = $? then ? when language = ? then ? else ? end, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
 
 ["category.user.cold".statements."select:select:f5d3e88b"]
 count = 1

@@ -563,7 +563,7 @@ impl UrlAlias {
                    i.id, i.current_revision_id, i.type, {title} AS title,
                    i.author_id, i.status, i.created, i.changed, i.promote, i.sticky,
                    '{{}}'::jsonb AS fields, i.stage_id, i.language, i.item_group_id,
-                   i.retention_days, i.comment_mode
+                   i.retention_days, i.comment_mode, i.kind
             FROM (
                 SELECT DISTINCT ON (alias) alias, source
                 FROM url_alias

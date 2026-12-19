@@ -12,13 +12,13 @@ renders = 1
 count = 1
 sql = "select f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, coalesce(array_agg(fr.item_id) filter (where fr.item_id is not null), ?) as item_ids from file_managed f left join file_reference fr on fr.file_id = f.id where f.uri = any($?) or f.id = any($?) group by f.id"
 
-["media_refs_10.anonymous.warm".statements."select:item:5514820e"]
+["media_refs_10.anonymous.warm".statements."select:item:0ce21b7f"]
 count = 2
-sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where (fields @> $?::jsonb or fields @> $?::jsonb) and kind = ? and type = $? order by changed desc"
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind from item where (fields @> $?::jsonb or fields @> $?::jsonb) and kind = ? and type = $? order by changed desc"
 
-["media_refs_10.anonymous.warm".statements."select:item:8d37a2e0"]
+["media_refs_10.anonymous.warm".statements."select:item:6a6decc0"]
 count = 1
-sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where id = any($?)"
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind from item where id = any($?)"
 
 ["media_refs_10.anonymous.warm".statements."select:item_translation:fc36d24f"]
 count = 1

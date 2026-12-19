@@ -8,13 +8,13 @@ host_calls = 0
 gathers = 0
 renders = 1
 
-["item.anonymous.cold".statements."select:item:5514820e"]
+["item.anonymous.cold".statements."select:item:0ce21b7f"]
 count = 1
-sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode from item where (fields @> $?::jsonb or fields @> $?::jsonb) and kind = ? and type = $? order by changed desc"
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind from item where (fields @> $?::jsonb or fields @> $?::jsonb) and kind = ? and type = $? order by changed desc"
 
-["item.anonymous.cold".statements."select:item:749f977f"]
+["item.anonymous.cold".statements."select:item:dfae91ca"]
 count = 1
-sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = $?"
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind, tenant_id from item where id = $?"
 
 ["item.anonymous.cold".statements."select:item_translation:fc36d24f"]
 count = 1
