@@ -117,8 +117,9 @@ Every second and third level heading of a page gets an `id` from its words
 (`## Getting started` becomes `#getting-started`), so you can also link to a
 section from anywhere. A heading that already has an `id` keeps it.
 
-A theme may place these tiles for you the first time a site uses it; moving
-or removing one is remembered, and switching themes never puts it back.
+A theme may place these tiles for you the first time it is chosen as the
+site's theme; moving or removing one is remembered, and switching themes
+never puts it back.
 
 ## Template Customization
 

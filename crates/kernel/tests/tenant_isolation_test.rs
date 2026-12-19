@@ -3137,14 +3137,15 @@ fn menu_links_and_tiles_render_per_site() {
             .await
             .expect("create tile");
         }
-        // A `docs` menu on each site, both linking A's page and each its own,
+        // A `docs` menu on each site, B's linking A's page as well as its own,
         // and a docs tree naming it on each (BG46b).
-        for (tenant, title, own) in [
-            (tenant_a, format!("ALPHADOCS{m}"), item_a),
-            (tenant_b, format!("BRAVODOCS{m}"), item_b),
+        for (tenant, title, pages) in [
+            (tenant_a, format!("ALPHADOCS{m}"), vec![item_a]),
+            (tenant_b, format!("BRAVODOCS{m}"), vec![item_a, item_b]),
         ] {
             tenant_scope::scope(scope_of(tenant), async {
-                for path in [format!("/item/{item_a}"), format!("/item/{own}")] {
+                for page in pages {
+                    let path = format!("/item/{page}");
                     MenuLink::create(
                         &app.db,
                         CreateMenuLink {

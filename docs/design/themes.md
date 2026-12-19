@@ -4250,8 +4250,8 @@ a menu of that name.
   out when the page has neither neighbour; contents need three headings.
   A docs tile has no `h3` title of its own: each is a `nav` labelled from
   the locale strings ("Documentation", "On this page", "Previous and next
-  page"), so the label follows the page's language and landmarks stay
-  unique. Templates: `elements/tile--docs_tree.html`,
+  page"), so the label follows the page's language, and with one tile of
+  each display on a page every landmark's label is unique. Templates: `elements/tile--docs_tree.html`,
   `tile--docs_pager.html`, `tile--page_contents.html`, overridable per tile
   as `tile--<display>--<machine name>.html`; the tree's entries come from the
   `docs_items` macro in `macros/menu.html`.
@@ -4266,23 +4266,30 @@ a menu of that name.
   the page around it) through one function that gives every `h2` and `h3`
   without an `id` one from its text (`deunicode`, lowercase, words joined
   by single hyphens, everything else dropped, `section-<n>` when nothing is
-  left, `-2`, `-3` on a repeat), keeps an existing `id`, never hands out an
-  id already on the page (the item's own and `main-content`, `comments` and
-  the other ids of the page around it), and returns the list the
-  contents tile draws. It reads whole tags with quoted attribute values
-  honoured, skips scripts, styles and comments, and inserts the attribute
+  left, `-2`, `-3` on a repeat), keeps an existing `id` (decoded as the
+  browser reads it), never hands out an id the item already has, and
+  returns the list the contents tile draws. Once the whole page is drawn,
+  `headings::settle` renames any id it gave that another element of the
+  page also has (a login tile's `password` field, say), in the heading and
+  in every link to it, so no list of the page's ids has to be kept in step
+  with the templates. It reads whole tags with quoted attribute values
+  honoured, skips comments and raw text elements (`script`, `style`,
+  `noscript` and the like), and inserts the attribute
   straight after the tag name, so a heading written inside an attribute is
   never touched and no id can break out of its attribute; the text comes
   from `page_meta::text_of`, so markup never reaches an id.
 - **Default placements** (`theme::default_tiles`): `theme.toml` takes
   `[[tiles]]` (`machine_name`, `label`, `region`, `tile_type`, `config`,
   `weight`), checked against the theme's regions when it loads. Writing
-  `theme_default` for a site creates each one the site has never been given
+  `theme_default` for a site (the customise screen, `trovato theme set`)
+  creates each one the site has never been given
   (and has no tile of that name) and records the name in the site's
   `theme_tiles_placed`, in one transaction under a per site lock; a recorded
   name is never placed again, so a tile the owner moved, edited or removed
   stays that way across theme switches. A theme's own tiles only; a child
-  does not inherit its base's.
+  does not inherit its base's. A site that only inherits the network's
+  default theme writes no `theme_default`, so it is given none until its
+  theme is chosen.
 - **Stock styles** in `base.css`, from the palette's properties only, so
   every theme gets them: plain lists, the current page marked by weight and
   a rule (never colour alone), third level contents indented, the pager as

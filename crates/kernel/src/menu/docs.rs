@@ -93,9 +93,10 @@ fn walk(
         .collect()
 }
 
-/// A path on this site: rooted, and not `//host/...`.
+/// A path on this site: rooted, and not `//host/...` (nor `/\host`, which
+/// a browser reads the same way).
 fn is_local(path: &str) -> bool {
-    path.starts_with('/') && !path.starts_with("//")
+    path.starts_with('/') && !path.starts_with("//") && !path.starts_with("/\\")
 }
 
 #[cfg(test)]
@@ -122,6 +123,7 @@ mod tests {
             ),
             link("https://example.com/elsewhere", vec![]),
             link("//example.com/also", vec![]),
+            link("/\\example.com/too", vec![]),
             link("/tutorial", vec![link("/one", vec![])]),
         ]
     }

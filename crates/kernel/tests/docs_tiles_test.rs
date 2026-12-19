@@ -540,33 +540,50 @@ fn headings_get_readable_unique_ids_and_keep_their_own() {
 fn the_italian_page_gets_italian_titles_and_labels() {
     run_test(async {
         let app = app();
+        // `locale_string` is network wide: a second copy of this test (the
+        // flake gate runs two) takes its turn, and only rows this test
+        // inserted are removed; a translation already there is kept and read.
+        common::hold_across_processes(&app.db, "docs_tiles_test:locale_string").await;
         let locale = app.state.locale().expect("a locale service").clone();
-        let strings = [
+        let mut label = std::collections::HashMap::new();
+        for (en, it) in [
             ("Documentation", "Documentazione"),
             ("On this page", "In questa pagina"),
             ("Previous and next page", "Pagina precedente e successiva"),
             ("Previous", "Precedente"),
             ("Next", "Successiva"),
-        ];
-        let po: String = strings
-            .iter()
-            .map(|(en, it)| format!("msgid \"{en}\"\nmsgstr \"{it}\"\n\n"))
-            .collect();
-        let (db, cleared) = (app.db.clone(), locale.clone());
-        defer_cleanup(move || async move {
-            for (en, _) in strings {
-                sqlx::query("DELETE FROM locale_string WHERE language = 'it' AND source = $1")
-                    .bind(en)
-                    .execute(&db)
-                    .await
-                    .ok();
-            }
-            cleared.clear_cache();
-        });
-        locale
-            .import_translations("it", &trovato_kernel::i18n::po::parse(&po).unwrap())
+        ] {
+            let inserted: Option<Uuid> = sqlx::query_scalar(
+                "INSERT INTO locale_string (source, translation, language) VALUES ($1, $2, 'it') \
+                 ON CONFLICT (source, language, context) DO NOTHING RETURNING id",
+            )
+            .bind(en)
+            .bind(it)
+            .fetch_optional(&app.db)
             .await
             .unwrap();
+            if let Some(id) = inserted {
+                let (db, locale) = (app.db.clone(), locale.clone());
+                defer_cleanup(move || async move {
+                    sqlx::query("DELETE FROM locale_string WHERE id = $1")
+                        .bind(id)
+                        .execute(&db)
+                        .await
+                        .ok();
+                    locale.clear_cache();
+                });
+            }
+            let stored: String = sqlx::query_scalar(
+                "SELECT translation FROM locale_string WHERE language = 'it' AND source = $1 \
+                 AND context = ''",
+            )
+            .bind(en)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            label.insert(en, stored);
+        }
+        locale.load_language("it").await.unwrap();
 
         let menu = format!("docs_{}", &Uuid::now_v7().simple().to_string()[20..]);
         let docs = docs_menu(app, &menu).await;
@@ -587,14 +604,14 @@ fn the_italian_page_gets_italian_titles_and_labels() {
         tile(app, "content_bottom", &menu, "docs_pager").await;
 
         let html = get(app, &format!("/it/item/{}", docs.setup.id)).await;
-        for label in [
-            "aria-label=\"Documentazione\"",
-            "aria-label=\"In questa pagina\"",
-            "aria-label=\"Pagina precedente e successiva\"",
-            "Precedente",
-            "Successiva",
+        for want in [
+            format!("aria-label=\"{}\"", label["Documentation"]),
+            format!("aria-label=\"{}\"", label["On this page"]),
+            format!("aria-label=\"{}\"", label["Previous and next page"]),
+            label["Previous"].clone(),
+            label["Next"].clone(),
         ] {
-            assert!(html.contains(label), "{label} in {html}");
+            assert!(html.contains(&want), "{want} in {html}");
         }
         let tree = region(&html, "sidebar");
         assert!(
