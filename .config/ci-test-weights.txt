@@ -329,6 +329,7 @@ trovato-kernel::plugin_api_test 6.8
 trovato-kernel::plugin_background_mail_test 1.1
 trovato-kernel::plugin_db_batch_test 5.9
 trovato-kernel::plugin_item_listing_access_test 8.2
+trovato-kernel::plugin_lifecycle_taps_test 44.0
 trovato-kernel::plugin_queue_shared_test 0.7
 trovato-kernel::plugin_raw_scope_test 16.8
 trovato-kernel::plugin_route_share_test 14.1

@@ -31,6 +31,7 @@
 set -euo pipefail
 
 PLUGINS=(
+  test_lifecycle_taps
   trovato_blog
   trovato_page_builder
   trovato_search

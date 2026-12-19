@@ -238,15 +238,15 @@ pub async fn generate(
     // Tags.
     let started = Instant::now();
     progress("tags");
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    let tag_ids: Vec<uuid::Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO category_tag (id, category_id, label, weight, created, changed, slug) \
          SELECT {id}, 'tags', 'Topic ' || n, 0, $1, $1, 'topic-' || n \
-         FROM generate_series(1, $2::bigint) n",
+         FROM generate_series(1, $2::bigint) n RETURNING id",
         id = id_sql(seed, "tag", "n")
     )))
     .bind(now)
     .bind(i64::try_from(options.tags)?)
-    .execute(pool)
+    .fetch_all(pool)
     .await
     .context("writing tags")?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -258,6 +258,10 @@ pub async fn generate(
     .execute(pool)
     .await
     .context("writing tag hierarchy")?;
+    // Each tag is written with its (root) place: its tap, once.
+    for id in tag_ids {
+        crate::gather::term_taps::inserted_id(pool, id).await;
+    }
     report.phases.push(PhaseReport {
         name: "tags",
         rows: options.tags,

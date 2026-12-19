@@ -1462,18 +1462,16 @@ pub(crate) async fn term_edit_submit(
         weight: values.weight.parse().ok(),
     };
 
-    if let Err(e) = state.categories().update_tag(tag_id, input).await {
+    // The tag and, when the category has a hierarchy, its parents: one change,
+    // so one `tap_categories_term_update`.
+    let parents = (category.hierarchy > 0).then_some(parent_ids.as_slice());
+    if let Err(e) = state
+        .categories()
+        .update_tag_with_parents(tag_id, input, parents)
+        .await
+    {
         tracing::error!(error = %e, "failed to update tag");
         return render_server_error("Failed to update tag.");
-    }
-
-    // Update parent if hierarchy is enabled
-    if category.hierarchy > 0 {
-        match state.categories().set_parents(tag_id, &parent_ids).await {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!(%tag_id, "tag parents not set: not this site's tag"),
-            Err(e) => tracing::error!(error = %e, "failed to update tag parents"),
-        }
     }
 
     admin_form::submitted(state, &user, &form_state, &posted).await;

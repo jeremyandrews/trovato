@@ -314,6 +314,7 @@ impl Stage {
         tx.commit().await.context("failed to commit transaction")?;
         // A stage is a tag in the `stages` category.
         bump(CacheKind::Categories);
+        crate::gather::term_taps::inserted_id(pool, id).await;
 
         Self::find_by_id(pool, id)
             .await?
@@ -396,6 +397,9 @@ impl Stage {
         .await
         .context("failed to update stage label")?;
         bump(CacheKind::Categories);
+        if result.rows_affected() > 0 {
+            crate::gather::term_taps::updated_id(pool, id).await;
+        }
 
         Ok(result.rows_affected() > 0)
     }
@@ -544,6 +548,7 @@ impl Stage {
 
         tx.commit().await.context("failed to commit transaction")?;
         bump(CacheKind::Categories);
+        crate::gather::term_taps::updated_id(pool, id).await;
 
         Self::find_by_id(pool, id).await
     }
@@ -626,6 +631,9 @@ impl Stage {
                 .await
                 .context("failed to delete stage")?;
         bump(CacheKind::Categories);
+        if result.rows_affected() > 0 {
+            crate::gather::term_taps::deleted(id).await;
+        }
 
         Ok(result.rows_affected() > 0)
     }
