@@ -501,7 +501,7 @@ every site's `system` grants takes it shared before it touches one:
 `grant_system_create` since BG96 (#654, migration
 `20261231003401_incompatible_role_machine_names.sql`), and
 `item_type_revoke_system_create` since BG106e (migration
-`20261231003403_revoke_system_create_waits_for_site_deletes.sql`). The
+`20261231003501_revoke_system_create_waits_for_site_deletes.sql`). The
 reproduction above ran before either. `principals_test`'s
 `deleting_sites_waits_for_a_type_being_made_before_it_locks_a_role` and
 `deleting_sites_waits_for_a_type_being_deleted_before_it_locks_a_grant`
