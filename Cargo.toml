@@ -187,6 +187,12 @@ repository = "https://github.com/jeremyandrews/trovato"
 homepage = "https://github.com/jeremyandrews/trovato"
 
 [workspace.dependencies]
+# Deflate through flate2 on its default backend, miniz_oxide, never zlib-rs:
+# Cargo unifies flate2's features across the build, zlib-rs wins whenever any
+# crate enables it, and the search index must gzip as the pinned pagefind
+# 1.3.0 CLI does, byte for byte (`trovato-search-index`'s `codec::pack`).
+# Every crate that takes zip takes it from here.
+zip = { version = "9.3", default-features = false, features = ["deflate-flate2"] }
 trovato-money = { path = "crates/money" }
 proptest = { version = "1", default-features = false, features = ["std"] }
 axum = { version = "0.8", features = ["multipart"] }
@@ -366,8 +372,8 @@ opt-level = 3
 # gzip and SHA-1 run for every page the index and gate tests build. Unoptimized
 # they took the crate's random update proof to 72 s on CI; optimized, 11 s
 # locally with every batch compared to a full build. flate2 runs on miniz_oxide
-# (zlib-rs would change the gzip bytes; see crates/kernel/Cargo.toml). Both gzip
-# backends are listed so whichever one flate2 uses stays optimized.
+# (zlib-rs would change the gzip bytes; see `zip` in [workspace.dependencies]).
+# Both gzip backends are listed so whichever one flate2 uses stays optimized.
 [profile.dev.package.trovato-search-index]
 opt-level = 3
 [profile.dev.package.lol_html]
