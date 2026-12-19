@@ -165,7 +165,7 @@ impl FramePolicy {
 /// Headers set:
 /// - `Content-Security-Policy` (or `Content-Security-Policy-Report-Only`)
 /// - `X-Frame-Options: DENY`, or `SAMEORIGIN` with `frame-ancestors 'self'` in
-///   the policy for a response carrying [`FramePolicy`]
+///   the policy for a response carrying `FramePolicy`
 /// - `X-Content-Type-Options: nosniff`
 /// - `Referrer-Policy: strict-origin-when-cross-origin`, unless the route set
 ///   `no-referrer`

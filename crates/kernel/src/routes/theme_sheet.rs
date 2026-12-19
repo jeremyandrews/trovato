@@ -15,7 +15,7 @@
 //! site's front page drawn with its owner's unsaved theme settings, and those
 //! settings compiled, for the owner alone and never stored by any cache. The
 //! preview page is the one response its own origin may frame
-//! ([`FramePolicy`]).
+//! (`FramePolicy`).
 
 use axum::{
     Extension, Router,
