@@ -520,9 +520,11 @@ async fn render_promoted_listing(
     let mut drawn =
         crate::display::post_list::render(state, viewer, rows, language, &[LIVE_STAGE_ID], &also)
             .await;
-    let photo = lead
-        .and_then(|id| drawn.files.remove(&id))
-        .filter(|file| file["mime"].as_str().is_some_and(|m| m.starts_with("image/")));
+    let photo = lead.and_then(|id| drawn.files.remove(&id)).filter(|file| {
+        file["mime"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("image/"))
+    });
     drawn.html = if has_rows {
         format!("<div class=\"front-listing\">{}</div>", drawn.html)
     } else {

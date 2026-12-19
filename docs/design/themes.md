@@ -3694,7 +3694,7 @@ left out when its source is empty, never drawn as an empty box.
 
   Any text may instead be an object of language codes (`{"en": "…", "it":
   "…"}`), read in the page's language, then the site's default language,
-  then the first given. A field that is missing, empty or does not parse is
+  then the first by language code. A field that is missing, empty or does not parse is
   left out with its block. The book `url` must be a local path (`/`, never
   `//`) or an `https://` or `http://` address; anything else is dropped, so
   `javascript:` never reaches an `href`. The phone's `tel:` and `sms:`

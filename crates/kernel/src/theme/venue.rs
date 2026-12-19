@@ -67,7 +67,7 @@ impl Venue {
     /// The view of `value` (the `venue` variable) for a page in `language`,
     /// or `None` when nothing in it is usable. A text may be a string or an
     /// object of language codes, read in `language`, then `default_language`,
-    /// then the first given.
+    /// then the first by language code.
     pub fn read(value: &Value, language: &str, default_language: &str) -> Option<Self> {
         let text = |v: Option<&Value>| localized(v?, language, default_language);
         let venue = Self {
@@ -171,7 +171,7 @@ mod tests {
         for (language, default, expected) in [
             ("it", "en", "Prenota"),
             ("el", "en", "Book"),
-            ("el", "fr", "Prenota"),
+            ("el", "fr", "Buchen"),
         ] {
             assert_eq!(
                 localized(&value, language, default).as_deref(),
@@ -186,7 +186,10 @@ mod tests {
     fn only_a_local_path_or_a_web_address_books() {
         for (url, expected) in [
             ("/book", Some(("/book", true))),
-            ("https://example.com/book?x=1", Some(("https://example.com/book?x=1", false))),
+            (
+                "https://example.com/book?x=1",
+                Some(("https://example.com/book?x=1", false)),
+            ),
             ("//elsewhere.example/book", None),
             ("/\\elsewhere.example", None),
             ("javascript:alert(1)", None),
@@ -214,7 +217,11 @@ mod tests {
     fn nothing_usable_is_no_venue() {
         assert_eq!(Venue::read(&json!({}), "en", "en"), None);
         assert_eq!(
-            Venue::read(&json!({ "hours": [{ "days": "Monday" }], "book": { "url": "x" } }), "en", "en"),
+            Venue::read(
+                &json!({ "hours": [{ "days": "Monday" }], "book": { "url": "x" } }),
+                "en",
+                "en"
+            ),
             None
         );
     }

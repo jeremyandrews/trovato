@@ -35,7 +35,9 @@ fn discover() -> (Vec<ThemeInfo>, Vec<(ThemeInfo, String)>) {
 fn theme(name: &str) -> ThemeInfo {
     let (themes, refused) = discover();
     assert!(
-        refused.iter().all(|(t, _)| !t.machine_name.starts_with("locanda")),
+        refused
+            .iter()
+            .all(|(t, _)| !t.machine_name.starts_with("locanda")),
         "{refused:?}"
     );
     themes
@@ -142,7 +144,8 @@ fn locanda_loads_with_its_palettes_fonts_and_regions() {
 
 #[test]
 fn white_headline_keeps_seven_to_one_on_the_hero_ground() {
-    let css = std::fs::read_to_string(root().join("themes/locanda/static/css/locanda.css")).unwrap();
+    let css =
+        std::fs::read_to_string(root().join("themes/locanda/static/css/locanda.css")).unwrap();
     let declared = css
         .split("--locanda-hero-ground:")
         .nth(1)
@@ -166,11 +169,21 @@ async fn the_front_page_leaves_out_each_empty_block() {
         ("price list and gallery", "region--content_top"),
         ("book", "locanda-book"),
     ];
-    let full = render(&engine, "/front", Some(&venue()), Some(hero()), price_and_gallery()).await;
+    let full = render(
+        &engine,
+        "/front",
+        Some(&venue()),
+        Some(hero()),
+        price_and_gallery(),
+    )
+    .await;
     for (name, class) in blocks {
         assert!(full.contains(class), "{name} shows when it has a source");
     }
-    assert!(!full.contains("locanda-hero--band"), "a photo, not the band");
+    assert!(
+        !full.contains("locanda-hero--band"),
+        "a photo, not the band"
+    );
 
     for (emptied, class) in blocks {
         let mut venue = venue();
@@ -187,16 +200,31 @@ async fn the_front_page_leaves_out_each_empty_block() {
         let page = render(&engine, "/front", Some(&venue), hero, regions).await;
         assert!(!page.contains(class), "no {emptied}, no {class}");
         for (other, other_class) in blocks.iter().filter(|(n, _)| *n != emptied) {
-            assert!(page.contains(other_class), "{other} stays without {emptied}");
+            assert!(
+                page.contains(other_class),
+                "{other} stays without {emptied}"
+            );
         }
         if emptied == "hero photo" {
-            assert!(page.contains("locanda-hero--band"), "the palette band instead");
-            assert!(!page.contains("<img class=\"locanda-hero"), "never a broken image");
+            assert!(
+                page.contains("locanda-hero--band"),
+                "the palette band instead"
+            );
+            assert!(
+                !page.contains("<img class=\"locanda-hero"),
+                "never a broken image"
+            );
         }
     }
 
     let bare = render(&engine, "/front", None, None, json!({})).await;
-    for class in ["locanda-facts", "locanda-hours", "locanda-address", "locanda-book", "locanda-bar"] {
+    for class in [
+        "locanda-facts",
+        "locanda-hours",
+        "locanda-address",
+        "locanda-book",
+        "locanda-bar",
+    ] {
         assert!(!bare.contains(class), "no venue variable, no {class}");
     }
 }
@@ -208,14 +236,19 @@ fn decode(href: &str) -> String {
 
 /// The `href` values of the two map links in `page`.
 fn map_links(page: &str) -> Vec<String> {
-    ["https://maps.apple.com/?daddr=", "https://www.openstreetmap.org/search?query="]
-        .iter()
-        .map(|start| {
-            let at = page.find(start).unwrap_or_else(|| panic!("a link to {start}"));
-            let end = page[at..].find('"').expect("a closed attribute");
-            page[at..at + end].replace("&amp;", "&")
-        })
-        .collect()
+    [
+        "https://maps.apple.com/?daddr=",
+        "https://www.openstreetmap.org/search?query=",
+    ]
+    .iter()
+    .map(|start| {
+        let at = page
+            .find(start)
+            .unwrap_or_else(|| panic!("a link to {start}"));
+        let end = page[at..].find('"').expect("a closed attribute");
+        page[at..at + end].replace("&amp;", "&")
+    })
+    .collect()
 }
 
 #[tokio::test]
@@ -224,7 +257,10 @@ async fn the_map_links_carry_the_address_percent_encoded() {
     let page = render(&engine, "/about", Some(&venue()), None, json!({})).await;
     let expected = "Podere Le Fontanelle, Strada di Vagliagli 12, 53019 Castelnuovo Berardenga SI";
     for href in map_links(&page) {
-        assert!(href.contains("Podere%20Le%20Fontanelle%2C%20Strada"), "{href}");
+        assert!(
+            href.contains("Podere%20Le%20Fontanelle%2C%20Strada"),
+            "{href}"
+        );
         assert_eq!(decode(&href), expected);
     }
 }
@@ -270,7 +306,10 @@ proptest! {
 
 /// The text of the first link whose class starts with `class`, from `from`.
 fn link_text(page: &str, class: &str, from: usize) -> (String, usize) {
-    let at = from + page[from..].find(&format!("class=\"{class}")).expect("the link");
+    let at = from
+        + page[from..]
+            .find(&format!("class=\"{class}"))
+            .expect("the link");
     let open = at + page[at..].find('>').unwrap() + 1;
     let close = open + page[open..].find("</a>").unwrap();
     let text = page[open..close]
@@ -288,7 +327,10 @@ async fn the_book_slot_shows_in_the_header_and_the_phone_bar_under_two_names() {
         assert_eq!(page.matches("href=\"/book\"").count(), 2, "{path}");
         let header = page.find("<header").unwrap();
         let (in_header, after) = link_text(&page, "locanda-book", header);
-        assert!(after < page.find("</header>").unwrap(), "{path}: in the header");
+        assert!(
+            after < page.find("</header>").unwrap(),
+            "{path}: in the header"
+        );
         let bar = page.find("class=\"locanda-bar").expect("the phone bar");
         let (in_bar, _) = link_text(&page, "locanda-bar__book", bar);
         assert_eq!(in_header, "Book a stay");
@@ -298,7 +340,12 @@ async fn the_book_slot_shows_in_the_header_and_the_phone_bar_under_two_names() {
         assert!(page.contains("href=\"sms:+390577000000\""));
     }
 
-    for url in ["javascript:alert(1)", "//elsewhere.example/book", "data:text/html,x", ""] {
+    for url in [
+        "javascript:alert(1)",
+        "//elsewhere.example/book",
+        "data:text/html,x",
+        "",
+    ] {
         let mut venue = venue();
         venue["book"]["url"] = json!(url);
         let page = render(&engine, "/about", Some(&venue), None, json!({})).await;
@@ -312,9 +359,17 @@ async fn a_venue_site_can_be_a_child_of_locanda() {
     let child = theme("locanda_child");
     let locanda = theme("locanda");
     assert_eq!(child.base, "locanda");
-    let palettes: Vec<&str> = child.schema.palettes.iter().map(|p| p.id.as_str()).collect();
+    let palettes: Vec<&str> = child
+        .schema
+        .palettes
+        .iter()
+        .map(|p| p.id.as_str())
+        .collect();
     assert_eq!(palettes, ["pietrasanta", "cotto", "oliveto", "fienile"]);
-    assert_eq!(child.schema.options, locanda.schema.options, "the options are inherited");
+    assert_eq!(
+        child.schema.options, locanda.schema.options,
+        "the options are inherited"
+    );
     assert_eq!(child.schema.defaults.font_heading, FontId::Fraunces);
     assert_eq!(child.schema.defaults.palette.as_deref(), Some("fienile"));
     assert_eq!(child.regions, locanda.regions);
@@ -324,7 +379,10 @@ async fn a_venue_site_can_be_a_child_of_locanda() {
     for (what, shows) in [
         ("the hero photo", "locanda-hero__photo"),
         ("the hours", "locanda-hours"),
-        ("the address links", "https://www.openstreetmap.org/search?query="),
+        (
+            "the address links",
+            "https://www.openstreetmap.org/search?query=",
+        ),
         ("the book slot", "locanda-book"),
         ("its own wordmark", "fienile-wordmark"),
         ("Locanda's sheet", "/static/themes/locanda/css/locanda.css"),

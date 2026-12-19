@@ -2,9 +2,12 @@
 // demo, in English and Italian, phone and desktop, scripts on and off: it
 // opens with the photo and the name readable below it, the book action is in
 // view without scrolling, the map links are there, nothing runs past the
-// screen's edge, and the phone's quick actions bar never covers the footer.
+// screen's edge, the phone's quick actions bar never covers the footer, and
+// axe finds nothing in either scheme (the Italian page is checked only here,
+// which keeps the shard inside the job's time).
 import { expect } from '@playwright/test';
-import { open, shoot, test, url } from './demo.mjs';
+import { axeViolations, keepsTextSpacing } from './checks.mjs';
+import { open, shoot, test, url, viewed } from './demo.mjs';
 
 const venue = process.env.THEME_SITE || { locanda: 'venue' }[process.env.THEME || 'foglio'];
 
@@ -42,7 +45,15 @@ for (const [language, path] of venue === 'venue' ? [['en', '/'], ['it', '/it']] 
           });
           expect(below, 'the bar covers the footer').toBeLessThanOrEqual(0);
 
-          if (scripts) await shoot(page, `venue-${language}-${width}`, { fullPage: true });
+          await page.evaluate(() => window.scrollTo(0, 0));
+          for (const scheme of ['light', 'dark']) {
+            const view = { check: 'venue', palette: 'default', scheme, width, page: `venue ${language}` };
+            viewed(view);
+            await page.emulateMedia({ colorScheme: scheme });
+            expect(await axeViolations(page, view), `${scheme}`).toEqual([]);
+            if (scripts) await shoot(page, `venue-${language}-${scheme}-${width}`, { fullPage: true });
+          }
+          await keepsTextSpacing(page);
         });
       }
     });

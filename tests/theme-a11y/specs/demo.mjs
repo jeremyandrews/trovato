@@ -91,8 +91,6 @@ export const pages = [
   ['search', url(signature, '/search?q=fig'), 'h1:text("Search")'],
   ['login', url(signature, '/user/login'), 'input[type=password]'],
   ['register', url(signature, '/user/register'), 'input[type=password]'],
-  // A theme for venues is read in the site's second language too.
-  ...(signature === 'venue' ? [['italian', url('venue', '/it'), 'h1']] : []),
 ];
 const sites = [...new Set(pages.map(([, address]) => new URL(address).hostname))];
 

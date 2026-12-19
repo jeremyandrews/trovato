@@ -29,7 +29,8 @@
 <div class="site-header">
     <div class="container">
         <div class="site-branding">
-            {% include "locanda/wordmark.html" %}
+            {#- Its own block, so the slogan beside it is not the sentence it sits in. -#}
+            <div>{% include "locanda/wordmark.html" %}</div>
             {% if site_slogan %}
             <span class="site-branding__slogan">{{ site_slogan }}</span>
             {% endif %}
