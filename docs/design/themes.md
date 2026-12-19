@@ -3704,8 +3704,8 @@ with `0e99f5e5` (BG87b): a preview carries own colours too, as Save does.
   previewed theme's, with `SAMEORIGIN` and `frame-ancestors 'self'`; every
   route the source registers, requested with an owner session that holds a
   preview, sending `DENY` and `frame-ancestors 'none'`
-  (`common::registered_routes`, the walk `permission_route_walk_test` already
-  used, moved to the shared fixture); Save, Discard and logout ending the
+  (`route_walk::registered_routes`, the walk `permission_route_walk_test`
+  already used, now in `tests/common/route_walk.rs`); Save, Discard and logout ending the
   preview; and the preview post in the cross site and CSRF tests. The
   `security_headers.rs` unit tests cover the override, a route set
   `X-Frame-Options: SAMEORIGIN` overwritten with `DENY`, and report only mode
