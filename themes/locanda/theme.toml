@@ -6,7 +6,7 @@ screenshot_dark = "screenshot-dark.png"
 font_budget_kb = 120
 
 [options]
-fonts = ["public-sans", "fraunces", "newsreader", "atkinson-hyperlegible-next", "system-sans", "system-serif"]
+fonts = ["fraunces", "public-sans", "system-sans", "system-serif"]
 # `photo` opens the front page with the lead photo; `plain` turns it off.
 header_style = ["photo", "plain"]
 post_list = ["cards"]

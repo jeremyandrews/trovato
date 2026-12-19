@@ -2,8 +2,8 @@
 // demo, in English and Italian, phone and desktop, scripts on and off: it
 // opens with the photo and the name readable below it, the book action is in
 // view without scrolling, the map links are there, nothing runs past the
-// screen's edge, the phone's quick actions bar never covers the footer, and
-// axe finds nothing in either scheme (the Italian page is checked only here,
+// screen's edge, the phone's quick actions bar never covers the footer, and,
+// with scripts on, axe finds nothing in either scheme (the Italian page is checked only here,
 // which keeps the shard inside the job's time).
 import { expect } from '@playwright/test';
 import { axeViolations, keepsTextSpacing } from './checks.mjs';
@@ -45,13 +45,18 @@ for (const [language, path] of venue === 'venue' ? [['en', '/'], ['it', '/it']] 
           });
           expect(below, 'the bar covers the footer').toBeLessThanOrEqual(0);
 
+          // axe and the spacing check inject a script, which a page with
+          // scripts off refuses; the checks above are the scripts off ones.
+          if (!scripts) return;
           await page.evaluate(() => window.scrollTo(0, 0));
           for (const scheme of ['light', 'dark']) {
             const view = { check: 'venue', palette: 'default', scheme, width, page: `venue ${language}` };
             viewed(view);
             await page.emulateMedia({ colorScheme: scheme });
+            // The book button eases its colour; check where it settles.
+            await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished)));
             expect(await axeViolations(page, view), `${scheme}`).toEqual([]);
-            if (scripts) await shoot(page, `venue-${language}-${scheme}-${width}`, { fullPage: true });
+            await shoot(page, `venue-${language}-${scheme}-${width}`, { fullPage: true });
           }
           await keepsTextSpacing(page);
         });

@@ -454,6 +454,19 @@ body:has(.locanda-hero__photo) .site-nav__toggle {
     border-radius: var(--radius);
 }
 
+/* A card shows its overflow, so a focus ring is never cut at its edge; the
+   photo rounds its own top corners instead. */
+.lens--card {
+    overflow: visible;
+    background: var(--surface);
+    border-color: var(--border);
+    border-radius: var(--radius-lg);
+}
+
+.lens--card .look-image img {
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+}
+
 /* A post. */
 .item__type {
     display: none;

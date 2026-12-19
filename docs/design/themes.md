@@ -3694,8 +3694,8 @@ left out when its source is empty, never drawn as an empty box.
 
   Any text may instead be an object of language codes (`{"en": "…", "it":
   "…"}`), read in the page's language, then the site's default language,
-  then the first by language code. A field that is missing, empty or does not parse is
-  left out with its block. The book `url` must be a local path (`/`, never
+  then the first by language code. A field that is missing, empty or does
+  not parse is left out with its block. The book `url` must be a local path (`/`, never
   `//`) or an `https://` or `http://` address; anything else is dropped, so
   `javascript:` never reaches an `href`. The phone's `tel:` and `sms:`
   addresses keep only a leading `+` and digits.
@@ -3719,8 +3719,9 @@ left out when its source is empty, never drawn as an empty box.
 - **The hero.** With `header_style = "photo"` (the default; `plain` turns
   the hero off) the front page opens with one full width photo: the image
   field of the front page's lead item, the newest sticky promoted item, which
-  then leaves the news list so its photo is not shown twice. The photo is at
-  most 85% of the viewport height (`85svh`, 60svh below 48rem), cropped with
+  then leaves the news list so its photo is not shown twice. The photo is
+  60% of the viewport height on a phone and 70% from 48rem, never more than
+  85% (`svh` units, so a phone's toolbar does not change it), cropped with
   `object-fit: cover`, with `width` and `height` attributes. Its foot fades
   through a gradient into a fixed dark ground on which the white headline
   and slogan sit: the gradient is drawn on the photo, the words on the
@@ -3748,8 +3749,10 @@ left out when its source is empty, never drawn as an empty box.
 - **Fonts.** Public Sans for body and labels, and for headings by default;
   Fraunces (bundled, 29 KB) or the system serif for a serif heading
   (`font_heading`). Fraunces headings over Public Sans load 99 KB, inside
-  the default 120 KB budget; Newsreader is offered as a body face only,
-  since its headings over Public Sans would load 123 KB.
+  the 120 KB budget. The list is Public Sans, Fraunces, the system sans and
+  the system serif: every face in it must fit beside the default in either
+  role, and Newsreader (123 KB as a heading over Public Sans) and Atkinson
+  Hyperlegible Next (136 KB as the body) do not.
 - **Regions and menus.** Locanda keeps the standard twelve regions and adds
   none. Each is styled in its character, light and dark, phone and desktop:
   the top bar and hero bands on the dark ground, sidebars as quiet cards that
@@ -3764,3 +3767,77 @@ left out when its source is empty, never drawn as an empty box.
   (`locanda/wordmark.html`) so that a child can replace the name with its
   own lettering without copying the header. The test fixture
   `locanda_child` is the worked example.
+
+### What B244a built
+
+**Theme files.** `themes/locanda/theme.toml` (options, defaults, the three
+palettes, a 120 KB font budget), `static/css/locanda.css` (14 KB) and these
+template overrides, each because the markup must differ, not only its look:
+
+- `page.html`: a copy of stock's, since a theme's template replaces stock's
+  of the same name and cannot extend it. It differs in four places: the
+  wordmark is the `locanda/wordmark.html` partial, in its own block so the
+  slogan beside it is not the sentence the link sits in; the book button
+  after the navigation; the address and hours in the footer; the quick
+  actions bar before the logout form.
+- `page--front.html`: extends `page.html` and replaces the hero and content
+  blocks with the front page order above.
+- `locanda/wordmark.html`, `locanda/address.html`, `locanda/hours.html`,
+  `locanda/bar.html`: partials, so the front page and the footer share one
+  address and one hours list, and a child replaces one piece without copying
+  the page.
+- `lens/compact--price.html`: the price row as a definition list, its
+  classes fixed in the template, never taken from the item.
+
+**Kernel.** `theme::venue` reads the `venue` site variable into the view the
+templates use; `inject_site_context_for` adds it as `venue`. `venue` joins
+`SITE_SHOWN_KEYS` and `SITE_CONFIG_KEYS`; a network level `venue` row is
+never shown on a site, since a venue is one place. The front page, when the
+active theme's `header_style` is `photo`, lifts the lead sticky item out of
+the promoted list and resolves its image in the listing's own file lookup
+(`also_files` on `display::listing::Options`), so `front_hero` costs no
+statement. Stock and every other theme have no `header_style`, and their
+front page is unchanged.
+
+**Palette values moved** to pass part (d), each from the first draft:
+
+| Palette | Mode | Token | Draft | Shipped | Why |
+|---|---|---|---|---|---|
+| Pietrasanta | light | accent | `oklch(0.45 0.09 200)` | `oklch(0.45 0.07 200)` | outside sRGB |
+| Cotto, Oliveto | light | ok | `oklch(0.344 0.108 145)` | `oklch(0.329 0.103 145)` | 4.36:1 on its fill |
+| Cotto, Oliveto | light | warn | `oklch(0.51 0.107 75)` | `oklch(0.496 0.104 75)` | 4.36:1 on its fill |
+| Cotto, Oliveto | light | error | `oklch(0.525 0.16 25)` | `oklch(0.511 0.16 25)` | 4.36:1 on its fill |
+| Cotto, Oliveto | dark | ok | lightness 0.766 | 0.764 | 4.50:1 on its fill, under the rule |
+| Cotto, Oliveto | dark | warn | lightness 0.654 | 0.661 | 4.50:1 on its fill, under the rule |
+| Cotto, Oliveto | dark | error | lightness 0.668 | 0.675 | 4.50:1 on its fill, under the rule |
+
+**Font bytes.** A pair loads the heading's roman and the body's roman and
+italic. Public Sans is 34 KB roman and 36 KB italic: 70 KB by default.
+Fraunces headings add 29 KB (99 KB); the system faces add nothing. The
+Theme accessibility job's option sweep sets each listed face beside the
+defaults, which is why Newsreader and Atkinson Hyperlegible Next, drafted
+into the list, left it: beside Public Sans they load 123 KB and 136 KB.
+
+**Demo.** The `venue` site in `assets/demo/themes.toml` (Podere Le
+Fontanelle, in English and Italian), its price items (a new `price` item
+type in the themes demo) and gallery photos (the demo's existing CC0
+photos), two gathers and two tiles under `assets/demo/venue/`, and the
+Italian strings in `assets/demo/it.po`.
+
+**Checks.** `locanda_test` (loads, contrast of the headline on the hero
+ground, every empty block left out, map links, a hostile address, the book
+slot, a child theme) and the `locanda` shard of the Theme accessibility job,
+whose `venue.spec` checks the front page in English and Italian at 390 and
+1440, scripts on and off: the photo and headline in view, the book button in
+view without scrolling, both map links, no sideways scroll, the bar never
+covering the footer, axe in both modes.
+
+**How a venue becomes a child.** Make `themes/<venue>/theme.toml` with
+`base = "locanda"`, a `name`, any palettes of its own and the defaults it
+wants; copy only the partials it changes into
+`themes/<venue>/templates/locanda/`. The fixture
+`crates/kernel/tests/fixtures/b244a_themes/locanda_child/` does exactly
+this: one palette (Fienile), Fraunces headings by default, and its own
+wordmark partial; everything else is Locanda's. Set the venue's details with
+`trovato config import --site <site>` (the `venue` key) and choose the theme
+with `trovato theme set`.
