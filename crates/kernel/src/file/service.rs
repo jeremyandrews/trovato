@@ -1796,8 +1796,9 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
             .expect("a lazy pool does not connect");
+        let dir = tempfile::tempdir().expect("a temporary directory");
         let storage = Arc::new(crate::file::LocalFileStorage::new(
-            std::env::temp_dir().join("trovato-scan-unavailable"),
+            dir.path().to_path_buf(),
             "http://localhost/files",
         ));
         let service = FileService::new(pool, storage).with_scan_unavailable(true);
