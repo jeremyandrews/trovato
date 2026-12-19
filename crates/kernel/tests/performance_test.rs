@@ -1810,13 +1810,14 @@ fn the_promoted_front_page_costs_the_same_at_5_and_10_items() {
 #[test]
 fn count_files_round_trip_independently() {
     if std::env::var_os("COUNT_CHILD").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        // Keep the child summary out of the shard timing parser, which reads the first result.
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args(["--exact", "count_files_round_trip_independently"])
             .env("TROVATO_BLESS_COUNTS", "1")
             .env("COUNT_CHILD", "1")
-            .status()
+            .output()
             .expect("run recording test");
-        assert!(status.success());
+        assert!(output.status.success(), "recording test failed: {output:?}");
         return;
     }
     let dir = tempfile::tempdir().expect("temporary counts");
