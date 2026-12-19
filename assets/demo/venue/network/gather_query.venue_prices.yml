@@ -1,0 +1,43 @@
+# The farm stay's price list (`trovato generate --demo themes`, site
+# `venue`): its `price` items, each through the `compact` lens.
+query_id: venue_prices
+label: Prices
+description: Rooms and dinner, with what each costs.
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: status
+    operator: equals
+    value: 1
+  includes: {}
+  item_type: price
+  relationships: []
+  sorts:
+  - direction: asc
+    field: created
+    nulls: null
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: null
+  footer: null
+  format: list
+  header: null
+  items_per_page: 12
+  pager:
+    enabled: false
+    show_count: false
+    style: full
+  spread:
+    name: list
+    settings:
+      style: plain
+  # With nothing to list, the tile leaves no heading and no More link.
+  wrapper:
+    hide_empty: true
+  row:
+    lens: compact
+plugin: core

@@ -269,7 +269,7 @@ pub fn refusal_for(viewer: &UserContext, reason: impl Into<String>) -> crate::er
 
 /// Inject site-wide context variables into a Tera context.
 ///
-/// Adds: `site_name`, `site_slogan`, `menus`, `user_authenticated`, `user_name`
+/// Adds: `site_name`, `site_slogan`, `venue` (when the site sets one), `menus`, `user_authenticated`, `user_name`
 /// (signed-in only), `current_path`,
 /// `regions` (region name to its tiles' HTML), `region_list`, and the older
 /// `header_tiles`, `navigation_tiles`, `sidebar_tiles`, `footer_tiles`
@@ -405,6 +405,13 @@ pub async fn inject_site_context_for(
         "language_prefix",
         &state.languages().prefix(&active_language),
     );
+
+    // A venue theme's details (`theme::venue`), from the settings read above.
+    if let Some(venue) = all_config.get("venue").and_then(|value| {
+        crate::theme::venue::Venue::read(value, &active_language, &state.default_language())
+    }) {
+        context.insert("venue", &venue);
+    }
 
     // The address as asked for, kept beside `current_path` rather than instead
     // of it. A route that knows the original sets it before calling this; the

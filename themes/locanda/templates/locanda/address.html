@@ -1,0 +1,16 @@
+{#- The venue's address (theme::venue): its lines as text, then directions
+    in Apple Maps and a search in OpenStreetMap, both addresses built and
+    percent encoded by the kernel. Nothing when the site gives none. -#}
+{%- if venue is defined and venue.address %}
+<div class="locanda-address">
+    <h2 class="locanda-venue__heading">{{ t(s="Address") }}</h2>
+    <address class="locanda-address__lines">
+        {%- for line in venue.address.lines %}{{ line }}{% if not loop.last %}<br>{% endif %}{% endfor -%}
+        {%- if venue.phone %}<br><a href="{{ venue.phone.tel }}">{{ venue.phone.text }}</a>{% endif -%}
+    </address>
+    <ul class="locanda-address__links">
+        <li><a href="{{ venue.address.apple_maps }}">{{ t(s="Directions in Apple Maps") }}</a></li>
+        <li><a href="{{ venue.address.openstreetmap }}">{{ t(s="Find on OpenStreetMap") }}</a></li>
+    </ul>
+</div>
+{%- endif %}

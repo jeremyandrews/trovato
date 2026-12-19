@@ -3723,3 +3723,244 @@ with `0e99f5e5` (BG87b): a preview carries own colours too, as Save does.
   index entry is gone ended on its next preview request; logout is checked
   with the signed out session's own cookie. `theme_sheet_test` no longer expects
   `/_theme/preview.css` to be 404.
+
+## Locanda: a base theme for local venues
+
+*Added by B244a.* For a place people visit: a farm stay, a small hotel, a
+restaurant, a shop. Its visitors come with three questions (is it open, where
+is it, how do I book) and a fourth that decides them (does it look like
+somewhere I want to be). Every theme above leads with a list of posts;
+Locanda leads with a photograph and the answers, and keeps the news last.
+
+**Survey.** Read for this design: the sites of small hotels and guest
+houses, independent restaurants and Italian farm stays (agriturismi),
+looked at on a phone first. Worth copying: one large photograph of the place
+before anything else; the opening hours and the address within a thumb's
+reach of the top; a booking action that never has to be hunted for, often a
+bar at the foot of a phone screen; a short list of rooms or dishes with
+prices in plain text; a small gallery. Worth avoiding: a slideshow that
+moves by itself and hides the one photo that mattered; text set over a busy
+photo with no ground behind it; hours and menus published as images or PDFs
+nobody can read or zoom; an embedded map that loads a third party's
+scripts and cookies before the visitor has asked for directions; a booking
+widget that is the only way to find the phone number. Nothing here is
+copied from any of them: the layout, the artwork and the code are Locanda's
+own.
+
+**Front page, in order:** the hero (the photo, the site name as the page's
+one `h1`, the slogan), then tiles in the `hero` region; a key facts line;
+the hours and the address side by side (stacked on a phone); the `content_top`
+region, where a venue places its price list and gallery tiles; the latest
+news, the promoted items, if there are any; `content_bottom`. Every block is
+left out when its source is empty, never drawn as an empty box.
+
+### Decisions
+
+- **Mechanism.** Built like every base theme: `theme.toml` with its options,
+  defaults, three palettes and fonts; `static/css/locanda.css`, custom
+  properties and component rules; template overrides only where the markup
+  must differ (listed under "What B244a built"). No new setting type and
+  nothing generated; one new top level manifest key, `lead_photo` (see the
+  hero), beside `titles_per_page`.
+- **Venue details come from one site variable, `venue`.** The settings
+  schema has no free text or URL kind (every setting is an enum, a bounded
+  number, a colour or an upload), and adding one is out of bounds, so the
+  address, phone, opening hours, key facts and booking link are one JSON
+  value in `site_config` under the key `venue`, per site. It joins
+  `SITE_SHOWN_KEYS` (read by the query that already loads the site's name
+  and slogan on every page, so no statement is added) and `SITE_CONFIG_KEYS`
+  (so `trovato config import --site` and `config export --site` carry it).
+  The kernel reads it in `theme::venue` into a plain view for templates and
+  never passes a stored string to CSS or a class name:
+
+  ```json
+  {
+    "facts": "Six rooms, breakfast from 7:30, a pool among the olives",
+    "address": "Podere Le Fontanelle\nStrada di Vagliagli 12\n53019 Castelnuovo Berardenga SI",
+    "phone": "+39 0577 000 000",
+    "hours": [{ "days": "Monday to Saturday", "time": "8:00 to 20:00" }],
+    "book": { "url": "/book", "label": "Book a stay" }
+  }
+  ```
+
+  Any text may instead be an object of language codes (`{"en": "…", "it":
+  "…"}`), read in the page's language, then the site's default language,
+  then the first by language code. A field that is missing, empty or does
+  not parse is left out with its block. The book `url` must be a local path (`/`, never
+  `//`) or an `https://` or `http://` address; anything else is dropped, so
+  `javascript:` never reaches an `href`. The phone's `tel:` and `sms:`
+  addresses keep only a leading `+` and digits.
+- **Map links, no map.** The address renders as text with two links:
+  `https://maps.apple.com/?daddr=<address>` and
+  `https://www.openstreetmap.org/search?query=<address>`, the address
+  percent encoded (every byte outside the unreserved set) by the kernel, then
+  autoescaped by the template. No embedded map, no request to another host
+  at page load, no CSP source.
+- **The book slot.** When `venue.book` has a usable `url`, a solid accent
+  button labelled with its `label` (default "Book", translated) sits at the
+  inline end of the header on every page; below 48rem the header button is
+  hidden and the same action is the first cell of a bar fixed to the foot of
+  the viewport, beside Call and Message cells when a phone number is set.
+  Plain links, no script. The two have different accessible names (the bar's
+  says it is the quick actions bar's), and the bar is a `nav` labelled
+  "Quick actions". Booking takes half the bar; its label wraps to at most
+  two lines (longer is cut on screen, the whole label still the link's
+  name), and the bar's height scales with the reader's text size, so the
+  label never leaves it. With no usable `url` nothing renders. While the bar shows,
+  the page keeps its height free at the bottom (`padding-block-end` on the
+  body, `scroll-padding-block-end` on the root) so it never covers
+  `footer_bottom` or a focused control.
+- **The hero.** With `header_style = "photo"` (the default; `plain` turns
+  the photo off and keeps the name on its palette band, the page's `h1`)
+  the front page opens with one full width photo: the image field of the
+  front page's lead item, the newest sticky promoted item, which then leaves
+  the news list so its photo is not shown twice. A theme says it draws that
+  photo with `lead_photo = true` in `theme.toml`, inherited by a child; only
+  then does the `photo` header style lift the lead out of the list, since in
+  other themes `photo` means the uploaded header image and their front page
+  would otherwise lose its sticky item. The photo is
+  60% of the viewport height on a phone and 70% from 48rem, never more than
+  85% (`svh` units, so a phone's toolbar does not change it), cropped with
+  `object-fit: cover`. The kernel stores no file's width or height, so the
+  box is sized by the viewport, never by the image, and nothing moves when
+  it arrives. Its foot fades
+  through a gradient into a fixed dark ground on which the white headline
+  and slogan sit: the gradient is drawn on the photo, the words on the
+  ground below it, so the headline keeps at least 7:1 whatever the photo, and
+  the job's rule that no text box intersects an image holds (see "Uploaded
+  images": no theme places text on a photograph). On the front page the
+  header drops its own surface and takes the same ground, so header and
+  hero read as one dark block. Without a lead photo the hero is a plain
+  palette band with the site name, never a broken image. A carousel gather
+  tile placed in the `hero` region renders right after the photo, or as the
+  hero when there is no photo. The lead's image is resolved in the listing's
+  own file lookup, so the front page runs no extra statement while its list
+  shows images (Locanda's `cards`).
+- **Price list and gallery.** A price list is a gather of items drawn with
+  the `list` spread, each row through Locanda's `compact` lens template for
+  items of type `price`, as a definition list: the title (`dt`), then the
+  body as its short description and `field_price` (`dd` each). The gallery is
+  the kernel's `gallery` spread. Locanda styles both; no plugin, no new
+  spread, no new lens.
+- **Palettes.** Three original palettes, light and dark each: *Pietrasanta*
+  is neutral (a cool grey ground, a deep teal accent), *Cotto* warm (a stone
+  ground with a terracotta accent) and *Oliveto* warm (a cream ground with an
+  olive accent). Every value passes the part (d) rules in both modes; a value
+  that fails is moved and listed under "What B244a built", never the check.
+- **Fonts.** Public Sans for body and labels, and for headings by default;
+  Fraunces (bundled, 29 KB) or the system serif for a serif heading
+  (`font_heading`). Fraunces headings over Public Sans load 99 KB, inside
+  the 120 KB budget. The list is Public Sans, Fraunces, the system sans and
+  the system serif: every face in it must fit beside the default in either
+  role, and Newsreader (123 KB as a heading over Public Sans) and Atkinson
+  Hyperlegible Next (136 KB as the body) do not.
+- **Regions and menus.** Locanda keeps the standard twelve regions and adds
+  none. Each is styled in its character, light and dark, phone and desktop:
+  the top bar and hero bands on the dark ground, sidebars as quiet cards that
+  stack under the content below 48rem, the footer rows in the footer's
+  three column grid beside the address and hours (on every page but the
+  front, which shows them in its body), which collapses with no
+  empty column when a region is empty. The six standard menus are
+  `[BG100]`'s and are not on `main` yet; that run adds them to every theme.
+- **A venue site is a child.** A farm stay's own look is a theme with
+  `base = "locanda"`: it inherits every option, palette, region and
+  template, adds palettes, sets defaults, and overrides only the partials
+  it must. The header wordmark is its own partial
+  (`locanda/wordmark.html`) so that a child can replace the name with its
+  own lettering without copying the header. The test fixture
+  `locanda_child` is the worked example.
+
+### What B244a built
+
+**Theme files.** `themes/locanda/theme.toml` (options, defaults, the three
+palettes, a 120 KB font budget), `static/css/locanda.css` (14 KB) and these
+template overrides, each because the markup must differ, not only its look:
+
+- `page.html`: a copy of stock's, since a theme's template replaces stock's
+  of the same name and cannot extend it. It differs in four places: the
+  wordmark is the `locanda/wordmark.html` partial, in its own block so the
+  slogan beside it is not the sentence the link sits in; the book button
+  after the navigation; the address and hours in the footer, in a block
+  the front page empties since its body shows them; the quick
+  actions bar before the logout form.
+- `page--front.html`: extends `page.html` and replaces the hero, content
+  (keeping the breadcrumb region's tiles, as stock's page does) and footer
+  venue
+  blocks with the front page order above.
+- `locanda/wordmark.html`, `locanda/address.html`, `locanda/hours.html`,
+  `locanda/bar.html`: partials, so the front page and the footer share one
+  address and one hours list, and a child replaces one piece without copying
+  the page.
+- `lens/compact--price.html`: the price row as a definition list, its
+  classes fixed in the template, never taken from the item.
+
+**Kernel.** `theme::venue` reads the `venue` site variable into the view the
+templates use; `inject_site_context_for` adds it as `venue`. `venue` joins
+`SITE_SHOWN_KEYS` and `SITE_CONFIG_KEYS`; a network level `venue` row is
+never shown on a site, since a venue is one place. The front page, when the
+site's theme declares `lead_photo` (`ThemeSchema::lifts_lead_photo`, carried
+in the theme map as `SiteTheme::lead_photo`) and its `header_style` is
+`photo`, lifts the lead sticky item out of
+the promoted list and resolves its image in the listing's own file lookup
+(`also_files` on `display::listing::Options`), so `front_hero` costs no
+statement. Should that file prove not to be an image the viewer may be
+served, the list is drawn again with the lead in it, so no item goes
+missing; only that case pays for a second lookup. No other theme declares
+`lead_photo` (Foglio offers only the `plain` header style), so every other
+front page is unchanged.
+
+**Palette values moved** to pass part (d), each from the first draft:
+
+| Palette | Mode | Token | Draft | Shipped | Why |
+|---|---|---|---|---|---|
+| Pietrasanta | light | accent | `oklch(0.45 0.09 200)` | `oklch(0.45 0.07 200)` | outside sRGB |
+| Cotto, Oliveto | light | ok | `oklch(0.344 0.108 145)` | `oklch(0.329 0.103 145)` | 4.36:1 on its fill |
+| Cotto, Oliveto | light | warn | `oklch(0.51 0.107 75)` | `oklch(0.496 0.104 75)` | 4.36:1 on its fill |
+| Cotto, Oliveto | light | error | `oklch(0.525 0.16 25)` | `oklch(0.511 0.16 25)` | 4.36:1 on its fill |
+| Cotto, Oliveto | dark | ok | lightness 0.766 | 0.764 | 4.50:1 on its fill, under the rule |
+| Cotto, Oliveto | dark | warn | lightness 0.654 | 0.661 | 4.50:1 on its fill, under the rule |
+| Cotto, Oliveto | dark | error | lightness 0.668 | 0.675 | 4.50:1 on its fill, under the rule |
+
+**Font bytes.** A pair loads the heading's roman and the body's roman and
+italic. Public Sans is 34 KB roman and 36 KB italic: 70 KB by default.
+Fraunces headings add 29 KB (99 KB); the system faces add nothing. The
+Theme accessibility job's option sweep sets each listed face beside the
+defaults, which is why Newsreader and Atkinson Hyperlegible Next, drafted
+into the list, left it: beside Public Sans they load 123 KB and 136 KB.
+
+**Demo.** The `venue` site in `assets/demo/themes.toml` (Podere Le
+Fontanelle, in English and Italian), its price items (a new `price` item
+type in the themes demo) and gallery photos (the demo's existing CC0
+photos), two gathers and two tiles under `assets/demo/venue/`, and the
+Italian strings in `assets/demo/it.po`. The tiles are placed on the front
+page only (`visibility.paths: ["/"]`, which the front page is in every
+language), so no other page runs their gathers, and each gather hides its
+tile when it has nothing to list (`wrapper.hide_empty`). The venue's facts,
+hours, address and booking label are in both languages; its posts, prices
+and the tiles' labels are English only, as tile labels have no translation
+yet. `tests/theme-a11y/scripts/seed-site.sh` imports the gathers, tiles and
+strings after `trovato generate --demo themes`, as `config import` and
+`locale import` do for any site.
+
+**Checks.** `locanda_test` (loads, contrast of the headline on the hero
+ground, every empty block left out, every standard region on the front page,
+map links, a hostile address, the book slot, the demo's tiles front page
+only and hidden when empty, a child theme), the `lead_photo` unit test in
+`theme::settings`, and the `locanda` shard of the Theme accessibility job,
+whose `venue.spec` checks the front page in English and Italian at 320, 390
+and 1440, scripts on and off: served in its language, the photo and
+headline in view, the book button in view without scrolling, both map
+links, the price list and gallery present (and absent from the booking
+page), no sideways scroll, the bar never covering the footer, axe in both
+modes; and the phone bar at 320 with the largest text, its Italian label
+inside the button.
+
+**How a venue becomes a child.** Make `themes/<venue>/theme.toml` with
+`base = "locanda"`, a `name`, any palettes of its own and the defaults it
+wants; copy only the partials it changes into
+`themes/<venue>/templates/locanda/`. The fixture
+`crates/kernel/tests/fixtures/b244a_themes/locanda_child/` does exactly
+this: one palette (Fienile), Fraunces headings by default, and its own
+wordmark partial; everything else is Locanda's. Set the venue's details with
+`trovato config import --site <site>` (the `venue` key) and choose the theme
+with `trovato theme set`.

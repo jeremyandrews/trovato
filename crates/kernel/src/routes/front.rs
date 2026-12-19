@@ -80,11 +80,14 @@ pub(crate) async fn render_front_page(
     requested_path: Option<String>,
 ) -> Response {
     let viewer = super::item::get_user_context(session, state).await;
-    let listing = render_promoted_listing(state, &viewer, &active_language).await;
+    let (listing, lead_photo) = render_promoted_listing(state, &viewer, &active_language).await;
     let content = listing.html;
 
     let mut context = tera::Context::new();
     context.insert("display_behaviours", &listing.scripts);
+    if let Some(photo) = lead_photo {
+        context.insert("front_hero", &photo);
+    }
     insert_language_context(&mut context, &active_language);
     if let Some(ref requested_path) = requested_path {
         context.insert("requested_path", requested_path);
@@ -449,11 +452,16 @@ fn insert_language_context(context: &mut tera::Context, active_language: &str) {
 /// Each item is drawn through a lens, as the theme's `post_list` asks
 /// (`summary` by default; [`crate::display::post_list`]), with the same
 /// batched loads as every other listing.
+///
+/// With a `photo` header style the front page opens with its lead item's
+/// photo (docs/design/themes.md, "Locanda"): the lead leaves the list, and
+/// its image is resolved in the list's own file lookup and returned; a lead
+/// whose file is not an image the viewer may be served stays in the list.
 async fn render_promoted_listing(
     state: &AppState,
     viewer: &UserContext,
     language: &str,
-) -> crate::display::post_list::Drawn {
+) -> (crate::display::post_list::Drawn, Option<serde_json::Value>) {
     // A listing of items, same as a gather query's (B303): promoting,
     // demoting or editing any item should purge this page from a CDN, so it
     // carries the `items` tag rather than one `item:<uuid>` tag per row
@@ -469,25 +477,64 @@ async fn render_promoted_listing(
         .list_promoted(limit * 3, 0)
         .await
         .unwrap_or_default();
-    let promoted = state
+    let mut promoted = state
         .items()
         .filter_page_for_view(candidates, viewer, "view", limit as usize)
         .await;
 
+    let lead = state
+        .theme()
+        .current_lead_photo()
+        .then(|| lead_photo(&promoted))
+        .flatten();
     if promoted.is_empty() {
-        return crate::display::post_list::Drawn::default();
+        return (crate::display::post_list::Drawn::default(), None);
     }
+    let Some(lead) = lead else {
+        return (
+            draw_promoted(state, viewer, promoted, language, &[]).await,
+            None,
+        );
+    };
 
+    // The lead leaves the list, and its file rides the list's own lookup.
+    // Should that file prove not to be an image the viewer may be served,
+    // the list is drawn again with the lead in it, so no item goes missing;
+    // that case alone costs the second lookup.
+    let all = promoted.clone();
+    promoted.remove(0);
+    let mut drawn = draw_promoted(state, viewer, promoted, language, &[lead]).await;
+    let photo = drawn.files.remove(&lead).filter(|file| {
+        file["mime"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("image/"))
+    });
+    if photo.is_none() {
+        return (draw_promoted(state, viewer, all, language, &[]).await, None);
+    }
+    (drawn, photo)
+}
+
+/// The promoted `items` drawn as the front page's list, with the files of
+/// `also` resolved in the same lookup and returned in `files`; the HTML is
+/// empty when there are no items.
+async fn draw_promoted(
+    state: &AppState,
+    viewer: &UserContext,
+    items: Vec<crate::models::Item>,
+    language: &str,
+    also: &[Uuid],
+) -> crate::display::post_list::Drawn {
     // Each item's address: its alias when it has one, `/item/{id}`
     // otherwise, one query for the whole listing (never one per item), the
     // same resolver a gather row and a search result use. Its author's
     // byline likewise, one lookup for every author.
-    let ids: Vec<String> = promoted.iter().map(|item| item.id.to_string()).collect();
+    let ids: Vec<String> = items.iter().map(|item| item.id.to_string()).collect();
     let urls = UrlAlias::canonical_urls_for_ids(state.db(), &ids, &[LIVE_STAGE_ID], language).await;
-    let author_ids: Vec<Uuid> = promoted.iter().map(|item| item.author_id).collect();
+    let author_ids: Vec<Uuid> = items.iter().map(|item| item.author_id).collect();
     let authors = state.users().author_views(&author_ids, viewer).await;
 
-    let rows: Vec<crate::display::listing::Row> = promoted
+    let rows: Vec<crate::display::listing::Row> = items
         .into_iter()
         .map(|item| crate::display::listing::Row {
             id: Some(item.id),
@@ -510,10 +557,25 @@ async fn render_promoted_listing(
             files: std::collections::HashMap::new(),
         })
         .collect();
+    let has_rows = !rows.is_empty();
     let mut drawn =
-        crate::display::post_list::render(state, viewer, rows, language, &[LIVE_STAGE_ID]).await;
-    drawn.html = format!("<div class=\"front-listing\">{}</div>", drawn.html);
+        crate::display::post_list::render(state, viewer, rows, language, &[LIVE_STAGE_ID], also)
+            .await;
+    drawn.html = if has_rows {
+        format!("<div class=\"front-listing\">{}</div>", drawn.html)
+    } else {
+        String::new()
+    };
     drawn
+}
+
+/// The image of the front page's lead item, the first promoted item when it
+/// is sticky and its `field_image` names a file.
+fn lead_photo(promoted: &[crate::models::Item]) -> Option<Uuid> {
+    let first = promoted.first().filter(|item| item.sticky != 0)?;
+    crate::content::file_refs::file_field_values(first.fields.get("field_image"))
+        .into_iter()
+        .next()
 }
 
 #[cfg(test)]
