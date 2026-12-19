@@ -68,8 +68,8 @@ const NO_STORE: &str = "no-store, private";
 /// the hashed name.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route(PREVIEW_PAGE, get(preview_page))
-        .route(PREVIEW_SHEET, get(preview_sheet))
+        .route("/_theme/preview", get(preview_page))
+        .route("/_theme/preview.css", get(preview_sheet))
         .route("/_theme/{name}", get(serve_sheet))
 }
 
