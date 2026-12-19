@@ -67,8 +67,9 @@ pub(crate) fn file_fields(definitions: &[FieldDefinition]) -> Vec<String> {
 
 /// The references `fields` hold, given the item type's field definitions:
 /// each `(field, id)` once, in order. A reference value is a uuid string,
-/// `{"target_id": …}` or `{"value": …}`, or a list of those; anything else
-/// names nothing.
+/// `{"target_id": …}` or `{"value": …}`, or a list of those; a `File` value
+/// is what `file_refs::file_field_ids` reads (a file id or a list of them);
+/// anything else names nothing.
 pub(crate) fn references_in(
     fields: &Value,
     definitions: &[FieldDefinition],
@@ -76,7 +77,12 @@ pub(crate) fn references_in(
     let mut out = BTreeSet::new();
     for definition in definitions.iter().filter(|d| names_items(d)) {
         let mut ids = BTreeSet::new();
-        if let Some(value) = fields.get(&definition.field_name) {
+        let value = fields.get(&definition.field_name);
+        if matches!(definition.field_type, FieldType::File) {
+            // A `File` value as the file references read it, so the index
+            // names the media item of exactly the files the item attaches.
+            ids.extend(crate::content::file_refs::file_field_ids(value));
+        } else if let Some(value) = value {
             ids_in(value, &mut ids);
         }
         out.extend(

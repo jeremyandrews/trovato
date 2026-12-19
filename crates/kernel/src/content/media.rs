@@ -41,7 +41,7 @@ use std::collections::BTreeSet;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgConnection;
 use tokio_stream::StreamExt;
 use tracing::{debug, warn};
 use trovato_sdk::types::{FieldDefinition, FieldType};
@@ -372,10 +372,12 @@ fn external_host(uri: &str) -> Option<String> {
 ///
 /// # Errors
 ///
-/// [`InvalidFieldValues`] when an `oembed` source field is not an absolute
-/// `http` or `https` address; or a statement's failure.
+/// [`InvalidFieldValues`] when a file source's file is of a MIME type the
+/// source does not take (a text file as an image), or an `oembed` source
+/// field is not an absolute `http` or `https` address; or a statement's
+/// failure.
 pub async fn fill_metadata(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     storage: Option<&dyn FileStorage>,
     settings: &MediaTypeSettings,
     fields: &mut Value,
@@ -412,7 +414,7 @@ pub async fn fill_metadata(
                  FROM file_managed WHERE id = $1",
             )
             .bind(id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *conn)
             .await
             .context("failed to read the media item's file")?;
             let Some(row) = row else {
@@ -420,6 +422,17 @@ pub async fn fill_metadata(
             };
             if !crate::tenant_scope::admits(row.tenant_id) {
                 return Ok(());
+            }
+            if source.accepts(&row.file.filemime).is_none() {
+                return Err(InvalidFieldValues(vec![FieldValueError::coded(
+                    &settings.source_field,
+                    "shape",
+                    format!(
+                        "is a file of type {}, which the {} source does not take.",
+                        row.file.filemime, source.label
+                    ),
+                )])
+                .into());
             }
             map.extend(file_metadata(storage, source, &row.file).await);
         }
@@ -454,24 +467,61 @@ struct ManagedFileWithTenant {
 }
 
 /// What a writer hands an item model write so it runs [`adopt_files`] in its
-/// transaction: the write's `File` values and the store their bytes are in.
+/// transaction, beside the file references the write records: the store the
+/// files' bytes are in, and the media settings of the item's own type.
 #[derive(Clone, Copy)]
 pub struct Adoption<'a> {
-    /// The file ids the write's `File` fields hold.
-    pub file_ids: &'a [Uuid],
     /// The file store, for an image's dimensions; `None` leaves them empty.
     pub storage: Option<&'a dyn FileStorage>,
+    /// The `settings.media` of the item's type when it is a media type.
+    pub media: Option<&'a MediaTypeSettings>,
 }
 
 impl Adoption<'_> {
-    /// [`adopt_files`] for `item` with this write's files.
+    /// [`adopt_files`] for `item` with the files `refs` holds.
     ///
     /// # Errors
     ///
-    /// A statement's failure.
-    pub async fn run(self, conn: &mut PgConnection, item: ItemRow<'_>) -> Result<Vec<Uuid>> {
-        adopt_files(conn, item, self.file_ids, self.storage).await
+    /// As [`adopt_files`].
+    pub(crate) async fn run(
+        self,
+        conn: &mut PgConnection,
+        item: ItemRow<'_>,
+        refs: &crate::content::file_refs::FileReferences,
+    ) -> Result<Vec<Uuid>> {
+        adopt_files(conn, item, &refs.ids, self.storage, self.media).await
     }
+}
+
+/// The `settings.media` of `item_type` when it is a network type of kind
+/// media; `None` for any other type. One statement.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub async fn type_settings(
+    conn: &mut PgConnection,
+    item_type: &str,
+) -> Result<Option<MediaTypeSettings>> {
+    let media: Option<Value> = sqlx::query_scalar(
+        "SELECT COALESCE(settings -> 'media', '{}'::jsonb) FROM item_type \
+         WHERE type = $1 AND kind = $2",
+    )
+    .bind(item_type)
+    .bind(MEDIA_KIND)
+    .fetch_optional(&mut *conn)
+    .await
+    .context("failed to read the item type's media settings")?;
+    Ok(media.map(settings_or_empty))
+}
+
+/// `media`, a media type's `settings.media`, parsed; settings that do not
+/// parse name no source and no field, so a write of the type finds neither.
+pub(crate) fn settings_or_empty(media: Value) -> MediaTypeSettings {
+    serde_json::from_value(media).unwrap_or(MediaTypeSettings {
+        source: String::new(),
+        source_field: String::new(),
+    })
 }
 
 /// A media type as [`adopt_files`] chooses among them.
@@ -504,34 +554,49 @@ fn type_for<'a>(types: &'a [MediaType], mime: &str) -> Option<&'a MediaType> {
 /// Give every file of `file_ids` that `item` attaches through a `File` value,
 /// and that no media item owns, a media item that owns it, inside the write's
 /// transaction on `conn`, after the item's row is written and before its
-/// side effects ([`crate::content::item_write::apply_row_effects`]), so the
-/// reference index maps the `File` value to its media item.
+/// side effects ([`crate::content::item_write::apply_row_effects`]).
 ///
 /// `file_ids` are the `File` values of the write (what
-/// `file_refs::extract_file_references` found). A file
+/// `file_refs::extract_file_references` found), and `media` the
+/// `settings.media` of the item's type when it is a media type. A file
 /// another site holds, or that a media item owns already, is left as it is:
 /// a file is owned once. On a media item, the files of its own source field
-/// become its own. Any other file gets a new media item: of the media type
-/// whose source accepts its MIME type most closely, unpublished, on Live,
-/// authored by the file's uploader, titled from the file name, in the
-/// item's site and language, with its source field and metadata written, a
-/// `file_reference` row of its own, and a revision when the item has one. A file no media type accepts (no
-/// media type is installed) stays unowned.
+/// become its own, and one another media item owns already refuses the
+/// write. Any other file gets a new media item: of the media type whose
+/// source accepts its MIME type most closely, unpublished, on Live, authored
+/// by the file's uploader, titled from the file name, in the item's site and
+/// language, with its source field and metadata written, a `file_reference`
+/// row of its own, and a revision when the item has one. A file no media
+/// type accepts (none is installed: the `trovato_media` plugin is not
+/// enabled) stays unowned, and is logged as a warning when media types
+/// exist.
+///
+/// When a media item is made, the item's references are written again from
+/// what it holds now (`references::rewrite`), so the
+/// index names the new media item even when the write left the item's
+/// values as they were (a file attached before media were items).
 ///
 /// No statement runs when `file_ids` is empty; otherwise one locks the
-/// unowned files, and when there are any, one reads the media types and one
-/// writes each new media item with its revision and the file's owner.
+/// unowned files (`FOR NO KEY UPDATE`: the file reference a write inserts
+/// first holds a key share lock on the file, which this does not wait on,
+/// so two writes attaching one file queue here rather than deadlock), one
+/// checks a media item's own files, and when any file is unowned, one reads
+/// the media types and one writes each new media item with its revision and
+/// the file's owner.
 ///
 /// Returns the media items made.
 ///
 /// # Errors
 ///
-/// A statement's failure; the caller's transaction rolls back.
+/// [`InvalidFieldValues`] when a media item's own source file is another
+/// media item's; or a statement's failure. The caller's transaction rolls
+/// back.
 pub async fn adopt_files(
     conn: &mut PgConnection,
     item: ItemRow<'_>,
     file_ids: &[Uuid],
     storage: Option<&dyn FileStorage>,
+    media: Option<&MediaTypeSettings>,
 ) -> Result<Vec<Uuid>> {
     if file_ids.is_empty() {
         return Ok(Vec::new());
@@ -541,13 +606,49 @@ pub async fn adopt_files(
     let unowned: Vec<ManagedFile> = sqlx::query_as(
         "SELECT f.id, f.owner_id, f.filename, f.filemime, f.filesize, f.uri \
          FROM file_managed f JOIN item i ON i.id = $1 AND f.tenant_id = i.tenant_id \
-         WHERE f.id = ANY($2) AND f.media_id IS NULL ORDER BY f.id FOR UPDATE OF f",
+         WHERE f.id = ANY($2) AND f.media_id IS NULL ORDER BY f.id FOR NO KEY UPDATE OF f",
     )
     .bind(item.id)
     .bind(file_ids)
     .fetch_all(&mut *conn)
     .await
     .context("failed to read the files the item attaches")?;
+
+    // A media item's own source field files are its own, and never another
+    // media item's: read after the lock above, so a concurrent claim of the
+    // same file has committed and is seen.
+    let own: BTreeSet<Uuid> = media
+        .map(|m| {
+            file_field_ids(item.fields.get(&m.source_field))
+                .into_iter()
+                .filter(|id| file_ids.contains(id))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(media) = media
+        && !own.is_empty()
+    {
+        let own_ids: Vec<Uuid> = own.iter().copied().collect();
+        let taken: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM file_managed \
+             WHERE id = ANY($1) AND media_id IS NOT NULL AND media_id <> $2 LIMIT 1",
+        )
+        .bind(&own_ids)
+        .bind(item.id)
+        .fetch_optional(&mut *conn)
+        .await
+        .context("failed to read the owners of the media item's files")?;
+        if let Some(file) = taken {
+            warn!(item = %item.id, %file, "media: the source file is another media item's");
+            return Err(InvalidFieldValues(vec![FieldValueError::coded(
+                &media.source_field,
+                "shape",
+                "is the file of another media item: a file belongs to one media item; \
+                 use that media item, or upload the file again.",
+            )])
+            .into());
+        }
+    }
     if unowned.is_empty() {
         return Ok(Vec::new());
     }
@@ -557,6 +658,7 @@ pub async fn adopt_files(
             .fetch_all(&mut *conn)
             .await
             .context("failed to read the media types")?;
+    let installed = rows.len();
     let types: Vec<MediaType> = rows
         .into_iter()
         .filter_map(|(name, settings)| {
@@ -570,16 +672,6 @@ pub async fn adopt_files(
         })
         .collect();
 
-    // A media item's own source field files are its own.
-    let own: BTreeSet<Uuid> = types
-        .iter()
-        .find(|t| t.name == item.item_type)
-        .map(|t| {
-            file_field_ids(item.fields.get(&t.settings.source_field))
-                .into_iter()
-                .collect()
-        })
-        .unwrap_or_default();
     let mine: Vec<Uuid> = unowned
         .iter()
         .filter(|f| own.contains(&f.id))
@@ -599,7 +691,16 @@ pub async fn adopt_files(
     let mut made = Vec::new();
     for file in unowned.iter().filter(|f| !own.contains(&f.id)) {
         let Some(media_type) = type_for(&types, &file.filemime) else {
-            debug!(file = %file.id, mime = %file.filemime, "media: no media type accepts the file");
+            // With no media type at all, media are not in use on this site
+            // (`trovato_media` is not enabled): a file stays a plain file.
+            if installed == 0 {
+                debug!(file = %file.id, "media: no media type is installed");
+            } else {
+                warn!(
+                    file = %file.id, mime = %file.filemime,
+                    "media: no media type accepts the attached file, which stays unowned"
+                );
+            }
             continue;
         };
         let mut fields = Map::new();
@@ -661,6 +762,10 @@ pub async fn adopt_files(
     }
     if !made.is_empty() {
         debug!(item = %item.id, count = made.len(), "media: made media items for attached files");
+        // The item's `File` values name the media items just made: its
+        // references are written from what it holds now, whether or not the
+        // write changed them.
+        crate::content::references::rewrite(conn, &[item.id], false).await?;
     }
     Ok(made)
 }

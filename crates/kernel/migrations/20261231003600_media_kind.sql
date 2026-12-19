@@ -23,17 +23,23 @@ ON CONFLICT (name) DO NOTHING;
 ALTER TABLE file_managed
     ADD COLUMN media_id UUID REFERENCES item(id) ON DELETE SET NULL;
 
--- A file's deletion takes the media item whose source it is: a media item
--- whose current source field holds the file has nothing left to be. A media
--- item that holds a newer file (its source was replaced in a later revision)
--- is kept; the earlier file was only its past.
+-- A file's deletion takes the media item made for it and never touched
+-- since: one whose current source field holds the file, that is unpublished,
+-- and that has at most the one revision it was made with. That item is the
+-- record of an attachment, with nothing of anyone's own in it, and nothing
+-- left to be once its file is gone. Any other media item is kept, its file
+-- gone: one someone published or edited is theirs to delete, through the
+-- item's own delete and its access check, and one whose source was replaced
+-- in a later revision holds a newer file.
 CREATE OR REPLACE FUNCTION file_managed_delete_media() RETURNS trigger AS $$
 BEGIN
     IF OLD.media_id IS NOT NULL THEN
         DELETE FROM item i USING item_type t
         WHERE i.id = OLD.media_id
           AND t.type = i.type
-          AND i.fields ->> (t.settings -> 'media' ->> 'source_field') = OLD.id::text;
+          AND i.status = 0
+          AND i.fields ->> (t.settings -> 'media' ->> 'source_field') = OLD.id::text
+          AND (SELECT count(*) FROM item_revision r WHERE r.item_id = i.id) <= 1;
     END IF;
     RETURN OLD;
 END;

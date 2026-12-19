@@ -270,14 +270,7 @@ pub(crate) async fn load_type_checks(
             None,
         ));
     };
-    let media = media.map(|m| {
-        serde_json::from_value::<crate::content::media::MediaTypeSettings>(m).unwrap_or(
-            crate::content::media::MediaTypeSettings {
-                source: String::new(),
-                source_field: String::new(),
-            },
-        )
-    });
+    let media = media.map(crate::content::media::settings_or_empty);
     let definitions: Vec<FieldDefinition> = match fields {
         Some(serde_json::Value::Array(defs)) => defs
             .into_iter()

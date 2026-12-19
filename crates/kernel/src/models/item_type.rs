@@ -88,6 +88,24 @@ pub struct CreateItemType {
     pub kind: String,
 }
 
+impl ItemType {
+    /// Refuse a written row of kind media whose `settings.media` names no
+    /// known source or source field
+    /// ([`crate::content::media::check_type_settings`]): what a writer that
+    /// merges into a stored definition (keeping its kind, patching its
+    /// settings, changing its fields) checks before it commits.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the media settings, naming the type.
+    pub(crate) fn refuse_invalid_media(&self) -> Result<()> {
+        if self.kind == crate::content::kind::MEDIA_KIND {
+            crate::content::media::check_type_settings(&self.type_name, &self.settings)?;
+        }
+        Ok(())
+    }
+}
+
 impl CreateItemType {
     /// Refuse a kind the registry does not hold, a kind other than content
     /// on a site's own type (a site's types are not in `item_type`, whose kind
@@ -391,12 +409,15 @@ impl ItemType {
                  RETURNING {NETWORK_COLS}"
             ),
         };
-        Self::bind_input(
+        // A stored media type keeps its kind through an upsert that does not
+        // set it: the row written is checked, before it commits.
+        let mut tx = pool.begin().await.context("failed to start a type write")?;
+        let row = Self::bind_input(
             sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql)),
             input,
             site,
         )
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| match e {
             // The database refuses a change of kind for a type with items.
@@ -409,7 +430,12 @@ impl ItemType {
                 )
             }
             e => anyhow::Error::new(e).context("failed to upsert item type"),
-        })
+        })?;
+        row.refuse_invalid_media()?;
+        tx.commit()
+            .await
+            .context("failed to commit the type write")?;
+        Ok(row)
     }
 
     /// Create or update a content type a plugin declares, in one statement.

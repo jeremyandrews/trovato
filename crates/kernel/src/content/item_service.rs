@@ -859,12 +859,16 @@ impl ItemService {
         self.inner.file_storage.get().map(|s| s.as_ref())
     }
 
-    /// The files a write's `File` values attach, for its model write to give
-    /// each a media item ([`crate::content::media::adopt_files`]).
-    fn adoption<'a>(&'a self, refs: &'a FileReferences) -> crate::content::media::Adoption<'a> {
+    /// What a model write needs to give the files its `File` values attach a
+    /// media item each ([`crate::content::media::adopt_files`]), for an item
+    /// whose type's media settings are `media`.
+    fn adoption<'a>(
+        &'a self,
+        media: Option<&'a crate::content::media::MediaTypeSettings>,
+    ) -> crate::content::media::Adoption<'a> {
         crate::content::media::Adoption {
-            file_ids: &refs.ids,
             storage: self.file_storage(),
+            media,
         }
     }
 
@@ -1290,11 +1294,24 @@ impl ItemService {
                     warn!(user_id = %user.id, stage = %stage, "create refused: media items are Live only");
                     return Err(crate::content::media::MediaLiveOnly.into());
                 }
-                _ => input.stage_id = Some(LIVE_STAGE_ID),
+                Some(_) => {}
+                // Naming no stage puts a media item on Live, not on the
+                // default stage: a move from the default, decided as an
+                // explicit one is above.
+                None => {
+                    let view = self.stage_view().await?;
+                    let from = view.default_stage();
+                    if from != LIVE_STAGE_ID && !self.may_move(&view, from, LIVE_STAGE_ID, user) {
+                        warn!(user_id = %user.id, "create refused: no transition to Live for a media item");
+                        anyhow::bail!("access denied");
+                    }
+                    input.stage_id = Some(LIVE_STAGE_ID);
+                }
             }
             if let Some(fields) = input.fields.as_mut() {
+                let mut conn = self.inner.pool.acquire().await?;
                 crate::content::media::fill_metadata(
-                    &self.inner.pool,
+                    &mut conn,
                     self.file_storage(),
                     media,
                     fields,
@@ -1313,7 +1330,7 @@ impl ItemService {
             moderated_state.as_deref(),
             group,
             retention_days,
-            Some(self.adoption(&refs)),
+            Some(self.adoption(media.as_ref())),
         )
         .await?;
 
@@ -1519,14 +1536,18 @@ impl ItemService {
     /// go through [`Self::create`]. `previous` is the stored fields on a
     /// change, as on an update: a value the write leaves as it was is not
     /// judged again. `titles` are the title written and the stored one, for
-    /// the type's rules and title constraints.
+    /// the type's rules and title constraints. With the references, the
+    /// type's media settings when it is a media type.
     pub(crate) async fn check_imported_fields(
         &self,
         item_type: &str,
         fields: &mut serde_json::Value,
         previous: Option<&serde_json::Value>,
         titles: Titles<'_>,
-    ) -> Result<FileReferences> {
+    ) -> Result<(
+        FileReferences,
+        Option<crate::content::media::MediaTypeSettings>,
+    )> {
         self.validate_page_builder_fields(
             item_type,
             Some(fields),
@@ -1539,7 +1560,7 @@ impl ItemService {
             .await?;
         self.checked_file_references(item_type, Some(fields), previous, titles)
             .await
-            .map(|(refs, _, _)| refs)
+            .map(|(refs, _, media)| (refs, media))
     }
 
     /// Change a stored item from type `from` to type `to` inside the
@@ -2823,7 +2844,7 @@ impl ItemService {
             input: input.title.as_deref().unwrap_or(stored_title),
             stored: Some(stored_title),
         };
-        let (refs, locked) = match input.fields.as_mut() {
+        let (refs, locked, media) = match input.fields.as_mut() {
             Some(fields) => {
                 let (refs, locked, media) = self
                     .checked_file_references(
@@ -2838,8 +2859,9 @@ impl ItemService {
                 // A media item's source writes its metadata when its source
                 // field changes, and keeps the stored metadata otherwise.
                 if let Some(media) = &media {
+                    let mut conn = self.inner.pool.acquire().await?;
                     crate::content::media::fill_metadata(
-                        &self.inner.pool,
+                        &mut conn,
                         self.file_storage(),
                         media,
                         fields,
@@ -2847,7 +2869,7 @@ impl ItemService {
                     )
                     .await?;
                 }
-                (Some(refs), Some(locked))
+                (Some(refs), Some(locked), media)
             }
             // A save that gives a title writes it, even one equal to the
             // title it read: judged again under the row lock, it cannot put
@@ -2863,9 +2885,9 @@ impl ItemService {
                     stored,
                     titles,
                 )?;
-                (None, locked)
+                (None, locked, None)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         crate::content::item_checks::test_hooks::after_first_check().await;
 
@@ -2894,7 +2916,8 @@ impl ItemService {
                 moderated_state.as_deref(),
                 base,
                 locked.as_ref(),
-                refs.as_ref().map(|refs| self.adoption(refs)),
+                refs.as_ref()
+                    .map(|refs| (self.adoption(media.as_ref()), refs)),
             )
             .await?;
             let mut staged = existing;
@@ -2949,7 +2972,7 @@ impl ItemService {
             refs.as_ref(),
             moderated_state.as_deref(),
             locked.as_ref(),
-            refs.as_ref().map(|refs| self.adoption(refs)),
+            Some(self.adoption(media.as_ref())),
         )
         .await?;
 

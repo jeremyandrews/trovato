@@ -329,13 +329,11 @@ async fn reference_effects(
     let wanted = references::references_in(new.fields, definitions);
     let files = references::file_fields(definitions);
     let unchanged = match old {
-        // A `File` value names whichever media item owns its file now, which
-        // this write may just have made (`media::adopt_files`): its rows are
-        // written again whenever the item's values change.
+        // A media item made for a file this write attaches has had the
+        // item's rows written already (`media::adopt_files`).
         Some(o) => {
             stage == WriteStage::Row
                 && !retyped
-                && !wanted.iter().any(|(field, _)| files.contains(field))
                 && references::references_in(o.fields, definitions) == wanted
         }
         // A new item: nothing to delete.

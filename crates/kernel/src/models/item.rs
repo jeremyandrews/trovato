@@ -566,8 +566,8 @@ impl Item {
             item_type: &input.item_type,
             fields: &fields,
         };
-        if let Some(adoption) = adoption {
-            adoption.run(&mut tx, row).await?;
+        if let (Some(adoption), Some(refs)) = (adoption, refs) {
+            adoption.run(&mut tx, row, refs).await?;
         }
         crate::content::item_write::apply_row_effects(
             &mut tx,
@@ -763,8 +763,8 @@ impl Item {
             item_type: &item_type,
             fields: &fields,
         };
-        if let Some(adoption) = adoption {
-            adoption.run(&mut tx, row).await?;
+        if let (Some(adoption), Some(refs)) = (adoption, refs) {
+            adoption.run(&mut tx, row, refs).await?;
         }
         crate::content::item_write::apply_row_effects_listed(
             &mut tx,
@@ -1213,7 +1213,10 @@ impl Item {
         moderation_state: Option<&str>,
         base: Option<Uuid>,
         check: Option<&crate::content::item_checks::LockedCheck>,
-        adoption: Option<crate::content::media::Adoption<'_>>,
+        adoption: Option<(
+            crate::content::media::Adoption<'_>,
+            &crate::content::file_refs::FileReferences,
+        )>,
     ) -> Result<(Uuid, String, serde_json::Value)> {
         let revision_id = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
@@ -1276,8 +1279,8 @@ impl Item {
             item_type: &item_type,
             fields: &fields,
         };
-        if let Some(adoption) = adoption {
-            adoption.run(&mut tx, row).await?;
+        if let Some((adoption, refs)) = adoption {
+            adoption.run(&mut tx, row, refs).await?;
         }
         crate::content::item_write::apply_row_effects(
             &mut tx,
