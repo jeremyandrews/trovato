@@ -22,7 +22,7 @@ use crate::gather::{JoinableTable, register_joinable_table};
 pub const MAX_MEMBERS: u32 = 50;
 
 /// The site role every signed in user holds.
-const AUTHENTICATED: &str = "authenticated user";
+const AUTHENTICATED: &str = crate::models::role::well_known::AUTHENTICATED_MACHINE_NAME;
 
 /// Make `group_relationship` and `group_stats` reachable from a gather
 /// relationship. Idempotent; the group service calls it when it is built.

@@ -160,7 +160,7 @@ changed or were wrong are marked **changed**.
   tile saved in a stage is never shown in that stage's preview.
 - **Changed (BG101)**: one statement, `Tile::list_active`, loads every active
   tile of the stage and the page groups them by region, so the cost is one
-  statement on every page, warm or cold (`crates/kernel/tests/fixtures/performance_counts.toml`);
+  statement on every page, warm or cold (`crates/kernel/tests/fixtures/performance_counts/`);
   tiles are not cached. It was `Tile::list_by_region`, once per region.
 - The brief says tiles are "placed into slots". In Trovato a slot is a
   provider slot ([slots.md](slots.md)); tiles are placed into a theme's
@@ -761,7 +761,7 @@ per region.
   item's access for the viewer (the tile Kind rule, below), then render.
 - Statement count: before BG101 four tile statements on every page that renders
   regions, warm and cold (the front, item, category and search pages of
-  `performance_counts.toml`; feeds render none); after BG15r, **0 warm and 2
+  `performance_counts/`; feeds render none); after BG15r, **0 warm and 2
   cold** (3 cold in another language), independent of the number of
   placements. The same pages gain one cache lookup each (`cache_gets` + 1, and
   `cache_misses` + 1 cold), which the fixture records. Because
@@ -874,7 +874,7 @@ needs it.
   targets and paths, which is skipped when no link has one, as today; and, for
   a language other than the default, one for the translations, reading the
   link items' own translations and the targets' translated titles in one
-  statement. **Today**: `performance_counts.toml` records one cold menu
+  statement. **Today**: `performance_counts/` records one cold menu
   statement (`select:menu_link:17337ab4`) because its seed has no links, two
   with links, three in another language. **After**: the same, one, two and
   three. Warm pages run **0** menu statements, as today. Per viewer filtering
@@ -1151,7 +1151,7 @@ on `kind` and built concurrently in `-- no-transaction` migrations.
 No statement uses `OFFSET`. Counts shown to editors come from `item_aggregate`
 or are not shown.
 
-Page statement budgets (from `performance_counts.toml`, recorded by each
+Page statement budgets (from `performance_counts/`, recorded by each
 part):
 
 | Page part | Today | After | Recorded by |
@@ -1586,7 +1586,7 @@ store), BG11u (stages for non content kinds).
 17. **Three paths, compiled globs and the tile cache (BG15r).**
     Scope: pages pass the alias, system path and unprefixed path; the full
     glob grammar; one `RegexSet` per region; the tile cache with
-    `CacheKind::Tiles`; `performance_counts.toml` updated (statements and
+    `CacheKind::Tiles`; `performance_counts/` updated (statements and
     cache counters); `tile_render_count_test.rs`.
     Migration: none.
     Tests first: `crates/kernel/tests/tile_conditions_test.rs`: a rule

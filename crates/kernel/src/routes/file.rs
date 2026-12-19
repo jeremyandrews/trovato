@@ -640,8 +640,8 @@ async fn read_upload_part(
     Ok((None, None, None))
 }
 
-/// The status for an upload the service refused: 413 or 415 for a file at
-/// fault ([`UploadRejected`]), 500 for anything else.
+/// The status for an upload the service refused: 413, 415 or 422 for a file at
+/// fault (503 when it could not be scanned) ([`UploadRejected`]), 500 for anything else.
 ///
 /// `pub(crate)`: the plugin-api route reuses this for the same decision on a
 /// multipart file part, so the two surfaces answer identically for the same
@@ -650,6 +650,8 @@ pub(crate) fn upload_error_status(e: &anyhow::Error) -> StatusCode {
     match e.downcast_ref::<UploadRejected>() {
         Some(UploadRejected::TooLarge(_)) => StatusCode::PAYLOAD_TOO_LARGE,
         Some(UploadRejected::Type(_)) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        Some(UploadRejected::Infected(_)) => StatusCode::UNPROCESSABLE_ENTITY,
+        Some(UploadRejected::NotScanned(_)) => StatusCode::SERVICE_UNAVAILABLE,
         None => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

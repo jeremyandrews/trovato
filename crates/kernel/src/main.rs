@@ -183,6 +183,12 @@ enum Commands {
         #[command(subcommand)]
         action: ReferencesAction,
     },
+    /// The aggregate store (`item_aggregate`): counts kept as items change,
+    /// and the tag index they move with.
+    Aggregates {
+        #[command(subcommand)]
+        action: AggregatesAction,
+    },
     /// Item and revision management commands.
     Item {
         #[command(subcommand)]
@@ -555,8 +561,8 @@ enum SiteRoleAction {
     },
     /// Take permissions from one of the site's roles, printing how many it
     /// held; with no `--permission`, delete a role the site added. The roles
-    /// every site has (`owner`, `author`, `moderator`, `anonymous user`,
-    /// `authenticated user`) are never deleted.
+    /// every site has (`owner`, `author`, `moderator`, `anonymous`,
+    /// `authenticated`) are never deleted.
     Remove {
         /// The site's machine name.
         machine_name: String,
@@ -820,6 +826,23 @@ enum ReferencesAction {
 }
 
 #[derive(Subcommand)]
+enum AggregatesAction {
+    /// Recount the aggregates from their source, online: for `tagged`, the
+    /// tag index is rewritten from the items' fields (1,000 items per
+    /// transaction), then each tag's count is recounted in its own short
+    /// transaction under the count's row lock, so no write made meanwhile is
+    /// lost or counted twice. Safe to run on a live site, and again. Run once
+    /// after upgrading to the release that adds the store, and to repair it.
+    Rebuild {
+        /// The aggregate to rebuild (`tagged`); every one otherwise.
+        name: Option<String>,
+        /// Rebuild only this site (its machine name); every site otherwise.
+        #[arg(long)]
+        site: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum LocaleAction {
     /// Import a gettext `.po` file's translations of the interface into one
     /// language: every translated entry, added or replacing the one stored.
@@ -948,14 +971,14 @@ enum UserAction {
     RoleAdd {
         /// Username.
         username: String,
-        /// Role name.
+        /// Role machine name (as `trovato user roles` lists it).
         role: String,
     },
     /// Take a role away from a user.
     RoleRemove {
         /// Username.
         username: String,
-        /// Role name.
+        /// Role machine name (as `trovato user roles` lists it).
         role: String,
     },
     /// List the roles a user holds.
@@ -1232,6 +1255,7 @@ async fn main() -> Result<()> {
         Some(Commands::Domain { action }) => run_domain_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::References { action }) => run_references_command(action).await,
+        Some(Commands::Aggregates { action }) => run_aggregates_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
         Some(Commands::Stage { action }) => run_stage_command(action).await,
         Some(Commands::Drupal { action }) => run_drupal_command(action).await,
@@ -2116,8 +2140,11 @@ async fn wait_for_schema(
     listener
         .set_nonblocking(true)
         .context("failed to configure the listening socket")?;
+    // The address the socket really holds, as "Server listening" reports it
+    // later: a `PORT=0` server waiting here is reachable only on this port.
+    let bound = listener.local_addr().unwrap_or(addr);
     let waiting = WaitingServer::start(listener).context("failed to share the listening socket")?;
-    info!(%addr, "MIGRATE_ON_START=false: checking the schema; answering probes only until it is ready");
+    info!(%addr, %bound, "MIGRATE_ON_START=false: checking the schema; answering probes only until it is ready");
 
     let signal = signalled(stop_signal);
     tokio::pin!(signal);
@@ -2479,7 +2506,14 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
                 &config.files_url,
             )?,
         )
-        .with_upload_ceiling(config.runtime.upload_max_file_size),
+        .with_upload_ceiling(config.runtime.upload_max_file_size)
+        .with_scan_unavailable(
+            config
+                .slots
+                .providers(trovato_kernel::slots::FILE_SCAN)
+                .iter()
+                .any(|p| matches!(p, trovato_kernel::slots::Provider::Plugin(_))),
+        ),
     );
     // Plugin config tables are named in the manifests on disk.
     let plugins = config_storage::PluginConfigSet::discover(&config.plugins_dirs).await;
@@ -2670,9 +2704,12 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 services::role::record_membership(&audit, user.id, role.id, &name, "added").await;
             }
             if already {
-                println!("User '{username}' already had role '{}'.", role.name);
+                println!(
+                    "User '{username}' already had role '{}'.",
+                    role.machine_name
+                );
             } else {
-                println!("User '{username}' now has role '{}'.", role.name);
+                println!("User '{username}' now has role '{}'.", role.machine_name);
                 println!(
                     "{}",
                     bump_from_cli(&config, &[CacheKind::Permissions]).await
@@ -2690,7 +2727,10 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                     .await?;
             tx.commit().await?;
             services::role::record_membership(&audit, user.id, role.id, &name, "removed").await;
-            println!("User '{username}' no longer has role '{}'.", role.name);
+            println!(
+                "User '{username}' no longer has role '{}'.",
+                role.machine_name
+            );
             println!(
                 "{}",
                 bump_from_cli(&config, &[CacheKind::Permissions]).await
@@ -2726,7 +2766,7 @@ async fn run_user_command(action: UserAction) -> Result<()> {
             } else {
                 println!("User '{username}' holds {} role(s):", roles.len());
                 for role in roles {
-                    println!("  {}", role.name);
+                    println!("  {}", role.machine_name);
                 }
             }
         }
@@ -3330,7 +3370,7 @@ async fn create_user_from_cli(
     .await;
     let mut roles = Vec::new();
     for name in &account.roles {
-        match models::Role::find_by_name(state.db(), name).await? {
+        match models::Role::find_by_machine_name(state.db(), name).await? {
             Some(role) => roles.push(role),
             None => problems.push(form::ValidationError::form(format!(
                 "Role '{name}' not found."
@@ -3368,7 +3408,7 @@ async fn create_user_from_cli(
     let mut missing = Vec::new();
     for role in &roles {
         if let Err(e) = state.roles().assign_to_user(user.id, role.id).await {
-            missing.push((role.name.as_str(), e));
+            missing.push((role.machine_name.as_str(), e));
         }
     }
     if !missing.is_empty() {
@@ -3395,7 +3435,7 @@ async fn create_user_from_cli(
     let status = if account.blocked { "blocked" } else { "active" };
     println!("Created {status} user '{}' ({}).", user.name, user.id);
     if !roles.is_empty() {
-        let names: Vec<&str> = roles.iter().map(|r| r.name.as_str()).collect();
+        let names: Vec<&str> = roles.iter().map(|r| r.machine_name.as_str()).collect();
         println!("Roles: {}.", names.join(", "));
     }
     if user.pass.is_empty() {
@@ -4068,7 +4108,9 @@ async fn run_stage_command(action: StageAction) -> Result<()> {
 
 /// Resolve a username and a role name, or say which one was not found.
 ///
-/// Both lookups are by name rather than id, because a name is what an operator
+/// The role is found by its machine name, never its label: a label can be
+/// renamed and a machine name cannot. Both lookups are by name rather than id,
+/// because a name is what an operator
 /// has in front of them. Naming the missing one matters: "not found" on its own
 /// leaves them checking both.
 async fn find_user_and_role(
@@ -4079,7 +4121,7 @@ async fn find_user_and_role(
     let user = models::User::find_by_name(pool, username)
         .await?
         .context(format!("User '{username}' not found."))?;
-    let role = models::Role::find_by_name(pool, role)
+    let role = models::Role::find_by_machine_name(pool, role)
         .await?
         .context(format!("Role '{role}' not found."))?;
     Ok((user, role))
@@ -4407,6 +4449,29 @@ async fn run_references_command(action: ReferencesAction) -> Result<()> {
                     "Rebuilt the references of {} items on '{name}': {} references.",
                     report.items, report.references
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `trovato aggregates rebuild`.
+async fn run_aggregates_command(action: AggregatesAction) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    match action {
+        AggregatesAction::Rebuild { name, site } => {
+            let report =
+                trovato_kernel::aggregate::rebuild_site(&pool, name.as_deref(), site.as_deref())
+                    .await?;
+            println!("Indexed the tags of {} items.", report.items);
+            for (name, keys) in &report.keys {
+                println!("Recounted {keys} keys of '{name}'.");
+            }
+            if report.orphans > 0 {
+                println!("Deleted {} counts of deleted tags.", report.orphans);
             }
         }
     }

@@ -33,7 +33,7 @@ async fn grants(conn: &mut sqlx::PgConnection, account: Uuid, tenant: Uuid) -> R
          UNION \
          SELECT rp.permission FROM role_permissions rp \
            JOIN roles r ON r.id = rp.role_id \
-          WHERE r.tenant_id = $2 AND r.local_name = 'system' AND $2 <> $3 \
+          WHERE r.tenant_id = $2 AND r.machine_name = 'system' AND $2 <> $3 \
             AND EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND u.tenant_id = $2 AND u.service_kind = 'system')",
     )
     .bind(account)

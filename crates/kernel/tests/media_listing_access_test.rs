@@ -35,8 +35,8 @@ use trovato_kernel::models::{CreateItem, ItemType};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
-const AUTH: &str = "authenticated user";
-const ANON: &str = "anonymous user";
+const AUTH: &str = "authenticated";
+const ANON: &str = "anonymous";
 
 /// Everything the test made, removed by [`Fixture::cleanup`].
 #[derive(Clone)]

@@ -433,7 +433,7 @@ it.
 | Feature | Kind | Code | Ritrovo uses it | Taught |
 | :- | :- | :- | :- | :- |
 | `trovato generate` (deterministic synthetic site) | developer/operator | `crates/kernel/src/generate.rs` | no | P8.6 |
-| Deterministic per-page statement count tests | internal | `crates/kernel/tests/fixtures/performance_counts.toml` | no | not taught: internal (no user or developer action) |
+| Deterministic per-page statement count tests | internal | `crates/kernel/tests/fixtures/performance_counts/` | no | not taught: internal (no user or developer action) |
 | Server-Timing breakdown (`SERVER_TIMING`), slow request log | operator/admin | `crates/kernel/src/middleware/query_profiler.rs` | no | P8.3 |
 | Field query benchmark (1M items) | developer | `benchmarks/field-queries` | no | not taught: internal (no user or developer action) |
 | Gather limits (`GATHER_MAX_PAGE_SIZE`, `GATHER_ACCESS_MAX_SCAN`) | operator | `crates/kernel/src/config.rs` | no | P10 |
