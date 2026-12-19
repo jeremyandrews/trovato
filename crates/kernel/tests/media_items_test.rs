@@ -600,13 +600,41 @@ fn a_plugin_save_item_adopts_its_file_once() {
         );
 
         items
-            .update(id, set_fields(fields), &admin())
+            .update(id, set_fields(fields.clone()), &admin())
             .await
             .expect("save the item again")
             .expect("the item exists");
         assert_eq!(
             assert_one_owner(&fixture, file, "bg15ca-plugin.png").await,
             owner
+        );
+
+        // The plugin saves the same file again, in a second item: the file
+        // keeps its one owner, which both items use.
+        let result = dispatcher
+            .dispatch_to_plugin(
+                "tap_queue_worker",
+                &payload.to_string(),
+                "test_item_writer",
+                RequestState::new(admin(), services.clone()),
+            )
+            .await
+            .expect("the fixture ran again");
+        let out: Value = serde_json::from_str(&result.output).unwrap();
+        let second: Uuid = out["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the plugin created a second item: {out}"))
+            .parse()
+            .unwrap();
+        fixture.own_item(second);
+        assert_ne!(second, id);
+        assert_eq!(
+            assert_one_owner(&fixture, file, "bg15ca-plugin.png").await,
+            owner
+        );
+        assert_eq!(
+            references_of(app, second).await,
+            vec![(owner, "field_image".to_string())]
         );
     });
 }
@@ -754,5 +782,404 @@ fn a_media_item_is_refused_in_a_stage() {
                 .await
                 .unwrap();
         assert_eq!(pending, 0, "no stage revision was written");
+    });
+}
+
+// =============================================================================
+// One owner per file, whatever the writer
+// =============================================================================
+
+/// Delete item `id` with its revisions, as an item delete leaves the database.
+async fn delete_item_rows(app: &TestApp, id: Uuid) {
+    for sql in [
+        "UPDATE item SET current_revision_id = NULL WHERE id = $1",
+        "DELETE FROM item_revision WHERE item_id = $1",
+        "DELETE FROM item WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(id).execute(&app.db).await.unwrap();
+    }
+}
+
+#[test]
+fn adoption_does_not_wait_on_a_file_references_key_share_lock() {
+    run_test(async {
+        let app = shared_app().await;
+        let fixture = Fixture::new(app).await;
+        let post = fixture.content_type("lock").await;
+        let item = fixture
+            .create(&post, json!({}), None)
+            .await
+            .expect("create the post");
+        let file = fixture
+            .upload("bg15ca-lock.png", "image/png", &png(4, 4))
+            .await;
+
+        // Another write attaching the same file holds what its file
+        // reference's foreign key takes: a key share lock on the file's row.
+        let mut other = app.db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM file_managed WHERE id = $1 FOR KEY SHARE")
+            .bind(file)
+            .execute(&mut *other)
+            .await
+            .unwrap();
+
+        // This write's adoption does not wait on it: two writes of one file
+        // cannot each hold the key share lock and wait for the other's.
+        let mut tx = app.db.begin().await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout = '10s'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let fields = json!({ "field_image": file.to_string() });
+        let made = trovato_kernel::content::media::adopt_files(
+            &mut tx,
+            trovato_kernel::content::item_write::ItemRow {
+                id: item.id,
+                item_type: &post,
+                fields: &fields,
+            },
+            &[file],
+            None,
+            None,
+        )
+        .await
+        .expect("adoption does not wait on a key share lock");
+        tx.commit().await.unwrap();
+        other.rollback().await.unwrap();
+        assert_eq!(made.len(), 1);
+        assert_eq!(owner_of(app, file).await, Some(made[0]));
+    });
+}
+
+#[test]
+fn an_unchanged_save_indexes_the_media_item_it_makes() {
+    run_test(async {
+        let app = shared_app().await;
+        let fixture = Fixture::new(app).await;
+        let post = fixture.content_type("resave").await;
+        let file = fixture
+            .upload("bg15ca-resave.png", "image/png", &png(8, 8))
+            .await;
+        let fields = json!({ "field_image": file.to_string() });
+        let item = fixture
+            .create(&post, fields.clone(), None)
+            .await
+            .expect("create the post");
+        let first = assert_one_owner(&fixture, file, "bg15ca-resave.png").await;
+
+        // A file attached before media were items: no owner, no usage row.
+        delete_item_rows(app, first).await;
+        assert_eq!(owner_of(app, file).await, None);
+        assert!(references_of(app, item.id).await.is_empty());
+
+        // A save that leaves the values as they were gives the file its
+        // media item, and the index the item's usage of it.
+        app.state
+            .items()
+            .update(item.id, set_fields(fields), &admin())
+            .await
+            .expect("save the post unchanged")
+            .expect("the post exists");
+        let owner = assert_one_owner(&fixture, file, "bg15ca-resave.png").await;
+        assert_ne!(owner, first);
+        assert_eq!(
+            references_of(app, item.id).await,
+            vec![(owner, "field_image".to_string())]
+        );
+    });
+}
+
+#[test]
+fn a_media_item_refuses_another_media_items_file_and_a_file_its_source_does_not_take() {
+    run_test(async {
+        let app = shared_app().await;
+        let fixture = Fixture::new(app).await;
+
+        let file = fixture
+            .upload("bg15ca-taken.png", "image/png", &png(6, 6))
+            .await;
+        let first = fixture
+            .create("image", json!({ "file": file.to_string() }), None)
+            .await
+            .expect("create the first image");
+        let refused = fixture
+            .create("image", json!({ "file": file.to_string() }), None)
+            .await
+            .expect_err("a second media item cannot take the file");
+        assert!(
+            format!("{refused:#}").contains("another media item"),
+            "{refused:#}"
+        );
+        assert_eq!(owner_of(app, file).await, Some(first.id));
+        assert_eq!(media_items_holding(app, file).await, vec![first.id]);
+
+        // An image source does not take a text file.
+        let text = fixture
+            .upload("bg15ca-not-an-image.txt", "text/plain", b"plain words")
+            .await;
+        let refused = fixture
+            .create("image", json!({ "file": text.to_string() }), None)
+            .await
+            .expect_err("a text file is not an image");
+        assert!(format!("{refused:#}").contains("text/plain"), "{refused:#}");
+        assert_eq!(owner_of(app, text).await, None, "nothing was written");
+    });
+}
+
+#[test]
+fn every_writer_computes_a_media_items_metadata_and_checks_its_source() {
+    run_test(async {
+        let app = shared_app().await;
+        let fixture = Fixture::new(app).await;
+        let wrong = json!({ "width": 1, "height": 1, "mime": "text/plain", "filesize": 0 });
+
+        // `trovato import` of an image with metadata of its own.
+        let bytes = png(12, 9);
+        let file = fixture.upload("bg15ca-cli.png", "image/png", &bytes).await;
+        let id = Uuid::now_v7();
+        fixture.own_item(id);
+        let mut fields = wrong.clone();
+        fields["file"] = json!(file.to_string());
+        let line = format!("{}\n", import_line(id, "image", &fields));
+        trovato_kernel::import::import(&app.state, line.as_bytes(), false)
+            .await
+            .expect("the import");
+        let stored = Item::find_by_id(&app.db, id).await.unwrap().unwrap();
+        assert_eq!(stored.fields["width"], json!(12));
+        assert_eq!(stored.fields["height"], json!(9));
+        assert_eq!(stored.fields["mime"], json!("image/png"));
+        assert_eq!(stored.fields["filesize"], json!(bytes.len()));
+        assert_eq!(stored.stage_id, LIVE_STAGE_ID);
+        assert_eq!(owner_of(app, file).await, Some(id));
+
+        // A remote media's address is another site's.
+        let remote = Uuid::now_v7();
+        fixture.own_item(remote);
+        let local = json!({ "url": { "uri": "/item/somewhere", "title": "" } });
+        let line = format!("{}\n", import_line(remote, "remote_video", &local));
+        trovato_kernel::import::import(&app.state, line.as_bytes(), false)
+            .await
+            .expect_err("a local address is not a remote media");
+        assert!(Item::find_by_id(&app.db, remote).await.unwrap().is_none());
+
+        // Config import of an image with metadata of its own.
+        let bytes = png(7, 5);
+        let file = fixture
+            .upload("bg15ca-cfg-own.png", "image/png", &bytes)
+            .await;
+        let id = Uuid::now_v7();
+        fixture.own_item(id);
+        let mut fields = wrong;
+        fields["file"] = json!(file.to_string());
+        app.config_storage()
+            .save(&config_item(id, "image", "bg15ca config image", &fields))
+            .await
+            .expect("the config import");
+        let stored = Item::find_by_id(&app.db, id).await.unwrap().unwrap();
+        assert_eq!(stored.fields["width"], json!(7));
+        assert_eq!(stored.fields["height"], json!(5));
+        assert_eq!(stored.fields["mime"], json!("image/png"));
+        assert_eq!(stored.fields["filesize"], json!(bytes.len()));
+        assert_eq!(owner_of(app, file).await, Some(id));
+
+        let remote = Uuid::now_v7();
+        fixture.own_item(remote);
+        app.config_storage()
+            .save(&config_item(remote, "remote_video", "bg15ca local", &local))
+            .await
+            .expect_err("a local address is not a remote media");
+        assert!(Item::find_by_id(&app.db, remote).await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn a_config_import_saves_media_items_before_the_items_that_use_their_files() {
+    run_test(async {
+        let app = shared_app().await;
+        let fixture = Fixture::new(app).await;
+        let post = fixture.content_type("yaml").await;
+        let file = fixture
+            .upload("bg15ca-yaml.png", "image/png", &png(8, 8))
+            .await;
+        // The item that uses the file sorts before its media item.
+        let consumer = Uuid::now_v7();
+        let media = Uuid::now_v7();
+        assert!(consumer < media);
+        fixture.own_item(consumer);
+        fixture.own_item(media);
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        std::fs::write(
+            dir.path().join(format!("item.{consumer}.yml")),
+            format!(
+                "id: {consumer}\ntype: {post}\ntitle: bg15ca consumer\nstatus: 1\n\
+                 fields:\n  field_image: '{file}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(format!("item.{media}.yml")),
+            format!(
+                "id: {media}\ntype: image\ntitle: bg15ca owner\nstatus: 1\n\
+                 fields:\n  file: '{file}'\n"
+            ),
+        )
+        .unwrap();
+
+        for round in ["first", "second"] {
+            trovato_kernel::config_storage::yaml::import_config(
+                app.config_storage().as_ref(),
+                &app.db,
+                dir.path(),
+                false,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the {round} config import: {e:#}"));
+            assert_eq!(owner_of(app, file).await, Some(media), "{round}");
+            assert_eq!(media_items_holding(app, file).await, vec![media], "{round}");
+            assert_eq!(
+                references_of(app, consumer).await,
+                vec![(media, "field_image".to_string())],
+                "{round}"
+            );
+            assert!(references_of(app, media).await.is_empty(), "{round}");
+        }
+    });
+}
+
+#[test]
+fn a_media_types_settings_are_checked_on_every_registry_write() {
+    run_test(async {
+        let app = shared_app().await;
+        let fixture = Fixture::new(app).await;
+        let name = format!("bg15ca_reg_{}", fixture.sfx);
+        fixture.types.lock().unwrap().push(name.clone());
+        let fields = json!([
+            { "field_name": "file", "field_type": "File", "label": "File" },
+            { "field_name": "caption", "field_type": { "Text": { "max_length": null } },
+              "label": "Caption" }
+        ]);
+        ItemType::create(
+            &app.db,
+            CreateItemType {
+                type_name: name.clone(),
+                label: name.clone(),
+                description: None,
+                has_title: Some(true),
+                title_label: None,
+                plugin: "core".to_string(),
+                settings: Some(json!({
+                    "fields": fields,
+                    "media": { "source": "file", "source_field": "file" }
+                })),
+                kind: "media".to_string(),
+            },
+        )
+        .await
+        .expect("a media type on a known source");
+        let registry = app.state.content_types();
+        let stored = || async {
+            ItemType::find_by_type(&app.db, &name)
+                .await
+                .unwrap()
+                .expect("the type is stored")
+        };
+
+        registry
+            .replace(
+                &name,
+                &name,
+                None,
+                json!({ "fields": fields, "media": { "source": "nope", "source_field": "file" } }),
+            )
+            .await
+            .expect_err("a replaced definition names a known source");
+        registry
+            .update(
+                &name,
+                &name,
+                None,
+                json!({ "media": { "source": "file", "source_field": "caption" } }),
+            )
+            .await
+            .expect_err("a patched source field is of the source's kind");
+        registry
+            .delete_field(&name, "file")
+            .await
+            .expect_err("the source field cannot go");
+        let row = stored().await;
+        assert_eq!(row.kind, "media");
+        assert_eq!(
+            row.settings["media"],
+            json!({ "source": "file", "source_field": "file" })
+        );
+        assert_eq!(row.settings["fields"].as_array().map(Vec::len), Some(2));
+
+        registry
+            .delete_field(&name, "caption")
+            .await
+            .expect("another field may go");
+        assert_eq!(
+            stored().await.settings["fields"].as_array().map(Vec::len),
+            Some(1)
+        );
+    });
+}
+
+#[test]
+fn a_files_deletion_takes_only_the_untouched_media_item_made_for_it() {
+    run_test(async {
+        let app = shared_app().await;
+        let fixture = Fixture::new(app).await;
+        let post = fixture.content_type("delete").await;
+        let exists =
+            |id: Uuid| async move { Item::find_by_id(&app.db, id).await.unwrap().is_some() };
+
+        // The media item made for an attached file goes with the file.
+        let file = fixture
+            .upload("bg15ca-made.png", "image/png", &png(4, 4))
+            .await;
+        fixture
+            .create(&post, json!({ "field_image": file.to_string() }), None)
+            .await
+            .expect("create the post");
+        let made = assert_one_owner(&fixture, file, "bg15ca-made.png").await;
+        assert!(app.state.files().delete(file).await.unwrap());
+        assert!(
+            !exists(made).await,
+            "the made media item went with its file"
+        );
+
+        // A media item someone published is theirs: it stays.
+        let file = fixture
+            .upload("bg15ca-kept.png", "image/png", &png(4, 4))
+            .await;
+        let published = fixture
+            .create("image", json!({ "file": file.to_string() }), None)
+            .await
+            .expect("create the image");
+        assert!(app.state.files().delete(file).await.unwrap());
+        assert!(exists(published.id).await, "a published media item stays");
+
+        // So is one someone edited after it was made.
+        let file = fixture
+            .upload("bg15ca-edited.png", "image/png", &png(4, 4))
+            .await;
+        fixture
+            .create(&post, json!({ "field_image": file.to_string() }), None)
+            .await
+            .expect("create the second post");
+        let edited = assert_one_owner(&fixture, file, "bg15ca-edited.png").await;
+        app.state
+            .items()
+            .update(
+                edited,
+                set_fields(json!({ "file": file.to_string(), "alt": "Described" })),
+                &admin(),
+            )
+            .await
+            .expect("describe the image")
+            .expect("the image exists");
+        assert!(app.state.files().delete(file).await.unwrap());
+        assert!(exists(edited).await, "an edited media item stays");
     });
 }

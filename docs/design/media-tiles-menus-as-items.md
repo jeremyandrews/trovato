@@ -1328,7 +1328,7 @@ store), BG11u (stages for non content kinds).
    **2a. Media kind, media types and file ownership (BG15ca).**
    Scope: the kind `media` (code 5) as one row of `item_kind`;
    `file_managed.media_id` and its concurrent index, with a file's deletion
-   taking the media item whose source it is; `settings.media` naming a
+   taking the untouched media item made for it; `settings.media` naming a
    source and its source field, checked on every save of a media type, with
    the kernel's five sources as plain definitions (`content::media::SOURCES`)
    and metadata written on save (`image`'s width and height, read with the

@@ -13892,17 +13892,44 @@ fn an_export_of_a_copy_reimports_unchanged_and_loads_into_a_third_site() {
         if back.total() != 0 || !back.remapped.is_empty() {
             failures.push(format!("B's own export changed B: {back:?}"));
         }
-        // Every item of B's export: the starter set's two, and, where the
-        // media types are installed, the media item that owns B's copy of the
-        // file (BG15 part 2a).
-        let exported_items = std::fs::read_dir(out.path())
+        // B's export holds exactly B's items: the starter set's two and,
+        // where the media types are installed, the one media item that owns
+        // B's copy of the starter file (BG15 part 2a), each remapped into C.
+        let b_items: std::collections::BTreeSet<Uuid> =
+            sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1")
+                .bind(tenant_b)
+                .fetch_all(&app.db)
+                .await
+                .expect("B's items")
+                .into_iter()
+                .collect();
+        let b_owners: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT f.media_id) FROM file_managed f \
+             JOIN item i ON i.id = f.media_id WHERE i.tenant_id = $1",
+        )
+        .bind(tenant_b)
+        .fetch_one(&app.db)
+        .await
+        .expect("B's media items");
+        let exported: std::collections::BTreeSet<Uuid> = std::fs::read_dir(out.path())
             .expect("read the export")
             .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with("item."))
-            .count();
-        if exported_items < 2 || into_c.remapped.get("item") != Some(&exported_items) {
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.strip_prefix("item.")?
+                    .strip_suffix(".yml")?
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        if b_owners > 1
+            || i64::try_from(b_items.len()) != Ok(2 + b_owners)
+            || exported != b_items
+            || into_c.remapped.get("item") != Some(&b_items.len())
+        {
             failures.push(format!(
-                "C's import remapped {:?} of {exported_items} exported items",
+                "B holds {b_items:?} ({b_owners} media), its export {exported:?}, \
+                 and C's import remapped {:?}",
                 into_c.remapped
             ));
         }

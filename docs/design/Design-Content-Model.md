@@ -146,15 +146,21 @@ The binary stays in `FileStorage`. A file names its owner in
 `file_managed.media_id` (`REFERENCES item(id) ON DELETE SET NULL`, with an
 index): a file belongs to at most one media item. Replacing the file in a new
 revision uploads a new `file_managed` row owned by the same media item, and
-the earlier file keeps its owner. Deleting a file deletes the media item
-whose current source field holds it. Every write that attaches a file through
-a `File` value (`ItemService`, `trovato import`, config import) calls
-`content::media::adopt_files` in its transaction: a file no media item owns
-gets a new unpublished media item of the type whose source accepts its MIME
-type, authored by the file's uploader, on Live and in the item's site. The
-usage of a media item is the item reference index: a `File` value names the
-media item owning its file. Media items are Live only for now: a media
-item's save in a stage is refused.
+the earlier file keeps its owner. Deleting a file deletes the media item made
+for it while that item is untouched (unpublished, with only the revision it
+was made with, its current source field holding the file); a media item
+someone published or edited stays, and is deleted as an item. Every write
+that attaches a file through a `File` value (`ItemService`, `trovato
+import`, config import) calls `content::media::adopt_files` in its
+transaction: a file no media item owns gets a new unpublished media item of
+the type whose source accepts its MIME type, authored by the file's
+uploader, on Live and in the item's site. With no media type installed
+(`trovato_media` not enabled) a file stays a plain file. A media item's own
+source file is its own, never another media item's, and of a MIME type its
+source accepts. The usage of a media item is the item reference index: a
+`File` value names the media item owning its file. Media items are Live
+only for now: a media item's save in a stage is refused, and every writer
+puts a new one on Live.
 
 Beside the GIN indexes there are B-tree indexes on `type`, `author_id`,
 `status`, `created`, `changed`, `stage_id`, `language` and `item_group_id`.
