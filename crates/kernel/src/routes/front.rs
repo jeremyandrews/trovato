@@ -68,11 +68,19 @@ async fn front_page(
     requested: Option<Extension<crate::middleware::RequestedPath>>,
     session: Session,
 ) -> Response {
-    let active_language = lang.0;
-    let requested_path = requested.map(|Extension(r)| r.0);
+    render_front_page(&state, &session, lang.0, requested.map(|Extension(r)| r.0)).await
+}
 
-    let viewer = super::item::get_user_context(&session, &state).await;
-    let listing = render_promoted_listing(&state, &viewer, &active_language).await;
+/// The stock front page of the request's site: also what the theme preview
+/// draws (`routes::theme_sheet`).
+pub(crate) async fn render_front_page(
+    state: &AppState,
+    session: &Session,
+    active_language: String,
+    requested_path: Option<String>,
+) -> Response {
+    let viewer = super::item::get_user_context(session, state).await;
+    let listing = render_promoted_listing(state, &viewer, &active_language).await;
     let content = listing.html;
 
     let mut context = tera::Context::new();
@@ -81,7 +89,7 @@ async fn front_page(
     if let Some(ref requested_path) = requested_path {
         context.insert("requested_path", requested_path);
     }
-    inject_site_context(&state, &session, &mut context, "/").await;
+    inject_site_context(state, session, &mut context, "/").await;
 
     match state.theme().render_page(
         "/front",
