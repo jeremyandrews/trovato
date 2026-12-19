@@ -1,0 +1,20 @@
+name = "test_file_scan_hash"
+description = "Fixture: a scripted file.scan provider that asks for the hash only"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_slot_file_scan"]
+weight = 0
+
+[slots]
+provides = ["file.scan"]
+
+# This provider asks for the hash and the size, never the bytes.
+[slots.input]
+"file.scan" = "hash"
+
+[capabilities]
+host_interfaces = ["logging", "variables"]
