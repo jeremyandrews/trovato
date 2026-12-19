@@ -61,6 +61,9 @@ fn engine(active: &str) -> ThemeEngine {
     engine
 }
 
+/// One engine for every case of the property test.
+static LOCANDA: std::sync::LazyLock<ThemeEngine> = std::sync::LazyLock::new(|| engine("locanda"));
+
 fn venue() -> Value {
     json!({
         "facts": "Six rooms, breakfast from 7:30",
@@ -91,7 +94,6 @@ async fn render(
     context.insert("user_authenticated", &false);
     context.insert("language_prefix", "");
     context.insert("active_language", "en");
-    context.insert("is_front_page", &(path == "/front"));
     context.insert("regions", &regions);
     if let Some(venue) = venue.and_then(|v| Venue::read(v, "en", "en")) {
         context.insert("venue", &venue);
@@ -128,7 +130,7 @@ fn locanda_loads_with_its_palettes_fonts_and_regions() {
     );
     assert_eq!(schema.defaults.header_style, Some(HeaderStyle::Photo));
     assert_eq!(schema.defaults.font_heading, FontId::PublicSans);
-    for serif in [FontId::Fraunces, FontId::Newsreader] {
+    for serif in [FontId::Fraunces, FontId::SystemSerif] {
         let chosen = ThemeSettings::validate(schema, &json!({ "font_heading": serif.as_str() }));
         assert!(chosen.is_ok(), "{} headings: {chosen:?}", serif.as_str());
         assert!(font_kb(serif, FontId::PublicSans, None) <= schema.font_budget_kb);
@@ -239,10 +241,10 @@ proptest! {
     ) {
         prop_assume!(!address.trim().is_empty());
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let engine = engine("locanda");
+        let engine = &*LOCANDA;
         let mut venue = venue();
         venue["address"] = json!(address);
-        let page = runtime.block_on(render(&engine, "/about", Some(&venue), None, json!({})));
+        let page = runtime.block_on(render(engine, "/about", Some(&venue), None, json!({})));
         let lines: Vec<&str> = address.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
         for href in map_links(&page) {
             prop_assert!(!href.contains(['<', '>', '\'', ' ', '\n']), "{}", href);
@@ -250,11 +252,19 @@ proptest! {
         }
         prop_assert!(!page.contains("style="));
         prop_assert!(!page.contains("<style"));
-        for line in lines {
-            if line.contains(['<', '>', '"']) {
-                prop_assert!(!page.contains(line), "{:?} reached the page unescaped", line);
-            }
-        }
+        // Tera's escaping, `/` put back as `render` does.
+        let escaped: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&quot;")
+                    .replace('\'', "&#x27;")
+            })
+            .collect();
+        let shown = format!("<address class=\"locanda-address__lines\">{}<br>", escaped.join("<br>"));
+        prop_assert!(page.contains(&shown), "the address is its escaped text: {:?}", shown);
     }
 }
 

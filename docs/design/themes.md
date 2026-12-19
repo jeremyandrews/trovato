@@ -3746,8 +3746,10 @@ left out when its source is empty, never drawn as an empty box.
   olive accent). Every value passes the part (d) rules in both modes; a value
   that fails is moved and listed under "What B244a built", never the check.
 - **Fonts.** Public Sans for body and labels, and for headings by default;
-  Fraunces or Newsreader for a serif heading (`font_heading`). Both
-  bundled; the serif pair is 99 KB, inside the default 120 KB budget.
+  Fraunces (bundled, 29 KB) or the system serif for a serif heading
+  (`font_heading`). Fraunces headings over Public Sans load 99 KB, inside
+  the default 120 KB budget; Newsreader is offered as a body face only,
+  since its headings over Public Sans would load 123 KB.
 - **Regions and menus.** Locanda keeps the standard twelve regions and adds
   none. Each is styled in its character, light and dark, phone and desktop:
   the top bar and hero bands on the dark ground, sidebars as quiet cards that

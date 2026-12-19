@@ -600,8 +600,10 @@ impl SiteConfig {
         .context("failed to get the site configs shown here")?;
         let (own, network): (Vec<_>, Vec<_>) =
             rows.into_iter().partition(|(tenant, _, _)| *tenant == site);
+        // A venue is a place: a site never shows the network's.
         Ok(network
             .into_iter()
+            .filter(|(_, key, _)| key != "venue")
             .chain(own)
             .map(|(_, key, value)| (key, value))
             .collect())
@@ -609,8 +611,9 @@ impl SiteConfig {
 }
 
 /// The settings a site's own pages show from the site's own row when it has
-/// one ([`SiteConfig::all_shown_here`]): its name and slogan.
-pub const SITE_SHOWN_KEYS: &[&str] = &["site_name", "site_slogan"];
+/// one ([`SiteConfig::all_shown_here`]): its name and slogan, and a venue
+/// theme's details (`theme::venue`).
+pub const SITE_SHOWN_KEYS: &[&str] = &["site_name", "site_slogan", "venue"];
 
 /// The site settings a site holds its own row of in its config (BG52a, B598): what
 /// `trovato config import --site` stores on the site and `config export
@@ -624,8 +627,13 @@ pub const SITE_SHOWN_KEYS: &[&str] = &["site_name", "site_slogan"];
 /// site's owner to change them is a later part, and widening the role list
 /// here would let every site role write them before that screen decides who
 /// may.
-pub const SITE_CONFIG_KEYS: &[&str] =
-    &["site_name", "site_slogan", "site_front_page", LLMS_TXT_KEY];
+pub const SITE_CONFIG_KEYS: &[&str] = &[
+    "site_name",
+    "site_slogan",
+    "site_front_page",
+    LLMS_TXT_KEY,
+    "venue",
+];
 
 /// The key holding the text served at `/llms.txt`: a string, per site and per
 /// site (a site never reads the network's).

@@ -72,11 +72,14 @@ async fn front_page(
     let requested_path = requested.map(|Extension(r)| r.0);
 
     let viewer = super::item::get_user_context(&session, &state).await;
-    let listing = render_promoted_listing(&state, &viewer, &active_language).await;
+    let (listing, lead_photo) = render_promoted_listing(&state, &viewer, &active_language).await;
     let content = listing.html;
 
     let mut context = tera::Context::new();
     context.insert("display_behaviours", &listing.scripts);
+    if let Some(photo) = lead_photo {
+        context.insert("front_hero", &photo);
+    }
     insert_language_context(&mut context, &active_language);
     if let Some(ref requested_path) = requested_path {
         context.insert("requested_path", requested_path);
@@ -441,11 +444,15 @@ fn insert_language_context(context: &mut tera::Context, active_language: &str) {
 /// Each item is drawn through a lens, as the theme's `post_list` asks
 /// (`summary` by default; [`crate::display::post_list`]), with the same
 /// batched loads as every other listing.
+///
+/// With a `photo` header style the front page opens with its lead item's
+/// photo (docs/design/themes.md, "Locanda"): the lead leaves the list, and
+/// its image is resolved in the list's own file lookup and returned.
 async fn render_promoted_listing(
     state: &AppState,
     viewer: &UserContext,
     language: &str,
-) -> crate::display::post_list::Drawn {
+) -> (crate::display::post_list::Drawn, Option<serde_json::Value>) {
     // A listing of items, same as a gather query's (B303): promoting,
     // demoting or editing any item should purge this page from a CDN, so it
     // carries the `items` tag rather than one `item:<uuid>` tag per row
@@ -461,13 +468,19 @@ async fn render_promoted_listing(
         .list_promoted(limit * 3, 0)
         .await
         .unwrap_or_default();
-    let promoted = state
+    let mut promoted = state
         .items()
         .filter_page_for_view(candidates, viewer, "view", limit as usize)
         .await;
 
-    if promoted.is_empty() {
-        return crate::display::post_list::Drawn::default();
+    let photo_header = state.theme().current_settings().header_style
+        == Some(crate::theme::settings::HeaderStyle::Photo);
+    let lead = photo_header.then(|| lead_photo(&promoted)).flatten();
+    if lead.is_some() {
+        promoted.remove(0);
+    }
+    if promoted.is_empty() && lead.is_none() {
+        return (crate::display::post_list::Drawn::default(), None);
     }
 
     // Each item's address: its alias when it has one, `/item/{id}`
@@ -502,10 +515,29 @@ async fn render_promoted_listing(
             files: std::collections::HashMap::new(),
         })
         .collect();
+    let has_rows = !rows.is_empty();
+    let also: Vec<Uuid> = lead.into_iter().collect();
     let mut drawn =
-        crate::display::post_list::render(state, viewer, rows, language, &[LIVE_STAGE_ID]).await;
-    drawn.html = format!("<div class=\"front-listing\">{}</div>", drawn.html);
-    drawn
+        crate::display::post_list::render(state, viewer, rows, language, &[LIVE_STAGE_ID], &also)
+            .await;
+    let photo = lead
+        .and_then(|id| drawn.files.remove(&id))
+        .filter(|file| file["mime"].as_str().is_some_and(|m| m.starts_with("image/")));
+    drawn.html = if has_rows {
+        format!("<div class=\"front-listing\">{}</div>", drawn.html)
+    } else {
+        String::new()
+    };
+    (drawn, photo)
+}
+
+/// The image of the front page's lead item, the first promoted item when it
+/// is sticky and its `field_image` names a file.
+fn lead_photo(promoted: &[crate::models::Item]) -> Option<Uuid> {
+    let first = promoted.first().filter(|item| item.sticky != 0)?;
+    crate::content::file_refs::file_field_values(first.fields.get("field_image"))
+        .into_iter()
+        .next()
 }
 
 #[cfg(test)]

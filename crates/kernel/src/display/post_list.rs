@@ -195,20 +195,25 @@ pub struct Drawn {
     pub html: String,
     /// The behaviour modules the rows need.
     pub scripts: Vec<String>,
+    /// The `also_files` the viewer may be served, from the rows' one file
+    /// lookup.
+    pub files: HashMap<Uuid, serde_json::Value>,
 }
 
 /// Draw `rows` (newest first, each already cut by its field access filter)
 /// as the active theme's `post_list` asks: through its lens, with or
 /// without the list image, grouped. One more query, for the category
-/// labels, only for `sections`.
+/// labels, only for `sections`. `also_files` are resolved in the rows'
+/// file lookup and returned in [`Drawn::files`].
 pub async fn render(
     state: &crate::state::AppState,
     viewer: &crate::tap::UserContext,
     rows: Vec<Row>,
     language: &str,
     stage_ids: &[Uuid],
+    also_files: &[Uuid],
 ) -> Drawn {
-    if rows.is_empty() {
+    if rows.is_empty() && also_files.is_empty() {
         return Drawn::default();
     }
     let settings = state.theme().current_settings();
@@ -219,6 +224,7 @@ pub async fn render(
     // Under a group heading each post's title is one level further down.
     options.heading_level = if grouped { 2 } else { 1 };
     options.image = Some(shape.image);
+    options.also_files = also_files;
     let listing = super::listing::render(state, viewer, rows, options).await;
     let mut html = format!("<div class=\"{}\">", shape.class());
     for group in groups {
@@ -238,6 +244,7 @@ pub async fn render(
     Drawn {
         html,
         scripts: listing.scripts(),
+        files: listing.files,
     }
 }
 
