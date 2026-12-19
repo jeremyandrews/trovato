@@ -403,6 +403,8 @@ impl Default for ThemeSchema {
             palettes: vec![STOCK.clone()],
             defaults: ThemeSettings {
                 palette: Some(STOCK.id.clone()),
+                // Stock was light only, so a site that chose nothing stays light.
+                scheme: Scheme::Light,
                 ..ThemeSettings::kernel_defaults()
             },
             font_budget_kb: DEFAULT_FONT_BUDGET_KB,
@@ -659,12 +661,23 @@ fn check_accent(value: &str) -> Result<Option<String>, SettingsError> {
 }
 
 /// `""` is off; otherwise exactly `page`, `text` and `accent`, each
-/// `#rrggbb`, lowercased. Whether the colours can
+/// `#rrggbb`, lowercased, on a theme with palettes. Whether the colours can
 /// be made readable is [`ThemeSettings::validate`]'s check, made on writes
 /// only.
-fn check_custom_palette(value: &Value) -> Result<Option<CustomPalette>, SettingsError> {
+fn check_custom_palette(
+    schema: &ThemeSchema,
+    value: &Value,
+) -> Result<Option<CustomPalette>, SettingsError> {
     if value.as_str() == Some("") {
         return Ok(None);
+    }
+    // Such a theme, based directly on stock and declaring none, draws fixed
+    // colours of its own, which no palette's tokens are checked against.
+    if schema.palettes.is_empty() {
+        return Err(SettingsError::field(
+            "custom_palette",
+            "This theme offers no palettes, so it takes no colours of your own.",
+        ));
     }
     let refused = || {
         SettingsError::field(
@@ -775,7 +788,7 @@ impl ThemeSettings {
             out.accent = check_accent(accent)?;
         }
         if let Some(own) = &input.custom_palette {
-            out.custom_palette = check_custom_palette(own)?;
+            out.custom_palette = check_custom_palette(schema, own)?;
         }
         if let Some(v) = input.font_heading {
             out.font_heading = check_font(schema, "font_heading", v)?;
@@ -1140,7 +1153,13 @@ impl ManifestSettings {
 
         // The inherited defaults, each moved into the narrowed lists: the
         // first value offered when the base's default is no longer offered.
-        let inherited = &base.defaults;
+        // A root theme starts from the kernel's, not stock's palette and scheme.
+        let kernel = ThemeSettings::kernel_defaults();
+        let inherited = if base_is_stock {
+            &kernel
+        } else {
+            &base.defaults
+        };
         fn first_or_keep<T: Copy + PartialEq>(current: Option<T>, list: &[T]) -> Option<T> {
             match current {
                 Some(v) if list.contains(&v) => Some(v),
@@ -1150,9 +1169,7 @@ impl ManifestSettings {
         let fits = |font: FontId| options.fonts.contains(&font);
         let mut defaults = ThemeSettings {
             palette: match &inherited.palette {
-                Some(id) if !base_is_stock && palettes.iter().any(|p| &p.id == id) => {
-                    Some(id.clone())
-                }
+                Some(id) if palettes.iter().any(|p| &p.id == id) => Some(id.clone()),
                 _ => palettes.first().map(|p| p.id.clone()),
             },
             font_heading: if fits(inherited.font_heading) {
@@ -1722,6 +1739,13 @@ mod tests {
             ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": own }))
                 .unwrap();
         assert_eq!(stock.custom_palette.as_ref(), Some(&want));
+        // Not a theme without palettes, whose own CSS draws fixed colours.
+        let fixed = ThemeSchema {
+            palettes: Vec::new(),
+            ..ThemeSchema::default()
+        };
+        let e = ThemeSettings::validate(&fixed, &json!({ "custom_palette": own })).unwrap_err();
+        assert_eq!(e.field.as_deref(), Some("custom_palette"));
         assert!(
             ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": "" }))
                 .is_ok()

@@ -1707,17 +1707,78 @@ mod tests {
         palette.check().unwrap();
     }
 
+    /// Stock drew only light colours, so a stock site that chose nothing
+    /// stays light on a dark device; a reader who picks dark gets dark.
+    #[test]
+    fn stock_without_settings_stays_light_on_a_dark_device() {
+        let schema = ThemeSchema::default();
+        let palette = SheetPalette::new(&schema, &schema.defaults).unwrap();
+        let css = compile(&schema.defaults, Some(&palette), None);
+        for (chosen, want) in [(None, Mode::Light), (Some("dark"), Mode::Dark)] {
+            let props = resolve(&css, chosen, Mode::Dark);
+            let page = palette.palette.tokens(want).page.css();
+            assert_eq!(props["--page"], page, "{chosen:?}");
+        }
+    }
+
+    /// Every CSS named colour, which a value may not hold.
+    const NAMED_COLOURS: &str = "aliceblue antiquewhite aqua aquamarine azure beige bisque \
+        black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse chocolate \
+        coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray \
+        darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred \
+        darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise \
+        darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite \
+        forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey \
+        honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen \
+        lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen \
+        lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray \
+        lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon \
+        mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue \
+        mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose \
+        moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid \
+        palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink \
+        plum powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon \
+        sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey snow \
+        springgreen steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke \
+        yellow yellowgreen";
+
+    /// The first literal colour in a declaration of `css` whose property
+    /// `keep` refuses: a hex, a colour function or a named colour.
+    fn literal_colour(css: &str, keep: impl Fn(&str) -> bool) -> Option<String> {
+        let comments = regex::Regex::new(r"(?s)/\*.*?\*/").unwrap();
+        let declaration = regex::Regex::new(r"[;{]\s*([-a-zA-Z]+)\s*:\s*([^;{}]+)").unwrap();
+        let literal = regex::Regex::new(&format!(
+            r"(?i)#[0-9a-f]{{3,8}}\b|(?:^|[^-\w])(?:(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(|(?:{})(?:$|[^-\w]))",
+            NAMED_COLOURS.split_whitespace().collect::<Vec<_>>().join("|")
+        ))
+        .unwrap();
+        let css = comments.replace_all(css, "");
+        declaration
+            .captures_iter(&css)
+            .filter(|c| keep(&c[1]))
+            .find(|c| literal.is_match(&c[2]))
+            .map(|c| c[0].to_string())
+    }
+
+    /// Stock's stylesheet holds no literal colour, and its compiled sheet
+    /// none outside the token declarations.
     #[test]
     fn stock_styles_use_tokens_for_every_colour() {
         let css = include_str!("../../../../static/css/theme.css");
-        let comments = regex::Regex::new(r"(?s)/\*.*?\*/").unwrap();
-        let literal = regex::Regex::new(r"(?i)#[0-9a-f]{3,8}\b|(?:rgb|hsl)a?\(|(?:^|[ :(,])(?:white|black|red|green|blue|gray|silver|navy|orange|purple|teal|yellow|pink|lime|aqua|maroon|olive|fuchsia)(?:[ ;,)])").unwrap();
+        assert_eq!(literal_colour(css, |_| true), None);
         let schema = ThemeSchema::default();
         let palette = SheetPalette::new(&schema, &schema.defaults).unwrap();
         let sheet = compile(&schema.defaults, Some(&palette), None);
-        let combined = format!("{css}\n{sheet}");
-        let rules = comments.replace_all(&combined, "");
-        assert!(!literal.is_match(&rules), "{:?}", literal.find(&rules));
+        let not_token = |property: &str| !property.starts_with("--");
+        assert_eq!(literal_colour(&sheet, not_token), None);
+        for planted in [
+            "color: rebeccapurple",
+            "background: oklch(0.5 0.1 30)",
+            "fill: #abc",
+        ] {
+            let css = format!("{sheet}\n.x {{ {planted}; }}");
+            assert!(literal_colour(&css, not_token).is_some(), "{planted}");
+        }
     }
 
     /// An owner's own colours replace the chosen palette's tokens in both

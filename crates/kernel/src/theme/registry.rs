@@ -615,9 +615,12 @@ post_list = "cards"
         let plain = themes.iter().find(|t| t.machine_name == "plain").unwrap();
         assert_eq!(plain.base, STOCK);
         assert!(!plain.extra_only);
-        let mut expected = ThemeSchema::default();
-        expected.palettes.clear();
-        expected.defaults.palette = None;
+        // Stock's schema without its palette: the kernel's defaults.
+        let expected = ThemeSchema {
+            palettes: Vec::new(),
+            defaults: ThemeSettings::kernel_defaults(),
+            ..ThemeSchema::default()
+        };
         assert_eq!(plain.schema, expected);
         assert_eq!(plain.chain, vec![root.join("plain")]);
         std::fs::remove_dir_all(&root).ok();
