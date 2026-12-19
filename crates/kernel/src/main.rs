@@ -183,6 +183,12 @@ enum Commands {
         #[command(subcommand)]
         action: ReferencesAction,
     },
+    /// The aggregate store (`item_aggregate`): counts kept as items change,
+    /// and the tag index they move with.
+    Aggregates {
+        #[command(subcommand)]
+        action: AggregatesAction,
+    },
     /// Item and revision management commands.
     Item {
         #[command(subcommand)]
@@ -820,6 +826,23 @@ enum ReferencesAction {
 }
 
 #[derive(Subcommand)]
+enum AggregatesAction {
+    /// Recount the aggregates from their source, online: for `tagged`, the
+    /// tag index is rewritten from the items' fields (1,000 items per
+    /// transaction), then each tag's count is recounted in its own short
+    /// transaction under the count's row lock, so no write made meanwhile is
+    /// lost or counted twice. Safe to run on a live site, and again. Run once
+    /// after upgrading to the release that adds the store, and to repair it.
+    Rebuild {
+        /// The aggregate to rebuild (`tagged`); every one otherwise.
+        name: Option<String>,
+        /// Rebuild only this site (its machine name); every site otherwise.
+        #[arg(long)]
+        site: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum LocaleAction {
     /// Import a gettext `.po` file's translations of the interface into one
     /// language: every translated entry, added or replacing the one stored.
@@ -1232,6 +1255,7 @@ async fn main() -> Result<()> {
         Some(Commands::Domain { action }) => run_domain_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::References { action }) => run_references_command(action).await,
+        Some(Commands::Aggregates { action }) => run_aggregates_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
         Some(Commands::Stage { action }) => run_stage_command(action).await,
         Some(Commands::Drupal { action }) => run_drupal_command(action).await,
@@ -4418,6 +4442,29 @@ async fn run_references_command(action: ReferencesAction) -> Result<()> {
                     "Rebuilt the references of {} items on '{name}': {} references.",
                     report.items, report.references
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `trovato aggregates rebuild`.
+async fn run_aggregates_command(action: AggregatesAction) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    match action {
+        AggregatesAction::Rebuild { name, site } => {
+            let report =
+                trovato_kernel::aggregate::rebuild_site(&pool, name.as_deref(), site.as_deref())
+                    .await?;
+            println!("Indexed the tags of {} items.", report.items);
+            for (name, keys) in &report.keys {
+                println!("Recounted {keys} keys of '{name}'.");
+            }
+            if report.orphans > 0 {
+                println!("Deleted {} counts of deleted tags.", report.orphans);
             }
         }
     }

@@ -7,6 +7,35 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Tag pages page by cursor; run `trovato aggregates rebuild` once
+
+**Who this affects:** every site with tag pages (a gather that lists the
+items holding one tag, newest first, such as `/blog/tag/{tag}`), and anyone
+who links to a numbered page of one.
+
+**What changed:** the migration `20261231003402_item_aggregate` adds two
+tables, both written by every item save: `item_aggregate`, maintained counts
+of items (its first count, `tagged`, is the published items holding each
+tag), and `item_tag_index`, the ordered list of each tag's published items. A
+tag page now reads that list by cursor: it shows "Previous" and "Next" links
+and no page numbers and no total ("Showing 1 to 10 of 42" is no longer drawn
+on it, and a `{total}` in its title is empty), and runs no count. A link to
+`?page=3` of a tag page shows its first page. The tags admin screen shows
+holders of `administer categories` each tag's published items and can order
+the tags by them.
+
+**What to do:** the tables are created empty. After upgrading, run once
+
+```
+trovato aggregates rebuild
+```
+
+to index and count the items already stored. Until it has run, tag pages list
+only the items saved since the upgrade. It runs online and can be run again at
+any time. The previous release never reads the tables, so a rollback needs
+nothing; it does not write them either, so after upgrading again, run the
+rebuild again. See [docs/cli-reference.md](docs/cli-reference.md#trovato-aggregates-rebuild).
+
 ## A site's owner administers the site's own group types
 
 **Who this affects:** a hosted network (`host` mode) with sites. A single

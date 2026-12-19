@@ -348,6 +348,13 @@ async fn handle_gather_route(
                     "total_pages": result.total_pages,
                     "total_items": result.total,
                     "per_page": result.per_page,
+                    // When set, `total_items` counts only the rows seen.
+                    "total_is_lower_bound": result.total_is_lower_bound,
+                    // A page read by cursor (a tag page) pages by these:
+                    // each is the `page_at` that reads the page on either
+                    // side, when there is one.
+                    "next_page_at": result.cursor.as_ref().and_then(|c| c.next.clone()),
+                    "prev_page_at": result.cursor.as_ref().and_then(|c| c.prev.clone()),
                 },
                 "query": {
                     "name": config.query_id,
