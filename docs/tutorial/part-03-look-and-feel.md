@@ -438,9 +438,9 @@ Each tile has visibility rules. The kernel's are:
 - `paths` and `paths_exclude`, with `*` as a wildcard. Topic Cloud shows only on
   `/`, the welcome item, `/conferences` and `/topics*`. Conferences This Month
   shows everywhere except `/admin*`.
-- `roles`. My Subscriptions has `roles: [authenticated user]`.
+- `roles`. My Subscriptions has `roles: [authenticated]` (a role's machine name).
 - `audience`: `anonymous` or `authenticated`, decided by whether the visitor is
-  signed in. Every visitor holds the `anonymous user` role, so a role rule
+  signed in. Every visitor holds the `anonymous` role, so a role rule
   cannot mean "anonymous only"; this rule can.
 - `item_types`: only on a page showing an item of these types.
 

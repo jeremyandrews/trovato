@@ -1262,8 +1262,10 @@ struct MediaValues {
     default_limit: String,
     /// The limit of each file type group as typed, by group.
     type_limits: std::collections::BTreeMap<String, String>,
-    /// Every role with its limit as typed: `(id, name, text)`.
-    role_limits: Vec<(uuid::Uuid, String, String)>,
+    /// Every role with its limit as typed: `(id, machine name, label, text)`.
+    /// The limit is kept under the machine name, so renaming the role leaves
+    /// it alone; the label is only shown.
+    role_limits: Vec<(uuid::Uuid, String, String, String)>,
 }
 
 /// The name of the form field for a role's limit.
@@ -1322,8 +1324,8 @@ impl MediaValues {
             role_limits: roles
                 .into_iter()
                 .map(|r| {
-                    let text = shown(limits.roles.get(&r.name).copied().flatten());
-                    (r.id, r.name, text)
+                    let text = shown(limits.roles.get(&r.machine_name).copied().flatten());
+                    (r.id, r.machine_name, r.name, text)
                 })
                 .collect(),
         }
@@ -1351,7 +1353,14 @@ impl MediaValues {
             role_limits: self
                 .role_limits
                 .iter()
-                .map(|(id, name, _)| (*id, name.clone(), typed(&role_limit_field(*id))))
+                .map(|(id, machine, label, _)| {
+                    (
+                        *id,
+                        machine.clone(),
+                        label.clone(),
+                        typed(&role_limit_field(*id)),
+                    )
+                })
                 .collect(),
         }
     }
@@ -1467,9 +1476,9 @@ fn check_upload_limits(
         let limit = check(&format!("upload_limit_type_{group}"), text);
         limits.types.insert(group.clone(), limit);
     }
-    for (id, name, text) in &values.role_limits {
+    for (id, machine, _, text) in &values.role_limits {
         let limit = check(&role_limit_field(*id), text);
-        limits.roles.insert(name.clone(), limit);
+        limits.roles.insert(machine.clone(), limit);
     }
     limits
 }
@@ -1517,11 +1526,11 @@ fn upload_limits_fieldset(text: &AdminText, values: &MediaValues, ceiling: u64) 
                 .weight(10 + i as i32),
         );
     }
-    for (i, (id, name, limit)) in values.role_limits.iter().enumerate() {
+    for (i, (id, machine, label, limit)) in values.role_limits.iter().enumerate() {
         fieldset = fieldset.child(
             role_limit_field(*id),
             FormElement::textfield()
-                .title(format!("Role {name}: limit"))
+                .title(format!("Role {label} ({machine}): limit"))
                 .default_value(limit.clone())
                 .weight(100 + i as i32),
         );

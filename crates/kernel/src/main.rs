@@ -555,8 +555,8 @@ enum SiteRoleAction {
     },
     /// Take permissions from one of the site's roles, printing how many it
     /// held; with no `--permission`, delete a role the site added. The roles
-    /// every site has (`owner`, `author`, `moderator`, `anonymous user`,
-    /// `authenticated user`) are never deleted.
+    /// every site has (`owner`, `author`, `moderator`, `anonymous`,
+    /// `authenticated`) are never deleted.
     Remove {
         /// The site's machine name.
         machine_name: String,
@@ -948,14 +948,14 @@ enum UserAction {
     RoleAdd {
         /// Username.
         username: String,
-        /// Role name.
+        /// Role machine name (as `trovato user roles` lists it).
         role: String,
     },
     /// Take a role away from a user.
     RoleRemove {
         /// Username.
         username: String,
-        /// Role name.
+        /// Role machine name (as `trovato user roles` lists it).
         role: String,
     },
     /// List the roles a user holds.
@@ -2670,9 +2670,12 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 services::role::record_membership(&audit, user.id, role.id, &name, "added").await;
             }
             if already {
-                println!("User '{username}' already had role '{}'.", role.name);
+                println!(
+                    "User '{username}' already had role '{}'.",
+                    role.machine_name
+                );
             } else {
-                println!("User '{username}' now has role '{}'.", role.name);
+                println!("User '{username}' now has role '{}'.", role.machine_name);
                 println!(
                     "{}",
                     bump_from_cli(&config, &[CacheKind::Permissions]).await
@@ -2690,7 +2693,10 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                     .await?;
             tx.commit().await?;
             services::role::record_membership(&audit, user.id, role.id, &name, "removed").await;
-            println!("User '{username}' no longer has role '{}'.", role.name);
+            println!(
+                "User '{username}' no longer has role '{}'.",
+                role.machine_name
+            );
             println!(
                 "{}",
                 bump_from_cli(&config, &[CacheKind::Permissions]).await
@@ -2726,7 +2732,7 @@ async fn run_user_command(action: UserAction) -> Result<()> {
             } else {
                 println!("User '{username}' holds {} role(s):", roles.len());
                 for role in roles {
-                    println!("  {}", role.name);
+                    println!("  {}", role.machine_name);
                 }
             }
         }
@@ -3330,7 +3336,7 @@ async fn create_user_from_cli(
     .await;
     let mut roles = Vec::new();
     for name in &account.roles {
-        match models::Role::find_by_name(state.db(), name).await? {
+        match models::Role::find_by_machine_name(state.db(), name).await? {
             Some(role) => roles.push(role),
             None => problems.push(form::ValidationError::form(format!(
                 "Role '{name}' not found."
@@ -3368,7 +3374,7 @@ async fn create_user_from_cli(
     let mut missing = Vec::new();
     for role in &roles {
         if let Err(e) = state.roles().assign_to_user(user.id, role.id).await {
-            missing.push((role.name.as_str(), e));
+            missing.push((role.machine_name.as_str(), e));
         }
     }
     if !missing.is_empty() {
@@ -3395,7 +3401,7 @@ async fn create_user_from_cli(
     let status = if account.blocked { "blocked" } else { "active" };
     println!("Created {status} user '{}' ({}).", user.name, user.id);
     if !roles.is_empty() {
-        let names: Vec<&str> = roles.iter().map(|r| r.name.as_str()).collect();
+        let names: Vec<&str> = roles.iter().map(|r| r.machine_name.as_str()).collect();
         println!("Roles: {}.", names.join(", "));
     }
     if user.pass.is_empty() {
@@ -4068,7 +4074,9 @@ async fn run_stage_command(action: StageAction) -> Result<()> {
 
 /// Resolve a username and a role name, or say which one was not found.
 ///
-/// Both lookups are by name rather than id, because a name is what an operator
+/// The role is found by its machine name, never its label: a label can be
+/// renamed and a machine name cannot. Both lookups are by name rather than id,
+/// because a name is what an operator
 /// has in front of them. Naming the missing one matters: "not found" on its own
 /// leaves them checking both.
 async fn find_user_and_role(
@@ -4079,7 +4087,7 @@ async fn find_user_and_role(
     let user = models::User::find_by_name(pool, username)
         .await?
         .context(format!("User '{username}' not found."))?;
-    let role = models::Role::find_by_name(pool, role)
+    let role = models::Role::find_by_machine_name(pool, role)
         .await?
         .context(format!("Role '{role}' not found."))?;
     Ok((user, role))

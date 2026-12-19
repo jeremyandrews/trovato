@@ -244,6 +244,10 @@ impl GroupService {
     /// anywhere else, it is a network type every site sees: refused when a
     /// site owns a type of that name.
     pub async fn save_type(&self, group_type: &GroupType) -> Result<()> {
+        // Site roles are stored by machine name, whatever the caller named
+        // them by (a plugin or a file from before machine names).
+        let canonical = group_type.with_site_role_machine_names();
+        let group_type = &canonical;
         let owner = scope_site();
         let stored = load_types(&self.pool).await?;
         match owner {

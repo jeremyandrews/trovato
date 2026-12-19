@@ -82,7 +82,7 @@ async fn build_app() -> TestApp {
         .expect("connect for fixture setup");
 
     let keys = [
-        ("rate_limit.api.anonymous_user".to_string(), ANONYMOUS_API),
+        ("rate_limit.api.anonymous".to_string(), ANONYMOUS_API),
         (
             format!("rate_limit.api.{}", role_key("generous")),
             GENEROUS_API,
@@ -168,7 +168,7 @@ async fn answered_before_429(
     (ceiling, statuses)
 }
 
-/// An anonymous client gets the `anonymous user` role's count, not the bucket
+/// An anonymous client gets the `anonymous` role's count, not the bucket
 /// default of 100.
 #[test]
 fn an_anonymous_client_is_refused_at_the_anonymous_count() {

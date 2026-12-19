@@ -12,7 +12,7 @@
             <tr>
                 <th scope="col">{{ t(s="Provider") }}</th>
                 {% for role in roles %}
-                <th scope="col">{{ role.name }}</th>
+                <th scope="col">{{ role.label }}</th>
                 {% endfor %}
             </tr>
         </thead>
@@ -28,7 +28,7 @@
                     {% if defaults_grid[provider.id] is defined and defaults_grid[provider.id][role.name] is defined %}
                         {% set current_val = defaults_grid[provider.id][role.name] %}
                     {% endif %}
-                    <label class="visually-hidden" for="budget-limit-{{ provider_index }}-{{ loop.index }}">{{ t(s="Token limit for {role} on {provider}", role=role.name, provider=provider.label) }}</label>
+                    <label class="visually-hidden" for="budget-limit-{{ provider_index }}-{{ loop.index }}">{{ t(s="Token limit for {role} on {provider}", role=role.label, provider=provider.label) }}</label>
                     <input type="number" id="budget-limit-{{ provider_index }}-{{ loop.index }}" name="limit_{{ provider.id }}_{{ role.name }}" value="{{ current_val }}" min="0" class="ai-budget-limit" placeholder="—" aria-describedby="budget-limits-hint">
                 </td>
                 {% endfor %}

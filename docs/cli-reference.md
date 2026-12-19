@@ -380,8 +380,8 @@ type maps to them by name there.
   prints `grants removed: <n>`, the grants it held; a rerun prints
   `grants removed: 0`. Without `--permission` it deletes a role the site
   added, with its grants and every member's assignment of it. The roles
-  every site has, `owner`, `author`, `moderator`, `anonymous user` and
-  `authenticated user`, are refused with the reason; take permissions from
+  every site has, `owner`, `author`, `moderator`, `anonymous` and
+  `authenticated`, are refused with the reason; take permissions from
   them instead. When a role or grant is removed the command sends a purge
   to the configured edge cache plugin before it exits.
 - `disable` makes the site answer `503` "not available" to every visitor but

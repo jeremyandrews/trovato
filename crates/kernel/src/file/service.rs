@@ -489,7 +489,7 @@ impl FileService {
         conn: &mut sqlx::PgConnection,
         owner_id: Uuid,
     ) -> Result<(UploadLimits, Vec<String>)> {
-        use crate::models::role::well_known::{ANONYMOUS_ROLE_NAME, AUTHENTICATED_ROLE_NAME};
+        use crate::models::role::well_known::{ANONYMOUS_MACHINE_NAME, AUTHENTICATED_MACHINE_NAME};
         let setting: Option<serde_json::Value> =
             sqlx::query_scalar("SELECT value FROM site_config WHERE tenant_id = $1 AND key = $2")
                 .bind(crate::models::tenant::DEFAULT_TENANT_ID)
@@ -508,7 +508,7 @@ impl FileService {
         // account holds, in one statement: an owner with no account row, or
         // the anonymous marker row, is a visitor who is not signed in.
         let roles: Vec<String> = sqlx::query_scalar(
-            "SELECT r.name FROM roles r JOIN user_roles ur ON ur.role_id = r.id \
+            "SELECT r.machine_name FROM roles r JOIN user_roles ur ON ur.role_id = r.id \
              WHERE ur.user_id = $1 \
              UNION ALL \
              SELECT CASE WHEN EXISTS (SELECT 1 FROM users u WHERE u.id = $1 \
@@ -516,8 +516,8 @@ impl FileService {
                     THEN $2 ELSE $3 END",
         )
         .bind(owner_id)
-        .bind(AUTHENTICATED_ROLE_NAME)
-        .bind(ANONYMOUS_ROLE_NAME)
+        .bind(AUTHENTICATED_MACHINE_NAME)
+        .bind(ANONYMOUS_MACHINE_NAME)
         .fetch_all(&mut *conn)
         .await
         .context("failed to read the uploader's roles")?;
