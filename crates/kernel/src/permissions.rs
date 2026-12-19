@@ -214,11 +214,11 @@ impl PermissionService {
         let network_roles = if let Some(user_id) = account {
             let held = Role::get_user_roles(&self.inner.pool, user_id).await?;
             network_admin = held.iter().any(|role| role.is_admin);
-            let mut names: Vec<String> = held.into_iter().map(|role| role.name).collect();
-            names.push(well_known::AUTHENTICATED_ROLE_NAME.to_string());
+            let mut names: Vec<String> = held.into_iter().map(|role| role.machine_name).collect();
+            names.push(well_known::AUTHENTICATED_MACHINE_NAME.to_string());
             names
         } else {
-            vec![well_known::ANONYMOUS_ROLE_NAME.to_string()]
+            vec![well_known::ANONYMOUS_MACHINE_NAME.to_string()]
         };
         // A network role with `is_admin` holds everything outside a site and
         // nothing on a site's host; a site's own role with it holds

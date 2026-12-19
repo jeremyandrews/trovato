@@ -40,7 +40,10 @@ DECLARE
     new_name TEXT;
     skipped BIGINT := 0;
 BEGIN
-    SELECT id INTO existing FROM roles WHERE name = 'administrator';
+    -- The role is found by its machine name (`20261231003401`), never by its
+    -- label.
+    SELECT id INTO existing FROM roles
+    WHERE machine_name = 'administrator' AND tenant_id IS NULL;
 
     IF EXISTS (
         SELECT 1 FROM information_schema.columns
@@ -67,6 +70,8 @@ BEGIN
             WHILE EXISTS (SELECT 1 FROM roles WHERE name = new_name) LOOP
                 new_name := new_name || ' ' || (floor(random() * 90000) + 10000)::int;
             END LOOP;
+            -- The machine name is derived from the label by
+            -- `roles_default_machine_name`, unique among network roles.
             INSERT INTO roles (id, name, is_admin)
             VALUES (gen_random_uuid(), new_name, true)
             RETURNING id INTO admin_role;
@@ -92,8 +97,9 @@ BEGIN
 END
 $$;
 
--- `seed_principals` (20261231003201) wrote the dropped column; the same
--- function without it, so a new tenant still gets its service accounts.
+-- `seed_principals` (as `20261231003401` left it) wrote the dropped column;
+-- the same function without it, so a new tenant still gets its service
+-- accounts.
 CREATE OR REPLACE FUNCTION seed_principals(tenant UUID) RETURNS VOID
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -124,17 +130,17 @@ BEGIN
     SELECT id INTO sys_id FROM users WHERE tenant_id = tenant AND service_kind = 'system';
     IF tenant = net THEN
         INSERT INTO user_roles (user_id, role_id)
-        SELECT sys_id, r.id FROM roles r WHERE r.name = 'system' AND r.tenant_id IS NULL
+        SELECT sys_id, r.id FROM roles r WHERE r.machine_name = 'system' AND r.tenant_id IS NULL
         ON CONFLICT DO NOTHING;
     ELSE
-        INSERT INTO roles (id, name, tenant_id, local_name)
-        VALUES (gen_random_uuid(), 'system@' || tenant::text, tenant, 'system')
-        ON CONFLICT (name) DO NOTHING;
-        SELECT id INTO site_role FROM roles WHERE tenant_id = tenant AND local_name = 'system';
+        INSERT INTO roles (id, name, tenant_id, local_name, machine_name)
+        VALUES (gen_random_uuid(), 'system@' || tenant::text, tenant, 'system', 'system')
+        ON CONFLICT DO NOTHING;
+        SELECT id INTO site_role FROM roles WHERE tenant_id = tenant AND machine_name = 'system';
         INSERT INTO role_permissions (role_id, permission)
         SELECT site_role, rp.permission
         FROM role_permissions rp JOIN roles n ON n.id = rp.role_id
-        WHERE n.name = 'system' AND n.tenant_id IS NULL
+        WHERE n.machine_name = 'system' AND n.tenant_id IS NULL
           AND site_implicit_role_may_hold(rp.permission)
         ON CONFLICT DO NOTHING;
     END IF;
