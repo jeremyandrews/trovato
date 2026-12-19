@@ -224,8 +224,9 @@ pub struct Latest {
     pub url: String,
     /// Its log cells.
     pub log: super::log::Log,
-    /// The photograph its row drew ([`photo`]); `None` when it drew none
-    /// or the theme's `featured_images` is `off`.
+    /// The photograph its row drew: its first `image` look holding exactly
+    /// one image; `None` when it drew none or the theme's `featured_images`
+    /// is `off`.
     pub image: Option<String>,
 }
 
