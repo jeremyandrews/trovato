@@ -1311,3 +1311,179 @@ fn a_command_on_a_sites_item_holds_that_sites_system_grants() {
         assert!(!item_exists(app, item).await, "{out}");
     });
 }
+
+/// A network item type, named for the run, removed when the test ends.
+fn owned_type_name() -> String {
+    format!("bg106e_{}", &Uuid::now_v7().simple().to_string()[16..])
+}
+
+async fn insert_type(conn: &mut sqlx::PgConnection, name: &str) {
+    sqlx::query(
+        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+         VALUES ($1, 'BG106e', 'Lock order fixture', true, 'Title', 'core', '{}'::jsonb)",
+    )
+    .bind(name)
+    .execute(conn)
+    .await
+    .expect("insert the type");
+}
+
+/// Starts one statement deleting both `sites` on a connection of its own, and
+/// returns once that statement is waiting for a lock: the lock it waits for,
+/// as `(locktype, classid, objid)`, whether `holder` (a backend pid) is among
+/// those it waits for, and the statement's handle.
+async fn delete_sites_until_it_waits(
+    app: &TestApp,
+    sites: [Uuid; 2],
+    holder: i32,
+) -> (
+    (String, Option<i64>, Option<i64>),
+    bool,
+    tokio::task::JoinHandle<Result<u64, sqlx::Error>>,
+) {
+    let mut deleter = app.db.acquire().await.expect("a connection to delete with");
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *deleter)
+        .await
+        .expect("its backend pid");
+    let delete = tokio::spawn(async move {
+        sqlx::query("DELETE FROM tenant WHERE id = ANY($1)")
+            .bind(sites.to_vec())
+            .execute(&mut *deleter)
+            .await
+            .map(|done| done.rows_affected())
+    });
+    // A cap that only catches a hang: the statement blocks at once.
+    for _ in 0..3000 {
+        let waiting: Option<(String, Option<i64>, Option<i64>, Vec<i32>)> = sqlx::query_as(
+            "SELECT locktype, classid::bigint, objid::bigint, pg_blocking_pids($1) \
+             FROM pg_locks WHERE pid = $1 AND NOT granted",
+        )
+        .bind(pid)
+        .fetch_optional(&app.db)
+        .await
+        .expect("read pg_locks");
+        if let Some((locktype, classid, objid, blockers)) = waiting {
+            return (
+                (locktype, classid, objid),
+                blockers.contains(&holder),
+                delete,
+            );
+        }
+        assert!(!delete.is_finished(), "deleting the sites never waited");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("deleting the sites never waited for a lock");
+}
+
+/// The advisory lock a statement deleting sites takes alone before it locks
+/// any row, and that every writer of every site's `system` grants takes
+/// shared (`tenant_delete_waits_for_grants`). A test asserts the deletion
+/// waits for it and for its own transaction: another test's type write may
+/// hold the same lock at the same time.
+const SITE_DELETE_LOCK: (&str, Option<i64>, Option<i64>) = ("advisory", Some(96), Some(1));
+
+/// Making a network type grants every site's `system` role and locks each in
+/// the order it scans them; a statement deleting several sites locks them site
+/// by site. The deletion waits for the type at its first step, before any row,
+/// so the two never deadlock.
+#[test]
+fn deleting_sites_waits_for_a_type_being_made_before_it_locks_a_role() {
+    run_test(async {
+        let app = shared_app().await;
+        let sites = [
+            site(app, "grantwait-a").await,
+            site(app, "grantwait-b").await,
+        ];
+        let name = owned_type_name();
+        {
+            let (pool, name) = (app.db.clone(), name.clone());
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+                    .bind(&name)
+                    .execute(&pool)
+                    .await;
+            });
+        }
+        let mut making = app.db.begin().await.expect("begin making the type");
+        insert_type(&mut making, &name).await;
+
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *making)
+            .await
+            .expect("the type writer's backend pid");
+        let (waits_for, by_holder, delete) = delete_sites_until_it_waits(app, sites, holder).await;
+        let waits_for = (waits_for.0.as_str(), waits_for.1, waits_for.2);
+        making.commit().await.expect("commit the type");
+        let deleted = delete
+            .await
+            .expect("the deletion's task")
+            .expect("delete the sites");
+
+        assert_eq!((waits_for, by_holder), (SITE_DELETE_LOCK, true));
+        assert_eq!(deleted, 2);
+    });
+}
+
+/// Deleting a network type revokes every site's `system` grant for it in the
+/// order it scans them; a statement deleting several sites deletes their
+/// grants site by site. The deletion of the sites waits for the type's at its
+/// first step, before any row, so the two never deadlock.
+#[test]
+fn deleting_sites_waits_for_a_type_being_deleted_before_it_locks_a_grant() {
+    run_test(async {
+        let app = shared_app().await;
+        let sites = [
+            site(app, "revokewait-a").await,
+            site(app, "revokewait-b").await,
+        ];
+        let name = owned_type_name();
+        {
+            let (pool, name) = (app.db.clone(), name.clone());
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+                    .bind(&name)
+                    .execute(&pool)
+                    .await;
+            });
+        }
+        let mut conn = app.db.acquire().await.expect("a connection");
+        insert_type(&mut conn, &name).await;
+        drop(conn);
+        let granted: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM role_permissions rp JOIN roles r ON r.id = rp.role_id \
+             WHERE rp.permission = 'create ' || $1 || ' content' AND r.tenant_id = ANY($2)",
+        )
+        .bind(&name)
+        .bind(sites.to_vec())
+        .fetch_one(&app.db)
+        .await
+        .expect("count the sites' grants");
+        assert_eq!(
+            granted, 2,
+            "each site's system role holds the new type's grant"
+        );
+
+        let mut deleting = app.db.begin().await.expect("begin deleting the type");
+        sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(&name)
+            .execute(&mut *deleting)
+            .await
+            .expect("delete the type");
+
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *deleting)
+            .await
+            .expect("the type writer's backend pid");
+        let (waits_for, by_holder, delete) = delete_sites_until_it_waits(app, sites, holder).await;
+        let waits_for = (waits_for.0.as_str(), waits_for.1, waits_for.2);
+        deleting.commit().await.expect("commit the type's deletion");
+        let deleted = delete
+            .await
+            .expect("the deletion's task")
+            .expect("delete the sites");
+
+        assert_eq!((waits_for, by_holder), (SITE_DELETE_LOCK, true));
+        assert_eq!(deleted, 2);
+    });
+}
