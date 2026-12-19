@@ -1,6 +1,6 @@
 /* Rivista: a magazine front page. A lead story with two more beside it,
-   then a section for each of the busiest categories. Three heading sizes
-   (lead, section, item); headlines in the heading face, everything else in
+   then a section for each of the four categories with the newest stories.
+   Three heading sizes (lead, section, item); headlines in the heading face, everything else in
    the body face; the accent only on section label rules and links. Colours
    are the palette's, from the site's sheet; sizes are rem or em; layout
    uses logical properties, so right to left pages mirror it. */
@@ -318,15 +318,17 @@ img {
 }
 
 @media (min-width: 48rem) {
-    .lead-stories__lead .lens--summary:has(.field--look-image) {
+    /* With `featured_images` off the photo is still drawn, then hidden: the
+       words keep the full width. */
+    body:not(.theme-images--off) .lead-stories__lead .lens--summary:has(.field--look-image) {
         grid-template-columns: 1fr 1fr;
     }
 
-    .lead-stories__lead .lens--summary:has(.field--look-image) > * {
+    body:not(.theme-images--off) .lead-stories__lead .lens--summary:has(.field--look-image) > * {
         grid-column: 2;
     }
 
-    .lead-stories__lead .lens--summary > .field--look-image {
+    body:not(.theme-images--off) .lead-stories__lead .lens--summary > .field--look-image {
         grid-column: 1;
         grid-row: 1 / span 6;
     }

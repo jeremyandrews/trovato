@@ -274,7 +274,8 @@ fn the_sidebar_names_each_authors_latest_story() {
                 format!("Newer by one {m}"),
                 format!("Latest by two {m}"),
             );
-            story(app, tenant, one, &older, 3, false).await;
+            // Sticky, so first in the list: the sidebar goes by date.
+            story(app, tenant, one, &older, 3, true).await;
             story(app, tenant, one, &newer, 2, false).await;
             story(app, tenant, two, &latest, 1, false).await;
 
@@ -285,6 +286,7 @@ fn the_sidebar_names_each_authors_latest_story() {
             let mut want = expected.to_vec();
             want.reverse();
             assert_eq!(order(aside, &titles), want, "sidebar {sidebar}");
+            assert_eq!(page.contains("author-latest"), shown, "sidebar {sidebar}");
         }
     });
 }

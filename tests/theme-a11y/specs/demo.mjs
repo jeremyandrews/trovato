@@ -69,6 +69,15 @@ export const structural = Object.fromEntries(
 export const defaultFaces = Object.fromEntries(
   ['font_heading', 'font_body'].map((key) => [key, inherited((text) => value(table(text, 'defaults'), key)) ?? 'system-sans']),
 );
+// Every `[defaults]` value, a child's replacing its base's.
+const defaults = Object.assign(
+  {},
+  ...[...chain].reverse().map((text) =>
+    Object.fromEntries([...table(text, 'defaults').matchAll(/^([a-z_]+) = "([^"]*)"/gm)].map((m) => [m[1], m[2]]))),
+);
+// Settings as the kernel resolves them: a key left out takes its default.
+const effective = (settings) =>
+  JSON.stringify(Object.entries({ ...defaults, ...settings }).sort(([a], [b]) => a.localeCompare(b)));
 export const defaultsLoadFonts = Object.values(defaultFaces).some((font) => !font.startsWith('system-'));
 
 // The site each theme's signature is drawn for (docs/design/themes.md,
@@ -169,7 +178,9 @@ export async function useSettings(settings) {
   // starts one after a failure) knows them; the seed leaves the defaults.
   const state = join(results, 'settings.json');
   const last = existsSync(state) ? readFileSync(state, 'utf8') : JSON.stringify({ palette: palettes[0] });
-  const changed = JSON.stringify(settings) !== last;
+  // Two settings that resolve alike (a structural value that is the
+  // default) serve the same sheet and classes: nothing to wait for.
+  const changed = effective(settings) !== effective(JSON.parse(last));
   const before = new Map();
   for (const host of sites) before.set(host, await served(host));
   try {

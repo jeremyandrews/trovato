@@ -493,13 +493,25 @@ async fn render_promoted_listing(
     let ids: Vec<String> = promoted.iter().map(|item| item.id.to_string()).collect();
     let urls = UrlAlias::canonical_urls_for_ids(state.db(), &ids, &[LIVE_STAGE_ID], language).await;
     let author_ids: Vec<Uuid> = promoted.iter().map(|item| item.author_id).collect();
-    // Each author's first item, newest first: "latest from each author".
-    let mut seen = std::collections::HashSet::new();
-    let latest: std::collections::HashSet<Uuid> = promoted
-        .iter()
-        .filter(|item| seen.insert(item.author_id))
-        .map(|item| item.id)
-        .collect();
+    let theme = state.theme();
+    let lead = theme.current_signature() == Some(Signature::Lead);
+    // "Latest from each author": each author's newest item, newest first.
+    // By `created`, not list order: the list puts sticky items first.
+    let latest = (lead && theme.current_settings().sidebar == Some(Sidebar::Right)).then(|| {
+        let mut newest: std::collections::HashMap<Uuid, (i64, Uuid)> =
+            std::collections::HashMap::new();
+        for item in &promoted {
+            let entry = newest
+                .entry(item.author_id)
+                .or_insert((item.created, item.id));
+            if (item.created, item.id) > *entry {
+                *entry = (item.created, item.id);
+            }
+        }
+        let mut latest: Vec<(i64, Uuid)> = newest.into_values().collect();
+        latest.sort_unstable_by(|a, b| b.cmp(a));
+        latest.into_iter().map(|(_, id)| id).collect::<Vec<Uuid>>()
+    });
     let authors = state.users().author_views(&author_ids, viewer).await;
 
     let rows: Vec<crate::display::listing::Row> = promoted
@@ -525,10 +537,7 @@ async fn render_promoted_listing(
             files: std::collections::HashMap::new(),
         })
         .collect();
-    let theme = state.theme();
-    let lead = theme.current_signature() == Some(Signature::Lead);
-    let authors = (lead && theme.current_settings().sidebar == Some(Sidebar::Right))
-        .then(|| latest_by_author(&rows, &latest));
+    let authors = latest.map(|latest| latest_by_author(&rows, &latest));
     let mut drawn =
         crate::display::post_list::render(state, viewer, rows, language, &[LIVE_STAGE_ID], lead)
             .await;
@@ -536,15 +545,12 @@ async fn render_promoted_listing(
     (drawn, authors)
 }
 
-/// "Latest from each author": the `latest` of `rows`, linked, each under
-/// its author's name.
-fn latest_by_author(
-    rows: &[crate::display::listing::Row],
-    latest: &std::collections::HashSet<Uuid>,
-) -> String {
-    let items: String = rows
+/// "Latest from each author": the rows `latest` names, in its order,
+/// linked, each under its author's name.
+fn latest_by_author(rows: &[crate::display::listing::Row], latest: &[Uuid]) -> String {
+    let items: String = latest
         .iter()
-        .filter(|row| row.id.is_some_and(|id| latest.contains(&id)))
+        .filter_map(|id| rows.iter().find(|row| row.id == Some(*id)))
         .filter_map(|row| {
             let author = row.meta.author.as_ref()?;
             let href = match (&row.meta.url, row.id) {

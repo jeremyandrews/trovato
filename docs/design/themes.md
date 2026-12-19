@@ -3659,8 +3659,9 @@ with three stories after the lead three, so no section could fill a row.
   it did: the rows, the groups and the heading levels are unchanged.
 - **The author sidebar.** With the lead signature and `sidebar` `right`,
   the front page puts "Latest from each author" first in the `sidebar`
-  region, before its tiles: each author's first row of the same list,
-  linked, under the author's name. It is built from rows already loaded, so
+  region, before its tiles: each author's newest row of the same list by
+  date (the list puts sticky rows first), newest first, linked, under the
+  author's name. It is built from rows already loaded, so
   an author whose latest story is not among the front page's ten is not
   named. The sidebar repeats titles from the lead and sections by design:
   it is a list of links by author, not a story.
@@ -3672,15 +3673,15 @@ with three stories after the lead three, so no section could fill a row.
   a hairline above; the accent only there and on links. The lead's photo
   fills the inline start half beside its headline and summary from 48rem
   (`:has()` on the photo, so a lead with none runs its words the full
-  width); the two stories after it stand beside the lead from 75rem when
+  width, as it does with `featured_images` `off`); the two stories after it stand beside the lead from 75rem when
   the page has no sidebar, and in two columns under it otherwise from 48rem,
   headline and summary with no photo.
   Sections are a grid, three items a row from 60rem, two from 40rem, one on
   a phone, each label a row of its own; an item is photo, headline,
   summary, then date and byline on one line. `masthead` centres the name
-  large over the navigation between a heavy and a hairline rule (the
-  front page's `h1` is then visually hidden, the masthead naming the site);
-  `compact` puts name and navigation on one row. With a sidebar the page is
+  large over the navigation between a heavy and a hairline rule;
+  `compact` puts name and navigation on one row. Either header names the
+  site, so the front page's `h1` is visually hidden under both. With a sidebar the page is
   a two column grid from 48rem, the content spanning both rows and the
   second sidebar stacked right under the first;
   on a phone both follow the content. Every standard region has a rule in
@@ -3718,7 +3719,9 @@ with three stories after the lead three, so no section could fill a row.
   magazine site. `sweep.spec.mjs` also sweeps every structural value the
   theme's manifest offers, each alone: axe in light and dark at 390 and
   1440, then reflow and text spacing at 320 by 256, so Foglio's shard now
-  sweeps its `post_list` and `header_style` values too.
+  sweeps its `post_list` and `header_style` values too. A value that
+  resolves to the settings already served (the default, alone) waits for
+  no change of sheet.
 - **Tests:** `tests/lead_stories_test.rs` (the lead is the newest sticky
   story, else the newest; the two after it follow; none appears again in
   the list; a lead with no photo has no image box; stock draws none of it;
