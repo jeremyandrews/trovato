@@ -14,6 +14,9 @@
     --locanda-gap: calc(1.5rem * var(--space-scale));
     --locanda-wide: 72rem;
     --locanda-bar: 3.5rem;
+    /* Two sidebars beside the content still leave it most of the width. */
+    --sidebar-width: 15rem;
+    --layout-gap: 2rem;
     --shadow-xs: none;
     --shadow-sm: none;
     --shadow: none;
@@ -439,6 +442,13 @@ body:has(.locanda-hero__photo) .site-nav__toggle {
 /* The news: cards of the shared teaser. */
 .locanda-news__title {
     margin-block: 0 var(--locanda-gap);
+}
+
+/* The price list's and gallery's names read at the news's size: on the
+   front page they are its sections too. */
+.region--content_top .tile__title,
+.region--content_bottom .tile__title {
+    font-size: 1.5rem;
 }
 
 .lens--summary {
