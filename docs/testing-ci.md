@@ -602,6 +602,13 @@ when it selected an integration test. `--select-only` prints the selection
 alone. The proof that it catches each cause is
 [b575n-gate-proof.md](design/ci-flakes-2026-12/b575n-gate-proof.md).
 
+To check the gate's state on `main` by hand, dispatch the full selection:
+`gh workflow run flake-gate.yml --ref main -f select=all`. It ignores the
+diff and selects what a change to every line of the shared fixture would
+(`./scripts/flake-gate.sh --all` locally), with the same sample of 40, run
+counts and seeds, from the prebuilt binaries of `main`'s push CI run of that
+commit; it takes hours. A pull request's gate ignores the switch.
+
 ## The budgets
 
 | What | Budget | Where |

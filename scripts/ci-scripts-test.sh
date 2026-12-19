@@ -2536,6 +2536,13 @@ echo "$READY" > "$WAIT_DIR/artifacts"
 expect "wait: --sha finds the run, then its artifact" 0 wait_prebuilt --sha abc123 pull_request
 has "wait: and writes that run's id" "$WAIT_DIR/output" "run_id=77"
 
+wait_scenario sha-events
+echo '{"workflow_runs":[]}' > "$WAIT_DIR/runs.1"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: --sha with two events finds the second's run" 0 wait_prebuilt --sha abc123 push,workflow_dispatch
+if [ "$(calls runs)" = 2 ] && [ "$(calls sleep)" = 0 ]; then pass "wait: asking both on the first poll"; else fail "wait: asking both on the first poll ($(calls runs) runs calls, $(calls sleep) sleeps)"; fi
+has "wait: and writes that run's id" "$WAIT_DIR/output" "run_id=77"
+
 # ── security-audit-issue.sh ──────────────────────────────────────────────────
 
 # A stand-in `gh` for the advisory issue and the pin bump pull request. State in
