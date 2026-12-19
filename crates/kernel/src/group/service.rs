@@ -595,7 +595,7 @@ impl GroupService {
             sqlx::query_as(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
              promote, sticky, fields, stage_id, language, item_group_id, retention_days, \
-             comment_mode, tenant_id FROM item WHERE id = $1 /*TENANT*/ FOR UPDATE",
+             comment_mode, kind, tenant_id FROM item WHERE id = $1 /*TENANT*/ FOR UPDATE",
             )))
             .bind(group_id)
             .fetch_optional(&mut **tx)

@@ -2642,7 +2642,7 @@ impl GatherService {
         let access_object = format!(
             "jsonb_build_object('id', to_jsonb(t.id), 'type', to_jsonb(t.type), \
              'author_id', to_jsonb(t.author_id), 'stage_id', to_jsonb(t.stage_id), \
-             'status', to_jsonb(t.status){access_fields})"
+             'status', to_jsonb(t.status), 'kind', to_jsonb(t.kind){access_fields})"
         );
 
         if let Some(guard) = planner.guard_lookup() {
