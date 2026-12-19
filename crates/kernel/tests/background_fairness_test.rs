@@ -799,10 +799,17 @@ fn a_sites_plugin_cannot_read_or_cancel_another_sites_timer() {
         }
         let cleanup = pool.clone();
         common::defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM tenant WHERE id = ANY($1)")
-                .bind(vec![a, b])
-                .execute(&cleanup)
-                .await;
+            // One statement per site, never `id = ANY`: deleting a site
+            // locks its `system` role, and creating or deleting a network
+            // type (the `item_type` grant triggers) locks every site's
+            // `system` role in another order. Two sites in one statement
+            // deadlock with a concurrent type seed (BG106e).
+            for id in [a, b] {
+                let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
+                    .bind(id)
+                    .execute(&cleanup)
+                    .await;
+            }
         });
         let plugin = format!("bg66b_timer_{}", &a.simple().to_string()[20..]);
         let at = chrono::Utc::now().timestamp() + 3600;

@@ -1,0 +1,1 @@
+Test cleanups delete sites one statement each: deleting several in one statement locked their `system` roles in an order opposite to the network item type triggers, which deadlocked `tenant_isolation_test`'s type seed.

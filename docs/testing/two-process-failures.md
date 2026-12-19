@@ -30,6 +30,7 @@ runs, so a target that is not here may still collide on a later run.
 | [Whole-network page size](#whole-network-page-size) | 3 | the permission grid, which lists every role, past a 4 MiB read cap |
 | [Shared rate-limit bucket](#shared-rate-limit-bucket) | 2 | a rate-limit key both copies fill |
 | [Fixed Redis database](#fixed-redis-database) | 1 | `performance_test`'s Redis database 13 |
+| [Lock order across sites](#lock-order-across-sites) | 1 | every site's `system` role, which a network type's triggers lock in another order than a multi-site delete |
 | [Not a collision](#not-a-collision) | 1 | `tokenizer_parity` fails the same way in both lanes |
 
 The counts are of the two first runs. BG106b added 51 rows for targets it
@@ -215,7 +216,7 @@ in the classes below that this pull request does not fix, and
 | `stage_workflow_test` | `a_user_holding_the_transition_permission_moves_an_item`, `save_item_moves_by_the_same_rule`, `the_bulk_action_moves_only_what_the_user_may_move`, `the_items_alias_and_menu_link_move_with_it`, `the_stage_selector_lists_only_the_reachable_stages` | process-local lock: `workflow.editorial` and the default stage under `SITE_WIDE` | fixed: 40 of 40 processes pass |
 | `system_log_login_test` | `a_failed_login_logs_the_username_and_never_the_password_and_retention_caps_rows` | pattern cleanup or count: the retention cap prunes and counts the whole `system_log` | fixed: `SiteLock("system_log_prune")` around the test (two at once: 2 of 2 processes pass in the full local pass) |
 | `teaser_lens_test` | `every_teaser_says_what_it_said_before_lenses` | pattern cleanup or count: `seed_post` deletes every item titled `LIKE '%zqteasersnapshot%'` | fixed: `SiteLock("teaser_snapshot")` around the test (two at once: 2 of 2 processes pass in the full local pass) |
-| `tenant_isolation_test` | (whole file) | whole-network page size: bodies read under an 8 MiB cap | fixed: bodies read under `common::GRID_BODY_CAP` (two at once: 2 of 2 processes pass in the full local pass) |
+| `tenant_isolation_test` | (whole file); BG106e: `seed item type` (`a_network_item_type_serves_every_site_and_no_site_edits_it` and others) | whole-network page size: bodies read under an 8 MiB cap; BG106e: [lock order across sites](#lock-order-across-sites), the fixture type seed deadlocked (`40P01`) with a cleanup deleting two sites in one statement | fixed: bodies read under `common::GRID_BODY_CAP` (two at once: 2 of 2 processes pass in the full local pass); BG106e: every cleanup deletes one site per statement, here and in the three other files that deleted several (two at once, 20 runs: 40 of 40 processes pass, no deadlock in the server log; RESULT_BESIDE) |
 | `tenant_one_domain_test` | `tenant_a_site_lives_at_its_machine_name_under_the_apex` | fixed names: fixed site machine name `jibnotes`, deleted by the other copy's seed | fixed: a `SiteLock("tenant_one_domain_test:<test>")` per test around its fixed site (two at once: 2 of 2 processes pass in the full local pass) |
 | `text_translate_slot_test` | `a_field_the_editor_may_not_view_is_never_translated`, `a_link_title_is_translated_and_a_field_named_prefill_saves`, `the_built_in_provider_is_held_to_use_ai_and_charges_the_editor`, `the_built_in_provider_meets_the_contract`, `the_fixture_plugin_meets_the_contract` | process-local lock: `ai_providers`, `ai_defaults`, the fixture plugin's status under `TURN` | fixed: 40 of 40 processes pass |
 | `timer_plugin_test` | (whole file) | process-local lock: the fixture's timers under `SERIAL`; a scheduler in the other copy claims them too | fixed: `serial` also takes `SiteLock("plugin:test_timer")` (two at once: 2 of 2 processes pass in the full local pass) |
@@ -449,6 +450,53 @@ query.
 the performance site. BG106b fixed the one row: each process claims one of
 Redis databases 13, 14 and 15 with a PostgreSQL advisory lock held for its
 life, and links its plugins in a directory of its own.
+
+## Lock order across sites
+
+**Shared thing.** The `system` role of every site. Inserting a network
+item type runs `item_type_grant_system_create`, which grants `create
+<type> content` to every `system` role, network and site, `FOR KEY SHARE`
+of each role in the order it scans `roles`. Deleting a network type runs
+`item_type_revoke_system_create`, which deletes those grants across every
+site in its own scan order. Deleting a site cascades to its roles and their
+grants.
+
+**Why.** A cleanup that deleted two sites in one statement
+(`DELETE FROM tenant WHERE id = ANY($1)`) locked the first site's roles and
+then waited for the second's, while a concurrent type insert or delete held
+the second and waited for the first: a deadlock. With
+`log_lock_waits = on` and `deadlock_timeout = 100ms`, 20 two process runs
+of `tenant_isolation_test` alone (before the fix) logged two:
+
+```text
+Process 2430: DELETE FROM tenant WHERE id = ANY($1)
+Process 2087: INSERT INTO item_type (...) ON CONFLICT (type) DO NOTHING ...
+  (2430 locking a tuple in "roles" in the cascade
+   DELETE FROM ONLY "public"."roles" WHERE $1 = "tenant_id";
+   2087 locking a tuple in "roles" in grant_system_create's
+   INSERT INTO role_permissions ... FOR KEY SHARE OF r)
+
+Process 5733: DELETE FROM tenant WHERE id = ANY($1)
+Process 5614: DELETE FROM item_type WHERE type = $1
+  (5733 deleting a tuple in "role_permissions" in the cascade
+   DELETE FROM ONLY "public"."role_permissions" WHERE $1 = "role_id";
+   5614 deleting one in item_type_revoke_system_create's
+   DELETE FROM role_permissions rp USING roles r ...)
+```
+
+Both times the cleanup was the victim, which a `let _ =` hid (the two
+sites stayed behind); in CI (run 50317935248, shard 6, and B432's shard 2)
+and in BG96's flake gate the type seed was, and `.expect("seed item type")`
+failed. The multi-site deletes were in `tenant_isolation_test` (three),
+`group_access_agreement_test`, `group_listing_leak_test` and
+`background_fairness_test`; no product code deletes a site, let alone
+several at once.
+
+**Fix.** Each of those cleanups deletes one site per statement. A single
+site's delete locks one `system` role and its grants, so the type triggers
+and it can only wait on each other one way: whichever reached that role
+first finishes first. `docs/testing-ci.md`, "Tests that never flake", rule 1,
+now says so.
 
 ## Not a collision
 
