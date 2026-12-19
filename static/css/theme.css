@@ -195,12 +195,19 @@ h1, h2, h3, h4, h5, h6 {
 
 a {
     color: var(--primary);
-    text-decoration: none;
+    text-decoration-line: underline;
+    text-decoration-thickness: from-font;
     transition: color var(--transition-fast);
 }
 
 a:hover {
     color: var(--primary-dark);
+    text-decoration: none;
+}
+
+/* Underlined in running text so colour is not the only signal (WCAG 1.4.1);
+   a heading is told apart by where it sits. */
+:is(h1, h2, h3, h4, h5, h6) a {
     text-decoration: none;
 }
 
@@ -1133,6 +1140,12 @@ html {
 
 .button--primary {
     background: var(--gradient-primary);
+    color: var(--on-primary);
+}
+
+/* forms.css, linked after this sheet, draws a submit label white, which a
+   dark mode light accent cannot carry. */
+button.form-submit {
     color: var(--on-primary);
 }
 
