@@ -39,7 +39,8 @@ fn render(template: &str, context: serde_json::Value) -> String {
 fn log() -> serde_json::Value {
     json!({
         "date": "2025-05-03",
-        "day": "Saturday, May 3, 2025",
+        "weekday": "Saturday",
+        "day": "May 3, 2025",
         "place": "Marina di Pisa, Tuscany",
         "conditions": "NW 8 kn, slight sea",
         "map_url": "https://www.openstreetmap.org/?mlat=43.6741&mlon=10.2733",
@@ -99,7 +100,8 @@ fn the_log_row_draws_its_cells_and_leaves_out_a_missing_one() {
     let html = row(log());
     let cells = [
         "<time datetime=\"2025-05-03\"",
-        "Saturday, May 3, 2025",
+        "Saturday",
+        "May 3, 2025",
         "Marina di Pisa, Tuscany",
         "NW 8 kn, slight sea",
     ];
@@ -111,8 +113,8 @@ fn the_log_row_draws_its_cells_and_leaves_out_a_missing_one() {
     }
     assert!(html.contains("Leaving Marina di Pisa</h2>"), "{html}");
 
-    let html = row(json!({ "date": "2025-05-03", "day": "Saturday, May 3, 2025" }));
-    assert!(html.contains("Saturday, May 3, 2025"), "{html}");
+    let html = row(json!({ "date": "2025-05-03", "weekday": "Saturday", "day": "May 3, 2025" }));
+    assert!(html.contains("May 3, 2025"), "{html}");
     assert!(
         !html.contains("log-entry__place"),
         "no empty place cell: {html}"

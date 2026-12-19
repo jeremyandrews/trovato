@@ -4,6 +4,7 @@
 //! rows and post page get it as `log`; a theme that lays it out (Bolina)
 //! reads it, and every other theme draws nothing more.
 
+use chrono::Datelike;
 use serde_json::Value;
 
 /// The cells of a log entry, each `None` when the item has nothing for it.
@@ -11,7 +12,9 @@ use serde_json::Value;
 pub struct Log {
     /// The day it was written, `YYYY-MM-DD`, for a `time` element.
     pub date: Option<String>,
-    /// The same day with its weekday, in the render's language.
+    /// That day's weekday, in the render's language.
+    pub weekday: Option<String>,
+    /// That day as the render's language writes a date.
     pub day: Option<String>,
     /// `field_place`, else the item's first category.
     pub place: Option<String>,
@@ -25,8 +28,84 @@ pub struct Log {
 impl Log {
     /// The log of an item with `fields`, written at `created`, whose first
     /// category is `category`.
-    pub fn of(_fields: &Value, _created: Option<i64>, _category: Option<&str>) -> Self {
-        Self::default()
+    pub fn of(fields: &Value, created: Option<i64>, category: Option<&str>) -> Self {
+        let day = created.and_then(|t| chrono::DateTime::from_timestamp(t, 0));
+        Self {
+            date: day.map(|d| d.format("%Y-%m-%d").to_string()),
+            weekday: day.map(|d| weekday(d.weekday())),
+            day: day.map(|d| {
+                let locale = crate::i18n::current_language().unwrap_or_else(|| "en".to_string());
+                crate::theme::format_date_localized(&d, &locale)
+            }),
+            place: text(fields, "field_place").or_else(|| category.map(str::to_string)),
+            conditions: text(fields, "field_conditions"),
+            map_url: text(fields, "field_position")
+                .and_then(|p| Position::parse(&p))
+                .map(Position::map_url),
+        }
+    }
+}
+
+/// A short text field's trimmed value, `None` when it is absent or blank.
+fn text(fields: &Value, name: &str) -> Option<String> {
+    let text = crate::content::field_value::form_text(
+        &trovato_sdk::types::FieldType::Text { max_length: None },
+        fields.get(name),
+    );
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// `day`'s name in the render's language.
+fn weekday(day: chrono::Weekday) -> String {
+    use crate::i18n::text;
+    use chrono::Weekday;
+    match day {
+        Weekday::Mon => text("Monday", &[]),
+        Weekday::Tue => text("Tuesday", &[]),
+        Weekday::Wed => text("Wednesday", &[]),
+        Weekday::Thu => text("Thursday", &[]),
+        Weekday::Fri => text("Friday", &[]),
+        Weekday::Sat => text("Saturday", &[]),
+        Weekday::Sun => text("Sunday", &[]),
+    }
+}
+
+/// A latitude and longitude in decimal degrees, each in range.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Position {
+    latitude: f64,
+    longitude: f64,
+}
+
+impl Position {
+    /// `latitude, longitude` as plain decimals (`-?digits[.digits]`), the
+    /// shape `field_position` holds; anything else is no position.
+    fn parse(text: &str) -> Option<Self> {
+        let (latitude, longitude) = text.split_once(',')?;
+        let degrees = |part: &str, limit: f64| {
+            let part = part.trim();
+            let digits = part.strip_prefix('-').unwrap_or(part);
+            let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
+            let plain = [whole, fraction]
+                .iter()
+                .all(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+            let value: f64 = part.parse().ok().filter(|_| plain)?;
+            (value.abs() <= limit).then_some(value)
+        };
+        Some(Self {
+            latitude: degrees(latitude, 90.0)?,
+            longitude: degrees(longitude, 180.0)?,
+        })
+    }
+
+    /// The place on OpenStreetMap: a plain link, so the page itself asks
+    /// nothing of another host. Built from the numbers, never the text.
+    fn map_url(self) -> String {
+        format!(
+            "https://www.openstreetmap.org/?mlat={}&mlon={}",
+            self.latitude, self.longitude
+        )
     }
 }
 
@@ -49,7 +128,8 @@ mod tests {
             Log::of(&full, Some(SATURDAY), Some("Corsica")),
             Log {
                 date: Some("2025-05-03".into()),
-                day: Some("Saturday, May 3, 2025".into()),
+                weekday: Some("Saturday".into()),
+                day: Some("May 3, 2025".into()),
                 place: Some("Marina di Pisa, Tuscany".into()),
                 conditions: Some("NW 8 kn, slight sea".into()),
                 map_url: Some("https://www.openstreetmap.org/?mlat=43.6741&mlon=10.2733".into()),
@@ -73,8 +153,8 @@ mod tests {
             let log = Log::of(&fields, None, category);
             assert_eq!(log.place.as_deref(), place, "{fields} under {category:?}");
             assert_eq!(
-                (log.date, log.day, log.conditions, log.map_url),
-                (None, None, None, None)
+                (log.date, log.weekday, log.day, log.conditions, log.map_url),
+                (None, None, None, None, None)
             );
         }
     }

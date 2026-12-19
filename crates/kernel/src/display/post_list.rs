@@ -156,35 +156,53 @@ pub fn term_candidates(rows: &[Row]) -> Vec<(Uuid, Vec<Uuid>)> {
         .collect()
 }
 
-/// The groups of `rows` under `shape`: by year for `titles`, by the
-/// categories with the newest posts for `sections` (one more batched load,
-/// for the category labels the viewer may read), one group otherwise.
+/// Each of `rows`' first category label the viewer may read, through the
+/// same loader (tenant scoped, owned vocabularies checked) the category
+/// looks use: one batched load, none for no rows.
+async fn first_categories(
+    state: &crate::state::AppState,
+    viewer: &crate::tap::UserContext,
+    rows: &[Row],
+) -> HashMap<Uuid, String> {
+    if rows.is_empty() {
+        return HashMap::new();
+    }
+    let candidates = term_candidates(rows);
+    let ids: Vec<Uuid> = candidates
+        .iter()
+        .flat_map(|(_, c)| c.iter().copied())
+        .collect();
+    let terms = super::listing::load_terms(state, viewer, &ids, false).await;
+    candidates
+        .into_iter()
+        .filter_map(|(row, c)| Some((row, c.iter().find_map(|id| terms.get(id))?.label.clone())))
+        .collect()
+}
+
+/// The groups of `rows` under `shape` (by year for `titles`, by the
+/// categories with the newest posts for `sections`, one group otherwise),
+/// and the first category labels the shape read: every row's for
+/// `sections`, and for `log` those of the rows with no `field_place`, whose
+/// place they are. Each costs one batched load; nothing else does.
 pub async fn shape_groups(
     state: &crate::state::AppState,
     viewer: &crate::tap::UserContext,
     shape: Shape,
     rows: &[Row],
-) -> Vec<Group> {
-    let category_of: HashMap<Uuid, String> = if shape.post_list == Some(PostList::Sections) {
-        // Each row's first term the viewer may read, through the same
-        // loader (tenant scoped, owned vocabularies checked) the category
-        // looks use.
-        let candidates = term_candidates(rows);
-        let ids: Vec<Uuid> = candidates
-            .iter()
-            .flat_map(|(_, c)| c.iter().copied())
-            .collect();
-        let terms = super::listing::load_terms(state, viewer, &ids, false).await;
-        candidates
-            .into_iter()
-            .filter_map(|(row, c)| {
-                Some((row, c.iter().find_map(|id| terms.get(id))?.label.clone()))
-            })
-            .collect()
-    } else {
-        HashMap::new()
+) -> (Vec<Group>, HashMap<Uuid, String>) {
+    let categories = match shape.post_list {
+        Some(PostList::Sections) => first_categories(state, viewer, rows).await,
+        Some(PostList::Log) => {
+            let placeless: Vec<Row> = rows
+                .iter()
+                .filter(|r| super::log::Log::of(&r.fields, None, None).place.is_none())
+                .cloned()
+                .collect();
+            first_categories(state, viewer, &placeless).await
+        }
+        _ => HashMap::new(),
     };
-    groups(shape, rows, &category_of)
+    (groups(shape, rows, &categories), categories)
 }
 
 /// A list of posts drawn: its markup and the behaviour modules its page
@@ -195,12 +213,28 @@ pub struct Drawn {
     pub html: String,
     /// The behaviour modules the rows need.
     pub scripts: Vec<String>,
+    /// The newest post, for a theme's front page signature.
+    pub latest: Option<Latest>,
+}
+
+/// The newest post of a list, as Bolina's latest position strip draws it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Latest {
+    /// Its title.
+    pub title: String,
+    /// Its address.
+    pub url: String,
+    /// Its log cells.
+    pub log: super::log::Log,
+    /// The first image its row drew, as its look drew it; `None` when it
+    /// drew none or the theme's `featured_images` is `off`.
+    pub image: Option<String>,
 }
 
 /// Draw `rows` (newest first, each already cut by its field access filter)
 /// as the active theme's `post_list` asks: through its lens, with or
 /// without the list image, grouped. One more query, for the category
-/// labels, only for `sections`.
+/// labels, only for `sections`, and for `log` when a post has no place.
 pub async fn render(
     state: &crate::state::AppState,
     viewer: &crate::tap::UserContext,
@@ -213,13 +247,29 @@ pub async fn render(
     }
     let settings = state.theme().current_settings();
     let shape = Shape::of(settings.post_list, settings.featured_images);
-    let groups = shape_groups(state, viewer, shape, &rows).await;
+    let (groups, categories) = shape_groups(state, viewer, shape, &rows).await;
     let grouped = groups.iter().any(|g| g.label.is_some());
+    let newest_title = rows[0].title.clone();
     let mut options = super::listing::Options::new(shape.lens(), language, stage_ids);
     // Under a group heading each post's title is one level further down.
     options.heading_level = if grouped { 2 } else { 1 };
     options.image = Some(shape.image);
+    options.categories = Some(&categories);
     let listing = super::listing::render(state, viewer, rows, options).await;
+    let latest = listing.rows.first().map(|row| Latest {
+        title: newest_title,
+        url: row.tree.lens.url.clone(),
+        log: row.log.clone(),
+        image: (settings.featured_images != Some(FeaturedImages::Off))
+            .then(|| {
+                row.tree
+                    .lens
+                    .fields()
+                    .find(|f| super::listing::IMAGE_LOOKS.contains(&f.look.as_str()))
+                    .map(|f| f.html.clone())
+            })
+            .flatten(),
+    });
     let mut html = format!("<div class=\"{}\">", shape.class());
     for group in groups {
         if let Some(label) = &group.label {
@@ -238,6 +288,7 @@ pub async fn render(
     Drawn {
         html,
         scripts: listing.scripts(),
+        latest,
     }
 }
 

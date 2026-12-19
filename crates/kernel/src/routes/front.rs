@@ -85,6 +85,10 @@ pub(crate) async fn render_front_page(
 
     let mut context = tera::Context::new();
     context.insert("display_behaviours", &listing.scripts);
+    // The newest post, for a theme that draws a signature from it.
+    if let Some(latest) = &listing.latest {
+        context.insert("latest", latest);
+    }
     insert_language_context(&mut context, &active_language);
     if let Some(ref requested_path) = requested_path {
         context.insert("requested_path", requested_path);
