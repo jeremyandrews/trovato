@@ -26,6 +26,7 @@ pub mod domain_check;
 pub mod domain_rewrite;
 pub mod email;
 pub mod email_templates;
+pub mod file_scan;
 pub mod geo;
 pub mod image_style;
 pub mod install;
