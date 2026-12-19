@@ -12,8 +12,9 @@
 -- earlier file keeps its owner. Deleting the media item leaves the file
 -- unowned (`ON DELETE SET NULL`).
 --
--- Compatible: a new row and a nullable column with no default, which the
--- previous release never reads. The index is
+-- Compatible: a new row, a nullable column with no default, which the
+-- previous release never reads, and a trigger that only acts on a file a
+-- media item owns. The index is
 -- 20261231003501_file_managed_media_id_index.sql, built concurrently.
 
 INSERT INTO item_kind (name, code, searchable) VALUES ('media', 5, false)
@@ -21,3 +22,23 @@ ON CONFLICT (name) DO NOTHING;
 
 ALTER TABLE file_managed
     ADD COLUMN media_id UUID REFERENCES item(id) ON DELETE SET NULL;
+
+-- A file's deletion takes the media item whose source it is: a media item
+-- whose current source field holds the file has nothing left to be. A media
+-- item that holds a newer file (its source was replaced in a later revision)
+-- is kept; the earlier file was only its past.
+CREATE OR REPLACE FUNCTION file_managed_delete_media() RETURNS trigger AS $$
+BEGIN
+    IF OLD.media_id IS NOT NULL THEN
+        DELETE FROM item i USING item_type t
+        WHERE i.id = OLD.media_id
+          AND t.type = i.type
+          AND i.fields ->> (t.settings -> 'media' ->> 'source_field') = OLD.id::text;
+    END IF;
+    RETURN OLD;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER file_managed_delete_media
+    AFTER DELETE ON file_managed
+    FOR EACH ROW EXECUTE FUNCTION file_managed_delete_media();
