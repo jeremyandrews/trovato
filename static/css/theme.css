@@ -1066,6 +1066,16 @@ html {
 }
 
 /* ─── Login card decoration (the card itself is in base.css) ─── */
+/* Stock's dark bands reverse the body pair, as the hero and footer do. */
+.login-card__header {
+    background: var(--text);
+}
+
+.login-card__title,
+.login-card__subtitle {
+    color: var(--page);
+}
+
 .login-card__header::before {
     content: '';
     position: absolute;
