@@ -903,10 +903,18 @@ impl AppState {
         //
         // Runs in a background task so the HTTP server starts immediately rather
         // than blocking for up to 150 s per plugin.
-        let pending = if writes {
+        //
+        // Only plugins this server loaded: another server, or a plugin
+        // enabled after this one read the statuses, is not ours to install.
+        // Claiming it would spend its tap_install on a server that has no
+        // handler for it and run its first tap_enable from here.
+        let pending: Vec<String> = if writes {
             plugin_status::get_pending_tap_install(&db)
                 .await
                 .context("failed to query pending tap_install")?
+                .into_iter()
+                .filter(|name| plugin_runtime.get_plugin(name).is_some())
+                .collect()
         } else {
             Vec::new()
         };

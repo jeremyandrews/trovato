@@ -1282,27 +1282,7 @@ fn a_first_enable_at_start_that_fails_stops_the_plugin() {
         let app = shared_app().await;
         own_fixture(app).await;
         // Enabled by default, and not installed yet: the start installs it.
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join(PLUGIN);
-        std::fs::create_dir_all(target.join("migrations")).unwrap();
-        for file in [
-            format!("{PLUGIN}.wasm"),
-            "migrations/001_tlt_schema.sql".to_string(),
-        ] {
-            std::fs::copy(
-                fixture_plugins_dir().join(PLUGIN).join(&file),
-                target.join(&file),
-            )
-            .unwrap();
-        }
-        let manifest = std::fs::read_to_string(
-            fixture_plugins_dir()
-                .join(PLUGIN)
-                .join(format!("{PLUGIN}.info.toml")),
-        )
-        .unwrap()
-        .replace("default_enabled = false", "default_enabled = true");
-        std::fs::write(target.join(format!("{PLUGIN}.info.toml")), manifest).unwrap();
+        let dir = default_enabled_copy();
         sqlx::query("DELETE FROM plugin_status WHERE name = $1")
             .bind(PLUGIN)
             .execute(&app.db)
@@ -1328,5 +1308,73 @@ fn a_first_enable_at_start_that_fails_stops_the_plugin() {
         }
         assert!(disabled, "the failed first enable stopped the plugin");
         assert_eq!(lifecycle_calls(app).await, json!(["install", "enable"]));
+    });
+}
+
+/// A plugins directory holding only the fixture, enabled by default.
+fn default_enabled_copy() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join(PLUGIN);
+    std::fs::create_dir_all(target.join("migrations")).unwrap();
+    for file in [
+        format!("{PLUGIN}.wasm"),
+        "migrations/001_tlt_schema.sql".to_string(),
+    ] {
+        std::fs::copy(
+            fixture_plugins_dir().join(PLUGIN).join(&file),
+            target.join(&file),
+        )
+        .unwrap();
+    }
+    let manifest = std::fs::read_to_string(
+        fixture_plugins_dir()
+            .join(PLUGIN)
+            .join(format!("{PLUGIN}.info.toml")),
+    )
+    .unwrap()
+    .replace("default_enabled = false", "default_enabled = true");
+    std::fs::write(target.join(format!("{PLUGIN}.info.toml")), manifest).unwrap();
+    dir
+}
+
+/// A server that starts without the plugin leaves its `tap_install`, and
+/// so its first `tap_enable`, to a server that has it.
+#[test]
+fn a_server_without_the_plugin_leaves_its_install_to_one_that_has_it() {
+    run_test(async {
+        let app = shared_app().await;
+        own_fixture(app).await;
+        sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
+            .bind(status::STATUS_ENABLED)
+            .bind(PLUGIN)
+            .execute(&app.db)
+            .await
+            .unwrap();
+
+        let empty = tempfile::tempdir().unwrap();
+        let nowhere = empty.path().to_path_buf();
+        let _without = TestApp::with_config(move |c| {
+            c.plugins_dirs = vec![nowhere];
+            c.database_max_connections = 4;
+        })
+        .await;
+        let dir = default_enabled_copy();
+        let plugins = dir.path().to_path_buf();
+        let _with = TestApp::with_config(move |c| {
+            c.plugins_dirs = vec![plugins];
+            c.database_max_connections = 4;
+        })
+        .await;
+
+        let mut calls = json!([]);
+        for _ in 0..600 {
+            calls = lifecycle_calls(app).await;
+            if calls == json!(["install", "enable"]) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(calls, json!(["install", "enable"]));
+        assert_eq!(stored_status(app).await, Some(status::STATUS_ENABLED));
     });
 }

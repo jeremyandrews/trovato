@@ -14,7 +14,9 @@ status becomes disabled and cannot stop it. New: `trovato plugin uninstall
 installed and disabled. Enabling a plugin now runs its pending migrations and
 its first `tap_install` at once. Two cases change a status without calling the
 plugin, and say so: a plugin whose files are not found, and a `trovato plugin
-disable` run where the plugins cannot be loaded.
+disable` run where the plugins cannot be loaded. A starting server now runs
+`tap_install` only for the plugins it loaded, leaving the rest to a server
+that has them.
 
 The category tag taps run after a tag write commits, with the new SDK type
 `TermEventData`; deleting a category or a parent tag announces each tag it
