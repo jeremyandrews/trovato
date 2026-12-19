@@ -1,1 +1,1 @@
-Test cleanups delete sites one statement each: deleting several in one statement locked their `system` roles and grants in an order opposite to the network item type triggers (which lock every site's `system` role on insert and every site's grant on delete), which deadlocked `tenant_isolation_test`'s type seed.
+Deleting a network item type takes the lock a statement deleting sites takes alone, as creating one already did, so revoking every site's `system` grant for the type no longer deadlocks with a delete of several sites.

@@ -6312,17 +6312,10 @@ fn a_site_deleted_during_a_flush_never_drops_another_sites_counts() {
         }
         let db = app.db.clone();
         defer_cleanup(move || async move {
-            // One statement per site, never `id = ANY`: deleting a site
-            // locks its `system` role and that role's grants, while creating
-            // a network type locks every site's `system` role, and deleting
-            // one every site's grant for it, in another order. Two sites in
-            // one statement deadlock with a concurrent type seed (BG106e).
-            for tenant in [kept, doomed] {
-                let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
-                    .bind(tenant)
-                    .execute(&db)
-                    .await;
-            }
+            let _ = sqlx::query("DELETE FROM tenant WHERE id = ANY($1)")
+                .bind(vec![kept, doomed])
+                .execute(&db)
+                .await;
         });
         let query = format!("bg4hflush{}", Uuid::now_v7().simple());
         let settings = trovato_kernel::search::SearchSettings::default();
@@ -12027,19 +12020,9 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
                     "DELETE FROM item_revision WHERE tenant_id = ANY($1)",
                     "DELETE FROM item WHERE tenant_id = ANY($1)",
                     "DELETE FROM site_config WHERE tenant_id = ANY($1)",
+                    "DELETE FROM tenant WHERE id = ANY($1)",
                 ] {
                     let _ = sqlx::query(sql).bind(&ids).execute(&db).await;
-                }
-                // One statement per site, never `id = ANY`: deleting a site
-                // locks its `system` role and that role's grants, while creating
-                // a network type locks every site's `system` role, and deleting
-                // one every site's grant for it, in another order. Two sites in
-                // one statement deadlock with a concurrent type seed (BG106e).
-                for id in &ids {
-                    let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
-                        .bind(id)
-                        .execute(&db)
-                        .await;
                 }
                 trovato_kernel::cache::generation::bump(
                     trovato_kernel::cache::generation::CacheKind::TenantDomains,
@@ -13160,20 +13143,10 @@ fn a_write_on_one_site_leaves_another_sites_cached_item_in_place() {
                     "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE tenant_id = ANY($1) OR title LIKE 'bg62 %')",
                     "DELETE FROM item WHERE tenant_id = ANY($1) OR title LIKE 'bg62 %'",
                     "DELETE FROM users WHERE tenant_id = ANY($1)",
+                    "DELETE FROM tenant WHERE id = ANY($1)",
                 ] {
                     let _ = sqlx::query(sql)
                         .bind(vec![site_a, site_b])
-                        .execute(&db)
-                        .await;
-                }
-                // One statement per site, never `id = ANY`: deleting a site
-                // locks its `system` role and that role's grants, while creating
-                // a network type locks every site's `system` role, and deleting
-                // one every site's grant for it, in another order. Two sites in
-                // one statement deadlock with a concurrent type seed (BG106e).
-                for tenant in [site_a, site_b] {
-                    let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
-                        .bind(tenant)
                         .execute(&db)
                         .await;
                 }

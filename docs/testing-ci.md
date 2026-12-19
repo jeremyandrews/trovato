@@ -496,12 +496,7 @@ skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
    for an account, `common::owned_name(prefix)` for any other row's key,
    `common::create_test_role` for a role, and `common::defer_cleanup` to
    remove what the test made (registered where it makes it). Count or list
-   only the rows the test made, never every row in a table. Delete sites one
-   statement each (`DELETE FROM tenant WHERE id = $1`), never several in one
-   (`id = ANY($1)`): a site's delete locks its `system` role and its grants,
-   while creating a network item type locks every site's `system` role, and
-   deleting one every site's grant for it, in another order, so two sites in
-   one statement deadlock with it (BG106e).
+   only the rows the test made, never every row in a table.
 2. **A test owns its temporary directory.** `tempfile::tempdir()` gives it one
    that is removed when the test ends, also on a panic. Never a fixed name
    under `std::env::temp_dir()` or `/tmp`: two processes on one machine (two

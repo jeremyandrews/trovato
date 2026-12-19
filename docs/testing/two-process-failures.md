@@ -217,7 +217,7 @@ in the classes below that this pull request does not fix, and
 | `stage_workflow_test` | `a_user_holding_the_transition_permission_moves_an_item`, `save_item_moves_by_the_same_rule`, `the_bulk_action_moves_only_what_the_user_may_move`, `the_items_alias_and_menu_link_move_with_it`, `the_stage_selector_lists_only_the_reachable_stages` | process-local lock: `workflow.editorial` and the default stage under `SITE_WIDE` | fixed: 40 of 40 processes pass |
 | `system_log_login_test` | `a_failed_login_logs_the_username_and_never_the_password_and_retention_caps_rows` | pattern cleanup or count: the retention cap prunes and counts the whole `system_log` | fixed: `SiteLock("system_log_prune")` around the test (two at once: 2 of 2 processes pass in the full local pass) |
 | `teaser_lens_test` | `every_teaser_says_what_it_said_before_lenses` | pattern cleanup or count: `seed_post` deletes every item titled `LIKE '%zqteasersnapshot%'` | fixed: `SiteLock("teaser_snapshot")` around the test (two at once: 2 of 2 processes pass in the full local pass) |
-| `tenant_isolation_test` | (whole file); BG106e: `seed item type` (`a_network_item_type_serves_every_site_and_no_site_edits_it` and others) | whole-network page size: bodies read under an 8 MiB cap; BG106e: [lock order across sites](#lock-order-across-sites), the fixture type seed deadlocked (`40P01`) with a cleanup deleting two sites in one statement | fixed: bodies read under `common::GRID_BODY_CAP` (two at once: 2 of 2 processes pass in the full local pass); BG106e: every cleanup deletes one site per statement, here and in the three other files that deleted several (two at once, 20 runs: 40 of 40 processes pass, no deadlock in the server log; beside `group_access_agreement_test`, `group_listing_leak_test`, `background_fairness_test`, `site_implicit_roles_test` and `site_group_types_test`, two of each at once, 20 runs: no deadlock, 77 of 80 processes pass, the three failures a cache clear and a queue drain the other binary caused, which the gate, one target at a time, does not meet) |
+| `tenant_isolation_test` | (whole file); BG106e: `seed item type` (`a_network_item_type_serves_every_site_and_no_site_edits_it` and others) | whole-network page size: bodies read under an 8 MiB cap; BG106e: [lock order across sites](#lock-order-across-sites), the fixture type seed deadlocked (`40P01`) with a cleanup deleting two sites in one statement | fixed: bodies read under `common::GRID_BODY_CAP` (two at once: 2 of 2 processes pass in the full local pass); BG106e: a statement deleting sites waits, before it locks a row, for every type being made (BG96) or deleted (BG106e) (the target two at once, 20 runs: 40 of 40 processes pass, no deadlock in the server log; `principals_test` two at once, 20 runs: 40 of 40) |
 | `tenant_one_domain_test` | `tenant_a_site_lives_at_its_machine_name_under_the_apex` | fixed names: fixed site machine name `jibnotes`, deleted by the other copy's seed | fixed: a `SiteLock("tenant_one_domain_test:<test>")` per test around its fixed site (two at once: 2 of 2 processes pass in the full local pass) |
 | `text_translate_slot_test` | `a_field_the_editor_may_not_view_is_never_translated`, `a_link_title_is_translated_and_a_field_named_prefill_saves`, `the_built_in_provider_is_held_to_use_ai_and_charges_the_editor`, `the_built_in_provider_meets_the_contract`, `the_fixture_plugin_meets_the_contract` | process-local lock: `ai_providers`, `ai_defaults`, the fixture plugin's status under `TURN` | fixed: 40 of 40 processes pass |
 | `timer_plugin_test` | (whole file) | process-local lock: the fixture's timers under `SERIAL`; a scheduler in the other copy claims them too | fixed: `serial` also takes `SiteLock("plugin:test_timer")` (two at once: 2 of 2 processes pass in the full local pass) |
@@ -490,14 +490,24 @@ sites stayed behind); in CI (run 50317935248, shard 6, and B432's shard 2)
 and in BG96's flake gate the type seed was, and `.expect("seed item type")`
 failed. The multi-site deletes were in `tenant_isolation_test` (three),
 `group_access_agreement_test`, `group_listing_leak_test` and
-`background_fairness_test`; no product code deletes a site, let alone
-several at once.
+`background_fairness_test`. No product code deletes a site today, but the
+rule belongs to the database, not to the callers: an operator's script or
+a later site deletion command would meet the same triggers.
 
-**Fix.** Each of those cleanups deletes one site per statement. A single
-site's delete locks one `system` role and its grants, so the type triggers
-and it can only wait on each other one way: whichever reached that role
-first finishes first. `docs/testing-ci.md`, "Tests that never flake", rule 1,
-now says so.
+**Fix.** One advisory lock, `(96, 1)`, orders the two sides. A statement
+deleting sites takes it alone before it locks any row
+(`tenant_delete_waits_for_grants`, a statement trigger), and every writer of
+every site's `system` grants takes it shared before it touches one:
+`grant_system_create` since BG96 (#654, migration
+`20261231003401_incompatible_role_machine_names.sql`), and
+`item_type_revoke_system_create` since BG106e (migration
+`20261231003403_revoke_system_create_waits_for_site_deletes.sql`). The
+reproduction above ran before either. `principals_test`'s
+`deleting_sites_waits_for_a_type_being_made_before_it_locks_a_role` and
+`deleting_sites_waits_for_a_type_being_deleted_before_it_locks_a_grant`
+hold a type write open, start a two-site delete, and assert it waits on that
+lock and that transaction; without the BG106e migration the second waits on
+a `role_permissions` row instead.
 
 ## Not a collision
 
