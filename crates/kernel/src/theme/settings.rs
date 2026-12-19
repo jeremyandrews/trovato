@@ -374,15 +374,26 @@ impl Default for ThemeSchema {
     /// Panics if the built-in colours fail validation, which the stock palette test checks.
     fn default() -> Self {
         static STOCK: std::sync::LazyLock<Palette> = std::sync::LazyLock::new(|| {
-            // Only these three constants reach this initializer.
+            const ACCENT: &str = "#6366f1";
+            // Only these constants reach this initializer.
             #[allow(clippy::expect_used)]
             let mut palette = super::derive::derive(&CustomPalette {
                 page: "#f8fafc".into(),
                 text: "#0f172a".into(),
-                accent: "#6366f1".into(),
+                accent: ACCENT.into(),
             })
             .expect("stock colours must pass the palette rules")
             .palette;
+            // Stock's cards and header have always been white on the page,
+            // where derived surfaces step darker; the accent is adjusted to them again.
+            let white = super::colour::Oklch {
+                l: 1.0,
+                c: 0.0,
+                h: 0.0,
+            };
+            palette.light.surface = white;
+            palette.light.surface_header = white;
+            palette.light.accent = super::accent::adjust(&palette, Some(ACCENT)).light.accent;
             palette.id = "stock".into();
             palette.name = "Stock".into();
             palette
