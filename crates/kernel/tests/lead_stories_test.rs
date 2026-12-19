@@ -53,11 +53,15 @@ fn suffix() -> String {
     Uuid::now_v7().simple().to_string()[20..].to_string()
 }
 
-/// A user, removed when the test ends.
-async fn author(app: &'static TestApp, name: &str) -> Uuid {
+/// An account of `tenant` (the network's for `None`), removed when the
+/// test ends.
+async fn author(app: &'static TestApp, name: &str, tenant: Option<Uuid>) -> Uuid {
     app.create_test_user(name, "test-password-123", &format!("{name}@example.com"))
         .await;
     let id = common::user_id_of(app, name).await;
+    if let Some(tenant) = tenant {
+        app.put_account_on_tenant(id, tenant).await;
+    }
     let db = app.db.clone();
     defer_cleanup(move || async move {
         let _ = sqlx::query("DELETE FROM users WHERE id = $1")
@@ -75,7 +79,7 @@ async fn site(app: &'static TestApp, theme: &str, settings: serde_json::Value) -
     // test binaries change in turns.
     common::hold_across_processes(&app.db, "theme_test:site_config_theme_keys").await;
     let label = format!("bg27ia-{}", suffix());
-    let owner = author(app, &format!("{label}-owner")).await;
+    let owner = author(app, &format!("{label}-owner"), None).await;
     let created = trovato_kernel::services::tenant_service::create_site(
         &app.db,
         &label,
@@ -203,7 +207,7 @@ fn the_lead_is_the_newest_sticky_story_else_the_newest_and_none_repeats() {
         ];
         for (theme, sticky, lead, rest) in cases {
             let (host, tenant) = site(app, theme, json!({})).await;
-            let by = author(app, &format!("bg27ia-by-{}", suffix())).await;
+            let by = author(app, &format!("bg27ia-by-{}", suffix()), Some(tenant)).await;
             let m = suffix();
             let titles: Vec<String> = ["a", "b", "c", "d", "e"]
                 .iter()
@@ -258,8 +262,8 @@ fn the_sidebar_names_each_authors_latest_story() {
         for (sidebar, shown) in [("right", true), ("none", false)] {
             let (host, tenant) = site(app, "rivista", json!({ "sidebar": sidebar })).await;
             let m = suffix();
-            let one = author(app, &format!("bg27ia-one-{m}")).await;
-            let two = author(app, &format!("bg27ia-two-{m}")).await;
+            let one = author(app, &format!("bg27ia-one-{m}"), Some(tenant)).await;
+            let two = author(app, &format!("bg27ia-two-{m}"), Some(tenant)).await;
             let (older, newer, latest) = (
                 format!("Older by one {m}"),
                 format!("Newer by one {m}"),

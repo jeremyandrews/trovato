@@ -57,6 +57,13 @@ export const fonts =
     ?.match(/"([a-z0-9-]+)"/g)
     .map((f) => f.slice(1, -1)) ?? [];
 export const firstWebFont = fonts.find((f) => !f.startsWith('system-'));
+// Each structural option the theme offers, with its values.
+export const structural = Object.fromEntries(
+  ['header_style', 'post_list', 'sidebar', 'featured_images'].flatMap((key) => {
+    const list = inherited((text) => table(text, 'options').match(new RegExp(`^${key} = \\[(.*)\\]`, 'm'))?.[1]);
+    return list ? [[key, list.match(/"([a-z_]+)"/g).map((v) => v.slice(1, -1))]] : [];
+  }),
+);
 // The theme's default faces (the kernel's are the system sans), and whether
 // they are web fonts.
 export const defaultFaces = Object.fromEntries(
@@ -66,7 +73,7 @@ export const defaultsLoadFonts = Object.values(defaultFaces).some((font) => !fon
 
 // The site each theme's signature is drawn for (docs/design/themes.md,
 // "Demo content (part (f))").
-const signature = process.env.THEME_SITE || { foglio: 'family' }[theme];
+const signature = process.env.THEME_SITE || { foglio: 'family', rivista: 'magazine' }[theme];
 if (!signature) throw new Error(`no signature site for ${theme}: set THEME_SITE`);
 
 const port = process.env.THEME_A11Y_PORT || '3000';

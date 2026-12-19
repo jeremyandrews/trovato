@@ -539,21 +539,16 @@ fn latest_by_author(
         .filter(|row| row.id.is_some_and(|id| latest.contains(&id)))
         .filter_map(|row| {
             let author = row.meta.author.as_ref()?;
-            Some({
-                let href = row
-                    .meta
-                    .url
-                    .clone()
-                    .or_else(|| row.id.map(|id| format!("/item/{id}")))
-                    .unwrap_or_default();
-                format!(
-                    "<li><span class=\"author-latest__name\">{}</span> \
-                     <a href=\"{}\">{}</a></li>",
-                    crate::i18n::data_html(&author.name),
-                    crate::i18n::data_html(&href),
-                    crate::i18n::data_html(&row.title)
-                )
-            })
+            let href = match (&row.meta.url, row.id) {
+                (Some(url), _) => url.clone(),
+                (None, id) => format!("/item/{}", id?),
+            };
+            Some(format!(
+                "<li><span class=\"author-latest__name\">{}</span> <a href=\"{}\">{}</a></li>",
+                crate::i18n::data_html(&author.name),
+                tera::escape_html(&href),
+                crate::i18n::data_html(&row.title)
+            ))
         })
         .collect();
     format!(
