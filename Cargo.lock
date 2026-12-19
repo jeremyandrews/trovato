@@ -7218,6 +7218,7 @@ dependencies = [
 name = "trovato-doc-convert"
 version = "0.107.0"
 dependencies = [
+ "flate2",
  "html5ever",
  "lopdf",
  "png",
