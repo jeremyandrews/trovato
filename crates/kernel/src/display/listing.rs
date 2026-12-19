@@ -150,6 +150,9 @@ pub struct Options<'a> {
     /// Each row's first category label, the place a log row shows when
     /// the item has no `field_place` ([`super::log::Log`]).
     pub categories: Option<&'a HashMap<Uuid, String>>,
+    /// More files to resolve in the rows' one file lookup, returned in
+    /// [`Listing::files`]: the front page's lead photo.
+    pub also_files: &'a [Uuid],
 }
 
 impl<'a> Options<'a> {
@@ -165,6 +168,7 @@ impl<'a> Options<'a> {
             image: None,
             first_entries: None,
             categories: None,
+            also_files: &[],
         }
     }
 }
@@ -239,6 +243,8 @@ pub struct Listing {
     pub rows: Vec<Drawn>,
     /// The kernel behaviours the rows' looks need, for the page head.
     pub behaviours: BTreeSet<Behaviour>,
+    /// Those of [`Options::also_files`] the viewer may be served.
+    pub files: HashMap<Uuid, Value>,
 }
 
 impl Listing {
@@ -335,7 +341,7 @@ pub async fn render(
     mut rows: Vec<Row>,
     options: Options<'_>,
 ) -> Listing {
-    if rows.is_empty() {
+    if rows.is_empty() && options.also_files.is_empty() {
         return Listing::default();
     }
     // Each type's definitions and lens, once.
@@ -373,7 +379,7 @@ pub async fn render(
         image_styles: state.image_styles().is_some(),
         ..Support::default()
     };
-    let mut file_ids: Vec<Uuid> = Vec::new();
+    let mut file_ids: Vec<Uuid> = options.also_files.to_vec();
     let mut term_ids: Vec<Uuid> = Vec::new();
     let mut trail = false;
     let mut link_sources: Vec<String> = Vec::new();
@@ -462,7 +468,14 @@ pub async fn render(
     };
     let theme = state.theme();
     let tera = theme.tera();
-    let mut listing = Listing::default();
+    let mut listing = Listing {
+        files: options
+            .also_files
+            .iter()
+            .filter_map(|id| Some((*id, support.files.get(id)?.clone())))
+            .collect(),
+        ..Listing::default()
+    };
     for row in rows {
         let Some((definitions, resolved, type_label)) = by_type.get(&row.item_type) else {
             continue;

@@ -210,6 +210,9 @@ pub struct Drawn {
     pub scripts: Vec<String>,
     /// The newest post, for a theme's front page signature.
     pub latest: Option<Latest>,
+    /// The `also_files` the viewer may be served, from the rows' one file
+    /// lookup.
+    pub files: HashMap<Uuid, serde_json::Value>,
 }
 
 /// The newest post of a list, as Bolina's latest position strip draws it.
@@ -221,8 +224,8 @@ pub struct Latest {
     pub url: String,
     /// Its log cells.
     pub log: super::log::Log,
-    /// The first image its row drew, as its look drew it; `None` when it
-    /// drew none or the theme's `featured_images` is `off`.
+    /// The photograph its row drew ([`photo`]); `None` when it drew none
+    /// or the theme's `featured_images` is `off`.
     pub image: Option<String>,
 }
 
@@ -250,16 +253,19 @@ fn photo<'a>(fields: impl Iterator<Item = (&'a str, &'a str)>) -> Option<String>
 
 /// Draw `rows` (sticky first, then newest first, each already cut by its
 /// field access filter) as the active theme's `post_list` asks: through its
-/// lens, with or without the list image, grouped. One more query, for the category
-/// labels, only for `sections`, and for `log` when a post has no place.
+/// lens, with or without the list image, grouped. One more query, for the
+/// category labels, only for `sections`, and for `log` when a post has no
+/// place. `also_files` are resolved in the rows' file lookup and returned
+/// in [`Drawn::files`].
 pub async fn render(
     state: &crate::state::AppState,
     viewer: &crate::tap::UserContext,
     rows: Vec<Row>,
     language: &str,
     stage_ids: &[Uuid],
+    also_files: &[Uuid],
 ) -> Drawn {
-    if rows.is_empty() {
+    if rows.is_empty() && also_files.is_empty() {
         return Drawn::default();
     }
     let settings = state.theme().current_settings();
@@ -272,6 +278,7 @@ pub async fn render(
     options.heading_level = if grouped { 2 } else { 1 };
     options.image = Some(shape.image);
     options.categories = Some(&categories);
+    options.also_files = also_files;
     let listing = super::listing::render(state, viewer, rows, options).await;
     // A row the listing could not draw is left out of it, so the strip
     // shows the newest post only when its row was drawn.
@@ -312,6 +319,7 @@ pub async fn render(
         html,
         scripts: listing.scripts(),
         latest,
+        files: listing.files,
     }
 }
 

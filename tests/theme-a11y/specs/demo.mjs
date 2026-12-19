@@ -77,7 +77,7 @@ export const defaultsLoadFonts = Object.values(defaultFaces).some((font) => !fon
 
 // The site each theme's signature is drawn for (docs/design/themes.md,
 // "Demo content (part (f))").
-const signature = process.env.THEME_SITE || { foglio: 'family', bolina: 'sailing' }[theme];
+const signature = process.env.THEME_SITE || { foglio: 'family', locanda: 'venue', bolina: 'sailing' }[theme];
 if (!signature) throw new Error(`no signature site for ${theme}: set THEME_SITE`);
 
 const port = process.env.THEME_A11Y_PORT || '3000';

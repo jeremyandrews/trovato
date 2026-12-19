@@ -1295,7 +1295,7 @@ async fn legacy_post_list(
         .iter()
         .map(|row| crate::display::listing::Row::from_gather(row, item_type))
         .collect::<Option<_>>()?;
-    Some(crate::display::post_list::render(state, viewer, rows, language, stage_ids).await)
+    Some(crate::display::post_list::render(state, viewer, rows, language, stage_ids, &[]).await)
 }
 
 /// The columns a tabular gather template renders, as `{field, label}` pairs.

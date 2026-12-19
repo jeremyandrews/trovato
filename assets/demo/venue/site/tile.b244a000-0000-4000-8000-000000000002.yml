@@ -1,0 +1,19 @@
+# The farm stay's gallery in Content top, where Locanda's front page puts it.
+id: b244a000-0000-4000-8000-000000000002
+machine_name: venue_gallery
+label: Gallery
+region: content_top
+tile_type: gather_query
+config:
+  query_id: venue_gallery
+  items: 12
+# The front page's, in every language; no other page runs the gather.
+visibility:
+  paths:
+  - /
+weight: 1
+status: 1
+plugin: core
+stage_id: 0193a5a0-0000-7000-8000-000000000001
+created: 1767225600
+changed: 1767225600
