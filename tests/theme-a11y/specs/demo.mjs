@@ -170,7 +170,7 @@ export async function useSettings(settings) {
   const last = existsSync(state) ? readFileSync(state, 'utf8') : JSON.stringify({ palette: palettes[0] });
   const changed = JSON.stringify(settings) !== last;
   const before = new Map();
-  for (const host of sites) before.set(host, await sheet(host));
+  for (const host of sites) before.set(host, await served(host));
   try {
     for (const host of sites) {
       execFileSync(
@@ -185,11 +185,12 @@ export async function useSettings(settings) {
   mkdirSync(results, { recursive: true });
   writeFileSync(state, JSON.stringify(settings));
   // The server rebuilds its theme map on the generation bump; until every
-  // site serves a new sheet, a check would test the previous settings.
+  // site serves a new sheet or body class, a check would test the previous
+  // settings.
   if (!changed) return;
   for (const host of sites) {
     const deadline = Date.now() + 10_000;
-    while ((await sheet(host)) === before.get(host)) {
+    while ((await served(host)) === before.get(host)) {
       if (Date.now() > deadline) {
         throw new Error(`${host} still serves ${before.get(host)} 10 s after ${JSON.stringify(settings)}`);
       }
@@ -198,7 +199,9 @@ export async function useSettings(settings) {
   }
 }
 
-async function sheet(host) {
+// The site's sheet and its `<body>` classes: a token setting changes the
+// first, a structural one the second.
+async function served(host) {
   // node:http, because fetch drops a `host` header and would ask the stock site.
   const html = await new Promise((resolve, reject) => {
     get({ host: '127.0.0.1', port, path: '/user/login', headers: { host } }, (response) => {
@@ -208,7 +211,7 @@ async function sheet(host) {
   });
   const found = html.match(/\/_theme\/[0-9a-f]{64}\.css/)?.[0];
   if (!found) throw new Error(`${host} links no site stylesheet`);
-  return found;
+  return `${found} ${html.match(/<body class="([^"]*)"/)?.[1]}`;
 }
 
 // A screenshot kept with the run's results, named for the theme and `name`.

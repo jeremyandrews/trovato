@@ -3723,3 +3723,98 @@ with `0e99f5e5` (BG87b): a preview carries own colours too, as Save does.
   index entry is gone ended on its next preview request; logout is checked
   with the signed out session's own cookie. `theme_sheet_test` no longer expects
   `/_theme/preview.css` to be 404.
+
+## Part (h), second half: what this run built
+
+**Facts rechecked on `origin/main` at `98e7c2e3` (2026-12-19).** As the
+sections above describe them, with these differences from the task: Foglio
+is still the only shipped theme, so Bolina is the second shard of the
+`Theme accessibility` job; BG101's regions are on `main` and BG100's menus
+are not, so Bolina styles the twelve standard regions and leaves menus as
+they are. The demo's sailing log had no categories, so it had no trips for
+a trip index; the seed now gives it three, and the job's sweep covered
+token options only, so it now sweeps every structural value too.
+
+- **The log cells, for every theme.** `display::log::Log` holds what a log
+  entry shows beside its title: the date (`YYYY-MM-DD`), its weekday and the
+  date as the render's language writes it, the place (`field_place`, else
+  the item's first category the viewer may read), the conditions
+  (`field_conditions`) and a map link. Every list row's template
+  (`listing::render_row`) and the post page get it as `log`; a theme that
+  does not read it draws exactly what it drew. The category is read only
+  for a `log` list with a post that has no place, in the batched load
+  `sections` already makes (`post_list::shape_groups`), so the sailing
+  front page, and every page `performance_test` counts, runs no new
+  statement.
+- **The map link** is built by `log::Position`, a private type: `parse`
+  takes `field_position` only as two plain decimals (`-?digits[.digits]`)
+  separated by a comma, latitude within 90 and longitude within 180, and
+  `map_url` writes `https://www.openstreetmap.org/?mlat=<lat>&mlon=<lon>`
+  from the numbers, never the text. Anything else (an exponent, `NaN`, a
+  sign other than minus, a third number, any other character) is no link.
+  It is a plain link: the page asks nothing of another host and the CSP is
+  unchanged.
+- **The newest post, for a signature.** `post_list::render` returns
+  `latest` (the newest row's title, address, log and the first image its
+  row drew, none when `featured_images` is `off`), and the front page puts
+  it in the context. The kernel's `page--front.html` and the `full` lens
+  templates include `elements/latest-entry.html` and `elements/item-log.html`
+  with `ignore missing`: the kernel ships neither, so stock and every other
+  theme render as before, and a theme that ships them draws its signature
+  and its post log line there.
+- **Bolina,** `themes/bolina/`: `theme.toml`, `static/css/bolina.css` and
+  three templates. `lens/summary.html` is the log row: the row's fields as
+  the kernel draws them, then a line of its log cells, each left out when
+  the entry has none (and the line when it has none). On desktop the date
+  is a column of its own (weekday over date, tabular figures), the title
+  above the place and conditions, the 4.5rem square thumbnail at the row's
+  end, one rule between rows; on phones the three cells are one line, then
+  the thumbnail, then the title. The row's own date, author, teaser text and
+  "Read more" give way to the cells. `elements/latest-entry.html` is the
+  latest position strip: a band on `--surface` above the log, whichever
+  list style is chosen, with the newest entry's photo at the inline start
+  (3:2, half the band) beside its place, title, date and conditions on
+  desktop and above them on phones, and no photo slot when the entry has
+  none. `elements/item-log.html` puts the place, the conditions and the map
+  link under a post's title. A post's words sit at `--measure`; its lead
+  photo and every figure in its body break out to `min(100%, 72rem)` of the
+  main column (a container query, so a sidebar narrows them too), captions
+  under them in muted text at the measure. The header is the site's name
+  and navigation on the page colour over one rule; `photo` draws the same
+  until part (j) uploads a header image. The sidebar option places the
+  `sidebar` region: `right` sets it beside the main column from 48rem, the
+  second sidebar under the first, and `none` (and every phone) puts both
+  after the content at full width; a page with no sidebar tile has no
+  sidebar column. The top bar and hero bands are `--surface-header` with a
+  rule, so they follow the palette in both modes instead of the kernel's
+  fixed dark fill.
+- **The trip index** is a tile in the `sidebar` region. The seed gives the
+  sailing log three trips (Corsica in May, Gorgona in September, the
+  Cyclades in October) and, from a site's `index` label in
+  `assets/demo/themes.toml`, a `custom_html` tile listing its categories,
+  each linked to its first entry and followed by its number of entries.
+  Bolina draws a sidebar list as rows with the count at the end.
+- **Fonts.** Atkinson Hyperlegible Next headings (roman, 49 KB) over
+  Literata roman and italic (98 and 99 KB): 246 KB, so `font_budget_kb =
+  250`, the most a theme may declare, with the reason in `theme.toml`.
+- **Palettes.** Bonaccia, Maestrale and Tramonto carry the design's key
+  values and every other token derived by the rules under "The seven
+  themes". Moved, because a part (d) rule refused the value:
+
+MOVED_TABLE
+
+- **The job.** The `bolina` shard runs every check of the job on the
+  sailing log (front page, search, login, register) and the shared thread
+  and code pages, in the three palettes, light and dark, at 390 and 1440.
+  `sweep.spec.mjs` now also sweeps each structural value the theme declares
+  (`demo.mjs` reads them from the manifest, as it reads the fonts): axe in
+  both modes at 390 and 1440, then reflow and text spacing at 320 by 256.
+  So Foglio's shard sweeps its `titles`, `full` and `plain` too.
+- **Tests.** `display/log.rs` (each cell read and a missing one left out,
+  the place falling back to the category; the map link from every valid
+  position and from no malformed one), `display/catalogue_tests.rs` (a row
+  template reads `log`), `theme/bolina_tests.rs` (Bolina loads with its
+  options, palettes and font budget; its log row and strip draw their cells
+  and leave out what an entry lacks, the strip's photo first).
+- **Not built here:** the header image (part (j)); Bolina's styling of the
+  six standard menus, which BG100 adds to every theme when it lands.

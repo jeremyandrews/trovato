@@ -59,6 +59,12 @@ a {
     padding-inline: 1.25rem;
 }
 
+/* The skip link shows at the top of the page, not fixed to the screen, so
+   it never sits over a wide photograph further down. */
+.skip-link:focus {
+    position: absolute;
+}
+
 /* The header: the site's name and its navigation on the page colour, a
    rule under them. `photo` draws the same until a header image exists. */
 .site-header {
@@ -339,6 +345,10 @@ a {
    conditions are one line, then the thumbnail, then the title. */
 .post-list--log .log-entry + .log-entry {
     border-block-start: var(--bolina-rule);
+}
+
+.post-list--log .log-entry:first-child {
+    padding-block-start: 0;
 }
 
 .log-entry {
