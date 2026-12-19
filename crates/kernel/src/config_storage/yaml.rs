@@ -946,6 +946,8 @@ pub async fn import_config_with_env(
         // sorted by filename, which says nothing about tree order.
         let ordered: Vec<&ParsedEntity> = if entity_type == entity_types::MENU_LINK {
             order_menu_links_parents_first(entities)
+        } else if entity_type == entity_types::ITEM {
+            order_media_items_first(pool, entities).await
         } else {
             entities.iter().collect()
         };
@@ -3082,6 +3084,26 @@ async fn validate_menu_link_parents(
 /// still emits whatever is left if it ever does not: an ordering helper that can
 /// spin is worse than one that hands the database an order it rejects with a
 /// message.
+/// The items of a set with the media items first (BG15 part 2a), in the set's
+/// order otherwise: a media item claims the file its source field holds before
+/// an item that uses the file is saved, which would otherwise give the file a
+/// new media item of its own (`content::media::adopt_files`). The media types
+/// are read once; a failure to read them keeps the set's order.
+async fn order_media_items_first<'a>(
+    pool: &sqlx::PgPool,
+    entities: &'a [ParsedEntity],
+) -> Vec<&'a ParsedEntity> {
+    let media_types: Vec<String> = sqlx::query_scalar("SELECT type FROM item_type WHERE kind = $1")
+        .bind(crate::content::kind::MEDIA_KIND)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+    let is_media = |pe: &ParsedEntity| matches!(&pe.entity, ConfigEntity::Item(item) if media_types.contains(&item.item_type));
+    let (media, rest): (Vec<&ParsedEntity>, Vec<&ParsedEntity>) =
+        entities.iter().partition(|pe| is_media(pe));
+    media.into_iter().chain(rest).collect()
+}
+
 fn order_menu_links_parents_first(entities: &[ParsedEntity]) -> Vec<&ParsedEntity> {
     let in_set: HashSet<Uuid> = entities
         .iter()

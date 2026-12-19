@@ -13882,8 +13882,19 @@ fn an_export_of_a_copy_reimports_unchanged_and_loads_into_a_third_site() {
         if back.total() != 0 || !back.remapped.is_empty() {
             failures.push(format!("B's own export changed B: {back:?}"));
         }
-        if into_c.remapped.get("item") != Some(&2) {
-            failures.push(format!("C's import remapped {:?}", into_c.remapped));
+        // Every item of B's export: the starter set's two, and, where the
+        // media types are installed, the media item that owns B's copy of the
+        // file (BG15 part 2a).
+        let exported_items = std::fs::read_dir(out.path())
+            .expect("read the export")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("item."))
+            .count();
+        if exported_items < 2 || into_c.remapped.get("item") != Some(&exported_items) {
+            failures.push(format!(
+                "C's import remapped {:?} of {exported_items} exported items",
+                into_c.remapped
+            ));
         }
         let ids = |held: Vec<(&'static str, Vec<Uuid>)>| -> Vec<Uuid> {
             held.into_iter().flat_map(|(_, ids)| ids).collect()

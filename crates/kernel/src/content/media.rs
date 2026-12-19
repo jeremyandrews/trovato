@@ -514,8 +514,8 @@ fn type_for<'a>(types: &'a [MediaType], mime: &str) -> Option<&'a MediaType> {
 /// become its own. Any other file gets a new media item: of the media type
 /// whose source accepts its MIME type most closely, unpublished, on Live,
 /// authored by the file's uploader, titled from the file name, in the
-/// item's site and language, with its source field and metadata written,
-/// and a `file_reference` row of its own. A file no media type accepts (no
+/// item's site and language, with its source field and metadata written, a
+/// `file_reference` row of its own, and a revision when the item has one. A file no media type accepts (no
 /// media type is installed) stays unowned.
 ///
 /// No statement runs when `file_ids` is empty; otherwise one locks the
@@ -612,29 +612,32 @@ pub async fn adopt_files(
         let revision = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
         let title: String = file.filename.chars().take(255).collect();
-        // One statement: the media item on Live with its revision, its own
-        // file reference, and the file's owner, all in the item's site.
+        // One statement: the media item on Live, its own file reference, and
+        // the file's owner, all in the item's site; with a revision when
+        // the item has one (config import writes items without).
         let written = sqlx::query(
-            "WITH src AS (SELECT language, tenant_id FROM item WHERE id = $1), \
+            "WITH src AS (SELECT language, tenant_id, current_revision_id IS NOT NULL AS revised \
+                         FROM item WHERE id = $1), \
              made AS ( \
                  INSERT INTO item (id, current_revision_id, type, title, author_id, status, \
                                    created, changed, promote, sticky, fields, stage_id, language, \
                                    item_group_id, tenant_id, retention_days) \
-                 SELECT $2, $3, $4, $5, $6, 0, $7, $7, 0, 0, $8, $9, src.language, $2, \
-                        src.tenant_id, (SELECT data_retention_days FROM users WHERE id = $6) \
+                 SELECT $2, CASE WHEN src.revised THEN $3::uuid END, $4, $5, $6, 0, $7, $7, \
+                        0, 0, $8, $9, src.language, $2, src.tenant_id, \
+                        (SELECT data_retention_days FROM users WHERE id = $6) \
                  FROM src RETURNING id, tenant_id, retention_days), \
              rev AS ( \
                  INSERT INTO item_revision (id, item_id, author_id, title, status, fields, \
                                             created, log, tenant_id, retention_days) \
                  SELECT $3, made.id, $6, $5, 0, $8, $7, 'Made for an attached file', \
                         made.tenant_id, made.retention_days \
-                 FROM made RETURNING item_id), \
+                 FROM made, src WHERE src.revised RETURNING item_id), \
              referenced AS ( \
                  INSERT INTO file_reference (file_id, item_id, tenant_id) \
                  SELECT $10, made.id, made.tenant_id FROM made \
                  ON CONFLICT DO NOTHING RETURNING item_id) \
              UPDATE file_managed SET media_id = $2, status = $11, changed = $7 \
-             WHERE id = $10 AND media_id IS NULL AND EXISTS (SELECT 1 FROM rev)",
+             WHERE id = $10 AND media_id IS NULL AND EXISTS (SELECT 1 FROM made)",
         )
         .bind(item.id)
         .bind(id)
