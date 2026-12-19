@@ -167,6 +167,10 @@ struct ItemServiceInner {
     /// The field kinds the loaded plugins declare (B314). Set once at startup;
     /// a service built without it knows no plugin kind.
     field_kinds: std::sync::OnceLock<crate::content::field_kinds::FieldKinds>,
+    /// The file store, which a media item's source reads an image's
+    /// dimensions from ([`crate::content::media`]). Set once at startup; a
+    /// service built without it leaves them empty.
+    file_storage: std::sync::OnceLock<Arc<dyn crate::file::FileStorage>>,
     /// The item view counter (B160), with its cached on/off setting.
     view_counter: crate::content::view_counter::ViewCounter,
     /// The group access rule source (B298a), with this server's copy of the
@@ -803,6 +807,7 @@ impl ItemService {
                 page_builder_components: std::sync::OnceLock::new(),
                 audit: std::sync::OnceLock::new(),
                 field_kinds: std::sync::OnceLock::new(),
+                file_storage: std::sync::OnceLock::new(),
                 view_counter: crate::content::view_counter::ViewCounter::default(),
             }),
         }
@@ -842,6 +847,36 @@ impl ItemService {
     /// Hold the field kinds the loaded plugins declare. Set once, at startup.
     pub fn set_field_kinds(&self, kinds: crate::content::field_kinds::FieldKinds) {
         let _ = self.inner.field_kinds.set(kinds);
+    }
+
+    /// Read media from `storage` (an image's dimensions). Set once, at startup.
+    pub fn set_file_storage(&self, storage: Arc<dyn crate::file::FileStorage>) {
+        let _ = self.inner.file_storage.set(storage);
+    }
+
+    /// The file store, when one was set.
+    fn file_storage(&self) -> Option<&dyn crate::file::FileStorage> {
+        self.inner.file_storage.get().map(|s| s.as_ref())
+    }
+
+    /// The files a write's `File` values attach, for its model write to give
+    /// each a media item ([`crate::content::media::adopt_files`]).
+    fn adoption<'a>(&'a self, refs: &'a FileReferences) -> crate::content::media::Adoption<'a> {
+        crate::content::media::Adoption {
+            file_ids: &refs.ids,
+            storage: self.file_storage(),
+        }
+    }
+
+    /// Whether `item_type` is a network type of kind media (a site's own
+    /// types are content). One statement.
+    async fn is_media_type(&self, item_type: &str) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type WHERE type = $1 AND kind = $2)")
+            .bind(item_type)
+            .bind(crate::content::kind::MEDIA_KIND)
+            .fetch_one(&self.inner.pool)
+            .await
+            .context("failed to read the item type's kind")
     }
 
     /// The field kinds this service checks plugin kind fields against.
@@ -1235,7 +1270,7 @@ impl ItemService {
         // An item created without `fields` is stored with none, so it is
         // judged as an empty map: a required field refuses it.
         let fields = input.fields.get_or_insert_with(|| serde_json::json!({}));
-        let (refs, _) = self
+        let (refs, _, media) = self
             .checked_file_references(
                 &input.item_type,
                 Some(fields),
@@ -1248,6 +1283,26 @@ impl ItemService {
             .await?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
+        // A media item is made on Live, and its source writes its metadata.
+        if let Some(media) = &media {
+            match input.stage_id {
+                Some(stage) if stage != LIVE_STAGE_ID => {
+                    warn!(user_id = %user.id, stage = %stage, "create refused: media items are Live only");
+                    return Err(crate::content::media::MediaLiveOnly.into());
+                }
+                _ => input.stage_id = Some(LIVE_STAGE_ID),
+            }
+            if let Some(fields) = input.fields.as_mut() {
+                crate::content::media::fill_metadata(
+                    &self.inner.pool,
+                    self.file_storage(),
+                    media,
+                    fields,
+                    None,
+                )
+                .await?;
+            }
+        }
 
         // Create the item in the database
         let item = Item::create_with_file_refs(
@@ -1258,6 +1313,7 @@ impl ItemService {
             moderated_state.as_deref(),
             group,
             retention_days,
+            Some(self.adoption(&refs)),
         )
         .await?;
 
@@ -1483,7 +1539,7 @@ impl ItemService {
             .await?;
         self.checked_file_references(item_type, Some(fields), previous, titles)
             .await
-            .map(|(refs, _)| refs)
+            .map(|(refs, _, _)| refs)
     }
 
     /// Change a stored item from type `from` to type `to` inside the
@@ -2574,6 +2630,14 @@ impl ItemService {
         // is a `live_modified` conflict rather than taken for the base.
         let base = existing.current_revision_id;
         let in_stage = Self::revision_stage(&existing, stage, input.stage_id.is_some());
+        // Media items are Live only (BG15 part 2a): neither saved in a stage
+        // nor moved to one.
+        if (in_stage.is_some() || input.stage_id.is_some_and(|to| to != LIVE_STAGE_ID))
+            && self.is_media_type(&existing.item_type).await?
+        {
+            warn!(user_id = %user.id, item_id = %id, "save refused: media items are Live only");
+            return Err(crate::content::media::MediaLiveOnly.into());
+        }
         if let Some(stage) = in_stage {
             self.overlay_pending(&mut existing, stage).await?;
         }
@@ -2761,7 +2825,7 @@ impl ItemService {
         };
         let (refs, locked) = match input.fields.as_mut() {
             Some(fields) => {
-                let (refs, locked) = self
+                let (refs, locked, media) = self
                     .checked_file_references(
                         &existing.item_type,
                         Some(fields),
@@ -2771,6 +2835,18 @@ impl ItemService {
                     .await?;
                 self.authorize_new_file_references(Some(id), &refs, user)
                     .await?;
+                // A media item's source writes its metadata when its source
+                // field changes, and keeps the stored metadata otherwise.
+                if let Some(media) = &media {
+                    crate::content::media::fill_metadata(
+                        &self.inner.pool,
+                        self.file_storage(),
+                        media,
+                        fields,
+                        Some(stored),
+                    )
+                    .await?;
+                }
                 (Some(refs), Some(locked))
             }
             // A save that gives a title writes it, even one equal to the
@@ -2778,7 +2854,7 @@ impl ItemService {
             // back a title a concurrent save changed and break a rule.
             None if input.title.is_some() => {
                 let mut conn = self.inner.pool.acquire().await?;
-                let (definitions, type_rules) =
+                let (definitions, type_rules, _) =
                     file_refs::load_type_checks(&mut conn, &existing.item_type).await?;
                 drop(conn);
                 let locked = crate::content::item_checks::check_title_change(
@@ -2818,6 +2894,7 @@ impl ItemService {
                 moderated_state.as_deref(),
                 base,
                 locked.as_ref(),
+                refs.as_ref().map(|refs| self.adoption(refs)),
             )
             .await?;
             let mut staged = existing;
@@ -2872,6 +2949,7 @@ impl ItemService {
             refs.as_ref(),
             moderated_state.as_deref(),
             locked.as_ref(),
+            refs.as_ref().map(|refs| self.adoption(refs)),
         )
         .await?;
 
@@ -3061,19 +3139,26 @@ impl ItemService {
     /// rules and title constraints judge. `previous` is the stored field map on an update or
     /// revert; a field the write leaves as it was is not judged again. One
     /// read of the type's field definitions serves all three, and the tags the
-    /// write names are looked up in one query. See [`file_refs`].
+    /// write names are looked up in one query. See [`file_refs`]. The same
+    /// read gives the type's media settings when it is a media type.
+    /// ([`crate::content::media`]), returned third.
     async fn checked_file_references(
         &self,
         item_type: &str,
         fields: Option<&mut serde_json::Value>,
         previous: Option<&serde_json::Value>,
         titles: Titles<'_>,
-    ) -> Result<(FileReferences, LockedCheck)> {
+    ) -> Result<(
+        FileReferences,
+        LockedCheck,
+        Option<crate::content::media::MediaTypeSettings>,
+    )> {
         let Some(fields) = fields else {
-            return Ok((FileReferences::default(), LockedCheck::default()));
+            return Ok((FileReferences::default(), LockedCheck::default(), None));
         };
         let mut conn = self.inner.pool.acquire().await?;
-        let (definitions, type_rules) = file_refs::load_type_checks(&mut conn, item_type).await?;
+        let (definitions, type_rules, media) =
+            file_refs::load_type_checks(&mut conn, item_type).await?;
         let kinds = self.field_kinds();
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
         let locked = crate::content::item_checks::check_item(
@@ -3092,6 +3177,7 @@ impl ItemService {
         Ok((
             file_refs::extract_file_references(fields, locked.definitions()),
             locked,
+            media,
         ))
     }
 

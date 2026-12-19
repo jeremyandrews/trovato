@@ -454,7 +454,7 @@ impl Item {
 
     /// Create a new item with initial revision.
     pub async fn create(pool: &PgPool, input: CreateItem) -> Result<Self> {
-        Self::create_with_file_refs(pool, input, None, None, None, None, None).await
+        Self::create_with_file_refs(pool, input, None, None, None, None, None, None).await
     }
 
     /// [`Self::create`], also writing the item's file references (and promoting
@@ -463,12 +463,14 @@ impl Item {
     /// `None` is now. `group` writes a new group's counts and creator
     /// membership in the same transaction. The row's side effects (its unique
     /// claims, [`crate::content::item_write::apply_row_effects`]) are written
-    /// in it too.
+    /// in it too, after `adoption` gives the files its `File` values attach a
+    /// media item each ([`crate::content::media::adopt_files`]).
     ///
     /// # Errors
     ///
     /// [`crate::content::InvalidFieldValues`] when a unique value is another
     /// item's, or a statement's failure; nothing is written either way.
+    #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn create_with_file_refs(
         pool: &PgPool,
         input: CreateItem,
@@ -477,6 +479,7 @@ impl Item {
         moderation_state: Option<&str>,
         group: Option<&crate::group::GroupSeed>,
         retention_days: Option<i32>,
+        adoption: Option<crate::content::media::Adoption<'_>>,
     ) -> Result<Self> {
         let now = chrono::Utc::now().timestamp();
         let item_id = Uuid::now_v7();
@@ -558,14 +561,18 @@ impl Item {
             group.write(&mut tx, item_id).await?;
         }
         let fields = input.fields.unwrap_or_else(|| serde_json::json!({}));
+        let row = crate::content::item_write::ItemRow {
+            id: item_id,
+            item_type: &input.item_type,
+            fields: &fields,
+        };
+        if let Some(adoption) = adoption {
+            adoption.run(&mut tx, row).await?;
+        }
         crate::content::item_write::apply_row_effects(
             &mut tx,
             None,
-            Some(crate::content::item_write::ItemRow {
-                id: item_id,
-                item_type: &input.item_type,
-                fields: &fields,
-            }),
+            Some(row),
             crate::content::item_write::WriteStage::Row,
         )
         .await?;
@@ -585,7 +592,7 @@ impl Item {
         author_id: Uuid,
         input: UpdateItem,
     ) -> Result<Option<Self>> {
-        Self::update_with_file_refs(pool, id, author_id, input, None, None, None).await
+        Self::update_with_file_refs(pool, id, author_id, input, None, None, None, None).await
     }
 
     /// The item row `id`, locked `FOR UPDATE` in the caller's transaction:
@@ -610,13 +617,16 @@ impl Item {
     /// promoting the files they name) in the same transaction when `refs` is
     /// given. See [`crate::content::file_refs`]. The row's side effects (its
     /// unique claims, [`crate::content::item_write::apply_row_effects`]) are
-    /// written in the same transaction.
+    /// written in the same transaction, after `adoption` gives the files its
+    /// `File` values attach a media item each
+    /// ([`crate::content::media::adopt_files`]).
     ///
     /// The item row is locked as the transaction's first statement and the
     /// update is built over it, not over a copy read earlier. With `check`,
     /// the write is judged again over the locked row's title and fields
     /// ([`crate::content::item_checks::LockedCheck::run`]) and rolled back on
     /// a refusal.
+    #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn update_with_file_refs(
         pool: &PgPool,
         id: Uuid,
@@ -625,6 +635,7 @@ impl Item {
         refs: Option<&crate::content::file_refs::FileReferences>,
         moderation_state: Option<&str>,
         check: Option<&crate::content::item_checks::LockedCheck>,
+        adoption: Option<crate::content::media::Adoption<'_>>,
     ) -> Result<Option<Self>> {
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
@@ -747,6 +758,14 @@ impl Item {
                 created,
             },
         );
+        let row = crate::content::item_write::ItemRow {
+            id,
+            item_type: &item_type,
+            fields: &fields,
+        };
+        if let Some(adoption) = adoption {
+            adoption.run(&mut tx, row).await?;
+        }
         crate::content::item_write::apply_row_effects_listed(
             &mut tx,
             Some(crate::content::item_write::ItemRow {
@@ -754,11 +773,7 @@ impl Item {
                 item_type: &item_type,
                 fields: replaced.as_ref().unwrap_or(&fields),
             }),
-            Some(crate::content::item_write::ItemRow {
-                id,
-                item_type: &item_type,
-                fields: &fields,
-            }),
+            Some(row),
             crate::content::item_write::WriteStage::Row,
             Some(listing),
         )
@@ -1169,6 +1184,7 @@ impl Item {
             moderation_state,
             base,
             None,
+            None,
         )
         .await
         .map(|(revision_id, _, _)| revision_id)
@@ -1181,7 +1197,9 @@ impl Item {
     /// again over its title and fields, and nothing is written on a refusal.
     /// The revision's unique values are claimed for the stage
     /// ([`crate::content::item_write::apply_row_effects`]) in the same
-    /// transaction. Returns the revision's id, title and fields.
+    /// transaction, after `adoption` gives the files its `File` values attach
+    /// a media item each ([`crate::content::media::adopt_files`]). Returns the
+    /// revision's id, title and fields.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_stage_revision_checked(
         pool: &PgPool,
@@ -1195,6 +1213,7 @@ impl Item {
         moderation_state: Option<&str>,
         base: Option<Uuid>,
         check: Option<&crate::content::item_checks::LockedCheck>,
+        adoption: Option<crate::content::media::Adoption<'_>>,
     ) -> Result<(Uuid, String, serde_json::Value)> {
         let revision_id = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
@@ -1252,6 +1271,14 @@ impl Item {
             anyhow::bail!("item not found: {id}");
         }
         Self::point_stage_at(&mut tx, stage, id, revision_id, base, author_id, now).await?;
+        let row = crate::content::item_write::ItemRow {
+            id,
+            item_type: &item_type,
+            fields: &fields,
+        };
+        if let Some(adoption) = adoption {
+            adoption.run(&mut tx, row).await?;
+        }
         crate::content::item_write::apply_row_effects(
             &mut tx,
             Some(crate::content::item_write::ItemRow {
@@ -1259,11 +1286,7 @@ impl Item {
                 item_type: &item_type,
                 fields: replaced.as_ref().unwrap_or(&fields),
             }),
-            Some(crate::content::item_write::ItemRow {
-                id,
-                item_type: &item_type,
-                fields: &fields,
-            }),
+            Some(row),
             crate::content::item_write::WriteStage::Pending(stage),
         )
         .await?;

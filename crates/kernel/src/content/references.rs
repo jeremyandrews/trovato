@@ -4,7 +4,10 @@
 //! A lookup index, rebuildable from the items' fields, never a second source
 //! of truth. Its rows are written in each item write's own transaction by
 //! [`crate::content::item_write::apply_row_effects`], from every field that
-//! names an item: in this part, `RecordReference` fields.
+//! names an item: `RecordReference` fields, and `File` fields (BG15 part 2a),
+//! whose value, a file id, names the media item that owns the file
+//! (`file_managed.media_id`, [`crate::content::media`]). A media item's own
+//! source field names the item itself, so it writes no row.
 //!
 //! - The rows of an item's row values carry the row's stage (the Live
 //!   stage's id for a Live item); the rows of an open stage revision carry
@@ -43,9 +46,23 @@ pub(crate) fn has_reference_fields(definitions: &[FieldDefinition]) -> bool {
     definitions.iter().any(names_items)
 }
 
-/// Whether the field `definition` names items.
+/// Whether the field `definition` names items: a `RecordReference`, or a
+/// `File` field, which names the media item owning each file.
 fn names_items(definition: &FieldDefinition) -> bool {
-    matches!(definition.field_type, FieldType::RecordReference(_))
+    matches!(
+        definition.field_type,
+        FieldType::RecordReference(_) | FieldType::File
+    )
+}
+
+/// The `File` fields of `definitions`, by name: the fields whose values
+/// [`write`] maps through `file_managed.media_id` to their media items.
+pub(crate) fn file_fields(definitions: &[FieldDefinition]) -> Vec<String> {
+    definitions
+        .iter()
+        .filter(|d| matches!(d.field_type, FieldType::File))
+        .map(|d| d.field_name.clone())
+        .collect()
 }
 
 /// The references `fields` hold, given the item type's field definitions:
@@ -93,8 +110,11 @@ pub(crate) fn ids_in(value: &Value, out: &mut BTreeSet<Uuid>) {
 /// `source_live_published` on the rest. `stage` is the open stage revision's
 /// stage; `None` is the item row's own (its `stage_id`).
 ///
-/// A reference to the source itself, or to an id that is not an item of the
-/// source's site, writes no row.
+/// A value of one of `file_fields` is a file id: it names the media item that
+/// owns the file (a file of the source's site only), and a file no media item
+/// owns names nothing. A reference to the source itself (a media item's own
+/// file), or to an id that is not an item of the source's site, writes no
+/// row.
 ///
 /// # Errors
 ///
@@ -104,6 +124,7 @@ pub(crate) async fn write(
     source: Uuid,
     stage: Option<Uuid>,
     references: &BTreeSet<Reference>,
+    file_fields: &[String],
 ) -> Result<()> {
     let (fields, targets): (Vec<&str>, Vec<Uuid>) =
         references.iter().map(|(f, id)| (f.as_str(), *id)).unzip();
@@ -117,7 +138,11 @@ pub(crate) async fn write(
                     s.published, s.tenant_id \
              FROM src s \
              CROSS JOIN unnest($3::text[], $4::uuid[]) AS w(field, target_id) \
-             JOIN item t ON t.id = w.target_id AND t.tenant_id = s.tenant_id \
+             JOIN item t ON t.id = CASE WHEN w.field = ANY($6) \
+                     THEN (SELECT f.media_id FROM file_managed f \
+                           WHERE f.id = w.target_id AND f.tenant_id = s.tenant_id) \
+                     ELSE w.target_id END \
+                  AND t.tenant_id = s.tenant_id \
              WHERE t.id <> s.id), \
          gone AS ( \
              DELETE FROM item_reference r USING src s \
@@ -138,6 +163,7 @@ pub(crate) async fn write(
     .bind(&fields)
     .bind(&targets)
     .bind(LIVE_STAGE_ID)
+    .bind(file_fields)
     .execute(conn)
     .await
     .context("failed to write the item's references")?;
@@ -307,13 +333,15 @@ pub(crate) async fn rewrite(
         .execute(&mut *conn)
         .await
         .context("failed to delete the item's stale references")?;
-        write(conn, *id, None, &references_in(fields, defs)).await?;
+        let files = file_fields(defs);
+        write(conn, *id, None, &references_in(fields, defs), &files).await?;
         for (stage, revision_fields) in &held {
             write(
                 conn,
                 *id,
                 Some(*stage),
                 &references_in(revision_fields, defs),
+                &files,
             )
             .await?;
         }

@@ -13,7 +13,9 @@
 //!
 //! The effects: the unique field claims (`item_unique`,
 //! [`crate::content::unique`]), the item reference index
-//! (`item_reference`, [`crate::content::references`]) and the tag index with
+//! (`item_reference`, [`crate::content::references`]), whose `File` values
+//! name the media items [`crate::content::media::adopt_files`] gave their
+//! files just before, in the same transaction, and the tag index with
 //! its aggregate deltas (`item_tag_index` and `item_aggregate`,
 //! [`crate::aggregate`]). Later parts add theirs here, beside them, not in
 //! each writer: tag parent edges.
@@ -202,7 +204,8 @@ pub async fn apply_row_effects_listed(
                     .await?;
             if references::has_reference_fields(&definitions) {
                 let wanted = references::references_in(new.fields, &definitions);
-                references::write(conn, new.id, Some(stage), &wanted).await?;
+                let files = references::file_fields(&definitions);
+                references::write(conn, new.id, Some(stage), &wanted, &files).await?;
             }
         } else if relisted {
             // Same tags; the status, stage or date may have moved.
@@ -324,10 +327,15 @@ async fn reference_effects(
         return Ok(());
     }
     let wanted = references::references_in(new.fields, definitions);
+    let files = references::file_fields(definitions);
     let unchanged = match old {
+        // A `File` value names whichever media item owns its file now, which
+        // this write may just have made (`media::adopt_files`): its rows are
+        // written again whenever the item's values change.
         Some(o) => {
             stage == WriteStage::Row
                 && !retyped
+                && !wanted.iter().any(|(field, _)| files.contains(field))
                 && references::references_in(o.fields, definitions) == wanted
         }
         // A new item: nothing to delete.
@@ -336,13 +344,13 @@ async fn reference_effects(
     if unchanged {
         return Ok(());
     }
-    references::write(conn, new.id, stage.pending(), &wanted).await?;
+    references::write(conn, new.id, stage.pending(), &wanted, &files).await?;
     if retyped && stage == WriteStage::Row {
         // The item's open stage revisions hold their values in the new type
         // too: their rows are the new type's references.
         for (stage_id, held) in references::pending_revisions(conn, new.id).await? {
             let held = references::references_in(&held, definitions);
-            references::write(conn, new.id, Some(stage_id), &held).await?;
+            references::write(conn, new.id, Some(stage_id), &held, &files).await?;
         }
     }
     Ok(())

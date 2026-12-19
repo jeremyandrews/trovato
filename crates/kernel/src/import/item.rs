@@ -17,6 +17,7 @@ use super::{
 };
 use crate::content::file_refs::{self, FileReferences};
 use crate::content::item_write::{ItemRow, WriteStage, apply_row_effects};
+use crate::content::media::adopt_files;
 use crate::models::Item;
 use crate::models::stage::LIVE_STAGE_ID;
 
@@ -212,8 +213,17 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
                 r.id
             );
         }
-        return import_pending_revision(run, &r, stored, stage, status, &fields, revision_author)
-            .await;
+        return import_pending_revision(
+            run,
+            &r,
+            stored,
+            stage,
+            status,
+            &fields,
+            revision_author,
+            &refs.ids,
+        )
+        .await;
     }
 
     if let Some(stored) = &stored
@@ -378,6 +388,19 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
     .context("failed to update the item")?;
 
     file_refs::sync_item_file_references(&mut run.tx, r.id, &refs).await?;
+    // Every file a `File` value attaches gets a media item that owns it
+    // (BG15 part 2a), before the row's side effects index that usage.
+    adopt_files(
+        &mut run.tx,
+        ItemRow {
+            id: r.id,
+            item_type: &r.item_type,
+            fields: &fields,
+        },
+        &refs.ids,
+        Some(run.state.files().storage().as_ref()),
+    )
+    .await?;
     // The row's side effects (its unique claims): a value another item
     // holds refuses the record, and the import rolls back. A type change
     // releases what the old type's fields claimed.
@@ -410,7 +433,9 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
 /// set to it, its base the item's current revision on the stage's first
 /// change. The item row and its file references are Live's and stay as they
 /// are. Unchanged when the stage's pending revision already says the same.
-/// The revision's unique values are claimed for the stage.
+/// The revision's unique values are claimed for the stage, after the files
+/// its `File` values attach (`file_ids`) get a media item each.
+#[allow(clippy::too_many_arguments)] // One record's write; a struct would only rename them.
 async fn import_pending_revision(
     run: &mut Run<'_>,
     r: &ItemRecord,
@@ -419,6 +444,7 @@ async fn import_pending_revision(
     status: i16,
     fields: &Value,
     revision_author: Uuid,
+    file_ids: &[Uuid],
 ) -> Result<Outcome> {
     let pending: Option<(String, i16, Value)> = sqlx::query_as(
         "SELECT rv.title, rv.status, rv.fields FROM stage_item_revision p \
@@ -473,6 +499,17 @@ async fn import_pending_revision(
         stored.current_revision_id,
         revision_author,
         r.changed,
+    )
+    .await?;
+    adopt_files(
+        &mut run.tx,
+        ItemRow {
+            id: stored.id,
+            item_type: &stored.item_type,
+            fields,
+        },
+        file_ids,
+        Some(run.state.files().storage().as_ref()),
     )
     .await?;
     apply_row_effects(

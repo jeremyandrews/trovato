@@ -89,9 +89,11 @@ pub struct CreateItemType {
 }
 
 impl CreateItemType {
-    /// Refuse a kind the registry does not hold, and a kind other than content
+    /// Refuse a kind the registry does not hold, a kind other than content
     /// on a site's own type (a site's types are not in `item_type`, whose kind
-    /// the database copies onto items).
+    /// the database copies onto items), and a media type whose
+    /// `settings.media` names no known source or source field
+    /// ([`crate::content::media::check_type_settings`]).
     async fn check_kind(&self, pool: &PgPool, site: Option<Uuid>) -> Result<()> {
         use crate::content::kind::{CONTENT_KIND, kind_exists};
         if site.is_some() && self.kind != CONTENT_KIND {
@@ -107,6 +109,14 @@ impl CreateItemType {
                 self.type_name,
                 self.kind
             );
+        }
+        // A media type names a known source and its source field (BG15 part 2a).
+        if self.kind == crate::content::kind::MEDIA_KIND {
+            let settings = self
+                .settings
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({}));
+            crate::content::media::check_type_settings(&self.type_name, &settings)?;
         }
         Ok(())
     }

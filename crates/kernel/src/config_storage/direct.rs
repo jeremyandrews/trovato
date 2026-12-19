@@ -1439,7 +1439,7 @@ impl DirectConfigStorage {
         .context("failed to save item")?;
         held_elsewhere(saved, "item", &item.id.to_string())?;
 
-        crate::content::file_refs::sync_item_file_references_for(
+        let refs = crate::content::file_refs::sync_item_file_references_for(
             &mut tx,
             item.id,
             &item.item_type,
@@ -1451,6 +1451,19 @@ impl DirectConfigStorage {
         let item_type = stored
             .as_ref()
             .map_or(item.item_type.as_str(), |(t, _)| t.as_str());
+        // Every file a `File` value attaches gets a media item that owns it
+        // (BG15 part 2a), before the row's side effects index that usage.
+        crate::content::media::adopt_files(
+            &mut tx,
+            crate::content::item_write::ItemRow {
+                id: item.id,
+                item_type,
+                fields: &item.fields,
+            },
+            &refs.ids,
+            self.files.as_ref().map(|files| files.storage().as_ref()),
+        )
+        .await?;
         crate::content::item_write::apply_row_effects(
             &mut tx,
             stored

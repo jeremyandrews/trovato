@@ -288,7 +288,9 @@ impl FormBuilder {
         let stored = item.and_then(|i| i.fields.as_object());
         for (index, field) in self.content_type.fields.iter().enumerate() {
             let mode = self.mode_of(&field.field_name);
-            if mode == FieldMode::Hidden {
+            // A system field (a media source's metadata) is the kernel's to
+            // write, never on a form.
+            if mode == FieldMode::Hidden || crate::content::media::is_system_field(field) {
                 continue;
             }
             let value = item.and_then(|i| i.fields.get(&field.field_name));
