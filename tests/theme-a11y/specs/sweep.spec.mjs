@@ -3,10 +3,11 @@
 // a face, each font but its default, which every other option uses), the
 // rest as the theme sets them, on the front page, the thread, a listing
 // (search) and login: axe at 1440, then reflow and text spacing at 320 by
-// 256.
+// 256. Every structural value the theme offers likewise, with axe in both
+// modes at 390 and 1440.
 import { expect } from '@playwright/test';
 import { axeViolations, keepsTextSpacing, reflows } from './checks.mjs';
-import { defaultFaces, fonts, open, pages, palettes, test, useSettings, viewed } from './demo.mjs';
+import { defaultFaces, fonts, open, pages, palettes, structural, test, useSettings, viewed } from './demo.mjs';
 
 test.use({ bypassCSP: true });
 
@@ -23,7 +24,21 @@ const options = [
   ...['#ff0000', '#80ff00', '#00ffff', '#8000ff'].map((accent) => ({ accent })),
 ];
 
-for (const option of options) {
+const axe = async (page, view) => expect(await axeViolations(page, view)).toEqual([]);
+const narrow = [320, 256, 'light', async (page) => {
+  await reflows(page);
+  await keepsTextSpacing(page);
+}];
+const tokenViews = [[1440, 900, 'light', axe], narrow];
+const structuralViews = [
+  ...['light', 'dark'].flatMap((scheme) => [390, 1440].map((width) => [width, 900, scheme, axe])),
+  narrow,
+];
+
+for (const [option, views] of [
+  ...options.map((option) => [option, tokenViews]),
+  ...structural.map((option) => [option, structuralViews]),
+]) {
   const label = Object.entries(option).map(([key, value]) => `${key} ${value}`).join(', ');
   test.describe(`sweep, ${label}`, () => {
     test.beforeAll(async () => {
@@ -31,16 +46,11 @@ for (const option of options) {
     });
 
     for (const [name, address, shows] of swept) {
-      for (const [width, height, check] of [
-        [1440, 900, async (page, view) => expect(await axeViolations(page, view)).toEqual([])],
-        [320, 256, async (page) => {
-          await reflows(page);
-          await keepsTextSpacing(page);
-        }],
-      ]) {
-        test(`${name}, ${width}`, async ({ page }) => {
-          const view = { check: 'sweep', option: label, width, page: name };
+      for (const [width, height, scheme, check] of views) {
+        test(`${name}, ${scheme}, ${width}`, async ({ page }) => {
+          const view = { check: 'sweep', option: label, scheme, width, page: name };
           viewed(view);
+          await page.emulateMedia({ colorScheme: scheme });
           await page.setViewportSize({ width, height });
           await open(page, address, shows);
           await check(page, view);

@@ -51,11 +51,17 @@ export const palettes = process.env.THEME_PALETTES?.split(',') ??
 if (palettes.length === 0) throw new Error(`no palettes for ${theme}: set THEME_PALETTES`);
 export const fontBudget =
   1000 * Number(inherited((text) => value(table(text, ''), 'font_budget_kb')) ?? 120);
-// The fonts the theme offers, and the first that is a web font.
-export const fonts =
-  inherited((text) => table(text, 'options').match(/^fonts = \[(.*)\]/m)?.[1])
+// The values an `[options]` list holds.
+const optionValues = (key) =>
+  inherited((text) => table(text, 'options').match(new RegExp(`^${key} = \\[(.*)\\]`, 'm'))?.[1])
     ?.match(/"([a-z0-9-]+)"/g)
     .map((f) => f.slice(1, -1)) ?? [];
+// The fonts the theme offers, and the first that is a web font.
+export const fonts = optionValues('fonts');
+// Every structural value the theme offers, each as the setting choosing it.
+export const structural = ['post_list', 'header_style', 'sidebar', 'featured_images'].flatMap((key) =>
+  optionValues(key).map((value) => ({ [key]: value })),
+);
 export const firstWebFont = fonts.find((f) => !f.startsWith('system-'));
 // The theme's default faces (the kernel's are the system sans), and whether
 // they are web fonts.
@@ -66,7 +72,7 @@ export const defaultsLoadFonts = Object.values(defaultFaces).some((font) => !fon
 
 // The site each theme's signature is drawn for (docs/design/themes.md,
 // "Demo content (part (f))").
-const signature = process.env.THEME_SITE || { foglio: 'family' }[theme];
+const signature = process.env.THEME_SITE || { foglio: 'family', bolina: 'sailing' }[theme];
 if (!signature) throw new Error(`no signature site for ${theme}: set THEME_SITE`);
 
 const port = process.env.THEME_A11Y_PORT || '3000';

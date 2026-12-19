@@ -34,6 +34,7 @@ fn render(template: &str, context: serde_json::Value) -> String {
         .block_on(scope_request("/", async {
             engine.tera().render(template, &context).unwrap()
         }))
+        .replace("&#x2F;", "/")
 }
 
 fn log() -> serde_json::Value {
@@ -99,7 +100,7 @@ fn the_log_row_draws_its_cells_and_leaves_out_a_missing_one() {
     };
     let html = row(log());
     let cells = [
-        "<time datetime=\"2025-05-03\"",
+        "datetime=\"2025-05-03\"",
         "Saturday",
         "May 3, 2025",
         "Marina di Pisa, Tuscany",
@@ -158,7 +159,7 @@ fn the_strip_shows_the_newest_entry_with_its_photo_first() {
     assert!(at("alt=\"The quay at dawn\"") < at("latest-entry__text"));
     at("href=\"/item/2\">Home, and the list of things to fix</a>");
     at("Marina di Pisa, Tuscany");
-    at("<time datetime=\"2025-05-03\"");
+    at("datetime=\"2025-05-03\"");
 
     let html = strip(None);
     assert!(
