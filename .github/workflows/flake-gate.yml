@@ -27,8 +27,19 @@ on:
   pull_request:
     branches: [main]
   # By hand, on any branch: the gate against `main` for that branch's head,
-  # from the binaries of a ci.yml run dispatched on the same commit.
+  # from the binaries of a ci.yml run dispatched on the same commit. With
+  # `select=all` (BG106d) it runs the full selection instead, what a change
+  # to the whole shared test fixture selects (`flake-gate --all`), so the
+  # gate's state on `main` can be checked: `gh workflow run flake-gate.yml
+  # --ref main -f select=all`. On `main` it waits for the push CI run of the
+  # head commit, or one dispatched on it. A pull request ignores the input.
   workflow_dispatch:
+    inputs:
+      select:
+        description: "changed: the tests the branch adds or changes; all: what a change to the whole shared test fixture selects"
+        type: choice
+        options: [changed, all]
+        default: changed
 
 permissions:
   contents: read
@@ -123,14 +134,21 @@ jobs:
 
       # From here on, `!cancelled()`: a lint finding does not hide what the
       # gate finds, and the job fails if either does.
+      # SELECT is `changed` on a pull request whatever was dispatched before.
       - name: Select the tests this change adds or changes
         id: select
         if: ${{ !cancelled() }}
         env:
           BASE: ${{ github.base_ref && format('origin/{0}', github.base_ref) || 'origin/main' }}
+          SELECT: ${{ github.event_name == 'workflow_dispatch' && inputs.select || 'changed' }}
         run: |
           echo "base=$BASE" >> "$GITHUB_OUTPUT"
-          ./scripts/flake-gate.sh --select-only --base "$BASE"
+          echo "select=$SELECT" >> "$GITHUB_OUTPUT"
+          if [ "$SELECT" = all ]; then
+            ./scripts/flake-gate.sh --select-only --all
+          else
+            ./scripts/flake-gate.sh --select-only --base "$BASE"
+          fi
 
       # Everything below only when the selection is not empty.
       - name: Key the cache on the dev profile
@@ -152,6 +170,7 @@ jobs:
       - name: Install the pinned Pagefind CLI for the index gates
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         run: |
+          set -o pipefail
           curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
             | tar xz -C "$RUNNER_TEMP" pagefind
           echo "PAGEFIND_BIN=$RUNNER_TEMP/pagefind" >> "$GITHUB_ENV"
@@ -169,7 +188,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          EVENT: ${{ github.event_name }}
+          # On `main`, its push run of the head, else one dispatched on it
+          # (a Markdown-only commit gets no push run).
+          EVENT: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'push,workflow_dispatch' || github.event_name }}
         run: ./scripts/ci-wait-prebuilt.sh --sha "$SHA" "$EVENT"
       - uses: actions/download-artifact@v4
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
@@ -181,6 +202,7 @@ jobs:
       - name: Unpack the tests
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         run: |
+          set -o pipefail
           zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
           rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
           mkdir -p target/tmp
@@ -191,10 +213,13 @@ jobs:
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         env:
           BASE: ${{ steps.select.outputs.base }}
+          SELECT: ${{ steps.select.outputs.select }}
         run: |
           start=$(date +%s)
           set -o pipefail
-          ./scripts/flake-gate.sh --base "$BASE" --prebuilt target/ci-prebuilt/manifest.txt 2>&1 | tee "$RUNNER_TEMP/gate.log"
+          how=(--base "$BASE")
+          if [ "$SELECT" = all ]; then how=(--all); fi
+          ./scripts/flake-gate.sh "${how[@]}" --prebuilt target/ci-prebuilt/manifest.txt 2>&1 | tee "$RUNNER_TEMP/gate.log"
           echo "the flake gate's own run: $(( $(date +%s) - start )) s"
       - name: Summarize gate failures
         if: steps.gate.outcome == 'failure'

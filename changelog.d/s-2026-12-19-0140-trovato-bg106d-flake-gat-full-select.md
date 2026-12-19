@@ -1,0 +1,1 @@
+The Flake gate can be dispatched by hand with the full selection, `gh workflow run flake-gate.yml --ref main -f select=all` (`flake-gate --all` locally), which runs what a change to the whole shared test fixture selects.
