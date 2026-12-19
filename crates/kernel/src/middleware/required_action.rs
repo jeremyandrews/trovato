@@ -72,7 +72,8 @@ const REQUIRED_ACTIONS: &[RequiredAction] = &[RequiredAction {
 fn always_exempt(path: &str, method: &Method) -> bool {
     (method == Method::POST && path == "/user/logout")
         || ((method == Method::GET || method == Method::HEAD)
-            && (path.starts_with("/static/") || path.starts_with("/_theme/")))
+            && (path.starts_with("/static/")
+                || crate::routes::theme_sheet::is_public_sheet_path(path)))
 }
 
 /// The middleware. See the module documentation for where it sits.
@@ -187,6 +188,13 @@ mod tests {
         assert!(always_exempt("/static/css/admin.css", &Method::HEAD));
         assert!(!always_exempt("/user/logout", &Method::GET));
         assert!(!always_exempt("/admin", &Method::GET));
+        // The preview routes are an owner's pages, not stylesheets.
+        assert!(always_exempt(
+            &format!("/_theme/{}.css", "a".repeat(64)),
+            &Method::GET
+        ));
+        assert!(!always_exempt("/_theme/preview", &Method::GET));
+        assert!(!always_exempt("/_theme/preview.css", &Method::GET));
     }
 
     #[test]

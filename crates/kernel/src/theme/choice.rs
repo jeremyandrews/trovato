@@ -88,9 +88,21 @@ impl SiteTheme {
     /// `theme` with `settings` and their palette in `schema`, linking the
     /// sheet this binary compiles from them, with no stored row behind it.
     pub fn compiled(theme: String, settings: Arc<ThemeSettings>, schema: &ThemeSchema) -> Self {
+        let mut site = Self::unlinked(theme, settings, schema);
+        site.sheet = SheetRef::compiled(&site.settings, site.palette.as_deref(), site.code);
+        site
+    }
+
+    /// As [`Self::compiled`] but with no sheet hash, for a render that links
+    /// a sheet of its own (the theme preview's).
+    pub fn unlinked(theme: String, settings: Arc<ThemeSettings>, schema: &ThemeSchema) -> Self {
         let palette = SheetPalette::new(schema, &settings).map(Arc::new);
         Self {
-            sheet: SheetRef::compiled(&settings, palette.as_deref(), schema.font_code),
+            sheet: SheetRef {
+                sha256: String::new(),
+                settings_rev: 0,
+                needs_store: false,
+            },
             body_class: settings.body_classes(&schema.options).join(" "),
             front_page_listing: schema.front_page_listing(&settings),
             theme,

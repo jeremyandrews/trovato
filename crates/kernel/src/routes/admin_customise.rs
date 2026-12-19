@@ -732,8 +732,8 @@ struct Unsaved {
 
 /// POST /admin/appearance/preview: the controls as they stand, checked as a
 /// save checks them, kept in the session for `/_theme/preview`. The token
-/// comes in the `X-CSRF-Token` header, whose answer carries the next one, so
-/// a preview never spends the token the screen's own form saves with.
+/// comes in the `X-CSRF-Token` header and is spent like any other; the answer
+/// carries the next one, which the following preview, or the Save, sends.
 async fn preview(
     State(state): State<AppState>,
     session: Session,
@@ -800,7 +800,7 @@ pub(super) async fn previewed_theme(
         .ok()
         .flatten();
     match unsaved.and_then(|u| Some((state.theme().theme(&u.theme)?, u.settings))) {
-        Some((theme, stored)) => SiteTheme::compiled(
+        Some((theme, stored)) => SiteTheme::unlinked(
             theme.machine_name,
             Arc::new(ThemeSettings::read(&theme.schema, &stored).0),
             &theme.schema,

@@ -20,7 +20,7 @@
 use axum::{
     Extension, Router,
     body::Body,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderValue, Response, StatusCode, header},
     response::IntoResponse,
     routing::get,
@@ -47,8 +47,19 @@ pub fn is_sheet_path(path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// The preview page.
+const PREVIEW_PAGE: &str = "/_theme/preview";
+
 /// The stylesheet the preview page links.
 pub const PREVIEW_SHEET: &str = "/_theme/preview.css";
+
+/// Whether `path` is a hashed sheet's: under the prefix and not a preview
+/// route. Those never read the session, so the layers that act on a signed
+/// in session (the session index, required actions) pass them by; the
+/// preview routes are an owner's pages and go through them.
+pub fn is_public_sheet_path(path: &str) -> bool {
+    path.starts_with("/_theme/") && path != PREVIEW_PAGE && path != PREVIEW_SHEET
+}
 
 /// Every preview response: no cache, shared or the browser's, keeps it.
 const NO_STORE: &str = "no-store, private";
@@ -57,8 +68,8 @@ const NO_STORE: &str = "no-store, private";
 /// the hashed name.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/_theme/preview", get(preview_page))
-        .route("/_theme/preview.css", get(preview_sheet))
+        .route(PREVIEW_PAGE, get(preview_page))
+        .route(PREVIEW_SHEET, get(preview_sheet))
         .route("/_theme/{name}", get(serve_sheet))
 }
 
@@ -143,6 +154,12 @@ async fn owner_preview(
     }
 }
 
+/// The preview page's query: a `path` to preview is not offered yet.
+#[derive(serde::Deserialize)]
+struct PageQuery {
+    path: Option<String>,
+}
+
 /// `GET /_theme/preview`: the front page in the previewed theme, linking
 /// [`PREVIEW_SHEET`], framable by its own origin.
 async fn preview_page(
@@ -150,7 +167,13 @@ async fn preview_page(
     session: Session,
     tenant: Option<Extension<TenantContext>>,
     Extension(lang): Extension<ResolvedLanguage>,
+    Query(query): Query<PageQuery>,
 ) -> Response<Body> {
+    // Configured as the front page, it would answer for `/`, which must
+    // never be framed; the 404 has `/` fall back to the stock front page.
+    if query.path.is_some() || super::front::is_front_page_request() {
+        return not_found();
+    }
     let site = match owner_preview(&state, &session, tenant).await {
         Ok(site) => site,
         Err(refusal) => return refusal,
@@ -202,5 +225,16 @@ mod tests {
         assert!(!is_sheet_path("/_themes"));
         assert!(!is_sheet_path("/_theme-archive/x"));
         assert!(!is_sheet_path("/x/_theme"));
+    }
+
+    #[test]
+    fn the_preview_routes_are_not_public_sheets() {
+        assert!(is_public_sheet_path(&format!(
+            "/_theme/{}.css",
+            "a".repeat(64)
+        )));
+        assert!(!is_public_sheet_path(PREVIEW_PAGE));
+        assert!(!is_public_sheet_path(PREVIEW_SHEET));
+        assert!(!is_public_sheet_path("/_themes/x"));
     }
 }
