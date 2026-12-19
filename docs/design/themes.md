@@ -3742,8 +3742,8 @@ with three stories after the lead three, so no section could fill a row.
   each palette, light and dark, at 390, 800 and 1440; each header style and
   the author sidebar at 1440), `docs/images/bg27ia/rivista-regions.png` (a
   labelled tile in every standard region) and `docs/images/bg27ia/themes.png`
-  (the front pages of the three themes shipped on `main`: stock, which has
-  no dark scheme, Foglio and Rivista).
+  (the front pages of the themes shipped on `main`, light and dark: stock,
+  which has no dark scheme, Foglio, Locanda and Rivista).
 
 ## Part (l), first half: what this run built
 
