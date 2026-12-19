@@ -192,6 +192,8 @@ struct Manifest {
     #[serde(default)]
     titles_per_page: Option<u32>,
     #[serde(default)]
+    signature: Option<super::settings::Signature>,
+    #[serde(default)]
     options: super::settings::ManifestOptions,
     #[serde(default)]
     defaults: super::settings::SettingsInput,
@@ -221,6 +223,7 @@ impl Manifest {
             font_budget_reason: self.font_budget_reason.clone(),
             font_code: self.font_code,
             titles_per_page: self.titles_per_page,
+            signature: self.signature,
             tokens: self.tokens.clone(),
         })
     }

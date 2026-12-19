@@ -1659,6 +1659,12 @@ impl ThemeEngine {
         }
     }
 
+    /// The front page signature of the theme this request renders with.
+    pub fn current_signature(&self) -> Option<super::settings::Signature> {
+        let name = self.current_theme_name();
+        self.loaded(&name).and_then(|info| info.schema.signature)
+    }
+
     /// The theme `tenant` renders with, and its settings for it.
     pub fn site_theme(&self, tenant: uuid::Uuid) -> super::choice::SiteTheme {
         self.map().site(tenant).clone()

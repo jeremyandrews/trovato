@@ -39,6 +39,7 @@ use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{SiteConfig, UrlAlias};
 use crate::state::AppState;
 use crate::tap::UserContext;
+use crate::theme::settings::{Sidebar, Signature};
 
 use super::helpers::inject_site_context;
 
@@ -72,7 +73,7 @@ async fn front_page(
     let requested_path = requested.map(|Extension(r)| r.0);
 
     let viewer = super::item::get_user_context(&session, &state).await;
-    let listing = render_promoted_listing(&state, &viewer, &active_language).await;
+    let (listing, authors) = render_promoted_listing(&state, &viewer, &active_language).await;
     let content = listing.html;
 
     let mut context = tera::Context::new();
@@ -82,6 +83,9 @@ async fn front_page(
         context.insert("requested_path", requested_path);
     }
     inject_site_context(&state, &session, &mut context, "/").await;
+    if let Some(authors) = authors {
+        prepend_to_region(&mut context, "sidebar", &authors);
+    }
 
     match state.theme().render_page(
         "/front",
@@ -441,11 +445,15 @@ fn insert_language_context(context: &mut tera::Context, active_language: &str) {
 /// Each item is drawn through a lens, as the theme's `post_list` asks
 /// (`summary` by default; [`crate::display::post_list`]), with the same
 /// batched loads as every other listing.
+///
+/// A theme with the `lead` signature draws the first items above the list,
+/// and with its sidebar on, also gets each author's latest item from the
+/// same rows, for the sidebar.
 async fn render_promoted_listing(
     state: &AppState,
     viewer: &UserContext,
     language: &str,
-) -> crate::display::post_list::Drawn {
+) -> (crate::display::post_list::Drawn, Option<String>) {
     // A listing of items, same as a gather query's (B303): promoting,
     // demoting or editing any item should purge this page from a CDN, so it
     // carries the `items` tag rather than one `item:<uuid>` tag per row
@@ -467,7 +475,7 @@ async fn render_promoted_listing(
         .await;
 
     if promoted.is_empty() {
-        return crate::display::post_list::Drawn::default();
+        return (crate::display::post_list::Drawn::default(), None);
     }
 
     // Each item's address: its alias when it has one, `/item/{id}`
@@ -477,6 +485,13 @@ async fn render_promoted_listing(
     let ids: Vec<String> = promoted.iter().map(|item| item.id.to_string()).collect();
     let urls = UrlAlias::canonical_urls_for_ids(state.db(), &ids, &[LIVE_STAGE_ID], language).await;
     let author_ids: Vec<Uuid> = promoted.iter().map(|item| item.author_id).collect();
+    // Each author's first item, newest first: "latest from each author".
+    let mut seen = std::collections::HashSet::new();
+    let latest: std::collections::HashSet<Uuid> = promoted
+        .iter()
+        .filter(|item| seen.insert(item.author_id))
+        .map(|item| item.id)
+        .collect();
     let authors = state.users().author_views(&author_ids, viewer).await;
 
     let rows: Vec<crate::display::listing::Row> = promoted
@@ -502,10 +517,64 @@ async fn render_promoted_listing(
             files: std::collections::HashMap::new(),
         })
         .collect();
+    let theme = state.theme();
+    let lead = theme.current_signature() == Some(Signature::Lead);
+    let authors = (lead && theme.current_settings().sidebar == Some(Sidebar::Right))
+        .then(|| latest_by_author(&rows, &latest));
     let mut drawn =
-        crate::display::post_list::render(state, viewer, rows, language, &[LIVE_STAGE_ID]).await;
+        crate::display::post_list::render(state, viewer, rows, language, &[LIVE_STAGE_ID], lead)
+            .await;
     drawn.html = format!("<div class=\"front-listing\">{}</div>", drawn.html);
-    drawn
+    (drawn, authors)
+}
+
+/// "Latest from each author": the `latest` of `rows`, linked, each under
+/// its author's name.
+fn latest_by_author(
+    rows: &[crate::display::listing::Row],
+    latest: &std::collections::HashSet<Uuid>,
+) -> String {
+    let items: String = rows
+        .iter()
+        .filter(|row| row.id.is_some_and(|id| latest.contains(&id)))
+        .filter_map(|row| {
+            let author = row.meta.author.as_ref()?;
+            Some({
+                let href = row
+                    .meta
+                    .url
+                    .clone()
+                    .or_else(|| row.id.map(|id| format!("/item/{id}")))
+                    .unwrap_or_default();
+                format!(
+                    "<li><span class=\"author-latest__name\">{}</span> \
+                     <a href=\"{}\">{}</a></li>",
+                    crate::i18n::data_html(&author.name),
+                    crate::i18n::data_html(&href),
+                    crate::i18n::data_html(&row.title)
+                )
+            })
+        })
+        .collect();
+    format!(
+        "<section class=\"author-latest\" aria-labelledby=\"author-latest\">\
+         <h2 id=\"author-latest\">{}</h2><ul>{items}</ul></section>",
+        crate::i18n::html("Latest from each author", &[])
+    )
+}
+
+/// `html` drawn first in the page's region `name`, before its tiles.
+fn prepend_to_region(context: &mut tera::Context, name: &str, html: &str) {
+    let mut regions = context
+        .get("regions")
+        .and_then(|r| r.as_object().cloned())
+        .unwrap_or_default();
+    let tiles = regions
+        .get(name)
+        .and_then(|t| t.as_str())
+        .unwrap_or_default();
+    regions.insert(name.to_string(), format!("{html}{tiles}").into());
+    context.insert("regions", &regions);
 }
 
 #[cfg(test)]

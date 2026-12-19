@@ -133,6 +133,14 @@ closed_enum!(
 );
 
 closed_enum!(
+    /// A front page drawn by the kernel for one theme's design
+    /// (`signature` in `theme.toml`). `lead`: the lead story and the two
+    /// after it above the list, which leaves them out, and with the sidebar
+    /// on, each author's latest story in it.
+    Signature { Lead => "lead" }
+);
+
+closed_enum!(
     /// The fonts the kernel knows: the bundled web faces (part (e) ships
     /// them) and the two system stacks.
     FontId {
@@ -323,6 +331,8 @@ pub struct ThemeSchema {
     /// How many titles a `titles` front page lists (`titles_per_page`);
     /// `None` keeps the kernel's ten, as for every other list.
     pub titles_per_page: Option<u32>,
+    /// Its front page signature, when the kernel draws one.
+    pub signature: Option<Signature>,
     /// Its breakpoints, gap scale and colour tokens, which display settings
     /// are checked against (`theme::tokens`).
     pub tokens: super::tokens::ThemeTokens,
@@ -358,6 +368,7 @@ impl Default for ThemeSchema {
             font_budget_kb: DEFAULT_FONT_BUDGET_KB,
             font_code: None,
             titles_per_page: None,
+            signature: None,
             tokens: super::tokens::ThemeTokens::default(),
         }
     }
@@ -949,6 +960,8 @@ pub struct ManifestSettings {
     pub font_code: Option<FontId>,
     /// `titles_per_page`.
     pub titles_per_page: Option<u32>,
+    /// `signature`.
+    pub signature: Option<Signature>,
     /// `[breakpoints]`, `[gap_scale]` and `color_tokens`.
     pub tokens: super::tokens::ManifestTokens,
 }
@@ -1085,6 +1098,7 @@ impl ManifestSettings {
         let font_budget_kb = self.font_budget_kb.unwrap_or(base.font_budget_kb);
         let font_code = self.font_code.or(base.font_code);
         let titles_per_page = self.titles_per_page.or(base.titles_per_page);
+        let signature = self.signature.or(base.signature);
 
         // The inherited defaults, each moved into the narrowed lists: the
         // first value offered when the base's default is no longer offered.
@@ -1125,6 +1139,7 @@ impl ManifestSettings {
             font_budget_kb,
             font_code,
             titles_per_page,
+            signature,
             tokens,
         };
         // The manifest's own defaults, each within its own lists.
@@ -1206,8 +1221,7 @@ mod tests {
             font_budget_kb: Some(250),
             font_budget_reason: "Literata roman and italic".into(),
             font_code: None,
-            titles_per_page: None,
-            tokens: Default::default(),
+            ..Default::default()
         };
         manifest.apply(&ThemeSchema::default(), true).unwrap()
     }
