@@ -460,10 +460,23 @@ fn an_image_and_a_document_get_their_metadata_and_own_their_files() {
         assert!(document.fields.get("width").is_none_or(Value::is_null));
         assert_eq!(owner_of(app, doc_file).await, Some(document.id));
 
-        // A file the reader cannot parse saves, with its dimensions empty.
+        // A file the reader cannot parse saves, with its dimensions empty. An
+        // upload refuses a malformed image, so a valid one is stored and its
+        // bytes then replaced in the store.
         let broken = fixture
-            .upload("bg15ca-broken.png", "image/png", b"not a png at all")
+            .upload("bg15ca-broken.png", "image/png", &png(4, 4))
             .await;
+        let uri: String = sqlx::query_scalar("SELECT uri FROM file_managed WHERE id = $1")
+            .bind(broken)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        app.state
+            .files()
+            .storage()
+            .write(&uri, b"not an image after all")
+            .await
+            .expect("replace the stored bytes");
         let unreadable = fixture
             .create("image", json!({ "file": broken.to_string() }), None)
             .await
