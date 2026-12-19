@@ -56,7 +56,7 @@ fn names_items(definition: &FieldDefinition) -> bool {
 }
 
 /// The `File` fields of `definitions`, by name: the fields whose values
-/// [`write`] maps through `file_managed.media_id` to their media items.
+/// [`write()`] maps through `file_managed.media_id` to their media items.
 pub(crate) fn file_fields(definitions: &[FieldDefinition]) -> Vec<String> {
     definitions
         .iter()
