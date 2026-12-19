@@ -13,7 +13,9 @@
     --locanda-on-ground-muted: oklch(0.88 0.01 70);
     --locanda-gap: calc(1.5rem * var(--space-scale));
     --locanda-wide: 72rem;
-    --locanda-bar: 3.5rem;
+    /* The phone bar grows with the reader's text size, so two lines of its
+       label always fit and the page keeps the same room free below. */
+    --locanda-bar: calc(3.5rem * var(--text-scale));
     /* Two sidebars beside the content still leave it most of the width. */
     --sidebar-width: 15rem;
     --layout-gap: 2rem;
@@ -640,6 +642,11 @@ button.form-submit {
         min-inline-size: 0;
     }
 
+    /* Booking takes half the bar, so its label has room to wrap. */
+    .locanda-bar__cells > li:first-child {
+        flex-grow: 2;
+    }
+
     .locanda-bar a {
         display: flex;
         align-items: center;
@@ -647,6 +654,8 @@ button.form-submit {
         box-sizing: border-box;
         block-size: var(--locanda-bar);
         padding-inline: 0.5rem;
+        font-size: calc(1rem * var(--text-scale));
+        line-height: 1.25;
         font-weight: 650;
         color: var(--text);
         text-align: center;
@@ -656,6 +665,17 @@ button.form-submit {
     .locanda-bar .locanda-bar__book {
         color: var(--on-accent);
         background: var(--accent);
+    }
+
+    /* Two lines (2.5em) fit the bar's 3.5rem at any text size; a longer
+       label is cut there on screen, its whole text still the link's name. */
+    .locanda-bar__label {
+        display: -webkit-box;
+        overflow: hidden;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        line-clamp: 2;
+        overflow-wrap: anywhere;
     }
 }
 

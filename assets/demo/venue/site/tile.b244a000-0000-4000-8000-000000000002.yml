@@ -7,7 +7,10 @@ tile_type: gather_query
 config:
   query_id: venue_gallery
   items: 12
-visibility: {}
+# The front page's, in every language; no other page runs the gather.
+visibility:
+  paths:
+  - /
 weight: 1
 status: 1
 plugin: core

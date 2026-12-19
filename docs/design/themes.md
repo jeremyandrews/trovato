@@ -3669,8 +3669,9 @@ left out when its source is empty, never drawn as an empty box.
 - **Mechanism.** Built like every base theme: `theme.toml` with its options,
   defaults, three palettes and fonts; `static/css/locanda.css`, custom
   properties and component rules; template overrides only where the markup
-  must differ (listed under "What B244a built"). No new theme mechanism, no
-  new setting type, nothing generated.
+  must differ (listed under "What B244a built"). No new setting type and
+  nothing generated; one new top level manifest key, `lead_photo` (see the
+  hero), beside `titles_per_page`.
 - **Venue details come from one site variable, `venue`.** The settings
   schema has no free text or URL kind (every setting is an enum, a bounded
   number, a colour or an upload), and adding one is out of bounds, so the
@@ -3712,14 +3713,22 @@ left out when its source is empty, never drawn as an empty box.
   the viewport, beside Call and Message cells when a phone number is set.
   Plain links, no script. The two have different accessible names (the bar's
   says it is the quick actions bar's), and the bar is a `nav` labelled
-  "Quick actions". With no usable `url` nothing renders. While the bar shows,
+  "Quick actions". Booking takes half the bar; its label wraps to at most
+  two lines (longer is cut on screen, the whole label still the link's
+  name), and the bar's height scales with the reader's text size, so the
+  label never leaves it. With no usable `url` nothing renders. While the bar shows,
   the page keeps its height free at the bottom (`padding-block-end` on the
   body, `scroll-padding-block-end` on the root) so it never covers
   `footer_bottom` or a focused control.
 - **The hero.** With `header_style = "photo"` (the default; `plain` turns
-  the hero off) the front page opens with one full width photo: the image
-  field of the front page's lead item, the newest sticky promoted item, which
-  then leaves the news list so its photo is not shown twice. The photo is
+  the photo off and keeps the name on its palette band, the page's `h1`)
+  the front page opens with one full width photo: the image field of the
+  front page's lead item, the newest sticky promoted item, which then leaves
+  the news list so its photo is not shown twice. A theme says it draws that
+  photo with `lead_photo = true` in `theme.toml`, inherited by a child; only
+  then does the `photo` header style lift the lead out of the list, since in
+  other themes `photo` means the uploaded header image and their front page
+  would otherwise lose its sticky item. The photo is
   60% of the viewport height on a phone and 70% from 48rem, never more than
   85% (`svh` units, so a phone's toolbar does not change it), cropped with
   `object-fit: cover`. The kernel stores no file's width or height, so the
@@ -3785,7 +3794,8 @@ template overrides, each because the markup must differ, not only its look:
   the front page empties since its body shows them; the quick
   actions bar before the logout form.
 - `page--front.html`: extends `page.html` and replaces the hero, content
-  and footer venue
+  (keeping the breadcrumb region's tiles, as stock's page does) and footer
+  venue
   blocks with the front page order above.
 - `locanda/wordmark.html`, `locanda/address.html`, `locanda/hours.html`,
   `locanda/bar.html`: partials, so the front page and the footer share one
@@ -3798,12 +3808,15 @@ template overrides, each because the markup must differ, not only its look:
 templates use; `inject_site_context_for` adds it as `venue`. `venue` joins
 `SITE_SHOWN_KEYS` and `SITE_CONFIG_KEYS`; a network level `venue` row is
 never shown on a site, since a venue is one place. The front page, when the
-active theme's `header_style` is `photo`, lifts the lead sticky item out of
+site's theme declares `lead_photo` (`ThemeSchema::lifts_lead_photo`, carried
+in the theme map as `SiteTheme::lead_photo`) and its `header_style` is
+`photo`, lifts the lead sticky item out of
 the promoted list and resolves its image in the listing's own file lookup
 (`also_files` on `display::listing::Options`), so `front_hero` costs no
 statement. Should that file prove not to be an image the viewer may be
 served, the list is drawn again with the lead in it, so no item goes
-missing; only that case pays for a second lookup. Stock and every other theme have no `header_style`, and their
+missing; only that case pays for a second lookup. No other theme declares
+`lead_photo` (Foglio offers only the `plain` header style), so every other
 front page is unchanged.
 
 **Palette values moved** to pass part (d), each from the first draft:
@@ -3829,15 +3842,28 @@ into the list, left it: beside Public Sans they load 123 KB and 136 KB.
 Fontanelle, in English and Italian), its price items (a new `price` item
 type in the themes demo) and gallery photos (the demo's existing CC0
 photos), two gathers and two tiles under `assets/demo/venue/`, and the
-Italian strings in `assets/demo/it.po`.
+Italian strings in `assets/demo/it.po`. The tiles are placed on the front
+page only (`visibility.paths: ["/"]`, which the front page is in every
+language), so no other page runs their gathers, and each gather hides its
+tile when it has nothing to list (`wrapper.hide_empty`). The venue's facts,
+hours, address and booking label are in both languages; its posts, prices
+and the tiles' labels are English only, as tile labels have no translation
+yet. `tests/theme-a11y/scripts/seed-site.sh` imports the gathers, tiles and
+strings after `trovato generate --demo themes`, as `config import` and
+`locale import` do for any site.
 
 **Checks.** `locanda_test` (loads, contrast of the headline on the hero
-ground, every empty block left out, map links, a hostile address, the book
-slot, a child theme) and the `locanda` shard of the Theme accessibility job,
-whose `venue.spec` checks the front page in English and Italian at 390 and
-1440, scripts on and off: the photo and headline in view, the book button in
-view without scrolling, both map links, no sideways scroll, the bar never
-covering the footer, axe in both modes.
+ground, every empty block left out, every standard region on the front page,
+map links, a hostile address, the book slot, the demo's tiles front page
+only and hidden when empty, a child theme), the `lead_photo` unit test in
+`theme::settings`, and the `locanda` shard of the Theme accessibility job,
+whose `venue.spec` checks the front page in English and Italian at 320, 390
+and 1440, scripts on and off: served in its language, the photo and
+headline in view, the book button in view without scrolling, both map
+links, the price list and gallery present (and absent from the booking
+page), no sideways scroll, the bar never covering the footer, axe in both
+modes; and the phone bar at 320 with the largest text, its Italian label
+inside the button.
 
 **How a venue becomes a child.** Make `themes/<venue>/theme.toml` with
 `base = "locanda"`, a `name`, any palettes of its own and the defaults it

@@ -191,6 +191,10 @@ struct Manifest {
     font_code: Option<super::settings::FontId>,
     #[serde(default)]
     titles_per_page: Option<u32>,
+    /// `lead_photo = true`: the theme's front page draws the lead item's
+    /// photo itself (`front_hero`), so the list leaves that item out.
+    #[serde(default)]
+    lead_photo: Option<bool>,
     #[serde(default)]
     options: super::settings::ManifestOptions,
     #[serde(default)]
@@ -221,6 +225,7 @@ impl Manifest {
             font_budget_reason: self.font_budget_reason.clone(),
             font_code: self.font_code,
             titles_per_page: self.titles_per_page,
+            lead_photo: self.lead_photo,
             tokens: self.tokens.clone(),
         })
     }

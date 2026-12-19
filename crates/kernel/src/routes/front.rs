@@ -474,9 +474,11 @@ async fn render_promoted_listing(
         .filter_page_for_view(candidates, viewer, "view", limit as usize)
         .await;
 
-    let photo_header = state.theme().current_settings().header_style
-        == Some(crate::theme::settings::HeaderStyle::Photo);
-    let lead = photo_header.then(|| lead_photo(&promoted)).flatten();
+    let lead = state
+        .theme()
+        .current_lead_photo()
+        .then(|| lead_photo(&promoted))
+        .flatten();
     if promoted.is_empty() {
         return (crate::display::post_list::Drawn::default(), None);
     }

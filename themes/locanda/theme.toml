@@ -4,6 +4,8 @@ for = "Farm stays, small hotels, restaurants and shops"
 screenshot = "screenshot.png"
 screenshot_dark = "screenshot-dark.png"
 font_budget_kb = 120
+# The front page draws the lead item's photo itself, in the `photo` header style.
+lead_photo = true
 
 [options]
 fonts = ["fraunces", "public-sans", "system-sans", "system-serif"]

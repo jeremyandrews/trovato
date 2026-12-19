@@ -665,6 +665,7 @@ mod tests {
             font_budget_reason: "a test".into(),
             font_code: None,
             titles_per_page: None,
+            lead_photo: None,
             tokens: Default::default(),
         }
         .apply(&ThemeSchema::default(), true)

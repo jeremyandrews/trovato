@@ -82,6 +82,9 @@ pub struct SiteTheme {
     /// How many promoted items its default front page lists
     /// ([`ThemeSchema::front_page_listing`]).
     pub front_page_listing: i64,
+    /// Whether its default front page lifts the lead item out for a photo
+    /// ([`ThemeSchema::lifts_lead_photo`]).
+    pub lead_photo: bool,
 }
 
 impl SiteTheme {
@@ -93,6 +96,7 @@ impl SiteTheme {
             sheet: SheetRef::compiled(&settings, palette.as_deref(), schema.font_code),
             body_class: settings.body_classes(&schema.options).join(" "),
             front_page_listing: schema.front_page_listing(&settings),
+            lead_photo: schema.lifts_lead_photo(&settings),
             theme,
             settings,
             palette,
@@ -388,6 +392,7 @@ pub fn build_map_reusing(
             SiteTheme {
                 body_class: settings.body_classes(&schema.options).join(" "),
                 front_page_listing: schema.front_page_listing(&settings),
+                lead_photo: schema.lifts_lead_photo(&settings),
                 theme,
                 settings,
                 palette,

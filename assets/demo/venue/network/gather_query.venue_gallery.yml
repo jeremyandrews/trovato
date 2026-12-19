@@ -45,6 +45,9 @@ display:
     name: gallery
     settings:
       show_captions: false
+  # With nothing to list, the tile leaves no heading and no More link.
+  wrapper:
+    hide_empty: true
   row:
     lens: card
 plugin: core

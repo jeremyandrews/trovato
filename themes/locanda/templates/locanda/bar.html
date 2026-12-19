@@ -5,7 +5,7 @@
 {%- if venue is defined and venue.book %}
 <nav class="locanda-bar" aria-label="{{ t(s='Quick actions') }}">
     <ul class="locanda-bar__cells">
-        <li><a class="locanda-bar__book" href="{% if venue.book.local %}{{ language_prefix | default(value="") }}{% endif %}{{ venue.book.href }}">{% if venue.book.label %}{{ venue.book.label }}{% else %}{{ t(s="Book") }}{% endif %}<span class="visually-hidden"> {{ t(s="(quick actions)") }}</span></a></li>
+        <li><a class="locanda-bar__book" href="{% if venue.book.local %}{{ language_prefix | default(value="") }}{% endif %}{{ venue.book.href }}"><span class="locanda-bar__label">{% if venue.book.label %}{{ venue.book.label }}{% else %}{{ t(s="Book") }}{% endif %}</span><span class="visually-hidden"> {{ t(s="(quick actions)") }}</span></a></li>
         {%- if venue.phone %}
         <li><a class="locanda-bar__call" href="{{ venue.phone.tel }}">{{ t(s="Call") }}</a></li>
         <li><a class="locanda-bar__message" href="{{ venue.phone.sms }}">{{ t(s="Message") }}</a></li>

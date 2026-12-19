@@ -131,6 +131,10 @@ fn locanda_loads_with_its_palettes_fonts_and_regions() {
         [HeaderStyle::Photo, HeaderStyle::Plain]
     );
     assert_eq!(schema.defaults.header_style, Some(HeaderStyle::Photo));
+    assert!(
+        schema.lifts_lead_photo(&schema.defaults),
+        "its front page draws the lead photo"
+    );
     assert_eq!(schema.defaults.font_heading, FontId::PublicSans);
     for serif in [FontId::Fraunces, FontId::SystemSerif] {
         let chosen = ThemeSettings::validate(schema, &json!({ "font_heading": serif.as_str() }));
@@ -227,6 +231,70 @@ async fn the_front_page_leaves_out_each_empty_block() {
     ] {
         assert!(!bare.contains(class), "no venue variable, no {class}");
     }
+}
+
+/// The front page replaces stock's content block, so it must still draw
+/// every standard region a site fills, the breadcrumb's included.
+#[tokio::test]
+async fn every_standard_region_shows_on_the_front_page() {
+    let engine = &*LOCANDA;
+    let mut regions = serde_json::Map::new();
+    for (name, _, _) in STANDARD {
+        regions.insert(
+            (*name).to_string(),
+            json!(format!("<p>region-marker-{name}</p>")),
+        );
+    }
+    let page = render(
+        engine,
+        "/front",
+        Some(&venue()),
+        Some(hero()),
+        Value::Object(regions),
+    )
+    .await;
+    for (name, _, _) in STANDARD {
+        assert!(
+            page.contains(&format!("region-marker-{name}")),
+            "the {name} region on the front page"
+        );
+    }
+}
+
+/// The farm stay demo's price list and gallery: each gather hides its tile,
+/// heading and More link included, when it has nothing to list, and each
+/// tile is placed on the front page only, so no other page runs its gather.
+#[test]
+fn the_demo_price_list_and_gallery_are_the_front_pages_and_hide_when_empty() {
+    let demo = root().join("assets/demo/venue");
+    for name in ["venue_prices", "venue_gallery"] {
+        let file = demo.join(format!("network/gather_query.{name}.yml"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        let query: trovato_kernel::gather::types::GatherQuery = serde_yml::from_str(&text).unwrap();
+        assert!(
+            query.display.layout.wrapper.hide_empty,
+            "{name} hides an empty tile"
+        );
+    }
+    let mut tiles = 0;
+    for entry in std::fs::read_dir(demo.join("site")).unwrap() {
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        let tile: trovato_kernel::models::tile::Tile = serde_yml::from_str(&text).unwrap();
+        tiles += 1;
+        assert!(
+            tile.is_visible("/", &[], false, None),
+            "{} on the front page",
+            tile.machine_name
+        );
+        for path in ["/book", "/user/login", "/search", "/item/x"] {
+            assert!(
+                !tile.is_visible(path, &[], false, None),
+                "{} not on {path}",
+                tile.machine_name
+            );
+        }
+    }
+    assert_eq!(tiles, 2, "the price list's and the gallery's");
 }
 
 fn decode(href: &str) -> String {

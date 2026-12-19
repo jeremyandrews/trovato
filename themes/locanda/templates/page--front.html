@@ -25,6 +25,12 @@
 {% block content %}
 <div class="page-layout">
     <div class="page-layout__main locanda-front">
+        {# The front page has no trail, but a site may still place tiles in
+           the breadcrumb region, as on every other page. #}
+        {% if regions is defined and regions.breadcrumb is defined %}
+        {% set region_name = "breadcrumb" %}{% set region_class = "breadcrumb" %}
+        {% include "elements/region.html" %}
+        {% endif %}
         {% if venue is defined and venue.facts %}<p class="locanda-facts">{{ venue.facts }}</p>{% endif %}
         {% if venue is defined and (venue.address or venue.hours) %}
         <div class="locanda-venue">

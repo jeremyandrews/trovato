@@ -35,6 +35,9 @@ display:
     name: list
     settings:
       style: plain
+  # With nothing to list, the tile leaves no heading and no More link.
+  wrapper:
+    hide_empty: true
   row:
     lens: compact
 plugin: core
