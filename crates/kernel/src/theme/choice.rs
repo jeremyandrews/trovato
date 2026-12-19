@@ -1216,7 +1216,7 @@ mod tests {
         let b = Uuid::now_v7();
         assert_eq!(
             map.site(b).settings.scheme,
-            super::super::settings::Scheme::Device,
+            ThemeInfo::stock().schema.defaults.scheme,
             "a site with nothing stored has stock defaults, not the default tenant's"
         );
     }

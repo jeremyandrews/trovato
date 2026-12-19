@@ -170,8 +170,6 @@
     --transition: 200ms var(--ease);
     --transition-slow: 350ms var(--ease);
     --transition-bounce: 500ms var(--ease-bounce);
-
-    /* Gradients */
 }
 
 /* ─── Base typography ───────────────────────────────────────── */
@@ -325,7 +323,10 @@ html {
     box-shadow: 0 2px 8px color-mix(in srgb, var(--primary) 30%, transparent);
 }
 
+/* `.site-nav__link:hover` would fill it with the page colour, the label's own
+   colour when the accent takes page coloured text. */
 .site-nav__link--active:hover {
+    background: var(--gradient-primary);
     color: var(--on-primary);
 }
 
@@ -664,10 +665,26 @@ html {
     box-shadow: var(--shadow-sm);
 }
 
+.home-card::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background-image:
+        linear-gradient(color-mix(in srgb, var(--page) 6%, transparent) 1px, transparent 1px),
+        linear-gradient(90deg, color-mix(in srgb, var(--page) 6%, transparent) 1px, transparent 1px);
+    background-size: 24px 24px;
+    opacity: 0;
+    transition: opacity var(--transition-slow);
+}
+
 .home-card:hover {
     transform: translateY(-4px);
     text-decoration: none;
     color: var(--page);
+}
+
+.home-card:hover::before {
+    opacity: 1;
 }
 
 .home-card--indigo {
@@ -1173,7 +1190,6 @@ button.form-submit {
 }
 
 .button--danger:hover {
-    background: var(--danger);
     box-shadow: var(--shadow-sm);
 }
 
@@ -1459,7 +1475,7 @@ button.form-submit {
 }
 
 /* ═══════════════════════════════════════════════════════════════
-   FOOTER — Dark gradient with accent line
+   FOOTER: the body pair reversed, under an accent line
    ═══════════════════════════════════════════════════════════════ */
 .site-footer {
     background: var(--text);
@@ -1490,7 +1506,8 @@ button.form-submit {
     transition: color var(--transition-fast);
 }
 
-.site-footer :is(h1, h2, h3, h4, h5, h6) {
+/* A tile in the footer is a card that keeps its own colours (base.css). */
+.site-footer :is(h1, h2, h3, h4, h5, h6):not(.tile *) {
     color: var(--page);
 }
 
