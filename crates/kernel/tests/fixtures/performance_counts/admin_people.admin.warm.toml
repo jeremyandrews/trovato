@@ -1,6 +1,6 @@
 ["admin_people.admin.warm"]
 queries = 10
-cache_gets = 9
+cache_gets = 10
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
