@@ -20,6 +20,7 @@ mod paging;
 mod query_builder;
 pub mod ranked;
 mod tag_cursor;
+pub mod term_taps;
 pub mod types;
 
 #[allow(unused_imports)]

@@ -1167,6 +1167,13 @@ enum PluginAction {
         /// Plugin machine name.
         name: String,
     },
+    /// Uninstall a disabled plugin: its `tap_uninstall` runs, then the
+    /// tables its migrations created are dropped and its migrations and
+    /// status forgotten. Refused while it is enabled. Its files stay.
+    Uninstall {
+        /// Plugin machine name.
+        name: String,
+    },
     /// Set how a catalogue plugin is offered to sites in `host` mode, live
     /// without a restart: `site_choice` (each site enables it for itself),
     /// `required` (on for every site, the default), `network_only` (never
@@ -2413,16 +2420,27 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
             return Ok(());
         }
         PluginAction::Install { name } => {
-            plugin::cli::cmd_plugin_install(&pool, &config.plugins_dirs, &name).await?;
+            let state = lifecycle_state(&config).await?;
+            plugin::cli::cmd_plugin_install(&state, &name).await?;
         }
         PluginAction::Migrate { name } => {
             plugin::cli::cmd_plugin_migrate(&pool, &config.plugins_dirs, name.as_deref()).await?;
         }
         PluginAction::Enable { name } => {
-            plugin::cli::cmd_plugin_enable(&pool, &config.plugins_dirs, &name).await?;
+            let state = lifecycle_state(&config).await?;
+            plugin::cli::cmd_plugin_enable(&state, &name).await?;
         }
-        PluginAction::Disable { name } => {
-            plugin::cli::cmd_plugin_disable(&pool, &config.slots, &name).await?;
+        PluginAction::Disable { name } => match lifecycle_state(&config).await {
+            Ok(state) => plugin::cli::cmd_plugin_disable(&state, &config.slots, &name).await?,
+            // A plugin that stops the plugins loading must still be possible
+            // to turn off: disabled without its tap_disable, which says so.
+            Err(e) => {
+                plugin::cli::cmd_plugin_disable_unloaded(&pool, &config.slots, &name, &e).await?;
+            }
+        },
+        PluginAction::Uninstall { name } => {
+            let state = lifecycle_state(&config).await?;
+            plugin::cli::cmd_plugin_uninstall(&state, &name).await?;
         }
         PluginAction::SiteTables {
             name,
@@ -2453,7 +2471,22 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
                      operator_assigned"
                 )
             })?;
-            let changed = plugin::site_plugins::set_policy(&pool, &name, parsed).await?;
+            // In `host` mode a policy changes which sites run the plugin, so
+            // its tap_enable and tap_disable run there (`plugin::lifecycle`).
+            let changed = if matches!(
+                config.runtime.tenant_resolution,
+                trovato_kernel::middleware::TenantResolution::Host
+            ) {
+                let state = lifecycle_state(&config).await?;
+                let (changed, warnings) =
+                    plugin::lifecycle::set_policy(&state, &name, parsed).await?;
+                for warning in warnings {
+                    eprintln!("Warning: {warning}");
+                }
+                changed
+            } else {
+                plugin::site_plugins::set_policy(&pool, &name, parsed).await?
+            };
             println!(
                 "{name} is {parsed} on sites{}.",
                 if changed { "" } else { " (it already was)" }
@@ -2474,6 +2507,15 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
     println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
 
     Ok(())
+}
+
+/// The application state a plugin lifecycle command calls the plugin's taps
+/// with ([`plugin::lifecycle`]): the plugins loaded as `trovato serve` loads
+/// them, without a starting server's writes ([`AppState::for_inspection`]).
+async fn lifecycle_state(config: &Config) -> Result<AppState> {
+    AppState::for_inspection(config)
+        .await
+        .context("failed to load the plugins")
 }
 
 /// Run a config CLI command with a minimal context (pool only).
@@ -2525,6 +2567,13 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
             config.runtime.tenant_resolution,
             trovato_kernel::middleware::TenantResolution::Host
         ));
+    // An import that writes calls the plugins' taps as every other writer
+    // does: a plugin status it switches through `plugin::lifecycle`, a tag it
+    // writes through `gather::term_taps`, which loading the plugins connects.
+    let storage = match &action {
+        ConfigAction::Import { dry_run: false, .. } => storage.with_lifecycle(config.clone()),
+        _ => storage,
+    };
     // The field kinds the enabled plugins declare, so an import can check the
     // values of a plugin kind (nothing is loaded when no enabled plugin
     // declares one). An export reads no values through them, so it loads none.
@@ -3231,15 +3280,16 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                     plugin,
                 } => (machine_name, plugin, false),
             };
-            let changed = if enable {
-                // The plugins' routes come from `tap_menu`, so the plugins are
-                // loaded, and the routes built, as `trovato serve` does, to
-                // refuse a plugin whose route shape another plugin on the
-                // site serves.
-                let (state, skips) = plugin_routes_from_cli(&config).await?;
+            // The plugins' routes come from `tap_menu`, so the plugins are
+            // loaded, and the routes built, as `trovato serve` does, to
+            // refuse a plugin whose route shape another plugin on the site
+            // serves; the same state calls the plugin's tap_enable or
+            // tap_disable on that site (`plugin::lifecycle`).
+            let (state, skips) = plugin_routes_from_cli(&config).await?;
+            let outcome = if enable {
                 let menus: Vec<_> = state.menu_registry().all().cloned().collect();
-                plugin::site_plugins::enable_for_site(
-                    &pool,
+                plugin::lifecycle::enable_on_site(
+                    &state,
                     &machine_name,
                     &plugin_name,
                     &menus,
@@ -3247,9 +3297,12 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 )
                 .await?
             } else {
-                plugin::site_plugins::set_for_site(&pool, &machine_name, &plugin_name, false)
-                    .await?
+                plugin::lifecycle::disable_on_site(&state, &machine_name, &plugin_name).await?
             };
+            for warning in &outcome.warnings {
+                eprintln!("Warning: {plugin_name}'s tap_disable failed: {warning}");
+            }
+            let changed = outcome.changed;
             println!(
                 "{plugin_name} is {} on {machine_name}{}.",
                 if enable { "enabled" } else { "disabled" },

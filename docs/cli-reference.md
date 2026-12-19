@@ -28,9 +28,10 @@ account; the content importer keeps each record's own author.
 | `trovato migrate` | Apply pending kernel and plugin migrations. |
 | `trovato plugin new <name>` | Scaffold a plugin under `plugins/`. |
 | `trovato plugin list` | List discovered plugins and their status. |
-| `trovato plugin install <name>` | Run a plugin's migrations and enable it. |
+| `trovato plugin install <name>` | Run a plugin's migrations and enable it: its `tap_install`, then `tap_enable`, run. |
 | `trovato plugin migrate [<name>]` | Run pending migrations for one plugin, or all. |
-| `trovato plugin enable <name>` / `disable <name>` | Change a plugin's stored status (servers apply it on restart). |
+| `trovato plugin enable <name>` / `disable <name>` | Change a plugin's stored status (servers apply it on restart), calling its `tap_enable` (after its pending migrations, and `tap_install` on a first enable) or `tap_disable`. A failed `tap_enable` leaves it disabled and is the command's error; a failed `tap_disable` is printed and the plugin is disabled anyway. When the plugins cannot be loaded, `disable` still stores the plugin disabled, without its `tap_disable`, and says so. |
+| `trovato plugin uninstall <name>` | Uninstall a disabled plugin: its `tap_uninstall` runs, then the tables its applied migrations created are dropped and those migrations forgotten. It stays installed and disabled; enabling it again sets it up afresh. Refused while it is enabled, and when the tables cannot be known (its files are gone or a migration cannot be read). |
 | `trovato config export [<dir>] [--clean] [--site <name>]` | Export configuration to YAML; with `--site`, one site's own configuration only. |
 | `trovato config import [<dir>] [--dry-run] [--site <name>]` | Import configuration from YAML; with `--site`, into that site and nowhere else. |
 | `trovato install --admin-user <user> [--admin-mail <address>] --admin-password-stdin --site-name <name> [--site-mail <address>]` | Create the first administrator and complete the site step, with no browser involved. Idempotent: does nothing on an already installed site. |
@@ -41,7 +42,7 @@ account; the content importer keeps each record's own author.
 | `trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]` | Create a site, seed its owner, author and moderator roles, and create the owner as an account of the site (no password) holding `owner`. |
 | `trovato site domain add <machine_name> <hostname>` | Route a further host name to an existing site; only `default` may take the `BASE_DOMAIN` apex. |
 | `trovato site domain primary <machine_name> <hostname>` / `remove <machine_name> <hostname>` | Make one of a site's domains its primary (the address its links name), or remove a domain that is not the primary; each says whether anything changed. |
-| `trovato site plugin enable <machine_name> <plugin>` / `disable <machine_name> <plugin>` | Switch a `site_choice` or `operator_assigned` plugin on one site, live; enabling is refused when another plugin on the site serves one of its route shapes. |
+| `trovato site plugin enable <machine_name> <plugin>` / `disable <machine_name> <plugin>` | Switch a `site_choice` or `operator_assigned` plugin on one site, live; enabling is refused when another plugin on the site serves one of its route shapes. The plugin's `tap_enable` or `tap_disable` runs on that site alone. |
 | `trovato site member add <machine_name> <username_or_email> --role <role>...` / `member list <machine_name>` | Add an account to a site holding one or more of its roles (the same answer whether or not the account exists); list the site's members. |
 | `trovato site role add <machine_name> <role> [--permission <p>]...` | Add a role of the site's own, or permissions to one; a network only permission is refused. Prints `grants added: <n>`. |
 | `trovato site role list <machine_name> [<role>] [--json]` | List the site's own roles and their permissions, one grant a line, sorted. |
@@ -118,10 +119,10 @@ other commands refuse to run on a kernel schema that is behind, and say so.
 Once it is current, `plugin install`, `plugin migrate` and `config import`
 apply the plugin migrations they need, under the lock.
 
-With `MIGRATE_ON_START=false`, enabling a plugin whose migrations never ran
-(`plugin enable`, or the admin UI) leaves every server that restarts
-afterwards not ready until `trovato migrate` runs. Run it right after the
-enable.
+Enabling a plugin (`plugin enable`, the admin UI, a config import) runs its
+pending migrations first, under the lock, so its `tap_enable` finds its
+tables and a server that restarts afterwards has nothing left to apply for
+it, `MIGRATE_ON_START=false` or not.
 
 See [docs/deployment/upgrades.md](deployment/upgrades.md).
 

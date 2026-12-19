@@ -363,6 +363,7 @@ pub async fn seed(
             .bind(tenant)
             .execute(pool)
             .await?;
+            crate::gather::term_taps::inserted_id(pool, tag).await;
             tags.insert(label.as_str(), tag);
         }
 

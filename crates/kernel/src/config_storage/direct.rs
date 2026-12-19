@@ -41,6 +41,20 @@ pub struct DirectConfigStorage {
     field_kinds: Arc<std::sync::OnceLock<crate::content::field_kinds::FieldKinds>>,
     /// Whether the install resolves sites by host ([`ConfigStorage::host_mode`]).
     host_mode: bool,
+    /// The plugins a `plugin_status` entry is enabled or disabled through,
+    /// calling their lifecycle taps (`plugin::lifecycle`), and whose tag taps
+    /// a tag write calls: loaded on the import's first tag or plugin status.
+    /// Without it the status row is written as it is.
+    lifecycle: Option<Arc<Lifecycle>>,
+}
+
+/// The plugins loaded from `config` when an import first needs their taps,
+/// loaded again after the import changes a plugin's status (so a tag written
+/// afterwards reaches the plugins enabled now). A load that failed is kept as
+/// its reason: what needs the plugins then fails, naming it.
+struct Lifecycle {
+    config: crate::config::Config,
+    state: tokio::sync::Mutex<Option<Result<crate::state::AppState, String>>>,
 }
 
 impl DirectConfigStorage {
@@ -52,7 +66,76 @@ impl DirectConfigStorage {
             plugins: None,
             field_kinds: Arc::new(std::sync::OnceLock::new()),
             host_mode: false,
+            lifecycle: None,
         }
+    }
+
+    /// The same storage, loading the plugins of `config` when an import first
+    /// needs their taps: a `plugin_status` entry that changes a plugin's
+    /// status switches it through [`crate::plugin::lifecycle`], so its
+    /// `tap_enable` or `tap_disable` runs as on every other path, and a tag or
+    /// stage write calls the category tag taps of the enabled plugins that
+    /// implement them. An import that needs neither loads nothing.
+    pub fn with_lifecycle(mut self, config: crate::config::Config) -> Self {
+        self.lifecycle = Some(Arc::new(Lifecycle {
+            config,
+            state: tokio::sync::Mutex::new(None),
+        }));
+        self
+    }
+
+    /// The loaded plugins, loading them on the first call: `None` for a
+    /// storage without [`Self::with_lifecycle`], an error naming why they
+    /// could not be loaded.
+    async fn lifecycle_state(&self) -> Result<Option<crate::state::AppState>> {
+        let Some(lifecycle) = self.lifecycle.as_ref() else {
+            return Ok(None);
+        };
+        let mut held = lifecycle.state.lock().await;
+        if held.is_none() {
+            *held = Some(
+                crate::state::AppState::for_inspection(&lifecycle.config)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+            );
+        }
+        match held.as_ref() {
+            Some(Ok(state)) => Ok(Some(state.clone())),
+            Some(Err(why)) => Err(anyhow::anyhow!(
+                "the plugins could not be loaded to call their taps: {why}"
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Forget the loaded plugins after a status change: the next write that
+    /// needs them loads the plugins enabled now.
+    async fn forget_lifecycle_state(&self) {
+        if let Some(lifecycle) = self.lifecycle.as_ref() {
+            *lifecycle.state.lock().await = None;
+        }
+    }
+
+    /// Whether an enabled plugin on disk declares a category tag tap.
+    async fn tag_taps_declared(&self) -> Result<bool> {
+        let Some(plugins) = self.plugins.as_ref() else {
+            return Ok(false);
+        };
+        const TAPS: [&str; 3] = [
+            "tap_categories_term_insert",
+            "tap_categories_term_update",
+            "tap_categories_term_delete",
+        ];
+        Ok(crate::plugin::status::get_enabled_names(&self.pool)
+            .await?
+            .iter()
+            .filter_map(|name| plugins.info(name))
+            .any(|info| {
+                info.taps
+                    .implements
+                    .iter()
+                    .any(|t| TAPS.contains(&t.as_str()))
+            }))
     }
 
     /// The same storage, for an install that resolves sites by host (`host`
@@ -99,6 +182,37 @@ impl DirectConfigStorage {
             .and_then(|p| p.info(&entry.name))
             .map(|info| info.version.clone())
             .unwrap_or_default();
+        let on_disk = self
+            .plugins
+            .as_ref()
+            .is_some_and(|p| p.info(&entry.name).is_some());
+        if self.lifecycle.is_some() && on_disk {
+            use crate::plugin::{lifecycle, status};
+            if !status::is_installed(&self.pool, &entry.name).await? {
+                status::auto_install_new_plugins(&self.pool, &[(&entry.name, &version, false)])
+                    .await?;
+            }
+            let enabled = !status::is_disabled(&self.pool, &entry.name).await?;
+            if enabled != entry.enabled {
+                let state = self
+                    .lifecycle_state()
+                    .await?
+                    .context("the plugins are not loaded")?;
+                let (outcome, tap) = if entry.enabled {
+                    (lifecycle::enable(&state, &entry.name).await?, "tap_enable")
+                } else {
+                    (
+                        lifecycle::disable(&state, &entry.name).await?,
+                        "tap_disable",
+                    )
+                };
+                for warning in outcome.warnings {
+                    tracing::warn!(plugin = %entry.name, tap, %warning, "a plugin's lifecycle tap failed in a config import");
+                }
+                self.forget_lifecycle_state().await;
+                return Ok(());
+            }
+        }
         plugin_config::save_status(&self.pool, entry, &version).await
     }
 
@@ -578,7 +692,11 @@ impl DirectConfigStorage {
 
     async fn delete_tag(&self, id: &str) -> Result<bool> {
         let uuid = parse_tag_id(id)?;
-        Tag::delete(&self.pool, uuid).await
+        let deleted = Tag::delete(&self.pool, uuid).await?;
+        if deleted {
+            crate::gather::term_taps::deleted(uuid).await;
+        }
+        Ok(deleted)
     }
 
     async fn list_tags(&self, filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
@@ -1726,6 +1844,11 @@ impl DirectConfigStorage {
         .execute(&self.pool)
         .await
         .context("failed to set the stage's timestamps")?;
+        // A stage that was there is a tag changed (a new one was announced
+        // by its create).
+        if existing_tag_category.is_some() {
+            crate::gather::term_taps::updated_id(&self.pool, stage.id).await;
+        }
 
         Ok(())
     }
@@ -2083,6 +2206,13 @@ impl ConfigStorage for DirectConfigStorage {
 
     fn host_mode(&self) -> bool {
         self.host_mode
+    }
+
+    async fn prepare_taps(&self) -> Result<()> {
+        if self.lifecycle.is_some() && self.tag_taps_declared().await? {
+            self.lifecycle_state().await?;
+        }
+        Ok(())
     }
 
     fn upload_ceiling(&self) -> u64 {
