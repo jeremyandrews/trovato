@@ -20,7 +20,7 @@ pub struct RegisteredRoute {
 /// Every `.route("/path", …)` with a literal path under `crates/kernel/src`,
 /// in file order.
 pub fn registered_routes() -> Vec<RegisteredRoute> {
-    let root = crate::common::project_root().join("crates/kernel/src");
+    let root = super::common::project_root().join("crates/kernel/src");
     let mut files = Vec::new();
     let mut stack = vec![root];
     while let Some(dir) = stack.pop() {
