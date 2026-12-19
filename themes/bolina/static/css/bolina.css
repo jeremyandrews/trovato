@@ -343,7 +343,10 @@ a {
 /* The log: one row an entry, one thin rule between rows. On desktop the
    date is a column of its own, the title over the place and conditions,
    the square thumbnail at the row's end; on phones the date, place and
-   conditions are one line, then the thumbnail, then the title. */
+   conditions are one line, then the thumbnail, then the title. A row with
+   no photograph has no thumbnail track. The row layout is the log's only:
+   a summary in any other listing keeps every field its lens draws, with
+   its log line under them. */
 .post-list--log .log-entry + .log-entry {
     border-block-start: var(--bolina-rule);
 }
@@ -352,60 +355,74 @@ a {
     padding-block-start: 0;
 }
 
-.log-entry {
+.post-list--log .log-entry {
     display: grid;
     grid-template-areas:
         "data"
-        "thumb"
         "title";
     gap: 0.5rem;
     padding-block: var(--bolina-gap);
 }
 
-.log-entry > * {
+body:not(.theme-images--off) .post-list--log .log-entry:has(> .field--look-image) {
+    grid-template-areas:
+        "data"
+        "thumb"
+        "title";
+}
+
+.post-list--log .log-entry > * {
     margin: 0;
 }
 
-/* The row's own date, author and teaser text give way to the log cells. */
-.log-entry > .field:not(.field--look-image, .field--look-title) {
+/* The row's own date, author and teaser text give way to the log cells;
+   the title, however its lens draws it, stays as the row's link. */
+.post-list--log .log-entry > .field:not(.field--look-image, .field--look-title, .field--look-text_linked) {
     display: none;
 }
 
-.log-entry > .field--look-title {
+.post-list--log .log-entry > :is(.field--look-title, .field--look-text_linked) {
     grid-area: title;
 }
 
-.log-entry .lens__title,
-.log-entry > .field--look-title :is(h2, h3, h4) {
+.post-list--log .log-entry .lens__title,
+.post-list--log .log-entry > .field--look-title :is(h2, h3, h4) {
     margin: 0;
     font-size: 1.1875rem;
 }
 
-.log-entry > .field--look-image {
+.post-list--log .log-entry > .field--look-image {
     grid-area: thumb;
 }
 
-.log-entry .look-image {
+.theme-images--off .post-list--log .log-entry > .field--look-image {
+    display: none;
+}
+
+.post-list--log .log-entry .look-image {
     margin: 0;
 }
 
-.log-entry .look-image img {
+.post-list--log .log-entry .look-image img {
     display: block;
     inline-size: 4.5rem;
     block-size: 4.5rem;
     object-fit: cover;
 }
 
-.log-entry figcaption {
+.post-list--log .log-entry figcaption {
     display: none;
 }
 
 .log-entry__data {
-    grid-area: data;
     font-family: var(--font-heading);
     font-size: 0.9375rem;
     font-variant-numeric: tabular-nums;
     color: var(--text-muted);
+}
+
+.post-list--log .log-entry__data {
+    grid-area: data;
 }
 
 /* The visible separators; a screen reader hears the hidden "; " instead. */
@@ -420,38 +437,42 @@ a {
 }
 
 @media (min-width: 40rem) {
-    .log-entry {
-        grid-template-columns: 9.5rem minmax(0, auto) minmax(0, 1fr) 4.5rem;
+    .post-list--log .log-entry {
+        grid-template-columns: 9.5rem minmax(0, auto) minmax(0, 1fr);
         grid-template-areas:
-            "date title title thumb"
-            "date place conditions thumb";
+            "date title title"
+            "date place conditions";
         grid-template-rows: auto 1fr;
         column-gap: 1.25rem;
         row-gap: 0.25rem;
         align-items: start;
     }
 
-    .log-entry__data {
+    body:not(.theme-images--off) .post-list--log .log-entry:has(> .field--look-image) {
+        grid-template-columns: 9.5rem minmax(0, auto) minmax(0, 1fr) 4.5rem;
+        grid-template-areas:
+            "date title title thumb"
+            "date place conditions thumb";
+    }
+
+    .post-list--log .log-entry__data {
         display: contents;
     }
 
-    .log-entry__data ::before {
+    .post-list--log .log-entry__data ::before {
         content: none;
     }
 
-    .log-entry__date {
+    .post-list--log .log-entry__date {
         grid-area: date;
-        font-family: var(--font-heading);
-        font-size: 0.9375rem;
-        font-variant-numeric: tabular-nums;
     }
 
-    .log-entry__weekday {
+    .post-list--log .log-entry__weekday {
         display: block;
         font-weight: 600;
     }
 
-    .log-entry__place {
+    .post-list--log .log-entry__place {
         grid-area: place;
         font-family: var(--font-heading);
         font-size: 0.9375rem;
@@ -459,7 +480,7 @@ a {
         color: var(--text);
     }
 
-    .log-entry__conditions {
+    .post-list--log .log-entry__conditions {
         grid-area: conditions;
         font-family: var(--font-heading);
         font-size: 0.9375rem;

@@ -140,8 +140,8 @@ pub fn groups(shape: Shape, rows: &[Row], category_of: &HashMap<Uuid, String>) -
 /// Every term id candidate each row names, for `sections`, in order: a
 /// tags field by convention first, then every uuid any field holds. Which
 /// of them are terms the viewer may read is decided when they are loaded.
-pub fn term_candidates(rows: &[Row]) -> Vec<(Uuid, Vec<Uuid>)> {
-    rows.iter()
+pub fn term_candidates<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Vec<(Uuid, Vec<Uuid>)> {
+    rows.into_iter()
         .filter_map(|row| {
             let id = row.id?;
             let fields = row.fields.as_object()?;
@@ -159,14 +159,11 @@ pub fn term_candidates(rows: &[Row]) -> Vec<(Uuid, Vec<Uuid>)> {
 /// Each of `rows`' first category label the viewer may read, through the
 /// same loader (tenant scoped, owned vocabularies checked) the category
 /// looks use: one batched load, none for no rows.
-async fn first_categories(
+async fn first_categories<'a>(
     state: &crate::state::AppState,
     viewer: &crate::tap::UserContext,
-    rows: &[Row],
+    rows: impl IntoIterator<Item = &'a Row>,
 ) -> HashMap<Uuid, String> {
-    if rows.is_empty() {
-        return HashMap::new();
-    }
     let candidates = term_candidates(rows);
     let ids: Vec<Uuid> = candidates
         .iter()
@@ -193,12 +190,10 @@ pub async fn shape_groups(
     let categories = match shape.post_list {
         Some(PostList::Sections) => first_categories(state, viewer, rows).await,
         Some(PostList::Log) => {
-            let placeless: Vec<Row> = rows
+            let placeless = rows
                 .iter()
-                .filter(|r| super::log::Log::of(&r.fields, None, None).place.is_none())
-                .cloned()
-                .collect();
-            first_categories(state, viewer, &placeless).await
+                .filter(|r| super::log::place(&r.fields).is_none());
+            first_categories(state, viewer, placeless).await
         }
         _ => HashMap::new(),
     };
@@ -231,9 +226,31 @@ pub struct Latest {
     pub image: Option<String>,
 }
 
-/// Draw `rows` (newest first, each already cut by its field access filter)
-/// as the active theme's `post_list` asks: through its lens, with or
-/// without the list image, grouped. One more query, for the category
+/// The id and title of the most recently written of `rows`: a list puts
+/// its sticky posts first, whatever their age, so the first row need not be
+/// the newest. The earlier row wins a tie.
+fn newest(rows: &[Row]) -> Option<(Uuid, String)> {
+    let row = rows
+        .iter()
+        .enumerate()
+        .max_by_key(|(index, row)| (row.meta.created, std::cmp::Reverse(*index)))?
+        .1;
+    Some((row.id?, row.title.clone()))
+}
+
+/// The photograph a row drew, from its fields' `(look, html)`: the first
+/// `image` look that drew exactly one image. A URL, a gallery or a
+/// carousel is no single photograph for the strip.
+fn photo<'a>(fields: impl Iterator<Item = (&'a str, &'a str)>) -> Option<String> {
+    fields
+        .filter(|(look, _)| *look == "image")
+        .find(|(_, html)| html.matches("<img").count() == 1)
+        .map(|(_, html)| html.to_string())
+}
+
+/// Draw `rows` (sticky first, then newest first, each already cut by its
+/// field access filter) as the active theme's `post_list` asks: through its
+/// lens, with or without the list image, grouped. One more query, for the category
 /// labels, only for `sections`, and for `log` when a post has no place.
 pub async fn render(
     state: &crate::state::AppState,
@@ -249,7 +266,7 @@ pub async fn render(
     let shape = Shape::of(settings.post_list, settings.featured_images);
     let (groups, categories) = shape_groups(state, viewer, shape, &rows).await;
     let grouped = groups.iter().any(|g| g.label.is_some());
-    let newest = (rows[0].id, rows[0].title.clone());
+    let newest = newest(&rows);
     let mut options = super::listing::Options::new(shape.lens(), language, stage_ids);
     // Under a group heading each post's title is one level further down.
     options.heading_level = if grouped { 2 } else { 1 };
@@ -257,25 +274,25 @@ pub async fn render(
     options.categories = Some(&categories);
     let listing = super::listing::render(state, viewer, rows, options).await;
     // A row the listing could not draw is left out of it, so the strip
-    // pairs the title with the drawn row only when they are one post.
-    let latest = listing
-        .rows
-        .first()
-        .filter(|row| row.id == newest.0)
-        .map(|row| Latest {
-            title: newest.1,
+    // shows the newest post only when its row was drawn.
+    let latest = newest.and_then(|(id, title)| {
+        let row = listing.rows.iter().find(|row| row.id == Some(id))?;
+        Some(Latest {
+            title,
             url: row.tree.lens.url.clone(),
             log: row.log.clone(),
             image: (settings.featured_images != Some(FeaturedImages::Off))
                 .then(|| {
-                    row.tree
-                        .lens
-                        .fields()
-                        .find(|f| super::listing::IMAGE_LOOKS.contains(&f.look.as_str()))
-                        .map(|f| f.html.clone())
+                    photo(
+                        row.tree
+                            .lens
+                            .fields()
+                            .map(|f| (f.look.as_str(), f.html.as_str())),
+                    )
                 })
                 .flatten(),
-        });
+        })
+    });
     let mut html = format!("<div class=\"{}\">", shape.class());
     for group in groups {
         if let Some(label) = &group.label {
@@ -375,5 +392,40 @@ mod tests {
         assert_eq!(groups[4].rows, [5]);
         let total: usize = groups.iter().map(|g| g.rows.len()).sum();
         assert_eq!(total, rows.len());
+    }
+
+    #[test]
+    fn the_newest_post_is_the_latest_written_not_the_first_listed() {
+        // A sticky post from 2029 heads the list above one from 2030.
+        let mut rows = vec![row(1_874_966_400), row(1_894_708_800), row(1_893_456_000)];
+        rows[1].title = "newest".into();
+        assert_eq!(newest(&rows), Some((rows[1].id.unwrap(), "newest".into())));
+        rows[1].id = None;
+        assert_eq!(newest(&rows), None);
+        assert_eq!(newest(&[]), None);
+    }
+
+    #[test]
+    fn the_strip_photo_is_one_image_drawn_by_the_image_look() {
+        let one = r#"<figure class="look-image"><img src="/files/a.jpg" alt="A"></figure>"#;
+        let two = r#"<img src="/files/a.jpg" alt="A"><img src="/files/b.jpg" alt="B">"#;
+        assert_eq!(
+            photo([("title", "<h2>T</h2>"), ("image", one)].into_iter()),
+            Some(one.into())
+        );
+        for (look, html) in [
+            ("image_url", "/files/a.jpg"),
+            ("image_gallery", two),
+            ("image_carousel", two),
+            ("image_background", one),
+            ("image", two),
+            ("image", ""),
+        ] {
+            assert_eq!(photo([(look, html)].into_iter()), None, "{look}: {html}");
+        }
+        assert_eq!(
+            photo([("image", two), ("image", one)].into_iter()),
+            Some(one.into())
+        );
     }
 }

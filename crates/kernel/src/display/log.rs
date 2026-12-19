@@ -37,13 +37,18 @@ impl Log {
                 let locale = crate::i18n::current_language().unwrap_or_else(|| "en".to_string());
                 crate::theme::format_date_localized(&d, &locale)
             }),
-            place: text(fields, "field_place").or_else(|| category.map(str::to_string)),
+            place: place(fields).or_else(|| category.map(str::to_string)),
             conditions: text(fields, "field_conditions"),
             map_url: text(fields, "field_position")
                 .and_then(|p| Position::parse(&p))
                 .map(Position::map_url),
         }
     }
+}
+
+/// `field_place`, the place an item names itself; `None` when it names none.
+pub fn place(fields: &Value) -> Option<String> {
+    text(fields, "field_place")
 }
 
 /// A short text field's trimmed value, `None` when it is absent or blank.
@@ -83,19 +88,22 @@ impl Position {
     /// shape `field_position` holds; anything else is no position.
     fn parse(text: &str) -> Option<Self> {
         let (latitude, longitude) = text.split_once(',')?;
-        let degrees = |part: &str, limit: f64| {
+        let degrees = |part: &str, limit: u32| {
             let part = part.trim();
             let digits = part.strip_prefix('-').unwrap_or(part);
             let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
             let plain = [whole, fraction]
                 .iter()
                 .all(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
-            let value: f64 = part.parse().ok().filter(|_| plain)?;
-            (value.abs() <= limit).then_some(value)
+            // The range is judged on the digits: as a float, 90 and a hair
+            // past it are the same number.
+            let whole: u32 = whole.parse().ok().filter(|_| plain)?;
+            let inside = whole < limit || (whole == limit && fraction.bytes().all(|b| b == b'0'));
+            part.parse::<f64>().ok().filter(|_| inside)
         };
         Some(Self {
-            latitude: degrees(latitude, 90.0)?,
-            longitude: degrees(longitude, 180.0)?,
+            latitude: degrees(latitude, 90)?,
+            longitude: degrees(longitude, 180)?,
         })
     }
 
@@ -168,6 +176,8 @@ mod tests {
             ("-33.9,18.42", "mlat=-33.9&mlon=18.42"),
             ("90, -180", "mlat=90&mlon=-180"),
             ("0.000001, 0", "mlat=0.000001&mlon=0"),
+            ("-90.000, 180.0", "mlat=-90&mlon=180"),
+            ("89.999999999999999, 0", "mlat=90&mlon=0"),
         ] {
             assert_eq!(
                 link(position).as_deref(),
@@ -181,6 +191,11 @@ mod tests {
             "43.6741, 10.2733, 5",
             "91, 10",
             "43, 180.5",
+            "90.000000000000001, 0",
+            "-90.000000000000001, 0",
+            "0, 180.000000000000001",
+            "0, -180.000000000000001",
+            "99999999999999999999, 0",
             "NaN, 1",
             "inf, 0",
             "1e1, 2",

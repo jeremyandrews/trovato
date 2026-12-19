@@ -228,7 +228,7 @@ pub struct Drawn {
     /// The row through its lens template; empty when templates were not
     /// asked for or none resolved.
     pub html: String,
-    /// Its log cells.
+    /// Its log cells; empty when no templates were asked for.
     pub log: super::log::Log,
 }
 
@@ -491,11 +491,17 @@ pub async fn render(
         };
         let mut tree = plan::plan_display(&input);
         draw::draw(&mut tree, theme);
-        let category = item
-            .id
-            .and_then(|id| options.categories?.get(&id))
-            .map(String::as_str);
-        let log = super::log::Log::of(&item.fields, item.meta.created, category);
+        // Only a row template reads the log; a caller drawing none (a feed)
+        // skips its formatting.
+        let log = if options.templates {
+            let category = item
+                .id
+                .and_then(|id| options.categories?.get(&id))
+                .map(String::as_str);
+            super::log::Log::of(&item.fields, item.meta.created, category)
+        } else {
+            super::log::Log::default()
+        };
         for tag in &tree.cache_tags {
             crate::edge_cache::tags::record_tag(tag);
         }

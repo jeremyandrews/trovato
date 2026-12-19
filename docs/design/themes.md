@@ -3742,11 +3742,17 @@ token options only, so it now sweeps every other structural value too.
   (`field_conditions`) and a map link. Every list row's template
   (`listing::render_row`) and the post page get it as `log`; a theme that
   does not read it draws exactly what it drew. The category is read only
-  for a `log` list with a post that has no place, in the batched load
-  `sections` already makes (`post_list::shape_groups`), so the sailing
-  front page, and every page `performance_test` counts, runs no new
-  statement; a Bolina `log` list holding a post with no place runs that
-  one batched statement. The post page reads `field_place` only, with no
+  for a `log` list with a post that has no place, through the loader
+  `sections` already uses (`post_list::shape_groups`): every uuid such a
+  post's fields hold is a candidate (a category reference, but also a file
+  or a referenced item, since the list has no field definitions to tell
+  them apart), and when there is any, one batched `category_tag` read
+  loads them, its vocabularies' access decided from the category cache.
+  A placeless post holding no uuid costs nothing. So the sailing front
+  page, and every page `performance_test` counts, runs no new statement,
+  and a Bolina `log` list holding a placeless post with any uuid runs that
+  one statement per list. A list that draws no row templates (a feed)
+  formats no log. The post page reads `field_place` only, with no
   category fallback, since it makes no term load of its own.
 - **The map link** is built by `log::Position`, a private type: `parse`
   takes `field_position` only as two plain decimals (`-?digits[.digits]`)
@@ -3757,8 +3763,10 @@ token options only, so it now sweeps every other structural value too.
   It is a plain link: the page asks nothing of another host and the CSP is
   unchanged.
 - **The newest post, for a signature.** `post_list::render` returns
-  `latest` (the newest row's title, address, log and the first image its
-  row drew, none when `featured_images` is `off`), and the front page puts
+  `latest`: the most recently written row (a list puts sticky posts first,
+  whatever their age), with its title, address, log and the first `image`
+  look its row drew that holds exactly one image (an image URL, a gallery
+  or a carousel is none), and no image when `featured_images` is `off`, and the front page puts
   it in the context. The kernel's `page--front.html` and the `full` lens
   templates include `elements/latest-entry.html` and `elements/item-log.html`
   with `ignore missing`: the kernel ships neither, so stock and every other
@@ -3769,12 +3777,16 @@ token options only, so it now sweeps every other structural value too.
   the kernel draws them, then a line of its log cells, each left out when
   the entry has none (and the line when it has none), with a visually
   hidden "; " between cells so a screen reader pauses where the visible
-  "·" or the column stands. Being the theme's `summary` template, it draws
-  every summary lens listing on a Bolina site as log rows. On desktop the date
+  "·" or the column stands. Being the theme's `summary` template, every
+  summary on a Bolina site carries the log line, but only a `log` list
+  lays it out as a row: a summary in any other listing keeps every field
+  its lens draws, with the line under them, and a log row keeps its title
+  whether its lens draws it as the title or as linked text. On desktop the date
   is a column of its own (weekday over date, tabular figures), the title
   above the place and conditions, the 4.5rem square thumbnail at the row's
   end, one rule between rows; on phones the three cells are one line, then
-  the thumbnail, then the title. The row's own date, author, teaser text and
+  the thumbnail, then the title. A row with no photograph has no
+  thumbnail track, so its title takes the width. The row's own date, author, teaser text and
   "Read more" give way to the cells. `elements/latest-entry.html` is the
   latest position strip: a band on `--surface` above the log, whichever
   list style is chosen, with the newest entry's photo at the inline start
@@ -3832,9 +3844,20 @@ token options only, so it now sweeps every other structural value too.
   shard sweeps its `full` list too.
 - **Tests.** `display/log.rs` (each cell read and a missing one left out,
   the place falling back to the category; the map link from every valid
-  position and from no malformed one), `display/catalogue_tests.rs` (a row
+  position and from no malformed one, a hair past either limit included),
+  `display/post_list.rs` (the strip's post is the newest, not a sticky one
+  listed first; its photograph is one image drawn by the `image` look),
+  `display/catalogue_tests.rs` (a row
   template reads `log`), `theme/bolina_tests.rs` (Bolina loads with its
   options, palettes and font budget; its log row and strip draw their cells
-  and leave out what an entry lacks, the strip's photo first).
+  and leave out what an entry lacks, the strip's photo first), and the
+  job's `log-rows.spec.mjs`, in the `bolina` shard only (a row without a
+  photograph has no thumbnail track at 390 and 1440; a linked text title
+  stays the row's link; a summary outside the log keeps its fields).
 - **Not built here:** the header image (part (j)); Bolina's styling of the
-  six standard menus, which BG100 adds to every theme when it lands.
+  six standard menus, which BG100 adds to every theme when it lands; the
+  first body image as a teaser's or the strip's photograph when a post has
+  no `field_image` (above, "Content fields themes read"). The kernel's list
+  image rule takes a File field only, for every theme, so that fallback
+  changes Foglio's and stock's cards as well and belongs to the change
+  that builds it for all of them.
