@@ -3569,7 +3569,6 @@ controls to the saved values.
   axe, reflow, focus, forced colours and text spacing on both screens in both
   modes at 390 and 1440, then a keyboard run.
 
-<<<<<<< HEAD
 ## Owner palettes, part two: what this run built
 
 **Facts rechecked on `origin/main` at `dbbc0b75` (2026-12-18).** As the
@@ -3622,8 +3621,8 @@ after the pairs.
   tiles inside them take the owner's surfaces). `harbour` links stock's
   sheet and so keeps stock's dark footer gradient. Neither is a palette
   colour.
-=======
-### Stock palette aware: what this run built
+
+## Stock palette aware: what this run built
 
 Stock offers one palette, `stock`. The kernel derives it once from the
 original slate page, dark heading ink and indigo link colour. It checks
@@ -3635,4 +3634,3 @@ surface with transparency.
 A theme based directly on stock supplies its own palette list because
 it replaces the stock stylesheet. Its children still inherit that list.
 Compiler revision 5 refreshes cached site sheets.
->>>>>>> 7a70fc6a (Document stock palette defaults and inheritance)
