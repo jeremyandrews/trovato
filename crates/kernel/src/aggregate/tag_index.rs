@@ -18,7 +18,7 @@
 //! cascades are the fallback, which `trovato aggregates rebuild` repairs.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -45,6 +45,19 @@ pub const KEYSET_BEFORE_SQL: &str = "SELECT created, item_id FROM item_tag_index
 /// The cursor before every entry: a first page reads from here.
 pub const FIRST_CURSOR: (i64, Uuid) = (i64::MAX, Uuid::max());
 
+/// The tag page's whole statement: `keyset` ([`KEYSET_SQL`] or
+/// [`KEYSET_BEFORE_SQL`], read in `order`, `DESC` or `ASC` to match) with
+/// each entry's item read by `row_sql`, the gather's own query for one item,
+/// which names the entry's id as `k.item_id`. Each entry gives one row, its
+/// item's or none.
+pub fn page_sql(keyset: &str, row_sql: &str, order: &str) -> String {
+    format!(
+        "SELECT k.created, k.item_id, row_to_json(t) FROM ({keyset}) k \
+         LEFT JOIN LATERAL ({row_sql}) t ON true \
+         ORDER BY k.created {order}, k.item_id {order}"
+    )
+}
+
 /// Whether `definitions` have a field that holds tags.
 pub(crate) fn has_tag_fields(definitions: &[FieldDefinition]) -> bool {
     definitions.iter().any(holds_tags)
@@ -53,7 +66,7 @@ pub(crate) fn has_tag_fields(definitions: &[FieldDefinition]) -> bool {
 /// Whether the field `definition` holds tags: a `CategoryReference`, or a
 /// `RecordReference` to the `category_term` record type (the `blog` type's
 /// `field_tags`), both stored as a list of tag ids.
-fn holds_tags(definition: &FieldDefinition) -> bool {
+pub(crate) fn holds_tags(definition: &FieldDefinition) -> bool {
     match &definition.field_type {
         FieldType::CategoryReference(_) => true,
         FieldType::RecordReference(target) => target == crate::content::CATEGORY_TERM_RECORD_TYPE,
@@ -109,8 +122,10 @@ pub(crate) async fn sync(conn: &mut PgConnection, items: &[(Uuid, BTreeSet<Uuid>
                                WHERE w.item_id = x.item_id AND w.tag_id = x.tag_id) \
              RETURNING x.tag_id), \
          redated AS ( \
-             UPDATE item_tag_index x SET created = w.created FROM wanted w \
-             WHERE x.item_id = w.item_id AND x.tag_id = w.tag_id AND x.created <> w.created \
+             UPDATE item_tag_index x SET created = w.created, tenant_id = w.tenant_id \
+             FROM wanted w \
+             WHERE x.item_id = w.item_id AND x.tag_id = w.tag_id \
+               AND (x.created <> w.created OR x.tenant_id <> w.tenant_id) \
              RETURNING x.tag_id), \
          added AS ( \
              INSERT INTO item_tag_index (tag_id, item_id, created, tenant_id) \
@@ -143,24 +158,50 @@ async fn apply_moves(conn: &mut PgConnection, moved: &[(Uuid, i64)]) -> Result<(
     super::apply(conn, &deltas).await
 }
 
-/// Remove the rows of items `ids`, which the caller's transaction is about
-/// to delete, and their counts: one statement, and one more when they held
-/// rows.
+/// Remove the rows of items `ids` on the request's site, which the caller's
+/// transaction is about to delete with the same site filter, and their counts.
+///
+/// The items' rows are locked first, so a write to one of them that is still
+/// open (a tagging whose index row is not committed yet) finishes before its
+/// rows are read here: its row then goes with the item and its count with it,
+/// rather than by the foreign key's cascade with no count moved.
 ///
 /// # Errors
 ///
 /// A statement's failure.
 pub(crate) async fn release(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
+    release_where(conn, ids, &crate::tenant_scope::sql_filter("tenant_id")).await
+}
+
+/// [`release`] for a delete that takes items `ids` on whichever site they
+/// are, such as an account's erasure, which removes its items on every site.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn release_everywhere(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
+    release_where(conn, ids, "").await
+}
+
+/// [`release`] with `filter` (a site filter's SQL, or nothing) on the lock.
+async fn release_where(conn: &mut PgConnection, ids: &[Uuid], filter: &str) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
-    // The request's site only: the delete that follows is filtered the same
-    // way, so another site's item keeps its rows.
-    let gone: Vec<(Uuid, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "DELETE FROM item_tag_index WHERE item_id = ANY($1){} RETURNING tag_id, -1::bigint",
-        crate::tenant_scope::sql_filter("tenant_id")
+    let locked: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM item WHERE id = ANY($1){filter} ORDER BY id FOR UPDATE"
     )))
     .bind(ids)
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to lock the items to release")?;
+    if locked.is_empty() {
+        return Ok(());
+    }
+    let gone: Vec<(Uuid, i64)> = sqlx::query_as(
+        "DELETE FROM item_tag_index WHERE item_id = ANY($1) RETURNING tag_id, -1::bigint",
+    )
+    .bind(&locked)
     .fetch_all(&mut *conn)
     .await
     .context("failed to release the items' tag index rows")?;
@@ -203,8 +244,9 @@ pub(crate) async fn refresh(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()>
         wanted.push((*id, tags_in(fields, defs)));
     }
     // An id no longer stored holds nothing.
+    let stored: HashSet<Uuid> = items.iter().map(|(id, ..)| *id).collect();
     for id in ids {
-        if !items.iter().any(|(stored, ..)| stored == id) {
+        if !stored.contains(id) {
             wanted.push((*id, BTreeSet::new()));
         }
     }

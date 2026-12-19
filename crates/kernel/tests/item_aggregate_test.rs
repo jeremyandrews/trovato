@@ -505,6 +505,145 @@ fn another_sites_tagging_never_moves_this_sites_count() {
     });
 }
 
+/// Wait until a statement is waiting on the backend `pid`'s locks, while
+/// `task` has not finished.
+async fn wait_on<T>(app: &TestApp, pid: i32, task: &tokio::task::JoinHandle<T>) {
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+             WHERE $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(pid)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        assert!(!task.is_finished(), "the task must wait for the lock");
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A delete that starts while a tagging of the same post is still open waits
+/// for it, and then takes the tagging's count with the post: no count is
+/// left for a row the foreign key's cascade removed.
+#[test]
+fn a_delete_during_an_open_tagging_takes_its_count() {
+    run_test(async {
+        let app = shared_app().await;
+        let category = vocabulary(app).await;
+        let types = post_type(app, &category).await;
+        let t = tag(app, &category, &format!("open-{}", suffix())).await;
+        let id = post(app, &types, &[]).await;
+
+        // A tagging as every item write makes one, left open: the item's row
+        // lock, then its index row and its count.
+        let mut open = app.db.begin().await.unwrap();
+        let writer: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *open)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
+            .bind(id)
+            .bind(tags_of(&[t]))
+            .execute(&mut *open)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO item_tag_index (tag_id, item_id, created, tenant_id) \
+             SELECT $1, id, created, tenant_id FROM item WHERE id = $2",
+        )
+        .bind(t)
+        .bind(id)
+        .execute(&mut *open)
+        .await
+        .unwrap();
+        trovato_kernel::aggregate::apply(
+            &mut open,
+            &[trovato_kernel::aggregate::Delta::new(
+                trovato_kernel::aggregate::TAGGED,
+                t.to_string(),
+                trovato_kernel::aggregate::PUBLISHED,
+                1,
+            )],
+        )
+        .await
+        .unwrap();
+
+        let state = app.state.clone();
+        let delete = tokio::spawn(async move { state.items().delete(id, &admin()).await });
+        wait_on(app, writer, &delete).await;
+        open.commit().await.unwrap();
+        assert!(delete.await.unwrap().expect("the delete"));
+        assert_eq!(
+            tagged(app, t).await,
+            0,
+            "the delete took the tagging's count with the post"
+        );
+        assert!(indexed(app, t).await.is_empty());
+    });
+}
+
+/// Erasing a site's account from the network's host takes its posts, which
+/// are on its own site, and their counts with them: the release covers the
+/// same posts the erasure deletes, whatever host asked for it.
+#[test]
+fn erasing_an_account_from_the_network_host_releases_its_counts() {
+    run_test(async {
+        let app = shared_app().await;
+        let (theirs, _) = site(app, "erase").await;
+        let category = on_site(theirs, vocabulary(app)).await;
+        let types = post_type(app, &category).await;
+        let t = on_site(theirs, tag(app, &category, "erased")).await;
+        let name = format!("bg11p7er{}", suffix());
+        app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
+            .await;
+        // An account of the site, as its own sign up makes one.
+        let (author, home): (Uuid, Uuid) = sqlx::query_as(
+            "UPDATE users SET tenant_id = $2 WHERE name = $1 RETURNING id, tenant_id",
+        )
+        .bind(&name)
+        .bind(theirs)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(author)
+                .execute(&pool)
+                .await;
+        });
+        assert_eq!(home, theirs, "an account of the site");
+        let mut input = new_post(&types, "bg11p7 erased", &[t]);
+        input.author_id = author;
+        on_site(theirs, trovato_kernel::models::Item::create(&app.db, input))
+            .await
+            .expect("the post");
+        assert_eq!(tagged(app, t).await, 1);
+
+        let network = Scope {
+            tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+            network_host: true,
+        };
+        assert!(
+            tenant_scope::scope(
+                network,
+                Box::pin(trovato_kernel::models::User::delete(&app.db, author))
+            )
+            .await
+            .expect("the erasure")
+        );
+        assert_eq!(
+            tagged(app, t).await,
+            0,
+            "the post went, and its count with it"
+        );
+        assert!(indexed(app, t).await.is_empty());
+    });
+}
+
 // =============================================================================
 // The rebuild
 // =============================================================================
@@ -537,8 +676,8 @@ async fn rebuild_site(machine: &str) -> String {
     stdout
 }
 
-/// `trovato aggregates rebuild` restores a hand corrupted count and a lost
-/// index row, and a second run changes nothing.
+/// `trovato aggregates rebuild` restores a hand corrupted count, a lost index
+/// row and a row moved to another site, and a second run changes nothing.
 #[test]
 fn the_rebuild_restores_a_hand_corrupted_row() {
     run_test(async {
@@ -564,6 +703,12 @@ fn the_rebuild_restores_a_hand_corrupted_row() {
             .execute(&app.db)
             .await
             .unwrap();
+        sqlx::query("UPDATE item_tag_index SET tenant_id = $2 WHERE item_id = $1")
+            .bind(b)
+            .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+            .execute(&app.db)
+            .await
+            .unwrap();
         assert_eq!(tagged(app, t).await, 999);
 
         rebuild_site(&machine).await;
@@ -573,6 +718,13 @@ fn the_rebuild_restores_a_hand_corrupted_row() {
         let mut expected = vec![a, b];
         expected.sort();
         assert_eq!(listed, expected, "the index row is restored");
+        let row_site: Uuid =
+            sqlx::query_scalar("SELECT tenant_id FROM item_tag_index WHERE item_id = $1")
+                .bind(b)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(row_site, tenant, "the row is its item's site's again");
 
         rebuild_site(&machine).await;
         assert_eq!(tagged(app, t).await, 2, "a second run changes nothing");
@@ -880,15 +1032,242 @@ fn the_tag_page_pages_by_cursor_with_no_total() {
             again.contains(&titles[4]) && again.contains(&titles[3]) && !again.contains(&titles[2]),
             "previous returns to the first page: {again}"
         );
+
+        // The route's JSON pages the same way: no total it could not count,
+        // and the `page_at` of the next page.
+        let (status, json_first, _) =
+            get_route(app, &query, &format!("{base}/tag/{slug}?format=json")).await;
+        assert_eq!(status, StatusCode::OK, "{json_first}");
+        let body: Value = serde_json::from_str(&json_first).expect("JSON");
+        assert_eq!(body["pager"]["total_is_lower_bound"], json!(true), "{body}");
+        let token = body["pager"]["next_page_at"]
+            .as_str()
+            .expect("a next page_at");
+        let (status, json_second, _) = get_route(
+            app,
+            &query,
+            &format!(
+                "{base}/tag/{slug}?format=json&page_at={}",
+                urlencoding::encode(token)
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json_second}");
+        assert!(
+            json_second.contains(&titles[2]) && json_second.contains(&titles[1]),
+            "{json_second}"
+        );
+        assert!(!json_second.contains(&titles[4]), "{json_second}");
     });
 }
 
-/// The tag index's keyset read visits at most one page of entries for a tag
-/// on 100,000 posts at a deep cursor, at production statistics: the rows and
-/// pages of a far larger table written into `pg_class` after the last
+/// `n` published posts of `item_type` holding `t`, written directly with
+/// their index rows, dated 1 to `n`; removed with the type's items.
+async fn seed_tagged(app: &TestApp, item_type: &str, t: Uuid, n: i32) {
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, language) \
+         SELECT gen_random_uuid(), $1, 'bg11p7 seeded ' || n, $2, 1, n, n, $3, 'en' \
+         FROM generate_series(1, $4) n",
+    )
+    .bind(item_type)
+    .bind(Uuid::nil())
+    .bind(tags_of(&[t]))
+    .bind(n)
+    .execute(&app.db)
+    .await
+    .expect("seed the posts");
+    sqlx::query(
+        "INSERT INTO item_tag_index (tag_id, item_id, created, tenant_id) \
+         SELECT $1, id, created, tenant_id FROM item WHERE type = $2",
+    )
+    .bind(t)
+    .bind(item_type)
+    .execute(&app.db)
+    .await
+    .expect("seed the index");
+}
+
+/// The tag gather over `item_type`'s `field_tags`, newest first.
+fn tag_definition(item_type: &str, t: Uuid) -> trovato_kernel::gather::QueryDefinition {
+    serde_json::from_value(json!({
+        "base_table": "item",
+        "item_type": item_type,
+        "filters": [
+            { "field": "status", "operator": "equals", "value": 1 },
+            { "field": "fields.field_tags", "operator": "has_tag", "value": t.to_string() }
+        ],
+        "sorts": [{ "field": "created", "direction": "desc", "nulls": null }]
+    }))
+    .expect("the definition")
+}
+
+fn per_page(n: u32) -> trovato_kernel::gather::QueryDisplay {
+    trovato_kernel::gather::QueryDisplay {
+        items_per_page: Some(n),
+        ..Default::default()
+    }
+}
+
+fn as_viewer(viewer: UserContext) -> trovato_kernel::gather::QueryContext {
+    trovato_kernel::gather::QueryContext {
+        current_user_id: viewer.authenticated.then_some(viewer.id),
+        viewer: Some(viewer),
+        ..Default::default()
+    }
+}
+
+/// A tag page whose posts the viewer may not see stops at the access scan
+/// cap in a handful of statements, and its links never name a post it
+/// refused: with no row shown it links nowhere, and a page that shows rows
+/// links on from the last of them.
+#[test]
+fn a_tag_page_past_the_scan_cap_names_no_hidden_post() {
+    listen_to_statements();
+    run_test(async {
+        use trovato_kernel::telemetry::{RequestProfile, profile};
+        let app = shared_app().await;
+        let category = vocabulary(app).await;
+        let types = post_type(app, &category).await;
+        let t = tag(app, &category, &format!("cap-{}", suffix())).await;
+        // More than one page's scan reads (the access pass's `max_scan`, 1000).
+        seed_tagged(app, &types, t, 1010).await;
+        let definition = tag_definition(&types, t);
+        let live = trovato_kernel::models::stage::LIVE_STAGE_ID;
+
+        // Signed in without `access content`: every post is refused.
+        let refused = as_viewer(UserContext::authenticated(Uuid::now_v7(), vec![]));
+        let request = Arc::new(RequestProfile::new(None, true));
+        let result = profile::scope(
+            request.clone(),
+            app.state.gather().execute_definition(
+                &definition,
+                &per_page(10),
+                1,
+                Default::default(),
+                live,
+                &refused,
+            ),
+        )
+        .await
+        .expect("the page");
+        assert!(result.items.is_empty(), "every post is refused");
+        assert!(result.access_capped, "the scan stopped at its cap");
+        let links = result.cursor.expect("read by cursor");
+        assert!(
+            links.next.is_none() && links.prev.is_none(),
+            "no link names a refused post: {links:?}"
+        );
+        let reads = request
+            .snapshot()
+            .statements
+            .iter()
+            .filter(|s| s.contains("item_tag_index"))
+            .count();
+        assert!(
+            reads <= 8,
+            "the scan reads in growing batches, {reads} statements"
+        );
+
+        // Someone who sees them: ten newest, and "next" names the tenth.
+        let result = app
+            .state
+            .gather()
+            .execute_definition(
+                &definition,
+                &per_page(10),
+                1,
+                Default::default(),
+                live,
+                &as_viewer(admin()),
+            )
+            .await
+            .expect("the page");
+        assert_eq!(result.items.len(), 10);
+        let last = result.items[9]["id"]
+            .as_str()
+            .expect("an id")
+            .replace('-', "");
+        let next = result.cursor.and_then(|c| c.next).expect("a next link");
+        assert!(next.ends_with(&last), "{next} names the last row shown");
+    });
+}
+
+/// A plugin's query pages by number and a gather offset past another
+/// spread's rows reads the counted way: neither gets a cursor read, which
+/// would ignore its page and its offset.
+#[test]
+fn numbered_and_offset_tag_reads_keep_the_counted_path() {
+    run_test(async {
+        let app = shared_app().await;
+        let category = vocabulary(app).await;
+        let types = post_type(app, &category).await;
+        let t = tag(app, &category, &format!("numbered-{}", suffix())).await;
+        seed_tagged(app, &types, t, 5).await;
+        let definition = tag_definition(&types, t);
+        let live = trovato_kernel::models::stage::LIVE_STAGE_ID;
+        let ids = |result: &trovato_kernel::gather::GatherResult| -> Vec<String> {
+            result
+                .items
+                .iter()
+                .map(|row| row["id"].as_str().unwrap_or_default().to_string())
+                .collect()
+        };
+
+        let plugin = |page| {
+            let definition = definition.clone();
+            async move {
+                app.state
+                    .gather()
+                    .execute_for_plugin(
+                        &definition,
+                        page,
+                        2,
+                        &[live],
+                        &as_viewer(admin()),
+                        &trovato_kernel::gather::PluginScope::default(),
+                    )
+                    .await
+                    .expect("the plugin's page")
+            }
+        };
+        let first = plugin(1).await;
+        let second = plugin(2).await;
+        assert!(first.cursor.is_none() && second.cursor.is_none());
+        assert_eq!(first.items.len(), 2);
+        assert_eq!(second.items.len(), 2);
+        assert!(
+            ids(&first).iter().all(|id| !ids(&second).contains(id)),
+            "page 2 is the next two posts"
+        );
+
+        let mut offset = per_page(2);
+        offset.layout.offset = 4;
+        let result = app
+            .state
+            .gather()
+            .execute_definition(
+                &definition,
+                &offset,
+                1,
+                Default::default(),
+                live,
+                &as_viewer(admin()),
+            )
+            .await
+            .expect("the page");
+        assert!(result.cursor.is_none(), "an offset gather is counted");
+    });
+}
+
+/// The tag page's whole statement, the keyset read with each entry's post read
+/// by its id, visits at most one page of index entries and one post per entry
+/// for a tag on 100,000 posts at a deep cursor, at production statistics: the
+/// rows and pages of far larger tables written into `pg_class` after the last
 /// `ANALYZE`, with autovacuum off so nothing writes them back. The seed skips
-/// the item table's own triggers (search text, field copies), which this read
-/// never touches, to fit the time budget.
+/// the item table's own triggers (search text, field copies) to fit the time
+/// budget, so the post's query tests the tag in `fields`, where the gather
+/// tests it in the copy those triggers keep: the same row, read the same way,
+/// by its id.
 #[test]
 fn the_keyset_read_visits_one_page_at_a_deep_cursor() {
     run_test(async {
@@ -932,12 +1311,13 @@ fn the_keyset_read_visits_one_page_at_a_deep_cursor() {
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
                                sticky, fields, language, item_group_id, tenant_id) \
-             SELECT md5('bg11p7:' || n)::uuid, 'page', 'seed ' || n, $1, 1, n, n, 0, 0, '{}', \
+             SELECT md5('bg11p7:' || n)::uuid, 'page', 'seed ' || n, $1, 1, n, n, 0, 0, $3, \
                     'en', md5('bg11p7:' || n)::uuid, $2 \
              FROM generate_series(1, 100000) n",
         )
         .bind(Uuid::nil())
         .bind(tenant)
+        .bind(tags_of(&[t]))
         .execute(pool)
         .await
         .expect("seed the items");
@@ -955,22 +1335,37 @@ fn the_keyset_read_visits_one_page_at_a_deep_cursor() {
         .expect("seed the tag index");
         for sql in [
             "ALTER TABLE item_tag_index SET (autovacuum_enabled = false)",
+            "ALTER TABLE item SET (autovacuum_enabled = false)",
             "ANALYZE item_tag_index",
+            "ANALYZE item",
             // A hundred times the rows in a hundred times the pages: what a
             // site with ten million tagged posts reports.
             "UPDATE pg_class SET reltuples = reltuples * 100, relpages = relpages * 100 \
              WHERE oid IN (SELECT indexrelid FROM pg_index \
-                           WHERE indrelid = 'item_tag_index'::regclass \
-                           UNION SELECT 'item_tag_index'::regclass)",
+                           WHERE indrelid IN ('item_tag_index'::regclass, 'item'::regclass) \
+                           UNION SELECT 'item_tag_index'::regclass \
+                           UNION SELECT 'item'::regclass)",
         ] {
             sqlx::query(sql).execute(pool).await.expect(sql);
         }
 
         // A deep cursor: past 90,000 of the tag's 100,000 entries.
         let page: i64 = 51;
+        // The gather's query for one post, as it reads a tag page's entry.
+        let row_sql = format!(
+            "SELECT \"item\".* FROM \"item\" WHERE \"item\".\"status\" = 1 \
+             AND \"item\".\"stage_id\" = '{live}' AND (item.kind = 0) \
+             AND \"item\".\"type\" = 'page' AND \"item\".\"tenant_id\" = '{tenant}' \
+             AND (item.fields->'field_tags') ? '{t}' AND (item.id = k.item_id)",
+            live = trovato_kernel::models::stage::LIVE_STAGE_ID,
+        );
+        let statement = trovato_kernel::aggregate::tag_index::page_sql(
+            trovato_kernel::aggregate::tag_index::KEYSET_SQL,
+            &row_sql,
+            "DESC",
+        );
         let plan: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
-            trovato_kernel::aggregate::tag_index::KEYSET_SQL
+            "EXPLAIN (ANALYZE, FORMAT JSON) {statement}"
         )))
         .bind(tenant)
         .bind(t)
@@ -990,9 +1385,26 @@ fn the_keyset_read_visits_one_page_at_a_deep_cursor() {
             i += 1;
         }
         assert!(
-            !all.iter()
-                .any(|n| n["Node Type"] == "Seq Scan" || n["Node Type"] == "Sort"),
-            "no sequential scan and no sort: {root:#}"
+            !all.iter().any(|n| n["Node Type"] == "Seq Scan"),
+            "no sequential scan: {root:#}"
+        );
+        assert!(
+            all.iter()
+                .filter(|n| n["Node Type"] == "Sort")
+                .all(|n| n["Actual Rows"].as_f64().unwrap_or(f64::MAX) <= page as f64),
+            "no sort of more than the page: {root:#}"
+        );
+        let post = all
+            .iter()
+            .find(|n| n["Relation Name"] == "item")
+            .unwrap_or_else(|| panic!("the statement reads item: {root:#}"));
+        assert_eq!(
+            post["Index Name"], "item_pkey",
+            "each post by its id: {root:#}"
+        );
+        assert!(
+            post["Actual Loops"].as_f64().unwrap_or(f64::MAX) <= page as f64,
+            "one post read per entry: {root:#}"
         );
         let scan = all
             .iter()
@@ -1029,8 +1441,8 @@ async fn get_as(app: &TestApp, path: &str, cookies: &str) -> (StatusCode, String
 }
 
 /// A holder of `administer categories` sees each tag's published items and
-/// may order the tags by them, most used first; a holder of a term
-/// permission alone sees no count.
+/// may order the tags by them, most used first, with the listing's own sort,
+/// which keeps a filter; a holder of a term permission alone sees no count.
 #[test]
 fn the_category_admin_shows_and_orders_by_use_to_administrators_only() {
     run_test(async {
@@ -1072,15 +1484,24 @@ fn the_category_admin_shows_and_orders_by_use_to_administrators_only() {
         assert_eq!(status, StatusCode::OK, "{html}");
         assert!(html.contains("Published items"), "{html}");
         assert!(place(&html, 1) < place(&html, 3), "weight order by default");
-        let (status, html) = get_as(app, &format!("{path}?order=uses"), &admin).await;
+        let (status, html) = get_as(app, &format!("{path}?sort=-uses"), &admin).await;
         assert_eq!(status, StatusCode::OK, "{html}");
         assert!(
             place(&html, 3) < place(&html, 2) && place(&html, 2) < place(&html, 1),
             "most used first: {html}"
         );
+        // The sort buttons submit the sort form, which carries the filter.
+        let (status, html) = get_as(app, &format!("{path}?q=Used3x{s}"), &admin).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let form = &html[html.find("id=\"list-sort\"").expect("the sort form")..];
+        let form = &form[..form.find("</form>").expect("the sort form ends")];
+        assert!(
+            form.contains(&format!("name=\"q\" value=\"Used3x{s}\"")),
+            "sorting keeps the filter: {form}"
+        );
 
         let (_, editor) = common::user_holding(app, "bg11p7ed", &["create category terms"]).await;
-        let (status, html) = get_as(app, &format!("{path}?order=uses"), &editor).await;
+        let (status, html) = get_as(app, &format!("{path}?sort=-uses"), &editor).await;
         assert_eq!(status, StatusCode::OK, "{html}");
         assert!(
             !html.contains("Published items"),

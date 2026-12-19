@@ -349,6 +349,10 @@ struct RunScope<'a> {
     timeout: &'static str,
     own_base: bool,
     own_tables: &'a [String],
+    /// Whether a tag page may be read by cursor: a site's gather, whose
+    /// pages link by cursor. A plugin's definition pages by number, which a
+    /// cursor read ignores, so it keeps the counted path.
+    by_cursor: bool,
 }
 
 impl RunScope<'static> {
@@ -358,6 +362,7 @@ impl RunScope<'static> {
         timeout: "10s",
         own_base: false,
         own_tables: &[],
+        by_cursor: true,
     };
 }
 
@@ -672,16 +677,33 @@ impl GatherService {
     /// How each field of `item_type` is read in SQL, by field name: empty
     /// when the type is unknown or the registry is not wired.
     pub fn field_kinds(&self, item_type: Option<&str>) -> HashMap<String, FieldKind> {
+        self.field_reading(item_type).0
+    }
+
+    /// [`Self::field_kinds`], with the names of the fields that hold tags
+    /// (the tag page planner's question), from one read of the registry.
+    fn field_reading(
+        &self,
+        item_type: Option<&str>,
+    ) -> (HashMap<String, FieldKind>, HashSet<String>) {
         let (Some(item_type), Some(types)) = (item_type, self.content_types.get()) else {
-            return HashMap::new();
+            return (HashMap::new(), HashSet::new());
         };
         types
             .get(item_type)
             .map(|def| {
-                def.fields
+                let kinds = def
+                    .fields
                     .iter()
                     .filter_map(|f| FieldKind::of(f).map(|k| (f.field_name.clone(), k)))
-                    .collect()
+                    .collect();
+                let tags = def
+                    .fields
+                    .iter()
+                    .filter(|f| crate::aggregate::tag_index::holds_tags(f))
+                    .map(|f| f.field_name.clone())
+                    .collect();
+                (kinds, tags)
             })
             .unwrap_or_default()
     }
@@ -1659,6 +1681,7 @@ impl GatherService {
             timeout: PLUGIN_STATEMENT_TIMEOUT,
             own_base: scope.own_base,
             own_tables: &scope.own_tables,
+            by_cursor: false,
         };
         self.run_definition(
             definition,
@@ -1897,12 +1920,13 @@ impl GatherService {
 
         // Each field read through its kind's reader, the expression its index
         // covers (B207). A record gather's fields are its own columns.
-        let field_kinds = if record_ctx.is_none() && builder_def.base_table == "item" {
+        let (field_kinds, tag_fields) = if record_ctx.is_none() && builder_def.base_table == "item"
+        {
             self.load_content_type(builder_def.item_type.as_deref())
                 .await;
-            self.field_kinds(builder_def.item_type.as_deref())
+            self.field_reading(builder_def.item_type.as_deref())
         } else {
-            HashMap::new()
+            (HashMap::new(), HashSet::new())
         };
         let (served, type_gin) = match (&record_ctx, builder_def.item_type.as_deref()) {
             (None, Some(t)) if builder_def.base_table == "item" => self.served(t),
@@ -1964,9 +1988,21 @@ impl GatherService {
         let join_filter = crate::tenant_scope::current()
             .filter(|scope| !(builder_def.network_wide && scope.network_host));
         // A tag page reads `item_tag_index` by cursor (BG11 part 7): no
-        // count, no page number.
-        let tag_page = if record_ctx.is_none() && !plain_rows {
-            super::tag_cursor::plan(&builder_def, stage_ids)
+        // count, no page number. Only from its first page or a cursor: a
+        // numbered page past the first (an old link), and a page offset past
+        // rows another spread shows, are read the counted way.
+        let from_cursor = page <= 1
+            || context
+                .page_at
+                .as_deref()
+                .is_some_and(|t| super::tag_cursor::Cursor::from_token(t).is_some());
+        let tag_page = if record_ctx.is_none()
+            && !plain_rows
+            && scope.by_cursor
+            && display.layout.offset == 0
+            && from_cursor
+        {
+            super::tag_cursor::plan(&builder_def, stage_ids, |name| tag_fields.contains(name))
         } else {
             None
         };
@@ -2697,16 +2733,19 @@ impl GatherService {
 
     /// A tag page by cursor (BG11 part 7, [`super::tag_cursor`]): the rows
     /// of the page the `page_at` cursor names (the first page without one),
-    /// read from `item_tag_index` in batches of the page and one more, each
+    /// read from `item_tag_index` in batches, the first of the page and one
+    /// more and each after it twice the one before (a page among many rows
+    /// the viewer cannot see runs a handful of statements, not hundreds), each
     /// entry joined to the gather's own query for its item and checked by
     /// `check_access`, until the page and one more visible row are found,
     /// the index ends, or the access pass's scan cap is reached. Returns the
     /// rows in display order (newest first), whether the scan cap stopped the
     /// page short, and the "previous" and "next" links. No total is counted.
     ///
-    /// A page the scan cap stopped short links "next" from the last entry it
-    /// read, which may be one the viewer cannot see: the link then names
-    /// that entry's date and id, never its content.
+    /// A link only ever names a row the page shows, or the position the page
+    /// was asked for, never one the viewer was refused: a page the scan cap
+    /// stopped short links on from its last row, and has no link on when it
+    /// shows none.
     #[allow(clippy::too_many_arguments)] // Threaded query state, as `fetch_access_filtered`'s.
     async fn fetch_tag_cursor(
         &self,
@@ -2736,11 +2775,7 @@ impl GatherService {
             Direction::Before => (KEYSET_BEFORE_SQL, "ASC"),
         };
         let row_sql = builder.build_for_keyed_item();
-        let sql = format!(
-            "SELECT k.created, k.item_id, row_to_json(t) FROM ({keyset}) k \
-             LEFT JOIN LATERAL ({row_sql}) t ON true \
-             ORDER BY k.created {order}, k.item_id {order}"
-        );
+        let sql = crate::aggregate::tag_index::page_sql(keyset, &row_sql, order);
         let items = self.item_access.get();
         let group_aware = match items {
             Some(items) => items.groups_may_apply(viewer).await,
@@ -2752,8 +2787,10 @@ impl GatherService {
         let mut boundary = (cursor.created, cursor.item);
         let mut scanned = 0usize;
         let mut ended = false;
+        let mut batch_size = want;
         'scan: loop {
-            let limit = want.min(max_scan - scanned);
+            let limit = batch_size.min(max_scan - scanned);
+            batch_size = batch_size.saturating_mul(2);
             let batch: Vec<(i64, Uuid, Option<serde_json::Value>)> =
                 sqlx::query_as(AssertSqlSafe(sql.clone()))
                     .bind(tenant)
@@ -2826,14 +2863,12 @@ impl GatherService {
         let position = |row: Option<&(i64, Uuid, serde_json::Value)>| {
             row.map_or((cursor.created, cursor.item), |(c, i, _)| (*c, *i))
         };
-        let further = |last: Option<&(i64, Uuid, serde_json::Value)>, direction| {
-            if more {
-                at(direction, position(last))
-            } else if capped {
-                at(direction, boundary)
-            } else {
-                None
-            }
+        // On past the page: from its last row, when more rows follow or the
+        // scan cap stopped it short. A capped page with no row has nowhere to
+        // link on from that the viewer may know.
+        let further = |last: Option<&(i64, Uuid, serde_json::Value)>, direction| match last {
+            Some(row) if more || capped => at(direction, position(Some(row))),
+            _ => None,
         };
         let links = match cursor.direction {
             Direction::After => super::types::CursorLinks {

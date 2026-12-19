@@ -127,15 +127,17 @@ from the chosen tag down and tests whether the field holds any tag it finds.
 ### Tag pages by cursor
 
 A tag page, a gather over `item` of content only, read on Live, newest first
-(`created` descending, then `id`), with exactly one `has_tag` filter and a
-`status` equals 1 filter at the top level, is read from `item_tag_index`
-instead (BG11 part 7). A gather without the status filter, which may list
+(`created` descending, then `id`), with no relationship joins, exactly one `has_tag` filter on a top level field
+that holds tags in the item type, and a `status` equals 1 filter at the top
+level, is read from `item_tag_index` instead (BG11 part 7), when it is a
+site's gather (a plugin's keeps its numbered pages), shows from the first row
+(no display offset) and is read on its first page or from a cursor. A gather without the status filter, which may list
 unpublished items to those who can see them, keeps the counted path.
 `item_tag_index` holds one row per published Live content item and tag it
 holds, with the item's `created`, and every item write keeps it in the write's own transaction. The
 page reads it by keyset, `(created, item_id) < ($c, $i)` in the order of the
 index `item_tag_index_listing (tag_id, created DESC, item_id DESC)`, a batch
-of the page and one more entry at a time; each entry is joined to the gather's
+of the page and one more entry at first, doubling with each further batch; each entry is joined to the gather's
 own query narrowed to that item, so every other filter and the projection
 apply, and each row is decided by `check_access`. It stops when the page and
 one more visible row are found, the index ends, or the scan cap is reached.
@@ -146,9 +148,11 @@ The page has "Previous" and "Next" links, each carrying a cursor in
 `page_at` (`a.<created>.<id>` reads on from an entry, `b.<created>.<id>` back
 from it), and no page numbers and no total: no `count(*)` runs, and the page
 never says that rows the viewer cannot see exist. A page the scan cap stopped
-short links "Next" from the last entry it read. The JSON API answers such a
-page with `next` and `previous`, each `{"page": 1, "page_at": ...}`, and a
-`total` that is only the rows shown, marked `total_is_lower_bound`.
+short links "Next" from the last row it shows, and shows no link when it
+shows no row, so a link never names a row the viewer may not see. The JSON API answers such a
+page with `next` and `previous`, each `{"page": 1, "page_at": ...}`, with
+`next_page_at` and `prev_page_at` in its pager, and a `total` that is only
+the rows shown, marked `total_is_lower_bound`.
 
 `has_tag_or_descendants` keeps the counted path: its tags are a subtree,
 which one index range does not hold. So does any other tag page shape (oldest

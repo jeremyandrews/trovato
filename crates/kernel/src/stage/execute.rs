@@ -760,7 +760,8 @@ async fn execute_batch(
             counts.items_published += ids.len() as i64;
         }
         PublishStep::DeleteItem { .. } => {
-            crate::aggregate::tag_index::release(tx, &ids).await?;
+            // The same items the delete takes, on whichever site.
+            crate::aggregate::tag_index::release_everywhere(tx, &ids).await?;
             let deleted = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
                 .bind(&ids)
                 .execute(&mut **tx)

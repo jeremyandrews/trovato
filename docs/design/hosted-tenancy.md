@@ -1763,7 +1763,7 @@ another site's, and rolls back and refuses with `item-access-denied` if one is
 
 **Refused shapes.** The rewriter fails closed: a shape it cannot scope is refused
 with `table-not-declared` and logged with the statement and the reason, never
-run unscoped. The guard rejects `TABLE x` first, with `ddl-rejected`. The rewriter refuses `ts_stat` (SQL text in a string), `item_search_vector` (reads items inside the database), `group_stats`, `group_membership_role` (no site column) and `audit_log` (the network only);
+run unscoped. The guard rejects `TABLE x` first, with `ddl-rejected`. The rewriter refuses `ts_stat` (SQL text in a string), `item_search_vector` (reads items inside the database), `group_stats`, `group_membership_role`, `item_aggregate` (no site column) and `audit_log` (the network only);
 a column alias list or an aliased join over a scoped table; a scoped
 table used as a function; a `FULL JOIN`, or an outer join with `USING` or
 `NATURAL`, over a scoped table; an `INSERT` with no column list, `DEFAULT

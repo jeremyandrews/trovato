@@ -4,7 +4,8 @@
 {#- A category's tags, in weight order. `list` is the filter and page
     (routes::admin_list). For a holder of `administer categories`
     (`show_uses`), each tag's published items (`uses`, the aggregate store's
-    `tagged` count) and the order by them (`by_uses`, `?order=uses`). -#}
+    `tagged` count), and the listing's sort by weight or by them
+    (`?sort=-uses`, most used first). -#}
 
 {% block page_title %}{{ t(s="{category} - Tags", category=category.label) }}{% endblock page_title %}
 {% block page_intro %}<p class="page-intro">{{ t(s="The tags in this category, which content can be classified with.") }}</p>{% endblock page_intro %}
@@ -19,6 +20,9 @@
     {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
 </div>
 {% endif %}
+{% if show_uses %}
+{{ sort_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
+{% endif %}
 {% if tags %}
 <div class="admin-card">
 {{ list::count(list=list) }}
@@ -28,9 +32,11 @@
         <thead>
             <tr>
                 <th scope="col">{{ t(s="Name") }}</th>
-                <th scope="col">{% if by_uses %}<a href="{{ urls.list }}">{{ t(s="Weight") }}</a>{% else %}{{ t(s="Weight") }}{% endif %}</th>
                 {% if show_uses %}
-                <th scope="col">{% if by_uses %}{{ t(s="Published items") }}{% else %}<a href="{{ urls.list }}?order=uses">{{ t(s="Published items") }}</a>{% endif %}</th>
+                {{ list::sort_th(label=t(s="Weight"), key="weight", list=list) }}
+                {{ list::sort_th(label=t(s="Published items"), key="uses", list=list) }}
+                {% else %}
+                <th scope="col">{{ t(s="Weight") }}</th>
                 {% endif %}
                 <th scope="col" class="operations">{{ t(s="Operations") }}</th>
             </tr>

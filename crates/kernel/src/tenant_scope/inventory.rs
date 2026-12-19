@@ -474,7 +474,11 @@ pub const TABLES: &[TableEntry] = &[
         kind: TableKind::Site,
         export: ExportKey::Rebuilt,
         violation: None,
-        lists: Lists::NONE,
+        lists: Lists {
+            site_tagged: true,
+            kernel_written: true,
+            ..Lists::NONE
+        },
     },
     TableEntry {
         name: "item_counter",

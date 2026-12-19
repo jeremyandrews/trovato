@@ -84,15 +84,24 @@ impl Cursor {
 }
 
 /// The tag a gather lists by cursor, when `definition` is a tag page read on
-/// `stage_ids`: a gather over `item`, of content only, on Live alone, newest
-/// first (`created` descending, and `id` descending after it if at all),
-/// with exactly one `has_tag` filter naming one tag, at the top level, a
+/// `stage_ids`: a gather over `item` of one type, joining nothing (a join
+/// could give an item more than one row, and a cursor names an item), of
+/// content only, on Live alone, newest first (`created` descending, and `id`
+/// descending after it if at all), with exactly one `has_tag` filter naming
+/// one tag, at the top level, on a top level field `is_tag_field` says the
+/// index holds (an item holding the tag in any other field would be lost), a
 /// top level `status` equals 1 filter (the index holds published items only,
 /// so a gather that may list unpublished ones to those who can see them keeps
 /// the counted path), and nothing that changes the rows' order or grouping
 /// (no aggregation, no relevance order, not network wide).
-pub(crate) fn plan(definition: &QueryDefinition, stage_ids: &[Uuid]) -> Option<Uuid> {
+pub(crate) fn plan(
+    definition: &QueryDefinition,
+    stage_ids: &[Uuid],
+    is_tag_field: impl Fn(&str) -> bool,
+) -> Option<Uuid> {
     if definition.base_table != "item"
+        || definition.item_type.is_none()
+        || !definition.relationships.is_empty()
         || stage_ids != [LIVE_STAGE_ID]
         || definition.aggregation.is_set()
         || definition.network_wide
@@ -139,8 +148,11 @@ pub(crate) fn plan(definition: &QueryDefinition, stage_ids: &[Uuid]) -> Option<U
         .iter()
         .filter(|f| f.operator == FilterOperator::HasTag);
     let filter = tags.next()?;
-    if tags.next().is_some() || filter.table_alias.is_some() || !filter.field.starts_with("fields.")
-    {
+    if tags.next().is_some() || filter.table_alias.is_some() {
+        return None;
+    }
+    let field = filter.field.strip_prefix("fields.")?;
+    if field.contains('.') || !is_tag_field(field) {
         return None;
     }
     if definition
@@ -175,32 +187,96 @@ mod tests {
     #[test]
     fn a_tag_page_on_live_is_read_by_cursor() {
         let tag = Uuid::now_v7();
-        assert_eq!(plan(&tag_page(tag), &[LIVE_STAGE_ID]), Some(tag));
+        assert_eq!(
+            plan(&tag_page(tag), &[LIVE_STAGE_ID], tags_field),
+            Some(tag)
+        );
     }
 
     #[test]
     fn anything_else_keeps_the_counted_path() {
         let tag = Uuid::now_v7();
-        assert_eq!(plan(&tag_page(tag), &[Uuid::now_v7()]), None, "a stage");
+        assert_eq!(
+            plan(&tag_page(tag), &[Uuid::now_v7()], tags_field),
+            None,
+            "a stage"
+        );
         let mut oldest = tag_page(tag);
         oldest.sorts[0].direction = SortDirection::Asc;
-        assert_eq!(plan(&oldest, &[LIVE_STAGE_ID]), None, "oldest first");
+        assert_eq!(
+            plan(&oldest, &[LIVE_STAGE_ID], tags_field),
+            None,
+            "oldest first"
+        );
         let mut subtree = tag_page(tag);
         subtree.filters[1].operator = FilterOperator::HasTagOrDescendants;
-        assert_eq!(plan(&subtree, &[LIVE_STAGE_ID]), None, "a subtree");
+        assert_eq!(
+            plan(&subtree, &[LIVE_STAGE_ID], tags_field),
+            None,
+            "a subtree"
+        );
         let mut wide = tag_page(tag);
         wide.network_wide = true;
-        assert_eq!(plan(&wide, &[LIVE_STAGE_ID]), None, "network wide");
+        assert_eq!(
+            plan(&wide, &[LIVE_STAGE_ID], tags_field),
+            None,
+            "network wide"
+        );
         let mut comments = tag_page(tag);
         comments.kinds = vec!["comment".to_string()];
-        assert_eq!(plan(&comments, &[LIVE_STAGE_ID]), None, "another kind");
+        assert_eq!(
+            plan(&comments, &[LIVE_STAGE_ID], tags_field),
+            None,
+            "another kind"
+        );
         let mut unpublished_too = tag_page(tag);
         unpublished_too.filters.remove(0);
         assert_eq!(
-            plan(&unpublished_too, &[LIVE_STAGE_ID]),
+            plan(&unpublished_too, &[LIVE_STAGE_ID], tags_field),
             None,
             "no status filter"
         );
+        let mut joined = tag_page(tag);
+        joined.relationships = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "translations",
+                "target_table": "item_translation",
+                "local_field": "id",
+                "foreign_field": "item_id"
+            }))
+            .expect("a relationship"),
+        ];
+        assert_eq!(
+            plan(&joined, &[LIVE_STAGE_ID], tags_field),
+            None,
+            "a join may give an item two rows"
+        );
+        let mut other_field = tag_page(tag);
+        other_field.filters[1].field = "fields.field_related".to_string();
+        assert_eq!(
+            plan(&other_field, &[LIVE_STAGE_ID], tags_field),
+            None,
+            "a field the index does not hold"
+        );
+        let mut nested = tag_page(tag);
+        nested.filters[1].field = "fields.field_tags.inner".to_string();
+        assert_eq!(
+            plan(&nested, &[LIVE_STAGE_ID], tags_field),
+            None,
+            "a path inside a field"
+        );
+        let mut untyped = tag_page(tag);
+        untyped.item_type = None;
+        assert_eq!(
+            plan(&untyped, &[LIVE_STAGE_ID], tags_field),
+            None,
+            "no type, so no field definitions"
+        );
+    }
+
+    /// The fields the index holds in these definitions.
+    fn tags_field(name: &str) -> bool {
+        name == "field_tags"
     }
 
     #[test]
