@@ -375,22 +375,14 @@ impl GroupService {
     }
 
     fn group_url(&self, group: &Item) -> String {
-        let base = self
-            .email
-            .get()
-            .map(|e| e.site_url().trim_end_matches('/').to_string())
-            .unwrap_or_default();
+        let base = self.email.get().map(|e| e.link_base()).unwrap_or_default();
         format!("{base}/group/{}", group.id)
     }
 
     /// Where a signed in user answers an invitation, whatever the group's
     /// visibility: the group page of a private group is hidden from them.
     fn my_groups_url(&self) -> String {
-        let base = self
-            .email
-            .get()
-            .map(|e| e.site_url().trim_end_matches('/').to_string())
-            .unwrap_or_default();
+        let base = self.email.get().map(|e| e.link_base()).unwrap_or_default();
         format!("{base}/my-groups")
     }
 
