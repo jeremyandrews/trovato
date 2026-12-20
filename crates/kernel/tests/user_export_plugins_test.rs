@@ -34,8 +34,16 @@ fn plugins() -> Vec<&'static str> {
 /// cleanups ran.
 static PLUGIN_STATE: common::SiteLock = common::SiteLock::new("plugin:test_user_export");
 
+/// `trovato_record_ref`'s status row is also switched on and off by the
+/// record targets (`admin_record_view_test`, `record_gather_projection_test`,
+/// `record_gather_fixture_test`) under this name, and CI's shard bundle runs
+/// targets side by side on one database: held from this test's install to its
+/// restore, so neither side changes the row under the other.
+static RECORD_REF_STATUS: common::SiteLock = common::SiteLock::new("plugin:trovato_record_ref");
+
 async fn app() -> TestApp {
     PLUGIN_STATE.hold().await;
+    RECORD_REF_STATUS.hold().await;
     trovato_test_utils::env::load_dotenv();
     common::ensure_database_migrated(&trovato_test_utils::env::database_url()).await;
     let pool = sqlx::PgPool::connect(&trovato_test_utils::env::database_url())
