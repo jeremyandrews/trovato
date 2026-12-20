@@ -1,0 +1,31 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{% if editing %}{{ t(s="Edit image style {name}", name=name) }}{% else %}{{ t(s="Add image style") }}{% endif %}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="The effects run in order on the original. Saving gives every image in this style a new address, so no browser or cache keeps showing the old version.") }}</p>{% endblock page_intro %}
+
+{% block content %}
+<div class="image-style-editor">
+<div class="admin-card">
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+<section class="admin-card image-style-preview" aria-labelledby="preview-heading" data-preview-base="{{ preview_base }}" data-error="{{ t(s="These effects cannot be previewed.") }}">
+    <h2 id="preview-heading">{{ t(s="Preview") }}</h2>
+    {% if has_sample %}
+    <figure class="image-style-preview__live">
+        <img id="image-style-live" src="" alt="{{ t(s="The newest image on the site, through the effects as the form holds them") }}" hidden>
+        <figcaption>{{ t(s="Live: the effects as the form holds them, not saved yet.") }} <span id="image-style-live-status" role="status"></span></figcaption>
+    </figure>
+    {% if saved_url %}
+    <figure class="image-style-preview__saved">
+        <img src="{{ saved_url }}" alt="{{ t(s="The newest image on the site, through the saved style") }}" loading="lazy">
+        <figcaption>{{ t(s="Saved: the style as it is stored.") }} <a href="{{ original_url }}">{{ t(s="The original") }}</a></figcaption>
+    </figure>
+    {% endif %}
+    {% else %}
+    <p>{{ t(s="Upload an image to the site to preview styles on it.") }}</p>
+    {% endif %}
+</section>
+</div>
+{% endblock content %}
+
+{% block scripts %}<script src="/static/js/image-style-preview.js?v={{ asset_version() }}" defer></script>{% endblock scripts %}

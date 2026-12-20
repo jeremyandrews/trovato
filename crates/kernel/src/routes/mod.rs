@@ -21,6 +21,7 @@ pub mod admin_dashboard;
 #[cfg(test)]
 mod admin_design_tests;
 pub mod admin_form;
+pub mod admin_image_style;
 pub mod admin_language;
 pub mod admin_list;
 pub mod admin_mail;
@@ -246,10 +247,12 @@ pub fn gated_plugin_routes(state: &AppState) -> Router<AppState> {
             )),
         )
         .merge(
-            image_style::router().route_layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                gate_image_styles,
-            )),
+            image_style::router()
+                .merge(admin_image_style::router())
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    gate_image_styles,
+                )),
         )
         .merge(
             external_login::router().route_layer(axum::middleware::from_fn_with_state(

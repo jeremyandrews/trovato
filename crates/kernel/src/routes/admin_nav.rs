@@ -454,6 +454,8 @@ const REDIRECTS: &str = "trovato_redirects";
 const WEBHOOKS: &str = "trovato_webhooks";
 /// The audit log plugin, as [`COMMENTS`].
 const AUDIT_LOG: &str = "trovato_audit_log";
+/// The image styles plugin, as [`COMMENTS`].
+const IMAGE_STYLES: &str = "trovato_image_styles";
 
 /// The address of the Dashboard.
 pub const DASHBOARD: &str = "/admin";
@@ -978,6 +980,25 @@ pub const LINKS: &[Link] = &[
             "/admin/structure/stages",
             Permission("administer site"),
             "The editorial stages content moves through before it is live.",
+        )
+    },
+    Link {
+        plugin: Some(IMAGE_STYLES),
+        also: &["/admin/config/image-styles/sets"],
+        synonyms: &[
+            "image sets",
+            "srcset",
+            "responsive images",
+            "thumbnails",
+            "derivatives",
+            "avif",
+        ],
+        ..page(
+            Configuration,
+            "Image styles",
+            "/admin/config/image-styles",
+            Permission("administer image styles"),
+            "Sizes, crops and formats of images, and the sets of widths pages offer browsers.",
         )
     },
     Link {

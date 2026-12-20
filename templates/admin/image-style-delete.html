@@ -1,0 +1,14 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{% if kind == "set" %}{{ t(s="Delete the image set {label}", label=label) }}{% else %}{{ t(s="Delete the image style {label}", label=label) }}{% endif %}{% endblock page_title %}
+
+{% block content %}
+<div class="admin-card">
+    {% if kind == "set" %}
+    <p>{{ t(s="Delete the image set {label}? A lens or look that names it draws the content set instead.", label=label) }}</p>
+    {% else %}
+    <p>{{ t(s="Delete the image style {label}? Its images stop being served, and their files are removed by the next cron run.", label=label) }}</p>
+    {% endif %}
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% endblock content %}
