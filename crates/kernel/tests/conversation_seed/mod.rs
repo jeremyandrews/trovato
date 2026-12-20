@@ -72,17 +72,6 @@ async fn run(pool: &PgPool, label: &str, sql: String) {
     run_on(&mut conn, label, sql).await;
 }
 
-/// `ANALYZE` a table the seed has just written, so the statements after it
-/// plan on statistics that include the new rows.
-async fn analyze(pool: &PgPool, table: &str) {
-    run(
-        pool,
-        &format!("ANALYZE {table}"),
-        format!("ANALYZE {table}"),
-    )
-    .await;
-}
-
 /// Run one seed statement on `conn`, so session state (the random seed) holds.
 async fn run_on(conn: &mut sqlx::PgConnection, label: &str, sql: String) {
     let started = std::time::Instant::now();
@@ -242,9 +231,9 @@ impl Seed {
         // yet, so that plan came from the last ANALYZE before the seed, which
         // saw a handful of items from earlier tests; on it the lookup could
         // read every item of the site through idx_item_tenant_id for each
-        // row, 25 minutes in all (B575af,
+        // row, 25 to 30 minutes in all (B575af,
         // docs/design/ci-flakes-2026-12/b575af-cause.md).
-        analyze(pool, "item").await;
+        run(pool, "ANALYZE item", "ANALYZE item".to_owned()).await;
 
         // Memberships, grouped content and the counts.
         run(
