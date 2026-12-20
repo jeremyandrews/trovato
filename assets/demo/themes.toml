@@ -1133,7 +1133,8 @@ date = "2025-11-24 10:00"
 image = "photo-24.jpg"
 body = "<p>The oldest tree in the park, from twenty centimetres away.</p>"
 
-# A magazine: three authors, four categories and one sticky lead.
+# A magazine: three authors, four categories and one sticky lead; City
+# has three stories after the lead three, so a section fills a row.
 [[site]]
 machine_name = "magazine"
 name = "The Quarter"
@@ -1171,6 +1172,25 @@ image = "magazine-03.jpg"
 category = "Books"
 body = '''
 <p>December is for books you can finish in a week of evenings. Our six this year include a novel set entirely on a night train, a history of the lighthouse keepers of the northern coast, and a slim book of recipes from a monastery kitchen.</p>
+'''
+
+[[site.post]]
+title = "The tram depot opens its doors for one weekend"
+author = "hanna"
+date = "2025-11-30 11:00"
+category = "City"
+body = '''
+<p>Once a year the depot behind the north station lets the public in. Children drive a tram twenty metres along the yard, and the oldest car in the fleet, built in 1928, still rings its bell.</p>
+'''
+
+[[site.post]]
+title = "Where the city parks its bicycles"
+author = "amara"
+date = "2025-11-26 08:30"
+image = "magazine-04.jpg"
+category = "City"
+body = '''
+<p>Twelve new covered shelters went up this autumn, and by the second week every one was full by nine. We counted the bicycles, and asked the people locking them up what the city should build next.</p>
 '''
 
 [[site.post]]

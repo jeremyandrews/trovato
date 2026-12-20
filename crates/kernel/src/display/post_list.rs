@@ -200,11 +200,18 @@ pub struct Drawn {
     pub files: HashMap<Uuid, serde_json::Value>,
 }
 
-/// Draw `rows` (newest first, each already cut by its field access filter)
-/// as the active theme's `post_list` asks: through its lens, with or
-/// without the list image, grouped. One more query, for the category
-/// labels, only for `sections`. `also_files` are resolved in the rows'
-/// file lookup and returned in [`Drawn::files`].
+/// How many stories a front page with the `lead` signature draws above its
+/// list: the lead and the two after it.
+pub const LEAD_STORIES: usize = 3;
+
+/// Draw `rows` (in the list's order, each already cut by its field access
+/// filter) as the active theme's `post_list` asks: through its lens, with
+/// or without the list image, grouped. One more query, for the category
+/// labels, only for `sections`. With `lead`, the first [`LEAD_STORIES`]
+/// rows are drawn above the list instead of in it, so none appears twice,
+/// and through the summary lens whatever the list's, in the same batch.
+/// `also_files` are resolved in the rows' file lookup and returned in
+/// [`Drawn::files`].
 pub async fn render(
     state: &crate::state::AppState,
     viewer: &crate::tap::UserContext,
@@ -212,35 +219,81 @@ pub async fn render(
     language: &str,
     stage_ids: &[Uuid],
     also_files: &[Uuid],
+    lead: bool,
 ) -> Drawn {
     if rows.is_empty() && also_files.is_empty() {
         return Drawn::default();
     }
     let settings = state.theme().current_settings();
     let shape = Shape::of(settings.post_list, settings.featured_images);
-    let groups = shape_groups(state, viewer, shape, &rows).await;
-    let grouped = groups.iter().any(|g| g.label.is_some());
+    let held = if lead {
+        rows.len().min(LEAD_STORIES)
+    } else {
+        0
+    };
+    let groups = shape_groups(state, viewer, shape, &rows[held..]).await;
+    let labelled = groups.iter().any(|g| g.label.is_some());
     let mut options = super::listing::Options::new(shape.lens(), language, stage_ids);
-    // Under a group heading each post's title is one level further down.
-    options.heading_level = if grouped { 2 } else { 1 };
+    // Under a heading of its own each post's title is one level further down.
+    options.heading_level = if labelled || held > 0 { 2 } else { 1 };
     options.image = Some(shape.image);
     options.also_files = also_files;
+    // The lead stories keep their shape whatever the list's: a summary, with
+    // its photo unless list images are off.
+    if held > 0 {
+        options.lead = Some(super::listing::Lead {
+            rows: held,
+            lens: lens::SUMMARY,
+            image: Some(Shape::of(Some(PostList::Sections), settings.featured_images).image),
+        });
+    }
     let listing = super::listing::render(state, viewer, rows, options).await;
-    let mut html = format!("<div class=\"{}\">", shape.class());
-    for group in groups {
-        if let Some(label) = &group.label {
-            html.push_str(&format!(
-                "<h2 class=\"post-list__group-label\">{}</h2>",
-                crate::i18n::data_html(label)
-            ));
-        }
-        for index in group.rows {
-            if let Some(row) = listing.rows.get(index) {
+    let mut html = String::new();
+    if held > 0 {
+        let lead = |html: &mut String, range: std::ops::Range<usize>| {
+            for row in listing.rows.iter().skip(range.start).take(range.len()) {
                 html.push_str(&row.html);
             }
+        };
+        html.push_str(&format!(
+            "<section class=\"lead-stories\" aria-labelledby=\"lead-stories\">\
+             <h2 class=\"visually-hidden\" id=\"lead-stories\">{}</h2>\
+             <div class=\"lead-stories__lead\">",
+            crate::i18n::html("Top stories", &[])
+        ));
+        lead(&mut html, 0..1);
+        html.push_str("</div>");
+        if held > 1 {
+            html.push_str("<div class=\"lead-stories__more\">");
+            lead(&mut html, 1..held);
+            html.push_str("</div>");
         }
+        html.push_str("</section>");
     }
-    html.push_str("</div>");
+    // Without a lead the wrapper is always drawn, as it always was.
+    if held == 0 || listing.rows.len() > held {
+        html.push_str(&format!("<div class=\"{}\">", shape.class()));
+        if held > 0 && !labelled {
+            html.push_str(&format!(
+                "<h2 class=\"post-list__group-label\">{}</h2>",
+                crate::i18n::html("More stories", &[])
+            ));
+        }
+        for group in groups {
+            if let Some(label) = &group.label {
+                html.push_str(&format!(
+                    "<h2 class=\"post-list__group-label\">{}</h2>",
+                    crate::i18n::data_html(label)
+                ));
+            }
+            for index in group.rows {
+                if let Some(row) = listing.rows.get(held + index) {
+                    html.push_str(&row.html);
+                }
+            }
+        }
+        html.push_str("</div>");
+    }
     Drawn {
         html,
         scripts: listing.scripts(),

@@ -35,7 +35,9 @@ function table(text, name) {
   const end = lines.findIndex((line, i) => i >= start && line.startsWith('['));
   return lines.slice(start, end < 0 ? undefined : end).join('\n');
 }
-const value = (text, key) => text.match(new RegExp(`^${key} = "?([^"\\n]+?)"?\\s*$`, 'm'))?.[1];
+const value = (text, key) => text.match(new RegExp(`^${key}\\s*=\\s*"?([^"\\n]+?)"?\\s*$`, 'm'))?.[1];
+// An array's entries, which TOML lets run over several lines.
+const list = (text, key) => text.match(new RegExp(`^${key}\\s*=\\s*\\[([^\\]]*)\\]`, 'm'))?.[1];
 // The theme first, then each base it inherits from.
 const chain = [];
 for (let name = theme; name; name = value(table(chain.at(-1), ''), 'base')) {
@@ -53,20 +55,38 @@ export const fontBudget =
   1000 * Number(inherited((text) => value(table(text, ''), 'font_budget_kb')) ?? 120);
 // The fonts the theme offers, and the first that is a web font.
 export const fonts =
-  inherited((text) => table(text, 'options').match(/^fonts = \[(.*)\]/m)?.[1])
+  inherited((text) => list(table(text, 'options'), 'fonts'))
     ?.match(/"([a-z0-9-]+)"/g)
     .map((f) => f.slice(1, -1)) ?? [];
 export const firstWebFont = fonts.find((f) => !f.startsWith('system-'));
+// Each structural option the theme offers, with its values.
+export const structural = Object.fromEntries(
+  ['header_style', 'post_list', 'sidebar', 'featured_images'].flatMap((key) => {
+    const values = inherited((text) => list(table(text, 'options'), key));
+    return values ? [[key, values.match(/"([a-z_]+)"/g).map((v) => v.slice(1, -1))]] : [];
+  }),
+);
+// Whether the kernel draws the theme a lead story (`signature = "lead"`).
+export const drawsLead = inherited((text) => value(table(text, ''), 'signature')) === 'lead';
 // The theme's default faces (the kernel's are the system sans), and whether
 // they are web fonts.
 export const defaultFaces = Object.fromEntries(
   ['font_heading', 'font_body'].map((key) => [key, inherited((text) => value(table(text, 'defaults'), key)) ?? 'system-sans']),
 );
+// Every `[defaults]` value, a child's replacing its base's.
+const defaults = Object.assign(
+  {},
+  ...[...chain].reverse().map((text) =>
+    Object.fromEntries([...table(text, 'defaults').matchAll(/^([a-z_]+)\s*=\s*"([^"]*)"/gm)].map((m) => [m[1], m[2]]))),
+);
+// Settings as the kernel resolves them: a key left out takes its default.
+const effective = (settings) =>
+  JSON.stringify(Object.entries({ ...defaults, ...settings }).sort(([a], [b]) => a.localeCompare(b)));
 export const defaultsLoadFonts = Object.values(defaultFaces).some((font) => !font.startsWith('system-'));
 
 // The site each theme's signature is drawn for (docs/design/themes.md,
 // "Demo content (part (f))").
-const signature = process.env.THEME_SITE || { foglio: 'family', locanda: 'venue' }[theme];
+const signature = process.env.THEME_SITE || { foglio: 'family', locanda: 'venue', rivista: 'magazine' }[theme];
 if (!signature) throw new Error(`no signature site for ${theme}: set THEME_SITE`);
 
 const port = process.env.THEME_A11Y_PORT || '3000';
@@ -162,9 +182,11 @@ export async function useSettings(settings) {
   // starts one after a failure) knows them; the seed leaves the defaults.
   const state = join(results, 'settings.json');
   const last = existsSync(state) ? readFileSync(state, 'utf8') : JSON.stringify({ palette: palettes[0] });
-  const changed = JSON.stringify(settings) !== last;
+  // Two settings that resolve alike (a structural value that is the
+  // default) serve the same sheet and classes: nothing to wait for.
+  const changed = effective(settings) !== effective(JSON.parse(last));
   const before = new Map();
-  for (const host of sites) before.set(host, await sheet(host));
+  for (const host of sites) before.set(host, await served(host));
   try {
     for (const host of sites) {
       execFileSync(
@@ -179,11 +201,12 @@ export async function useSettings(settings) {
   mkdirSync(results, { recursive: true });
   writeFileSync(state, JSON.stringify(settings));
   // The server rebuilds its theme map on the generation bump; until every
-  // site serves a new sheet, a check would test the previous settings.
+  // site serves a new sheet or, for a structural option alone, new `<body>`
+  // classes, a check would test the previous settings.
   if (!changed) return;
   for (const host of sites) {
     const deadline = Date.now() + 10_000;
-    while ((await sheet(host)) === before.get(host)) {
+    while ((await served(host)) === before.get(host)) {
       if (Date.now() > deadline) {
         throw new Error(`${host} still serves ${before.get(host)} 10 s after ${JSON.stringify(settings)}`);
       }
@@ -192,7 +215,8 @@ export async function useSettings(settings) {
   }
 }
 
-async function sheet(host) {
+// The site's stylesheet and `<body>` classes.
+async function served(host) {
   // node:http, because fetch drops a `host` header and would ask the stock site.
   const html = await new Promise((resolve, reject) => {
     get({ host: '127.0.0.1', port, path: '/user/login', headers: { host } }, (response) => {
@@ -202,7 +226,7 @@ async function sheet(host) {
   });
   const found = html.match(/\/_theme\/[0-9a-f]{64}\.css/)?.[0];
   if (!found) throw new Error(`${host} links no site stylesheet`);
-  return found;
+  return `${found} ${html.match(/<body class="([^"]*)"/)?.[1]}`;
 }
 
 // A screenshot kept with the run's results, named for the theme and `name`.
