@@ -1115,6 +1115,16 @@ impl TestApp {
                 .unwrap();
 
         if exists {
+            // Another process (the other lane of the flake gate, a second
+            // shard) may have inserted the type after this app loaded its
+            // types: put it in this app's cache too, or a page that lists the
+            // cached types (the dashboard's create links) leaves it out.
+            drop(tx);
+            self.state
+                .content_types()
+                .get_or_load("conference")
+                .await
+                .expect("load the conference type into the type cache");
             return;
         }
 

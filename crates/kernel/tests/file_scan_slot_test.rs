@@ -26,7 +26,7 @@ use std::path::Path;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use common::{TestApp, defer_cleanup, hold_until_cleanup, run_test, shared_app};
+use common::{TestApp, defer_cleanup, run_test, shared_app};
 use serde_json::{Value, json};
 use trovato_kernel::config_storage::yaml::import_config;
 use trovato_kernel::import::{ImportOptions, import_with};
@@ -41,11 +41,12 @@ const BYTES: &str = "test_file_scan";
 const HASH: &str = "test_file_scan_hash";
 const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
 
-/// The scripted variables are site wide, so tests take turns.
-static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The scripted variables and the providers' `plugin_status` rows are site
+/// wide, so tests take turns with every process on the database.
+static TURN: common::SiteLock = common::SiteLock::new("file_scan_providers");
 
 async fn take_turn() {
-    hold_until_cleanup(TURN.lock().await);
+    TURN.hold().await;
 }
 
 /// Set a plugin variable for the test, and remove it (and the call record) after.
@@ -122,7 +123,7 @@ async fn site(setting: &'static str, scan: FileScanConfig) -> TestApp {
     for name in [BYTES, HASH, "test_plugin_api"] {
         enable(&shared.db, name).await;
     }
-    TestApp::with_config(move |c| {
+    let app = TestApp::with_config(move |c| {
         c.plugins_dirs = vec![common::project_root().join("plugins")];
         c.slots =
             SlotChoices::from_settings(|k| (k == "SLOT_FILE_SCAN").then(|| setting.to_string()))
@@ -132,7 +133,17 @@ async fn site(setting: &'static str, scan: FileScanConfig) -> TestApp {
         // the many apps this file builds within the database connection limit.
         c.database_max_connections = 4;
     })
-    .await
+    .await;
+    // Its connections go when the test ends, so the apps of a whole run (and
+    // of the other process beside it) never add up past the server's
+    // connection limit. Registered before the test's own cleanups, which may
+    // use this pool, so it runs after them. Idle connections close at once; a
+    // background task still holding one is not waited for past the bound.
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), db.close()).await;
+    });
+    app
 }
 
 fn default_scan() -> FileScanConfig {
