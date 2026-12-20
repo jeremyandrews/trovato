@@ -137,9 +137,7 @@ pub struct UpdateCommentRequest {
 /// - `application/x-www-form-urlencoded` → the form `comment_form`, checked
 ///   through the forms pipeline (the `_token` hidden input, its saved state,
 ///   `tap_form_validate`), and the response is a redirect rather than JSON,
-///   because the caller is a browser following a form submission. A site form
-///   written before B83 posts its token in `_csrf` instead, which is accepted
-///   until 0.107.0 (`LEGACY_CSRF_FIELD`).
+///   because the caller is a browser following a form submission.
 #[derive(Debug, Default)]
 pub struct CommentSubmission {
     /// Comment text.
@@ -452,42 +450,15 @@ async fn create_comment(
                 }
                 _ => Vec::new(),
             };
-            let checked = match legacy_csrf_token(posted) {
-                // A pre-B83 form: no build id, so no saved state to recall.
-                Some(token) if posted.get(FORM_BUILD_ID_FIELD).is_none() => {
-                    check_legacy_form(&state, &session, &viewer, posted, token, rule).await
-                }
-                // `_csrf` beside a build id: the pipeline's own check, the
-                // token renamed, so the saved state (its form id, its owner,
-                // the fields a plugin added) is recalled as for `_token`.
-                Some(token) => {
-                    let mut aliased = posted.clone();
-                    aliased.0.push((
-                        super::helpers::CSRF_FORM_FIELD.to_string(),
-                        token.to_string(),
-                    ));
-                    super::admin_form::check_as(
-                        &state,
-                        &session,
-                        &viewer,
-                        &aliased,
-                        "comment_form",
-                        rule,
-                    )
-                    .await
-                }
-                None => {
-                    super::admin_form::check_as(
-                        &state,
-                        &session,
-                        &viewer,
-                        posted,
-                        "comment_form",
-                        rule,
-                    )
-                    .await
-                }
-            };
+            let checked = super::admin_form::check_as(
+                &state,
+                &session,
+                &viewer,
+                posted,
+                "comment_form",
+                rule,
+            )
+            .await;
             match checked {
                 // Preview: the comment as it would be posted, above the form
                 // still holding it. Nothing is written.
@@ -583,83 +554,6 @@ async fn create_comment(
         with_query(&target, "comment", outcome)
     ))
     .into_response()
-}
-
-/// The field a site's own comment form posted its CSRF token in before the
-/// comment form moved onto the form pipeline (B83), which posts `_token`.
-///
-/// Deprecated in 0.106.0 and removed in 0.107.0: an alias of `_token` for the
-/// comment submit route only, so a site theme's `elements/comments.html`
-/// written to the old contract keeps posting for one release. It carries the
-/// same token (`csrf_token` in the thread context is the comment form's own
-/// `_token`), and is checked by the same function.
-const LEGACY_CSRF_FIELD: &str = "_csrf";
-
-/// The field the pipeline names a form's saved state with.
-const FORM_BUILD_ID_FIELD: &str = "_form_build_id";
-
-/// The token a pre-B83 site form posted in `_csrf`, when the submission has no
-/// `_token`. A submission carrying `_token` is the pipeline's, whatever else
-/// it holds, so the alias can never stand in for a `_token` that failed.
-fn legacy_csrf_token(posted: &crate::content::submission::PostedForm) -> Option<&str> {
-    if posted.get(super::helpers::CSRF_FORM_FIELD).is_some() {
-        return None;
-    }
-    posted.get(LEGACY_CSRF_FIELD)
-}
-
-/// Check a pre-B83 site form's submission, whose token is in `_csrf` and
-/// which posts no `_form_build_id` (one that does goes through the pipeline's
-/// own check, the token renamed).
-///
-/// Deprecated with [`LEGACY_CSRF_FIELD`], removed in 0.107.0. The token is
-/// checked by `form::csrf::verify_csrf_token`, the function
-/// `FormService::process` checks `_token` with: single use, bound to the
-/// session, an hour long, and an empty or wrong value refused. Such a form has
-/// no `_form_build_id`, so there is no saved state to recall; the state is
-/// the stock comment form's, built here for `viewer`, so `tap_form_validate`
-/// and `tap_form_submit` still hear of the comment under `comment_form` with
-/// the fields the stock form has.
-async fn check_legacy_form(
-    state: &AppState,
-    session: &Session,
-    viewer: &crate::tap::UserContext,
-    posted: &crate::content::submission::PostedForm,
-    token: &str,
-    mut errors: Vec<crate::form::ValidationError>,
-) -> Result<
-    crate::form::FormState,
-    Result<Vec<crate::form::ValidationError>, axum::response::Response>,
-> {
-    use axum::response::IntoResponse;
-
-    if !crate::form::csrf::verify_csrf_token(session, token)
-        .await
-        .unwrap_or(false)
-    {
-        return Err(Err(
-            AppError::forbidden("Invalid or missing CSRF token").into_response()
-        ));
-    }
-    let form = build_comment_form(Uuid::nil(), None, CommentFormValues::default(), true, "");
-    let mut form_state = crate::form::FormState::new(form.form_id.clone(), "");
-    form_state.user_id = Some(viewer.id);
-    form_state.rendered_fields = form.rendered_inputs();
-    errors.extend(
-        state
-            .forms()
-            .validate_values(
-                &form_state,
-                crate::form::posted_values(posted, &form_state.rendered_fields),
-                &super::item_form::tap_state(state, viewer),
-            )
-            .await,
-    );
-    if errors.is_empty() {
-        Ok(form_state)
-    } else {
-        Err(Ok(errors))
-    }
 }
 
 /// The reply page showing `submission` as it would look once posted: the
@@ -1391,20 +1285,12 @@ pub(crate) async fn render_thread(
         // the head instead.
         let form = build_comment_form(item.id, None, CommentFormValues::default(), true, "");
         match super::admin_form::build_for(state, session, viewer, form).await {
-            Ok(form) => {
-                // Deprecated in 0.106.0, removed in 0.107.0: `csrf_token`, the
-                // value a site's own `elements/comments.html` printed into a
-                // hidden `_csrf` input before B83. It is this form's own
-                // `_token`, not a second token, so either posting spends it;
-                // `check_legacy_form` accepts it under `_csrf`.
-                context.insert("csrf_token", &form.token);
-                match state.theme().render_form_with_errors(&form, &[]) {
-                    Ok(html) => context.insert("comment_form", &html),
-                    Err(e) => {
-                        tracing::error!(item_id = %item.id, error = %e, "failed to render the comment form");
-                    }
+            Ok(form) => match state.theme().render_form_with_errors(&form, &[]) {
+                Ok(html) => context.insert("comment_form", &html),
+                Err(e) => {
+                    tracing::error!(item_id = %item.id, error = %e, "failed to render the comment form");
                 }
-            }
+            },
             Err(_) => tracing::warn!(item_id = %item.id, "failed to build the comment form"),
         }
     }
@@ -2423,29 +2309,98 @@ mod tests {
         );
     }
 
-    /// `_csrf` (deprecated, removed in 0.107.0) is read only when there is no
-    /// `_token`: a submission carrying `_token` is the pipeline's, so a wrong
-    /// `_token` cannot be rescued by a second field.
-    #[test]
-    fn the_old_csrf_field_is_an_alias_only_when_there_is_no_token() {
-        let legacy = form(&[("body", "Hello"), ("_csrf", "old")]);
-        assert_eq!(
-            legacy_csrf_token(legacy.posted.as_ref().unwrap()),
-            Some("old")
-        );
+    /// The forms pipeline the comment route hands a form submission to, with a
+    /// database it cannot reach: enough to run the token check, which comes
+    /// before anything is loaded.
+    fn pipeline_without_a_database() -> crate::form::FormService {
+        use crate::plugin::{PluginConfig, PluginRuntime};
+        use crate::tap::{TapDispatcher, TapRegistry};
+        use std::sync::Arc;
 
-        let both = form(&[("_token", "new"), ("_csrf", "old")]);
-        assert_eq!(legacy_csrf_token(both.posted.as_ref().unwrap()), None);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .expect("lazy pool");
+        let runtime = PluginRuntime::new(&PluginConfig::default()).expect("plugin runtime");
+        let registry = Arc::new(TapRegistry::from_plugins(&runtime));
+        let dispatcher = Arc::new(TapDispatcher::new(Arc::new(runtime), registry));
+        let templates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
+        let theme = crate::theme::ThemeEngine::new(&[templates], None, Default::default())
+            .expect("stock templates");
+        crate::form::FormService::new(pool, dispatcher, Arc::new(theme))
+    }
 
-        let empty_token = form(&[("_token", ""), ("_csrf", "old")]);
-        assert_eq!(
-            legacy_csrf_token(empty_token.posted.as_ref().unwrap()),
+    /// `_csrf` is no longer an alias of `_token` (deprecated in 0.106.0,
+    /// removed in 0.108.0): a submission carrying the session's live token in
+    /// `_csrf` alone is refused by the pipeline's token check exactly as one
+    /// with no token is, and does not spend the token. The same token in
+    /// `_token` passes that check and goes on to recall the form's saved
+    /// state, which is as far as a test without a database can follow it.
+    #[tokio::test]
+    async fn a_submission_with_only_the_old_csrf_field_is_refused_and_token_passes() {
+        use crate::form::ProcessError;
+
+        let session = tower_sessions::Session::new(
             None,
-            "an empty `_token` is still a `_token`, refused by the pipeline"
+            std::sync::Arc::new(tower_sessions::MemoryStore::default()),
+            None,
         );
+        let token = crate::form::csrf::generate_csrf_token(&session).await;
+        let forms = pipeline_without_a_database();
+        let state =
+            crate::tap::RequestState::without_services(crate::tap::UserContext::anonymous());
+        let check = |submission: CommentSubmission| {
+            let forms = &forms;
+            let session = &session;
+            let state = &state;
+            async move {
+                let posted = submission.posted.expect("a form submission");
+                forms
+                    .process(
+                        posted.get("_form_build_id").unwrap_or_default(),
+                        &posted,
+                        session,
+                        state,
+                        |_| Ok(()),
+                    )
+                    .await
+            }
+        };
 
-        let neither = form(&[("body", "Hello")]);
-        assert_eq!(legacy_csrf_token(neither.posted.as_ref().unwrap()), None);
+        for (case, submission) in [
+            (
+                "`_csrf` alone",
+                form(&[("body", "Hello"), ("_csrf", &token)]),
+            ),
+            (
+                "`_csrf` beside a build id",
+                form(&[
+                    ("body", "Hello"),
+                    ("_csrf", &token),
+                    ("_form_build_id", "form-build"),
+                ]),
+            ),
+            ("no token", form(&[("body", "Hello")])),
+        ] {
+            assert!(
+                matches!(check(submission).await, Err(ProcessError::Csrf)),
+                "{case} must fail the token check"
+            );
+        }
+
+        // None of the refusals spent the token: posted as `_token`, it passes
+        // the token check and the pipeline goes on to the saved state.
+        let posted = check(form(&[
+            ("body", "Hello"),
+            ("_token", &token),
+            ("_form_build_id", "form-build"),
+        ]))
+        .await;
+        assert!(
+            matches!(&posted, Err(ProcessError::Invalid(errors))
+                if errors.iter().any(|e| e.message == crate::form::FORM_EXPIRED)),
+            "`_token` must pass the token check, got {posted:?}"
+        );
     }
 
     /// A failed thread template is logged once per template per process.
