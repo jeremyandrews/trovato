@@ -503,9 +503,13 @@ theme's signature is drawn for, which its gallery screenshots and the
 `Theme accessibility` job use. A child takes its base's unless it names its
 own. The kernel ignores the key, as it ignores every top level key it does
 not read; `generate::demo`'s unit test refuses a theme under `themes/` that
-names no site the generator writes, directly or through its base. The job
-runs one shard for every directory under `themes/` with a `theme.toml`, so a
-new theme needs no edit to a shared test or workflow file (BG106g).
+names no site the generator writes, directly or through its base, and
+`tests/theme-a11y/scripts/manifest.test.mjs` checks that the job's own reader
+(`specs/manifest.mjs`) resolves one for each. The job runs one shard for
+every directory under `themes/` with a `theme.toml`, so a new theme needs no
+edit to a shared test or workflow file (BG106g). The farm stay's own checks
+(`venue.spec.mjs`) read Locanda's markup, so they run for Locanda or a child
+of it drawn for `venue`.
 
 **Storage.** Per site, in `site_config` under BG4c's `(tenant_id, key)`:
 
