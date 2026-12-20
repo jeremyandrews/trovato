@@ -1466,66 +1466,26 @@ impl ThemeEngine {
             },
         );
 
-        // Filter for generating responsive <picture> elements with AVIF/WebP/JPEG.
+        // `responsive_image`: a `<picture>` of an image through an image set
+        // (`services::image_set::picture`), every address a real derivative.
         //
         // Usage:
-        //   {{ "/uploads/photo.jpg" | responsive_image(alt="Photo", widths="400,800,1200") | safe }}
+        //   {{ file | responsive_image(alt="Photo", set="card", sizes="50vw") | safe }}
+        //   {{ "/files/2026/12/photo.jpg" | responsive_image(alt="Photo", widths="400,800,1200") | safe }}
         //
-        // Generates width-based image style URLs (w400, w800, w1200) for each format.
+        // The value is a resolved file entry (`{path, mime, width, height}`)
+        // or a file's address. `set` names an image set (`content` when it
+        // names none or one that does not exist); `widths`, the filter's
+        // older form, draws those widths in the `content` set's formats
+        // through synthesised width styles. `sizes` defaults to `100vw`;
+        // `loading="eager"` asks for the image first. Without the image
+        // styles plugin the original is drawn alone.
         tera.register_filter(
             "responsive_image",
             |value: &tera::Value, args: &std::collections::HashMap<String, tera::Value>| {
-                let url = value.as_str().unwrap_or_default();
-                if url.is_empty() {
-                    return Ok(tera::Value::String(String::new()));
-                }
-                let alt = args.get("alt").and_then(|v| v.as_str()).unwrap_or("");
-                let widths_str = args
-                    .get("widths")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("400,800,1200");
-                let loading = args
-                    .get("loading")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("lazy");
-
-                // Every value is escaped for the attribute it goes in. The alt
-                // used to go through `ammonia::clean`, which is for markup, not
-                // an attribute: it kept tags and wrote `"` as it was, so an alt
-                // with a quote in it ended the attribute and could add one of
-                // its own (B85b). It is text now, then escaped.
-                let escape = crate::routes::helpers::html_escape;
-                let base = escape(url.trim_start_matches('/'));
-                let loading = escape(loading);
-                let clean_alt = escape(&crate::content::page_meta::text_of(alt));
-
-                let mut avif_srcset = Vec::new();
-                let mut webp_srcset = Vec::new();
-                let mut jpeg_srcset = Vec::new();
-                let mut last_w = "1200";
-
-                let widths: Vec<String> = widths_str.split(',').map(|w| escape(w.trim())).collect();
-                for w in &widths {
-                    let w = w.as_str();
-                    avif_srcset.push(format!("/files/styles/w{w}/{base}.avif {w}w"));
-                    webp_srcset.push(format!("/files/styles/w{w}/{base}.webp {w}w"));
-                    jpeg_srcset.push(format!("/files/styles/w{w}/{base} {w}w"));
-                    last_w = w;
-                }
-
-                let html = format!(
-                    "<picture>\n\
-                     <source type=\"image/avif\" srcset=\"{}\">\n\
-                     <source type=\"image/webp\" srcset=\"{}\">\n\
-                     <img src=\"/files/styles/w{last_w}/{base}\" \
-                     srcset=\"{}\" alt=\"{clean_alt}\" loading=\"{loading}\" decoding=\"async\">\n\
-                     </picture>",
-                    avif_srcset.join(", "),
-                    webp_srcset.join(", "),
-                    jpeg_srcset.join(", "),
-                );
-
-                Ok(tera::Value::String(html))
+                Ok(tera::Value::String(
+                    crate::services::image_set::responsive_image(value, args),
+                ))
             },
         );
 
@@ -3289,6 +3249,7 @@ mod tests {
 
     #[test]
     fn responsive_image_filter_generates_picture() {
+        crate::services::image_style::set_serving(true);
         let mut tera = Tera::default();
         ThemeEngine::register_filters(&mut tera, None);
 
@@ -3306,12 +3267,21 @@ mod tests {
             result.contains("image/avif"),
             "missing avif source: {result}"
         );
+        // B478h, defect 1: every source is a derivative in its own format,
+        // never the original's path with an extension appended.
         assert!(
-            result.contains("image/webp"),
-            "missing webp source: {result}"
+            !result.contains(".jpg.avif") && !result.contains(".jpg.webp"),
+            "{result}"
         );
-        assert!(result.contains("w400/"), "missing w400: {result}");
-        assert!(result.contains("w800/"), "missing w800: {result}");
+        assert!(
+            result.contains("/files/styles/w400_avif."),
+            "missing w400: {result}"
+        );
+        assert!(
+            result.contains("/files/styles/w800_jpeg."),
+            "missing w800: {result}"
+        );
+        assert!(result.contains("/uploads/photo.jpg 800w"), "{result}");
         assert!(result.contains("alt=\"Photo\""), "missing alt: {result}");
         assert!(
             result.contains("loading=\"lazy\""),
@@ -3324,6 +3294,7 @@ mod tests {
     /// `ammonia::clean`, which writes `"` as it is.
     #[test]
     fn responsive_image_alt_cannot_leave_its_attribute() {
+        crate::services::image_style::set_serving(true);
         let mut tera = Tera::default();
         ThemeEngine::register_filters(&mut tera, None);
         tera.add_raw_template(

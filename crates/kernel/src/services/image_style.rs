@@ -307,6 +307,22 @@ pub fn style_url_for_entry(file: &serde_json::Value, style: Option<&str>) -> Str
 // The registry
 // ---------------------------------------------------------------------------
 
+/// Whether this process makes derivatives: set when the image styles plugin
+/// was enabled at boot. The `responsive_image` filter reads it, having no
+/// state of its own, to draw the original alone without the plugin.
+static SERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Say whether this process makes derivatives ([`serving`]).
+pub fn set_serving(serving: bool) {
+    SERVING.store(serving, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process makes derivatives: the image styles plugin was
+/// enabled when it started.
+pub fn serving() -> bool {
+    SERVING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The stored styles and sets, by name.
 #[derive(Debug, Default)]
 struct Registry {

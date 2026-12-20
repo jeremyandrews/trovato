@@ -1781,6 +1781,9 @@ impl AppState {
             db.clone(),
         )));
 
+        if enabled_set.contains("trovato_image_styles") {
+            services::image_style::set_serving(true);
+        }
         let image_styles = if enabled_set.contains("trovato_image_styles") {
             Some(Arc::new(services::image_style::ImageStyleService::new(
                 db.clone(),

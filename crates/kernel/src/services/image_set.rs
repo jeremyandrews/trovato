@@ -515,6 +515,99 @@ impl Picture {
     }
 }
 
+/// The `responsive_image` template filter: a `<picture>` of `value` (a
+/// resolved file entry, or a file's address) through the set `args` names,
+/// as the filter's comment in `theme/engine.rs` describes. Empty for an
+/// empty value; a plain `<img>` of the address for anything that is not an
+/// image in the file store, and for every image while no server makes
+/// derivatives ([`image_style::serving`]).
+pub fn responsive_image(
+    value: &serde_json::Value,
+    args: &std::collections::HashMap<String, serde_json::Value>,
+) -> String {
+    let text = |key: &str| args.get(key).and_then(serde_json::Value::as_str);
+    let alt = crate::content::page_meta::text_of(text("alt").unwrap_or(""));
+    let priority = match text("loading") {
+        Some("eager") => Priority::Eager,
+        _ => Priority::Lazy,
+    };
+    let sizes = text("sizes")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("100vw");
+    let class = text("class");
+
+    // The file: an entry as given, or one made from a `/files/` address.
+    let owned;
+    let entry = match value {
+        serde_json::Value::String(url) => {
+            let url = url.trim();
+            if url.is_empty() {
+                return String::new();
+            }
+            let path = if url.contains("://") || url.starts_with("//") {
+                None
+            } else {
+                Some(
+                    url.strip_prefix("/files/")
+                        .unwrap_or_else(|| url.trim_start_matches('/')),
+                )
+            };
+            owned = serde_json::json!({
+                "url": url,
+                "path": path,
+                "mime": path.and_then(Format::of_path).map(Format::mime),
+            });
+            &owned
+        }
+        serde_json::Value::Object(_) => value,
+        _ => return String::new(),
+    };
+    let url = entry
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let file = PictureFile::of_entry(entry).filter(|f| {
+        image_style::serving()
+            && crate::routes::file::is_original_upload_path(f.path)
+            && !f.path.contains("..")
+    });
+    let Some(file) = file else {
+        if url.is_empty() {
+            return String::new();
+        }
+        let e = html_escape;
+        let loading = match priority {
+            Priority::Eager => "loading=\"eager\" fetchpriority=\"high\"",
+            Priority::Lazy => "loading=\"lazy\" decoding=\"async\"",
+        };
+        return format!("<img src=\"{}\" alt=\"{}\" {loading}>", e(url), e(&alt));
+    };
+    let set = match text("widths") {
+        // The filter's older form: these widths, the `content` formats,
+        // through synthesised styles that make any width.
+        Some(widths) => {
+            let mut set = ImageSet::builtin_content();
+            if let Some(content) = image_style::image_set(CONTENT) {
+                set.formats = content.formats;
+            }
+            let widths: Vec<u32> = widths
+                .split(',')
+                .filter_map(|w| w.trim().parse::<u32>().ok())
+                .filter(|w| (1..=MAX_DIMENSION).contains(w))
+                .take(MAX_WIDTHS)
+                .collect();
+            if !widths.is_empty() {
+                set.fallback_width = widths.iter().copied().max().unwrap_or(800) as i32;
+                set.widths = widths;
+            }
+            set
+        }
+        None => resolve(text("set")),
+    };
+    picture(&set, &file, sizes).html(&alt, priority, class)
+}
+
 /// The `sizes` value of an image in a cell `cell_widths` wide, per
 /// breakpoint (as [`crate::display::spread::Spread::cell_widths`] gives
 /// them), the widest breakpoint first and `base` last: `(min-width: 1024px)
