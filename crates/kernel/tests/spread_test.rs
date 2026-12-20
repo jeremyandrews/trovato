@@ -1230,3 +1230,65 @@ fn a_gallery_row_without_an_image_is_drawn_through_its_lens() {
         assert_eq!(inline_scripts(&html), 0);
     });
 }
+
+/// B547: a gallery names its lightbox sequence and group label mode, and
+/// says the group label the dialog shows: on the spread its name, on each
+/// group's list its innermost group heading, both from the plan. A gallery
+/// with neither setting keeps today's: its own sequence, no group label.
+#[test]
+fn a_gallery_says_its_lightbox_sequence_and_group_labels() {
+    run_test(async {
+        let app = shared_app().await;
+        let (marker, other) = (stamp(), stamp());
+        for m in [&marker, &other] {
+            for (n, city) in [(1, "Lucca"), (2, "Pisa")] {
+                conference(
+                    app,
+                    &format!("Sequence conf {m} {n}"),
+                    serde_json::json!({ "field_city": city }),
+                )
+                .await;
+            }
+        }
+        let plain = gather(
+            app,
+            &marker,
+            serde_json::json!({}),
+            serde_json::json!({ "format": "list", "spread": { "name": "gallery" } }),
+        )
+        .await;
+        let html = get(app, &format!("/gather/{plain}")).await;
+        let drawn = main_part(&html, &plain);
+        assert!(
+            drawn.contains("data-sequence=\"self\" data-group-label=\"none\""),
+            "{drawn}"
+        );
+
+        let paged = gather(
+            app,
+            &other,
+            serde_json::json!({}),
+            serde_json::json!({
+                "format": "list",
+                "spread": { "name": "gallery", "settings": {
+                    "label": "Cities & towns", "sequence": "page", "group_label": "group",
+                } },
+                "wrapper": { "grouping": [{ "field": "fields.field_city" }] },
+            }),
+        )
+        .await;
+        let html = get(app, &format!("/gather/{paged}")).await;
+        let drawn = main_part(&html, &paged);
+        assert!(
+            drawn.contains("data-sequence=\"page\" data-group-label=\"group\" data-lightbox-group=\"Cities &amp; towns\""),
+            "{drawn}"
+        );
+        for city in ["Lucca", "Pisa"] {
+            assert!(
+                drawn.contains(&format!("data-lightbox-group=\"{city}\">")),
+                "the {city} group's list:\n{drawn}"
+            );
+        }
+        assert_eq!(inline_scripts(&html), 0);
+    });
+}
