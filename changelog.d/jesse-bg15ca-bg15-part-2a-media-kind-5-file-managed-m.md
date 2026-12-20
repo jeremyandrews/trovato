@@ -1,0 +1,1 @@
+Media are items of kind `media`, with five default types from `trovato_media` (**behavior change**: with `trovato_media` enabled, a file attached through a `File` field gets an unpublished media item that owns it, deleting a file deletes that media item while it is untouched, and media items cannot be saved in a stage).

@@ -5,8 +5,9 @@
 //! items only unless it asks for another kind.
 //!
 //! Each test seeds one type of every kind (`content`, `comment`, `tag`,
-//! `form`, `profile`) through `ItemType`, each with a published, promoted item
-//! and an unpublished one, and runs a listing over them. Titles carry the
+//! `form`, `profile`, and `media` since BG15 part 2a) through `ItemType`,
+//! each with a published, promoted item and an unpublished one, and runs a
+//! listing over them. Titles carry the
 //! test's own stamp, so another file's items never decide an assertion.
 
 mod common;
@@ -30,7 +31,7 @@ use trovato_kernel::routes::feed::build_feed_router;
 use trovato_kernel::tap::{RequestServices, RequestState, UserContext};
 use uuid::Uuid;
 
-const KINDS: [&str; 5] = ["content", "comment", "tag", "form", "profile"];
+const KINDS: [&str; 6] = ["content", "comment", "tag", "form", "profile", "media"];
 
 fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
@@ -133,6 +134,19 @@ async fn insert_item(
     id
 }
 
+/// The settings of the seeded type of `kind`: no fields, moderated; a media
+/// type also names its source and the source field it needs (BG15 part 2a).
+fn settings_of(kind: &str) -> Value {
+    if kind == "media" {
+        return json!({
+            "fields": [{ "field_name": "file", "field_type": "File", "label": "File" }],
+            "media": { "source": "file", "source_field": "file" },
+            "moderation": true
+        });
+    }
+    json!({ "fields": [], "moderation": true })
+}
+
 async fn seed(app: &TestApp) -> Seed {
     let stamp = Uuid::now_v7().simple().to_string()[12..].to_string();
     let mut types = Vec::new();
@@ -147,6 +161,7 @@ async fn seed(app: &TestApp) -> Seed {
     );
     for kind in KINDS {
         let name = format!("k5a_{kind}_{}", &stamp[stamp.len() - 12..]);
+        let settings = settings_of(kind);
         ItemType::create(
             &app.db,
             CreateItemType {
@@ -156,7 +171,7 @@ async fn seed(app: &TestApp) -> Seed {
                 has_title: Some(true),
                 title_label: Some("Title".to_string()),
                 plugin: "core".to_string(),
-                settings: Some(json!({ "fields": [], "moderation": true })),
+                settings: Some(settings.clone()),
                 kind: kind.to_string(),
             },
         )
@@ -164,12 +179,7 @@ async fn seed(app: &TestApp) -> Seed {
         .expect("create a type of this kind");
         app.state
             .content_types()
-            .replace(
-                &name,
-                &name,
-                None,
-                json!({ "fields": [], "moderation": true }),
-            )
+            .replace(&name, &name, None, settings)
             .await
             .ok();
         types.push((kind, name));
@@ -737,6 +747,7 @@ fn the_database_sets_the_kind_whatever_the_writer_sent() {
             ("tag", 2),
             ("form", 3),
             ("profile", 4),
+            ("media", 5),
         ];
         for (kind, code) in codes {
             let id = Uuid::now_v7();

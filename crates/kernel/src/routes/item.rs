@@ -344,6 +344,10 @@ fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
     if let Some(invalid) = e.downcast_ref::<crate::content::PageBuilderInvalid>() {
         return page_builder_invalid(invalid);
     }
+    // A media item saved in a stage, or moved to one: the client's to fix.
+    if let Some(refused) = e.downcast_ref::<crate::content::media::MediaLiveOnly>() {
+        return AppError::conflict(refused.to_string());
+    }
     // A value the one field check refused (a constraint, cardinality, a tag
     // outside the field's category) is the client's to fix: 422, naming each
     // one with its own code.
