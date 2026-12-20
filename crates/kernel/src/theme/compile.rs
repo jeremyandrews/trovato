@@ -670,6 +670,13 @@ mod tests {
         .unwrap()
     }
 
+    /// [`rich`], built once: building it checks its palettes, which costs
+    /// more than a case of a property test that reads it.
+    fn rich_once() -> &'static ThemeSchema {
+        static RICH: std::sync::OnceLock<ThemeSchema> = std::sync::OnceLock::new();
+        RICH.get_or_init(rich)
+    }
+
     /// Every combination of the compiled settings.
     fn every_compiled_combination() -> Vec<ThemeSettings> {
         let mut out = Vec::new();
@@ -1944,16 +1951,24 @@ mod tests {
         /// returned, read back from storage as a render would.
         #[test]
         fn css_injection_is_refused_or_compiles_from_typed_values_only(raw in settings_input()) {
-            for schema in [ThemeSchema::default(), rich()] {
-                let Ok(settings) = ThemeSettings::validate(&schema, &raw) else {
+            for schema in [&ThemeSchema::default(), rich_once()] {
+                let Ok(settings) = ThemeSettings::validate(schema, &raw) else {
                     continue;
                 };
-                let palette = SheetPalette::new(&schema, &settings);
+                let palette = SheetPalette::new(schema, &settings);
                 let css = compile(&settings, palette.as_ref(), None);
                 check_sheet(&css, if palette.is_some() { RULE_COUNT } else { 1 });
-                let (read, issues) = ThemeSettings::read(&schema, &settings.to_stored());
+                let (read, issues) = ThemeSettings::read(schema, &settings.to_stored());
                 prop_assert!(issues.is_empty(), "{issues:?}");
-                prop_assert_eq!(&css, &compile(&read, SheetPalette::new(&schema, &read).as_ref(), None));
+                // `SheetPalette::new` reads only the schema and these three
+                // fields, and deriving a palette is most of a case's cost: with
+                // them read back unchanged, the palette a render would derive is
+                // `palette`, so it is derived once per case, not three times.
+                prop_assert_eq!(
+                    (&read.custom_palette, &read.palette, &read.accent),
+                    (&settings.custom_palette, &settings.palette, &settings.accent)
+                );
+                prop_assert_eq!(&css, &compile(&read, palette.as_ref(), None));
                 // A sheet made from the kernel defaults with only the
                 // compiled fields copied over is the same sheet: nothing
                 // else of the input reaches it.
@@ -1969,8 +1984,7 @@ mod tests {
                     custom_palette: settings.custom_palette.clone(),
                     ..ThemeSettings::kernel_defaults()
                 };
-                let typed_palette = SheetPalette::new(&schema, &typed_only);
-                prop_assert_eq!(&css, &compile(&typed_only, typed_palette.as_ref(), None));
+                prop_assert_eq!(&css, &compile(&typed_only, palette.as_ref(), None));
                 let nested = raw.as_object().unwrap().values().flat_map(|value| match value {
                     Value::Object(inner) => inner.values().collect(),
                     other => vec![other],
