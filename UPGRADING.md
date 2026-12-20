@@ -7,6 +7,18 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## The plugin runtime is wasmtime 51.0.2
+
+**Who this affects:** every site, and nobody has to do anything. Wasmtime
+51.0.2 fixes three advisories published against 51.0.1: RUSTSEC-2026-0691 (a
+nested Wasm entry on an async fiber got a fresh stack limit, so a plugin could
+abort the host), RUSTSEC-2026-0692 (in the Winch compiler, `table.copy`,
+`table.fill` and `table.init` desynchronised the native stack pointer) and
+RUSTSEC-2026-0693 (garbage collection on another thread missed Wasm stack roots
+and could corrupt the GC heap). Trovato compiles plugins with Cranelift, never
+Winch, so the second was not reachable here. The minimum Rust version stays
+1.97.0, so a site that builds from source needs no new toolchain.
+
 ## Tag pages page by cursor; run `trovato aggregates rebuild` once
 
 **Who this affects:** every site with tag pages (a gather that lists the
