@@ -549,8 +549,12 @@ fn cached_derivative_is_still_access_checked() {
             "an admin generates the derivative"
         );
         assert!(
-            uploads_dir().join("styles/w400").join(&path).exists(),
-            "the derivative is cached on disk"
+            uploads_dir()
+                .join("styles")
+                .join(w400_dir())
+                .join(&path)
+                .exists(),
+            "the derivative is cached on disk, under its style's versioned name"
         );
 
         let resp = get(app, &url).await;
@@ -1334,4 +1338,11 @@ fn access_is_decided_without_reading_the_file() {
 
         let _ = std::fs::remove_dir_all(&dir);
     });
+}
+
+/// The directory the `w400` style's derivatives are stored in: its name and
+/// the version of its effects (B478h).
+fn w400_dir() -> String {
+    let resolved = trovato_kernel::services::image_style::resolve("w400").expect("w400 resolves");
+    trovato_kernel::services::image_style::segment("w400", &resolved.version)
 }
