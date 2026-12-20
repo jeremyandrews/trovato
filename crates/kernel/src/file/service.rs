@@ -1386,7 +1386,13 @@ impl FileService {
     /// fails to delete is logged and tried again on the next run.
     pub async fn sweep_stale_derivatives(&self) -> Result<u64> {
         let mut removed = 0;
-        for dir in self.storage.stored_styles().await? {
+        // The directories first, then the styles read fresh: a directory is
+        // made only after its version was saved, so every directory listed
+        // here has its version in what is read next, even one another server
+        // saved a moment ago and this one has not reloaded yet.
+        let dirs = self.storage.stored_styles().await?;
+        crate::services::image_style::reload(&self.pool).await?;
+        for dir in dirs {
             let Some((style, Some(version))) = crate::services::image_style::split_segment(&dir)
             else {
                 continue;

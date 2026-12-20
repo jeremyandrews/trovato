@@ -83,8 +83,11 @@ async fn build_app() -> TestApp {
 
 /// The app, with the plugin's tables made and the registry loaded.
 fn ready() -> &'static TestApp {
+    static TABLES: std::sync::Once = std::sync::Once::new();
     let app = app();
-    common::ensure_plugin_tables(app, IMAGE_STYLES);
+    // Once per process: each run takes two connections of the app's small
+    // pool, which tests running at once would exhaust.
+    TABLES.call_once(|| common::ensure_plugin_tables(app, IMAGE_STYLES));
     app
 }
 
@@ -204,7 +207,7 @@ fn header_of(resp: &axum::response::Response, name: header::HeaderName) -> Strin
         .to_string()
 }
 
-async fn body(resp: axum::response::Response) -> Vec<u8> {
+async fn bytes(resp: axum::response::Response) -> Vec<u8> {
     to_bytes(resp.into_body(), usize::MAX)
         .await
         .expect("body")
@@ -269,7 +272,7 @@ fn a_derivative_is_served_as_the_format_it_is_written_in() {
             let resp = get(app, &url).await;
             assert_eq!(resp.status(), StatusCode::OK, "{url}");
             assert_eq!(header_of(&resp, header::CONTENT_TYPE), mime, "{url}");
-            let bytes = body(resp).await;
+            let bytes = bytes(resp).await;
             let sniffed = image::guess_format(&bytes).expect("an image");
             assert_eq!(sniffed.to_mime_type(), mime, "the bytes are {mime}: {url}");
             // Served from the store the second time, with the same type.
@@ -308,7 +311,7 @@ fn an_edited_style_serves_its_new_derivative() {
             cache.contains("max-age=31536000") && cache.contains("immutable"),
             "{cache}"
         );
-        let made = image::load_from_memory(&body(resp).await).unwrap();
+        let made = image::load_from_memory(&bytes(resp).await).unwrap();
         assert_eq!(made.width(), 4);
 
         // The edit, as the admin saves it: the table, then every server's
@@ -324,7 +327,7 @@ fn an_edited_style_serves_its_new_derivative() {
 
         let resp = get(app, &second).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let made = image::load_from_memory(&body(resp).await).unwrap();
+        let made = image::load_from_memory(&bytes(resp).await).unwrap();
         assert_eq!(made.width(), 6, "the new address serves the new derivative");
 
         // The old address, which a cached page holds, never serves the old
@@ -338,7 +341,7 @@ fn an_edited_style_serves_its_new_derivative() {
         let resp = get(app, &format!("/files/styles/{style}/{jpg}")).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(header_of(&resp, header::CACHE_CONTROL).contains("max-age=86400"));
-        let made = image::load_from_memory(&body(resp).await).unwrap();
+        let made = image::load_from_memory(&bytes(resp).await).unwrap();
         assert_eq!(made.width(), 6);
 
         // The sweep removes the first version's directory and keeps the
@@ -450,7 +453,7 @@ fn every_address_the_filter_emits_is_served() {
                 assert_eq!(resp.status(), StatusCode::OK, "{template}: {url}");
                 let want = kind.unwrap_or_else(|| "image/jpeg".to_string());
                 assert_eq!(header_of(&resp, header::CONTENT_TYPE), want, "{url}");
-                let bytes = body(resp).await;
+                let bytes = bytes(resp).await;
                 assert_eq!(
                     image::guess_format(&bytes).unwrap().to_mime_type(),
                     want,
@@ -497,5 +500,327 @@ fn a_set_makes_only_its_own_widths() {
             "{to}"
         );
         assert_eq!(get(app, &to).await.status(), StatusCode::OK);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The admin (defect 4)
+// ---------------------------------------------------------------------------
+
+/// A signed in account holding `permissions`, removed (with every file it
+/// uploaded) when the test ends. Returns its id and cookies.
+async fn account(app: &'static TestApp, permissions: &[&str]) -> (Uuid, String) {
+    let (id, cookies) = common::user_holding(app, "b478h", permissions).await;
+    common::defer_cleanup(move || async move {
+        let files: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM file_managed WHERE owner_id = $1")
+                .bind(id)
+                .fetch_all(&app.db)
+                .await
+                .unwrap_or_default();
+        for file in files {
+            let _ = app.state.files().delete(file).await;
+        }
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&app.db)
+            .await;
+    });
+    (id, cookies)
+}
+
+async fn get_as(app: &TestApp, path: &str, cookies: &str) -> axum::response::Response {
+    app.request_with_cookies(Request::get(path).body(Body::empty()).unwrap(), cookies)
+        .await
+}
+
+async fn post_as(
+    app: &TestApp,
+    path: &str,
+    body: String,
+    cookies: &str,
+) -> axum::response::Response {
+    app.request_with_cookies(
+        Request::post(path)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap(),
+        cookies,
+    )
+    .await
+}
+
+async fn text(resp: axum::response::Response) -> String {
+    String::from_utf8(bytes(resp).await).unwrap()
+}
+
+/// `fields` urlencoded after the form's own token and build id from `page`.
+fn submission(page: &str, form_id: &str, fields: &[(&str, &str)]) -> String {
+    let mut out = common::form_fields(page, form_id);
+    for (k, v) in fields {
+        out.push_str(&format!("&{k}={}", urlencoding::encode(v)));
+    }
+    out
+}
+
+const ADMIN: &[&str] = &["access administration pages", "administer image styles"];
+
+/// Every screen takes `administer image styles`: an account without it is
+/// refused, and so is an anonymous visitor, before anything is read.
+#[test]
+fn the_admin_takes_its_permission() {
+    run_test(async {
+        let app = ready();
+        let (_, without) = account(app, &["access administration pages"]).await;
+        let (_, with) = account(app, ADMIN).await;
+        for path in [
+            "/admin/config/image-styles",
+            "/admin/config/image-styles/add",
+            "/admin/config/image-styles/sets/add",
+            "/admin/config/image-styles/sets/card/edit",
+            "/admin/config/image-styles/preview?effects=[]",
+        ] {
+            let resp = get_as(app, path, &without).await;
+            assert!(
+                matches!(resp.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+                "{path} without the permission: {}",
+                resp.status()
+            );
+            let resp = get(app, path).await;
+            assert_ne!(resp.status(), StatusCode::OK, "{path} anonymously");
+        }
+        let resp = get_as(app, "/admin/config/image-styles", &with).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = text(resp).await;
+        // The seeded sets and styles are listed.
+        for seeded in ["card", "hero", "thumbnail", "content", "medium"] {
+            assert!(
+                html.contains(&format!("<code>{seeded}</code>")),
+                "{seeded}: {html}"
+            );
+        }
+    });
+}
+
+/// A write without the form's CSRF token is refused and writes nothing; a
+/// write without the permission is refused too.
+#[test]
+fn an_admin_write_needs_its_token_and_its_permission() {
+    run_test(async {
+        let app = ready();
+        let (_, with) = account(app, ADMIN).await;
+        let name = unique("b478h_nocsrf");
+        let body =
+            format!("name={name}&label=X&effect_1_type=scale&effect_1_width=40&op=Create+style");
+        let resp = post_as(app, "/admin/config/image-styles/add", body.clone(), &with).await;
+        assert_ne!(resp.status(), StatusCode::SEE_OTHER);
+        let (_, without) = account(app, &["access administration pages"]).await;
+        let resp = post_as(app, "/admin/config/image-styles/add", body, &without).await;
+        assert_ne!(resp.status(), StatusCode::SEE_OTHER);
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM image_style WHERE name = $1")
+            .bind(&name)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(stored, 0, "nothing was written");
+    });
+}
+
+/// A style made and edited in the admin: each save gives its derivative a
+/// new address, at once, which serves the new effects; then it is deleted.
+#[test]
+fn a_style_edited_in_the_admin_serves_its_new_version() {
+    run_test(async {
+        let app = ready();
+        let (_, cookies) = account(app, ADMIN).await;
+        let jpg = original(
+            app,
+            "admin.jpg",
+            &picture_bytes(20, 10, image::ImageFormat::Jpeg),
+        )
+        .await;
+        let name = unique("b478h_admin");
+        {
+            let name = name.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM image_style WHERE name = $1")
+                    .bind(&name)
+                    .execute(&app.db)
+                    .await;
+                let _ = image_style::reload(&app.db).await;
+            });
+        }
+
+        let page = text(get_as(app, "/admin/config/image-styles/add", &cookies).await).await;
+        let body = submission(
+            &page,
+            "image_style_form",
+            &[
+                ("name", &name),
+                ("label", "Admin probe"),
+                ("effect_1_type", "scale"),
+                ("effect_1_width", "8"),
+                ("output_format", "png"),
+                ("op", "Create style"),
+            ],
+        );
+        let resp = post_as(app, "/admin/config/image-styles/add", body, &cookies).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let first = image_style::derivative_url(&name, &jpg).unwrap();
+        assert!(first.contains(&format!("/{name}.")), "versioned: {first}");
+        let resp = get(app, &first).await;
+        assert_eq!(header_of(&resp, header::CONTENT_TYPE), "image/png");
+        assert_eq!(
+            image::load_from_memory(&bytes(resp).await).unwrap().width(),
+            8
+        );
+
+        let edit = format!("/admin/config/image-styles/{name}/edit");
+        let page = text(get_as(app, &edit, &cookies).await).await;
+        assert!(
+            page.contains("image-style-live"),
+            "the live preview is on the page"
+        );
+        let body = submission(
+            &page,
+            "image_style_form",
+            &[
+                ("label", "Admin probe"),
+                ("effect_1_type", "scale"),
+                ("effect_1_width", "12"),
+                ("output_format", "webp"),
+                ("op", "Save style"),
+            ],
+        );
+        let resp = post_as(app, &edit, body, &cookies).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let second = image_style::derivative_url(&name, &jpg).unwrap();
+        assert_ne!(first, second, "the save gave the style a new version");
+        let resp = get(app, &second).await;
+        assert_eq!(header_of(&resp, header::CONTENT_TYPE), "image/webp");
+        assert_eq!(
+            image::load_from_memory(&bytes(resp).await).unwrap().width(),
+            12
+        );
+        assert_eq!(get(app, &first).await.status(), StatusCode::FOUND);
+
+        let delete = format!("/admin/config/image-styles/{name}/delete");
+        let page = text(get_as(app, &delete, &cookies).await).await;
+        let body = submission(&page, "image_style_delete_form", &[("op", "Delete")]);
+        assert_eq!(
+            post_as(app, &delete, body, &cookies).await.status(),
+            StatusCode::SEE_OTHER
+        );
+        assert!(image_style::stored_style(&name).is_none());
+        assert_eq!(get(app, &second).await.status(), StatusCode::NOT_FOUND);
+    });
+}
+
+/// A set made, previewed, edited and deleted in the admin. Its edit page
+/// shows the `<picture>` it emits for the newest image the account may see;
+/// the live style preview draws that image through unsaved effects.
+#[test]
+fn a_set_is_managed_and_previewed_in_the_admin() {
+    run_test(async {
+        let app = ready();
+        let (owner, cookies) = account(app, ADMIN).await;
+        // The sample: an image this account uploaded.
+        app.state
+            .files()
+            .upload(
+                owner,
+                "b478h-sample.png",
+                "image/png",
+                &picture_bytes(40, 20, image::ImageFormat::Png),
+            )
+            .await
+            .expect("upload the sample");
+        let name = unique("b478h_aset");
+        {
+            let name = name.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM image_set WHERE name = $1")
+                    .bind(&name)
+                    .execute(&app.db)
+                    .await;
+                let _ = image_style::reload(&app.db).await;
+            });
+        }
+        let page = text(get_as(app, "/admin/config/image-styles/sets/add", &cookies).await).await;
+        let body = submission(
+            &page,
+            "image_set_form",
+            &[
+                ("name", &name),
+                ("label", "Admin set"),
+                ("widths", "10, 20"),
+                ("formats", "avif, original"),
+                ("fallback_width", "20"),
+                ("ratio", "1:1"),
+                ("fit", "crop"),
+                ("op", "Create set"),
+            ],
+        );
+        let resp = post_as(app, "/admin/config/image-styles/sets/add", body, &cookies).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let stored = image_style::image_set(&name).expect("in the registry at once");
+        assert_eq!(stored.widths, vec![10, 20]);
+
+        let edit = format!("/admin/config/image-styles/sets/{name}/edit");
+        let page = text(get_as(app, &edit, &cookies).await).await;
+        assert!(
+            page.contains("<picture><source type=\"image/avif\""),
+            "{page}"
+        );
+        assert!(
+            page.contains("width=\"20\" height=\"20\""),
+            "a 1:1 crop: {page}"
+        );
+        assert!(
+            page.contains("&lt;picture&gt;"),
+            "the markup is shown as text"
+        );
+
+        let body = submission(
+            &page,
+            "image_set_form",
+            &[
+                ("label", "Admin set"),
+                ("widths", "10"),
+                ("formats", "original"),
+                ("fallback_width", "10"),
+                ("ratio", "original"),
+                ("fit", "scale"),
+                ("op", "Save set"),
+            ],
+        );
+        assert_eq!(
+            post_as(app, &edit, body, &cookies).await.status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(image_style::image_set(&name).unwrap().widths, vec![10]);
+
+        // The live preview of unsaved effects, in the format they name.
+        let effects = urlencoding::encode(
+            r#"[{"type":"scale","width":10,"height":null,"output_format":"webp"}]"#,
+        );
+        let resp = get_as(
+            app,
+            &format!("/admin/config/image-styles/preview?effects={effects}"),
+            &cookies,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(header_of(&resp, header::CONTENT_TYPE), "image/webp");
+        assert_eq!(header_of(&resp, header::CACHE_CONTROL), "private, no-store");
+
+        let delete = format!("/admin/config/image-styles/sets/{name}/delete");
+        let page = text(get_as(app, &delete, &cookies).await).await;
+        let body = submission(&page, "image_style_delete_form", &[("op", "Delete")]);
+        assert_eq!(
+            post_as(app, &delete, body, &cookies).await.status(),
+            StatusCode::SEE_OTHER
+        );
+        assert!(image_style::image_set(&name).is_none());
     });
 }

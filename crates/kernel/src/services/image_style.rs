@@ -384,6 +384,11 @@ pub(crate) fn is_missing_table(e: &sqlx::Error) -> bool {
 ///
 /// When either table cannot be read; the registry is left as it was.
 pub async fn reload(pool: &PgPool) -> Result<()> {
+    // One reload at a time, each reading after the one before it put its
+    // snapshot in: two saves at once would otherwise let the slower read,
+    // taken before the other save committed, replace the newer snapshot.
+    static RELOADING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = RELOADING.lock().await;
     let styles = list_styles(pool).await?;
     let sets = super::image_set::list(pool).await?;
     replace(styles, sets);
