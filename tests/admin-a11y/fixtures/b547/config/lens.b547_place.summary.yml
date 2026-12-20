@@ -2,6 +2,7 @@ item_type: b547_place
 lens: summary
 fields:
 - field: title
+  label: hidden
 - field: field_lat
   look: open_in_maps
   label: hidden

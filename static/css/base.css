@@ -2120,6 +2120,31 @@ main.error-fallback {
 
 .sticky-bar__region .region { margin: 0; padding: 0; }
 
+/* A tile in the bar is part of the bar: no card of its own. */
+.sticky-bar__region .tile {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+}
+
+.sticky-bar__region .tile p { margin: 0; }
+
+/* Its heading is kept for screen readers; the bar has one line. */
+.sticky-bar__region .tile__title {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+
 .sticky-bar__button {
     flex: none;
     min-block-size: 36px;
