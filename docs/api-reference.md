@@ -755,6 +755,43 @@ DELETE /api/v1/batch/{id}
 
 **Response:** 204 No Content.
 
+### Export a Gather
+
+```
+POST /api/v1/gather/{query_id}/export
+X-CSRF-Token: <token>
+```
+
+Runs a stored gather over content items in the background, as the signed in
+user, into a private file. Every row is checked for item and field access as that
+user; the order is the item id. See
+[the batch executor for gathers](design/gather-batch-executor.md).
+
+**Response (202):**
+```json
+{"export_id": "<uuid>", "batch_id": "<uuid>", "download_url": "/api/v1/gather-export/<uuid>/download"}
+```
+
+Progress is `GET /api/v1/batch/{batch_id}` (`progress.processed` is the rows
+written; `progress.total` is `0` until the export completes).
+
+**Errors:** 401 when nobody is signed in; 403 when the CSRF token is missing or
+the user may not run the gather; 404 for a gather this site does not serve; 409
+when the user already has an export queued or running on this site; 422 when the
+gather cannot be exported (not over `item`, grouped, joined or network wide).
+
+### Download a Gather Export
+
+```
+GET /api/v1/gather-export/{id}/download
+```
+
+Streams the file (JSON Lines, one row per line) with `Cache-Control: no-store,
+private` and an attachment `Content-Disposition`, once, to the user who asked,
+on the site they asked from. 404 for anyone else, an administrator included; 409
+while the export runs; 410 once it was downloaded, expired (24 hours after it
+finished), failed or cancelled.
+
 ---
 
 ## API Tokens

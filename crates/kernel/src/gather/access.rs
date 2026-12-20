@@ -189,6 +189,61 @@ fn parse_uuid(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Op
         .and_then(|s| Uuid::parse_str(s).ok())
 }
 
+/// The item access decisions for one window of candidate rows, made as
+/// `viewer` (operation `view`).
+///
+/// The one place a gather row's item access is decided. The page path
+/// (`read_windows`) and the background export both build one per window and ask
+/// it row by row, so an export cannot drift from what the page shows: the same
+/// group facts, read once for the window, and the same authoritative
+/// `check_access`. A row that could not be rebuilt (`None`) cannot be checked
+/// and is denied.
+pub(crate) struct ViewAccess<'a> {
+    items: &'a crate::content::ItemService,
+    viewer: &'a UserContext,
+    groups: Option<crate::content::item_service::GroupPrefetch>,
+}
+
+impl<'a> ViewAccess<'a> {
+    /// Prepare the decisions for `candidates`. When group rules can apply to
+    /// the viewer (`group_aware`) their facts are read once, here, on `conn`.
+    pub(crate) async fn prepare(
+        items: &'a crate::content::ItemService,
+        viewer: &'a UserContext,
+        conn: &mut sqlx::PgConnection,
+        candidates: &[Option<Item>],
+        group_aware: bool,
+    ) -> ViewAccess<'a> {
+        let groups = if group_aware {
+            Some(items.group_prefetch(conn, candidates, "view", viewer).await)
+        } else {
+            None
+        };
+        Self {
+            items,
+            viewer,
+            groups,
+        }
+    }
+
+    /// Whether the viewer may see `item`.
+    pub(crate) async fn allows(&self, item: Option<&Item>) -> bool {
+        match (item, &self.groups) {
+            (Some(item), Some(groups)) => self
+                .items
+                .check_access_prefetched(item, "view", self.viewer, groups)
+                .await
+                .unwrap_or(false),
+            (Some(item), None) => self
+                .items
+                .check_access(item, "view", self.viewer)
+                .await
+                .unwrap_or(false),
+            (None, _) => false,
+        }
+    }
+}
+
 /// Reconstruct the access-relevant slice of an [`Item`] from a projected gather
 /// row (`row_to_json` output). Only the fields [`crate::content::ItemService::check_access`]
 /// reads are populated (id, type, author_id, status, stage_id, and the
