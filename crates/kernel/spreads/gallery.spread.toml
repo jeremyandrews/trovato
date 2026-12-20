@@ -65,3 +65,25 @@ name = "loop"
 label = "Loop: after the last image comes the first"
 type = "boolean"
 default = true
+
+[[settings]]
+name = "sequence"
+label = "Lightbox sequence"
+help = "This gallery steps through its own images; the page steps through every lightbox image on the page set to the page, in page order."
+type = "select"
+default = "self"
+options = [
+  { value = "self", label = "This gallery" },
+  { value = "page", label = "The whole page" },
+]
+
+[[settings]]
+name = "group_label"
+label = "Lightbox group label"
+help = "Above the caption: nothing, or the heading of the group the image sits under (the gather group, else the gallery's name)."
+type = "select"
+default = "none"
+options = [
+  { value = "none", label = "None" },
+  { value = "group", label = "The group heading" },
+]

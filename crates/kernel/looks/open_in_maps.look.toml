@@ -1,0 +1,98 @@
+# The `open_in_maps` look (docs/design/display.md, section 2): a place as a
+# button that opens a short list of links to it in the visitor's maps app
+# (Apple Maps, Google Maps, optionally OpenStreetMap), each with driving
+# directions from a start the builder sets. No map and no tiles: the links
+# are navigations, so nothing is loaded from another origin.
+#
+# It reads a point the way the kernel stores one: a plugin field kind's
+# value with `lat` and `lon` parts (and an optional `label` part), the shape
+# a geocoding caller writes (docs/design/slots.md, `geo.geocode`); or a Float
+# field holding the latitude, with `longitude_field` naming the Float field
+# beside it. Without a start (`origin_latitude` and `origin_longitude`) the
+# Apple link has no `source` and web Apple Maps asks the visitor where to
+# start; the Google link leaves `origin` out and uses the visitor's place.
+label = "Open in maps"
+accepts = ["plugin", "float"]
+behaviour = "open_in_maps"
+
+[[settings]]
+name = "latitude_field"
+label = "Latitude field"
+help = "Empty is this field: its `lat` part, or its value when it is a number."
+type = "field"
+types = ["float"]
+default = ""
+
+[[settings]]
+name = "longitude_field"
+label = "Longitude field"
+help = "Empty is this field's `lon` part. Needed when this field is a number."
+type = "field"
+types = ["float"]
+default = ""
+
+[[settings]]
+name = "label_field"
+label = "Place name field"
+help = "Empty is the point's own name, else the item's title."
+type = "field"
+types = ["text"]
+default = ""
+
+[[settings]]
+name = "button"
+label = "Button shows"
+type = "select"
+default = "label"
+options = [
+  { value = "label", label = "The place name" },
+  { value = "number", label = "A number from the row" },
+]
+
+[[settings]]
+name = "number_field"
+label = "Number field"
+help = "With the button showing a number: the field it reads (a pin number, a distance)."
+type = "field"
+types = ["integer", "float"]
+default = ""
+
+[[settings]]
+name = "apple"
+label = "Link to Apple Maps"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "google"
+label = "Link to Google Maps"
+type = "boolean"
+default = true
+
+[[settings]]
+name = "openstreetmap"
+label = "Link to OpenStreetMap"
+type = "boolean"
+default = false
+
+[[settings]]
+name = "origin_latitude"
+label = "Directions start: latitude"
+help = "Where directions start (the house, the station). Empty: the visitor's own place."
+type = "number"
+min = -90
+max = 90
+
+[[settings]]
+name = "origin_longitude"
+label = "Directions start: longitude"
+type = "number"
+min = -180
+max = 180
+
+[[settings]]
+name = "origin_label"
+label = "Directions start: name"
+type = "text"
+max_length = 120
+default = ""

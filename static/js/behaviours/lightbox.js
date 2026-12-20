@@ -9,13 +9,42 @@
 //   previous and next by buttons, Left and Right and a swipe, looping when
 //   `data-loop` is "true", a caption from `data-caption`, and a counter.
 //
+// The sequence. A set or a link with `data-sequence="self"` (the default)
+// steps through its own images. One with `data-sequence="page"` steps
+// through every lightbox image on the page whose sequence is `page`, in
+// document order, as one sequence that loops both ways, counted across the
+// page ("5 of 55"). It is read at each opening, so rows a `load_more`
+// appended join it. Links in a carousel's clones (`data-clone`) are left
+// out: their twins on the real slides are in it once.
+//
+// The caption. The dialog shows the group label, then the caption, and
+// with neither the image's alt text. The caption is the link's
+// `data-caption`; the group label, when the set or link says
+// `data-group-label="group"`, is the `data-lightbox-group` of the nearest
+// element around the link that carries one: a gather group's section, a
+// lens group, or the spread itself, each written by the kernel from the
+// display plan, never read from headings on the page.
+//
+// Motion. A move is a crossfade of 240 ms, the incoming image drifting
+// 32 px from the side it comes from (ease out, mirrored right to left);
+// with `prefers-reduced-motion: reduce`, a 120 ms fade with no drift. The
+// timings live in base.css; a new move removes the image still leaving and
+// fades out the one arriving from wherever it is, so presses never queue.
+//
+// Loading. The image box is the dialog's stage, a fixed size, the image
+// fitted inside it; so the dialog first shows what the link already shows
+// (the thumbnail, at the stage's size), then swaps in the full file in
+// place once `img.decode()` says it is ready: no flash, no size change.
+// The next and previous full files are fetched and decoded ahead.
+//
 // The dialog follows the WAI ARIA modal dialog pattern: a native `dialog`
 // opened with showModal() (the page behind is inert), labelled by the
 // caption or "Image N of M", focus on the close button when it opens, Tab
 // and Shift+Tab wrap inside it, Escape closes it, and focus returns to the
-// link that opened it. Labels come translated from the set's data
-// attributes; an image look's link uses the set's labels when the page has
-// a gallery, else the English ones.
+// link that opened it. Each move is announced (group label, caption,
+// position) through one polite live region. Labels come translated from
+// the data attributes of the set or link that opened it, else the English
+// ones.
 
 const DEFAULTS = {
   dialog: "Image {index} of {total}",
@@ -24,6 +53,9 @@ const DEFAULTS = {
   previous: "Previous image",
   next: "Next image",
 };
+
+// The drift, in CSS pixels; the durations are in base.css.
+const DRIFT = 32;
 
 const fill = (pattern, values) => pattern.replace(/\{(\w+)\}/g, (all, key) => (key in values ? String(values[key]) : all));
 
@@ -38,11 +70,78 @@ const labelsOf = (box) => {
 };
 
 const rtl = (element) => getComputedStyle(element).direction === "rtl";
+const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// The set a gallery link belongs to; null for an image look's link.
+const setOf = (link) => (link.hasAttribute("data-lightbox-item") ? link.closest("[data-lightbox-set]") : null);
+// The element whose settings a link follows: its set, else itself.
+const ownerOf = (link) => setOf(link) || link;
+const sequenceOf = (link) => (ownerOf(link).dataset.sequence === "page" ? "page" : "self");
+
+// A link in a carousel's clone is not a second image.
+const live = (link) => !link.closest("[data-clone]");
+
+// Every lightbox link on the page whose sequence is `page`, in document order.
+function pageSequence() {
+  return [...document.querySelectorAll('a[data-lightbox-item], a[data-behaviour="lightbox"]')].filter(
+    (link) => live(link) && (link.hasAttribute("data-lightbox-item") ? setOf(link) !== null : true) && sequenceOf(link) === "page",
+  );
+}
+
+// What the dialog shows for one link.
+function describe(link) {
+  const thumb = link.querySelector("img");
+  const owner = ownerOf(link);
+  let group = "";
+  if (owner.dataset.groupLabel === "group") {
+    const holder = link.closest("[data-lightbox-group]");
+    group = holder ? holder.getAttribute("data-lightbox-group").trim() : "";
+  }
+  return {
+    href: link.getAttribute("href"),
+    thumb,
+    alt: thumb ? thumb.alt : "",
+    caption: (link.dataset.caption || "").trim(),
+    group,
+  };
+}
+
+// Full files decoded so far, and those on their way.
+const decoded = new Set();
+const pending = new Map();
+
+function decode(href) {
+  if (decoded.has(href)) return Promise.resolve(true);
+  if (pending.has(href)) return pending.get(href);
+  const loader = new Image();
+  loader.decoding = "async";
+  loader.src = href;
+  const done = loader
+    .decode()
+    .then(() => {
+      decoded.add(href);
+      return true;
+    })
+    .catch(() => false)
+    .finally(() => pending.delete(href));
+  pending.set(href, done);
+  return done;
+}
+
+// The address the dialog draws first: the full file when it is already
+// decoded, else what the link's own image already shows, else the full
+// file (nothing better is loaded).
+function firstSource(item) {
+  if (decoded.has(item.href)) return item.href;
+  const thumb = item.thumb;
+  if (thumb && thumb.complete && thumb.naturalWidth > 0 && thumb.currentSrc) return thumb.currentSrc;
+  return item.href;
+}
 
 let dialog = null;
 let parts = null;
-// What is shown: the links of the set, the index of the one shown, whether
-// it loops, the labels, and the link that opened it.
+// What is shown: the links, the index of the one shown, whether it loops,
+// the labels, the link that opened it, and the image element on stage.
 let shown = null;
 
 function build() {
@@ -62,7 +161,6 @@ function build() {
   const counter = document.createElement("p");
   counter.className = "lightbox__counter";
   counter.id = "lightbox-counter";
-  counter.setAttribute("aria-live", "polite");
   const next = document.createElement("button");
   next.type = "button";
   next.className = "lightbox__button lightbox__next";
@@ -70,15 +168,26 @@ function build() {
   bar.append(nav, close);
   const figure = document.createElement("figure");
   figure.className = "lightbox__figure";
-  const image = document.createElement("img");
-  image.className = "lightbox__image";
+  const stage = document.createElement("div");
+  stage.className = "lightbox__stage";
   const caption = document.createElement("figcaption");
   caption.className = "lightbox__caption";
   caption.id = "lightbox-caption";
-  figure.append(image, caption);
-  dialog.append(bar, figure);
+  const group = document.createElement("span");
+  group.className = "lightbox__group";
+  const text = document.createElement("span");
+  text.className = "lightbox__text";
+  caption.append(group, text);
+  figure.append(stage, caption);
+  // One polite live region says each move: the group label, the caption
+  // and the position, in that order.
+  const status = document.createElement("p");
+  status.className = "lightbox__status visually-hidden";
+  status.setAttribute("aria-live", "polite");
+  status.setAttribute("aria-atomic", "true");
+  dialog.append(bar, figure, status);
   document.body.append(dialog);
-  parts = { close, previous, next, counter, image, caption, nav };
+  parts = { close, previous, next, counter, stage, caption, group, text, nav, status };
 
   close.addEventListener("click", () => dialog.close());
   previous.addEventListener("click", () => step(-1));
@@ -117,11 +226,11 @@ function build() {
   });
   // A horizontal swipe on the image moves to the next or previous image.
   let start = null;
-  image.addEventListener("pointerdown", (event) => {
+  stage.addEventListener("pointerdown", (event) => {
     if (event.pointerType === "mouse") return;
     start = { x: event.clientX, y: event.clientY };
   });
-  image.addEventListener("pointerup", (event) => {
+  stage.addEventListener("pointerup", (event) => {
     if (!start) return;
     const dx = event.clientX - start.x;
     const dy = event.clientY - start.y;
@@ -130,35 +239,106 @@ function build() {
     const forward = rtl(dialog) ? dx > 0 : dx < 0;
     step(forward ? 1 : -1);
   });
-  image.addEventListener("pointercancel", () => {
+  stage.addEventListener("pointercancel", () => {
     start = null;
   });
   dialog.addEventListener("close", () => {
     const opener = shown && shown.opener;
     shown = null;
-    parts.image.removeAttribute("src");
+    parts.stage.replaceChildren();
     if (opener && opener.isConnected) opener.focus();
   });
 }
 
-function show(index) {
+function imageFor(item) {
+  const image = document.createElement("img");
+  image.className = "lightbox__image";
+  image.alt = item.alt;
+  image.decoding = "async";
+  image.src = firstSource(item);
+  return image;
+}
+
+// Put `image` on stage: at once when `by` is 0, else as a crossfade from
+// the side the move comes from.
+function place(image, by) {
+  const stage = parts.stage;
+  const current = shown.image;
+  if (!current || by === 0) {
+    stage.replaceChildren(image);
+    shown.image = image;
+    return;
+  }
+  // The image still leaving from an earlier move goes now: a move never
+  // waits for the one before it.
+  for (const old of stage.querySelectorAll(".lightbox__image[data-leaving]")) old.remove();
+  const reduce = reducedMotion();
+  const side = (rtl(dialog) ? -1 : 1) * Math.sign(by);
+  image.dataset.entering = "";
+  image.style.transition = "none";
+  image.style.opacity = "0";
+  image.style.transform = reduce ? "none" : `translateX(${DRIFT * side}px)`;
+  stage.append(image);
+  // Read the layout so the start state is drawn before the transition.
+  void image.getBoundingClientRect();
+  image.style.transition = "";
+  image.style.opacity = "1";
+  image.style.transform = "none";
+  // The image that was arriving or shown leaves from where it is now.
+  delete current.dataset.entering;
+  current.dataset.leaving = "";
+  current.alt = "";
+  current.style.opacity = "0";
+  current.style.transform = reduce ? "none" : `translateX(${-DRIFT * side}px)`;
+  const gone = () => current.remove();
+  current.addEventListener("transitionend", (event) => {
+    if (event.propertyName === "opacity") gone();
+  });
+  // Without a transition (none drawn, a hidden tab) it still goes.
+  setTimeout(gone, 600);
+  image.addEventListener("transitionend", (event) => {
+    if (event.propertyName === "opacity") delete image.dataset.entering;
+  });
+  shown.image = image;
+}
+
+function show(index, by) {
   const { links, loop, labels } = shown;
   const total = links.length;
   shown.index = loop ? (index + total) % total : Math.max(0, Math.min(total - 1, index));
-  const link = links[shown.index];
-  const img = link.querySelector("img");
-  parts.image.src = link.getAttribute("href");
-  parts.image.alt = img ? img.alt : "";
-  const caption = link.dataset.caption || "";
-  parts.caption.textContent = caption;
-  parts.caption.hidden = !caption;
+  const item = describe(links[shown.index]);
+  const image = imageFor(item);
+  place(image, by);
+  // The full file replaces what the link showed, in place, once decoded.
+  if (image.getAttribute("src") !== item.href) {
+    const wanted = shown;
+    decode(item.href).then((ok) => {
+      if (ok && shown === wanted && image.isConnected && !image.hasAttribute("data-leaving")) image.src = item.href;
+    });
+  }
+  // The neighbours' full files, ahead of the next move.
+  if (total > 1) {
+    for (const near of [shown.index + 1, shown.index - 1]) {
+      const at = (near + total) % total;
+      if (loop || at === near) decode(links[at].getAttribute("href"));
+    }
+  }
+  const caption = item.caption || (item.group ? "" : item.alt);
+  parts.group.textContent = item.group;
+  parts.group.hidden = !item.group;
+  parts.text.textContent = caption;
+  parts.text.hidden = !caption;
+  const named = Boolean(item.group || caption);
+  parts.caption.hidden = !named;
   const position = { index: shown.index + 1, total };
-  parts.counter.textContent = fill(labels.position, position);
+  const where = fill(labels.position, position);
+  parts.counter.textContent = where;
   parts.nav.hidden = total < 2;
   parts.previous.disabled = !loop && shown.index === 0;
   parts.next.disabled = !loop && shown.index === total - 1;
+  parts.status.textContent = [item.group, caption, total > 1 ? where : ""].filter(Boolean).join(". ");
   // Named by the caption, else by "Image N of M".
-  if (caption) {
+  if (named) {
     dialog.removeAttribute("aria-label");
     dialog.setAttribute("aria-labelledby", parts.caption.id);
   } else {
@@ -168,9 +348,12 @@ function show(index) {
 }
 
 function step(by) {
-  if (!shown) return;
+  if (!shown) return false;
   const before = shown.index;
-  show(shown.index + by);
+  const total = shown.links.length;
+  const target = shown.index + by;
+  if (!shown.loop && (target < 0 || target >= total)) return false;
+  show(target, by);
   // A disabled button never keeps focus: it moves to the other one.
   if (document.activeElement && document.activeElement.disabled) {
     (by > 0 ? parts.previous : parts.next).focus();
@@ -180,31 +363,50 @@ function step(by) {
 
 function open(links, index, loop, labels, opener) {
   if (!dialog) build();
-  shown = { links, index, loop, labels, opener };
+  shown = { links, index, loop, labels, opener, image: null };
   parts.close.setAttribute("aria-label", labels.close);
   parts.previous.setAttribute("aria-label", labels.previous);
   parts.next.setAttribute("aria-label", labels.next);
   parts.previous.textContent = rtl(document.documentElement) ? "›" : "‹";
   parts.next.textContent = rtl(document.documentElement) ? "‹" : "›";
-  show(index);
+  show(index, 0);
   dialog.showModal();
   parts.close.focus();
 }
 
 const plainClick = (event) => !(event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
 
+// The page's first set, whose labels an image look's link without labels
+// of its own borrows.
 const firstSet = document.querySelector('[data-behaviour="lightbox"][data-lightbox-set]');
 
+// Open `link`: in the page's sequence, or in its own set, or alone.
+function openFrom(link, set) {
+  const owner = set || link;
+  const labels = labelsOf(owner.hasAttribute("data-label-close") ? owner : set || firstSet);
+  if (sequenceOf(link) === "page") {
+    const links = pageSequence();
+    const at = links.indexOf(link);
+    if (at >= 0) {
+      open(links, at, true, labels, link);
+      return;
+    }
+  }
+  if (set) {
+    // Read at each click, so rows `load_more` appended join the set.
+    const links = [...set.querySelectorAll("a[data-lightbox-item]")].filter(live);
+    open(links, Math.max(0, links.indexOf(link)), set.dataset.loop !== "false", labels, link);
+  } else {
+    open([link], 0, false, labels, link);
+  }
+}
+
 for (const set of document.querySelectorAll('[data-behaviour="lightbox"][data-lightbox-set]')) {
-  const labels = labelsOf(set);
-  const loop = set.dataset.loop !== "false";
   set.addEventListener("click", (event) => {
     const link = event.target.closest("a[data-lightbox-item]");
     if (!link || !set.contains(link) || !plainClick(event)) return;
-    // Read at each click, so rows `load_more` appended join the set.
-    const links = [...set.querySelectorAll("a[data-lightbox-item]")];
     event.preventDefault();
-    open(links, links.indexOf(link), loop, labels, link);
+    openFrom(link, set);
   });
 }
 
@@ -212,6 +414,6 @@ for (const link of document.querySelectorAll('a[data-behaviour="lightbox"]')) {
   link.addEventListener("click", (event) => {
     if (!plainClick(event)) return;
     event.preventDefault();
-    open([link], 0, false, labelsOf(firstSet), link);
+    openFrom(link, null);
   });
 }

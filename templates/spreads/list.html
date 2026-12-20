@@ -10,19 +10,19 @@
     <h{{ heading.level }} class="spread__group-heading post-list__group-label">{{ heading.label }}</h{{ heading.level }}>
     {% endfor %}
     {% if style == "plain" %}
-    <div class="spread-list__items">
+    <div class="spread-list__items"{% if section.headings | length > 0 %} data-lightbox-group="{{ section.headings | last | get(key="label") }}"{% endif %}>
         {% for row in section.rows %}
         <div class="spread-list__item"{% if row.more %} data-more{% endif %}>{{ row.html | safe }}</div> {# SAFE: plan produced row html (lens template or looks) #}
         {% endfor %}
     </div>
     {% elif style == "ol" %}
-    <ol class="spread-list__items">
+    <ol class="spread-list__items"{% if section.headings | length > 0 %} data-lightbox-group="{{ section.headings | last | get(key="label") }}"{% endif %}>
         {% for row in section.rows %}
         <li class="spread-list__item"{% if row.more %} data-more{% endif %}>{{ row.html | safe }}</li> {# SAFE: plan produced row html (lens template or looks) #}
         {% endfor %}
     </ol>
     {% else %}
-    <ul class="spread-list__items">
+    <ul class="spread-list__items"{% if section.headings | length > 0 %} data-lightbox-group="{{ section.headings | last | get(key="label") }}"{% endif %}>
         {% for row in section.rows %}
         <li class="spread-list__item"{% if row.more %} data-more{% endif %}>{{ row.html | safe }}</li> {# SAFE: plan produced row html (lens template or looks) #}
         {% endfor %}
