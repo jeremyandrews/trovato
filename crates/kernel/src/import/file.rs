@@ -224,10 +224,21 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
         Err(e) => return Err(e),
     };
 
+    // An image's upright size, from the bytes already read, for the `width`
+    // and `height` its pictures are drawn with (B478h).
+    let (width, height): (Option<i32>, Option<i32>) = wanted
+        .filemime
+        .starts_with("image/")
+        .then(|| crate::services::image_style::upright_dimensions(&data))
+        .flatten()
+        .and_then(|(w, h)| Some((i32::try_from(w).ok()?, i32::try_from(h).ok()?)))
+        .unzip();
+
     if stored.is_some() {
         sqlx::query(
             "UPDATE file_managed SET owner_id = $2, filename = $3, filemime = $4, filesize = $5, \
-             status = $6, created = $7, changed = $7, scan_verdict = $8, scan_provider = $9 WHERE id = $1",
+             status = $6, created = $7, changed = $7, scan_verdict = $8, scan_provider = $9, \
+             width = $10, height = $11 WHERE id = $1",
         )
         .bind(r.id)
         .bind(wanted.owner_id)
@@ -238,6 +249,8 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
         .bind(wanted.created)
         .bind(scanned.verdict)
         .bind(&scanned.provider)
+        .bind(width)
+        .bind(height)
         .execute(&mut *run.tx)
         .await
         .context("failed to update the file")?;
@@ -246,8 +259,8 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
 
     sqlx::query(
         "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
-         created, changed, tenant_id, scan_verdict, scan_provider) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11)",
+         created, changed, tenant_id, scan_verdict, scan_provider, width, height) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11, $12, $13)",
     )
     .bind(r.id)
     .bind(wanted.owner_id)
@@ -260,6 +273,8 @@ pub(crate) async fn import_file(run: &mut Run<'_>, mut r: FileRecord) -> Result<
     .bind(run.tenant)
     .bind(scanned.verdict)
     .bind(&scanned.provider)
+    .bind(width)
+    .bind(height)
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the file")?;
