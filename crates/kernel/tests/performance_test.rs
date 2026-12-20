@@ -1843,3 +1843,296 @@ fn count_files_round_trip_independently() {
     assert_eq!(std::fs::read(other).expect("other case"), before);
     assert_eq!(dir.path().read_dir().expect("cases").count(), 2);
 }
+
+/// The item types the B547 page is measured over: a photo with an image,
+/// and a place with a latitude and a longitude.
+const B547_PHOTO: &str = "perf_b547_photo";
+const B547_PLACE: &str = "perf_b547_place";
+
+/// A page with three galleries whose lightbox is one page wide sequence
+/// (B547: the gather's own and two gather tiles in Content top) and a list
+/// of places drawn with `open_in_maps` (a tile in Content bottom) costs the
+/// same at 5 and at 20 rows each: the same statements, the same number of
+/// times, and no plugin call for any row. The sequence, the group labels
+/// and the maps links are markup the plan writes from rows it already has.
+///
+/// The test makes its two types, 20 photos with uploaded images, 20 places,
+/// the places' `summary` lens, the gathers and the tiles while it holds the
+/// site alone, and removes them before it lets go.
+#[test]
+fn page_wide_lightbox_galleries_and_a_maps_list_cost_the_same_at_5_and_20_rows() {
+    use trovato_kernel::models::tile::{CreateTile, Tile};
+    use trovato_sdk::types::{FieldDefinition, FieldType};
+    run_test(async {
+        let _rows = COMMENT_ROWS.lock().await;
+        let site = shared_site();
+        let app = &site.app;
+        let admin = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let alone = site.alone().await;
+
+        for item_type in [B547_PHOTO, B547_PLACE] {
+            app.cleanup_content_type_on_exit(item_type);
+            let pool = app.db.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                    .bind(item_type)
+                    .execute(&pool)
+                    .await;
+            });
+        }
+        {
+            let pool = app.db.clone();
+            common::defer_cleanup(move || async move {
+                let _ = trovato_kernel::display::store::delete(&pool, B547_PLACE, "summary").await;
+            });
+        }
+        let photo_fields = vec![FieldDefinition::new("field_image", FieldType::File)];
+        let place_fields = vec![
+            FieldDefinition::new("field_lat", FieldType::Float),
+            FieldDefinition::new("field_lon", FieldType::Float),
+        ];
+        for (item_type, label, fields) in [
+            (B547_PHOTO, "Page lightbox photo probe", &photo_fields),
+            (B547_PLACE, "Maps place probe", &place_fields),
+        ] {
+            app.state
+                .content_types()
+                .replace(
+                    item_type,
+                    label,
+                    None,
+                    serde_json::json!({ "fields": serde_json::to_value(fields).unwrap() }),
+                )
+                .await
+                .unwrap();
+        }
+        let lens: trovato_kernel::display::lens::LensConfig = serde_json::from_value(serde_json::json!({
+            "fields": [
+                { "field": "title" },
+                { "field": "field_lat", "look": "open_in_maps", "label": "hidden", "settings": {
+                    "longitude_field": "field_lon", "openstreetmap": true,
+                    "origin_latitude": 43.47, "origin_longitude": 11.04, "origin_label": "The house",
+                } },
+            ],
+        }))
+        .expect("the places' lens");
+        trovato_kernel::display::store::save(&app.db, B547_PLACE, "summary", &lens, &place_fields)
+            .await
+            .unwrap()
+            .expect("a valid lens");
+
+        let create = |item_type: &str, title: String, fields: serde_json::Value| {
+            trovato_kernel::models::CreateItem {
+                item_type: item_type.to_string(),
+                title,
+                author_id: uuid::Uuid::nil(),
+                status: Some(1),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(fields),
+                stage_id: Some(trovato_kernel::models::stage::LIVE_STAGE_ID),
+                language: Some("en".to_string()),
+                log: None,
+            }
+        };
+        let mut files = Vec::new();
+        let mut items = Vec::new();
+        for n in 1..=20 {
+            let up = app
+                .state
+                .files()
+                .upload(
+                    uuid::Uuid::nil(),
+                    &format!("perf-b547-{n}.png"),
+                    "image/png",
+                    &small_png(),
+                )
+                .await
+                .unwrap();
+            let file_id = up.id;
+            let store = app.state.files().clone();
+            common::defer_cleanup(move || async move {
+                let _ = store.delete(file_id).await;
+            });
+            files.push(file_id);
+            let photo = create(
+                B547_PHOTO,
+                format!("Room photo {n}"),
+                serde_json::json!({ "field_image": file_id.to_string() }),
+            );
+            items.push(app.state.items().create(photo, &admin).await.unwrap().id);
+            let place = create(
+                B547_PLACE,
+                format!("Place {n}"),
+                serde_json::json!({ "field_lat": 43.0 + f64::from(n) / 100.0, "field_lon": 11.0 + f64::from(n) / 100.0 }),
+            );
+            items.push(app.state.items().create(place, &admin).await.unwrap().id);
+        }
+
+        let gallery = |query_id: &str, items: u32| {
+            let mut query = lens_listing(query_id, items, "/unused.xml");
+            query.display.feed = None;
+            query.definition.item_type = Some(B547_PHOTO.to_string());
+            query.display.layout = serde_json::from_value(serde_json::json!({
+                "spread": { "name": "gallery", "settings": {
+                    "image_field": "field_image", "caption_field": "title",
+                    "sequence": "page", "group_label": "group",
+                } },
+                "row": { "lens": "card" },
+            }))
+            .expect("gallery layout");
+            query
+        };
+        let places = |query_id: &str, items: u32| {
+            let mut query = lens_listing(query_id, items, "/unused.xml");
+            query.display.feed = None;
+            query.definition.item_type = Some(B547_PLACE.to_string());
+            query.display.layout = serde_json::from_value(serde_json::json!({
+                "spread": { "name": "list" },
+                "row": { "lens": "summary" },
+            }))
+            .expect("list layout");
+            query
+        };
+        let queries = [
+            gallery("perf_b547_5", 5),
+            gallery("perf_b547_20", 20),
+            places("perf_b547_places_5", 5),
+            places("perf_b547_places_20", 20),
+        ];
+        for query in &queries {
+            let gather = std::sync::Arc::clone(app.state.gather());
+            let id = query.query_id.clone();
+            common::defer_cleanup(move || async move {
+                let _ = gather.delete_query(&id).await;
+            });
+            app.state
+                .gather()
+                .register_query(query.clone())
+                .await
+                .expect("register the gather");
+        }
+        // On each page, two more galleries in Content top and the places in
+        // Content bottom, each as many rows as the page's own gallery.
+        let mut tiles = Vec::new();
+        for n in [5u32, 20] {
+            let path = format!("/gather/perf_b547_{n}");
+            for (name, region, query_id) in [
+                (
+                    format!("perf_b547_a_{n}"),
+                    "content_top",
+                    format!("perf_b547_{n}"),
+                ),
+                (
+                    format!("perf_b547_b_{n}"),
+                    "content_top",
+                    format!("perf_b547_{n}"),
+                ),
+                (
+                    format!("perf_b547_maps_{n}"),
+                    "content_bottom",
+                    format!("perf_b547_places_{n}"),
+                ),
+            ] {
+                let tile = Tile::create(
+                    &app.db,
+                    CreateTile {
+                        machine_name: name.clone(),
+                        label: name,
+                        region: Some(region.to_string()),
+                        tile_type: Some("gather_query".to_string()),
+                        config: Some(serde_json::json!({ "query_id": query_id, "items": n })),
+                        visibility: Some(serde_json::json!({ "paths": [path.clone()] })),
+                        weight: Some(0),
+                        status: Some(1),
+                        plugin: None,
+                        stage_id: Some(trovato_kernel::models::stage::LIVE_STAGE_ID),
+                    },
+                )
+                .await
+                .expect("create tile");
+                let pool = app.db.clone();
+                let id = tile.id;
+                common::defer_cleanup(move || async move {
+                    let _ = Tile::delete(&pool, id).await;
+                });
+                tiles.push(id);
+            }
+        }
+        common::settle_cache_generations().await;
+
+        let mut visits = Vec::new();
+        for (page, path) in [
+            ("page_lightbox_maps_5", "/gather/perf_b547_5"),
+            ("page_lightbox_maps_20", "/gather/perf_b547_20"),
+        ] {
+            for caches in BOTH {
+                visits.push(alone.visit(page, Visitor::Anonymous, caches, path).await);
+            }
+        }
+
+        // Remove everything before any other test may visit.
+        for id in tiles {
+            Tile::delete(&app.db, id).await.expect("remove the tile");
+        }
+        for query in &queries {
+            app.state
+                .gather()
+                .delete_query(&query.query_id)
+                .await
+                .expect("remove the gather");
+        }
+        for id in items {
+            app.state.items().delete(id, &admin).await.unwrap();
+        }
+        trovato_kernel::display::store::delete(&app.db, B547_PLACE, "summary")
+            .await
+            .unwrap();
+        for item_type in [B547_PHOTO, B547_PLACE] {
+            sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(item_type)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            app.state.content_types().invalidate(item_type);
+        }
+        for id in files {
+            app.state.files().delete(id).await.unwrap();
+        }
+        common::settle_cache_generations().await;
+        drop(alone);
+
+        // 5 cold, warm; 20 cold, warm.
+        for (i, visit) in visits.iter().enumerate() {
+            let rows = if i < 2 { 5 } else { 20 };
+            for (marker, want) in [
+                ("data-lightbox-item", rows * 3),
+                ("data-sequence=\"page\"", 3),
+                ("data-behaviour=\"open_in_maps\"", rows),
+                ("&amp;mode=driving", rows),
+            ] {
+                assert_eq!(
+                    visit.body.matches(marker).count(),
+                    want,
+                    "{} {marker}: {}",
+                    visit.key,
+                    visit.body
+                );
+            }
+            check(visit);
+        }
+        for (five, twenty) in [(0, 2), (1, 3)] {
+            let (a, b) = (&visits[five].counts, &visits[twenty].counts);
+            assert_eq!(
+                a.statements, b.statements,
+                "{} and {} run different statements",
+                visits[five].key, visits[twenty].key
+            );
+            assert_eq!(a.queries, b.queries, "{}", visits[twenty].key);
+            assert_eq!(a.plugin_calls, b.plugin_calls, "{}", visits[twenty].key);
+        }
+    });
+}
