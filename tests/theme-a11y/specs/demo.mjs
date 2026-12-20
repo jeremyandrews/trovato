@@ -1,13 +1,14 @@
 // What every spec shares: the theme under test, its palettes and budget,
 // the demo pages, and switching the demo sites' settings.
 import { test as base, expect } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { get } from 'node:http';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '../../..');
 export const results = join(root, 'tests/theme-a11y/test-results');
@@ -86,7 +87,7 @@ export const defaultsLoadFonts = Object.values(defaultFaces).some((font) => !fon
 
 // The site each theme's signature is drawn for (docs/design/themes.md,
 // "Demo content (part (f))").
-const signature = process.env.THEME_SITE || { foglio: 'family', locanda: 'venue', rivista: 'magazine' }[theme];
+const signature = process.env.THEME_SITE || { foglio: 'family', locanda: 'venue', rivista: 'magazine', bolina: 'sailing' }[theme];
 if (!signature) throw new Error(`no signature site for ${theme}: set THEME_SITE`);
 
 const port = process.env.THEME_A11Y_PORT || '3000';
@@ -187,14 +188,17 @@ export async function useSettings(settings) {
   const changed = effective(settings) !== effective(JSON.parse(last));
   const before = new Map();
   for (const host of sites) before.set(host, await served(host));
+  // Every site at once: each call spends most of its time starting up.
   try {
-    for (const host of sites) {
-      execFileSync(
-        process.env.TROVATO || 'target/debug/trovato',
-        ['theme', 'set', host, theme, '--settings', file],
-        { cwd: root, stdio: 'pipe' },
-      );
-    }
+    await Promise.all(
+      sites.map((host) =>
+        promisify(execFile)(
+          process.env.TROVATO || 'target/debug/trovato',
+          ['theme', 'set', host, theme, '--settings', file],
+          { cwd: root },
+        ),
+      ),
+    );
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

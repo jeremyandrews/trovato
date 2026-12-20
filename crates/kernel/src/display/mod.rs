@@ -43,6 +43,7 @@ pub mod lens;
 pub mod lint;
 pub mod listing;
 pub mod load;
+pub mod log;
 pub mod looks;
 pub mod plan;
 pub mod plugin_output;

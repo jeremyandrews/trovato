@@ -8,6 +8,8 @@
         <h1>{{ site_name | default(value="Trovato") }}</h1>
         {% if site_slogan %}<p class="front-hero__slogan">{{ site_slogan }}</p>{% endif %}
     </div>
+    {#- A theme whose signature is the newest post (`latest`) draws it here. #}
+    {%- if latest is defined %}{% include "elements/latest-entry.html" ignore missing %}{% endif %}
 
     {% if content %}
     <div class="front-content">

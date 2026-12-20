@@ -24,6 +24,10 @@ pub mod webfont;
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+mod bolina_tests;
+#[cfg(test)]
+// Tests are allowed to use unwrap/expect freely.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod fonts_tests;
 
 pub use engine::{
