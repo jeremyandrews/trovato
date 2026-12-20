@@ -2556,11 +2556,11 @@ these places, and the code was followed (each amended above):
 | Item page canonical and Open Graph links | `routes/item.rs` (`PageMeta::for_item`) | per site |
 | Front page canonical link | `routes/helpers.rs` (`PageMeta::for_path`) | per site |
 | Comment notice item link | `routes/comment.rs` `comment_mail_context` | per site |
-| Group invitation links | `group/flows.rs` `group_url`, `my_groups_url` | network wide (follow up) |
-| Account verification, password reset, account admin mail | `routes/auth.rs`, `routes/password_reset.rs`, `routes/admin_user.rs` | per site |
-| Plugin mail unsubscribe link | `host/mail.rs` | network wide (accounts) |
+| Group invitation links | `group/flows.rs` `group_url`, `my_groups_url` | per site (BG39) |
+| Account verification, password reset, account admin mail | `routes/auth.rs`, `routes/password_reset.rs`, `routes/admin_user.rs` | per site, address resolved at send (BG39) |
+| Plugin mail unsubscribe link and footer | `host/mail.rs` | per site (BG39); the token stays network wide |
 | WebAuthn relying party | `state.rs` (`build_webauthn`) | network wide |
-| Form action origin kept by `full_html` | `content/filter.rs` `set_site_origin` | network wide (follow up) |
+| Form action origin kept by `full_html` | `content/filter.rs` `set_site_origin` | network wide: the filter is a process wide function with no directory or site at hand, so on a site an absolute action to its own address is dropped (the safe side); BG39 decided to leave it |
 | Boot warning for an unusable `SITE_URL` | `main.rs` (`SiteProblems::log`) | network wide |
 
 **What changed.** `AppState::base_url` gives the request's site its
@@ -3336,3 +3336,57 @@ a value read before a write never outlives the write's clear; a broken
 front page is logged once per site and path. Moving the rewrite inside the tenant layer was rejected
 as the larger change: axum picks the route before any layer runs.
 
+
+## What BG39 built: account and group mail links name their site
+
+Re-verified against `main` first. `routes/auth.rs`, `routes/password_reset.rs`
+and `routes/admin_user.rs` already read the site's address from
+`AppState::base_url`, which returns the site's primary domain from the
+in-memory directory (never the requesting host), so the owner's own domain is
+used whenever it is primary. What still named `SITE_URL` were the group
+invitation links, the plugin mail unsubscribe link and footer, and, more
+subtly, every link in mail that waits in the outbox: it was written at queue
+time, so a domain made primary meanwhile was not the one it carried.
+
+**What changed.** `EmailService` holds the domain directory
+(`set_domains`) and builds a link's start with `link_base`: inside a site's
+scope it is `SITE_URL_MARKER`, and everywhere else (single site, network
+host, no scope) exactly `SITE_URL` without
+a trailing slash, so a single site's queued rows and sent mail are byte for
+byte what they were. The `MailWorker` replaces the marker, in the text body,
+the HTML body and the `List-Unsubscribe` URL, with the primary domain of the
+row's `tenant_id` read from the directory at the moment of sending, as it
+mints a one time secret at that moment. The tenant already rides on the
+outbox row (`mail_outbox.tenant_id`, from `write_tenant()` at queue time, so a
+job queued under `tenant_scope::for_job` carries its site); no payload field
+was added. `AppState::mail_base_url` is `link_base` for the account mail
+routes. The mail log shows the marker as `[the site's address]`. The
+site name was already per site (`SiteConfig::site_name_here`, request or
+job). The CLI, which has no scope, mails `SITE_URL` as before (`trovato user reset-password` sends no mail). A site the directory does not know at queue time still gets its marker, and the worker falls back to `SITE_URL` if it is still unknown at send. The worker replaces the marker only in a site's mail, so a single site's mail is never rewritten.
+
+**Form action origin.** `content/filter.rs` `set_site_origin` stays network
+wide. The `full_html` filter is a pure function over a text, run from
+templates, saves and jobs alike, with a process wide `OnceLock` origin and no
+handle on the directory; giving it one would make every filter call read the
+current site from a task local it may not run under. The cost of leaving it
+is on the safe side: on a site, an absolute form action to the site's own
+address is dropped like any other absolute action, where a path (what the
+editor should write) is kept.
+
+**Inventory of `site_url`, `SITE_URL` and `site_name` in outgoing mail.**
+
+| Use | Scope after BG39 |
+|---|---|
+| Verification link and "new registration" notice (`routes/auth.rs` `do_register`) | per site, resolved at send |
+| Email change confirmation (`routes/auth.rs` `profile_update`) | per site, resolved at send |
+| Password reset (`routes/password_reset.rs`) | per site, resolved at send |
+| Administrator created account mail (`routes/admin_user.rs`) | per site, resolved at send |
+| Account deletion notice (`routes/user_delete.rs`) | names the site (`site_name_here`), carries no link |
+| Plugin mail to a user: footer and unsubscribe URL (`host/mail.rs`) | per site, resolved at send |
+| Plugin mail to an address: footer (`host/mail.rs`) | per site, resolved at send |
+| Group join request, approval and invitation links (`group/flows.rs`) | per site, resolved at send |
+| Comment notice item link (`routes/comment.rs`) | per site, resolved at send |
+| Data export notice (`services/data_export.rs`) | per site, resolved at send |
+| `From` name and `Reply-To` (`services/mail_worker.rs` `sender`) | per site (BG52a) |
+| WebAuthn relying party (`state.rs` `build_webauthn`) | network wide: passkeys, out of scope |
+| Form action origin kept by `full_html` | network wide, see above |
