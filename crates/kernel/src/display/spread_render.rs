@@ -284,6 +284,7 @@ fn field_rows(
     page: &Page<'_>,
     fields: &[RowField],
     heading_level: u8,
+    image_sizes: &str,
     behaviours: &mut BTreeSet<Behaviour>,
 ) -> Vec<PlannedRow> {
     let item_fields = page
@@ -337,7 +338,13 @@ fn field_rows(
         generated: false,
         version: 0,
     };
-    let ctx = context(state, page, heading_level);
+    let mut ctx = context(state, page, heading_level);
+    // The rows' images are read with the cell's width, as a lens row's are.
+    ctx.image_sizes = Some(image_sizes.to_string());
+    let first_ctx = Context {
+        eager_first_image: page.eager_first_image,
+        ..ctx.clone()
+    };
     let mut support = Support {
         image_styles: state.image_styles().is_some(),
         field_kinds: state.field_kinds().clone(),
@@ -365,7 +372,8 @@ fn field_rows(
     page.result
         .items
         .iter()
-        .map(|row| {
+        .enumerate()
+        .map(|(index, row)| {
             let values: Map<String, Value> = fields
                 .iter()
                 .map(|f| (f.field.clone(), row_value(row, &f.field)))
@@ -402,7 +410,8 @@ fn field_rows(
                 visibility: &visibility,
                 locale: page.language,
                 support: &support,
-                context: &ctx,
+                // The page's first image is the first row's.
+                context: if index == 0 { &first_ctx } else { &ctx },
                 path: TraversalPath::starting_at(item.id),
             };
             let mut tree = super::plan_display(&input);
@@ -557,7 +566,14 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             None => {
                 let fields = field_list(&spread::gather_fields(page.query), page.result);
                 (
-                    field_rows(state, &page, &fields, row_level, &mut behaviours),
+                    field_rows(
+                        state,
+                        &page,
+                        &fields,
+                        row_level,
+                        &image_sizes,
+                        &mut behaviours,
+                    ),
                     Some(fields),
                 )
             }
@@ -565,7 +581,14 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
         RowPlan::Fields(fields) => {
             let fields = field_list(fields, page.result);
             (
-                field_rows(state, &page, &fields, row_level, &mut behaviours),
+                field_rows(
+                    state,
+                    &page,
+                    &fields,
+                    row_level,
+                    &image_sizes,
+                    &mut behaviours,
+                ),
                 Some(fields),
             )
         }

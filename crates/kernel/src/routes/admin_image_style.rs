@@ -257,9 +257,8 @@ async fn preview(
     let Some((uri, ..)) = sample(&state, &user).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let original = match state.files().load_file_data(&uri).await {
-        Ok(Some(bytes)) => bytes,
-        _ => return StatusCode::NOT_FOUND.into_response(),
+    let Ok(Some(original)) = state.files().load_file_data(&uri).await else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     let format = image_style::output_format(&effects, &uri);
     let Ok(_permit) = service.acquire_processing_permit().await else {

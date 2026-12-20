@@ -1404,7 +1404,7 @@ impl FileService {
             match self.storage.delete_style(&dir).await {
                 Ok(()) => removed += 1,
                 Err(e) => {
-                    warn!(error = %format!("{e:#}"), style = %dir, "failed to remove old derivatives")
+                    warn!(error = %format!("{e:#}"), style = %dir, "failed to remove old derivatives");
                 }
             }
         }

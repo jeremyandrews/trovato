@@ -9,7 +9,7 @@
 //! [`version`]), and the derivative is stored under that same versioned name,
 //! so an edited style makes new files at new addresses and a year long public
 //! cache never serves the old bytes for the new style. A dot can never be part
-//! of a style's name ([`crate::routes::image_style::is_style_name`]), so the
+//! of a style's name (`routes::image_style::is_style_name`), so the
 //! version never reads as part of one.
 //!
 //! The stored styles and the image sets ([`super::image_set`]) are held in
@@ -241,6 +241,17 @@ pub fn split_segment(segment: &str) -> Option<(&str, Option<&str>)> {
     }
 }
 
+/// `path` as it is written in an address: each segment percent encoded, the
+/// `/` between them kept, so a file named with a space, a comma, `#` or `?`
+/// is one address in a `srcset` and a `Location`, and the route reads the
+/// same path back.
+pub fn encode_path(path: &str) -> String {
+    path.split('/')
+        .map(|segment| urlencoding::encode(segment).into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// The style segment of `name` at `version`: `<name>.<version>`.
 pub fn segment(name: &str, version: &str) -> String {
     format!("{name}.{version}")
@@ -272,10 +283,11 @@ pub fn derivative_url(style_name: &str, original_path: &str) -> Option<String> {
     }
     Some(match resolve(style_name) {
         Some(resolved) => format!(
-            "/files/styles/{}/{original_path}",
-            segment(style_name, &resolved.version)
+            "/files/styles/{}/{}",
+            segment(style_name, &resolved.version),
+            encode_path(original_path)
         ),
-        None => format!("/files/styles/{style_name}/{original_path}"),
+        None => format!("/files/styles/{style_name}/{}", encode_path(original_path)),
     })
 }
 

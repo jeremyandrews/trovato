@@ -143,6 +143,11 @@ pub(crate) fn sibling<'a>(
     input.item.fields.get(name)
 }
 
+/// The `sizes` of an `image_gallery` thumbnail: its grid's cells are
+/// `minmax(8rem, 1fr)` (`static/css/base.css`, `.look-gallery`), so one is
+/// rarely wider than 12rem.
+const GALLERY_THUMBNAIL_SIZES: &str = "12rem";
+
 /// The image set a lens draws its images with when the look names none:
 /// `card` in a card, `hero` in a hero, `thumbnail` in the short lenses,
 /// `content` everywhere else (`docs/design/display.md`, sections 3 and 5).
@@ -160,7 +165,12 @@ pub(crate) fn lens_image_set(lens: &str) -> &'static str {
 /// eager, high_priority}`: `picture` the image set's `<picture>` when the
 /// image styles plugin serves derivatives, `src` what a single `<img>`
 /// draws, `width` and `height` its size.
-fn images(input: &DisplayInput<'_>, values: &[Value], settings: &Map<String, Value>) -> Vec<Value> {
+fn images(
+    input: &DisplayInput<'_>,
+    values: &[Value],
+    settings: &Map<String, Value>,
+    sizes: &str,
+) -> Vec<Value> {
     let link = text_setting(settings, "link", "nothing");
     let item_href = item_url(input.item);
     // Every image of a hero is the page's first and largest; any other is
@@ -217,8 +227,7 @@ fn images(input: &DisplayInput<'_>, values: &[Value], settings: &Map<String, Val
                     } else {
                         set_name
                     }));
-                    let drawn =
-                        crate::services::image_set::picture(&set, &f, &input.context.image_sizes());
+                    let drawn = crate::services::image_set::picture(&set, &f, sizes);
                     (set.name, drawn)
                 });
             let (set_name, picture) = match picture {
@@ -234,6 +243,9 @@ fn images(input: &DisplayInput<'_>, values: &[Value], settings: &Map<String, Val
             };
             let (width, height) = match &picture {
                 Some(p) => (p.width.map(Value::from), p.height.map(Value::from)),
+                // A named style's derivative has the style's size, which only its
+                // effects know: no size rather than the original's wrong one.
+                None if serving && !style.is_empty() => (None, None),
                 None => (
                     file.get("width").cloned().filter(|v| !v.is_null()),
                     file.get("height").cloned().filter(|v| !v.is_null()),
@@ -522,7 +534,7 @@ pub fn prepare(
         }
         "image" | "image_background" | "image_url" => {
             let caption = sibling(input, settings, "caption_field").and_then(stored_text);
-            images(input, values, settings)
+            images(input, values, settings, &input.context.image_sizes())
                 .into_iter()
                 .map(|mut image| {
                     if let Some(caption) = &caption {
@@ -535,7 +547,14 @@ pub fn prepare(
         "image_carousel" | "image_gallery" => {
             let mut gallery_settings = settings.clone();
             gallery_settings.insert("link".into(), Value::String("lightbox".into()));
-            let images = images(input, values, &gallery_settings);
+            // A gallery's thumbnails are a grid of small cells (`.look-gallery`,
+            // at least 8rem); a carousel's slides fill the field.
+            let sizes = if look == "image_gallery" {
+                GALLERY_THUMBNAIL_SIZES.to_string()
+            } else {
+                input.context.image_sizes()
+            };
+            let images = images(input, values, &gallery_settings, &sizes);
             if images.is_empty() { Vec::new() } else { vec![json!({ "images": images })] }
         }
         "reference_id" | "reference_chips" => values

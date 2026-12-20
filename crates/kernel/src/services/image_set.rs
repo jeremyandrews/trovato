@@ -100,9 +100,12 @@ impl ImageSet {
         }
     }
 
-    /// The height a derivative `width` wide has when the set crops.
+    /// The height a derivative `width` wide has when the set crops: its
+    /// ratio's, no more than the effects make ([`MAX_DIMENSION`]), so the
+    /// `<img>`'s `height` is the derivative's own.
     fn crop_height(width: u32, (rw, rh): (u32, u32)) -> u32 {
-        ((u64::from(width) * u64::from(rh) + u64::from(rw) / 2) / u64::from(rw)).max(1) as u32
+        let height = (u64::from(width) * u64::from(rh) + u64::from(rw) / 2) / u64::from(rw);
+        height.clamp(1, u64::from(MAX_DIMENSION)) as u32
     }
 
     /// Whether the route makes the set's derivative `width` wide: a listed
@@ -154,11 +157,12 @@ impl ImageSet {
             self.effects(width, format)
         };
         format!(
-            "/files/styles/{}/{path}",
+            "/files/styles/{}/{}",
             image_style::segment(
                 &self.style_name(width, format),
                 &image_style::version(&effects)
-            )
+            ),
+            image_style::encode_path(path)
         )
     }
 
@@ -237,6 +241,16 @@ impl ImageSet {
         }
         if self.fit == "crop" && self.ratio_parts().is_none() {
             errors.push("A set that crops needs a ratio.".to_string());
+        }
+        if let Some((rw, rh)) = self.crop()
+            && self
+                .widths
+                .iter()
+                .any(|w| u64::from(*w) * u64::from(rh) > u64::from(MAX_DIMENSION) * u64::from(rw))
+        {
+            errors.push(format!(
+                "A width cropped to the ratio would be taller than {MAX_DIMENSION} pixels."
+            ));
         }
         errors
     }
@@ -569,6 +583,7 @@ pub fn responsive_image(
         .unwrap_or_default();
     let file = PictureFile::of_entry(entry).filter(|f| {
         image_style::serving()
+            && crate::plugin::site_plugins::active_here("trovato_image_styles")
             && crate::routes::file::is_original_upload_path(f.path)
             && !f.path.contains("..")
     });
@@ -626,7 +641,7 @@ pub fn sizes(cell_widths: &[(String, String)], tokens: &ThemeTokens) -> String {
             }
         }
     }
-    rules.sort_by(|a, b| b.0.cmp(&a.0));
+    rules.sort_by_key(|rule| std::cmp::Reverse(rule.0));
     let mut parts: Vec<String> = Vec::new();
     // A rule equal to the one below it says nothing: keep the narrowest.
     for (i, (px, width)) in rules.iter().enumerate() {
@@ -807,6 +822,25 @@ mod tests {
             "scale",
         );
         assert_eq!(s.formats_for("image/jpeg", "a.jpg"), vec![Format::Jpeg]);
+    }
+
+    /// A path with a space, a comma or a `#` is one address in a `srcset`.
+    #[test]
+    fn a_picture_encodes_the_path() {
+        let s = set("content", &[400], &["original"], "original", "scale");
+        let file = PictureFile {
+            path: "2019/My Photo, #1.jpg",
+            mime: "image/jpeg",
+            width: None,
+            height: None,
+        };
+        let p = picture(&s, &file, "100vw");
+        assert!(
+            p.src.ends_with("/2019/My%20Photo%2C%20%231.jpg"),
+            "{}",
+            p.src
+        );
+        assert_eq!(p.srcset.matches(' ').count(), 1, "{}", p.srcset);
     }
 
     #[test]

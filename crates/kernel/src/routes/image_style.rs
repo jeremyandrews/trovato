@@ -175,7 +175,10 @@ async fn serve_derivative(
             &state,
             &original_uri,
             &viewer,
-            &format!("/files/styles/{current}/{file_path}"),
+            &format!(
+                "/files/styles/{current}/{}",
+                crate::services::image_style::encode_path(&file_path)
+            ),
         )
         .await;
     }
