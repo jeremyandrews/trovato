@@ -86,6 +86,9 @@ static IMPORTER_DISPATCHER: OnceLock<Arc<TapDispatcher>> = OnceLock::new();
 
 fn serial<F: std::future::Future<Output = ()>>(body: F) {
     let _guard = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+    // The background services build an HTTP client, which needs the TLS
+    // crypto provider; the shared fixture installs it, this file has its own.
+    trovato_kernel::tls::install_crypto_provider();
     RT.block_on(body);
 }
 
@@ -202,6 +205,21 @@ fn importer_worker_runs_through_v2_drain() {
     serial(async {
         let pool = fresh_pool().await;
         let disp = importer_dispatcher();
+        // The importer's queue rows are shared by every process on the
+        // database, and the drain takes whatever is queued: a second copy of
+        // this test (the flake gate's other lane) would consume this job or
+        // add its own. `SERIAL` orders this process only, so the turn is also
+        // a session advisory lock, released when the connection closes, a
+        // failed assertion included.
+        let mut turn = pool
+            .acquire()
+            .await
+            .expect("a connection for the lock")
+            .detach();
+        sqlx::query("SELECT pg_advisory_lock(hashtextextended('ritrovo_import_queue', 0))")
+            .execute(&mut turn)
+            .await
+            .expect("take the importer queue lock");
 
         // Clean any prior importer rows, then enqueue a job whose payload is
         // missing required fields → the worker returns a business error early
@@ -238,6 +256,8 @@ fn importer_worker_runs_through_v2_drain() {
             remaining, 0,
             "job deleted after worker returned (v1 parity)"
         );
+        // Closing the session releases the lock.
+        let _ = sqlx::Connection::close(turn).await;
     });
 }
 
