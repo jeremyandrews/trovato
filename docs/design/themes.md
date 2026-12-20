@@ -4283,3 +4283,9 @@ then the four owner sets (with the device's scheme), light and dark at
 A theme based directly on stock supplies its own palette list because
 it replaces the stock stylesheet. Its children still inherit that list.
 Compiler revision 5 refreshes cached site sheets.
+
+Stock has no `theme.toml`, so the `Theme accessibility` job, which runs
+one shard for each directory under `themes/`, does not check it, as it never
+has. `THEME=stock npm test` runs its checks by hand: the job's manifest
+reader stops a chain at stock and draws stock on `family`, and its `stock`
+palette and the `owner colours` contrast check run with them.
