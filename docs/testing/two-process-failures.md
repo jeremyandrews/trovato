@@ -189,6 +189,7 @@ in the classes below that this pull request does not fix, and
 | `redis_reuse_test` | `page_views_open_no_redis_connection_of_their_own` | process-local lock: Redis `total_connections_received`, counted under `TURN` | fixed: 40 of 40 processes pass |
 | `registration_mode_test` | `the_open_mode_opens_the_register_route`, `the_admin_only_mode_closes_the_register_route`, `saving_the_mode_removes_the_superseded_boolean`, `a_stored_closed_mode_still_closes_registration`, `registration_is_closed_by_default`, `the_registration_submission_is_gated_as_well` | process-local lock: the registration mode under `REGISTRATION` | fixed: `SiteLock("user_registration")` (two at once: 2 of 2 processes pass in the full local pass) |
 | `retention_test` | `an_expired_item_is_deleted_with_its_alias_and_search_entry_and_others_stay` | process-local lock: `enforce_retention` deletes every expired item, under `ENFORCE` | fixed: 40 of 40 processes pass |
+| `ritrovo_paired_consumer_test` | `importer_worker_runs_through_v2_drain` (full selection run [50618364439](https://github.com/jeremyandrews/trovato/actions/runs/50618364439), run 1, both lanes, seeds 1036977526 and 1036977527: "worker returned → job consumed", 2 and 0 for 1) | process-local lock (B575ag): `ritrovo_importer`'s `plugin_queue` rows under the file's `SERIAL` mutex; each copy deleted or drained the other's job. Also the importer staged under the fixed `CARGO_TARGET_TMPDIR`, which the other copy rewrote while this one loaded it | fixed: `serial` also holds `SiteLock("plugin:ritrovo_importer")` and installs the TLS provider; the importer is staged in a `tempfile::tempdir()` of its own (two at once, 20 runs: 40 of 40 processes pass) |
 | `roles_admin_test` | `the_permission_grid_links_back_and_names_each_permissions_owner` | whole-network page size: the permission grid lists every role and passes the 4 MiB read cap | fixed: the grid read under `common::GRID_BODY_CAP` (two at once: 2 of 2 processes pass in the full local pass) |
 | `scheduled_publishing_form_test` | `an_item_scheduled_through_the_form_is_published_within_a_second` | unguarded network-wide state: both copies run a timer scheduler scoped to the same plugin over the same timer table, and the plugin's status row is switched off by the other copy | fixed: the two scheduler tests hold `SiteLock("timers:trovato_scheduled_publishing")`; the status row under `SiteLock("plugin:trovato_scheduled_publishing")` (two at once, 20 runs: 40 of 40 processes pass) |
 | `scheduled_publishing_page_test` | `the_scheduled_page_lists_scheduled_items_for_the_holder_of_the_permission` | state left by another target: `scheduled_publishing_form_test` left its scheduled items, which sort ahead of this test's on the 50-row page | fixed by the writer: `scheduled_publishing_form_test` removes its items and their timers (two at once, 20 runs: 40 of 40 processes pass) |
@@ -301,8 +302,9 @@ moved seven more files whose locks were still process-local
 (`account_created_security_test`, `external_login_test`, `plugin_mail_test`,
 `plugin_write_clears_cache_test`, `registration_mode_test`,
 `smtp_config_source_test`, `timer_plugin_test`) to `SiteLock`: 59 rows in
-this class now. B575ag moved two more, found by full selections on
-`main`: `spam_moderation_test` and `user_export_plugins_test`.
+this class now. B575ag moved three more, found by full selections on
+`main`: `ritrovo_paired_consumer_test`, `spam_moderation_test` and
+`user_export_plugins_test`.
 
 ## Fixed names
 
