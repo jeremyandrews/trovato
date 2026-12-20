@@ -1934,6 +1934,11 @@ mod tests {
             )
     }
 
+    /// The kernel default schema and `rich()`, built once for the whole
+    /// property rather than on each of its 4096 cases.
+    static PROPERTY_SCHEMAS: std::sync::LazyLock<[ThemeSchema; 2]> =
+        std::sync::LazyLock::new(|| [ThemeSchema::default(), rich()]);
+
     proptest! {
         #![proptest_config(ProptestConfig { cases: 4096, ..ProptestConfig::default() })]
 
@@ -1944,16 +1949,16 @@ mod tests {
         /// returned, read back from storage as a render would.
         #[test]
         fn css_injection_is_refused_or_compiles_from_typed_values_only(raw in settings_input()) {
-            for schema in [ThemeSchema::default(), rich()] {
-                let Ok(settings) = ThemeSettings::validate(&schema, &raw) else {
+            for schema in PROPERTY_SCHEMAS.iter() {
+                let Ok(settings) = ThemeSettings::validate(schema, &raw) else {
                     continue;
                 };
-                let palette = SheetPalette::new(&schema, &settings);
+                let palette = SheetPalette::new(schema, &settings);
                 let css = compile(&settings, palette.as_ref(), None);
                 check_sheet(&css, if palette.is_some() { RULE_COUNT } else { 1 });
-                let (read, issues) = ThemeSettings::read(&schema, &settings.to_stored());
+                let (read, issues) = ThemeSettings::read(schema, &settings.to_stored());
                 prop_assert!(issues.is_empty(), "{issues:?}");
-                prop_assert_eq!(&css, &compile(&read, SheetPalette::new(&schema, &read).as_ref(), None));
+                prop_assert_eq!(&css, &compile(&read, SheetPalette::new(schema, &read).as_ref(), None));
                 // A sheet made from the kernel defaults with only the
                 // compiled fields copied over is the same sheet: nothing
                 // else of the input reaches it.
@@ -1969,8 +1974,10 @@ mod tests {
                     custom_palette: settings.custom_palette.clone(),
                     ..ThemeSettings::kernel_defaults()
                 };
-                let typed_palette = SheetPalette::new(&schema, &typed_only);
-                prop_assert_eq!(&css, &compile(&typed_only, typed_palette.as_ref(), None));
+                // `SheetPalette::new` reads only `palette`, `accent` and
+                // `custom_palette`, which `typed_only` clones from
+                // `settings`: its palette is the one derived above.
+                prop_assert_eq!(&css, &compile(&typed_only, palette.as_ref(), None));
                 let nested = raw.as_object().unwrap().values().flat_map(|value| match value {
                     Value::Object(inner) => inner.values().collect(),
                     other => vec![other],
