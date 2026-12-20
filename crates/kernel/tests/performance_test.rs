@@ -1390,7 +1390,7 @@ fn a_lens_listing_costs_the_same_at_5_and_20_rows() {
             assert_eq!(rows(visit, marker), want, "{}: {}", visit.key, visit.body);
             check(visit);
         }
-        for (five, twenty) in [(0, 2), (1, 3), (4, 6), (5, 7), (8, 10), (9, 11)] {
+        for (five, twenty) in [(0, 2), (1, 3), (4, 6), (5, 7)] {
             let (a, b) = (&visits[five].counts, &visits[twenty].counts);
             assert_eq!(
                 a.statements, b.statements,
@@ -1690,14 +1690,20 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
             // fetched first, every other lazy, each with the cell's `sizes`.
             if i >= 8 {
                 assert_eq!(
-                    visit.body.matches("loading=\"eager\" fetchpriority=\"high\"").count(),
+                    visit
+                        .body
+                        .matches("loading=\"eager\" fetchpriority=\"high\"")
+                        .count(),
                     1,
                     "{}: {}",
                     visit.key,
                     visit.body
                 );
                 assert_eq!(
-                    visit.body.matches("loading=\"lazy\" decoding=\"async\"").count(),
+                    visit
+                        .body
+                        .matches("loading=\"lazy\" decoding=\"async\"")
+                        .count(),
                     want - 1,
                     "{}",
                     visit.key
@@ -1714,7 +1720,7 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
             }
             check(visit);
         }
-        for (five, twenty) in [(0, 2), (1, 3), (4, 6), (5, 7)] {
+        for (five, twenty) in [(0, 2), (1, 3), (4, 6), (5, 7), (8, 10), (9, 11)] {
             let (a, b) = (&visits[five].counts, &visits[twenty].counts);
             assert_eq!(
                 a.statements, b.statements,
