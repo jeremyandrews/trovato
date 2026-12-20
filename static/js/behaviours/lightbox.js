@@ -116,13 +116,23 @@ function decode(href) {
   const loader = new Image();
   loader.decoding = "async";
   loader.src = href;
+  // A browser may refuse to decode ahead a file it can still draw (a very
+  // large bitmap, some SVG): then it is ready once it has loaded.
+  const loaded = () =>
+    loader.complete
+      ? Promise.resolve(loader.naturalWidth > 0)
+      : new Promise((resolve) => {
+          loader.addEventListener("load", () => resolve(loader.naturalWidth > 0), { once: true });
+          loader.addEventListener("error", () => resolve(false), { once: true });
+        });
   const done = loader
     .decode()
-    .then(() => {
-      decoded.add(href);
-      return true;
+    .then(() => true)
+    .catch(loaded)
+    .then((ok) => {
+      if (ok) decoded.add(href);
+      return ok;
     })
-    .catch(() => false)
     .finally(() => pending.delete(href));
   pending.set(href, done);
   return done;
@@ -185,6 +195,9 @@ function build() {
   status.className = "lightbox__status visually-hidden";
   status.setAttribute("aria-live", "polite");
   status.setAttribute("aria-atomic", "true");
+  // The position is part of the dialog's description, so it is read when
+  // the dialog opens; the live region says each move after that.
+  dialog.setAttribute("aria-describedby", counter.id);
   dialog.append(bar, figure, status);
   document.body.append(dialog);
   parts = { close, previous, next, counter, stage, caption, group, text, nav, status };
@@ -348,7 +361,8 @@ function show(index, by) {
 }
 
 function step(by) {
-  if (!shown) return false;
+  // One image: nothing to move to, whatever `loop` says.
+  if (!shown || shown.links.length < 2) return false;
   const before = shown.index;
   const total = shown.links.length;
   const target = shown.index + by;
@@ -410,10 +424,11 @@ for (const set of document.querySelectorAll('[data-behaviour="lightbox"][data-li
   });
 }
 
-for (const link of document.querySelectorAll('a[data-behaviour="lightbox"]')) {
-  link.addEventListener("click", (event) => {
-    if (!plainClick(event)) return;
-    event.preventDefault();
-    openFrom(link, null);
-  });
-}
+// An image look's link, delegated from the document, so links rows a
+// `load_more` appended open the dialog too.
+document.addEventListener("click", (event) => {
+  const link = event.target instanceof Element ? event.target.closest('a[data-behaviour="lightbox"]') : null;
+  if (!link || !plainClick(event)) return;
+  event.preventDefault();
+  openFrom(link, null);
+});

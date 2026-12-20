@@ -6,19 +6,24 @@
 // is fixed, so showing it moves nothing on the page.
 //
 // - Menu opens the main menu in a panel under the bar (a disclosure:
-//   `aria-expanded`, Escape closes it and focus returns to Menu, a click
-//   outside closes it).
+//   `aria-expanded`; the panel follows the button in the document, so Tab
+//   goes into it; Escape closes it and focus returns to Menu; a click
+//   outside, or focus leaving the bar, closes it).
 // - Back to top scrolls to the top (smoothly, unless the visitor asked for
 //   reduced motion) and moves focus to the page's first heading.
 // - The bar never covers the focused element (WCAG 2.4.11): while it shows,
-//   the page's scroll padding is its height, and focus landing under it
-//   scrolls the element clear.
+//   the page's scroll padding is its height (kept up to date as the bar's
+//   height changes), focus landing under it scrolls the element clear, and
+//   an element that had focus when the bar appeared is scrolled clear too.
+//   Elements in a modal dialog (the top layer, above the bar) are left
+//   alone.
 
 const bar = document.querySelector("[data-sticky-bar]");
 const header = document.querySelector("body > header, .header");
 
 if (bar && header && "IntersectionObserver" in window) {
   const root = document.documentElement;
+  const inner = bar.querySelector(".sticky-bar__inner") || bar;
   const menu = bar.querySelector(".sticky-bar__menu");
   const panel = bar.querySelector(".sticky-bar__panel");
   const top = bar.querySelector(".sticky-bar__top");
@@ -31,6 +36,22 @@ if (bar && header && "IntersectionObserver" in window) {
     if (!open && focusMenu) menu.focus();
   };
 
+  // The element `target`, if the bar covers it, scrolled clear of the bar
+  // (the bar itself, not its open panel, which closes when focus leaves).
+  const uncover = (target) => {
+    if (bar.hidden || !(target instanceof Element) || bar.contains(target)) return;
+    if (target === document.body || target.closest("dialog[open]")) return;
+    const box = target.getBoundingClientRect();
+    const covered = inner.getBoundingClientRect().bottom;
+    if (box.top < covered && box.bottom > 0) {
+      window.scrollBy({ top: box.top - covered - 8, behavior: "instant" });
+    }
+  };
+
+  const pad = () => {
+    root.style.scrollPaddingTop = bar.hidden ? "" : `${inner.offsetHeight}px`;
+  };
+
   const show = (visible) => {
     if (visible === !bar.hidden) return;
     if (!visible) {
@@ -40,12 +61,16 @@ if (bar && header && "IntersectionObserver" in window) {
     }
     bar.hidden = !visible;
     bar.classList.toggle("sticky-bar--shown", visible);
-    root.style.scrollPaddingTop = visible ? `${bar.offsetHeight}px` : "";
+    pad();
+    if (visible) uncover(document.activeElement);
   };
 
   new IntersectionObserver((entries) => {
     for (const entry of entries) show(!entry.isIntersecting);
   }).observe(header);
+
+  // The bar is 44 px below the narrow breakpoint and 48 px above it.
+  if ("ResizeObserver" in window) new ResizeObserver(pad).observe(inner);
 
   menu?.addEventListener("click", () => setMenu(menu.getAttribute("aria-expanded") !== "true", false));
 
@@ -54,6 +79,14 @@ if (bar && header && "IntersectionObserver" in window) {
       event.preventDefault();
       setMenu(false, true);
     }
+  });
+
+  // Focus leaving the bar (Tab past the panel's last link) closes the panel,
+  // which would otherwise lie over the element that took focus.
+  bar.addEventListener("focusout", (event) => {
+    if (!panel || panel.hidden) return;
+    const to = event.relatedTarget;
+    if (to instanceof Element && !bar.contains(to)) setMenu(false, false);
   });
 
   document.addEventListener("click", (event) => {
@@ -72,12 +105,5 @@ if (bar && header && "IntersectionObserver" in window) {
   });
 
   // A focused element the bar would cover is scrolled clear of it.
-  document.addEventListener("focusin", (event) => {
-    if (bar.hidden || !(event.target instanceof Element) || bar.contains(event.target)) return;
-    const box = event.target.getBoundingClientRect();
-    const covered = bar.getBoundingClientRect().bottom;
-    if (box.top < covered && box.bottom > 0) {
-      window.scrollBy({ top: box.top - covered - 8, behavior: "instant" });
-    }
-  });
+  document.addEventListener("focusin", (event) => uncover(event.target));
 }

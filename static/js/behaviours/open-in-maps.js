@@ -6,9 +6,11 @@
 // What the module adds, following the WAI ARIA disclosure pattern:
 // - Down (or Up) on the button opens the menu and moves focus to its first
 //   (or last) link; Down, Up, Home and End move between the links;
-// - Escape closes the menu and puts focus back on its button;
+// - Escape closes an open menu, wherever focus is (a menu opened with the
+//   pointer in Safari leaves focus on the page), and puts focus back on its
+//   button when focus was inside it;
 // - a click outside an open menu closes it, and opening one closes the
-//   others;
+//   others; focus leaving it by the keyboard closes it;
 // - leaving the page (`pagehide`) closes every menu, so one restored from
 //   the back and forward cache is closed.
 //
@@ -55,15 +57,17 @@ document.addEventListener("click", (event) => {
 document.addEventListener("keydown", (event) => {
   const target = event.target instanceof Element ? event.target : null;
   const menu = target && target.closest(MENU);
+  if (event.key === "Escape") {
+    const open = openMenus();
+    if (!open.length) return;
+    event.preventDefault();
+    for (const each of open) close(each, each === menu);
+    return;
+  }
   if (!menu) return;
   const items = links(menu);
   const onButton = target.matches("summary");
   const at = items.indexOf(target);
-  if (event.key === "Escape" && menu.open) {
-    event.preventDefault();
-    close(menu, true);
-    return;
-  }
   if (!items.length) return;
   let next = null;
   if (onButton && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
@@ -81,14 +85,29 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-// Focus leaving an open menu by Tab closes it, as a click outside would.
+// Focus leaving an open menu by the keyboard (Tab) closes it, as a click
+// outside would. Never while a pointer is pressed: a press inside the menu
+// on something that takes no focus (a link in Safari, the menu's padding)
+// moves focus to a focusable ancestor outside it, such as a map, and
+// closing then would lose the link before its click. The press is only
+// noted, never acted on.
+let pressed = false;
+document.addEventListener("pointerdown", () => {
+  pressed = true;
+}, { capture: true, passive: true });
+for (const type of ["pointerup", "pointercancel"]) {
+  document.addEventListener(type, () => {
+    setTimeout(() => {
+      pressed = false;
+    }, 0);
+  }, { capture: true, passive: true });
+}
 document.addEventListener("focusout", (event) => {
+  if (pressed) return;
   const menu = event.target instanceof Element ? event.target.closest(MENU) : null;
   if (!menu || !menu.open) return;
   const to = event.relatedTarget;
   if (to instanceof Element && menu.contains(to)) return;
-  // A tap on a link inside the menu may blur first in some browsers; only
-  // close when focus has gone somewhere else on the page.
   if (to instanceof Element) close(menu, false);
 });
 

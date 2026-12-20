@@ -789,7 +789,8 @@ Authoring Practices pattern:
   returns to the opener. Each move is announced (group label, caption, position)
   by one polite live region.
 - Keyboard complete; focus always visible; no focus trap outside a modal.
-- Honours `prefers-reduced-motion`: moves are instant, autoplay does not start.
+- Honours `prefers-reduced-motion`: moves are instant, autoplay does not start;
+  the lightbox's crossfade becomes a 120 ms fade with no drift (B547).
 - Works without JavaScript: the carousel is a scroll snap row in a focusable,
   labelled region (`tabindex="0"`, `role="region"`); tabs are headed
   sections; the accordion is headed sections that the behaviour turns into

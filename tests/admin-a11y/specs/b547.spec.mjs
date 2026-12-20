@@ -299,6 +299,13 @@ for (const width of WIDTHS) {
       await page.locator('.gather-query__title').click();
       await expect(menus.nth(2)).not.toHaveAttribute('open', '');
 
+      // Opened with the pointer, Escape closes it wherever focus is.
+      await button.click();
+      await expect(market).toHaveAttribute('open', '');
+      await page.evaluate(() => document.activeElement.blur());
+      await page.keyboard.press('Escape');
+      await expect(market).not.toHaveAttribute('open', '');
+
       // Enter on a link navigates.
       await button.click();
       await apple.focus();
@@ -388,6 +395,9 @@ for (const width of WIDTHS) {
       await menu.click();
       await expect(menu).toHaveAttribute('aria-expanded', 'true');
       await expect(bar.locator('#sticky-bar-menu')).toBeVisible();
+      // The panel follows its button: the next Tab is its first link.
+      await page.keyboard.press('Tab');
+      await expect(bar.locator('#sticky-bar-menu a').first()).toBeFocused();
       await page.keyboard.press('Escape');
       await expect(menu).toHaveAttribute('aria-expanded', 'false');
       await expect(menu).toBeFocused();

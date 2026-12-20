@@ -1789,7 +1789,7 @@ pre .tok-comment { color: var(--code-comment); }
     position: relative;
     height: min(72vh, 900px);
     overflow: hidden;
-    touch-action: pan-y;
+    touch-action: pan-y pinch-zoom;
 }
 
 @media (max-width: 767px) {
@@ -1867,11 +1867,11 @@ pre .tok-comment { color: var(--code-comment); }
 .lightbox__button:disabled { opacity: 0.45; cursor: default; }
 
 /* The `open_in_maps` look (static/js/behaviours/open-in-maps.js): a
-   disclosure button opening a short list of links, drawn over what follows
-   it. Works as a plain `details` without script. */
+   disclosure button opening a short list of links under it. Works as a
+   plain `details` without script. */
 .look-maps {
-    position: relative;
     display: inline-block;
+    max-inline-size: 100%;
 }
 
 .look-maps__button {
@@ -1907,12 +1907,11 @@ pre .tok-comment { color: var(--code-comment); }
     outline-offset: 2px;
 }
 
+/* In the flow, under its button: a card, a pin popup or a narrow screen
+   cannot clip it, and it never lies over the next place's button. */
 .look-maps__menu {
-    position: absolute;
-    inset-block-start: calc(100% + 0.25rem);
-    inset-inline-start: 0;
-    z-index: 30;
-    min-inline-size: 15rem;
+    margin-block-start: 0.25rem;
+    min-inline-size: min(15rem, 100%);
     padding: 0.375rem;
     border: 1px solid var(--gray-300, #d1d5db);
     border-radius: var(--radius-lg, 0.5rem);
@@ -2103,9 +2102,17 @@ main.error-fallback {
     block-size: 48px;
 }
 
+/* One line: tiles here are short (a title, a few section links). Wider
+   content is cut at the bar's edge, but the box is still a scroll
+   container, so a link that takes focus is scrolled into view by the
+   browser, and the padding leaves room for its focus outline. */
 .sticky-bar__region {
     flex: 1;
     min-width: 0;
+    align-self: stretch;
+    display: flex;
+    align-items: center;
+    padding: 0 6px;
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
@@ -2133,8 +2140,13 @@ main.error-fallback {
 }
 
 .sticky-bar__panel {
+    position: absolute;
+    inset-block-start: 100%;
+    inset-inline: 0;
     max-block-size: calc(100vh - 48px);
+    max-block-size: calc(100dvh - 48px);
     overflow-y: auto;
+    overscroll-behavior: contain;
     background: var(--surface, #fff);
     border-block-start: 1px solid var(--gray-300, #d1d5db);
 }
@@ -2161,5 +2173,8 @@ main.error-fallback {
 @media (max-width: 767px) {
     .sticky-bar__inner { block-size: 44px; }
     .sticky-bar__button { min-block-size: 32px; padding: 0 0.625rem; }
-    .sticky-bar__panel { max-block-size: calc(100vh - 44px); }
+    .sticky-bar__panel {
+        max-block-size: calc(100vh - 44px);
+        max-block-size: calc(100dvh - 44px);
+    }
 }

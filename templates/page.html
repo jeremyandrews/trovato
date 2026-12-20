@@ -114,21 +114,24 @@
 <div class="sticky-bar" id="sticky-bar" data-sticky-bar hidden>
     <div class="sticky-bar__inner container">
         <button type="button" class="sticky-bar__button sticky-bar__menu" aria-expanded="false" aria-controls="sticky-bar-menu">{{ t(s="Menu") }}</button>
+        {#- The panel follows its button in the document, so the first Tab
+            after opening it reaches its first link; it is drawn under the
+            bar (`position: absolute`). -#}
+        <nav class="sticky-bar__panel" id="sticky-bar-menu" aria-label="{{ t(s='Menu') }}" hidden>
+            <ul class="sticky-bar__menu-list container">
+            {% if main_menu_owned | default(value=false) or main_menu | default(value=[]) | length > 0 %}
+            {{ menu::items(links=bar_tree, prefix="sticky-bar") }}
+            {% elif menus_tree is defined %}
+            {{ menu::items(links=menus_tree, prefix="sticky-bar") }}
+            {% endif %}
+            </ul>
+        </nav>
         <div class="sticky-bar__region">
             {% set region_name = "sticky_bar" %}{% set region_class = "" %}
             {% include "elements/region.html" %}
         </div>
         <button type="button" class="sticky-bar__button sticky-bar__top">{{ t(s="Back to top") }}</button>
     </div>
-    <nav class="sticky-bar__panel" id="sticky-bar-menu" aria-label="{{ t(s='Menu') }}" hidden>
-        <ul class="sticky-bar__menu-list container">
-        {% if main_menu_owned | default(value=false) or main_menu | default(value=[]) | length > 0 %}
-        {{ menu::items(links=bar_tree, prefix="sticky-bar") }}
-        {% elif menus_tree is defined %}
-        {{ menu::items(links=menus_tree, prefix="sticky-bar") }}
-        {% endif %}
-        </ul>
-    </nav>
 </div>
 <script type="module" src="/static/js/sticky-bar.js?v={{ asset_version() }}"></script>
 {% endif %}

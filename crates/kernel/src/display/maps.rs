@@ -135,6 +135,11 @@ pub fn origin(settings: &Map<String, Value>) -> Option<Point> {
     )
 }
 
+/// Whether a stored value is a plugin kind's point rather than a number.
+fn is_point(value: &Value) -> bool {
+    ["lat", "latitude"].iter().any(|k| value.get(*k).is_some())
+}
+
 /// A plugin kind's point (`lat` and `lon` parts, or `latitude` and
 /// `longitude`), with its `label` part when it has one.
 fn part_point(value: &Value) -> Option<(Point, Option<String>)> {
@@ -188,20 +193,21 @@ pub fn prepare(
             }
         });
 
-    let points: Vec<(Point, Option<String>)> =
-        if latitude.is_some() || !values.iter().any(|v| v.is_object()) {
-            // Numbers: this field (or `latitude_field`) and `longitude_field`.
-            let lat = latitude.or_else(|| values.first().and_then(number));
-            match (lat, longitude) {
-                (Some(lat), Some(lon)) => Point::new(lat, lon)
-                    .map(|p| (p, None))
-                    .into_iter()
-                    .collect(),
-                _ => Vec::new(),
-            }
-        } else {
-            values.iter().filter_map(part_point).collect()
-        };
+    let points: Vec<(Point, Option<String>)> = if latitude.is_some() || !values.iter().any(is_point)
+    {
+        // Numbers (`43.1`, or `{"value": 43.1}` as a Float may be stored):
+        // this field (or `latitude_field`) and `longitude_field`.
+        let lat = latitude.or_else(|| values.first().and_then(number));
+        match (lat, longitude) {
+            (Some(lat), Some(lon)) => Point::new(lat, lon)
+                .map(|p| (p, None))
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
+    } else {
+        values.iter().filter_map(part_point).collect()
+    };
 
     points
         .into_iter()
@@ -281,6 +287,13 @@ mod tests {
         assert_eq!(p.pair(), "43.5,11");
         assert_eq!(label.as_deref(), Some("Siena"));
         assert!(part_point(&json!({ "lat": 1 })).is_none());
+    }
+
+    #[test]
+    fn a_float_stored_as_an_object_is_a_number_not_a_point() {
+        assert!(!is_point(&json!({ "value": 43.1 })));
+        assert!(is_point(&json!({ "lat": 43.1, "lon": 11.0 })));
+        assert_eq!(number(&json!({ "value": 43.1 })), Some(43.1));
     }
 
     #[test]
