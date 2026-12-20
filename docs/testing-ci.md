@@ -526,12 +526,9 @@ skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
 ### The flake gate
 
 A red Flake gate fails its pull request, and `Flake gate` is a required check,
-so it blocks the merge (B621a; for a while before that the gate only
-reported). Fix the test it names, or the code under it, and push again;
-there is no label, variable or retry that lets a red gate through. To check
-`main` itself, dispatch the full selection, every test the gate can select:
-`gh workflow run flake-gate.yml --ref main -f select=all`. It waits for the
-Build tests of a CI run on the same commit and takes about two hours.
+so it blocks the merge. Fix the test it names, or the code under it, and push
+again; there is no label, variable or retry that lets a red gate through. How
+to check `main` with the full selection is at the end of this section.
 
 `scripts/flake-gate.sh` (the `flake-gate` binary of `crates/ci-tools`, whose
 module docs in `src/flake_gate/mod.rs` are its specification) selects, by
