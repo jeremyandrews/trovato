@@ -446,6 +446,13 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
+        name: "image_set",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: Some("V26"),
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "image_style",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
@@ -1194,6 +1201,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "group_membership_role",
     "group_stats",
     "group_type",
+    "image_set",
     "image_style",
     "import_job",
     "inbound_event",

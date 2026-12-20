@@ -21,6 +21,9 @@ pub struct CronTasks {
     pool: PgPool,
     files: Option<Arc<FileService>>,
     content_lock: Option<Arc<services::content_lock::ContentLockService>>,
+    /// Whether `trovato_image_styles` was enabled at boot, so its styles are
+    /// loaded and the old derivatives of each can be told apart.
+    image_styles: bool,
     audit: Option<Arc<services::audit::AuditService>>,
     email: Option<Arc<services::email::EmailService>>,
     /// Retention window for the kernel security audit stream, in days.
@@ -84,6 +87,7 @@ impl CronTasks {
                 crate::services::user_erasure::DEFAULT_LEDGER_RETENTION_DAYS,
             update_check: None,
             archive_worker: None,
+            image_styles: false,
         }
     }
 
@@ -104,6 +108,23 @@ impl CronTasks {
                 crate::services::user_erasure::DEFAULT_LEDGER_RETENTION_DAYS,
             update_check: None,
             archive_worker: None,
+            image_styles: false,
+        }
+    }
+
+    /// Say whether the image styles plugin's styles are loaded, so
+    /// [`Self::sweep_stale_derivatives`] may run.
+    pub fn set_image_styles(&mut self, enabled: bool) {
+        self.image_styles = enabled;
+    }
+
+    /// Remove the derivatives of image style versions no longer current
+    /// ([`FileService::sweep_stale_derivatives`]); nothing without the image
+    /// styles plugin, whose styles say which versions are current.
+    pub async fn sweep_stale_derivatives(&self) -> Result<u64> {
+        match (&self.files, self.image_styles) {
+            (Some(files), true) => files.sweep_stale_derivatives().await,
+            _ => Ok(0),
         }
     }
 

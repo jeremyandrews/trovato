@@ -15,6 +15,8 @@ weight = 0
 files = [
     "migrations/001_create_image_style.sql",
     "migrations/002_seed_defaults.sql",
+    "migrations/003_create_image_set.sql",
+    "migrations/004_seed_image_sets.sql",
 ]
 
 # Declared plugin capabilities (WASM-1, deny-unless-declared). The kernel
@@ -27,4 +29,4 @@ host_interfaces = []
 # Site configuration this plugin owns: `config export` writes each row of
 # these tables and `config import` reads them back.
 [config]
-tables = ["image_style"]
+tables = ["image_style", "image_set"]

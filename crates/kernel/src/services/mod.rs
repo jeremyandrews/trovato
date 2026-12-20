@@ -28,6 +28,7 @@ pub mod email;
 pub mod email_templates;
 pub mod file_scan;
 pub mod geo;
+pub mod image_set;
 pub mod image_style;
 pub mod install;
 pub mod limit_events;
