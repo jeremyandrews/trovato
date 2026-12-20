@@ -70,7 +70,7 @@ pub(crate) fn is_style_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// GET /files/styles/{segment}/{path} — serve or generate image derivative.
+/// GET /files/styles/{segment}/{path}: serve or generate an image derivative.
 ///
 /// `segment` is a style's name and the version of its effects,
 /// `<style>.<version>` (`services::image_style::split_segment`), or, for the

@@ -273,13 +273,18 @@ floods regardless of who set it going. The limit is tested in
 Gathers are drawn through spreads (`list`, `grid`, `table`, B478e), items
 through lenses and their values through looks
 ([docs/design/display.md](docs/design/display.md)). The interactive spreads
-(carousel, gallery, accordion, tabs and the rest), image sets, plugin spreads
-and the no code admin with a live preview are later runs, and one bug remains:
+(carousel, gallery, accordion, tabs and the rest), plugin spreads and the no
+code admin with a live preview are later runs. Image sets and the image style
+fixes shipped in B478h; what is left of them:
 
-- The `responsive_image` filter points its AVIF and WebP sources at files that
-  are never made; a derivative's content type is guessed from the original's
-  extension; derivatives are never refreshed after a style changes; and the
-  image styles admin page does not exist (BL-115). Fixed by B478h.
+- A crop keeps the centre of the picture: a focal point per file is not built.
+- WebP derivatives are lossless (the encoder has no lossy WebP), so the seeded
+  sets offer AVIF and the original's format, not WebP.
+- The `sizes` of an image outside a spread, and of a theme's `post_list`
+  listing, is `100vw`: the kernel knows a spread's cells, not a theme's
+  content width.
+- Unversioned derivative directories (`styles/<style>/`) the previous release
+  wrote are not swept; a later release removes them.
 
 ## Contract and versioning
 

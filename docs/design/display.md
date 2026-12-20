@@ -615,7 +615,8 @@ The catalogue above shipped as written, with these paths and differences:
   `record_reference_template`, with the style as its `image_style` setting.
 - **Images** draw the original file (or the named image style, when the
   image styles plugin is enabled to serve it) until image
-  sets (B478h); `image_set` is declared and not read yet.
+  sets (B478h); `image_set` is declared and not read yet. (B478h reads it:
+  see section 5, "Where it is (B478h)".)
 - **Alt text.** An image whose file has no alt text is decorative
   (`alt=""`), unless it is the only content of a link (`link` set to
   `item`, `file` or `lightbox`), when the item's title names the link.
@@ -1105,6 +1106,103 @@ Derivatives are served with a one year public lifetime
 version in the URL, not revalidation, is what makes a browser or a CDN fetch
 the new bytes; a request for an old hash answers with a redirect to the
 current one, and cron removes the old files. The admin screen is built.
+
+### Where it is (B478h)
+
+Image sets and the four image style fixes shipped as this section describes,
+with these paths and differences:
+
+- **Sets.** `trovato_image_styles` stores them in its `image_set` table
+  (`migrations/003_create_image_set.sql`: name, label, widths, formats in
+  preference order, a fallback width, a ratio and a fit), exported and
+  imported with `image_style` through the manifest's `[config] tables`. The
+  seeds (`004_seed_image_sets.sql`) are the core sets this section names:
+  `card` (400, 800, 1200, 3:2, crop), `hero` (960, 1600, 2400), `thumbnail`
+  (160, 320, 1:1, crop) and `content` (480, 800, 1200, 1600), each AVIF then
+  the original's own format. WebP is offered as a format but not seeded: the
+  encoder the kernel has (`image-webp`) writes lossless WebP only, which is
+  larger than the JPEG it would stand in for.
+- **The registry.** `services/image_style.rs` holds the stored styles and
+  sets in memory, loaded at startup and reloaded on every server through the
+  `ImageStyles` cache generation (as lens configurations are), so building
+  an address and serving a derivative read no table. `services/image_set.rs`
+  holds the set type, the `<picture>` builder (`picture`) and `sizes`.
+- **Addresses.** The style segment is `<style>.<version>`, the version the
+  first eight hex digits of a SHA-256 of the effect chain and the encoder's
+  version (`image_style::version`), and a set's width and format is the
+  synthesised style `<set>_<width>_<format>`, so a set's derivative is
+  `/files/styles/card_800_avif.3fa9c2d1/<path>`. The record wrote
+  `<set>_<width>_<format>_<hash>`: a dot separates the version because a
+  style's machine name can never hold one (`is_style_name`), so no stored
+  style's name can be read as a version, and one rule covers named styles,
+  sets and the synthesised widths (`w400`, and `w400_avif` for a width in a
+  format). A set's style is made only at the widths it lists (and its
+  fallback), so its addresses cannot be used to make any size at all.
+- **Old addresses.** A version that is not current answers `302` to the
+  current address (a width a set no longer lists goes to the nearest one it
+  does), after the access check, cached five minutes. An address without a
+  version (every address before this run) is still served, at the style's
+  current version and cached for a day, not a year: expand now, contract in
+  a later release. The derivative is stored under its versioned name
+  (`local://styles/<style>.<version>/<path>`), so stale bytes are never read
+  again, and cron's `sweep_stale_derivatives` removes every versioned
+  directory whose style now has another version or no longer resolves.
+  Unversioned directories, which the previous release reads and writes, are
+  left for that later release.
+- **Content type.** A derivative is served as the format it is written in
+  (`image_style::output_format`): the last format its effects name, else the
+  original's own, so a PNG's derivative is a PNG and the KNOWN-ISSUES bug of
+  JPEG bytes served as `image/png` is gone. The encoder version moved to 2
+  for that, so every style has a new version.
+- **Dimensions.** `file_managed` gains `width` and `height` (migration
+  `20261231003700_file_dimensions.sql`, expand only), the upright size read
+  from the header at upload and, for a file stored before, recorded by the
+  derivative route the first time it reads the original. A picture's `width`
+  and `height` are the fallback width and its height at the set's ratio, or
+  at the original's shape; with neither known they are left out.
+- **The image look.** `prepare::images` builds each image's `picture` from
+  the look's `image_set`, else its `image_style` (drawn as a single derivative
+  as before), else the lens's set (`card` in `card`, `hero` in `hero`,
+  `thumbnail` in `compact` and `search_result`, `content` elsewhere). The
+  markup is `templates/looks/_picture.html`, included by `image`,
+  `image_background`, `image_carousel` and `image_gallery`. Without the
+  plugin the original is drawn alone, with its stored size.
+- **`sizes`.** `spread_plan::image_sizes` reads the spread's `cell_width` at
+  each breakpoint before the rows are drawn and `image_set::sizes` writes it
+  widest first: a grid of 1, 2 and 4 columns is `(min-width: 1024px)
+  25.00vw, (min-width: 768px) 50.00vw, 100vw`. The record gives an item page
+  the content width; the kernel knows no theme's content width, so a lens
+  outside a spread (an item page, a theme's `post_list`) uses `100vw`, which
+  can only make a browser fetch a larger width, never a blurred one.
+- **Priority.** `Context::eager_first_image` marks the page's first spread,
+  and `plan_display` marks the first image its first row draws eager and
+  fetched first; every other image is `loading="lazy" decoding="async"`, and
+  every image of a `hero` lens is eager. The first spread is a gather's own
+  page and a theme's `post_list` listing (the front page, a gather in `list`
+  format); a tile and a page builder reference are not, as the page builder
+  resolves its references by key in any order.
+- **Fragment cache key.** `Context` carries `image_sizes` and
+  `eager_first_image`, so both are in the key, and `cache_key_material` adds
+  the versions of the image sets; each page records an `image_set:<name>`
+  edge cache tag per set it drew with, which saving the set purges.
+- **Crop.** A crop keeps the picture's centre. The focal point field this
+  section mentions is not built: choosing which part of a photo a crop keeps
+  was out of this run's scope.
+- **The `responsive_image` filter** draws through `image_set::responsive_image`:
+  a file entry or a `/files/` address, `set` naming a set (`content` when it
+  names none), and its older `widths` form drawn through synthesised widths.
+- **The admin.** `routes/admin_image_style.rs` serves
+  `/admin/config/image-styles`: the styles and sets, each added, edited and
+  deleted through pipeline forms (CSRF checked) under `administer image
+  styles`. A style's page previews the newest image the viewer may be served
+  through the effects as the form holds them (`/admin/config/image-styles/preview`,
+  made per request and never stored) and through the saved style; a set's page
+  draws its `<picture>` of that image and shows the markup.
+- **Cost.** No statement, cache lookup or plugin call is added per row: the
+  file batch reads two more columns. `performance_test` measures a card grid
+  of photos at 5 and 20 rows with the same statements; the performance site
+  does not run the plugin, so it measures the original path, and the picture
+  path reads only the registry.
 
 ---
 
