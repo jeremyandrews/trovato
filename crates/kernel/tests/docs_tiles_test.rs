@@ -628,3 +628,139 @@ fn the_italian_page_gets_italian_titles_and_labels() {
         );
     });
 }
+
+/// The tile form draws a menu tile's two controls in the menu group, which
+/// closes before the next type's group opens (the form hides every group but
+/// the chosen type's), and a display chosen there is stored and shown again.
+#[test]
+fn the_tile_form_groups_the_menu_controls_and_keeps_the_chosen_display() {
+    run_test(async {
+        let app = app();
+        let name = format!("docs_admin_{}", Uuid::now_v7().simple());
+        app.create_test_admin(&name, "test-password-123", &format!("{name}@example.com"))
+            .await;
+        let db = app.db.clone();
+        let user = name.clone();
+        defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM users WHERE name = $1")
+                .bind(&user)
+                .execute(&db)
+                .await
+                .ok();
+        });
+        let cookies = app.login(&name, "test-password-123").await;
+        let page = |uri: String| {
+            let cookies = cookies.clone();
+            async move {
+                let response = app
+                    .request_with_cookies(Request::get(&uri).body(Body::empty()).unwrap(), &cookies)
+                    .await;
+                assert_eq!(response.status(), StatusCode::OK, "GET {uri}");
+                let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+                    .await
+                    .unwrap();
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+        };
+
+        let form = page("/admin/structure/tiles/add".to_string()).await;
+        let start = form.find(r#"id="fields-menu""#).expect("a menu group");
+        let end = form
+            .find(r#"id="fields-gather_query""#)
+            .expect("a gather group");
+        let group = &form[start..end];
+        assert!(
+            group.contains(r#"name="menu_name""#) && group.contains(r#"name="menu_display""#),
+            "{group}"
+        );
+        assert!(!form[..start].contains(r#"name="menu_display""#));
+        assert_eq!(
+            group.matches("<div").count(),
+            group.matches("</div>").count(),
+            "the menu group closes before the gather group: {group}"
+        );
+
+        let machine = format!("docs_form_{}", Uuid::now_v7().simple());
+        let menu = format!("docs_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let (db, forget) = (app.db.clone(), machine.clone());
+        defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM tile WHERE machine_name = $1")
+                .bind(&forget)
+                .execute(&db)
+                .await
+                .ok();
+        });
+        let body = std::iter::once(common::form_fields(&form, "tile_form"))
+            .chain(
+                [
+                    ("machine_name", machine.as_str()),
+                    ("label", "Docs tree"),
+                    ("region", "sidebar"),
+                    ("tile_type", "menu"),
+                    ("menu_name", menu.as_str()),
+                    ("menu_display", "docs_tree"),
+                    ("weight", "0"),
+                ]
+                .iter()
+                .map(|(k, v)| format!("{k}={}", urlencoding::encode(v))),
+            )
+            .collect::<Vec<_>>()
+            .join("&");
+        let saved = app
+            .request_with_cookies(
+                Request::post("/admin/structure/tiles/add")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(saved.status(), StatusCode::SEE_OTHER);
+        let (id, config): (Uuid, serde_json::Value) =
+            sqlx::query_as("SELECT id, config FROM tile WHERE machine_name = $1")
+                .bind(&machine)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            config,
+            serde_json::json!({ "menu_name": menu, "display": "docs_tree" })
+        );
+        let edit = page(format!("/admin/structure/tiles/{id}/edit")).await;
+        assert!(
+            edit.contains(r#"<option value="docs_tree" selected>"#),
+            "the edit form shows the stored display"
+        );
+    });
+}
+
+/// A link written with a language prefix is that language's page only: the
+/// English page is not in a menu that links to its Italian address alone.
+#[test]
+fn a_link_with_a_language_prefix_marks_only_that_language() {
+    run_test(async {
+        let app = app();
+        let menu = format!("docs_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let guide = page(app, "Guide", "<p>Guide.</p>").await;
+        link(
+            app,
+            &menu,
+            &format!("/it{}", guide.alias),
+            "Guida",
+            None,
+            0,
+            false,
+        )
+        .await;
+        trovato_kernel::menu::navigation::invalidate_config_menus();
+        tile(app, "sidebar", &menu, "docs_tree").await;
+
+        assert!(!get(app, &guide.alias).await.contains("class=\"docs-tree\""));
+        let italian = get(app, &format!("/it{}", guide.alias)).await;
+        assert!(
+            anchor(region(&italian, "sidebar"), &format!("/it{}", guide.alias))
+                .contains("aria-current=\"page\""),
+            "{italian}"
+        );
+    });
+}

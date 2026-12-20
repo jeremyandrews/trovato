@@ -236,13 +236,23 @@ async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option
 /// The markup every tile shares around its body: the tile's own classes and
 /// id, and its label as a heading.
 fn wrap_tile(tile: &Tile, body: &str) -> String {
+    tile_box(
+        tile,
+        &tile.tile_type,
+        &format!(
+            "<h3 class=\"tile__title\">{label}</h3>\n\
+             <div class=\"tile__content\">\n{body}</div>\n",
+            label = html_escape(&tile.label),
+        ),
+    )
+}
+
+/// The outer `div` of a tile drawn as `kind` (its type, or a docs display).
+fn tile_box(tile: &Tile, kind: &str, inner: &str) -> String {
     format!(
-        "<div class=\"tile tile--{kind} tile--{name}\" id=\"tile-{name}\">\n\
-         <h3 class=\"tile__title\">{label}</h3>\n\
-         <div class=\"tile__content\">\n{body}</div>\n</div>\n",
-        kind = html_escape(&tile.tile_type),
+        "<div class=\"tile tile--{kind} tile--{name}\" id=\"tile-{name}\">\n{inner}</div>\n",
+        kind = html_escape(kind),
         name = html_escape(&tile.machine_name),
-        label = html_escape(&tile.label),
     )
 }
 
@@ -752,6 +762,11 @@ pub const DOCS_DISPLAYS: &[&str] = &["docs_tree", "docs_pager", "page_contents"]
 /// Drawn without the tile's own title: each is a `nav` labelled from the
 /// locale strings, so the label follows the page's language.
 fn render_docs_tile(tile: &Tile, display: &str, render: &TileRenderContext<'_>) -> Option<String> {
+    let headings = match (display, render.headings) {
+        ("page_contents", Some(headings)) if headings.len() >= 3 => Some(headings),
+        ("page_contents", _) => return None,
+        _ => None,
+    };
     let menu = render.menus_by_name.get(menu_name(tile))?;
     let known = render.state.known_languages();
     let page = |path: &str| {
@@ -759,7 +774,6 @@ fn render_docs_tile(tile: &Tile, display: &str, render: &TileRenderContext<'_>) 
             path.split(['?', '#']).next().unwrap_or(path),
             &known,
         )
-        .0
     };
     let this_page: Vec<String> = std::iter::once(render.current_path.to_string())
         .chain(render.current_item.map(|item| format!("/item/{}", item.id)))
@@ -770,9 +784,14 @@ fn render_docs_tile(tile: &Tile, display: &str, render: &TileRenderContext<'_>) 
                 .flatten()
                 .map(|t| t.path.clone()),
         )
-        .map(|path| page(&path))
+        .map(|path| page(&path).0)
         .collect();
-    let docs = crate::menu::docs::docs_page(menu, |path| this_page.contains(&page(path)))?;
+    // A link written with a language prefix is that language's page only,
+    // as the menu's own active marking reads it (`menu::navigation`).
+    let docs = crate::menu::docs::docs_page(menu, |path| {
+        let (path, language) = page(path);
+        language.is_none_or(|l| l == render.language) && this_page.contains(&path)
+    })?;
     let mut context = tera::Context::new();
     context.insert("tile", tile);
     match display {
@@ -781,19 +800,11 @@ fn render_docs_tile(tile: &Tile, display: &str, render: &TileRenderContext<'_>) 
             context.insert("prev", &docs.prev);
             context.insert("next", &docs.next);
         }
-        "page_contents" => match render.headings {
-            Some(headings) if headings.len() >= 3 => context.insert("headings", headings),
-            _ => return None,
-        },
+        "page_contents" => context.insert("headings", &headings),
         _ => return None,
     }
     let body = render_template_for(tile, display, render, &context);
-    (!body.is_empty()).then(|| {
-        format!(
-            "<div class=\"tile tile--{display} tile--{name}\" id=\"tile-{name}\">\n{body}</div>\n",
-            name = html_escape(&tile.machine_name),
-        )
-    })
+    (!body.is_empty()).then(|| tile_box(tile, display, &body))
 }
 
 /// The menu a `menu` tile names, `main` when it names none.

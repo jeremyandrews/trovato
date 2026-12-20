@@ -102,7 +102,7 @@ async fn rows(pool: &sqlx::PgPool) -> Vec<i64> {
 /// On an empty database the demo writes the seven sites with what each is
 /// for; a second run writes nothing.
 #[test]
-fn the_demo_writes_six_sites_once() {
+fn the_demo_writes_seven_sites_once() {
     run_test(async {
         let (_db, _uploads, app) = app("demo").await;
         let assets = common::project_root().join("assets/demo");

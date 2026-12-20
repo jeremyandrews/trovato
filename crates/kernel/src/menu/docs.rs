@@ -50,10 +50,12 @@ pub struct DocsPage {
 ///
 /// One walk gives the tree and the reading order. The order is the links'
 /// depth first order, leaving out links to other hosts: the pager reads a
-/// site's own pages in turn.
+/// site's own pages in turn. When several links lead to the page (its alias
+/// and its `/item/` path, say), the first is the page and the others are left
+/// out of the order, so a neighbour is never the page itself.
 pub fn docs_page(menu: &[MenuTreeLink], is_page: impl Fn(&str) -> bool) -> Option<DocsPage> {
     let mut order: Vec<(PagerLink, bool)> = Vec::new();
-    let tree = walk(menu, &is_page, &mut order);
+    let tree = walk(menu, &is_page, &mut order, &mut false);
     let at = order.iter().position(|(_, current)| *current)?;
     Some(DocsPage {
         tree,
@@ -62,16 +64,20 @@ pub fn docs_page(menu: &[MenuTreeLink], is_page: impl Fn(&str) -> bool) -> Optio
     })
 }
 
+/// `found` is whether a link before this one was the page.
 fn walk(
     links: &[MenuTreeLink],
     is_page: &impl Fn(&str) -> bool,
     order: &mut Vec<(PagerLink, bool)>,
+    found: &mut bool,
 ) -> Vec<DocsLink> {
     links
         .iter()
         .map(|link| {
-            let current = is_page(&link.path);
-            if is_local(&link.path) {
+            let is_this = is_page(&link.path);
+            let current = is_this && !*found;
+            *found |= current;
+            if is_local(&link.path) && (current || !is_this) {
                 order.push((
                     PagerLink {
                         title: link.title.clone(),
@@ -80,7 +86,7 @@ fn walk(
                     current,
                 ));
             }
-            let children = walk(&link.children, is_page, order);
+            let children = walk(&link.children, is_page, order, found);
             let open = current || children.iter().any(|child| child.open);
             DocsLink {
                 title: link.title.clone(),
@@ -158,5 +164,22 @@ mod tests {
     fn a_page_not_in_the_menu_has_no_docs_page() {
         assert!(docs_page(&menu(), |p| p == "/elsewhere").is_none());
         assert!(docs_page(&[], |_| true).is_none());
+    }
+
+    /// The page's alias and its `/item/` path both in the menu, side by
+    /// side: one link is current and the pager steps over the other.
+    #[test]
+    fn a_page_linked_twice_is_current_once_and_never_its_own_neighbour() {
+        let menu = vec![
+            link("/start", vec![]),
+            link("/guide", vec![]),
+            link("/item/1", vec![]),
+            link("/end", vec![]),
+        ];
+        let found = docs_page(&menu, |p| p == "/guide" || p == "/item/1").unwrap();
+        let current: Vec<bool> = found.tree.iter().map(|l| l.current).collect();
+        assert_eq!(current, [false, true, false, false]);
+        assert_eq!(found.prev.unwrap().href, "/start");
+        assert_eq!(found.next.unwrap().href, "/end");
     }
 }

@@ -13,6 +13,7 @@
 //! beside the item also has is renamed rather than shared.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -55,6 +56,67 @@ const RAW_TEXT: &[&str] = &[
     "script", "style", "noscript", "iframe", "noembed", "noframes", "xmp", "textarea", "title",
 ];
 
+/// The class of the tile an "On this page" list is drawn in
+/// (`services::tile`): the only links [`settle`] follows a renamed id with.
+const CONTENTS_TILE_CLASS: &str = "tile--page_contents";
+
+/// A start or end tag of the markup, outside raw text.
+struct Tag {
+    /// Lowercase.
+    name: String,
+    closing: bool,
+    whole: Range<usize>,
+    /// Where its attributes are, relative to the markup.
+    attributes: Range<usize>,
+}
+
+/// Every tag of `html` in order, skipping the content of raw text elements
+/// (whose own start tag is still given).
+fn tags(html: &str) -> impl Iterator<Item = Tag> + '_ {
+    let mut raw_text: Option<String> = None;
+    TAG.captures_iter(html).filter_map(move |tag| {
+        let (name, whole) = (tag.get(2)?, tag.get(0)?);
+        let name = name.as_str().to_ascii_lowercase();
+        let closing = tag.get(1).is_some_and(|m| !m.as_str().is_empty());
+        if let Some(element) = &raw_text {
+            if closing && name == *element {
+                raw_text = None;
+            }
+            return None;
+        }
+        if !closing && RAW_TEXT.contains(&name.as_str()) {
+            raw_text = Some(name.clone());
+        }
+        Some(Tag {
+            name,
+            closing,
+            whole: whole.range(),
+            attributes: tag.get(3).map_or(whole.end()..whole.end(), |a| a.range()),
+        })
+    })
+}
+
+/// The value of attribute `name` of `tag`, where it is in `html` and as the
+/// browser reads it (entities decoded), when it has a non empty one.
+fn attribute(html: &str, tag: &Tag, name: &str) -> Option<(Range<usize>, String)> {
+    let start = tag.attributes.start;
+    ATTRIBUTE
+        .captures_iter(&html[tag.attributes.clone()])
+        .find_map(|a| {
+            a.get(1)?.as_str().eq_ignore_ascii_case(name).then(|| {
+                [a.get(2), a.get(3), a.get(4)]
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .map(|v| {
+                        let range = start + v.start()..start + v.end();
+                        (range, crate::content::page_meta::text_of(v.as_str()))
+                    })
+            })?
+        })
+        .filter(|(_, value)| !value.is_empty())
+}
+
 /// A heading found in the markup.
 struct Found {
     level: u8,
@@ -69,42 +131,26 @@ fn scan(html: &str) -> (Vec<Found>, Vec<String>) {
     let mut found = Vec::new();
     let mut ids = Vec::new();
     let mut open: Option<Found> = None;
-    let mut raw_text: Option<String> = None;
-    for tag in TAG.captures_iter(html) {
-        let (Some(name), Some(whole)) = (tag.get(2), tag.get(0)) else {
-            continue;
-        };
-        let name = name.as_str().to_ascii_lowercase();
-        let closing = tag.get(1).is_some_and(|m| !m.as_str().is_empty());
-        if let Some(element) = &raw_text {
-            if closing && name == *element {
-                raw_text = None;
-            }
-            continue;
-        }
-        if closing {
-            if let Some(mut heading) = open.take_if(|_| is_heading(&name)) {
-                heading.inner.1 = whole.start();
+    for tag in tags(html) {
+        if tag.closing {
+            if let Some(mut heading) = open.take_if(|_| is_heading(&tag.name)) {
+                heading.inner.1 = tag.whole.start;
                 found.push(heading);
             }
             continue;
         }
-        if RAW_TEXT.contains(&name.as_str()) {
-            raw_text = Some(name);
-            continue;
-        }
-        let id = tag.get(3).and_then(|attributes| id_of(attributes.as_str()));
+        let id = attribute(html, &tag, "id").map(|(_, id)| id);
         ids.extend(id.clone());
-        let level = match name.as_str() {
+        let level = match tag.name.as_str() {
             "h2" => 2,
             "h3" => 3,
             _ => continue,
         };
         open = Some(Found {
             level,
-            name_end: whole.start() + 3,
+            name_end: tag.whole.start + 3,
             id,
-            inner: (whole.end(), whole.end()),
+            inner: (tag.whole.end, tag.whole.end),
         });
     }
     (found, ids)
@@ -114,7 +160,7 @@ fn scan(html: &str) -> (Vec<Found>, Vec<String>) {
 /// and `h3` in document order.
 pub fn anchor_headings(html: &str) -> (String, Vec<Heading>) {
     let (found, ids) = scan(html);
-    let mut taken: HashSet<String> = ids.into_iter().collect();
+    let mut taken = Ids::new(ids);
     let mut out = String::with_capacity(html.len() + found.len() * 16);
     let mut copied = 0;
     let mut headings = Vec::with_capacity(found.len());
@@ -125,7 +171,7 @@ pub fn anchor_headings(html: &str) -> (String, Vec<Heading>) {
         let id = match heading.id {
             Some(id) => id,
             None => {
-                let id = unique(&slug(&text, n + 1), &mut taken);
+                let id = taken.unique(&slug(&text, n + 1));
                 out.push_str(&html[copied..heading.name_end]);
                 out.push_str(" id=\"");
                 out.push_str(&id);
@@ -146,52 +192,86 @@ pub fn anchor_headings(html: &str) -> (String, Vec<Heading>) {
 }
 
 /// `page` with each id [`anchor_headings`] gave that another element of the
-/// finished page also has (a form field in a tile, say) renamed, in the
-/// heading and in every link to it.
-pub fn settle(page: &str, headings: &[Heading]) -> String {
-    let (_, ids) = scan(page);
+/// finished page also has (a form field in a tile, say) renamed: in the
+/// heading, and in the links of the page's "On this page" tiles. Other links
+/// to that id (a skip link to `main`, say) meant the other element and keep
+/// it.
+pub fn settle(page: String, headings: &[Heading]) -> String {
+    if !headings.iter().any(|h| h.given) {
+        return page;
+    }
+    let (_, ids) = scan(&page);
     let mut count: HashMap<&str, usize> = HashMap::new();
     for id in &ids {
         *count.entry(id.as_str()).or_default() += 1;
     }
-    let mut taken: HashSet<String> = ids.iter().cloned().collect();
-    let mut page = page.to_string();
-    for heading in headings
+    let shared: Vec<&Heading> = headings
         .iter()
         .filter(|h| h.given && count.get(h.id.as_str()) > Some(&1))
-    {
-        let renamed = unique(&heading.id, &mut taken);
-        let (level, id) = (heading.level, &heading.id);
-        page = page
-            .replacen(
-                &format!("<h{level} id=\"{id}\""),
-                &format!("<h{level} id=\"{renamed}\""),
-                1,
-            )
-            .replace(&format!("href=\"#{id}\""), &format!("href=\"#{renamed}\""));
+        .collect();
+    if shared.is_empty() {
+        return page;
     }
-    page
+    let mut taken = Ids::new(ids.iter().cloned());
+    // The heading still to rename for each shared id, and its new id.
+    let mut renamed: HashMap<&str, (Option<u8>, String)> = shared
+        .iter()
+        .map(|h| (h.id.as_str(), (Some(h.level), taken.unique(&h.id))))
+        .collect();
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    // How many `div`s deep the walk is inside an "On this page" tile.
+    let mut in_contents = 0usize;
+    for tag in tags(&page) {
+        if tag.name == "div" {
+            if tag.closing {
+                in_contents = in_contents.saturating_sub(1);
+            } else if in_contents > 0
+                || attribute(&page, &tag, "class").is_some_and(|(_, class)| {
+                    class.split_whitespace().any(|c| c == CONTENTS_TILE_CLASS)
+                })
+            {
+                in_contents += 1;
+            }
+            continue;
+        }
+        if tag.closing {
+            continue;
+        }
+        let level = match tag.name.as_str() {
+            "h2" => 2,
+            "h3" => 3,
+            "a" if in_contents > 0 => {
+                if let Some((range, href)) = attribute(&page, &tag, "href")
+                    && let Some((_, new)) = href.strip_prefix('#').and_then(|id| renamed.get(id))
+                {
+                    edits.push((range, format!("#{new}")));
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if let Some((range, id)) = attribute(&page, &tag, "id")
+            && let Some((wanted, new)) = renamed.get_mut(id.as_str())
+            && *wanted == Some(level)
+        {
+            edits.push((range, new.clone()));
+            *wanted = None;
+        }
+    }
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut out = String::with_capacity(page.len() + edits.len() * 4);
+    let mut copied = 0;
+    for (range, value) in edits {
+        out.push_str(&page[copied..range.start]);
+        out.push_str(&value);
+        copied = range.end;
+    }
+    out.push_str(&page[copied..]);
+    out
 }
 
 fn is_heading(name: &str) -> bool {
     matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
-}
-
-/// The `id` among a start tag's attributes, when it has a non empty one, as
-/// the browser reads it (entities decoded).
-fn id_of(attributes: &str) -> Option<String> {
-    ATTRIBUTE
-        .captures_iter(attributes)
-        .find_map(|a| {
-            a.get(1)?.as_str().eq_ignore_ascii_case("id").then(|| {
-                [a.get(2), a.get(3), a.get(4)]
-                    .into_iter()
-                    .flatten()
-                    .next()
-                    .map(|v| crate::content::page_meta::text_of(v.as_str()))
-            })?
-        })
-        .filter(|id| !id.is_empty())
 }
 
 /// A readable id from heading text: ASCII, lowercase, words joined by single
@@ -210,17 +290,38 @@ fn slug(text: &str, n: usize) -> String {
     }
 }
 
-/// `id`, or `id-2`, `id-3` and so on: the first not in `taken`, which is
-/// then taken.
-fn unique(id: &str, taken: &mut HashSet<String>) -> String {
-    let mut chosen = id.to_string();
-    let mut n = 1;
-    while taken.contains(&chosen) {
-        n += 1;
-        chosen = format!("{id}-{n}");
+/// The ids of a page, and the next suffix to try for each id asked for, so
+/// many headings with one text cost one lookup each, not one per earlier
+/// heading.
+struct Ids {
+    taken: HashSet<String>,
+    next: HashMap<String, usize>,
+}
+
+impl Ids {
+    fn new(ids: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            taken: ids.into_iter().collect(),
+            next: HashMap::new(),
+        }
     }
-    taken.insert(chosen.clone());
-    chosen
+
+    /// `id`, or `id-2`, `id-3` and so on: the first not taken, which is
+    /// then taken.
+    fn unique(&mut self, id: &str) -> String {
+        let n = self.next.entry(id.to_string()).or_insert(1);
+        loop {
+            let chosen = if *n == 1 {
+                id.to_string()
+            } else {
+                format!("{id}-{n}")
+            };
+            *n += 1;
+            if self.taken.insert(chosen.clone()) {
+                return chosen;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -306,19 +407,37 @@ mod tests {
         assert_eq!(anchor_headings(html), (html.to_string(), Vec::new()));
     }
 
-    /// The finished page has a form field `password` beside the item: the
-    /// heading given that id is renamed, and its contents link with it; an
-    /// author's own id is left alone.
+    /// The finished page has a form field `password` beside the item and a
+    /// skip link to `main-content`: each heading given one of those ids is
+    /// renamed, and the "On this page" links with it, while the skip link
+    /// still reaches `main` and an author's own id is left alone.
     #[test]
     fn an_id_another_element_of_the_page_has_is_renamed() {
-        let (item, headings) =
-            anchor_headings(r#"<h2>Password</h2><h2 id="mine">Mine</h2><h2>Other</h2>"#);
+        let (item, headings) = anchor_headings(
+            r#"<h2>Password</h2><h2 id="mine">Mine</h2><h3>Main content</h3><h2>Other</h2>"#,
+        );
         let page = format!(
-            r##"<main>{item}</main><a href="#password">Password</a><input id="password"><p id="mine"></p>"##
+            r##"<a href="#main-content">Skip</a><main id="main-content">{item}</main><div class="tile tile--page_contents tile--toc"><nav><div><a href="#password">Password</a></div><a href="#main-content">Main content</a></nav></div><a href="#password">Elsewhere</a><input id="password"><p id="mine"></p>"##
         );
         assert_eq!(
-            settle(&page, &headings),
-            r##"<main><h2 id="password-2">Password</h2><h2 id="mine">Mine</h2><h2 id="other">Other</h2></main><a href="#password-2">Password</a><input id="password"><p id="mine"></p>"##
+            settle(page, &headings),
+            r##"<a href="#main-content">Skip</a><main id="main-content"><h2 id="password-2">Password</h2><h2 id="mine">Mine</h2><h3 id="main-content-2">Main content</h3><h2 id="other">Other</h2></main><div class="tile tile--page_contents tile--toc"><nav><div><a href="#password-2">Password</a></div><a href="#main-content-2">Main content</a></nav></div><a href="#password">Elsewhere</a><input id="password"><p id="mine"></p>"##
+        );
+    }
+
+    /// A raw text element's own id counts: a heading "Body" beside a
+    /// comment form's `<textarea id="body">` is renamed, not shared.
+    #[test]
+    fn the_id_of_a_raw_text_element_is_taken() {
+        let (item, headings) = anchor_headings("<h2>Body</h2>");
+        let page = format!(r#"{item}<textarea id="body"><h2 id="x">no</h2></textarea>"#);
+        assert_eq!(
+            settle(page, &headings),
+            r#"<h2 id="body-2">Body</h2><textarea id="body"><h2 id="x">no</h2></textarea>"#
+        );
+        assert_eq!(
+            ids(r#"<textarea id="body"></textarea><h2>Body</h2>"#),
+            ["body-2"]
         );
     }
 }

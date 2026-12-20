@@ -502,7 +502,7 @@ async fn tile_form(
                 )
                 .default_value(values.menu_display.clone())
                 .suffix(GROUP_END)
-                .weight(6),
+                .weight(7),
         )
         .element(
             "query_id",
@@ -513,7 +513,7 @@ async fn tile_form(
                 .attribute("spellcheck", "false")
                 .attribute("autocapitalize", "none")
                 .prefix(group_start("gather_query"))
-                .weight(7),
+                .weight(8),
         )
         .element(
             "items",
@@ -524,7 +524,7 @@ async fn tile_form(
                 .attribute("min", "1")
                 .attribute("max", "50")
                 .attribute("step", "1")
-                .weight(8),
+                .weight(9),
         )
         .element(
             "route_args",
@@ -535,7 +535,7 @@ async fn tile_form(
                 )
                 .default_value(values.route_args)
                 .suffix(GROUP_END)
-                .weight(9),
+                .weight(10),
         )
         .element(
             "search_label",
@@ -544,7 +544,7 @@ async fn tile_form(
                 .description("The visible label above the search box. \"Search\" when blank.")
                 .default_value(values.search_label.clone())
                 .prefix(group_start("search_form"))
-                .weight(10),
+                .weight(11),
         )
         .element(
             "search_placeholder",
@@ -555,7 +555,7 @@ async fn tile_form(
                 )
                 .default_value(values.search_placeholder.clone())
                 .suffix(GROUP_END)
-                .weight(11),
+                .weight(12),
         )
         .element(
             "chat_note",
@@ -575,7 +575,7 @@ async fn tile_form(
                     note
                 }
             })
-            .weight(12),
+            .weight(13),
         )
         .element(
             "language_switcher_note",
@@ -586,7 +586,7 @@ async fn tile_form(
                     &[],
                 ),
             )
-            .weight(13),
+            .weight(14),
         )
         .element(
             "user_login_note",
@@ -597,7 +597,7 @@ async fn tile_form(
                     &[],
                 ),
             )
-            .weight(14),
+            .weight(15),
         )
         .element(
             "audience",
@@ -606,7 +606,7 @@ async fn tile_form(
                 .description("Who may see this tile, regardless of its other visibility rules.")
                 .default_value(values.audience.clone())
                 .required()
-                .weight(15),
+                .weight(16),
         )
         .element(
             "item_types",
@@ -619,21 +619,21 @@ async fn tile_form(
                 .default_value(values.item_types.clone())
                 .attribute("spellcheck", "false")
                 .attribute("autocapitalize", "none")
-                .weight(16),
+                .weight(17),
         )
         .element(
             "weight",
             FormElement::input("number")
                 .title("Weight")
                 .default_value(values.weight.clone())
-                .weight(17),
+                .weight(18),
         )
         .element(
             "status",
             FormElement::checkbox()
                 .title("Active")
                 .default_value(values.status)
-                .weight(18),
+                .weight(19),
         )
         .element(
             "op",
@@ -642,7 +642,7 @@ async fn tile_form(
                     r#"<a href="{BASE}" class="button button--secondary">{}</a>"#,
                     text.html("Cancel", &[])
                 ))
-                .weight(20),
+                .weight(21),
         )
 }
 

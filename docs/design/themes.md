@@ -4297,8 +4297,8 @@ a menu of that name.
 - **The project demo** (`generate --demo themes`, `assets/demo/themes.toml`):
   a seventh site, `progetto`, the invented task runner Canapo: a `main` menu
   ("Get started", "Documentation"), a `docs` menu of ten pages two levels
-  deep (a tutorial of four steps), Markdown bodies with Rust, TOML, shell and
-  diff fences and one long command that scrolls, a block editor Rust and
+  deep (a tutorial of four steps), Markdown bodies with TOML, shell and diff
+  fences and one long command that scrolls, a block editor Rust and
   TOML code block (a new `field_blocks` on `demo_post`), six news posts, one
   with a photo, and the three docs tiles placed through
   `default_tiles::place`. Italian translations of the two main menu pages,
