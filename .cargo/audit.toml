@@ -11,6 +11,9 @@ ignore = [
     # cap on libsqlite3-sys, clearing RUSTSEC-2026-0459 by moving
     # libsqlite3-sys to 0.40; that advisory was never suppressed.
 
+    # Upgrading Wasmtime 51.0.1 to 51.0.2 fixes RUSTSEC-2026-0691 (async
+    # fiber stack limit), -0692 (Winch table ops desync the stack pointer)
+    # and -0693 (GC on another thread misses Wasm stack roots).
     # Upgrading Wasmtime 49.0.6 to 51.0.1 fixes the 14 advisories in the
     # December batch (RUSTSEC-2026-0633 through -0643, -0646 through -0648).
     # NOTE: every wasmtime and cranelift advisory is FIXED, not suppressed.
