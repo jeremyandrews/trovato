@@ -4,7 +4,9 @@
 # once per release), scripts/changelog-check.sh (a change carries a fragment,
 # and a release fold is recognised as one), scripts/provenance-check.sh (a
 # provenance comment names a release that has shipped or is next) and
-# scripts/image-version.sh (the version Docker Publish tags an image with). Each
+# scripts/image-version.sh (the version Docker Publish tags an image with), and
+# scripts/new-migration.sh and scripts/migration-version-check.sh (a kernel
+# migration version is unique and sorts after the base's). Each
 # case builds a throwaway git repository holding a copy of the scripts, a
 # Cargo.toml, a CHANGELOG.md and a changelog.d/, so it needs no network, no
 # database and no build; it runs in a second or two.
@@ -309,6 +311,101 @@ commit_all "the first change after the release raises the version"
 image "Cargo.toml raised to 0.107.0: a prerelease of 0.107.0" refs/heads/main 0.107.0-nightly.3 false
 git_q checkout -q -b other v0.106.0
 image "a tag not reachable from HEAD is not counted from" refs/heads/other 0.106.1-nightly.0 false
+
+# ── new-migration.sh and migration-version-check.sh (B623) ───────────────────
+
+# A repository whose `main` holds three kernel migrations, the newest dated in
+# the future, and a branch `work` cut from it. Leaves the shell on `work`.
+migration_fixture() {
+    local dir="$WORK/$1"
+    rm -rf "$dir"
+    mkdir -p "$dir/scripts" "$dir/crates/kernel/migrations"
+    cd "$dir"
+    cp "$ROOT/scripts/new-migration.sh" "$ROOT/scripts/migration-version-check.sh" scripts/
+    git_q init -q -b main
+    for f in 20260101000000_a 20261201199001_b 20261231003601_c; do
+        echo "-- $f" > "crates/kernel/migrations/$f.sql"
+    done
+    git_q add -A
+    git_q commit -q -m "main"
+    git_q checkout -q -b work
+}
+
+# new_migration <name> <now> <offset>: run the helper with a fixed clock.
+new_migration() {
+    NEW_MIGRATION_NOW=$2 NEW_MIGRATION_OFFSET=$3 scripts/new-migration.sh "$1"
+}
+
+# names <name> <expected file list>: the migrations directory holds exactly these.
+names() {
+    local got
+    got="$(cd crates/kernel/migrations && ls | tr '\n' ' ')"
+    if [ "$got" = "$2 " ]; then pass "$1"; else
+        fail "$1"
+        echo "     wanted: $2"
+        echo "     got:    $got"
+    fi
+}
+
+migration_fixture helper
+new_migration later 20270102030405 7 > /dev/null
+names "helper: the UTC time when it sorts after every version" \
+    "20260101000000_a.sql 20261201199001_b.sql 20261231003601_c.sql 20270102030405_later.sql"
+migration_fixture helper-future
+new_migration soon 20261220120000 90 > /dev/null
+names "helper: the newest plus a random offset, carried as a time, when now sorts before it" \
+    "20260101000000_a.sql 20261201199001_b.sql 20261231003601_c.sql 20261231003731_soon.sql"
+migration_fixture helper-carry
+rm crates/kernel/migrations/20261231003601_c.sql
+new_migration carry 20261120120000 3600 > /dev/null
+names "helper: an out of range field in the newest carries (minute 90 is 20:30)" \
+    "20260101000000_a.sql 20261201199001_b.sql 20261201213001_carry.sql"
+expect "helper: refuses a name that is not lower case words" 1 \
+    new_migration Bad-Name 20270102030405 1
+expect "helper: refuses an offset that would not sort after the newest" 1 \
+    new_migration zero 20261120120000 0
+
+migration_fixture check-pass
+new_migration mine 20261220120000 90 > /dev/null
+git_q add -A
+git_q commit -q -m "a migration from the helper"
+expect "check: a branch migration after main's newest passes" 0 scripts/migration-version-check.sh main
+
+migration_fixture check-stale
+new_migration mine 20261220120000 90 > /dev/null
+git_q add -A
+git_q commit -q -m "mine"
+git_q checkout -q main
+NEW_MIGRATION_NOW=20261220120000 NEW_MIGRATION_OFFSET=600 scripts/new-migration.sh theirs > /dev/null
+git_q add -A
+git_q commit -q -m "another branch landed a later one"
+git_q checkout -q work
+git_q merge -q --no-edit main
+expect "check: a branch migration below one that landed on main meanwhile fails" 1 \
+    scripts/migration-version-check.sh main
+grep -q "scripts/new-migration.sh --renumber crates/kernel/migrations/20261231003731_mine.sql" "$WORK/out" &&
+    pass "check: the failure names the branch's file and how to renumber it" ||
+    fail "check: the failure names the branch's file and how to renumber it"
+git_q update-ref refs/remotes/origin/main main
+expect "helper: --renumber refuses a migration already on origin/main" 1 \
+    scripts/new-migration.sh --renumber crates/kernel/migrations/20261231004601_theirs.sql
+NEW_MIGRATION_NOW=20261220120000 NEW_MIGRATION_OFFSET=5 \
+    scripts/new-migration.sh --renumber crates/kernel/migrations/20261231003731_mine.sql > /dev/null
+git_q commit -q -m "renumbered"
+names "helper: --renumber moves the branch's own file after the newest" \
+    "20260101000000_a.sql 20261201199001_b.sql 20261231003601_c.sql 20261231004601_theirs.sql 20261231004606_mine.sql"
+expect "check: the renumbered branch passes" 0 scripts/migration-version-check.sh main
+
+migration_fixture check-rename
+git_q mv crates/kernel/migrations/20261231003601_c.sql crates/kernel/migrations/20261231009999_c.sql
+git_q commit -q -m "renumber one on main"
+expect "check: renaming a migration already on main fails" 1 scripts/migration-version-check.sh main
+
+migration_fixture check-malformed
+echo "-- x" > crates/kernel/migrations/2027_short.sql
+git_q add -A
+git_q commit -q -m "a hand-made name"
+expect "check: a new file without a 14 digit version fails" 1 scripts/migration-version-check.sh main
 
 echo
 if [ "$FAILS" -eq 0 ]; then

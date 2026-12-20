@@ -2327,6 +2327,12 @@ jobs:
           fetch-tags: true
       - name: Require the version to be at most one release step past the newest tag
         run: ./scripts/version-check.sh "${{ github.event.pull_request.base.sha }}"
+      # A new kernel migration sorts after every one on the base, and none on
+      # the base is renamed or removed (B623), so a fresh install and an
+      # upgraded database apply them in one order. Duplicate versions are the
+      # unit test `migration_versions_are_unique`, which needs no git.
+      - name: New kernel migrations sort after the base's
+        run: ./scripts/migration-version-check.sh "${{ github.event.pull_request.base.sha }}"
       # A comment saying which release added something ("Added by B273 in
       # 0.106.0") names one that has shipped or is next (B486). Needs the tags,
       # which this job fetches. See docs/design/Versioning.md.
