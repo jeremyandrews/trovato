@@ -583,17 +583,18 @@ impl SearchVisibility {
     }
 
     /// The statement's `WHERE` without group rules: one of three fixed
-    /// strings, unchanged since B248.
+    /// strings. A viewer the bypass does not admit sees content alone (the
+    /// Kind step), through the literal `kind = 0`.
     fn site_predicate(&self) -> &'static str {
         if self.admin_bypass {
             "search_vector @@ to_tsquery('english', $1) \
              AND stage_id = ANY($2)"
         } else if self.own_unpublished_author.is_some() {
             "search_vector @@ to_tsquery('english', $1) \
-             AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
+             AND kind = 0 AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
         } else {
             "search_vector @@ to_tsquery('english', $1) \
-             AND status = 1 AND stage_id = ANY($2)"
+             AND kind = 0 AND status = 1 AND stage_id = ANY($2)"
         }
     }
 
@@ -1367,22 +1368,23 @@ impl std::fmt::Debug for SearchService {
 mod tests {
     use super::*;
 
-    /// Without group rules the three statements are exactly the B248 ones
-    /// (B298b): a site with no group types, or a viewer who bypasses them,
-    /// runs the SQL it ran before groups.
+    /// Without group rules the three statements are fixed strings (B298b):
+    /// a site with no group types, or a viewer who bypasses them, runs one
+    /// statement text per shape. A viewer the bypass does not admit is
+    /// shown content alone, as the Kind step decides.
     #[test]
-    fn without_group_rules_the_search_predicate_is_unchanged() {
+    fn without_group_rules_the_search_predicate_is_fixed_and_content_only() {
         let mut v = SearchVisibility::public(vec![Uuid::nil()]);
         assert_eq!(
             v.predicate(),
             "search_vector @@ to_tsquery('english', $1) \
-             AND status = 1 AND stage_id = ANY($2)"
+             AND kind = 0 AND status = 1 AND stage_id = ANY($2)"
         );
         v.own_unpublished_author = Some(Uuid::nil());
         assert_eq!(
             v.predicate(),
             "search_vector @@ to_tsquery('english', $1) \
-             AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
+             AND kind = 0 AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
         );
         v.admin_bypass = true;
         assert_eq!(
