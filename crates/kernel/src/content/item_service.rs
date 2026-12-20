@@ -3747,10 +3747,14 @@ impl ItemService {
     /// (B401); this gathers its facts ([`Self::access_facts`]) and returns
     /// its answer. Its steps, in order:
     /// 1. Admin bypass (always allowed); the background principal is decided
-    ///    by the steps below, from its role's grants
+    ///    by the steps below, from its role's grants. Right after it, the
+    ///    Kind step: an item of any kind but content is decided by its kind's
+    ///    rule alone (for now, denied) and never reaches steps 2 to 6, which
+    ///    apply to content items only
     /// 2. Stage visibility — anonymous users are denied on internal stages
     /// 3. Group rules — an item a group type governs is decided by them alone
-    /// 4. Published fast-path — public-stage + published + "access content"
+    /// 4. Published fast-path — a content item, public-stage + published +
+    ///    "access content"
     /// 5. Plugin `tap_item_access` — Deny wins, then a grant that reaches the
     ///    item's status (a plain Grant only a published item, the explicit
     ///    unpublished grant any)

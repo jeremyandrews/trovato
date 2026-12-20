@@ -30,9 +30,14 @@ use uuid::Uuid;
 /// Columns the query builder always projects so the item-access pass can run on
 /// candidate rows, even for gathers that otherwise project an explicit field
 /// list. `type` is the item-type column (`Item`'s `#[sqlx(rename = "type")]`).
-/// `kind` is the item's kind code, which the access rule's Kind step reads.
-pub(crate) const ACCESS_COLUMNS: [&str; 6] =
-    ["id", "type", "status", "author_id", "stage_id", "kind"];
+pub(crate) const ACCESS_COLUMNS: [&str; 5] = ["id", "type", "status", "author_id", "stage_id"];
+
+/// The column every item gather row carries the base item's kind code in
+/// (`item.kind`), which the access rule's Kind step reads. It has a name of
+/// its own, projected whatever else the gather selects, so a projection
+/// called `kind` (a joined item's kind, or a field of that name) can never
+/// stand in for it. Removed from every row before the row is returned.
+pub(crate) const ACCESS_KIND_COLUMN: &str = "_access_kind";
 
 /// The column an item row carries the fields `tap_item_access` plugins
 /// declared in, when any are declared (B411): the declared keys of the
@@ -205,7 +210,7 @@ pub(crate) fn access_item_from_row(row: &serde_json::Value) -> Option<Item> {
     // The kind decides before any other fact (the Kind step): a row without
     // one cannot be told from content, so it is dropped, never defaulted.
     let kind = obj
-        .get("kind")
+        .get(ACCESS_KIND_COLUMN)
         .and_then(serde_json::Value::as_i64)
         .and_then(|k| i16::try_from(k).ok())?;
     // author_id / stage_id / status should always be present (always projected);
@@ -474,7 +479,7 @@ mod tests {
             "author_id": author.to_string(),
             "status": 1,
             "stage_id": stage.to_string(),
-            "kind": 3,
+            "_access_kind": 3,
             "fields": { "field_city": { "value": "Barga" } },
         });
         let item = access_item_from_row(&row).unwrap();
@@ -489,10 +494,17 @@ mod tests {
 
     #[test]
     fn access_item_none_without_id_or_type() {
-        assert!(access_item_from_row(&serde_json::json!({ "type": "x" })).is_none());
+        // Each row lacks exactly one required column, so each assertion
+        // rests on that column's check alone.
         assert!(
-            access_item_from_row(&serde_json::json!({ "id": Uuid::now_v7().to_string() }))
-                .is_none()
+            access_item_from_row(&serde_json::json!({ "type": "x", "_access_kind": 0 })).is_none()
+        );
+        assert!(
+            access_item_from_row(&serde_json::json!({
+                "id": Uuid::now_v7().to_string(),
+                "_access_kind": 0,
+            }))
+            .is_none()
         );
         assert!(access_item_from_row(&serde_json::json!("not an object")).is_none());
     }
@@ -503,21 +515,30 @@ mod tests {
     fn access_item_none_without_kind() {
         let id = Uuid::now_v7().to_string();
         assert!(access_item_from_row(&serde_json::json!({ "id": id, "type": "page" })).is_none());
+        // A column merely called `kind` (a joined item's, or a field of that
+        // name) is not the base row's kind.
         assert!(
-            access_item_from_row(&serde_json::json!({ "id": id, "type": "page", "kind": "3" }))
+            access_item_from_row(&serde_json::json!({ "id": id, "type": "page", "kind": 0 }))
                 .is_none()
         );
         assert!(
-            access_item_from_row(&serde_json::json!({ "id": id, "type": "page", "kind": 70000 }))
-                .is_none()
+            access_item_from_row(
+                &serde_json::json!({ "id": id, "type": "page", "_access_kind": "3" })
+            )
+            .is_none()
+        );
+        assert!(
+            access_item_from_row(
+                &serde_json::json!({ "id": id, "type": "page", "_access_kind": 70000 })
+            )
+            .is_none()
         );
     }
 
     #[test]
     fn access_item_defaults_missing_access_columns() {
         // A custom base table may omit author_id/stage_id/status.
-        let row =
-            serde_json::json!({ "id": Uuid::now_v7().to_string(), "type": "page", "kind": 0 });
+        let row = serde_json::json!({ "id": Uuid::now_v7().to_string(), "type": "page", "_access_kind": 0 });
         let item = access_item_from_row(&row).unwrap();
         assert_eq!(item.author_id, Uuid::nil());
         assert_eq!(item.stage_id, LIVE_STAGE_ID);
@@ -558,12 +579,12 @@ mod tests {
     #[test]
     fn filter_row_explicit_drops_denied_and_strips_access_columns() {
         // Row as projected: requested "title" + "ssn" (from fields.ssn) plus the
-        // injected access columns (id/type/status/author_id/stage_id/kind).
+        // injected access columns (id/type/status/author_id/stage_id/_access_kind).
         let mut row = serde_json::json!({
             "title": "T",
             "ssn": "123",
             "id": "abc", "type": "person", "status": 1,
-            "author_id": "a", "stage_id": "s", "kind": 0,
+            "author_id": "a", "stage_id": "s", "_access_kind": 0,
         });
         let field_map = vec![("ssn".to_string(), "ssn".to_string())];
         let output_keys = vec!["title".to_string(), "ssn".to_string()];
@@ -581,7 +602,14 @@ mod tests {
         assert!(obj.contains_key("title"), "requested non-field column kept");
         assert!(!obj.contains_key("ssn"), "denied projected field dropped");
         // Injected access columns are stripped from the output.
-        for col in ["id", "type", "status", "author_id", "stage_id", "kind"] {
+        for col in [
+            "id",
+            "type",
+            "status",
+            "author_id",
+            "stage_id",
+            "_access_kind",
+        ] {
             assert!(
                 !obj.contains_key(col),
                 "access column {col} must be stripped"

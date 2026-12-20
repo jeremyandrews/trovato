@@ -2642,7 +2642,8 @@ impl GatherService {
         let access_object = format!(
             "jsonb_build_object('id', to_jsonb(t.id), 'type', to_jsonb(t.type), \
              'author_id', to_jsonb(t.author_id), 'stage_id', to_jsonb(t.stage_id), \
-             'status', to_jsonb(t.status), 'kind', to_jsonb(t.kind){access_fields})"
+             'status', to_jsonb(t.status), '{k}', to_jsonb(t.{k}){access_fields})",
+            k = access::ACCESS_KIND_COLUMN
         );
 
         if let Some(guard) = planner.guard_lookup() {
@@ -5539,13 +5540,14 @@ type NamedFiles = Vec<(String, Vec<Uuid>)>;
 
 /// Remove the copy column (`item.filter_values`, B207) from rows selected
 /// as `item.*`: it repeats some of `fields` for the indexes, and is not part
-/// of an item. Also removes the access fields column (B411), which only the
-/// access pass reads.
+/// of an item. Also removes the access fields column (B411) and the access kind
+/// column, which only the access pass reads.
 fn strip_copy_column(rows: &mut [serde_json::Value]) {
     for row in rows {
         if let Some(obj) = row.as_object_mut() {
             obj.remove(field_sql::COPY_COLUMN);
             obj.remove(access::ACCESS_FIELDS_COLUMN);
+            obj.remove(access::ACCESS_KIND_COLUMN);
         }
     }
 }
