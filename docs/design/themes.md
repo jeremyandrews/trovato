@@ -4229,8 +4229,8 @@ the small default placement mechanism below is built here. Three facts
 differ from the design above, which is amended in place: heading ids come
 from the heading's words, not its position (`h-1`); the docs markup is three
 tiles an owner places, not partials in Manuale's templates; and a theme, not
-the owner, may create the docs placements. No theme in the repository but
-Foglio exists yet, so Manuale's own `[[tiles]]` land with its files (BG46c).
+the owner, may create the docs placements. Manuale is not in the
+repository yet, so its own `[[tiles]]` land with its files (BG46c).
 A menu exists only as its links today, so "a `docs` menu Manuale creates
 empty" is a tile naming `docs`: it shows as soon as the owner adds links to
 a menu of that name.
@@ -4295,17 +4295,18 @@ a menu of that name.
   a rule (never colour alone), third level contents indented, the pager as
   two outlined boxes that wrap.
 - **The project demo** (`generate --demo themes`, `assets/demo/themes.toml`):
-  a sixth site, `progetto`, the invented task runner Canapo: a `main` menu
+  a seventh site, `progetto`, the invented task runner Canapo: a `main` menu
   ("Get started", "Documentation"), a `docs` menu of ten pages two levels
   deep (a tutorial of four steps), Markdown bodies with Rust, TOML, shell and
   diff fences and one long command that scrolls, a block editor Rust and
   TOML code block (a new `field_blocks` on `demo_post`), six news posts, one
   with a photo, and the three docs tiles placed through
   `default_tiles::place`. Italian translations of the two main menu pages,
-  three docs pages and two posts, and the Italian labels, are written when
-  the network has the content translation and locale plugins' tables; the
-  Theme accessibility job's site has neither, so there it is English. The
-  job checks the reference page (`docs` in `specs/demo.mjs`) like every
+  three docs pages and two posts are written when the network has the
+  content translation plugin's table (the Theme accessibility job's site
+  has none, so there those pages are English); the Italian labels are in
+  `assets/demo/it.po`, which the job's seed script imports. The page
+  addresses use the seed's `alias`, as the farm stay's do. The job checks the reference page (`docs` in `specs/demo.mjs`) like every
   other page.
 - **Tests:** `tests/docs_tiles_test.rs` (the tree with the current page and
   its open parent, the pager in depth first order skipping a hidden link and
