@@ -223,6 +223,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | search, queue, timers, plugins | POST | `/admin/reports/timers/{id}/edit` | `admin_timers::edit_submit` | pending |
 | search, queue, timers, plugins | POST | `/admin/reports/timers/{id}/{action}` | `admin_timers::row_action` | pending |
 | search, queue, timers, plugins | ANY | `/{plugin page route}` | `plugin_api::tap_page` | allowlisted: a plugin's own page route (tap_page): its writes go through the host functions the manifest declares; plugins calling tools is out of scope here |
+| sign in, installer and plumbing | POST | `/_in/{endpoint_id}` | `inbound::receive` | allowlisted: inbound provider event, authenticated by the endpoint's scheme, not by a person |
 | sign in, installer and plumbing | POST | `/cron/status` | `cron::run_cron_status_key` | allowlisted: machine trigger of the scheduler, authenticated by its key, not by a person |
 | sign in, installer and plumbing | POST | `/cron/{key}` | `cron::run_cron` | allowlisted: machine trigger of the scheduler, authenticated by its key, not by a person |
 | sign in, installer and plumbing | POST | `/install/admin` | `install::install_admin_submit` | allowlisted: the installer: runs before any account or tool exists |

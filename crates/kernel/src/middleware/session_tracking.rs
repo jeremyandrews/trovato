@@ -70,6 +70,7 @@ pub async fn track_session(
     // set a cookie. The preview routes read the session and are tracked.
     if crate::routes::health::is_probe(req.method(), req.uri().path())
         || crate::routes::theme_sheet::is_public_sheet_path(req.uri().path())
+        || crate::routes::inbound::is_intake_path(req.uri().path())
     {
         return next.run(req).await;
     }
