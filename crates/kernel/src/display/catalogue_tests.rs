@@ -369,6 +369,45 @@ fn cases() -> Vec<Case> {
         case("image", FieldType::File, json!(PDF))
             .plan(&["[]"])
             .absent(&["<img"]),
+        // A lightbox link carries its sequence, group label mode and caption.
+        case("image", FieldType::File, json!(IMAGE))
+            .settings(json!({ "link": "lightbox", "sequence": "page", "group_label": "group", "caption_field": "c" }))
+            .sibling("c", text(), json!("Kitchen & garden"))
+            .html(&[
+                "data-sequence=\"page\"",
+                "data-group-label=\"group\"",
+                "data-caption=\"Kitchen &amp; garden\"",
+                "data-label-close=\"Close\"",
+            ]),
+        // A place: a plugin point's parts, or a Float pair; the Apple link
+        // always carries the destination, the start when set, and driving.
+        case(
+            "open_in_maps",
+            FieldType::Plugin { kind: "geo:point".into() },
+            json!({ "lat": 43.4187, "lon": 11.0021, "label": "Casa & Orto" }),
+        )
+        .settings(json!({ "origin_latitude": 43.3, "origin_longitude": 11.1, "origin_label": "The station", "openstreetmap": true }))
+        .html(&[
+            "data-behaviour=\"open_in_maps\"",
+            "<summary class=\"look-maps__button\"><span class=\"look-maps__label\">Casa &amp; Orto</span>",
+            "href=\"https://maps.apple.com/directions?source=43.3,11.1&amp;destination=43.4187,11.0021&amp;mode=driving\"",
+            "href=\"https://www.google.com/maps/dir/?api=1&amp;origin=43.3,11.1&amp;destination=43.4187,11.0021&amp;travelmode=driving\"",
+            "openstreetmap.org/directions",
+            "Directions from The station",
+            "Open in Apple Maps",
+        ]),
+        case("open_in_maps", FieldType::Float, json!(43.5))
+            .settings(json!({ "longitude_field": "lon", "openstreetmap": false }))
+            .sibling("lon", FieldType::Float, json!(11.25))
+            .html(&[
+                "href=\"https://maps.apple.com/directions?destination=43.5,11.25&amp;mode=driving\"",
+                "href=\"https://www.google.com/maps/dir/?api=1&amp;destination=43.5,11.25&amp;travelmode=driving\"",
+            ])
+            .absent(&["source=", "origin=", "openstreetmap"]),
+        // Without a longitude there is no place, so nothing is drawn.
+        case("open_in_maps", FieldType::Float, json!(43.5))
+            .plan(&["[]"])
+            .absent(&["<details"]),
         case("image_background", FieldType::File, json!(IMAGE)).html(&[
             "alt=\"\"",
             "Boats at dawn",

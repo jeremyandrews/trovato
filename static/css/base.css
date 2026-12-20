@@ -2070,3 +2070,96 @@ main.error-fallback {
 .region--breadcrumb {
     margin-top: 0.5rem;
 }
+
+/* The stock theme's sticky bar (templates/page.html, static/js/sticky-bar.js):
+   fixed at the top once the header has scrolled away, so it moves nothing
+   on the page. 44 px tall below the narrow breakpoint, 48 px above it. While it
+   shows, the module sets the page's scroll padding to its height, so a
+   focused element stays clear of it (WCAG 2.4.11). */
+.region--sticky_bar {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-sm, 0.5rem);
+    min-width: 0;
+}
+
+.sticky-bar {
+    position: fixed;
+    inset-block-start: 0;
+    inset-inline: 0;
+    z-index: 40;
+    background: var(--surface, #fff);
+    color: var(--gray-900, #111827);
+    border-block-end: 1px solid var(--gray-300, #d1d5db);
+    box-shadow: 0 2px 8px rgb(0 0 0 / 0.08);
+}
+
+.sticky-bar[hidden] { display: none; }
+
+.sticky-bar__inner {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-sm, 0.5rem);
+    block-size: 48px;
+}
+
+.sticky-bar__region {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.sticky-bar__region .region { margin: 0; padding: 0; }
+
+.sticky-bar__button {
+    flex: none;
+    min-block-size: 36px;
+    padding: 0 0.75rem;
+    border: 1px solid var(--gray-500, #6b7280);
+    border-radius: var(--radius-full, 999px);
+    background: var(--surface, #fff);
+    color: var(--gray-900, #111827);
+    font: inherit;
+    font-size: 0.875rem;
+    cursor: pointer;
+}
+
+.sticky-bar__button:focus-visible,
+.sticky-bar__link:focus-visible {
+    outline: 3px solid var(--primary, #1d4ed8);
+    outline-offset: 2px;
+}
+
+.sticky-bar__panel {
+    max-block-size: calc(100vh - 48px);
+    overflow-y: auto;
+    background: var(--surface, #fff);
+    border-block-start: 1px solid var(--gray-300, #d1d5db);
+}
+
+.sticky-bar__panel[hidden] { display: none; }
+
+.sticky-bar__menu-list {
+    margin: 0 auto;
+    padding-block: 0.5rem;
+    list-style: none;
+}
+
+.sticky-bar__children { list-style: none; padding-inline-start: 1rem; }
+
+.sticky-bar__link {
+    display: flex;
+    align-items: center;
+    min-block-size: 44px;
+    color: inherit;
+}
+
+.sticky-bar__link--active { font-weight: 600; }
+
+@media (max-width: 767px) {
+    .sticky-bar__inner { block-size: 44px; }
+    .sticky-bar__button { min-block-size: 32px; padding: 0 0.625rem; }
+    .sticky-bar__panel { max-block-size: calc(100vh - 44px); }
+}

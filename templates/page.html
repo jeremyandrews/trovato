@@ -99,6 +99,39 @@
     {% include "elements/region.html" %}
 </div>
 {% endif %}
+
+{# ═══ Sticky bar ═══
+   The theme setting `sticky_bar` (theme::settings::ThemeSettings, the
+   customise screen's Layout box): once the header has scrolled out of view,
+   static/js/sticky-bar.js shows this slim bar fixed at the top. Menu at its
+   start opens the main menu in a panel under it; the `sticky_bar` region
+   (a section menu, a page title) sits between; Back to top at its end
+   scrolls up and puts focus on the page's first heading. Without script it
+   stays hidden: the header and its menu are where they always were. #}
+{% set sticky_classes = theme_body_classes() %}
+{% if "theme-sticky-bar" in sticky_classes %}
+{% if menus_by_name is defined %}{% set bar_tree = menus_by_name | get(key="main", default=[]) %}{% else %}{% set bar_tree = [] %}{% endif %}
+<div class="sticky-bar" id="sticky-bar" data-sticky-bar hidden>
+    <div class="sticky-bar__inner container">
+        <button type="button" class="sticky-bar__button sticky-bar__menu" aria-expanded="false" aria-controls="sticky-bar-menu">{{ t(s="Menu") }}</button>
+        <div class="sticky-bar__region">
+            {% set region_name = "sticky_bar" %}{% set region_class = "" %}
+            {% include "elements/region.html" %}
+        </div>
+        <button type="button" class="sticky-bar__button sticky-bar__top">{{ t(s="Back to top") }}</button>
+    </div>
+    <nav class="sticky-bar__panel" id="sticky-bar-menu" aria-label="{{ t(s='Menu') }}" hidden>
+        <ul class="sticky-bar__menu-list container">
+        {% if main_menu_owned | default(value=false) or main_menu | default(value=[]) | length > 0 %}
+        {{ menu::items(links=bar_tree, prefix="sticky-bar") }}
+        {% elif menus_tree is defined %}
+        {{ menu::items(links=menus_tree, prefix="sticky-bar") }}
+        {% endif %}
+        </ul>
+    </nav>
+</div>
+<script type="module" src="/static/js/sticky-bar.js?v={{ asset_version() }}"></script>
+{% endif %}
 {% endblock %}
 
 {% block content %}

@@ -292,6 +292,9 @@ pub struct SettingsInput {
     pub header_style: Option<HeaderStyle>,
     pub post_list: Option<PostList>,
     pub featured_images: Option<FeaturedImages>,
+    /// The slim bar with Menu and Back to top once the header has
+    /// scrolled away (`sticky_bar`); off unless a theme or owner turns it on.
+    pub sticky_bar: Option<bool>,
 }
 
 /// The options a theme offers once its manifest and its base are combined.
@@ -414,6 +417,11 @@ pub struct ThemeSettings {
     pub post_list: Option<PostList>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub featured_images: Option<FeaturedImages>,
+    /// Whether the page shows the sticky bar (Menu, a region, Back to
+    /// top) once its header has scrolled out of view. Off by default;
+    /// left out of the stored value when off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sticky_bar: bool,
 }
 
 fn accent_or_empty<S: serde::Serializer>(
@@ -492,6 +500,7 @@ pub const FIELDS: &[&str] = &[
     "header_style",
     "post_list",
     "featured_images",
+    "sticky_bar",
 ];
 
 /// `#rrggbb`, lowercased.
@@ -700,6 +709,7 @@ impl ThemeSettings {
             header_style: None,
             post_list: None,
             featured_images: None,
+            sticky_bar: false,
         }
     }
 
@@ -774,6 +784,9 @@ impl ThemeSettings {
         }
         if let Some(v) = input.density {
             out.density = v;
+        }
+        if let Some(v) = input.sticky_bar {
+            out.sticky_bar = v;
         }
         let o = &schema.options;
         if let Some(v) = input.sidebar {
@@ -865,7 +878,8 @@ impl ThemeSettings {
     }
 
     /// The `<body>` classes of the structural values, one per option
-    /// `options` declares, each built from the enum's own text.
+    /// `options` declares, each built from the enum's own text, then
+    /// `theme-sticky-bar` when the sticky bar is on.
     pub fn body_classes(&self, options: &ThemeOptions) -> Vec<String> {
         fn class<T: Copy + PartialEq>(
             prefix: &str,
@@ -896,6 +910,7 @@ impl ThemeSettings {
         ]
         .into_iter()
         .flatten()
+        .chain(self.sticky_bar.then(|| "theme-sticky-bar".to_string()))
         .collect()
     }
 
