@@ -8,10 +8,9 @@
 // which keeps the shard inside the job's time).
 import { expect } from '@playwright/test';
 import { axeViolations, keepsTextSpacing } from './checks.mjs';
-import { open, palettes, shoot, test, url, useSettings, viewed } from './demo.mjs';
+import { demoSite, open, palettes, shoot, test, url, useSettings, viewed } from './demo.mjs';
 
-const venue = process.env.THEME_SITE || { locanda: 'venue' }[process.env.THEME || 'foglio'];
-
+const venue = demoSite;
 const languages = venue === 'venue' ? [['en', '/'], ['it', '/it']] : [];
 // What the hours block is called in each language: proof the page was served
 // in it, not only addressed so.

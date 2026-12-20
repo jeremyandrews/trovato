@@ -6,6 +6,8 @@ screenshot_dark = "screenshot-dark.png"
 font_budget_kb = 120
 # The front page draws the lead item's photo itself, in the `photo` header style.
 lead_photo = true
+# The demo site the front page signature is drawn for (`trovato generate --demo themes`).
+demo_site = "venue"
 
 [options]
 fonts = ["fraunces", "public-sans", "system-sans", "system-serif"]

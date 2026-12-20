@@ -1797,8 +1797,31 @@ jobs:
             ${{ runner.temp }}/trovato.log
           retention-days: 7
 
+  # Every directory under themes/ with a theme.toml, as a JSON array, so a
+  # new theme gets its own Theme accessibility shard without an edit here.
+  # The demo site each is checked on is its manifest's `demo_site`.
+  theme-a11y-themes:
+    name: Theme accessibility themes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      themes: ${{ steps.list.outputs.themes }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: themes
+      - name: List the themes
+        id: list
+        run: |
+          themes=$(for f in themes/*/theme.toml; do [ -f "$f" ] && basename "$(dirname "$f")"; done | LC_ALL=C sort | jq -Rsc 'split("\n") | map(select(length > 0))')
+          echo "themes: $themes"
+          [ "$themes" != "[]" ] || { echo "::error::no themes/*/theme.toml found"; exit 1; }
+          echo "themes=$themes" >> "$GITHUB_OUTPUT"
+
   theme-a11y:
     name: Theme accessibility (${{ matrix.theme }})
+    needs: theme-a11y-themes
     runs-on: ubuntu-latest
     # The CI mirror's images are packages of this repository (B620).
     permissions:
@@ -1809,8 +1832,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One shard per shipped theme; each theme part adds its own.
-        theme: [foglio, locanda, rivista, bolina]
+        # One shard per theme under themes/, found by theme-a11y-themes.
+        theme: ${{ fromJSON(needs.theme-a11y-themes.outputs.themes) }}
     services:
       postgres:
         image: ghcr.io/jeremyandrews/ci-mirror/postgres:16

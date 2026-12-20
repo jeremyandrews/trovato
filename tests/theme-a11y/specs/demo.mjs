@@ -85,10 +85,14 @@ const effective = (settings) =>
   JSON.stringify(Object.entries({ ...defaults, ...settings }).sort(([a], [b]) => a.localeCompare(b)));
 export const defaultsLoadFonts = Object.values(defaultFaces).some((font) => !font.startsWith('system-'));
 
-// The site each theme's signature is drawn for (docs/design/themes.md,
-// "Demo content (part (f))").
-const signature = process.env.THEME_SITE || { foglio: 'family', locanda: 'venue', rivista: 'magazine', bolina: 'sailing' }[theme];
-if (!signature) throw new Error(`no signature site for ${theme}: set THEME_SITE`);
+// The demo site the theme's signature is drawn for (docs/design/themes.md,
+// "Demo content (part (f))"): `THEME_SITE`, or the manifest's `demo_site`,
+// a child taking its base's.
+export const demoSite =
+  process.env.THEME_SITE || inherited((text) => value(table(text, ''), 'demo_site'));
+if (!demoSite) {
+  throw new Error(`no demo site for ${theme}: add demo_site = "<site>" to its theme.toml, or set THEME_SITE`);
+}
 
 const port = process.env.THEME_A11Y_PORT || '3000';
 export const url = (site, path = '/') => `http://${site}.demo.test:${port}${path}`;
@@ -102,16 +106,16 @@ export function item(site, title) {
 
 // Each page with a heading it must show, so no check passes on an error page.
 export const pages = [
-  ['front', url(signature), 'h1'],
+  ['front', url(demoSite), 'h1'],
   ['thread', url('family', item('family', 'The roof is on')), 'h1:text("The roof is on")'],
   [
     'code',
     url('kernel', item('kernel', 'Merge window notes: a new reclaim heuristic lands in mm')),
     'pre code',
   ],
-  ['search', url(signature, '/search?q=fig'), 'h1:text("Search")'],
-  ['login', url(signature, '/user/login'), 'input[type=password]'],
-  ['register', url(signature, '/user/register'), 'input[type=password]'],
+  ['search', url(demoSite, '/search?q=fig'), 'h1:text("Search")'],
+  ['login', url(demoSite, '/user/login'), 'input[type=password]'],
+  ['register', url(demoSite, '/user/register'), 'input[type=password]'],
 ];
 const sites = [...new Set(pages.map(([, address]) => new URL(address).hostname))];
 
