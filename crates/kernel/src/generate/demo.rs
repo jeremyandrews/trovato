@@ -732,12 +732,18 @@ async fn save_lenses(pool: &sqlx::PgPool, definitions: &[FieldDefinition]) -> Re
 }
 
 #[cfg(test)]
+// A test fails by panicking, naming what was wrong.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
     /// A top level string key of `themes/<name>/theme.toml`, and the theme's
     /// base; `None` for a theme not under `themes/` (stock is built in).
-    fn manifest_key(themes: &Path, name: &str, key: &str) -> Option<(Option<String>, Option<String>)> {
+    fn manifest_key(
+        themes: &Path,
+        name: &str,
+        key: &str,
+    ) -> Option<(Option<String>, Option<String>)> {
         let text = std::fs::read_to_string(themes.join(name).join("theme.toml")).ok()?;
         let manifest: toml::Value =
             toml::from_str(&text).unwrap_or_else(|e| panic!("themes/{name}/theme.toml: {e}"));
@@ -764,16 +770,23 @@ mod tests {
             &std::fs::read_to_string(&demo).unwrap_or_else(|e| panic!("{}: {e}", demo.display())),
         )
         .unwrap_or_else(|e| panic!("{}: {e}", demo.display()));
-        let sites: Vec<&str> = content.site.iter().map(|s| s.machine_name.as_str()).collect();
+        let sites: Vec<&str> = content
+            .site
+            .iter()
+            .map(|s| s.machine_name.as_str())
+            .collect();
 
         let themes = root.join("themes");
         let mut names: Vec<String> = std::fs::read_dir(&themes)
             .expect("themes/ is readable")
             .filter_map(|entry| {
                 let path = entry.expect("a themes/ entry").path();
-                path.join("theme.toml")
-                    .is_file()
-                    .then(|| path.file_name().expect("a name").to_string_lossy().into_owned())
+                path.join("theme.toml").is_file().then(|| {
+                    path.file_name()
+                        .expect("a name")
+                        .to_string_lossy()
+                        .into_owned()
+                })
             })
             .collect();
         names.sort();
