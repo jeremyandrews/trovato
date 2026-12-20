@@ -12,6 +12,8 @@
 
 #![allow(dead_code)]
 
+mod diag;
+
 use sqlx::PgPool;
 use trovato_kernel::gather::{GatherQueryBuilder, QueryDefinition};
 use trovato_kernel::group::conversation::{self, group_type, message_fields};
@@ -74,11 +76,17 @@ async fn run(pool: &PgPool, label: &str, sql: String) {
 
 /// Run one seed statement on `conn`, so session state (the random seed) holds.
 async fn run_on(conn: &mut sqlx::PgConnection, label: &str, sql: String) {
+    diag::session(&mut *conn).await;
+    diag::say(&format!("start {label}"));
     let started = std::time::Instant::now();
     let done = sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(conn)
         .await
         .unwrap_or_else(|e| panic!("seed step '{label}': {e}"));
+    diag::say(&format!(
+        "done {label} in {:.1}s",
+        started.elapsed().as_secs_f64()
+    ));
     println!(
         "seed: {label}: {} rows in {:.1}s",
         done.rows_affected(),
@@ -98,10 +106,15 @@ impl Seed {
             message: format!("b298dm{sfx}"),
             prefix: format!("b298dseed_{sfx}_"),
         };
+        diag::say("seed write starts");
+        let sampler = diag::spawn_sampler();
         {
             let cleanup = seed.clone();
             super::common::defer_cleanup(move || async move {
+                diag::say("remove starts");
                 cleanup.remove(app).await;
+                diag::say("remove done");
+                sampler.abort();
                 assert_eq!(cleanup.leftovers(&app.db).await, 0, "the seed is gone");
             });
         }
@@ -183,6 +196,7 @@ impl Seed {
         // Items, with the item triggers off for this one transaction: none of
         // their work (search vector, index queue) is part of what is measured.
         let mut tx = pool.begin().await.unwrap();
+        diag::session(&mut *tx).await;
         sqlx::query("ALTER TABLE item DISABLE TRIGGER USER")
             .execute(&mut *tx)
             .await
@@ -208,11 +222,16 @@ impl Seed {
             ty = self.message,
         );
         for (label, sql) in [("conversation items", conv), ("message items", msgs)] {
+            diag::say(&format!("start {label}"));
             let started = std::time::Instant::now();
             let done = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .execute(&mut *tx)
                 .await
                 .unwrap_or_else(|e| panic!("seed step '{label}': {e}"));
+            diag::say(&format!(
+                "done {label} in {:.1}s",
+                started.elapsed().as_secs_f64()
+            ));
             println!(
                 "seed: {label}: {} rows in {:.1}s",
                 done.rows_affected(),
@@ -278,6 +297,10 @@ impl Seed {
                 "seed: VACUUM ANALYZE {table}: {:.1}s",
                 started.elapsed().as_secs_f64()
             );
+            diag::say(&format!(
+                "VACUUM ANALYZE {table} in {:.1}s",
+                started.elapsed().as_secs_f64()
+            ));
         }
     }
 
@@ -297,6 +320,7 @@ impl Seed {
             .execute(pool)
             .await;
         let mut tx = pool.begin().await.expect("begin");
+        diag::session(&mut *tx).await;
         sqlx::query("ALTER TABLE item DISABLE TRIGGER USER")
             .execute(&mut *tx)
             .await
@@ -305,17 +329,20 @@ impl Seed {
             .execute(&mut *tx)
             .await
             .expect("disable user triggers");
+        diag::say("remove: DELETE FROM group_relationship");
         sqlx::query("DELETE FROM group_relationship WHERE group_id IN (SELECT id FROM item WHERE type = $1)")
             .bind(&self.conversation)
             .execute(&mut *tx)
             .await
             .unwrap();
+        diag::say("remove: DELETE FROM item WHERE type = ");
         sqlx::query("DELETE FROM item WHERE type = $1 OR type = $2")
             .bind(&self.conversation)
             .bind(&self.message)
             .execute(&mut *tx)
             .await
             .unwrap();
+        diag::say("remove: DELETE FROM users WHERE name L");
         sqlx::query("DELETE FROM users WHERE name LIKE $1")
             .bind(format!("{}%", self.prefix))
             .execute(&mut *tx)
@@ -330,10 +357,13 @@ impl Seed {
             .await
             .unwrap();
         tx.commit().await.expect("commit");
+        diag::say("remove: committed");
         let _ = app.state.groups().delete_type(&self.conversation).await;
         let _ = trovato_kernel::models::ItemType::delete(pool, &self.conversation).await;
         let _ = trovato_kernel::models::ItemType::delete(pool, &self.message).await;
+        diag::say("remove: types deleted");
         for table in ["item", "group_relationship", "group_stats", "users"] {
+            diag::say(&format!("remove: VACUUM {table}"));
             let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "VACUUM (ANALYZE, PARALLEL 0) {table}"
             )))
