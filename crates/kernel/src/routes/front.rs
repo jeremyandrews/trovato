@@ -39,6 +39,7 @@ use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{SiteConfig, UrlAlias};
 use crate::state::AppState;
 use crate::tap::UserContext;
+use crate::theme::settings::{Sidebar, Signature};
 
 use super::helpers::inject_site_context;
 
@@ -80,7 +81,8 @@ pub(crate) async fn render_front_page(
     requested_path: Option<String>,
 ) -> Response {
     let viewer = super::item::get_user_context(session, state).await;
-    let (listing, lead_photo) = render_promoted_listing(state, &viewer, &active_language).await;
+    let (listing, lead_photo, authors) =
+        render_promoted_listing(state, &viewer, &active_language).await;
     let content = listing.html;
 
     let mut context = tera::Context::new();
@@ -97,6 +99,9 @@ pub(crate) async fn render_front_page(
         context.insert("requested_path", requested_path);
     }
     inject_site_context(state, session, &mut context, "/").await;
+    if let Some(authors) = authors {
+        prepend_to_region(&mut context, "sidebar", &authors);
+    }
 
     match state.theme().render_page(
         "/front",
@@ -461,11 +466,19 @@ fn insert_language_context(context: &mut tera::Context, active_language: &str) {
 /// photo (docs/design/themes.md, "Locanda"): the lead leaves the list, and
 /// its image is resolved in the list's own file lookup and returned; a lead
 /// whose file is not an image the viewer may be served stays in the list.
+///
+/// A theme with the `lead` signature draws the first items above the list,
+/// and with its sidebar on, also gets each author's latest item from the
+/// same rows, for the sidebar.
 async fn render_promoted_listing(
     state: &AppState,
     viewer: &UserContext,
     language: &str,
-) -> (crate::display::post_list::Drawn, Option<serde_json::Value>) {
+) -> (
+    crate::display::post_list::Drawn,
+    Option<serde_json::Value>,
+    Option<String>,
+) {
     // A listing of items, same as a gather query's (B303): promoting,
     // demoting or editing any item should purge this page from a CDN, so it
     // carries the `items` tag rather than one `item:<uuid>` tag per row
@@ -492,13 +505,22 @@ async fn render_promoted_listing(
         .then(|| lead_photo(&promoted))
         .flatten();
     if promoted.is_empty() {
-        return (crate::display::post_list::Drawn::default(), None);
+        return (crate::display::post_list::Drawn::default(), None, None);
     }
+    let theme = state.theme();
+    let stories = Stories {
+        lead: theme.current_signature() == Some(Signature::Lead),
+        // "Latest from each author": each author's newest item, newest
+        // first. By `created`, not list order: the list puts sticky items
+        // first.
+        latest: (theme.current_signature() == Some(Signature::Lead)
+            && theme.current_settings().sidebar == Some(Sidebar::Right))
+        .then(|| latest_of_each_author(&promoted)),
+    };
     let Some(lead) = lead else {
-        return (
-            draw_promoted(state, viewer, promoted, language, &[]).await,
-            None,
-        );
+        let (drawn, authors) =
+            draw_promoted(state, viewer, promoted, language, &[], &stories).await;
+        return (drawn, None, authors);
     };
 
     // The lead leaves the list, and its file rides the list's own lookup.
@@ -507,28 +529,57 @@ async fn render_promoted_listing(
     // that case alone costs the second lookup.
     let all = promoted.clone();
     promoted.remove(0);
-    let mut drawn = draw_promoted(state, viewer, promoted, language, &[lead]).await;
+    let (mut drawn, authors) =
+        draw_promoted(state, viewer, promoted, language, &[lead], &stories).await;
     let photo = drawn.files.remove(&lead).filter(|file| {
         file["mime"]
             .as_str()
             .is_some_and(|m| m.starts_with("image/"))
     });
     if photo.is_none() {
-        return (draw_promoted(state, viewer, all, language, &[]).await, None);
+        let (drawn, authors) = draw_promoted(state, viewer, all, language, &[], &stories).await;
+        return (drawn, None, authors);
     }
-    (drawn, photo)
+    (drawn, photo, authors)
+}
+
+/// What a theme with the `lead` signature asks of the front page's list.
+struct Stories {
+    /// The first rows are drawn above the list.
+    lead: bool,
+    /// The items "Latest from each author" names, in order, when the
+    /// sidebar is on.
+    latest: Option<Vec<Uuid>>,
+}
+
+/// Each author's newest item of `items`, newest first.
+fn latest_of_each_author(items: &[crate::models::Item]) -> Vec<Uuid> {
+    let mut newest: std::collections::HashMap<Uuid, (i64, Uuid)> = std::collections::HashMap::new();
+    for item in items {
+        let entry = newest
+            .entry(item.author_id)
+            .or_insert((item.created, item.id));
+        if (item.created, item.id) > *entry {
+            *entry = (item.created, item.id);
+        }
+    }
+    let mut latest: Vec<(i64, Uuid)> = newest.into_values().collect();
+    latest.sort_unstable_by(|a, b| b.cmp(a));
+    latest.into_iter().map(|(_, id)| id).collect()
 }
 
 /// The promoted `items` drawn as the front page's list, with the files of
 /// `also` resolved in the same lookup and returned in `files`; the HTML is
-/// empty when there are no items.
+/// empty when there are no items. With `stories.latest`, also the author
+/// sidebar's list, from the same rows.
 async fn draw_promoted(
     state: &AppState,
     viewer: &UserContext,
     items: Vec<crate::models::Item>,
     language: &str,
     also: &[Uuid],
-) -> crate::display::post_list::Drawn {
+    stories: &Stories,
+) -> (crate::display::post_list::Drawn, Option<String>) {
     // Each item's address: its alias when it has one, `/item/{id}`
     // otherwise, one query for the whole listing (never one per item), the
     // same resolver a gather row and a search result use. Its author's
@@ -561,16 +612,68 @@ async fn draw_promoted(
             files: std::collections::HashMap::new(),
         })
         .collect();
+    let authors = stories
+        .latest
+        .as_deref()
+        .map(|latest| latest_by_author(&rows, latest));
     let has_rows = !rows.is_empty();
-    let mut drawn =
-        crate::display::post_list::render(state, viewer, rows, language, &[LIVE_STAGE_ID], also)
-            .await;
+    let mut drawn = crate::display::post_list::render(
+        state,
+        viewer,
+        rows,
+        language,
+        &[LIVE_STAGE_ID],
+        also,
+        stories.lead,
+    )
+    .await;
     drawn.html = if has_rows {
         format!("<div class=\"front-listing\">{}</div>", drawn.html)
     } else {
         String::new()
     };
-    drawn
+    (drawn, authors)
+}
+
+/// "Latest from each author": the rows `latest` names, in its order,
+/// linked, each under its author's name.
+fn latest_by_author(rows: &[crate::display::listing::Row], latest: &[Uuid]) -> String {
+    let items: String = latest
+        .iter()
+        .filter_map(|id| rows.iter().find(|row| row.id == Some(*id)))
+        .filter_map(|row| {
+            let author = row.meta.author.as_ref()?;
+            let href = match (&row.meta.url, row.id) {
+                (Some(url), _) => url.clone(),
+                (None, id) => format!("/item/{}", id?),
+            };
+            Some(format!(
+                "<li><span class=\"author-latest__name\">{}</span> <a href=\"{}\">{}</a></li>",
+                crate::i18n::data_html(&author.name),
+                tera::escape_html(&href),
+                crate::i18n::data_html(&row.title)
+            ))
+        })
+        .collect();
+    format!(
+        "<section class=\"author-latest\" aria-labelledby=\"author-latest\">\
+         <h2 id=\"author-latest\">{}</h2><ul>{items}</ul></section>",
+        crate::i18n::html("Latest from each author", &[])
+    )
+}
+
+/// `html` drawn first in the page's region `name`, before its tiles.
+fn prepend_to_region(context: &mut tera::Context, name: &str, html: &str) {
+    let mut regions = context
+        .get("regions")
+        .and_then(|r| r.as_object().cloned())
+        .unwrap_or_default();
+    let tiles = regions
+        .get(name)
+        .and_then(|t| t.as_str())
+        .unwrap_or_default();
+    regions.insert(name.to_string(), format!("{html}{tiles}").into());
+    context.insert("regions", &regions);
 }
 
 /// The image of the front page's lead item, the first promoted item when it

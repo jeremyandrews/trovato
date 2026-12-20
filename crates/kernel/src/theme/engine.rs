@@ -1701,6 +1701,12 @@ impl ThemeEngine {
         }
     }
 
+    /// The front page signature of the theme this request renders with.
+    pub fn current_signature(&self) -> Option<super::settings::Signature> {
+        let name = self.current_theme_name();
+        self.loaded(&name).and_then(|info| info.schema.signature)
+    }
+
     /// Whether the default front page lifts its lead item out of the list
     /// for this request's theme to draw as a photo; never outside a site.
     pub fn current_lead_photo(&self) -> bool {

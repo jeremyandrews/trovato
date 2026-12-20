@@ -453,6 +453,27 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "inbound_endpoint",
+        kind: TableKind::Operator,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "inbound_event",
+        kind: TableKind::Both,
+        export: ExportKey::NotExported,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "inbound_route",
+        kind: TableKind::Both,
+        export: ExportKey::NotExported,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "item",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
@@ -1167,6 +1188,8 @@ pub const EXPORT_ORDER: &[&str] = &[
     "group_type",
     "image_style",
     "import_job",
+    "inbound_event",
+    "inbound_route",
     "item_accessibility",
     "item_aggregate",
     "item_counter",
@@ -1607,10 +1630,11 @@ mod tests {
         // fixtures; `item_embed_state` (plugin `trovato_semantic`) is the
         // one site table added since it was written; `item_kind` (BG11 part 5a) is
         // an operator table beside `item_type`; `item_aggregate` and
-        // `item_tag_index` (BG11 part 7) are site tables.
+        // `item_tag_index` (BG11 part 7) are site tables; the inbound tables
+        // (B484a) are two both and one operator.
         assert_eq!(count(TableKind::Site), 85);
-        assert_eq!(count(TableKind::Both), 17);
-        assert_eq!(count(TableKind::Operator), 17);
+        assert_eq!(count(TableKind::Both), 19);
+        assert_eq!(count(TableKind::Operator), 18);
         assert_eq!(count(TableKind::Fixture), 10);
     }
 }

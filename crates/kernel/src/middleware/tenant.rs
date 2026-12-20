@@ -417,23 +417,27 @@ pub async fn resolve_tenant(
     next: Next,
 ) -> Response {
     // A request for a former address of the site: sent on to the same page on
-    // `SITE_URL`, before any host lookup, in every resolution mode.
-    if let Some(location) = alias_redirect(
-        &state.runtime().site_url_aliases,
-        &state.runtime().site_url,
-        request.method(),
-        request
-            .headers()
-            .get(header::HOST)
-            .and_then(|h| h.to_str().ok()),
-        request
-            .extensions()
-            .get::<crate::middleware::RequestedPathAndQuery>()
-            .map_or_else(
-                || request.uri().path_and_query().map_or("/", |p| p.as_str()),
-                |r| r.0.as_str(),
-            ),
-    ) {
+    // `SITE_URL`, before any host lookup, in every resolution mode. A provider
+    // event is not redirected: a redirect turns the `POST` into a `GET`.
+    let intake = crate::routes::inbound::is_intake(request.method(), request.uri().path());
+    if !intake
+        && let Some(location) = alias_redirect(
+            &state.runtime().site_url_aliases,
+            &state.runtime().site_url,
+            request.method(),
+            request
+                .headers()
+                .get(header::HOST)
+                .and_then(|h| h.to_str().ok()),
+            request
+                .extensions()
+                .get::<crate::middleware::RequestedPathAndQuery>()
+                .map_or_else(
+                    || request.uri().path_and_query().map_or("/", |p| p.as_str()),
+                    |r| r.0.as_str(),
+                ),
+        )
+    {
         return (
             StatusCode::MOVED_PERMANENTLY,
             [(header::LOCATION, location)],
@@ -446,6 +450,18 @@ pub async fn resolve_tenant(
         TenantResolution::Host => {
             let (context, network_host) = if is_exempt(request.method(), request.uri().path()) {
                 (TenantContext::default_tenant(), true)
+            } else if intake {
+                // The endpoint names the tenant, not the host; with a network
+                // host configured, only that host takes provider events.
+                match (
+                    &state.runtime().network_host,
+                    resolve_from_host(&state, &request),
+                ) {
+                    (None, _) | (Some(_), Some((_, true))) => {
+                        (TenantContext::default_tenant(), true)
+                    }
+                    _ => return unknown_host(),
+                }
             } else {
                 match resolve_from_host(&state, &request) {
                     Some(resolved) => resolved,
@@ -477,6 +493,7 @@ pub async fn resolve_tenant(
 pub fn site_of_host(state: &AppState, request: &Request<Body>) -> Option<uuid::Uuid> {
     if state.runtime().tenant_resolution != TenantResolution::Host
         || is_exempt(request.method(), request.uri().path())
+        || crate::routes::inbound::is_intake(request.method(), request.uri().path())
     {
         return None;
     }

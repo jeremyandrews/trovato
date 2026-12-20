@@ -10027,6 +10027,13 @@ const NETWORK_WIDE_ROUTES: &[(&str, &str)] = &[
         "/mail/webhook/mailgun",
         "the network's mail provider webhook",
     ),
+    // The provider event intake (B484a): exempt from host resolution, served
+    // on the network host when one is set; the endpoint, not the host, names
+    // the site, and the answer is a status with no site data.
+    (
+        "/_in/{endpoint_id}",
+        "the network's provider event intake, exempt from host resolution",
+    ),
 ];
 
 /// `.route(` arguments the source scan cannot read as a path, each with

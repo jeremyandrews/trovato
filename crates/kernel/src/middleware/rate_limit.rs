@@ -192,6 +192,10 @@ pub struct RateLimitConfig {
     /// burst of bounces would pass the `forms` bucket in seconds.
     pub mail_webhook: (u32, Duration),
 
+    /// Provider events posted to `/_in/{endpoint}`, per client IP. Like
+    /// `mail_webhook`, a provider posts one request per event.
+    pub inbound: (u32, Duration),
+
     /// Every request a site's own host answers, per site, in `host` mode
     /// (BG66a): the budget that keeps one site's flood from degrading the
     /// others on the shared servers.
@@ -317,7 +321,7 @@ pub fn role_config_key(bucket: &str, role: &str) -> String {
 /// The one list: [`RateLimitConfig::bucket`] and its private `bucket_mut` twin
 /// resolve each of these to a field, and `every_bucket_resolves_to_a_field` fails
 /// if a name here has no field behind it.
-pub const BUCKETS: [&str; 28] = [
+pub const BUCKETS: [&str; 29] = [
     "login",
     "forms",
     "api",
@@ -344,6 +348,7 @@ pub const BUCKETS: [&str; 28] = [
     "mail_addresses",
     "mail_address",
     "mail_webhook",
+    "inbound",
     "site",
     "site_writes",
 ];
@@ -396,6 +401,7 @@ impl Default for RateLimitConfig {
             mail_addresses: (200, Duration::from_secs(3600)), // 200 per hour, per plugin
             mail_address: (5, Duration::from_secs(3600)), // 5 per hour, per plugin and address
             mail_webhook: (600, Duration::from_secs(60)), // 600 per minute
+            inbound: (600, Duration::from_secs(60)),      // 600 per minute
             site: (30_000, Duration::from_secs(60)),      // 30,000 per minute, per site
             site_writes: (1_200, Duration::from_secs(60)), // 1,200 per minute, per site
             by_role: BTreeMap::new(),
@@ -433,6 +439,7 @@ impl RateLimitConfig {
             "mail_addresses" => self.mail_addresses,
             "mail_address" => self.mail_address,
             "mail_webhook" => self.mail_webhook,
+            "inbound" => self.inbound,
             "site" => self.site,
             "site_writes" => self.site_writes,
             _ => return None,
@@ -468,6 +475,7 @@ impl RateLimitConfig {
             "mail_addresses" => &mut self.mail_addresses,
             "mail_address" => &mut self.mail_address,
             "mail_webhook" => &mut self.mail_webhook,
+            "inbound" => &mut self.inbound,
             "site" => &mut self.site,
             "site_writes" => &mut self.site_writes,
             _ => return None,
@@ -1073,6 +1081,8 @@ pub fn categorize_path_with<S: AsRef<str>>(
         // The provider's bounce and complaint reports: unauthenticated by
         // session, signed instead, and bursty.
         "mail_webhook"
+    } else if method == "POST" && crate::routes::inbound::is_intake_path(path) {
+        "inbound"
     } else if let Some(category) = ai_search_category(path) {
         // Each of the three spends provider tokens, at three different costs.
         category
