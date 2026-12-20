@@ -305,7 +305,9 @@ moved seven more files whose locks were still process-local
 `smtp_config_source_test`, `timer_plugin_test`) to `SiteLock`: 59 rows in
 this class then. B575ag moved three more, found by full selections on
 `main`: `ritrovo_paired_consumer_test`, `spam_moderation_test` and
-`user_export_plugins_test`: 62 rows now.
+`user_export_plugins_test`: 62 rows now. `file_scan_slot_test` had one
+too, behind its connections; its row is under
+[connections run out](#connections-run-out).
 
 ## Fixed names
 
