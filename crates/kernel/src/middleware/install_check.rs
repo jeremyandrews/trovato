@@ -35,7 +35,10 @@ pub async fn check_installation(
     }
 
     // Allow static files and the per site stylesheet.
-    if path.starts_with("/static") || crate::routes::theme_sheet::is_sheet_path(path) {
+    if path.starts_with("/static")
+        || crate::routes::theme_sheet::is_sheet_path(path)
+        || crate::routes::inbound::is_intake_path(path)
+    {
         return next.run(request).await;
     }
 

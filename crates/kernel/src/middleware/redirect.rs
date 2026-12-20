@@ -52,6 +52,7 @@ pub(crate) fn skips_redirects(path: &str) -> bool {
         || path.starts_with("/api")
         || path.starts_with("/static")
         || crate::routes::theme_sheet::is_sheet_path(path)
+        || crate::routes::inbound::is_intake_path(path)
         || path.starts_with("/files")
         || path.starts_with("/file")
         || path.starts_with("/install")

@@ -74,6 +74,7 @@ pub mod gather_routes;
 pub mod health;
 pub mod helpers;
 pub mod image_style;
+pub mod inbound;
 pub mod install;
 pub mod item;
 pub mod item_form;

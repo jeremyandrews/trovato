@@ -42,12 +42,41 @@ async fn insert_job<'e>(
     next_attempt_at: i64,
     sender: Option<&str>,
 ) -> std::result::Result<(), sqlx::Error> {
+    let tenant = crate::tenant_scope::job_tenant();
+    insert_job_for(
+        db,
+        tenant,
+        plugin_name,
+        queue_name,
+        payload,
+        priority,
+        next_attempt_at,
+        sender,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// [`insert_job`] for an explicit `tenant` (`None`: network wide), returning the
+/// new row's id.
+#[allow(clippy::too_many_arguments)] // one argument per column of the INSERT
+async fn insert_job_for<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    tenant: Option<uuid::Uuid>,
+    plugin_name: &str,
+    queue_name: &str,
+    payload: &serde_json::Value,
+    priority: i32,
+    next_attempt_at: i64,
+    sender: Option<&str>,
+) -> std::result::Result<i64, sqlx::Error> {
     let created_at = chrono::Utc::now().timestamp();
-    sqlx::query(
+    sqlx::query_scalar(
         r#"
         INSERT INTO plugin_queue
             (plugin_name, queue_name, payload, created_at, priority, next_attempt_at, tenant_id, sender)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        RETURNING id
         "#,
     )
     .bind(plugin_name)
@@ -56,11 +85,25 @@ async fn insert_job<'e>(
     .bind(created_at)
     .bind(priority)
     .bind(next_attempt_at)
-    .bind(crate::tenant_scope::job_tenant())
+    .bind(tenant)
     .bind(sender)
-    .execute(db)
+    .fetch_one(db)
     .await
-    .map(|_| ())
+}
+
+/// Queue a job for `plugin_name` on `tenant` inside the caller's transaction,
+/// returning its id: for a producer that does not run in the tenant's scope
+/// (the inbound intake). The default tenant is network wide (`None`), as
+/// [`crate::tenant_scope::job_tenant`] has it.
+pub(crate) async fn enqueue_for_tenant<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    tenant: uuid::Uuid,
+    plugin_name: &str,
+    queue_name: &str,
+    payload: &serde_json::Value,
+) -> std::result::Result<i64, sqlx::Error> {
+    let tenant = Some(tenant).filter(|t| *t != crate::models::tenant::DEFAULT_TENANT_ID);
+    insert_job_for(db, tenant, plugin_name, queue_name, payload, 0, 0, None).await
 }
 
 /// Enqueue a job the **kernel itself** owns, under a reserved `plugin_name`
