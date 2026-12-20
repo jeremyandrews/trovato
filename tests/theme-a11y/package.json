@@ -4,7 +4,8 @@
   "description": "The Theme accessibility job: each shipped theme on the demo content, every palette, light and dark, checked with axe, for reflow, off origin requests, structure and its performance budget. See docs/design/themes.md.",
   "type": "module",
   "scripts": {
-    "test": "playwright test"
+    "test": "playwright test",
+    "test:manifest": "node --test scripts/manifest.test.mjs"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.1",

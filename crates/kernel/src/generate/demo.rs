@@ -730,3 +730,94 @@ async fn save_lenses(pool: &sqlx::PgPool, definitions: &[FieldDefinition]) -> Re
     }
     Ok(())
 }
+
+#[cfg(test)]
+// A test fails by panicking, naming what was wrong.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// A top level string key of `themes/<name>/theme.toml`, and the theme's
+    /// base; `None` for a theme not under `themes/` (stock is built in).
+    fn manifest_key(
+        themes: &Path,
+        name: &str,
+        key: &str,
+    ) -> Option<(Option<String>, Option<String>)> {
+        let text = std::fs::read_to_string(themes.join(name).join("theme.toml")).ok()?;
+        let manifest: toml::Value =
+            toml::from_str(&text).unwrap_or_else(|e| panic!("themes/{name}/theme.toml: {e}"));
+        let string = |k: &str| {
+            manifest.get(k).map(|v| {
+                v.as_str()
+                    .unwrap_or_else(|| panic!("themes/{name}/theme.toml: {k} is not a string"))
+                    .to_string()
+            })
+        };
+        Some((string(key), string("base")))
+    }
+
+    /// Every theme under `themes/` names the demo site its signature is
+    /// drawn for, `demo_site` in its `theme.toml` or its base's, and the site
+    /// is one this generator writes. The Theme accessibility job runs a shard
+    /// for every theme there and checks it on that site, so a new theme
+    /// without one fails here rather than at its shard's start.
+    #[test]
+    fn every_theme_names_a_demo_site_the_generator_writes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let demo = root.join("assets/demo/themes.toml");
+        let content: Content = toml::from_str(
+            &std::fs::read_to_string(&demo).unwrap_or_else(|e| panic!("{}: {e}", demo.display())),
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", demo.display()));
+        let sites: Vec<&str> = content
+            .site
+            .iter()
+            .map(|s| s.machine_name.as_str())
+            .collect();
+
+        let themes = root.join("themes");
+        let mut names: Vec<String> = std::fs::read_dir(&themes)
+            .expect("themes/ is readable")
+            .filter_map(|entry| {
+                let path = entry.expect("a themes/ entry").path();
+                path.join("theme.toml").is_file().then(|| {
+                    path.file_name()
+                        .expect("a name")
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            })
+            .collect();
+        names.sort();
+        assert!(!names.is_empty(), "no themes/*/theme.toml");
+
+        for name in &names {
+            let mut current = Some(name.clone());
+            let mut found = None;
+            // A chain is at most child, base, stock; the bound only stops a loop.
+            for _ in 0..crate::theme::registry::MAX_DEPTH {
+                let Some(theme) = current.take() else { break };
+                let Some((site, base)) = manifest_key(&themes, &theme, "demo_site") else {
+                    break;
+                };
+                if site.is_some() {
+                    found = site;
+                    break;
+                }
+                current = base;
+            }
+            let site = found.unwrap_or_else(|| {
+                panic!(
+                    "themes/{name}/theme.toml names no demo site: add demo_site = \"<site>\" at \
+                     its top level (one of {sites:?}), or give it a base that does"
+                )
+            });
+            assert!(
+                sites.contains(&site.as_str()),
+                "themes/{name}: demo_site = {site:?} is not a site `trovato generate --demo \
+                 themes` writes ({sites:?}, assets/demo/themes.toml)"
+            );
+        }
+    }
+}
