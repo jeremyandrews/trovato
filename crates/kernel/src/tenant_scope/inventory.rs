@@ -1648,8 +1648,9 @@ mod tests {
         // an operator table beside `item_type`; `item_aggregate` and
         // `item_tag_index` (BG11 part 7) are site tables; the inbound tables
         // (B484a) are two both and one operator; `gather_export_job` (BG11
-        // part 15) is a both table.
-        assert_eq!(count(TableKind::Site), 85);
+        // part 15) is a both table; `image_set` (plugin `trovato_image_styles`,
+        // B478h) is a site table beside `image_style`.
+        assert_eq!(count(TableKind::Site), 86);
         assert_eq!(count(TableKind::Both), 20);
         assert_eq!(count(TableKind::Operator), 18);
         assert_eq!(count(TableKind::Fixture), 10);
