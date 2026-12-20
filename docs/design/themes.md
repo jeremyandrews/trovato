@@ -3952,7 +3952,11 @@ seed now gives it three.
   `header_style`, `sidebar` and `featured_images` values. A face the
   font budget refuses beside the theme's other default face (Source Serif
   4 headings over Literata come to 274 KB) is a pair no owner can save, so
-  the token sweep sweeps it beside the system stack instead.
+  the token sweep sweeps it beside the system stack instead. With a fourth
+  theme's checks the shard ran past the job's 30 minutes: 57 settings
+  changes each set the three demo sites one after another, about 15 s a
+  change in CI. `useSettings` now sets the sites at once, which took the
+  shard from 18.3 to 10.3 minutes locally for every theme's checks.
 - **Tests.** `display/log.rs` (each cell read and a missing one left out,
   the place falling back to the category; the map link from every valid
   position and from no malformed one, a hair past either limit included),
