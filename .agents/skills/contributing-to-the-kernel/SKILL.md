@@ -65,6 +65,15 @@ Every migration leaves the previous release working: expand now, contract in a
 later release. `crates/kernel/src/migration_rule.rs` enforces the list of what
 is allowed when (`docs/design/upgrades-and-probes.md`, section 3).
 
+Create a kernel migration with `./scripts/new-migration.sh <name>`, never by
+hand: it picks a version that sorts after every existing one and that a branch
+open at the same time will not also pick. The unit test
+`migration_versions_are_unique` fails on two files with one version, and
+`scripts/migration-version-check.sh` fails a branch whose new migration no
+longer sorts after `main`'s. Either way, renumber the file your branch added
+with `./scripts/new-migration.sh --renumber <file>`, never one already on
+`main` (`CONTRIBUTING.md`, "Adding a kernel migration").
+
 ## Versioning and the plugin contract
 
 - One version for everything, in `[workspace.package]` of `Cargo.toml`; it

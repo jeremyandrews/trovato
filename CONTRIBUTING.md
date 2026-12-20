@@ -175,6 +175,46 @@ CI's `Changelog Fragment` job fails a pull request that changes anything under
 `changelog.d/README.md` has the full format, including the optional `Category:`
 header, and `scripts/changelog-fold.sh` is what the release runs.
 
+## Adding a kernel migration
+
+Create the file with the helper, never by hand:
+
+```sh
+./scripts/new-migration.sh add_widget_colour      # crates/kernel/migrations/<version>_add_widget_colour.sql
+```
+
+sqlx records a kernel migration under the 14 digit number before the first `_`
+of its file name and applies pending ones in that order. Two files with one
+number fail every startup with a primary key error, which shows up as dozens of
+unrelated looking test failures. Versions used to be picked as the last one plus
+one, so two branches open at once picked the same one. The helper's version is
+the UTC time to the second (`date -u +%Y%m%d%H%M%S`) when that sorts after every
+existing version; while the newest version is dated in the future (`main` holds
+some dated 2026-12-31), it is the newest plus a random 1 to 3600 seconds. Either
+way it sorts after everything already there.
+
+Two checks hold the rule:
+
+- `migration_versions_are_unique` (a unit test in
+  `crates/kernel/src/migration_rule.rs`, so `cargo test --all --lib` runs it,
+  without a database) fails when two files share a version, and names both.
+- `scripts/migration-version-check.sh`, in CI's Version Step job, fails a pull
+  request whose new migration does not sort after every migration on the `main`
+  it merges into, or that renames or removes one already there. That keeps the
+  order a fresh install applies them in equal to the order an upgraded database
+  did.
+
+When either fails, after a rebase or a merge of `main`, renumber the migration
+your branch added, never one already on `main` (an installed database records
+its version):
+
+```sh
+./scripts/new-migration.sh --renumber crates/kernel/migrations/<your file>.sql
+```
+
+The migration itself must still leave the previous release working; see
+[docs/design/upgrades-and-probes.md](docs/design/upgrades-and-probes.md#3-the-compatibility-rule-expand-then-contract).
+
 ## Performance tests
 
 A change that makes a page run more statements, cache lookups or plugin calls
