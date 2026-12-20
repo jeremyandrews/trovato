@@ -387,6 +387,28 @@ fn collect_behaviours(
 fn collect_tags(node: &LensNode, tags: &mut BTreeSet<String>) {
     tags.insert(lens_tag(&node.item_type, &node.lens));
     for field in node.fields() {
+        // The image sets its pictures are drawn with: saving one purges only
+        // the pages that drew with it.
+        if let Prepared::Values { values } = &field.values {
+            for value in values {
+                let sets = std::iter::once(value).chain(
+                    value
+                        .get("images")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten(),
+                );
+                for image in sets {
+                    if let Some(set) = image
+                        .get("set")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        tags.insert(format!("image_set:{set}"));
+                    }
+                }
+            }
+        }
         if let Prepared::Targets { targets } = &field.values {
             for target in targets {
                 if let Target::Lens { node } = target {

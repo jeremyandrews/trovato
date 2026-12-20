@@ -217,8 +217,14 @@ fn images(input: &DisplayInput<'_>, values: &[Value], settings: &Map<String, Val
                     } else {
                         set_name
                     }));
-                    crate::services::image_set::picture(&set, &f, &input.context.image_sizes())
+                    let drawn =
+                        crate::services::image_set::picture(&set, &f, &input.context.image_sizes());
+                    (set.name, drawn)
                 });
+            let (set_name, picture) = match picture {
+                Some((name, p)) => (name, Some(p)),
+                None => (String::new(), None),
+            };
             let src = match &picture {
                 Some(p) => p.src.clone(),
                 None if serving && !style.is_empty() => {
@@ -237,6 +243,7 @@ fn images(input: &DisplayInput<'_>, values: &[Value], settings: &Map<String, Val
                 "url": url,
                 "src": src,
                 "picture": picture,
+                "set": set_name,
                 "width": width,
                 "height": height,
                 "alt": alt,

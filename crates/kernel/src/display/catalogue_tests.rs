@@ -1128,6 +1128,12 @@ fn the_plan_marks_only_the_pages_first_image_eager() {
             .contains("/files/styles/card_800_jpeg."),
         "a card draws the card set: {a}"
     );
+    // The page records the set it drew with, so saving it purges the page.
+    assert!(
+        tree.cache_tags.contains(&"image_set:card".to_string()),
+        "{:?}",
+        tree.cache_tags
+    );
     // Not the first spread: nothing is eager.
     let lazy = plan(&card, false);
     assert_eq!(first_value(&lazy, "field_a")["eager"], json!(false));
