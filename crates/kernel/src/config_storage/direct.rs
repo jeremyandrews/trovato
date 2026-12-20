@@ -1395,6 +1395,27 @@ impl DirectConfigStorage {
                 );
             }
         }
+        // A media item's source writes its metadata (and refuses a file of a
+        // type it does not take, or a local address for a remote media), as
+        // every other write of one does. The upsert keeps a stored item's type.
+        let media = crate::content::media::type_settings(
+            &mut tx,
+            stored
+                .as_ref()
+                .map_or(item.item_type.as_str(), |(t, _)| t.as_str()),
+        )
+        .await?;
+        let mut fields = item.fields.clone();
+        if let Some(media) = &media {
+            crate::content::media::fill_metadata(
+                &mut tx,
+                self.files.as_ref().map(|files| files.storage().as_ref()),
+                media,
+                &mut fields,
+                stored.as_ref().map(|(_, f)| f),
+            )
+            .await?;
+        }
         let saved = sqlx::query(
             r#"
             INSERT INTO item (id, type, title, author_id, status, fields, created, changed,
@@ -1419,7 +1440,7 @@ impl DirectConfigStorage {
         .bind(&item.title)
         .bind(author) // the `system` account: config import has no acting user
         .bind(item.status)
-        .bind(&item.fields)
+        .bind(&fields)
         .bind(now)
         .bind(changed)
         .bind(i16::from(item.promote))
@@ -1439,11 +1460,11 @@ impl DirectConfigStorage {
         .context("failed to save item")?;
         held_elsewhere(saved, "item", &item.id.to_string())?;
 
-        crate::content::file_refs::sync_item_file_references_for(
+        let refs = crate::content::file_refs::sync_item_file_references_for(
             &mut tx,
             item.id,
             &item.item_type,
-            &item.fields,
+            &fields,
         )
         .await?;
         // The upsert keeps a stored item's type; a value another item of it
@@ -1451,6 +1472,20 @@ impl DirectConfigStorage {
         let item_type = stored
             .as_ref()
             .map_or(item.item_type.as_str(), |(t, _)| t.as_str());
+        // Every file a `File` value attaches gets a media item that owns it
+        // (BG15 part 2a), before the row's side effects index that usage.
+        crate::content::media::adopt_files(
+            &mut tx,
+            crate::content::item_write::ItemRow {
+                id: item.id,
+                item_type,
+                fields: &fields,
+            },
+            &refs.ids,
+            self.files.as_ref().map(|files| files.storage().as_ref()),
+            media.as_ref(),
+        )
+        .await?;
         crate::content::item_write::apply_row_effects(
             &mut tx,
             stored
@@ -1463,7 +1498,7 @@ impl DirectConfigStorage {
             Some(crate::content::item_write::ItemRow {
                 id: item.id,
                 item_type,
-                fields: &item.fields,
+                fields: &fields,
             }),
             crate::content::item_write::WriteStage::Row,
         )
