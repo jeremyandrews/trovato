@@ -1,0 +1,13 @@
+item_type: b547_place
+lens: summary
+fields:
+- field: title
+- field: field_lat
+  look: open_in_maps
+  label: hidden
+  settings:
+    longitude_field: field_lon
+    openstreetmap: true
+    origin_latitude: 43.4703
+    origin_longitude: 11.0436
+    origin_label: Casa Ulivo

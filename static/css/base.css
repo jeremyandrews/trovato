@@ -2090,8 +2090,8 @@ main.error-fallback {
     z-index: 40;
     background: var(--surface, #fff);
     color: var(--gray-900, #111827);
-    border-block-end: 1px solid var(--gray-300, #d1d5db);
-    box-shadow: 0 2px 8px rgb(0 0 0 / 0.08);
+    /* A shadow, not a border, so the bar is exactly its inner height. */
+    box-shadow: 0 1px 0 var(--gray-300, #d1d5db), 0 2px 8px rgb(0 0 0 / 0.08);
 }
 
 .sticky-bar[hidden] { display: none; }

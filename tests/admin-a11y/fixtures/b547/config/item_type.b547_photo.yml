@@ -1,0 +1,27 @@
+type: b547_photo
+label: House photo
+description: A photo of one room of the holiday house (the B547 lightbox fixtures).
+has_title: true
+title_label: Title
+plugin: core
+settings:
+  fields:
+  - cardinality: 1
+    field_name: field_image
+    field_type: File
+    label: Photo
+    required: false
+  - cardinality: 1
+    field_name: field_room
+    field_type:
+      Text:
+        max_length: 120
+    label: Room
+    required: false
+  - cardinality: 1
+    field_name: field_caption
+    field_type:
+      Text:
+        max_length: 200
+    label: Caption
+    required: false

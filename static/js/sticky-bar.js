@@ -63,8 +63,8 @@ if (bar && header && "IntersectionObserver" in window) {
   });
 
   top?.addEventListener("click", () => {
-    const heading = document.querySelector("main h1, main h2, h1, h2");
-    window.scrollTo({ top: 0, behavior: reduced() ? "auto" : "smooth" });
+    const heading = document.querySelector("main :is(h1, h2, h3, h4, h5, h6)") || document.querySelector("h1, h2");
+    window.scrollTo({ top: 0, behavior: reduced() ? "instant" : "smooth" });
     if (heading) {
       if (!heading.hasAttribute("tabindex")) heading.setAttribute("tabindex", "-1");
       heading.focus({ preventScroll: true });
@@ -77,7 +77,7 @@ if (bar && header && "IntersectionObserver" in window) {
     const box = event.target.getBoundingClientRect();
     const covered = bar.getBoundingClientRect().bottom;
     if (box.top < covered && box.bottom > 0) {
-      window.scrollBy({ top: box.top - covered - 8, behavior: "auto" });
+      window.scrollBy({ top: box.top - covered - 8, behavior: "instant" });
     }
   });
 }
