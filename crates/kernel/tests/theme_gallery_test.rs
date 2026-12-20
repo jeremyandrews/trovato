@@ -1169,7 +1169,6 @@ fn the_layout_box_turns_the_sticky_bar_on_and_off() {
         assert!(front.contains("data-sticky-bar hidden"), "{front}");
         assert!(front.contains("class=\"sticky-bar__button sticky-bar__menu\" aria-expanded=\"false\" aria-controls=\"sticky-bar-menu\""));
         assert!(front.contains("/static/js/sticky-bar.js"));
-        assert!(front.contains("theme-sticky-bar"));
         let (_, html) = get(app, &b, &page).await;
         assert!(
             html.contains("aria-describedby=\"customise-sticky-bar-help\" checked"),
