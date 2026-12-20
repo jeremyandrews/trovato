@@ -115,7 +115,7 @@ fn follow_feed_json() -> serde_json::Value {
 /// followed author's first `per_key` items, merged and cut to the window.
 fn keyed_page(me: &str, per_key: u32, limit: u32, offset: u32) -> String {
     format!(
-        "SELECT \"item\".* FROM \"item\" WHERE \"item\".\"status\" = '1' AND (item.kind = 0) AND \"item\".\"id\" IN \
+        "SELECT \"item\".*, \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE \"item\".\"status\" = '1' AND (item.kind = 0) AND \"item\".\"id\" IN \
          (SELECT \"x\".\"id\" FROM (SELECT \"f\".\"followed_id\" AS \"key\" FROM \"test_follow\" AS \"f\" \
          WHERE \"f\".\"follower_id\" = '{me}') AS \"gather_keys\" INNER JOIN LATERAL \
          (SELECT \"item\".\"created\", \"item\".\"id\" FROM \"item\" WHERE \"item\".\"status\" = '1' AND (item.kind = 0) \
@@ -149,7 +149,7 @@ fn the_follow_feed_page_is_keyed_and_a_deep_page_is_one_exists() {
     println!("deep page:\n{deep}\n");
     assert_eq!(
         deep,
-        "SELECT \"item\".* FROM \"item\" WHERE \"item\".\"status\" = '1' AND (item.kind = 0) AND EXISTS(SELECT 1 \
+        "SELECT \"item\".*, \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE \"item\".\"status\" = '1' AND (item.kind = 0) AND EXISTS(SELECT 1 \
          FROM \"test_follow\" AS \"f\" WHERE \"f\".\"followed_id\" = \"item\".\"author_id\" \
          AND \"f\".\"follower_id\" = '0193a5a0-0000-7000-8000-0000000000aa') \
          ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC LIMIT 20 OFFSET 1000"
@@ -167,7 +167,7 @@ fn an_or_of_two_exists_and_a_not_exists_compile_inside_the_where() {
     println!("or feed:\n{sql}\n");
     assert_eq!(
         sql,
-        "SELECT \"item\".* FROM \"item\" WHERE (NOT EXISTS(SELECT 1 FROM \"test_follow\" AS \"nb\" \
+        "SELECT \"item\".*, \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE (NOT EXISTS(SELECT 1 FROM \"test_follow\" AS \"nb\" \
          WHERE \"nb\".\"followed_id\" = \"item\".\"author_id\" AND \"nb\".\"followed_id\" = \
          '0193a5a0-0000-7000-8000-0000000000bb')) AND (EXISTS(SELECT 1 FROM \"test_follow\" AS \"f\" \
          WHERE \"f\".\"followed_id\" = \"item\".\"author_id\" AND \"f\".\"follower_id\" = \
@@ -238,7 +238,7 @@ fn nested_exists_and_a_sort_through_a_join_compile() {
     println!("nested:\n{sql}\n");
     assert_eq!(
         sql,
-        "SELECT \"item\".* FROM \"item\" WHERE (item.kind = 0) AND EXISTS(SELECT 1 FROM \"test_group_content\" AS \
+        "SELECT \"item\".*, \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE (item.kind = 0) AND EXISTS(SELECT 1 FROM \"test_group_content\" AS \
          \"gc\" WHERE \"gc\".\"item_id\" = \"item\".\"id\" AND EXISTS(SELECT 1 FROM \
          \"test_group_member\" AS \"gm\" WHERE \"gm\".\"group_id\" = \"gc\".\"group_id\" AND \
          \"gm\".\"user_id\" = '0193a5a0-0000-7000-8000-0000000000aa')) \
@@ -249,7 +249,7 @@ fn nested_exists_and_a_sort_through_a_join_compile() {
     println!("sort through a join:\n{sql}\n");
     assert_eq!(
         sql,
-        "SELECT \"item\".* FROM \"item\" INNER JOIN \"test_count\" AS \"cnt\" ON \
+        "SELECT \"item\".*, \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" INNER JOIN \"test_count\" AS \"cnt\" ON \
          \"item\".\"id\" = \"cnt\".\"item_id\" WHERE item.kind = 0 ORDER BY \"cnt\".\"n\" DESC, \"item\".\"id\" DESC \
          LIMIT 21 OFFSET 0"
     );
@@ -295,7 +295,7 @@ fn a_private_table_scope_is_in_every_subquery_and_join() {
     println!("private rows, exists:\n{sql}\n");
     assert_eq!(
         sql,
-        "SELECT \"item\".* FROM \"item\" WHERE (item.kind = 0) AND EXISTS(SELECT 1 FROM \"test_bookmark\" AS \"bm\" WHERE \"bm\".\"item_id\" = \"item\".\"id\" AND \"bm\".\"user_id\" = '0193a5a0-0000-7000-8000-0000000000aa' AND \"bm\".\"user_id\" = '0193a5a0-0000-7000-8000-0000000000cc') ORDER BY \"item\".\"id\" ASC LIMIT 21 OFFSET 0"
+        "SELECT \"item\".*, \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE (item.kind = 0) AND EXISTS(SELECT 1 FROM \"test_bookmark\" AS \"bm\" WHERE \"bm\".\"item_id\" = \"item\".\"id\" AND \"bm\".\"user_id\" = '0193a5a0-0000-7000-8000-0000000000aa' AND \"bm\".\"user_id\" = '0193a5a0-0000-7000-8000-0000000000cc') ORDER BY \"item\".\"id\" ASC LIMIT 21 OFFSET 0"
     );
     let json = serde_json::json!({
         "base_table": "item", "stage_aware": false,
@@ -308,7 +308,7 @@ fn a_private_table_scope_is_in_every_subquery_and_join() {
     println!("private rows, join, anonymous:\n{sql}\n");
     assert_eq!(
         sql,
-        "SELECT \"item\".* FROM \"item\" LEFT JOIN \"test_bookmark\" AS \"bm\" ON \"item\".\"id\" = \"bm\".\"item_id\" AND (FALSE) WHERE item.kind = 0 ORDER BY \"item\".\"id\" ASC LIMIT 21 OFFSET 0"
+        "SELECT \"item\".*, \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" LEFT JOIN \"test_bookmark\" AS \"bm\" ON \"item\".\"id\" = \"bm\".\"item_id\" AND (FALSE) WHERE item.kind = 0 ORDER BY \"item\".\"id\" ASC LIMIT 21 OFFSET 0"
     );
 }
 

@@ -851,7 +851,7 @@ fn the_example_gathers_compile_to_one_join_per_target() {
     println!("top rated:\n{top}\n");
     assert_eq!(
         top,
-        "SELECT \"item\".* FROM \"item\" INNER JOIN \"vote_aggregate\" AS \"r\" ON \"item\".\"id\" = \"r\".\"target_id\" \
+        "SELECT \"item\".*, \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" INNER JOIN \"vote_aggregate\" AS \"r\" ON \"item\".\"id\" = \"r\".\"target_id\" \
          AND \"r\".\"kind\" = 'rating' AND \"r\".\"target_type\" = 'item' \
          WHERE \"item\".\"status\" = '1' AND \"r\".\"count\" >= 3 \
          AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) AND \"item\".\"type\" = 'article' \
@@ -868,7 +868,7 @@ fn the_example_gathers_compile_to_one_join_per_target() {
     println!("most reacted:\n{most}\n");
     assert_eq!(
         most,
-        "SELECT \"item\".* FROM \"item\" INNER JOIN \"vote_aggregate\" AS \"r\" ON \"item\".\"id\" = \"r\".\"target_id\" \
+        "SELECT \"item\".*, \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" INNER JOIN \"vote_aggregate\" AS \"r\" ON \"item\".\"id\" = \"r\".\"target_id\" \
          AND \"r\".\"kind\" = 'reactions' AND \"r\".\"target_type\" = 'item' \
          WHERE \"item\".\"status\" = '1' \
          AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) AND \"item\".\"type\" = 'article' \
