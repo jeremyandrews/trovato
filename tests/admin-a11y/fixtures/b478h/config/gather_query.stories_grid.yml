@@ -1,0 +1,41 @@
+query_id: stories_grid
+label: Story grid
+description: Twelve photo stories as a grid of cards (B478h).
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: status
+    operator: equals
+    value: 1
+  includes: {}
+  item_type: story
+  relationships: []
+  sorts:
+  - direction: desc
+    field: created
+    nulls: null
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: null
+  footer: null
+  format: grid
+  header: null
+  items_per_page: 12
+  pager:
+    enabled: false
+    show_count: false
+    style: full
+  spread:
+    name: grid
+    settings:
+      columns:
+        base: 1
+        md: 2
+        lg: 3
+  row:
+    lens: card
+plugin: core
