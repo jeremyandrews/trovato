@@ -8,10 +8,13 @@
 // which keeps the shard inside the job's time).
 import { expect } from '@playwright/test';
 import { axeViolations, keepsTextSpacing } from './checks.mjs';
-import { demoSite, open, palettes, shoot, test, url, useSettings, viewed } from './demo.mjs';
+import { demoSite, lineage, open, palettes, shoot, test, url, useSettings, viewed } from './demo.mjs';
 
+// These checks read Locanda's own markup (`.locanda-hours`, `.locanda-bar`),
+// so they run for Locanda or a child of it on the farm stay, not for any
+// theme that happens to be drawn for that site.
 const venue = demoSite;
-const languages = venue === 'venue' ? [['en', '/'], ['it', '/it']] : [];
+const languages = lineage.includes('locanda') && venue === 'venue' ? [['en', '/'], ['it', '/it']] : [];
 // What the hours block is called in each language: proof the page was served
 // in it, not only addressed so.
 const hours = { en: 'Opening hours', it: 'Orari di apertura' };
