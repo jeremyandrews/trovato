@@ -1,0 +1,809 @@
+/* Bolina: a logbook. Entries as rows of a ship's log, the latest position in
+   a band above them, posts at the reading measure with photographs wider
+   than the text. Headings in the site's heading face (Atkinson Hyperlegible
+   Next by default), words in its body face (Literata). Colours are the
+   palette's, from the site's sheet; sizes are rem or em; layout uses
+   logical properties. One thin rule between log rows is the only ornament. */
+
+:root {
+    --bolina-gap: calc(1.5rem * var(--space-scale));
+    --bolina-wide: 72rem;
+    --bolina-rule: 0.0625rem solid var(--border);
+    --shadow-xs: none;
+    --shadow-sm: none;
+    --shadow: none;
+    --shadow-lg: none;
+    --shadow-table: none;
+    --shadow-glow: none;
+    --radius: 0.25rem;
+    --radius-lg: 0.375rem;
+    --radius-xl: 0.375rem;
+    --radius-2xl: 0.375rem;
+    --gradient-hero: none;
+    --sidebar-width: 16rem;
+}
+
+body {
+    font-family: var(--font-body);
+    font-size: calc(1.0625rem * var(--text-scale));
+    line-height: var(--leading);
+    color: var(--text);
+    background: var(--page);
+    overflow-wrap: break-word;
+}
+
+h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-heading);
+    font-weight: 600;
+    line-height: 1.2;
+    letter-spacing: 0.01em;
+    text-transform: none;
+}
+
+h1 { font-size: clamp(1.75rem, 1.45rem + 1.2vw, 2.5rem); }
+h2 { font-size: 1.375em; }
+h3 { font-size: 1.15em; }
+h4, h5, h6 { font-size: 1em; }
+
+a {
+    color: var(--accent);
+    text-decoration-line: underline;
+    text-decoration-thickness: from-font;
+    text-underline-offset: 0.15em;
+}
+
+.container {
+    box-sizing: border-box;
+    max-inline-size: var(--bolina-wide);
+    margin-inline: auto;
+    padding-inline: 1.25rem;
+}
+
+/* The skip link shows at the top of the page, not fixed to the screen, so
+   it never sits over a wide photograph further down. */
+.skip-link:focus {
+    position: absolute;
+}
+
+/* The header: the site's name and its navigation on the page colour, a
+   rule under them. `photo` draws the same until a header image exists. */
+.site-header {
+    border-block-end: var(--bolina-rule);
+    background: var(--page);
+}
+
+.site-header > .container:first-child {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.5rem;
+    align-items: baseline;
+    justify-content: space-between;
+    padding-block: calc(0.75 * var(--bolina-gap));
+}
+
+.site-branding__name {
+    display: inline-block;
+    min-block-size: 1.5rem;
+    font-family: var(--font-heading);
+    font-size: 1.25rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    color: var(--text);
+    text-decoration: none;
+}
+
+.site-branding__slogan {
+    margin-inline-start: 0.75rem;
+    font-size: 0.9375rem;
+    color: var(--text-muted);
+}
+
+.site-nav,
+.site-nav ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 1.25rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.site-nav {
+    font-family: var(--font-heading);
+    font-size: 0.9375rem;
+}
+
+.site-nav__link {
+    display: inline-block;
+    min-block-size: 1.5rem;
+    color: var(--text-muted);
+    text-decoration: none;
+}
+
+.site-nav__link:hover,
+.site-nav__link:focus-visible {
+    color: var(--accent);
+    text-decoration-line: underline;
+}
+
+.site-nav__link[aria-current="page"] {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.site-nav__logout {
+    padding: 0;
+    font: inherit;
+    background: none;
+    border: 0;
+    cursor: pointer;
+}
+
+.site-nav__toggle {
+    min-block-size: 1.5rem;
+    padding: 0.125rem 0.5rem;
+    font: inherit;
+    color: var(--text);
+    background: none;
+    border: 0.0625rem solid var(--control-border);
+    border-radius: var(--radius);
+}
+
+/* Regions: bands and boxes on the palette's own surfaces, both modes. */
+.region-band--top_bar,
+.region-band--hero {
+    color: var(--text);
+    background: var(--surface-header);
+    border-block-end: var(--bolina-rule);
+}
+
+.region-band--top_bar {
+    padding-block: 0.375rem;
+    font-family: var(--font-heading);
+    font-size: 0.875rem;
+}
+
+.region-band--hero {
+    padding-block: calc(1.5 * var(--bolina-gap));
+}
+
+.site-navigation {
+    border-block-end: var(--bolina-rule);
+}
+
+.region--header,
+.region--navigation {
+    padding-block: 0.5rem;
+    font-family: var(--font-heading);
+    font-size: 0.9375rem;
+}
+
+.region--content_bottom {
+    border-block-start: var(--bolina-rule);
+}
+
+.tile__title {
+    margin-block: 0 0.5rem;
+    font-size: 1rem;
+}
+
+.region--sidebar .tile,
+.region--sidebar_second .tile {
+    margin-block-end: var(--bolina-gap);
+    font-size: 0.9375rem;
+}
+
+/* The trip index and anything else in a sidebar: rows of a list, each with
+   its count at the end in figures that line up. */
+.page-layout__sidebar ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.page-layout__sidebar li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) max-content;
+    gap: 0.75rem;
+    align-items: baseline;
+    padding-block: 0.375rem;
+    border-block-end: var(--bolina-rule);
+    font-variant-numeric: tabular-nums;
+}
+
+.page-layout__sidebar li a {
+    display: inline-block;
+    min-block-size: 1.5rem;
+}
+
+.breadcrumb {
+    margin-block-end: var(--bolina-gap);
+    font-family: var(--font-heading);
+    font-size: 0.875rem;
+    color: var(--text-muted);
+}
+
+.breadcrumb__separator {
+    padding-inline: 0.25rem;
+}
+
+/* The page: the main column, and the sidebars. `none` (and every phone)
+   puts the sidebars after the content at full width; `right` sets them in
+   one column at the inline end, the second under the first. A page with
+   no sidebar tile has no sidebar column. */
+.page-layout {
+    padding-block: var(--bolina-gap);
+}
+
+.page-layout__sidebar {
+    inline-size: 100%;
+}
+
+@media (min-width: 48rem) {
+    .theme-sidebar--right .page-layout:has(> .page-layout__sidebar) {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) var(--sidebar-width);
+        grid-template-rows: auto 1fr;
+        column-gap: calc(2 * var(--bolina-gap));
+        align-items: start;
+    }
+
+    .theme-sidebar--right .page-layout__main {
+        grid-row: 1 / span 2;
+    }
+
+    .theme-sidebar--right .page-layout__sidebar {
+        grid-column: 2;
+        inline-size: auto;
+        padding-inline-start: var(--bolina-gap);
+        border-inline-start: var(--bolina-rule);
+    }
+}
+
+/* The front page: the site's name, the latest position, then the log. */
+.front-hero {
+    margin-block-end: var(--bolina-gap);
+}
+
+.front-hero h1 {
+    margin-block: 0 0.25em;
+}
+
+.front-hero__slogan {
+    margin-block: 0;
+    color: var(--text-muted);
+}
+
+/* The latest position strip: a band with the newest entry's photo at the
+   inline start, half the band, beside the text; above it on phones. */
+.latest-entry {
+    display: grid;
+    gap: var(--bolina-gap);
+    margin-block-end: calc(1.5 * var(--bolina-gap));
+    padding: var(--bolina-gap);
+    background: var(--surface);
+    border-block: var(--bolina-rule);
+}
+
+@media (min-width: 40rem) {
+    .latest-entry--photo {
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        align-items: center;
+    }
+}
+
+.latest-entry__photo figure {
+    margin: 0;
+}
+
+.latest-entry__photo img {
+    display: block;
+    inline-size: 100%;
+    block-size: auto;
+    aspect-ratio: 3 / 2;
+    object-fit: cover;
+}
+
+.latest-entry__photo figcaption {
+    display: none;
+}
+
+.latest-entry__label {
+    margin-block: 0 0.5rem;
+    font-size: 0.875rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+}
+
+.latest-entry__place {
+    margin-block: 0;
+    font-family: var(--font-heading);
+    font-size: clamp(1.375rem, 1.2rem + 0.8vw, 1.875rem);
+    font-weight: 600;
+    line-height: 1.2;
+}
+
+.latest-entry__title {
+    margin-block: 0.5rem;
+    font-size: 1.125rem;
+}
+
+.latest-entry__when {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 1rem;
+    margin-block: 0;
+    font-family: var(--font-heading);
+    font-size: 0.9375rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+}
+
+/* The log: one row an entry, one thin rule between rows. On desktop the
+   date is a column of its own, the title over the place and conditions,
+   the square thumbnail at the row's end; on phones the date, place and
+   conditions are one line, then the thumbnail, then the title. A row with
+   no photograph has no thumbnail track. The row layout is the log's only:
+   a summary in any other listing keeps every field its lens draws, with
+   its log line under them. */
+.post-list--log .log-entry + .log-entry {
+    border-block-start: var(--bolina-rule);
+}
+
+.post-list--log .log-entry:first-child {
+    padding-block-start: 0;
+}
+
+.post-list--log .log-entry {
+    display: grid;
+    grid-template-areas:
+        "data"
+        "title";
+    gap: 0.5rem;
+    padding-block: var(--bolina-gap);
+}
+
+body:not(.theme-images--off) .post-list--log .log-entry:has(> .field--look-image) {
+    grid-template-areas:
+        "data"
+        "thumb"
+        "title";
+}
+
+.post-list--log .log-entry > * {
+    margin: 0;
+}
+
+/* The row's own date, author and teaser text give way to the log cells;
+   the title, however its lens draws it, stays as the row's link. */
+.post-list--log .log-entry > .field:not(.field--look-image, .field--look-title, .field--look-text_linked) {
+    display: none;
+}
+
+.post-list--log .log-entry > :is(.field--look-title, .field--look-text_linked) {
+    grid-area: title;
+}
+
+.post-list--log .log-entry .lens__title,
+.post-list--log .log-entry > .field--look-title :is(h2, h3, h4) {
+    margin: 0;
+    font-size: 1.1875rem;
+}
+
+.post-list--log .log-entry > .field--look-image {
+    grid-area: thumb;
+}
+
+.theme-images--off .post-list--log .log-entry > .field--look-image {
+    display: none;
+}
+
+.post-list--log .log-entry .look-image {
+    margin: 0;
+}
+
+.post-list--log .log-entry .look-image img {
+    display: block;
+    inline-size: 4.5rem;
+    block-size: 4.5rem;
+    object-fit: cover;
+}
+
+.post-list--log .log-entry figcaption {
+    display: none;
+}
+
+.log-entry__data {
+    font-family: var(--font-heading);
+    font-size: 0.9375rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+}
+
+.post-list--log .log-entry__data {
+    grid-area: data;
+}
+
+/* The visible separators; a screen reader hears the hidden "; " instead. */
+.log-entry__date ~ :is(.log-entry__place, .log-entry__conditions)::before,
+.log-entry__place ~ .log-entry__conditions::before {
+    content: "·" / "";
+    margin-inline: 0.5em;
+}
+
+.log-entry__date {
+    color: var(--text);
+}
+
+@media (min-width: 40rem) {
+    .post-list--log .log-entry {
+        grid-template-columns: 9.5rem minmax(0, auto) minmax(0, 1fr);
+        grid-template-areas:
+            "date title title"
+            "date place conditions";
+        grid-template-rows: auto 1fr;
+        column-gap: 1.25rem;
+        row-gap: 0.25rem;
+        align-items: start;
+    }
+
+    body:not(.theme-images--off) .post-list--log .log-entry:has(> .field--look-image) {
+        grid-template-columns: 9.5rem minmax(0, auto) minmax(0, 1fr) 4.5rem;
+        grid-template-areas:
+            "date title title thumb"
+            "date place conditions thumb";
+    }
+
+    .post-list--log .log-entry__data {
+        display: contents;
+    }
+
+    .post-list--log .log-entry__data ::before {
+        content: none;
+    }
+
+    .post-list--log .log-entry__date {
+        grid-area: date;
+    }
+
+    .post-list--log .log-entry__weekday {
+        display: block;
+        font-weight: 600;
+    }
+
+    .post-list--log .log-entry__place {
+        grid-area: place;
+        font-family: var(--font-heading);
+        font-size: 0.9375rem;
+        font-variant-numeric: tabular-nums;
+        color: var(--text);
+    }
+
+    .post-list--log .log-entry__conditions {
+        grid-area: conditions;
+        font-family: var(--font-heading);
+        font-size: 0.9375rem;
+        font-variant-numeric: tabular-nums;
+        color: var(--text-muted);
+    }
+}
+
+/* Cards and full posts, the other two list styles. */
+.post-list--cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
+    gap: 1.5rem;
+}
+
+.post-list--cards .lens--card {
+    padding: 1rem;
+    background: var(--surface);
+    border: var(--bolina-rule);
+    border-radius: var(--radius);
+}
+
+.post-list--cards .look-image {
+    margin: -1rem -1rem 0.75rem;
+}
+
+.post-list--cards .look-image img {
+    display: block;
+    inline-size: 100%;
+    block-size: auto;
+    aspect-ratio: 3 / 2;
+    object-fit: cover;
+}
+
+.post-list--full > * + * {
+    margin-block-start: calc(2 * var(--bolina-gap));
+    padding-block-start: calc(2 * var(--bolina-gap));
+    border-block-start: var(--bolina-rule);
+}
+
+.lens a {
+    display: inline-block;
+    min-block-size: 1.5rem;
+}
+
+.theme-images--off :is(.post-list, .latest-entry) .look-image {
+    display: none;
+}
+
+/* A post: the words at the reading measure, photographs out to the wide
+   column, captions under them in muted text. */
+.item {
+    container-type: inline-size;
+}
+
+.item__header,
+.item__content > *,
+.comments {
+    max-inline-size: var(--measure);
+    margin-inline: auto;
+}
+
+.item__title {
+    margin-block-end: 0.25em;
+}
+
+.item__meta,
+.item__log {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 1rem;
+    margin-block: 0 0.5rem;
+    font-family: var(--font-heading);
+    font-size: 0.9375rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+}
+
+.item__log {
+    margin-block-end: var(--bolina-gap);
+}
+
+.item__place {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.item__map {
+    display: inline-block;
+    min-block-size: 1.5rem;
+}
+
+.item__type {
+    display: none;
+}
+
+.item__content p,
+.item__content ul,
+.item__content ol,
+.item__content blockquote,
+.item__content pre {
+    margin-block: 0 1em;
+}
+
+.item__content h2,
+.item__content h3,
+.item__content h4 {
+    margin-block: 1.5em 0.5em;
+}
+
+.item__content > .field--look-image,
+.item__content figure {
+    inline-size: min(100cqi, var(--bolina-wide));
+    max-inline-size: none;
+    margin-inline: calc((100% - min(100cqi, var(--bolina-wide))) / 2);
+}
+
+.item__content > .field--look-image {
+    margin-block: 0 var(--bolina-gap);
+}
+
+.item__content > .field--look-image figure {
+    inline-size: 100%;
+    margin: 0;
+}
+
+figure {
+    margin-inline: 0;
+}
+
+img {
+    max-inline-size: 100%;
+    block-size: auto;
+}
+
+/* A photo's box is drawn before the file arrives (the kernel stores no
+   image size), so nothing under it moves. */
+.item__content .look-image img {
+    display: block;
+    inline-size: 100%;
+    aspect-ratio: 3 / 2;
+    object-fit: cover;
+}
+
+figcaption {
+    margin-block-start: 0.5rem;
+    font-size: 0.9375rem;
+    color: var(--text-muted);
+}
+
+.item__content figcaption {
+    max-inline-size: var(--measure);
+    margin-inline: auto;
+}
+
+blockquote {
+    margin-inline: 0;
+    padding-inline-start: 1em;
+    border-inline-start: 0.1875rem solid var(--border);
+    color: var(--text-muted);
+}
+
+code, kbd, samp, pre {
+    font-family: var(--font-code);
+    font-size: 0.875em;
+}
+
+/* Code wraps rather than scrolls: a scrolling block is a region a keyboard
+   cannot reach. */
+pre {
+    padding: 0.75em 1em;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    background: var(--surface-code);
+    line-height: 1.5;
+}
+
+table {
+    border-collapse: collapse;
+}
+
+th, td {
+    padding: 0.25em 0.75em;
+    text-align: start;
+    border-block-end: var(--bolina-rule);
+}
+
+/* Comments. */
+.comments {
+    margin-block-start: calc(2 * var(--bolina-gap));
+    padding-block-start: var(--bolina-gap);
+    border: 0;
+    border-block-start: var(--bolina-rule);
+}
+
+.comments__title {
+    font-size: 1.375em;
+}
+
+.comment {
+    margin-block: 0 var(--bolina-gap);
+    padding: 0;
+    background: none;
+    border: 0;
+}
+
+.comment__heading {
+    margin-block-end: 0.25rem;
+    font-family: var(--font-heading);
+    font-size: 0.9375rem;
+    gap: 0 0.75rem;
+}
+
+.comment__author {
+    font-size: inherit;
+    color: var(--text);
+}
+
+.comment__date,
+.comment__in-reply-to {
+    font-size: inherit;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+}
+
+.comment__in-reply-to {
+    font-family: var(--font-heading);
+    font-size: 0.9375rem;
+}
+
+.comment__subject {
+    font-family: var(--font-heading);
+    color: var(--text);
+}
+
+.comment__body {
+    color: var(--text);
+    line-height: var(--leading);
+}
+
+.comment__links {
+    font-family: var(--font-heading);
+    font-size: 0.9375rem;
+}
+
+.comments__login-prompt {
+    padding: 0;
+    text-align: start;
+    color: var(--text-muted);
+    background: none;
+    border: 0;
+}
+
+.comments__login-prompt a,
+.search-filter-type label {
+    display: inline-block;
+    min-block-size: 1.5rem;
+}
+
+/* Forms keep their kernel layout without a card round them. forms.css
+   draws a submit button's label white, which a dark palette's light accent
+   cannot carry; it is linked after this sheet. */
+button.form-submit {
+    color: var(--on-primary);
+}
+
+.login-card {
+    background: none;
+    border: 0;
+}
+
+.login-card__header {
+    padding-inline: 0;
+    text-align: start;
+    background: none;
+}
+
+.login-form {
+    padding-inline: 0;
+}
+
+/* The footer: a rule, then small print in the heading face. */
+.footer {
+    margin-block-start: calc(2 * var(--bolina-gap));
+    padding-block: var(--bolina-gap);
+    font-family: var(--font-heading);
+    font-size: 0.875rem;
+    color: var(--text-muted);
+    border-block-start: var(--bolina-rule);
+}
+
+.footer > * {
+    box-sizing: border-box;
+    max-inline-size: var(--bolina-wide);
+    margin-inline: auto;
+    padding-inline: 1.25rem;
+}
+
+.footer-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 1.25rem;
+}
+
+.footer-nav a {
+    display: inline-block;
+    min-block-size: 1.5rem;
+}
+
+.scheme-choice {
+    margin-block-start: 1rem;
+    border: 0;
+}
+
+.scheme-choice legend {
+    padding: 0;
+    font-weight: 600;
+}
+
+.scheme-choice label {
+    display: inline-flex;
+    gap: 0.25rem;
+    align-items: center;
+    min-block-size: 1.5rem;
+    margin-inline-end: 1rem;
+}

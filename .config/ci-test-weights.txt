@@ -468,7 +468,7 @@ trovato-kernel::term_autocomplete_test 4.5
 trovato-kernel::text_format_config_test 3.8
 trovato-kernel::text_formats_test 4.6
 trovato-kernel::theme_choice_test 34.9 0.2
-trovato-kernel::theme_gallery_test 14
+trovato-kernel::theme_gallery_test 30.3 # BG27la (#705) added 14 tests; 30.3 measured in CI run 50545238816
 trovato-kernel::theme_sheet_test 27.1 0.3
 trovato-kernel::theme_test 0.0
 trovato-kernel::tile_audience_test 4.8

@@ -1036,11 +1036,23 @@ impl ContentTypeRegistry {
         if let Some(site) = target.site {
             query = query.bind(site);
         }
+        // The merged definition of a media type still names a known source
+        // and its source field, or the write rolls back.
+        let mut tx = self
+            .inner
+            .pool
+            .begin()
+            .await
+            .context("failed to start a type write")?;
         let row = query
-            .fetch_optional(&self.inner.pool)
+            .fetch_optional(&mut *tx)
             .await
             .context("failed to update item_type")?
             .with_context(|| format!("content type '{machine_name}' not found"))?;
+        row.refuse_invalid_media()?;
+        tx.commit()
+            .await
+            .context("failed to commit the type write")?;
 
         self.cache_written(&row, target.site);
         info!(type_name = %machine_name, "content type updated");
@@ -1167,11 +1179,23 @@ impl ContentTypeRegistry {
         if let Some(site) = target.site {
             query = query.bind(site);
         }
+        // A media type keeps a source field of its source's kind, or the
+        // write rolls back.
+        let mut tx = self
+            .inner
+            .pool
+            .begin()
+            .await
+            .context("failed to start a type write")?;
         let row = query
-            .fetch_optional(&self.inner.pool)
+            .fetch_optional(&mut *tx)
             .await
             .context("failed to update item_type")?
             .with_context(|| format!("content type '{type_name}' not found"))?;
+        row.refuse_invalid_media()?;
+        tx.commit()
+            .await
+            .context("failed to commit the type write")?;
 
         self.cache_written(&row, target.site);
         Ok(())

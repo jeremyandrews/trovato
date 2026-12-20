@@ -1499,6 +1499,8 @@ impl AppState {
         items.set_page_builder_components(page_builder_components.clone());
         items.set_audit_trail(audit_trail.clone());
         items.set_field_kinds(field_kinds.clone());
+        // A media item's source reads an image's dimensions from the store.
+        items.set_file_storage(files.storage().clone());
         // The viewers' group grants are cached in the shared tier (B298b).
         items.group_rules().set_cache(cache.clone());
 

@@ -344,6 +344,10 @@ fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
     if let Some(invalid) = e.downcast_ref::<crate::content::PageBuilderInvalid>() {
         return page_builder_invalid(invalid);
     }
+    // A media item saved in a stage, or moved to one: the client's to fix.
+    if let Some(refused) = e.downcast_ref::<crate::content::media::MediaLiveOnly>() {
+        return AppError::conflict(refused.to_string());
+    }
     // A value the one field check refused (a constraint, cardinality, a tag
     // outside the field's category) is the client's to fix: 422, naming each
     // one with its own code.
@@ -806,6 +810,11 @@ async fn view_item(
         }),
     );
     context.insert("plugin_output", &plugin_output);
+    // The log cells, for a theme that lays them out under the title.
+    context.insert(
+        "log",
+        &crate::display::log::Log::of(&item.fields, Some(item.created), None),
+    );
     // The viewer this route already loaded, so the item template can name it
     // and `inject_site_context_for` below does not load it again.
     context.insert("viewer", &crate::theme::Viewer::of(&user));
