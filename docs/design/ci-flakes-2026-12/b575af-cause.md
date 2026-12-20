@@ -19,16 +19,20 @@ SELECT 1 FROM item g WHERE g.id = NEW.group_id AND g.tenant_id = NEW.tenant_id
 
 PL/pgSQL prepares that lookup once per session; after five custom plans it
 keeps the generic one, for every later row of the statement. A running
-statement never picks up a new plan: it holds its locks on `item`, so it
-processes no invalidation until it ends, and an ANALYZE during it changes
-nothing for it.
+statement does not pick up a new plan: invalidations are processed when a
+lock is newly taken, and each row's lookup only takes again the locks on
+`item` the statement already holds, so an ANALYZE during it changes nothing
+for it.
 
 The generic plan is chosen from the statistics of `item` at the moment the
-INSERT starts. The seed has just written 290,000 items in one transaction,
-and that transaction kept autovacuum off the table (`skipping vacuum of
-"item" --- lock not available` in every stalled job's PostgreSQL log, 3 to
-12 s into the test). So the statistics are those of the last ANALYZE before
-the seed, which saw the few items the earlier targets of the shard left.
+INSERT starts. The seed has just written 290,000 items in one transaction
+and starts the INSERT as soon as it commits. Autovacuum cannot analyze rows
+before their transaction commits, the transaction's lock keeps it off the
+table meanwhile (`skipping vacuum of "item" --- lock not available` in every
+stalled job's PostgreSQL log, 3 to 12 s into the test), and after the commit
+it has not come round again yet. So the statistics are those of the last
+ANALYZE before the seed, which saw the few items the earlier targets of the
+shard left.
 
 In the stalled local runs the snapshot taken just before the INSERT reads:
 
@@ -49,9 +53,11 @@ tenant index and every heap page of `item`, about 7 ms a row here and more on
 a CI runner: 200,000 rows take the 25 minutes. The grouped messages INSERT
 after it fires the same lookup twice a row.
 
-Which of the two near equal plans wins depends on how many rows and pages
-`item` had at its last ANALYZE: with 6 rows instead of 4, `item_pkey` wins and
-the test takes 38 s. That is why it is intermittent, why it depends on what
+Which of the two near equal plans wins depends on small differences in what
+the last ANALYZE saw (rows, pages, index sizes): in the local runs `item`
+was last analyzed at 4 to 8 rows in about 150 pages whether it stalled or
+not, and the runs that did not stall took 38 s. That is why it is
+intermittent, why it depends on what
 the earlier targets of the shard did (different predecessors stalled too),
 and why pass 2 never stalls: by then `item` was last analyzed by pass 1's own
 seed and cleanup.
@@ -67,8 +73,8 @@ seed and cleanup.
   `tbm_begin_iterate`: a bitmap index scan over many entries per row.
 - Replaying shard 3 up to the target on fresh PostgreSQL 16 databases, the
   diagnostic snapshot before the memberships INSERT named the generic plan
-  in 11 runs: the 4 runs whose plan scanned `idx_item_tenant_id` all stalled,
-  the 7 whose plan probed `item_pkey` all took 38 to 40 s
+  in 16 runs: the 5 runs whose plan scanned `idx_item_tenant_id` all stalled,
+  the 11 whose plan probed `item_pkey` all took 37.7 to 50.3 s
   (`b575af-before.md`).
 
 ## Proof
@@ -99,9 +105,11 @@ then runs `ANALYZE item` and explains it again:
 
 The seed analyzes `item` as soon as the transaction that writes the items
 commits, before the memberships and grouped messages INSERTs read them row
-by row, and `users` after writing the users, which the item inserts check
-row by row. Its statements then plan on statistics that include what it
-wrote. The test's assertions, the seed's shape and its cleanup are
+by row. Those statements then plan on statistics that include what it
+wrote, whatever the earlier targets left. The seed's final `VACUUM ANALYZE`
+of its four tables, before the EXPLAINs the test asserts on, is unchanged,
+so the plans the test checks are planned on the same statistics as
+before. The test's assertions, the seed's shape and its cleanup are
 unchanged; `group_conversation_bench_test` uses the same `Seed::write` and
 gets the same fix.
 

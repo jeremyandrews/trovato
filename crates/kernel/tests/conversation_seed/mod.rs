@@ -161,10 +161,6 @@ impl Seed {
         )
         .await;
 
-        // The item inserts check each author against users row by row: the
-        // same reason as the ANALYZE of item below.
-        analyze(pool, "users").await;
-
         // Which two users each conversation holds, and when it was last
         // active, in a table of its own so every later statement agrees.
         sqlx::query("DROP TABLE IF EXISTS b298d_seed_plan")
@@ -242,10 +238,11 @@ impl Seed {
         // Statistics that include those rows, before anything reads them
         // row by row. Every membership and grouped message below fires
         // group_relationship_same_site, whose lookup of the item is planned
-        // once for the whole INSERT. Planned on what the last ANALYZE saw,
-        // a handful of items from earlier tests (the transaction above keeps
-        // autovacuum off the table), it read every item of the site through
-        // idx_item_tenant_id for each row, 25 minutes in all (B575af,
+        // once for the whole INSERT. Autovacuum has not analyzed the new rows
+        // yet, so that plan came from the last ANALYZE before the seed, which
+        // saw a handful of items from earlier tests; on it the lookup could
+        // read every item of the site through idx_item_tenant_id for each
+        // row, 25 minutes in all (B575af,
         // docs/design/ci-flakes-2026-12/b575af-cause.md).
         analyze(pool, "item").await;
 

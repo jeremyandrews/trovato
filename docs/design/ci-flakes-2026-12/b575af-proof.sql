@@ -1,9 +1,9 @@
 -- B575af: the plan of group_relationship_same_site's lookup on statistics
 -- taken before a bulk load into item, and after an ANALYZE.
 --
--- Run against a scratch database the test harness has migrated (any
--- trovato_test that has run one integration target), with nothing else
--- writing to it:
+-- Run against a scratch database of your own that the test harness has
+-- migrated (one integration target run against it is enough) and that
+-- nothing else uses: it reindexes item, which locks the table meanwhile.
 --
 --   psql "$DATABASE_URL" -f docs/design/ci-flakes-2026-12/b575af-proof.sql
 --
@@ -12,13 +12,12 @@
 -- wrote 290,000 items in one transaction (which also keeps autovacuum off
 -- the table), then inserted 200,000 memberships. Every membership fires the
 -- trigger, whose lookup is planned once for the whole statement. Everything
--- it writes is removed at the end.
+-- it writes is removed at the end; if it stops on an error after the first
+-- transaction, remove the rows whose ids start with f575af01-, b575afc0- or
+-- b575afd0- and the user b575af_proof by hand.
 
 \set ON_ERROR_STOP on
 \pset pager off
-
-INSERT INTO users (id, name, pass, mail, status, is_admin)
-VALUES ('b575af00-0000-4000-8000-000000000001', 'b575af_proof', 'x', 'b575af_proof@example.invalid', 1, false);
 
 -- item as the earlier targets of the shard leave it in the stalled run: 152
 -- pages, 4 live rows, analyzed then, and index keys above the range the
@@ -29,6 +28,8 @@ VALUES ('b575af00-0000-4000-8000-000000000001', 'b575af_proof', 'x', 'b575af_pro
 -- recorded (docs/design/ci-flakes-2026-12/b575af-cause.md).
 REINDEX TABLE item;
 BEGIN;
+INSERT INTO users (id, name, pass, mail, status, is_admin)
+VALUES ('b575af00-0000-4000-8000-000000000001', 'b575af_proof', 'x', 'b575af_proof@example.invalid', 1, false);
 ALTER TABLE item DISABLE TRIGGER USER;
 INSERT INTO item (id, type, title, author_id, status, created, changed, fields)
 SELECT ('f575af01-0000-4000-8000-' || lpad(to_hex(n), 12, '0'))::uuid, 'page', 'earlier ' || n,
