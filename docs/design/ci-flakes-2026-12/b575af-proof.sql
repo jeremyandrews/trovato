@@ -71,7 +71,8 @@ SELECT 'after the load, not analyzed' AS at, relname, relpages, reltuples, pg_re
 FROM pg_class WHERE relname IN ('item', 'item_pkey', 'idx_item_tenant_id') ORDER BY relname;
 
 -- The trigger's lookup, as PL/pgSQL runs it: a prepared statement whose
--- generic plan serves every row after the first five.
+-- generic plan, when it is not dearer than the first five custom plans,
+-- serves every row after them. Forced here to show it at once.
 SET plan_cache_mode = force_generic_plan;
 PREPARE same_site(uuid, uuid) AS SELECT 1 FROM item g WHERE g.id = $1 AND g.tenant_id = $2;
 

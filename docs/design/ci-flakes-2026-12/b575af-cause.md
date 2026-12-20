@@ -14,11 +14,18 @@ into `group_relationship` from `b298d_seed_plan`). Every row fires the
 `BEFORE INSERT` trigger `group_relationship_same_site`, which runs
 
 ```sql
-SELECT 1 FROM item g WHERE g.id = NEW.group_id AND g.tenant_id = NEW.tenant_id
+IF NOT EXISTS (
+    SELECT 1 FROM item g WHERE g.id = NEW.group_id AND g.tenant_id = NEW.tenant_id
+) THEN
 ```
 
-PL/pgSQL prepares that lookup once per session; after five custom plans it
-keeps the generic one, for every later row of the statement. A running
+PL/pgSQL prepares that lookup once per session. Under the default
+`plan_cache_mode`, after five custom plans PostgreSQL compares their average
+cost with the generic plan's, and keeps the generic one for every later row
+when it is not dearer. On the statistics below it is cheaper: on the proof's
+statistics, a custom plan of the same lookup (`force_custom_plan`) probes `item_pkey` at cost 44.42 against
+the generic plan's 36.22, so after the fifth row the generic plan is kept,
+and the backtrace below shows the stalled backend running its scan. A running
 statement does not pick up a new plan: invalidations are processed when a
 lock is newly taken, and each row's lookup only takes again the locks on
 `item` the statement already holds, so an ANALYZE during it changes nothing
@@ -59,8 +66,8 @@ was last analyzed at 4 to 8 rows in about 150 pages whether it stalled or
 not, and the runs that did not stall took 38 s. That is why it is
 intermittent, why it depends on what
 the earlier targets of the shard did (different predecessors stalled too),
-and why pass 2 never stalls: by then `item` was last analyzed by pass 1's own
-seed and cleanup.
+and why no pass 2 we saw stalled: by then `item` was last analyzed by pass
+1's own seed and cleanup.
 
 ## Evidence
 
@@ -82,7 +89,11 @@ seed and cleanup.
 `b575af-proof.sql` reproduces it deterministically on a scratch database:
 it leaves `item` with 4 live rows in 152 pages and analyzes it, writes the
 seed's 290,000 items in one transaction, and explains the trigger's lookup
-as a generic plan:
+as a generic plan. It forces the generic plan (`plan_cache_mode =
+force_generic_plan`) to show it on the first execution rather than the
+sixth, and explains the subquery of the `EXISTS` on its own, the scan the
+backtrace shows; it stops with an error unless the plan before `ANALYZE`
+scans `idx_item_tenant_id` and the plan after it does not:
 
 ```
  Bitmap Heap Scan on item g  (cost=20.43..36.22 rows=1 width=4) (actual rows=1 loops=1)
