@@ -239,6 +239,24 @@ pub struct Context {
     /// date ([`cache_key`]), so every other key holds across requests.
     #[serde(skip)]
     pub now: i64,
+    /// The `sizes` its images are read with: the enclosing spread's cell
+    /// width at each breakpoint ([`crate::services::image_set::sizes`]),
+    /// `None` outside any spread, which is `100vw`. In a fragment cache key.
+    pub image_sizes: Option<String>,
+    /// Whether the item's first image is the page's first: the first image
+    /// of the first spread, drawn eager and fetched first. In a fragment
+    /// cache key.
+    pub eager_first_image: bool,
+}
+
+impl Context {
+    /// The `sizes` its images are read with.
+    pub fn image_sizes(&self) -> String {
+        self.image_sizes
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "100vw".to_string())
+    }
 }
 
 /// Everything [`plan_display`] reads.
@@ -265,7 +283,10 @@ pub struct DisplayInput<'a> {
 /// regions. A field the viewer may not see is not in the tree; a field with
 /// no value, or a value its look cannot draw, is in it with nothing to draw.
 pub fn plan_display(input: &DisplayInput<'_>) -> DisplayTree {
-    let lens = plan_lens(input);
+    let mut lens = plan_lens(input);
+    if input.context.eager_first_image {
+        mark_first_image_eager(&mut lens);
+    }
     let mut tags = BTreeSet::new();
     collect_tags(&lens, &mut tags);
     let mut behaviours = std::collections::BTreeSet::new();
@@ -275,6 +296,28 @@ pub fn plan_display(input: &DisplayInput<'_>) -> DisplayTree {
         cache_tags: tags.into_iter().collect(),
         behaviours,
         page_heading: input.support.page_heading,
+    }
+}
+
+/// The looks whose values are images the plan may mark eager.
+const IMAGE_LOOKS: &[&str] = &["image", "image_background"];
+
+/// Mark the first image `node` draws, in drawing order, as the page's first
+/// (`docs/design/display.md`, section 5): eager, fetched first. Only that
+/// one; a carousel or gallery keeps its images lazy.
+fn mark_first_image_eager(node: &mut LensNode) {
+    for field in node.fields_mut() {
+        if !IMAGE_LOOKS.contains(&field.look.as_str()) {
+            continue;
+        }
+        if let Prepared::Values { values } = &mut field.values
+            && let Some(first) = values.first_mut()
+            && let Some(image) = first.as_object_mut()
+        {
+            image.insert("eager".to_string(), Value::Bool(true));
+            image.insert("high_priority".to_string(), Value::Bool(true));
+            return;
+        }
     }
 }
 
@@ -1063,5 +1106,11 @@ pub(crate) fn cache_key_material(input: &DisplayInput<'_>) -> Value {
         "link_aliases": sorted(support.link_aliases.iter().map(|(k, v)| (k.clone(), v.clone()))),
         "page_builder": sorted(support.page_builder.iter().map(|(k, v)| (k.clone(), v.clone()))),
         "terms": sorted(support.terms.iter().map(|(k, v)| (*k, v.clone()))),
+        // The image sets its images may draw with, at their versions.
+        "image_sets": support.image_styles.then(|| sorted(
+            crate::services::image_style::image_sets()
+                .into_iter()
+                .map(|s| (s.name.clone(), s.cache_version())),
+        )),
     })
 }

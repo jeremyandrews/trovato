@@ -292,6 +292,9 @@ pub async fn render(
     options.image = Some(shape.image);
     options.categories = Some(&categories);
     options.also_files = also_files;
+    // A post list is its page's main listing: its first image is the page's
+    // first, drawn eager and fetched first.
+    options.eager_first_image = true;
     // The lead stories keep their shape whatever the list's: a summary, with
     // its photo unless list images are off.
     if held > 0 {

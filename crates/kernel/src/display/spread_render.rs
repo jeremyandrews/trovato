@@ -87,6 +87,10 @@ pub struct Page<'a> {
     /// the page (a tile's machine name, a page builder reference); none for
     /// the gather's own page. It makes the rows' element id unique.
     pub instance: Option<String>,
+    /// Whether this is the page's first spread (a gather's own page): its
+    /// first row's first image is drawn eager and fetched first. A tile or a
+    /// page builder reference is not.
+    pub eager_first_image: bool,
 }
 
 /// A spread drawn, with what its page attaches.
@@ -155,6 +159,8 @@ fn context(state: &AppState, page: &Page<'_>, heading_level: u8) -> Context {
         stage: page.stage_ids.first().copied(),
         heading_level,
         now: chrono::Utc::now().timestamp(),
+        image_sizes: None,
+        eager_first_image: false,
     }
 }
 
@@ -174,6 +180,7 @@ async fn lens_rows(
     first: Option<&(u32, String)>,
     theme_shape: bool,
     row_level: u8,
+    image_sizes: &str,
     behaviours: &mut BTreeSet<Behaviour>,
     shape_out: &mut ThemeShape,
 ) -> Option<Vec<PlannedRow>> {
@@ -228,6 +235,9 @@ async fn lens_rows(
         options.heading_level = level;
         options.image = image;
         options.categories = Some(&categories);
+        options.image_sizes = Some(image_sizes);
+        // The page's first image is in the first batch drawn.
+        options.eager_first_image = page.eager_first_image && planned.is_empty();
         let drawn = listing::render(state, page.viewer, rows, options).await;
         behaviours.extend(drawn.behaviours.iter().copied());
         planned.extend(drawn.rows.into_iter().map(|row| PlannedRow {
@@ -517,6 +527,13 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
         row_level = spread_plan::row_title_level(&named.settings, row_level);
     }
     let mut shape: ThemeShape = (None, Vec::new());
+    // The `sizes` every row's images are read with, from the cell width.
+    let image_sizes = spread_plan::image_sizes(
+        effective.spread,
+        &effective.settings,
+        &tokens_theme,
+        &page.query.query_id,
+    );
 
     let (mut rows, fields_used) = match &effective.row {
         RowPlan::Lens {
@@ -530,6 +547,7 @@ pub async fn render(state: &AppState, page: Page<'_>, effective: &Effective) -> 
             first.as_ref(),
             *theme_shape,
             row_level,
+            &image_sizes,
             &mut behaviours,
             &mut shape,
         )

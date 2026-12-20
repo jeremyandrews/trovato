@@ -2240,6 +2240,7 @@ pub async fn resolve_gather_reference(
             exposed_form: String::new(),
             default_title: false,
             instance: Some(format!("ref-{limit}")),
+            eager_first_image: false,
         },
         &effective,
     )

@@ -157,6 +157,12 @@ pub struct Options<'a> {
     /// front page's lead stories), planned in the same batch as the rest.
     /// `None` draws every row through `lens`.
     pub lead: Option<Lead<'a>>,
+    /// The `sizes` the rows' images are read with: the enclosing spread's
+    /// cell width per breakpoint. `None` (`100vw`) outside a spread.
+    pub image_sizes: Option<&'a str>,
+    /// Whether the first row's first image is the page's first, drawn
+    /// eager and fetched first (the first spread of a page).
+    pub eager_first_image: bool,
 }
 
 /// The first rows of a listing drawn their own way ([`Options::lead`]).
@@ -185,6 +191,8 @@ impl<'a> Options<'a> {
             categories: None,
             also_files: &[],
             lead: None,
+            image_sizes: None,
+            eager_first_image: false,
         }
     }
 }
@@ -502,6 +510,8 @@ pub async fn render(
         stage: options.stage_ids.first().copied(),
         heading_level: options.heading_level,
         now: chrono::Utc::now().timestamp(),
+        image_sizes: options.image_sizes.map(str::to_string),
+        eager_first_image: false,
     };
     let theme = state.theme();
     let tera = theme.tera();
@@ -533,6 +543,17 @@ pub async fn render(
             definitions: definitions.clone(),
             meta,
         };
+        // The page's first image is the first row's.
+        let first_context;
+        let row_context = if index == 0 && options.eager_first_image {
+            first_context = Context {
+                eager_first_image: true,
+                ..context.clone()
+            };
+            &first_context
+        } else {
+            &context
+        };
         let visibility = FieldVisibility::of_filtered(&item.fields);
         let input = DisplayInput {
             item: &item,
@@ -540,7 +561,7 @@ pub async fn render(
             visibility: &visibility,
             locale: options.language,
             support: &support,
-            context: &context,
+            context: row_context,
             path: TraversalPath::starting_at(item.id),
         };
         let mut tree = plan::plan_display(&input);
