@@ -133,45 +133,17 @@
 
 /* ─── Design tokens ─────────────────────────────────────────── */
 :root {
-    /* Primary — deep indigo → violet */
-    --primary: #6366f1;
-    --primary-dark: #4f46e5;
-    --primary-darker: #4338ca;
-    --primary-light: #e0e7ff;
-    --primary-50: #eef2ff;
-
-    /* Accent — vibrant amber/orange */
-    --accent: #f59e0b;
-    --accent-dark: #d97706;
-    --accent-light: #fef3c7;
-
-    /* Teal */
-    --teal: #14b8a6;
-    --teal-dark: #0d9488;
-    --teal-light: #ccfbf1;
-
-    /* Rose */
-    --rose: #f43f5e;
-    --rose-light: #ffe4e6;
-
-    /* Neutrals — slate scale */
-    --gray-50: #f8fafc;
-    --gray-100: #f1f5f9;
-    --gray-200: #e2e8f0;
-    --gray-300: #cbd5e1;
-    --gray-400: #94a3b8;
-    --gray-500: #64748b;
-    --gray-600: #475569;
-    --gray-700: #334155;
-    --gray-800: #1e293b;
-    --gray-900: #0f172a;
-    --gray-950: #020617;
-
-    /* Semantic */
-    --success: #10b981;
-    --warning: #f59e0b;
-    --danger: #ef4444;
-
+    /* Admin pages use the component sheet without a site palette. */
+    --page: var(--gray-50);
+    --text: var(--gray-900);
+    --surface-header: var(--surface);
+    --accent: var(--primary);
+    --accent-dark: var(--warning);
+    --accent-light: var(--notice-warn-bg);
+    --teal-dark: var(--success);
+    --teal-light: var(--notice-ok-bg);
+    --rose: var(--danger);
+    --rose-light: var(--notice-error-bg);
     /* Radii */
     --radius-sm: 0.375rem;
     --radius: 0.5rem;
@@ -181,15 +153,15 @@
     --radius-full: 9999px;
 
     /* Shadows — rich layered depth */
-    --shadow-xs: 0 1px 2px rgba(0,0,0,0.04);
-    --shadow-sm: 0 1px 3px rgba(0,0,0,0.06), 0 1px 2px rgba(0,0,0,0.03);
-    --shadow: 0 4px 6px -1px rgba(0,0,0,0.06), 0 2px 4px -2px rgba(0,0,0,0.04);
-    --shadow-md: 0 12px 20px -4px rgba(0,0,0,0.08), 0 4px 8px -4px rgba(0,0,0,0.03);
-    --shadow-lg: 0 20px 30px -8px rgba(0,0,0,0.1), 0 8px 12px -6px rgba(0,0,0,0.04);
-    --shadow-xl: 0 25px 50px -12px rgba(0,0,0,0.18);
-    --shadow-glow: 0 0 24px rgba(99,102,241,0.2);
-    --shadow-glow-accent: 0 0 24px rgba(245,158,11,0.2);
-    --shadow-card-hover: 0 24px 48px -12px rgba(99,102,241,0.12), 0 8px 16px -8px rgba(0,0,0,0.06);
+    --shadow-xs: 0 1px 2px color-mix(in srgb, var(--text) 4%, transparent);
+    --shadow-sm: 0 1px 3px color-mix(in srgb, var(--text) 6%, transparent), 0 1px 2px color-mix(in srgb, var(--text) 3%, transparent);
+    --shadow: 0 4px 6px -1px color-mix(in srgb, var(--text) 6%, transparent), 0 2px 4px -2px color-mix(in srgb, var(--text) 4%, transparent);
+    --shadow-md: 0 12px 20px -4px color-mix(in srgb, var(--text) 8%, transparent), 0 4px 8px -4px color-mix(in srgb, var(--text) 3%, transparent);
+    --shadow-lg: 0 20px 30px -8px color-mix(in srgb, var(--text) 10%, transparent), 0 8px 12px -6px color-mix(in srgb, var(--text) 4%, transparent);
+    --shadow-xl: 0 25px 50px -12px color-mix(in srgb, var(--text) 18%, transparent);
+    --shadow-glow: 0 0 24px color-mix(in srgb, var(--primary) 20%, transparent);
+    --shadow-glow-accent: 0 0 24px color-mix(in srgb, var(--warning) 20%, transparent);
+    --shadow-card-hover: 0 24px 48px -12px color-mix(in srgb, var(--primary) 12%, transparent), 0 8px 16px -8px color-mix(in srgb, var(--text) 6%, transparent);
 
     /* Transitions */
     --ease: cubic-bezier(0.4,0,0.2,1);
@@ -198,19 +170,6 @@
     --transition: 200ms var(--ease);
     --transition-slow: 350ms var(--ease);
     --transition-bounce: 500ms var(--ease-bounce);
-
-    /* Gradients */
-    --gradient-primary: linear-gradient(135deg, #6366f1 0%, #8b5cf6 50%, #a78bfa 100%);
-    --gradient-hero: linear-gradient(135deg, #0f172a 0%, #1e1b4b 35%, #312e81 60%, #1e1b4b 100%);
-    --gradient-accent: linear-gradient(135deg, #f59e0b 0%, #f97316 100%);
-    --gradient-teal: linear-gradient(135deg, #14b8a6 0%, #06b6d4 100%);
-    --gradient-rose: linear-gradient(135deg, #f43f5e 0%, #ec4899 100%);
-    --gradient-card: linear-gradient(180deg, rgba(255,255,255,0) 0%, rgba(99,102,241,0.015) 100%);
-    --gradient-footer: linear-gradient(180deg, #0f172a 0%, #020617 100%);
-    --gradient-subtle: linear-gradient(180deg, var(--gray-50) 0%, white 100%);
-    --gradient-mesh: radial-gradient(at 20% 80%, rgba(99,102,241,0.08) 0%, transparent 50%),
-                     radial-gradient(at 80% 20%, rgba(139,92,246,0.06) 0%, transparent 50%),
-                     radial-gradient(at 50% 50%, rgba(244,63,94,0.03) 0%, transparent 70%);
 }
 
 /* ─── Base typography ───────────────────────────────────────── */
@@ -221,7 +180,6 @@ body {
     letter-spacing: -0.011em;
     color: var(--gray-800);
     background: var(--gray-50);
-    background-image: var(--gradient-mesh);
     background-attachment: fixed;
     line-height: 1.6;
 }
@@ -235,12 +193,19 @@ h1, h2, h3, h4, h5, h6 {
 
 a {
     color: var(--primary);
-    text-decoration: none;
+    text-decoration-line: underline;
+    text-decoration-thickness: from-font;
     transition: color var(--transition-fast);
 }
 
 a:hover {
     color: var(--primary-dark);
+    text-decoration: none;
+}
+
+/* Underlined in running text so colour is not the only signal (WCAG 1.4.1);
+   a heading is told apart by where it sits. */
+:is(h1, h2, h3, h4, h5, h6) a {
     text-decoration: none;
 }
 
@@ -269,15 +234,15 @@ html {
    SITE HEADER — Frosted glass with gradient accent line
    ═══════════════════════════════════════════════════════════════ */
 .site-header {
-    background: rgba(255,255,255,0.8);
+    background: color-mix(in srgb, var(--surface-header) 90%, transparent);
     backdrop-filter: blur(16px) saturate(1.8);
     -webkit-backdrop-filter: blur(16px) saturate(1.8);
-    border-bottom: 1px solid rgba(99,102,241,0.06);
+    border-bottom: 1px solid color-mix(in srgb, var(--primary) 6%, transparent);
     padding: 0;
     position: sticky;
     top: 0;
     z-index: 100;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.03), 0 1px 0 rgba(99,102,241,0.04);
+    box-shadow: 0 1px 3px color-mix(in srgb, var(--text) 3%, transparent), 0 1px 0 color-mix(in srgb, var(--primary) 4%, transparent);
 }
 
 .site-header::after {
@@ -311,16 +276,11 @@ html {
     font-size: 1.375rem;
     letter-spacing: -0.04em;
     text-decoration: none;
-    background: var(--gradient-primary);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    background-clip: text;
-    transition: opacity var(--transition-fast);
+    color: var(--primary);
 }
 
 .site-branding__name:hover {
     text-decoration: none;
-    opacity: 0.8;
 }
 
 .site-branding__slogan {
@@ -358,14 +318,16 @@ html {
 
 .site-nav__link--active {
     background: var(--gradient-primary);
-    color: white;
+    color: var(--on-primary);
     font-weight: 600;
-    box-shadow: 0 2px 8px rgba(99,102,241,0.3);
+    box-shadow: 0 2px 8px color-mix(in srgb, var(--primary) 30%, transparent);
 }
 
+/* `.site-nav__link:hover` would fill it with the page colour, the label's own
+   colour when the accent takes page coloured text. */
 .site-nav__link--active:hover {
-    color: white;
-    opacity: 0.9;
+    background: var(--gradient-primary);
+    color: var(--on-primary);
 }
 
 /* The main menu and the account menu are lists; the account menu sits after
@@ -417,7 +379,7 @@ html {
         min-width: 12rem;
         flex-direction: column;
         gap: 0.125rem;
-        background: white;
+        background: var(--surface);
         border: 1px solid var(--gray-200);
         border-radius: var(--radius-lg);
         box-shadow: var(--shadow-md);
@@ -503,7 +465,7 @@ html {
    ═══════════════════════════════════════════════════════════════ */
 .hero {
     position: relative;
-    background: var(--gradient-hero);
+    background: var(--text);
     overflow: hidden;
     padding: 5rem 0 4rem;
 }
@@ -518,11 +480,11 @@ html {
     position: absolute;
     inset: 0;
     background-image:
-        linear-gradient(rgba(99,102,241,0.07) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(99,102,241,0.07) 1px, transparent 1px);
+        linear-gradient(color-mix(in srgb, var(--primary) 7%, transparent) 1px, transparent 1px),
+        linear-gradient(90deg, color-mix(in srgb, var(--primary) 7%, transparent) 1px, transparent 1px);
     background-size: 60px 60px;
-    mask-image: radial-gradient(ellipse at center, black 30%, transparent 70%);
-    -webkit-mask-image: radial-gradient(ellipse at center, black 30%, transparent 70%);
+    mask-image: radial-gradient(ellipse at center, var(--text) 30%, transparent 70%);
+    -webkit-mask-image: radial-gradient(ellipse at center, var(--text) 30%, transparent 70%);
 }
 
 .hero__orb {
@@ -536,7 +498,7 @@ html {
 .hero__orb--1 {
     width: 500px;
     height: 500px;
-    background: rgba(99,102,241,0.3);
+    background: color-mix(in srgb, var(--primary) 30%, transparent);
     top: -10%;
     left: -5%;
     animation-delay: 0s;
@@ -545,7 +507,7 @@ html {
 .hero__orb--2 {
     width: 400px;
     height: 400px;
-    background: rgba(139,92,246,0.25);
+    background: color-mix(in srgb, var(--primary) 25%, transparent);
     bottom: -15%;
     right: -5%;
     animation-delay: -7s;
@@ -555,7 +517,7 @@ html {
 .hero__orb--3 {
     width: 300px;
     height: 300px;
-    background: rgba(244,63,94,0.15);
+    background: color-mix(in srgb, var(--danger) 15%, transparent);
     top: 30%;
     left: 50%;
     animation-delay: -14s;
@@ -578,10 +540,10 @@ html {
 .hero__badge {
     display: inline-block;
     padding: 0.375rem 1rem;
-    background: rgba(255,255,255,0.1);
-    border: 1px solid rgba(255,255,255,0.15);
+    background: color-mix(in srgb, var(--page) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--page) 15%, transparent);
     border-radius: var(--radius-full);
-    color: rgba(255,255,255,0.8);
+    color: var(--page);
     font-size: 0.75rem;
     font-weight: 600;
     text-transform: uppercase;
@@ -595,14 +557,14 @@ html {
     font-weight: 900;
     letter-spacing: -0.04em;
     line-height: 1.05;
-    color: white;
+    color: var(--page);
     margin: 0 0 1.25rem;
-    text-shadow: 0 2px 20px rgba(0,0,0,0.3);
+    text-shadow: 0 2px 20px color-mix(in srgb, var(--text) 30%, transparent);
 }
 
 .hero__subtitle {
     font-size: 1.125rem;
-    color: rgba(255,255,255,0.65);
+    color: var(--page);
     max-width: 560px;
     margin: 0 auto 2.5rem;
     line-height: 1.7;
@@ -627,29 +589,29 @@ html {
 }
 
 .hero__cta--primary {
-    background: white;
+    background: var(--surface);
     color: var(--primary-dark);
-    box-shadow: 0 4px 15px rgba(255,255,255,0.2);
+    box-shadow: 0 4px 15px color-mix(in srgb, var(--page) 20%, transparent);
 }
 
 .hero__cta--primary:hover {
     transform: translateY(-2px);
-    box-shadow: 0 8px 25px rgba(255,255,255,0.3);
+    box-shadow: 0 8px 25px color-mix(in srgb, var(--page) 30%, transparent);
     color: var(--primary-darker);
     text-decoration: none;
 }
 
 .hero__cta--secondary {
-    background: rgba(255,255,255,0.1);
-    color: white;
-    border: 1px solid rgba(255,255,255,0.2);
+    background: color-mix(in srgb, var(--page) 10%, transparent);
+    color: var(--page);
+    border: 1px solid color-mix(in srgb, var(--page) 20%, transparent);
     backdrop-filter: blur(8px);
 }
 
 .hero__cta--secondary:hover {
-    background: rgba(255,255,255,0.18);
+    background: color-mix(in srgb, var(--page) 18%, transparent);
     transform: translateY(-2px);
-    color: white;
+    color: var(--page);
     text-decoration: none;
 }
 
@@ -667,14 +629,14 @@ html {
     display: block;
     font-size: 2rem;
     font-weight: 900;
-    color: white;
+    color: var(--page);
     letter-spacing: -0.03em;
     line-height: 1.1;
 }
 
 .hero__stat-label {
     font-size: 0.75rem;
-    color: rgba(255,255,255,0.5);
+    color: var(--page);
     text-transform: uppercase;
     letter-spacing: 0.08em;
     font-weight: 600;
@@ -696,7 +658,7 @@ html {
     padding: 1.75rem;
     border-radius: var(--radius-2xl);
     text-decoration: none;
-    color: white;
+    color: var(--page);
     position: relative;
     overflow: hidden;
     transition: all var(--transition-slow);
@@ -708,8 +670,8 @@ html {
     position: absolute;
     inset: 0;
     background-image:
-        linear-gradient(rgba(255,255,255,0.06) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(255,255,255,0.06) 1px, transparent 1px);
+        linear-gradient(color-mix(in srgb, var(--page) 6%, transparent) 1px, transparent 1px),
+        linear-gradient(90deg, color-mix(in srgb, var(--page) 6%, transparent) 1px, transparent 1px);
     background-size: 24px 24px;
     opacity: 0;
     transition: opacity var(--transition-slow);
@@ -718,7 +680,7 @@ html {
 .home-card:hover {
     transform: translateY(-4px);
     text-decoration: none;
-    color: white;
+    color: var(--page);
 }
 
 .home-card:hover::before {
@@ -726,46 +688,46 @@ html {
 }
 
 .home-card--indigo {
-    background: linear-gradient(135deg, #6366f1 0%, #818cf8 100%);
-    box-shadow: var(--shadow-sm), 0 8px 20px -4px rgba(99,102,241,0.3);
+    background: var(--primary);
+    box-shadow: var(--shadow-sm), 0 8px 20px -4px color-mix(in srgb, var(--primary) 30%, transparent);
 }
 
 .home-card--indigo:hover {
-    box-shadow: var(--shadow), 0 16px 32px -4px rgba(99,102,241,0.4);
+    box-shadow: var(--shadow), 0 16px 32px -4px color-mix(in srgb, var(--primary) 40%, transparent);
 }
 
 .home-card--amber {
-    background: linear-gradient(135deg, #f59e0b 0%, #fbbf24 100%);
-    box-shadow: var(--shadow-sm), 0 8px 20px -4px rgba(245,158,11,0.3);
+    background: var(--warning);
+    box-shadow: var(--shadow-sm), 0 8px 20px -4px color-mix(in srgb, var(--warning) 30%, transparent);
 }
 
 .home-card--amber:hover {
-    box-shadow: var(--shadow), 0 16px 32px -4px rgba(245,158,11,0.4);
+    box-shadow: var(--shadow), 0 16px 32px -4px color-mix(in srgb, var(--warning) 40%, transparent);
 }
 
 .home-card--teal {
-    background: linear-gradient(135deg, #14b8a6 0%, #2dd4bf 100%);
-    box-shadow: var(--shadow-sm), 0 8px 20px -4px rgba(20,184,166,0.3);
+    background: var(--success);
+    box-shadow: var(--shadow-sm), 0 8px 20px -4px color-mix(in srgb, var(--success) 30%, transparent);
 }
 
 .home-card--teal:hover {
-    box-shadow: var(--shadow), 0 16px 32px -4px rgba(20,184,166,0.4);
+    box-shadow: var(--shadow), 0 16px 32px -4px color-mix(in srgb, var(--success) 40%, transparent);
 }
 
 .home-card--rose {
-    background: linear-gradient(135deg, #f43f5e 0%, #fb7185 100%);
-    box-shadow: var(--shadow-sm), 0 8px 20px -4px rgba(244,63,94,0.3);
+    background: var(--danger);
+    box-shadow: var(--shadow-sm), 0 8px 20px -4px color-mix(in srgb, var(--danger) 30%, transparent);
 }
 
 .home-card--rose:hover {
-    box-shadow: var(--shadow), 0 16px 32px -4px rgba(244,63,94,0.4);
+    box-shadow: var(--shadow), 0 16px 32px -4px color-mix(in srgb, var(--danger) 40%, transparent);
 }
 
 .home-card__icon {
     width: 48px;
     height: 48px;
     border-radius: var(--radius-lg);
-    background: rgba(255,255,255,0.2);
+    background: color-mix(in srgb, var(--page) 20%, transparent);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -777,7 +739,7 @@ html {
     font-size: 0.9375rem;
     font-weight: 700;
     margin: 0 0 0.25rem;
-    color: white;
+    color: var(--page);
     position: relative;
 }
 
@@ -786,7 +748,7 @@ html {
     font-weight: 900;
     margin: 0 0 auto;
     letter-spacing: -0.03em;
-    color: white;
+    color: var(--page);
     position: relative;
     padding-bottom: 0.75rem;
 }
@@ -794,15 +756,9 @@ html {
 .home-card__action {
     font-size: 0.8125rem;
     font-weight: 600;
-    opacity: 0.8;
     padding-top: 0.75rem;
-    border-top: 1px solid rgba(255,255,255,0.2);
+    border-top: 1px solid color-mix(in srgb, var(--page) 20%, transparent);
     position: relative;
-    transition: opacity var(--transition-fast);
-}
-
-.home-card:hover .home-card__action {
-    opacity: 1;
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -823,7 +779,7 @@ html {
 }
 
 .home-split__panel--dark {
-    background: var(--gradient-hero);
+    background: var(--text);
 }
 
 .home-split__panel--dark::before {
@@ -831,15 +787,15 @@ html {
     position: absolute;
     inset: 0;
     background-image:
-        linear-gradient(rgba(99,102,241,0.08) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(99,102,241,0.08) 1px, transparent 1px);
+        linear-gradient(color-mix(in srgb, var(--primary) 8%, transparent) 1px, transparent 1px),
+        linear-gradient(90deg, color-mix(in srgb, var(--primary) 8%, transparent) 1px, transparent 1px);
     background-size: 30px 30px;
-    mask-image: radial-gradient(ellipse at 80% 30%, black 20%, transparent 60%);
-    -webkit-mask-image: radial-gradient(ellipse at 80% 30%, black 20%, transparent 60%);
+    mask-image: radial-gradient(ellipse at 80% 30%, var(--text) 20%, transparent 60%);
+    -webkit-mask-image: radial-gradient(ellipse at 80% 30%, var(--text) 20%, transparent 60%);
 }
 
 .home-split__panel--light {
-    background: white;
+    background: var(--surface);
     border: 1px solid var(--gray-200);
     box-shadow: var(--shadow-xs);
 }
@@ -847,10 +803,10 @@ html {
 .home-split__badge {
     display: inline-block;
     padding: 0.25rem 0.75rem;
-    background: rgba(255,255,255,0.1);
-    border: 1px solid rgba(255,255,255,0.15);
+    background: color-mix(in srgb, var(--page) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--page) 15%, transparent);
     border-radius: var(--radius-full);
-    color: var(--accent);
+    color: var(--page);
     font-size: 0.6875rem;
     font-weight: 700;
     text-transform: uppercase;
@@ -860,7 +816,7 @@ html {
 }
 
 .home-split__title {
-    color: white;
+    color: var(--page);
     font-size: 1.75rem;
     font-weight: 800;
     letter-spacing: -0.03em;
@@ -898,10 +854,10 @@ html {
 .tech-chip {
     display: inline-block;
     padding: 0.375rem 0.875rem;
-    background: rgba(255,255,255,0.08);
-    border: 1px solid rgba(255,255,255,0.12);
+    background: color-mix(in srgb, var(--page) 8%, transparent);
+    border: 1px solid color-mix(in srgb, var(--page) 12%, transparent);
     border-radius: var(--radius-full);
-    color: rgba(255,255,255,0.75);
+    color: var(--page);
     font-size: 0.75rem;
     font-weight: 600;
     letter-spacing: 0.02em;
@@ -978,7 +934,7 @@ html {
 
 .breadcrumb__separator {
     margin: 0 0.5rem;
-    color: var(--gray-300);
+    color: var(--text-muted);
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -991,7 +947,7 @@ html {
 }
 
 .card {
-    background: white;
+    background: var(--surface);
     border: 1px solid var(--gray-200);
     border-radius: var(--radius-2xl);
     padding: 1.5rem 1.75rem;
@@ -1000,7 +956,7 @@ html {
 }
 
 .card:hover {
-    border-color: rgba(99,102,241,0.15);
+    border-color: color-mix(in srgb, var(--primary) 15%, transparent);
     box-shadow: var(--shadow-card-hover);
     transform: translateY(-3px);
 }
@@ -1134,13 +1090,23 @@ html {
 }
 
 /* ─── Login card decoration (the card itself is in base.css) ─── */
+/* Stock's dark bands reverse the body pair, as the hero and footer do. */
+.login-card__header {
+    background: var(--text);
+}
+
+.login-card__title,
+.login-card__subtitle {
+    color: var(--page);
+}
+
 .login-card__header::before {
     content: '';
     position: absolute;
     inset: 0;
     background-image:
-        linear-gradient(rgba(99,102,241,0.1) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(99,102,241,0.1) 1px, transparent 1px);
+        linear-gradient(color-mix(in srgb, var(--primary) 10%, transparent) 1px, transparent 1px),
+        linear-gradient(90deg, color-mix(in srgb, var(--primary) 10%, transparent) 1px, transparent 1px);
     background-size: 30px 30px;
     opacity: 0.5;
 }
@@ -1164,18 +1130,18 @@ html {
 }
 
 .message--error {
-    background: linear-gradient(135deg, #fef2f2, #fee2e2);
-    color: #991b1b;
+    background: var(--message-error-bg);
+    color: var(--ink-error);
 }
 
 .message--success {
-    background: linear-gradient(135deg, #f0fdf4, #dcfce7);
-    color: #166534;
+    background: var(--message-ok-bg);
+    color: var(--ink-ok);
 }
 
 .message--warning {
-    background: linear-gradient(135deg, #fffbeb, #fef3c7);
-    color: #92400e;
+    background: var(--message-warn-bg);
+    color: var(--ink-warn);
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -1191,18 +1157,23 @@ html {
 
 .button--primary {
     background: var(--gradient-primary);
-    color: white;
+    color: var(--on-primary);
+}
+
+/* forms.css, linked after this sheet, draws a submit label white, which a
+   dark mode light accent cannot carry. */
+button.form-submit {
+    color: var(--on-primary);
 }
 
 .button--primary:hover {
-    opacity: 0.9;
     box-shadow: var(--shadow-sm), var(--shadow-glow);
     transform: translateY(-1px);
     text-decoration: none;
 }
 
 .button--secondary {
-    background: white;
+    background: var(--surface);
     border: 1.5px solid var(--gray-200);
     color: var(--gray-700);
 }
@@ -1215,11 +1186,10 @@ html {
 
 .button--danger {
     background: var(--danger);
-    color: white;
+    color: var(--on-danger);
 }
 
 .button--danger:hover {
-    background: #dc2626;
     box-shadow: var(--shadow-sm);
 }
 
@@ -1242,7 +1212,7 @@ html {
    TILES
    ═══════════════════════════════════════════════════════════════ */
 .tile {
-    background: white;
+    background: var(--surface);
     border: 1px solid var(--gray-200);
     border-radius: var(--radius-2xl);
     padding: 1.5rem;
@@ -1267,7 +1237,7 @@ html {
    ═══════════════════════════════════════════════════════════════ */
 .search-result {
     padding: 1.5rem;
-    background: white;
+    background: var(--surface);
     border: 1px solid var(--gray-200);
     border-radius: var(--radius-2xl);
     margin-bottom: 0.75rem;
@@ -1369,7 +1339,7 @@ html {
 }
 
 .page-grid__item {
-    background: white;
+    background: var(--surface);
     border: 1px solid var(--gray-200);
     border-radius: var(--radius-2xl);
     padding: 2rem;
@@ -1434,7 +1404,7 @@ html {
 }
 
 .contact-card {
-    background: white;
+    background: var(--surface);
     border: 1px solid var(--gray-200);
     border-radius: var(--radius-2xl);
     padding: 2rem;
@@ -1505,11 +1475,11 @@ html {
 }
 
 /* ═══════════════════════════════════════════════════════════════
-   FOOTER — Dark gradient with accent line
+   FOOTER: the body pair reversed, under an accent line
    ═══════════════════════════════════════════════════════════════ */
 .site-footer {
-    background: var(--gradient-footer);
-    color: var(--gray-400);
+    background: var(--text);
+    color: var(--page);
     border-top: none;
     padding: 3rem 1rem 2.5rem;
     text-align: center;
@@ -1530,14 +1500,15 @@ html {
 }
 
 .site-footer a {
-    color: var(--gray-300);
-    text-decoration: none;
+    color: var(--page);
+    text-decoration: underline;
     font-weight: 500;
     transition: color var(--transition-fast);
 }
 
-.site-footer a:hover {
-    color: white;
+/* A tile in the footer is a card that keeps its own colours (base.css). */
+.site-footer :is(h1, h2, h3, h4, h5, h6):not(.tile *) {
+    color: var(--page);
 }
 
 .footer-nav {
@@ -1589,7 +1560,7 @@ html {
         padding: 0.5rem 0.875rem;
         border: 1px solid var(--gray-200);
         border-radius: var(--radius-full);
-        background: white;
+        background: var(--surface);
         color: var(--gray-600);
         font: inherit;
         font-size: 0.875rem;
@@ -1696,7 +1667,7 @@ html {
     .card,
     .tile {
         box-shadow: none;
-        border: 1px solid #ddd;
+        border: 1px solid var(--rule-strong);
         break-inside: avoid;
     }
 }
