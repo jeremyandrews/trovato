@@ -211,12 +211,12 @@ async fn live_looks(pool: &sqlx::PgPool) -> anyhow::Result<HashMap<Uuid, Option<
 /// view, so a save's own uncommitted rows count) as a new live revision.
 /// `note` is a save's; `None` imports rows written without a revision, and
 /// records nothing when the live revision already holds them or the site has
-/// neither a revision nor a look. Returns whether it recorded one.
+/// neither a revision nor a look.
 pub(crate) async fn record(
     conn: &mut sqlx::PgConnection,
     tenant: Uuid,
     note: Option<&str>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<()> {
     // One writer per site at a time, so revision numbers never collide.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('site_theme:' || $1::text, 0))")
         .bind(tenant)
@@ -246,9 +246,9 @@ pub(crate) async fn record(
     let note = match (note, &live) {
         (Some(note), _) => note,
         (None, Some(files)) if Look::of_files(files).as_ref() == Some(&look) => {
-            return Ok(false);
+            return Ok(());
         }
-        (None, None) if look == Look::default() => return Ok(false),
+        (None, None) if look == Look::default() => return Ok(()),
         (None, Some(_)) => IMPORTED,
         (None, None) => CREATED_FROM_EXISTING,
     };
@@ -277,7 +277,7 @@ pub(crate) async fn record(
     .bind(next)
     .execute(&mut *conn)
     .await?;
-    Ok(true)
+    Ok(())
 }
 
 async fn import(pool: &sqlx::PgPool, tenant: Uuid) -> anyhow::Result<()> {

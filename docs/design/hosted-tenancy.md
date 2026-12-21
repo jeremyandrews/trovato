@@ -161,8 +161,8 @@ so 29 are open.
 | `background_turn` | operator | none | - | - | which site the last background claim served, per resource (BG66b) |
 | `site_item_type` | site | `tenant_id` | `tenant_id` | V7 | no-shadow trigger |
 | `site_text_format` | site | `tenant_id` | `tenant_id` | V8 | no-shadow trigger |
-| `site_theme_live` | site | `tenant_id` | `tenant_id` | - | themes part (o1): the live revision of a site's theme |
-| `site_theme_revision` | site | `tenant_id` | `tenant_id` | - | themes part (o1): a site theme's immutable revisions |
+| `site_theme_live` | site | `tenant_id` | `tenant_id` | - | themes part (o1): the live revision of a site's theme; only the kernel writes it |
+| `site_theme_revision` | site | `tenant_id` | `tenant_id` | - | themes part (o1): a site theme's immutable revisions; only the kernel writes it |
 | `book_page` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_book`; raw SQL open |
 | `category` | both | `tenant_id`; network rows shared | `tenant_id` | V11 | `id` is the install wide primary key |
 | `category_tag` | both | `tenant_id`; stages shared | `tenant_id` | V12 | stage tags read by every site |

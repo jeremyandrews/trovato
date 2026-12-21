@@ -205,8 +205,8 @@ pub const PER_SITE_TABLES: &[&str] = &[
 /// kernel's item writes, as are the tag index (`item_tag_index`) and the
 /// counts (`item_aggregate`, whose keys name their site's subjects and which
 /// has no `tenant_id`, so a plugin's SQL over it is refused on a site host).
-/// So do the site theme tables (`site_theme_revision`, `site_theme_live`,
-/// themes part (o1)).
+/// The site theme tables (`site_theme_revision`, `site_theme_live`, themes
+/// part (o1)) name their site too.
 pub const SITE_TAGGED_TABLES: &[&str] = &[
     "plugin_queue",
     "config_revision",
@@ -275,9 +275,11 @@ pub fn is_refused_on_site_host(table: &str) -> bool {
     is_per_site_table(table) || SITE_TAGGED_TABLES.contains(&table)
 }
 
-/// Kernel tables keyed by site that only the kernel's item writes change:
+/// Kernel tables keyed by site that only the kernel changes:
 /// the unique field claims (`item_unique`, BG11p4) and the item reference
-/// index (`item_reference`, BG15b), the tag index and the counts (BG11p7).
+/// index (`item_reference`, BG15b), the tag index and the counts (BG11p7),
+/// and the site theme (`site_theme_revision`, `site_theme_live`, themes
+/// part (o1)), which only its store writes.
 /// A plugin's structured call over them
 /// stays refused on a site host (BG54a scopes the others instead).
 pub const KERNEL_WRITTEN_TABLES: &[&str] = &[
@@ -285,6 +287,8 @@ pub const KERNEL_WRITTEN_TABLES: &[&str] = &[
     "item_reference",
     "item_tag_index",
     "item_aggregate",
+    "site_theme_revision",
+    "site_theme_live",
 ];
 
 /// The tables loaded plugins declare per site (`[capabilities]

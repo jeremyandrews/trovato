@@ -4428,6 +4428,7 @@ exported by `tenant_id`, and deleting a site deletes them.
 Not built yet, and left to the rest of (o1): `author_id` (it needs its entry
 in the account erasure registry, and no save path knows its author yet),
 `base_version` (a theme has no version today), retention, media references,
+the live revision number in the theme map (it carries the look itself),
 the pointer move that swaps one map entry instead of rebuilding the map, and
 its measurement at 10,000 sites. The history screen, restore and the compare
 and swap on the pointer come with (o2).

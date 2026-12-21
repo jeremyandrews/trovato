@@ -921,6 +921,7 @@ pub const TABLES: &[TableEntry] = &[
         violation: None,
         lists: Lists {
             site_tagged: true,
+            kernel_written: true,
             ..Lists::NONE
         },
     },
@@ -931,6 +932,7 @@ pub const TABLES: &[TableEntry] = &[
         violation: None,
         lists: Lists {
             site_tagged: true,
+            kernel_written: true,
             ..Lists::NONE
         },
     },
