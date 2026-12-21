@@ -765,9 +765,19 @@ pub async fn write(
         }
         rebuild_locked(pool, engine).await;
     }
+    // A site using a theme gets the tiles it places out of the box, once. A
+    // failure is reported after the bump and purge, since the theme is
+    // already saved.
+    let placed = match stored.as_str().and_then(|name| loaded(&themes, name)) {
+        Some(theme) if key == DEFAULT_THEME_KEY => {
+            super::default_tiles::place(pool, tenant, &theme.tiles).await
+        }
+        _ => Ok(()),
+    };
     // One whole kind bump: every server rebuilds its map.
     crate::cache::generation::bump(crate::cache::generation::CacheKind::Themes);
     crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+    placed?;
     Ok(stored)
 }
 

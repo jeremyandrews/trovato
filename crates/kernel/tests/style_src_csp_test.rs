@@ -396,8 +396,10 @@ fn a_page_builder_page_using_every_standard_component_carries_no_blocked_style()
         )
         .expect("the snapshot");
         assert_eq!(rendered.html, expected, "the snapshot is the page's render");
+        // With the anchors every item page gives its headings (BG46b).
+        let (anchored, _) = trovato_kernel::content::headings::anchor_headings(&rendered.html);
         assert!(
-            html.contains(&rendered.html),
+            html.contains(&anchored),
             "{path}: the item page omits a component"
         );
     });

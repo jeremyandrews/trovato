@@ -1,4 +1,4 @@
-//! `trovato generate --demo themes`: the five demo sites every theme's
+//! `trovato generate --demo themes`: the seven demo sites every theme's
 //! screenshots and accessibility checks read (`docs/design/themes.md`, "Demo
 //! content (part (f))").
 //!
@@ -32,8 +32,9 @@ use crate::state::AppState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Demo {
-    /// Six sites for the themes: a sailing log, a family journal, kernel
-    /// news, photography, a magazine and a farm stay.
+    /// Seven sites for the themes: a sailing log, a family journal, kernel
+    /// news, photography, a magazine, a farm stay and a project with its
+    /// manual.
     Themes,
 }
 
@@ -84,6 +85,12 @@ struct Site {
     /// The site's `venue` variable (`theme::venue`), as written.
     venue: Option<toml::Value>,
     post: Vec<Post>,
+    /// Config menus, each link's parent named by its path.
+    #[serde(default)]
+    menu: Vec<Menu>,
+    /// Tiles, placed as a theme places its own.
+    #[serde(default)]
+    tile: Vec<crate::theme::default_tiles::DefaultTile>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,8 +117,41 @@ struct Post {
     price: Option<String>,
     /// A path the post is also at, in every language the demo has.
     alias: Option<String>,
+    /// The body's text format.
+    #[serde(default = "filtered_html")]
+    format: String,
+    /// Block editor content, `[{ type, data }]`, drawn after the body.
+    blocks: Option<serde_json::Value>,
+    /// Its Italian translation, written when the site has the translations
+    /// table.
+    it: Option<Translation>,
     #[serde(default)]
     comment: Vec<Comment>,
+}
+
+/// A post's title and body in another language.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Translation {
+    title: String,
+    body: String,
+}
+
+/// A config menu: its links in order, top level first under each parent.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Menu {
+    name: String,
+    link: Vec<MenuLink>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MenuLink {
+    title: String,
+    path: String,
+    /// The path of the link it sits under.
+    parent: Option<String>,
 }
 
 /// A comment, in thread order: a reply follows the comment it answers, one
@@ -132,6 +172,10 @@ fn english() -> String {
 
 fn yes() -> bool {
     true
+}
+
+fn filtered_html() -> String {
+    "filtered_html".to_string()
 }
 
 /// The id of the demo row `key` names.
@@ -173,6 +217,7 @@ pub fn fields() -> Vec<FieldDefinition> {
         FieldDefinition::new("field_body", FieldType::TextLong)
             .required()
             .label("Body"),
+        FieldDefinition::new("field_blocks", FieldType::Blocks).label("Blocks"),
         FieldDefinition::new("field_image", FieldType::File).label("Image"),
         text("field_place", "Place", 120, serde_json::json!({})),
         text("field_conditions", "Conditions", 60, serde_json::json!({})),
@@ -325,6 +370,9 @@ pub async fn seed(
     .await?;
     save_price_lens(pool, &prices).await?;
 
+    // The translation table is its plugin's: a network without it gets the
+    // demo's pages in English only.
+    let translations = has_table(pool, "item_translation").await?;
     let mut posts = 0u64;
     for site in &content.site {
         let owner = site
@@ -458,7 +506,7 @@ pub async fn seed(
         for post in &site.post {
             let key = format!("{}:{}", site.machine_name, post.title);
             let mut fields = serde_json::json!({
-                "field_body": { "value": post.body.trim(), "format": "filtered_html" },
+                "field_body": { "value": post.body.trim(), "format": post.format },
             });
             let (item_type, definitions) = match &post.price {
                 Some(price) => {
@@ -479,6 +527,9 @@ pub async fn seed(
                     }
                 };
                 fields["field_image"] = serde_json::json!(file.to_string());
+            }
+            if let Some(blocks) = &post.blocks {
+                fields["field_blocks"] = blocks.clone();
             }
             for (name, value) in [
                 ("field_place", &post.place),
@@ -603,10 +654,50 @@ pub async fn seed(
                 .with_context(|| format!("writing comment {n} of {key}"))?;
                 parents.push(comment_id);
             }
+            if let Some(it) = &post.it
+                && translations
+            {
+                sqlx::query(
+                    "INSERT INTO item_translation (item_id, language, title, fields, created, \
+                     changed, tenant_id) VALUES ($1, 'it', $2, $3, $4, $4, $5)",
+                )
+                .bind(item)
+                .bind(&it.title)
+                .bind(serde_json::json!({
+                    "field_body": { "value": it.body.trim(), "format": post.format },
+                }))
+                .bind(created)
+                .bind(tenant)
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("the Italian of {key}"))?;
+            }
             tx.commit().await?;
             posts += 1;
         }
+        for menu in &site.menu {
+            let link_id =
+                |path: &str| id(&format!("menu:{}:{}:{path}", site.machine_name, menu.name));
+            for (weight, link) in menu.link.iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO menu_link (id, menu_name, path, title, parent_id, weight, \
+                     created, changed, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, 0, 0, $7)",
+                )
+                .bind(link_id(&link.path))
+                .bind(&menu.name)
+                .bind(&link.path)
+                .bind(&link.title)
+                .bind(link.parent.as_deref().map(link_id))
+                .bind(i32::try_from(weight)?)
+                .bind(tenant)
+                .execute(pool)
+                .await
+                .with_context(|| format!("the {} menu of {}", menu.name, site.machine_name))?;
+            }
+        }
+        crate::theme::default_tiles::place(pool, tenant, &site.tile).await?;
     }
+    crate::menu::invalidate_config_menus();
     for (key, value) in [
         ("installed", serde_json::json!(true)),
         (super::MARKER, wanted),
@@ -740,6 +831,14 @@ async fn save_lenses(pool: &sqlx::PgPool, definitions: &[FieldDefinition]) -> Re
         }
     }
     Ok(())
+}
+
+/// Whether the database has the table `name` (a plugin's, installed or not).
+async fn has_table(pool: &sqlx::PgPool, name: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(name)
+        .fetch_one(pool)
+        .await?)
 }
 
 #[cfg(test)]
