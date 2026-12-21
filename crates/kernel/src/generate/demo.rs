@@ -164,7 +164,11 @@ fn timestamp(date: &str) -> Result<i64> {
 /// The seconds, whole days, that move the newest of `posts` to the day
 /// before `today`.
 fn recent_shift(posts: &[Post], today: chrono::NaiveDate) -> Result<i64> {
-    let newest = posts.iter().map(|p| p.date.as_str()).max().unwrap_or_default();
+    let newest = posts
+        .iter()
+        .map(|p| p.date.as_str())
+        .max()
+        .unwrap_or_default();
     let day = chrono::DateTime::from_timestamp(timestamp(newest)?, 0)
         .context("a post date out of range")?
         .date_naive();
@@ -815,8 +819,14 @@ mod tests {
         let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
         let shift = recent_shift(&posts, today).unwrap();
         let moved = |date: &str| timestamp(date).unwrap() + shift;
-        assert_eq!(moved("2025-11-24 09:00"), timestamp("2026-12-20 09:00").unwrap());
-        assert_eq!(moved("2025-11-17 08:30"), timestamp("2026-12-13 08:30").unwrap());
+        assert_eq!(
+            moved("2025-11-24 09:00"),
+            timestamp("2026-12-20 09:00").unwrap()
+        );
+        assert_eq!(
+            moved("2025-11-17 08:30"),
+            timestamp("2026-12-13 08:30").unwrap()
+        );
     }
 
     /// Every theme under `themes/` names the demo site its signature is

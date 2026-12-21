@@ -43,7 +43,13 @@ impl Brief {
             .or_else(|| text_of(super::lens::body_field(&item.definitions)));
         Self {
             summary: summary.map(|text| {
-                super::format::trim_text(&text, SUMMARY_LENGTH, super::format::Unit::Characters, "…").0
+                super::format::trim_text(
+                    &text,
+                    SUMMARY_LENGTH,
+                    super::format::Unit::Characters,
+                    "…",
+                )
+                .0
             }),
             author: item.meta.author.as_ref().map(|a| a.name.clone()),
             category: category.map(str::to_string),

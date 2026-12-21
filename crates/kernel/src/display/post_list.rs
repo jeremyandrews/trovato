@@ -190,9 +190,7 @@ pub async fn shape_groups(
     rows: &[Row],
 ) -> (Vec<Group>, HashMap<Uuid, String>) {
     let categories = match shape.post_list {
-        Some(PostList::Sections | PostList::Dense) => {
-            first_categories(state, viewer, rows).await
-        }
+        Some(PostList::Sections | PostList::Dense) => first_categories(state, viewer, rows).await,
         Some(PostList::Log) => {
             let placeless = rows
                 .iter()

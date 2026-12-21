@@ -329,6 +329,14 @@ a {
 
 .most-discussed a {
     font-size: 0.9375rem;
+    /* Words beside it (the count) make it a link in running text. */
+    text-decoration-line: underline;
+    text-decoration-color: var(--text-muted);
+    text-underline-offset: 0.2em;
+}
+
+.most-discussed a:hover {
+    text-decoration-color: currentColor;
 }
 
 .most-discussed__count {
@@ -534,6 +542,30 @@ a {
     font-size: var(--cr-small);
 }
 
+.scheme-choice {
+    margin-block-start: var(--cr-gap);
+    border: 0;
+}
+
+.scheme-choice legend {
+    padding: 0;
+    font-weight: 600;
+}
+
+/* An inline box is only as tall as its face's metrics; a target on a line
+   of its own is held at 24px. */
+.scheme-choice label,
+.comments__login-prompt a {
+    display: inline-flex;
+    gap: 0.25rem;
+    align-items: center;
+    min-block-size: 1.5rem;
+}
+
+.scheme-choice label {
+    margin-inline-end: 1rem;
+}
+
 /* ═══ A post ═══ */
 .item__title {
     max-inline-size: 48rem;
@@ -632,4 +664,10 @@ tr:first-child > th {
     inset-block-start: 0;
     background: var(--surface-header);
     font-weight: 700;
+}
+
+/* ═══ Forms: forms.css, linked after this sheet, draws a submit label
+   white, which a dark palette's light accent cannot carry. ═══ */
+button.form-submit {
+    color: var(--on-primary);
 }

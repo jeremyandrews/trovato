@@ -901,7 +901,10 @@ post_list = "cards"
         let schema = &cronaca.schema;
         let palettes: Vec<&str> = schema.palettes.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(palettes, ["terminale", "carta", "fosforo"]);
-        assert_eq!(schema.signature.map(Signature::as_str), Some("most_discussed"));
+        assert_eq!(
+            schema.signature.map(Signature::as_str),
+            Some("most_discussed")
+        );
         assert_eq!(schema.font_code, Some(FontId::JetbrainsMono));
         let d = &schema.defaults;
         assert_eq!(
@@ -923,7 +926,10 @@ post_list = "cards"
                 ..d.clone()
             };
             let css = crate::theme::compile::compile(&settings, None, schema.font_code);
-            assert!(css.contains(&format!("--font-code: {code};")), "{heading:?}");
+            assert!(
+                css.contains(&format!("--font-code: {code};")),
+                "{heading:?}"
+            );
         }
 
         for theme in &themes[1..] {

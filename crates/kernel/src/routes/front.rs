@@ -529,8 +529,7 @@ async fn render_promoted_listing(
         comments,
     };
     let Some(lead) = lead else {
-        let (drawn, aside) =
-            draw_promoted(state, viewer, promoted, language, &[], &stories).await;
+        let (drawn, aside) = draw_promoted(state, viewer, promoted, language, &[], &stories).await;
         return (drawn, None, aside);
     };
 
@@ -698,7 +697,7 @@ fn most_discussed(rows: &[crate::display::listing::Row], now: i64) -> Option<Str
             Some((row.comments.filter(|n| *n > 0)?, created, row))
         })
         .collect();
-    discussed.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    discussed.sort_by_key(|&(count, created, _)| std::cmp::Reverse((count, created)));
     let items: String = discussed
         .iter()
         .take(5)
