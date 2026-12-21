@@ -1396,6 +1396,7 @@ fn the_arguments_parse_as_argparse_did() {
             prebuilt: Some("m.txt".into()),
             manifest_from: None,
             time_budget: false,
+            test: None,
         })
     );
     assert_eq!(
@@ -1407,6 +1408,7 @@ fn the_arguments_parse_as_argparse_did() {
             prebuilt: None,
             manifest_from: None,
             time_budget: false,
+            test: None,
         })
     );
     assert_eq!(
@@ -1418,6 +1420,7 @@ fn the_arguments_parse_as_argparse_did() {
             prebuilt: None,
             manifest_from: None,
             time_budget: false,
+            test: None,
         })
     );
     assert!(
@@ -2330,4 +2333,87 @@ fn flake_issues_a_run_with_no_failing_test_gets_one_issue() {
         "{calls:?}"
     );
     assert!(!calls.iter().any(|c| c[0] == "issue" && c[1] == "create"));
+}
+
+// ── Outside CI, only a named test (B575am) ──────────────────────────────────
+
+#[test]
+fn flake_local_a_run_naming_no_test_is_refused_outside_ci() {
+    let a = |v: &[&str]| match parse_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()) {
+        Parsed::Run(a) => a,
+        other => panic!("{other:?}"),
+    };
+    for argv in [
+        &[][..],
+        &["--base", "origin/x"],
+        &["--all"],
+        &["--time-budget"],
+    ] {
+        assert!(refused_outside_ci(&a(argv), false), "{argv:?}");
+        assert!(!refused_outside_ci(&a(argv), true), "{argv:?} in CI");
+    }
+    for argv in [
+        &["--test", "agent_guide_test", "a_fact"][..],
+        &["--select-only"],
+        &["--manifest-from", "x.json"],
+    ] {
+        assert!(!refused_outside_ci(&a(argv), false), "{argv:?}");
+    }
+    assert_eq!(
+        a(&["--test", "t_test", "m::f"]).test,
+        Some(("t_test".to_string(), "m::f".to_string()))
+    );
+    for bad in [
+        &["--test"][..],
+        &["--test", "t"],
+        &["--test=t", "f"],
+        &["--test", "t", "--all"],
+    ] {
+        let argv: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+        assert!(matches!(parse_args(&argv), Parsed::Error(_)), "{bad:?}");
+    }
+    assert!(LOCAL_REFUSAL.contains("./scripts/flake-gate.sh --test <target> <test>"));
+}
+
+#[test]
+fn flake_local_a_named_test_resolves_to_its_target_or_package() {
+    let dir = std::env::var("CARGO_MANIFEST_DIR")
+        .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string());
+    let root = Path::new(&dir).join("../..");
+    let it = named_test_pick(&root, "agent_guide_test", "the_guide_is_current").unwrap();
+    assert_eq!(
+        (
+            it.kind.as_str(),
+            it.package.as_str(),
+            it.target.as_str(),
+            it.test.as_str()
+        ),
+        (
+            "it",
+            "trovato-kernel",
+            "agent_guide_test",
+            "the_guide_is_current"
+        )
+    );
+    let unit = named_test_pick(
+        &root,
+        "trovato-ci-tools",
+        "flake_gate::pyrandom::tests::samples_match_python",
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            unit.kind.as_str(),
+            unit.package.as_str(),
+            unit.target.as_str(),
+            unit.test.as_str()
+        ),
+        (
+            "unit",
+            "trovato-ci-tools",
+            "flake_gate::pyrandom::tests",
+            "samples_match_python"
+        )
+    );
+    assert!(named_test_pick(&root, "no_such_target_test", "f").is_err());
 }

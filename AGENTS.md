@@ -45,8 +45,9 @@ Run `./scripts/ci-build-plugins.sh` once per checkout first:
 ```sh
 ./scripts/test-changed.sh                     # the inner loop: only what your change touches
 ./scripts/test-all.sh                         # the last step: every test, in parallel lanes
-./scripts/flake-gate.sh                       # your new and changed tests, 20 runs, as CI's Flake gate
 ```
+
+CI's Flake gate runs on the pull request; run `./scripts/flake-gate.sh --test <target> <test>` locally only to reproduce a failure CI reported, for that test alone.
 
 The full suite needs PostgreSQL and Redis (`docker compose up` starts both):
 `createdb trovato_test`, point `DATABASE_URL` at it, then `cargo test --all`.

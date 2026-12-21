@@ -295,14 +295,17 @@ pub struct Args {
     /// Fit the plan to a time budget ([`plan::plan_runs`]): what a pull
     /// request's gate does.
     pub time_budget: bool,
+    /// `--test TARGET NAME`: that test alone, whatever the diff, the one run
+    /// allowed outside CI (reproducing a failure CI's gate reported).
+    pub test: Option<(String, String)>,
     /// Print the manifest lines of the test binaries in this file of cargo's
     /// JSON messages, and stop.
     pub manifest_from: Option<String>,
 }
 
-const USAGE: &str = "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT] [--time-budget] [--manifest-from CARGO_JSON]";
+const USAGE: &str = "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT] [--time-budget] [--test TARGET NAME] [--manifest-from CARGO_JSON]";
 
-const HELP: &str = "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT] [--time-budget] [--manifest-from CARGO_JSON]
+const HELP: &str = "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT] [--time-budget] [--test TARGET NAME] [--manifest-from CARGO_JSON]
 
 The flake gate (docs/testing-ci.md, \"The flake gate\").
 
@@ -318,11 +321,69 @@ options:
                        seconds, else the slowest Test shard's planned load
                        (FLAKE_GATE_SHARDS shards) less the setup since
                        FLAKE_GATE_SETUP_SINCE, else the fallback
+  --test TARGET NAME   that test alone, at the full run count: the one use
+                       outside CI, reproducing a failure CI's gate reported
+                       (TARGET: the integration target, or the package of a
+                       unit test)
   --manifest-from CARGO_JSON
                        print the prebuilt manifest lines of the test binaries
                        in this file of `cargo test --no-run
                        --message-format=json` output, and stop
 ";
+
+/// What a run outside CI that names no test prints, exiting 2.
+pub const LOCAL_REFUSAL: &str = "flake-gate.sh: the flake gate runs in CI, on the pull request (the Flake gate check), not on this machine.
+Outside CI it runs only to reproduce a failure CI's gate reported, that test alone, at the full run count:
+
+  ./scripts/flake-gate.sh --test <target> <test>
+
+<target> is the integration target the failure names (`<package> <target>`), or the package of a unit test;
+<test> is the test's name as the failure prints it. `--select-only` prints what CI's gate selects for this change.
+";
+
+/// Whether `args` asks for a run the gate refuses outside CI: one that names
+/// no test (`--test`) and runs tests, the whole selection CI's gate runs.
+pub fn refused_outside_ci(args: &Args, in_ci: bool) -> bool {
+    !in_ci && args.test.is_none() && !args.select_only && args.manifest_from.is_none()
+}
+
+/// The pick `--test TARGET NAME` runs: an integration target of that name in
+/// any package, else the unit tests of the package of that name (`NAME` a
+/// module path, `a::b::f`, or the function alone).
+pub fn named_test_pick(root: &Path, target: &str, name: &str) -> Result<Pick, String> {
+    let pkgs = select::workspace_packages(root).map_err(|f| f.message.unwrap_or_default())?;
+    let func = name.rsplit("::").next().unwrap_or(name).to_string();
+    let modpath = name
+        .rsplit_once("::")
+        .map(|(m, _)| m.to_string())
+        .unwrap_or_default();
+    let found = select::all_integration_targets(root, &pkgs)
+        .into_iter()
+        .find(|t| t.name == target);
+    let (kind, package, tgt, path) = match found {
+        Some(t) => ("it", t.pkg.name.clone(), t.name.clone(), t.path.clone()),
+        None => match pkgs.iter().find(|p| p.name == target) {
+            Some(p) => ("unit", p.name.clone(), modpath, p.dir.clone()),
+            None => {
+                return Err(format!(
+                    "flake gate: no integration target and no package is named {}",
+                    crate::pystr::repr(target)
+                ));
+            }
+        },
+    };
+    Ok(Pick {
+        kind: kind.into(),
+        package,
+        target: tgt,
+        test: func,
+        reason: "named by --test".into(),
+        ignored: false,
+        path,
+        names: Vec::new(),
+        prefix: String::new(),
+    })
+}
 
 /// What parsing the command line decided.
 #[derive(Debug, PartialEq, Eq)]
@@ -338,12 +399,13 @@ pub enum Parsed {
 /// Parses the arguments as `argparse` did: `--opt value`, `--opt=value`, and
 /// any unambiguous prefix of an option.
 pub fn parse_args(argv: &[String]) -> Parsed {
-    const LONG: [&str; 7] = [
+    const LONG: [&str; 8] = [
         "--base",
         "--all",
         "--select-only",
         "--prebuilt",
         "--time-budget",
+        "--test",
         "--manifest-from",
         "--help",
     ];
@@ -406,6 +468,16 @@ pub fn parse_args(argv: &[String]) -> Parsed {
                     _ => args.select_only = true,
                 }
             }
+            "--test" => {
+                let two = (inline.is_none() && i + 1 < argv.len())
+                    .then(|| (&argv[i], &argv[i + 1]))
+                    .filter(|(t, n)| !t.starts_with('-') && !n.starts_with('-'));
+                let Some((t, n)) = two else {
+                    return err("argument --test: expected two arguments, TARGET NAME".into());
+                };
+                args.test = Some((t.clone(), n.clone()));
+                i += 2;
+            }
             _ => {
                 let value = match inline {
                     Some(v) => v,
@@ -452,6 +524,13 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
             return 2;
         }
     };
+    let in_ci = ["GITHUB_ACTIONS", "CI"]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| v == "true"));
+    if refused_outside_ci(&args, in_ci) {
+        let _ = write!(err, "{LOCAL_REFUSAL}");
+        return 2;
+    }
     let done = match &args.manifest_from {
         Some(json) => write_manifest(json, out),
         None => gate(&args, out),
@@ -493,7 +572,20 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
     let cwd =
         std::env::current_dir().map_err(|e| Fail::msg(format!("the working directory: {e}")))?;
     let root = PathBuf::from(select::git(&cwd, &["rev-parse", "--show-toplevel"])?.trim());
-    let (picks, notes) = if args.all {
+    if args.test.is_some() && args.all {
+        return Err(Fail::msg(
+            "flake gate: --test names the test; --all selects by the shared fixture. Give one"
+                .into(),
+        ));
+    }
+    let (picks, notes) = if let Some((target, name)) = &args.test {
+        writeln!(
+            out,
+            "flake gate: the test named by --test, whatever the diff: {target} {name}"
+        )?;
+        let pick = named_test_pick(&root, target, name).map_err(Fail::msg)?;
+        (vec![pick], Vec::new())
+    } else if args.all {
         writeln!(
             out,
             "flake gate: full selection (--all): what a change to the whole shared test fixture selects"
@@ -579,6 +671,16 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
         &mut cargo_build,
         out,
     )?;
+    if let Some((_, name)) = &args.test {
+        // A module path names one test where the function's name alone may
+        // name several.
+        for u in &mut units {
+            if u.selected.iter().any(|n| n == name) {
+                u.selected.retain(|n| n == name);
+            }
+            u.direct = u.selected.iter().cloned().collect();
+        }
+    }
     if units.is_empty() {
         writeln!(
             out,
@@ -587,7 +689,9 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
         return Ok(1);
     }
     let mut rerun = vec!["./scripts/flake-gate.sh".to_string()];
-    if args.all {
+    if let Some((target, name)) = &args.test {
+        rerun.extend(["--test".into(), target.clone(), name.clone()]);
+    } else if args.all {
         rerun.push("--all".into());
     } else {
         rerun.extend(["--base".into(), args.base.clone()]);

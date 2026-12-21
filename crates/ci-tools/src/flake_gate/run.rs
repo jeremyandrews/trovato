@@ -1013,6 +1013,20 @@ pub fn run_gate(
                     shlex_join(&f.cmd)
                 )?;
                 writeln!(out, "  or the whole gate: FLAKE_GATE_SEED={seed} {rerun}")?;
+                // The one local use of the gate (docs/testing-ci.md): the
+                // failing test alone, as CI's gate would run it.
+                let local_target = match u.label.split_once(" unit tests (") {
+                    Some((pkg, _)) => pkg.to_string(),
+                    None => u.label.rsplit(' ').next().unwrap_or("").to_string(),
+                };
+                for t in f.failed.iter().filter(|x| u.selected.contains(*x)).take(3) {
+                    writeln!(
+                        out,
+                        "  or on your machine, that test alone: ./scripts/flake-gate.sh --test {} {}",
+                        shlex_quote(&local_target),
+                        shlex_quote(t)
+                    )?;
+                }
                 writeln!(
                     out,
                     "---- output of run {run}, lane {}: {} ----",

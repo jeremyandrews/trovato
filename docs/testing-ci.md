@@ -669,11 +669,32 @@ ended without it) is not an error: the wait prints a notice, the gate prints
 `note: the prebuilt manifest has no ...  so the gate builds ...` and builds
 those binaries itself with `cargo test --no-run`, as it built every one of
 them before (10 to 21 minutes a run, runs 50740777214 and 50700361186), so a
-re-run after the artifacts expired still works. Locally, `./scripts/pre-commit-check.sh --full` runs it last; it builds
-what it selected and needs Postgres and Redis (`DATABASE_URL`, `REDIS_URL`)
-when it selected an integration test. `--select-only` prints the selection
-alone. The proof that it catches each cause is
+re-run after the artifacts expired still works. The proof that it catches
+each cause is
 [b575n-gate-proof.md](design/ci-flakes-2026-12/b575n-gate-proof.md).
+
+#### On your own machine: only to reproduce a failure
+
+CI's Flake gate runs on the pull request; run it locally only to reproduce a
+failure CI reported, for that test alone. Outside CI (no `GITHUB_ACTIONS` or
+`CI` set to `true`) `./scripts/flake-gate.sh` refuses a run that names no
+test, and prints the one supported use (B575am: agents ran the whole
+selection on their own machines every round, on top of CI's gate, about 51
+minutes a time):
+
+```sh
+./scripts/flake-gate.sh --test <target> <test>
+```
+
+`<target>` is the integration target the failure names (the second word of
+`<package> <target>`), or the package of a unit test; `<test>` is the test's
+name as the failure prints it (a module path picks one where the function's
+name alone would pick several). It runs that test, ignoring the diff, at the
+full 20 runs in two lanes beside the rest of its target as CI's gate did, and
+builds what it needs; an integration test needs Postgres and Redis
+(`DATABASE_URL`, `REDIS_URL`). A failure CI's gate reports prints this
+command for each failing test. `--select-only` prints what CI's gate selects
+for the change, which is what `./scripts/pre-commit-check.sh --full` runs.
 
 #### The time budget of a pull request
 
