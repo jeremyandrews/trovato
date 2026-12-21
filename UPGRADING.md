@@ -10,9 +10,10 @@ is you **before** you upgrade.
 ## A site's own comment template must print `comment_form`
 
 **Who this affects:** a site whose theme or `TEMPLATES_DIR` overrides
-`elements/comments.html` and draws its own comment form from `csrf_token`
-and a hidden `_csrf` input. A site using the stock comment template, or a
-template that prints `{{ comment_form | safe }}`, needs nothing.
+`elements/comments.html` with a template that prints `csrf_token` anywhere,
+or a site form of any kind that posts a comment with its token in `_csrf`.
+Either is enough; the two changes below are independent. A site using the
+stock comment template needs nothing.
 
 **What changed:** the two deprecated aliases kept since 0.106.0 (the
 v0.106.0 note below promised their removal in 0.107.0, and the v0.107.0 note
@@ -28,13 +29,16 @@ deferred it) are gone:
   reads `_csrf`. A form post whose token is only in `_csrf` is refused as a
   post with no token is, and nothing is written.
 
-**What to do:** replace the hand written form with
+**What to do:** replace a hand written comment form with
 `{{ comment_form | safe }}` (it is in the context only when `can_comment`),
 which carries the pipeline's `_token` and `_form_build_id` and reaches
-plugins' `tap_form_alter`.
+plugins' `tap_form_alter`, and take every other `csrf_token` out of
+`elements/comments.html`.
 
-**How to find out:** `grep -rn "csrf_token\|_csrf" <your templates>/elements/comments.html`
-finds a template that still uses either name. Change it before upgrading.
+**How to find out:** `grep -n "csrf_token" <your templates>/elements/comments.html`
+finds a comment template that still prints the token, and
+`grep -rn "_csrf" <your templates>` finds a form that still posts it. Change
+both before upgrading.
 
 ## The plugin runtime is wasmtime 51.0.2
 

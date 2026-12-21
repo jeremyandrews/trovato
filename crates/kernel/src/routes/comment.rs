@@ -1284,14 +1284,10 @@ pub(crate) async fn render_thread(
         // The form posts its own `_token`; the JS layer reads the meta tag in
         // the head instead.
         let form = build_comment_form(item.id, None, CommentFormValues::default(), true, "");
-        match super::admin_form::build_for(state, session, viewer, form).await {
-            Ok(form) => match state.theme().render_form_with_errors(&form, &[]) {
-                Ok(html) => context.insert("comment_form", &html),
-                Err(e) => {
-                    tracing::error!(item_id = %item.id, error = %e, "failed to render the comment form");
-                }
-            },
-            Err(_) => tracing::warn!(item_id = %item.id, "failed to build the comment form"),
+        match super::admin_form::render_as(state, session, viewer, form, &[]).await {
+            Ok(html) => context.insert("comment_form", &html),
+            // `render_as` has logged why; this names the thread without its form.
+            Err(_) => tracing::warn!(item_id = %item.id, "failed to display the comment form"),
         }
     }
 
@@ -2310,34 +2306,41 @@ mod tests {
     }
 
     /// The forms pipeline the comment route hands a form submission to, with a
-    /// database it cannot reach: enough to run the token check, which comes
-    /// before anything is loaded.
+    /// database it never reaches: the token check comes before anything is
+    /// loaded, and a submission naming no saved state is answered as expired
+    /// without a lookup. `FormService::new` asks for a dispatcher and a theme,
+    /// so the test builds empty ones.
     fn pipeline_without_a_database() -> crate::form::FormService {
         use crate::plugin::{PluginConfig, PluginRuntime};
         use crate::tap::{TapDispatcher, TapRegistry};
         use std::sync::Arc;
 
         let pool = sqlx::postgres::PgPoolOptions::new()
-            .acquire_timeout(std::time::Duration::from_millis(200))
             .connect_lazy("postgres://nobody@127.0.0.1:1/none")
             .expect("lazy pool");
         let runtime = PluginRuntime::new(&PluginConfig::default()).expect("plugin runtime");
         let registry = Arc::new(TapRegistry::from_plugins(&runtime));
         let dispatcher = Arc::new(TapDispatcher::new(Arc::new(runtime), registry));
-        let templates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
-        let theme = crate::theme::ThemeEngine::new(&[templates], None, Default::default())
-            .expect("stock templates");
+        let templates = tempfile::tempdir().expect("an empty template directory");
+        let theme = crate::theme::ThemeEngine::new(
+            &[templates.path().to_path_buf()],
+            None,
+            Default::default(),
+        )
+        .expect("an empty theme");
         crate::form::FormService::new(pool, dispatcher, Arc::new(theme))
     }
 
     /// `_csrf` is no longer an alias of `_token` (deprecated in 0.106.0,
-    /// removed in 0.108.0): a submission carrying the session's live token in
-    /// `_csrf` alone is refused by the pipeline's token check exactly as one
-    /// with no token is, and does not spend the token. The same token in
-    /// `_token` passes that check and goes on to recall the form's saved
-    /// state, which is as far as a test without a database can follow it.
+    /// removed in 0.108.0). The comment route hands a form submission's fields
+    /// to this check unchanged, so this is the whole of its token handling: a
+    /// submission carrying the session's live token in `_csrf` alone is refused
+    /// exactly as one with no token is, and does not spend the token, which
+    /// then passes the check from `_token`. That the `_token` submission goes on
+    /// to post a comment, and that the route itself refuses `_csrf`, needs a
+    /// database: `comment_site_template_test` posts both through the route.
     #[tokio::test]
-    async fn a_submission_with_only_the_old_csrf_field_is_refused_and_token_passes() {
+    async fn only_the_token_field_passes_the_comment_forms_token_check() {
         use crate::form::ProcessError;
 
         let session = tower_sessions::Session::new(
@@ -2389,13 +2392,9 @@ mod tests {
         }
 
         // None of the refusals spent the token: posted as `_token`, it passes
-        // the token check and the pipeline goes on to the saved state.
-        let posted = check(form(&[
-            ("body", "Hello"),
-            ("_token", &token),
-            ("_form_build_id", "form-build"),
-        ]))
-        .await;
+        // the token check, and the pipeline goes on to look for the form's
+        // saved state, which a submission naming none does not have.
+        let posted = check(form(&[("body", "Hello"), ("_token", &token)])).await;
         assert!(
             matches!(&posted, Err(ProcessError::Invalid(errors))
                 if errors.iter().any(|e| e.message == crate::form::FORM_EXPIRED)),
