@@ -38,10 +38,13 @@ pub const IMPORTED: &str = "Imported from settings saved elsewhere";
 /// One saved state of a site's theme, never changed once written.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Revision {
+    /// Names this revision across every site.
     pub id: Uuid,
     /// Counts the site's saves from 1.
     pub revision: i64,
+    /// When it was saved.
     pub created: chrono::DateTime<chrono::Utc>,
+    /// What the save did, in one line.
     pub note: String,
     /// The theme the site chose; `None` follows the network default.
     pub base_theme: Option<String>,

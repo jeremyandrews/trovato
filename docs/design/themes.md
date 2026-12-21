@@ -1626,10 +1626,10 @@ migration in part (o1), expand only:
   nothing updates it (a trigger refuses), and only retention (below) or the
   site's own removal deletes it. Every save
   writes a full new row, never a delta, so any revision is complete on its own.
-- `site_theme_live`: one row per site, `tenant_id`, `revision`, and
-  `settings_rev` as part (b) uses it. The live revision is a **pointer**;
-  publishing, restoring and undoing move the pointer, with a compare and swap
-  on the revision the editor started from.
+- `site_theme_live`: one row per site, `tenant_id` and `revision` (part
+  (o1) keeps no `settings_rev` here; see "Part (o), first code part" at the
+  end). The live revision is a **pointer**; publishing, restoring and undoing
+  move the pointer, with a compare and swap on the revision the editor started from.
 
 The two tables are listed in the BG57 inventory as site tables
 (`tenant_id`, "Export by `tenant_id`"). **Retention** is one rule, applied inside
