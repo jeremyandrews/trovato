@@ -264,7 +264,7 @@ pub async fn import_with(
 /// [`import_with`], acting as `operator` rather than whoever `--as` named:
 /// with [`Operator::System`] a long text, comment or tile may name any text
 /// format the site has; with [`Operator::Person`] only those the person may
-/// use ([`allowed_formats`]).
+/// use (`allowed_formats`).
 ///
 /// # Errors
 ///
@@ -299,7 +299,7 @@ pub async fn import_as(
 /// # Errors
 ///
 /// Fails when the person's permissions cannot be loaded.
-pub async fn allowed_formats(state: &AppState, operator: &Operator) -> Result<Vec<String>> {
+pub(crate) async fn allowed_formats(state: &AppState, operator: &Operator) -> Result<Vec<String>> {
     match operator {
         Operator::System => Ok(site_text_formats()),
         Operator::Person(_) => Ok(crate::content::submission::permitted_text_formats(
@@ -321,7 +321,7 @@ pub(crate) fn require_format(run: &Run<'_>, format: &str) -> Result<()> {
 }
 
 /// Every text format the site in scope has, `plain_text` first.
-pub fn site_text_formats() -> Vec<String> {
+pub(crate) fn site_text_formats() -> Vec<String> {
     let mut formats = vec![crate::content::text_format::PLAIN_TEXT.to_string()];
     for format in crate::content::text_format::all().iter() {
         if !formats.contains(&format.format) {

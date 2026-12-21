@@ -2,10 +2,11 @@
 //! The text formats `trovato import --site` accepts (BG112).
 //!
 //! With no `--as` the command acts as the site's `system` account, whose role
-//! holds no `use <format>` grant; the import still accepts an item body, a
-//! comment and a tile in any format the site has, `full_html` included, and
-//! refuses one the site does not have. With `--as` it is that user's own
-//! format permissions. A dry run answers as the real run does.
+//! may use no text format but `plain_text` and `filtered_html`; the import
+//! still accepts an item body, a comment and a tile in any format the site
+//! has, `full_html` and the site's own formats included, and refuses one the
+//! site does not have, another site's own among them. With `--as` it is that
+//! user's own format permissions. A dry run answers as the real run does.
 //!
 //! Each test makes its own site through the production service and removes it,
 //! with every row the import wrote, when it ends.
@@ -90,6 +91,7 @@ async fn bg112_site(app: &TestApp) -> Scope {
                 "DELETE FROM roles WHERE tenant_id = $1",
                 "DELETE FROM tenant_domain WHERE tenant_id = $1",
                 "DELETE FROM site_config WHERE tenant_id = $1",
+                "DELETE FROM site_text_format WHERE tenant_id = $1",
                 "DELETE FROM tenant WHERE id = $1",
             ] {
                 let _ = sqlx::query(sql).bind(tenant).execute(&db).await;
@@ -198,7 +200,7 @@ fn bg112_refusal(result: anyhow::Result<ImportReport>) -> (usize, String) {
 }
 
 /// `trovato import --site` with no `--as` acts as the site's `system`
-/// account, whose role holds no text format; it still stores an item body, a
+/// account, whose role may not use `full_html`; it still stores an item body, a
 /// comment and a tile in `full_html`, a format every site has. A dry run
 /// reports what the real run then does, and writes nothing.
 #[test]
@@ -258,6 +260,71 @@ fn an_import_with_no_as_refuses_a_format_the_site_lacks() {
                     bg112_refusal(bg112_import(app, site, &file, dry_run, None).await);
                 assert_eq!(at, line, "{message}");
                 assert!(message.contains(expected), "dry run {dry_run}: {message}");
+            }
+        }
+        assert_eq!(bg112_stored(app, ids).await, [None, None, None]);
+    });
+}
+
+/// A format a site made for itself is one that site has: an import with no
+/// `--as` stores an item body, a comment and a tile in it there, and refuses
+/// the same name on another site, which does not have it.
+#[test]
+fn an_import_with_no_as_takes_a_sites_own_format_only_on_that_site() {
+    use trovato_kernel::content::text_format::{self, FilterKind, TextFormat};
+    run_test(async {
+        let app = shared_app().await;
+        let owner = bg112_site(app).await;
+        let other = bg112_site(app).await;
+        let own = format!("bg112_own_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let format = TextFormat {
+            format: own.clone(),
+            name: "BG112 own".to_string(),
+            weight: 5,
+            filter: FilterKind::Html,
+            allowed_tags: vec!["p".to_string()],
+            allowed_attributes: Default::default(),
+            convert_newlines: false,
+            convert_urls: false,
+        };
+        trovato_kernel::tenant_scope::scope(owner, async {
+            assert!(text_format::validate(&format, None).is_empty());
+            text_format::save(&app.db, &format).await.expect("save");
+        })
+        .await;
+        text_format::reload(&app.db).await.expect("reload");
+
+        let (lines, ids) = bg112_records(app, &own);
+        let report = bg112_import(app, owner, &lines, false, None)
+            .await
+            .expect("the owning site accepts its own format");
+        for kind in ["item", "comment", "tile"] {
+            assert_eq!(report.of(kind).created, 1, "{kind}");
+        }
+        assert_eq!(
+            bg112_stored(app, ids).await,
+            [(); 3].map(|()| Some(own.clone()))
+        );
+
+        let (lines, ids) = bg112_records(app, &own);
+        let (item, comment, tile) = (&lines[0], &lines[1], &lines[2]);
+        let mut good_item = item.clone();
+        good_item["fields"]["body"]["format"] = json!("full_html");
+        let missing = format!("text format '{own}' is not one the site has");
+        for (file, line, expected) in [
+            (
+                vec![item.clone()],
+                1,
+                format!("you may not use the {own} text format"),
+            ),
+            (vec![good_item, comment.clone()], 2, missing.clone()),
+            (vec![tile.clone()], 1, missing),
+        ] {
+            for dry_run in [true, false] {
+                let (at, message) =
+                    bg112_refusal(bg112_import(app, other, &file, dry_run, None).await);
+                assert_eq!(at, line, "{message}");
+                assert!(message.contains(&expected), "dry run {dry_run}: {message}");
             }
         }
         assert_eq!(bg112_stored(app, ids).await, [None, None, None]);
