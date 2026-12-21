@@ -48,8 +48,10 @@ export const structural = Object.fromEntries(
     return values ? [[key, values.match(/"([a-z_]+)"/g).map((v) => v.slice(1, -1))]] : [];
   }),
 );
-// Whether the kernel draws the theme a lead story (`signature = "lead"`).
-export const drawsLead = inherited((text) => value(table(text, ''), 'signature')) === 'lead';
+// The front page the kernel draws for the theme's design (`signature`), and
+// whether that is a lead story.
+export const signature = inherited((text) => value(table(text, ''), 'signature'));
+export const drawsLead = signature === 'lead';
 // The theme's default faces (the kernel's are the system sans), and whether
 // they are web fonts.
 export const defaultFaces = Object.fromEntries(

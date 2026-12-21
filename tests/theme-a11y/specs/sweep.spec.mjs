@@ -4,9 +4,10 @@
 // rest as the theme sets them, on the front page, the thread, a listing
 // (search) and login: axe at 1440, then reflow and text spacing at 320 by
 // 256. Then every structural value the theme offers on its own, in light
-// and dark at 390 and 1440: axe, then reflow and text spacing at 320 by 256.
+// and dark at 390 and 1440: axe and the focus check, then reflow and text
+// spacing at 320 by 256.
 import { expect } from '@playwright/test';
-import { axeViolations, keepsTextSpacing, reflows } from './checks.mjs';
+import { axeViolations, focusVisible, keepsTextSpacing, reflows } from './checks.mjs';
 import { defaultFaces, fonts, open, pages, palettes, structural, test, useSettings, viewed } from './demo.mjs';
 
 test.use({ bypassCSP: true });
@@ -78,6 +79,7 @@ for (const [key, values] of Object.entries(structural)) {
               await page.setViewportSize({ width, height: 900 });
               await open(page, address, shows);
               expect(await axeViolations(page, view)).toEqual([]);
+              await focusVisible(page);
             });
           }
         }

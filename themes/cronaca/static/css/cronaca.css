@@ -90,6 +90,7 @@ a {
 
 .theme-header--bar .header {
     background: var(--surface-header);
+    border-block-start: 0.25rem solid var(--accent);
 }
 
 .site-header .container {
@@ -207,6 +208,7 @@ a {
 
 .post-list--dense .field--look-text_linked a,
 .post-list--titles .field--look-text_linked a,
+.lens--card .lens__title a,
 .most-discussed a {
     display: inline-block;
     min-block-size: 1.5rem;
@@ -228,6 +230,8 @@ a {
 
 :is(.post-list--dense, .post-list--titles) .field--look-text_linked a:hover,
 :is(.post-list--dense, .post-list--titles) .field--look-text_linked a:focus-visible,
+.lens--card .lens__title a:hover,
+.lens--card .lens__title a:focus-visible,
 .most-discussed a:hover,
 .most-discussed a:focus-visible {
     color: var(--accent);
@@ -253,8 +257,9 @@ a {
     font-size: var(--cr-small);
 }
 
-/* A visible dot between the meta cells, read as a comma. */
-.brief__meta > * + *::before {
+/* A visible dot after each meta cell but the last, read as a comma; a
+   wrapped line ends with it rather than starting with it. */
+.brief__meta > :not(:last-child)::after {
     content: "·" / ", ";
     padding-inline: 0.4em;
 }
@@ -334,13 +339,40 @@ a {
 /* ═══ Page layout: one column on a phone, the sidebars after the content;
    from 60rem the sidebar sits at the inline end (`right`) or start
    (`left`), and the second sidebar, when it has tiles, on the other side.
-   An empty sidebar emits nothing, so its column is never drawn. ═══ */
+   With `none` the index runs the full width and the sidebar's tiles follow
+   it. An empty sidebar emits nothing, so its column is never drawn. ═══ */
 .page-layout {
     gap: var(--cr-gap) calc(2 * var(--cr-gap));
+    padding-block-start: var(--cr-gap);
 }
 
 .page-layout__sidebar {
     font-size: 0.9375rem;
+}
+
+/* A sidebar tile reads like the aside: its title a label, its list rows
+   between hairlines. */
+.page-layout__sidebar .tile__title {
+    margin-block: 0 0.5rem;
+    padding-block-end: 0.375rem;
+    font-family: var(--font-body);
+    font-size: var(--cr-small);
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    border-block-end: 0.125rem solid var(--text);
+}
+
+.page-layout__sidebar .tile ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.page-layout__sidebar .tile li {
+    padding-block: 0.3125rem;
+    color: var(--text-muted);
+    border-block-end: var(--cr-hairline);
 }
 
 @media (min-width: 60rem) {
@@ -378,6 +410,16 @@ a {
     .theme-sidebar--left .page-layout:has(> .region--sidebar):has(> .region--sidebar_second) {
         grid-template-columns: 19rem minmax(0, 1fr) 15rem;
         grid-template-areas: "first main second";
+    }
+
+    .theme-sidebar--none .page-layout:has(> .region--sidebar) {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-areas: "main" "first";
+    }
+
+    .theme-sidebar--none .page-layout:has(> .region--sidebar):has(> .region--sidebar_second) {
+        grid-template-columns: minmax(0, 1fr) 15rem;
+        grid-template-areas: "main second" "first second";
     }
 }
 
@@ -460,6 +502,21 @@ a {
     font-size: 0.875rem;
 }
 
+.footer {
+    margin-block-start: calc(2 * var(--cr-gap));
+    padding-block: var(--cr-gap);
+    color: var(--text-muted);
+    background: var(--page);
+    border-block-start: 0.125rem solid var(--text);
+    font-size: 0.875rem;
+}
+
+.footer > * {
+    max-inline-size: 78rem;
+    margin-inline: auto;
+    padding-inline: 1rem;
+}
+
 .region--footer_top {
     margin-block-end: var(--cr-gap);
     padding-block-end: var(--cr-gap);
@@ -497,9 +554,13 @@ a {
     display: none;
 }
 
+/* Text keeps its measure; a table takes the column's whole width. */
 .item__content {
-    max-inline-size: var(--measure);
     line-height: var(--leading);
+}
+
+.item__content > :not(.table-scroll) {
+    max-inline-size: var(--measure);
 }
 
 .item__content :is(p, ul, ol, blockquote, pre, figure, .table-scroll) {
@@ -542,10 +603,6 @@ pre {
     border: var(--cr-hairline);
 }
 
-.item__content .table-scroll {
-    max-inline-size: none;
-}
-
 .table-scroll table {
     inline-size: 100%;
     margin: 0;
@@ -565,6 +622,7 @@ caption {
 th, td {
     padding: 0.375em 0.75em;
     text-align: start;
+    white-space: nowrap;
     border-block-end: var(--cr-hairline);
 }
 

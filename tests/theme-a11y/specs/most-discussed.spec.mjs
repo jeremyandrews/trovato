@@ -1,0 +1,42 @@
+// The week's most discussed posts, for a theme whose front page signature
+// they are (docs/design/themes.md, "Cronaca: technical news"): beside the
+// list at the inline end from 60rem, at the inline start with the sidebar
+// on the left, after the list on a phone, and gone with the sidebar off.
+import { expect } from '@playwright/test';
+import { open, pages, palettes, signature, test, useSettings } from './demo.mjs';
+
+const [, front, shows] = pages.find(([name]) => name === 'front');
+
+// Where the aside sits against the list, or null when the page has none.
+const place = (page) =>
+  page.evaluate(() => {
+    const aside = document.querySelector('.most-discussed')?.getBoundingClientRect();
+    const list = document.querySelector('.post-list').getBoundingClientRect();
+    if (!aside) return null;
+    if (aside.top >= list.bottom) return 'after';
+    if (aside.left >= list.right) return 'end';
+    if (aside.right <= list.left) return 'start';
+    return 'over';
+  });
+
+if (signature === 'most_discussed') {
+  for (const [sidebar, sizes] of [
+    ['right', [[1440, 'end'], [390, 'after']]],
+    ['left', [[1440, 'start'], [390, 'after']]],
+    ['none', [[1440, null], [390, null]]],
+  ]) {
+    test.describe(`most discussed, sidebar ${sidebar}`, () => {
+      test.beforeAll(async () => {
+        await useSettings({ palette: palettes[0], sidebar });
+      });
+
+      for (const [width, where] of sizes) {
+        test(`${width}`, async ({ page }) => {
+          await page.setViewportSize({ width, height: 900 });
+          await open(page, front, shows);
+          expect(await place(page)).toBe(where);
+        });
+      }
+    });
+  }
+}
