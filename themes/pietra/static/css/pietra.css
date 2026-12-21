@@ -259,7 +259,17 @@ a {
     margin-block-start: calc(2.5 * var(--pietra-gap));
     padding-block-start: calc(2.5 * var(--pietra-gap));
     border-block-start: 0;
-    background: linear-gradient(var(--border), var(--border)) top center / 6rem 0.0625rem no-repeat;
+}
+
+/* The rule is its own box, not a background, so nothing is drawn behind
+   the story's text and its contrast is measured against the page. */
+.post-list--full > .story + .story::before {
+    content: "";
+    display: block;
+    inline-size: 6rem;
+    margin-block: calc(-2.5 * var(--pietra-gap)) calc(2.5 * var(--pietra-gap) - 0.0625rem);
+    margin-inline: auto;
+    border-block-start: 0.0625rem solid var(--border);
 }
 
 .story > .lens__title {
