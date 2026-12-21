@@ -486,14 +486,20 @@ pub fn resolve(name: &str) -> Option<Resolved> {
 }
 
 /// The effects of a synthesised width style: `w<N>` scales to N pixels wide
-/// in the original's format, `w<N>_<format>` in that format.
+/// in the original's format, `w<N>_<format>` in that format. Only the one
+/// spelling of each (no leading zero, the canonical format token, `jpeg`
+/// never `jpg`), so one derivative is made and stored once, not once per
+/// spelling.
 fn synthesised_width(name: &str) -> Option<Vec<ImageEffect>> {
     let rest = name.strip_prefix('w')?;
     let (width, format) = match rest.split_once('_') {
-        Some((width, format)) => (width, Some(Format::parse(format)?)),
+        Some((width, token)) => (
+            width,
+            Some(Format::parse(token).filter(|f| f.token() == token)?),
+        ),
         None => (rest, None),
     };
-    if width.is_empty() || !width.bytes().all(|b| b.is_ascii_digit()) {
+    if width.is_empty() || !width.bytes().all(|b| b.is_ascii_digit()) || width.starts_with('0') {
         return None;
     }
     let width: u32 = width.parse().ok()?;
@@ -857,7 +863,11 @@ mod tests {
         let webp = resolve("w800_webp").unwrap();
         assert_eq!(webp.effects, vec![effect("scale", Some(800), Some("webp"))]);
         assert_ne!(plain.version, webp.version);
-        for bad in ["w0", "w9999", "wabc", "w", "w+8", "w800_gif", "w800_"] {
+        // One spelling of each derivative: no leading zero, no `jpg` alias.
+        for bad in [
+            "w0", "w9999", "wabc", "w", "w+8", "w800_gif", "w800_", "w0800", "w800_jpg",
+            "w800_JPEG",
+        ] {
             assert!(resolve(bad).is_none(), "{bad}");
         }
         assert!(is_synthesised_name("w800"));

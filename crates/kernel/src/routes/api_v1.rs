@@ -560,11 +560,12 @@ async fn browse_media(
         .iter()
         .map(|f| {
             let url = storage.public_url(&f.uri);
+            // The versioned address: an edit to the style changes it.
             let thumbnail_url = if f.filemime.starts_with("image/") {
-                Some(format!(
-                    "/files/styles/thumbnail/{}",
-                    f.uri.strip_prefix("local://").unwrap_or(&f.uri)
-                ))
+                crate::services::image_style::derivative_url(
+                    "thumbnail",
+                    f.uri.strip_prefix("local://").unwrap_or(&f.uri),
+                )
             } else {
                 None
             };

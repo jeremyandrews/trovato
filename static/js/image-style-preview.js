@@ -13,7 +13,9 @@
     return;
   }
   const base = panel.getAttribute('data-preview-base');
-  const SLOTS = 4;
+  // The form draws four effect slots, and one more for each further effect
+  // a stored style has (`MAX_EFFECTS` in routes/admin_image_style.rs).
+  const MAX_SLOTS = 16;
 
   // The effect chain as the server reads it (`read_style`): a slot with no
   // effect is skipped, desaturate has no size, and the output format is set
@@ -28,7 +30,7 @@
       return Number.isFinite(n) && n >= 1 && n <= 4096 ? n : null;
     };
     const chain = [];
-    for (let n = 1; n <= SLOTS; n += 1) {
+    for (let n = 1; n <= MAX_SLOTS && form.elements.namedItem(`effect_${n}_type`); n += 1) {
       const type = value(`effect_${n}_type`);
       if (!type) {
         continue;
@@ -53,7 +55,9 @@
   function refresh() {
     const chain = effects();
     if (chain.length === 0) {
+      // Nothing to draw; forgotten, so the same chain restored draws again.
       image.hidden = true;
+      shown = '';
       return;
     }
     const url = `${base}?effects=${encodeURIComponent(JSON.stringify(chain))}`;

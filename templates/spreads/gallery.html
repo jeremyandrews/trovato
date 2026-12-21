@@ -1,7 +1,10 @@
 {#
   The `gallery` spread (crates/kernel/spreads/gallery.spread.toml): each
   row's image as a thumbnail linking to the full image, so without script
-  the link opens it. The kernel `lightbox` behaviour
+  the link opens it. The thumbnail is drawn through the `thumbnail` image
+  set while derivatives are served (the original file otherwise), read
+  with the cell's `sizes`, and is eager when it is the page's first image.
+  The kernel `lightbox` behaviour
   (static/js/behaviours/lightbox.js) opens the links of one gallery in a
   modal dialog with previous and next, the caption and a counter, reading
   the translated labels below. A row without an image is drawn through its
@@ -18,7 +21,7 @@
         {% if row.image %}
         <li class="spread-gallery__cell"{% if row.more %} data-more{% endif %}>
             <figure class="spread-gallery__figure">
-                <a class="spread-gallery__link" href="{{ row.image.href }}" data-lightbox-item{% if row.label %} data-caption="{{ row.label }}"{% endif %}><img class="spread-gallery__image" src="{{ row.image.src }}" alt="{{ row.image.alt }}" loading="lazy" decoding="async"></a>
+                <a class="spread-gallery__link" href="{{ row.image.href }}" data-lightbox-item{% if row.label %} data-caption="{{ row.label }}"{% endif %}>{% set p = row.image.picture %}{% if p %}<picture>{% for source in p.sources %}<source type="{{ source.type }}" srcset="{{ source.srcset }}" sizes="{{ p.sizes }}">{% endfor %}<img class="spread-gallery__image" src="{{ p.src }}" srcset="{{ p.srcset }}" sizes="{{ p.sizes }}"{% if p.width and p.height %} width="{{ p.width }}" height="{{ p.height }}"{% endif %}{% else %}<img class="spread-gallery__image" src="{{ row.image.src }}"{% endif %} alt="{{ row.image.alt }}"{% if row.image.eager %} loading="eager" fetchpriority="high"{% else %} loading="lazy" decoding="async"{% endif %}>{% if p %}</picture>{% endif %}</a>
                 {% if s.show_captions and row.label %}<figcaption class="spread-gallery__caption">{{ row.label }}</figcaption>{% endif %}
             </figure>
         </li>

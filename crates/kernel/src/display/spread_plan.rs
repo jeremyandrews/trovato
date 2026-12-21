@@ -51,6 +51,12 @@ pub struct RowImage {
     /// Its text alternative; never empty, since the image is a link's only
     /// content.
     pub alt: String,
+    /// The thumbnail through the `thumbnail` image set, read with the cell's
+    /// `sizes`, while the image styles plugin serves derivatives; `None`
+    /// draws `src`, the original.
+    pub picture: Option<crate::services::image_set::Picture>,
+    /// The page's first image: eager and fetched first.
+    pub eager: bool,
 }
 
 /// One row, planned and drawn before the spread is planned.

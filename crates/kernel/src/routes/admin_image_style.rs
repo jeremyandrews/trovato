@@ -48,8 +48,13 @@ const SET_FORM_ID: &str = "image_set_form";
 /// The form that confirms deleting a style or a set.
 const DELETE_FORM_ID: &str = "image_style_delete_form";
 
-/// How many effects a style's form offers.
+/// How many effects a style's form offers at least: one slot more is
+/// offered for each effect a stored style has beyond them, so no save drops
+/// one.
 const EFFECT_SLOTS: usize = 4;
+
+/// The most effects a style's form reads and a preview draws.
+const MAX_EFFECTS: usize = 16;
 
 /// The image styles admin routes.
 pub fn router() -> Router<AppState> {
@@ -244,7 +249,7 @@ async fn preview(
     let Ok(effects) = serde_json::from_str::<Vec<ImageEffect>>(&query.effects) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if effects.len() > EFFECT_SLOTS
+    if effects.len() > MAX_EFFECTS
         || effects
             .iter()
             .any(|e| !image_style::EFFECT_TYPES.contains(&e.effect_type.as_str()))
@@ -380,7 +385,7 @@ fn style_form(action: &str, values: &StyleValues, editing: bool, cancel: String)
             .iter()
             .map(|t| ((*t).to_string(), capitalised(t))),
     );
-    for slot in 0..EFFECT_SLOTS {
+    for slot in 0..values.effects.len().clamp(EFFECT_SLOTS, MAX_EFFECTS) {
         let (kind, width, height) = values.effects.get(slot).cloned().unwrap_or_default();
         let n = slot + 1;
         form = form.element(
@@ -503,7 +508,8 @@ fn read_style(
         },
     };
     let mut effects = Vec::new();
-    for n in 1..=EFFECT_SLOTS {
+    // Every slot the form drew: the first four, and any more it offered.
+    for n in (1..=MAX_EFFECTS).take_while(|n| *n <= EFFECT_SLOTS || posted.get(&format!("effect_{n}_type")).is_some()) {
         let kind = get(&format!("effect_{n}_type"));
         let width_text = get(&format!("effect_{n}_width"));
         let height_text = get(&format!("effect_{n}_height"));
@@ -752,8 +758,15 @@ async fn edit_style_submit(
         Ok(style) => style,
         Err(response) => return response,
     };
-    let (mut values, effects, errors) = read_style(&posted, true);
+    let (mut values, effects, mut errors) = read_style(&posted, true);
     values.name = style.name.clone();
+    // A chain longer than the form can hold (an imported style) is never
+    // replaced by the part of it the form showed.
+    if style.parsed_effects().is_ok_and(|stored| stored.len() > MAX_EFFECTS) {
+        errors.push(ValidationError::form(format!(
+            "This style has more than {MAX_EFFECTS} effects, more than this form holds; change it through a configuration import."
+        )));
+    }
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, STYLE_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -1106,22 +1119,7 @@ fn read_set(
         changed: 0,
     };
     // Each refusal on the field it is about.
-    for message in set.validate() {
-        let field = if message.contains("machine name") {
-            "name"
-        } else if message.contains("label") {
-            "label"
-        } else if message.contains("fallback") {
-            "fallback_width"
-        } else if message.contains("width") {
-            "widths"
-        } else if message.contains("format") {
-            "formats"
-        } else if message.contains("fit") || message.contains("crops") {
-            "fit"
-        } else {
-            "ratio"
-        };
+    for (field, message) in set.validate() {
         if !errors
             .iter()
             .any(|e: &ValidationError| e.field.as_deref() == Some(field))

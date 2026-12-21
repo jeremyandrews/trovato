@@ -764,8 +764,8 @@ impl FileService {
     /// set declares and `Permanent`, through [`Self::store_within_ceiling`].
     ///
     /// Storing an id that already exists keeps its storage URI, rewrites the
-    /// bytes only when they changed, and touches the row only when something in
-    /// it changed, so re-importing an unchanged config set changes nothing.
+    /// bytes only when they changed (removing the derivatives made of the old
+    /// ones), and touches the row only when something in it changed, so re-importing an unchanged config set changes nothing.
     pub async fn store(&self, file: StoreFile<'_>) -> Result<UploadResult> {
         let limit = self.try_upload_limit(file.owner_id, file.mime_type).await?;
         Self::check_size(file.data.len(), limit)?;
@@ -905,6 +905,12 @@ impl FileService {
                 warn!(error = %format!("{cleanup:#}"), uri = %uri, "failed to remove the bytes of an upload whose record was not written");
             }
             return Err(anyhow::Error::new(e).context("failed to write file record"));
+        }
+
+        // New bytes at a URI that had others: every derivative made of the old
+        // ones goes, so the next request makes it again from these.
+        if bytes_changed && !is_new {
+            self.remove_derivatives(&uri).await;
         }
 
         let url = self.storage.public_url(&uri);
@@ -1409,6 +1415,27 @@ impl FileService {
             }
         }
         Ok(removed)
+    }
+
+    /// Remove every stored derivative of the original at `uri`, in every
+    /// style directory, versioned or not: its bytes changed, so none of them
+    /// shows it any more. A failure is logged; the derivative it leaves is
+    /// served until the style's next version.
+    async fn remove_derivatives(&self, uri: &str) {
+        let styles = match self.storage.stored_styles().await {
+            Ok(styles) => styles,
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), uri = %uri, "failed to list derivatives to remove");
+                return;
+            }
+        };
+        let path = uri.strip_prefix("local://").unwrap_or(uri);
+        for name in &styles {
+            let copy = crate::services::image_style::derivative_uri(name, path);
+            if let Err(e) = self.storage.delete(&copy).await {
+                warn!(error = %format!("{e:#}"), uri = %copy, "failed to remove an old derivative");
+            }
+        }
     }
 
     /// Record the upright size of the managed image at `uri` from its bytes

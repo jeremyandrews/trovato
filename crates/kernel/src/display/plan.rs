@@ -284,9 +284,7 @@ pub struct DisplayInput<'a> {
 /// no value, or a value its look cannot draw, is in it with nothing to draw.
 pub fn plan_display(input: &DisplayInput<'_>) -> DisplayTree {
     let mut lens = plan_lens(input);
-    if input.context.eager_first_image {
-        mark_first_image_eager(&mut lens);
-    }
+    let eager_image = input.context.eager_first_image && mark_first_image_eager(&mut lens);
     let mut tags = BTreeSet::new();
     collect_tags(&lens, &mut tags);
     let mut behaviours = std::collections::BTreeSet::new();
@@ -296,29 +294,61 @@ pub fn plan_display(input: &DisplayInput<'_>) -> DisplayTree {
         cache_tags: tags.into_iter().collect(),
         behaviours,
         page_heading: input.support.page_heading,
+        eager_image,
     }
 }
 
 /// The looks whose values are images the plan may mark eager.
 const IMAGE_LOOKS: &[&str] = &["image", "image_background"];
 
-/// Mark the first image `node` draws, in drawing order, as the page's first
-/// (`docs/design/display.md`, section 5): eager, fetched first. Only that
-/// one; a carousel or gallery keeps its images lazy.
-fn mark_first_image_eager(node: &mut LensNode) {
+/// The looks whose one value holds its images in `images`, the first drawn
+/// first (a gallery's first thumbnail, a carousel's first slide).
+const IMAGES_LOOKS: &[&str] = &["image_gallery", "image_carousel"];
+
+/// Mark the first image `node` draws, in drawing order and through the lenses
+/// nested in it, as the page's first (`docs/design/display.md`, section 5):
+/// eager, fetched first. Only that one; a gallery's or carousel's later
+/// images stay lazy. Whether it found one to mark.
+fn mark_first_image_eager(node: &mut LensNode) -> bool {
+    fn mark(image: &mut Value) -> bool {
+        let Some(image) = image.as_object_mut() else {
+            return false;
+        };
+        image.insert("eager".to_string(), Value::Bool(true));
+        image.insert("high_priority".to_string(), Value::Bool(true));
+        true
+    }
     for field in node.fields_mut() {
-        if !IMAGE_LOOKS.contains(&field.look.as_str()) {
-            continue;
-        }
-        if let Prepared::Values { values } = &mut field.values
-            && let Some(first) = values.first_mut()
-            && let Some(image) = first.as_object_mut()
-        {
-            image.insert("eager".to_string(), Value::Bool(true));
-            image.insert("high_priority".to_string(), Value::Bool(true));
-            return;
+        match &mut field.values {
+            Prepared::Values { values } if IMAGE_LOOKS.contains(&field.look.as_str()) => {
+                if values.first_mut().is_some_and(mark) {
+                    return true;
+                }
+            }
+            Prepared::Values { values } if IMAGES_LOOKS.contains(&field.look.as_str()) => {
+                if values
+                    .first_mut()
+                    .and_then(|v| v.get_mut("images"))
+                    .and_then(Value::as_array_mut)
+                    .and_then(|images| images.first_mut())
+                    .is_some_and(mark)
+                {
+                    return true;
+                }
+            }
+            Prepared::Targets { targets } => {
+                for target in targets.iter_mut() {
+                    if let Target::Lens { node } = target
+                        && mark_first_image_eager(node)
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
         }
     }
+    false
 }
 
 /// The behaviours the looks and groups of `node`, and of every lens nested

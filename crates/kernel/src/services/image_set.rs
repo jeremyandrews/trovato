@@ -146,16 +146,7 @@ impl ImageSet {
 
     /// The address of `path`'s derivative `width` wide in `format`.
     pub fn url(&self, path: &str, width: u32, format: Format) -> String {
-        let effects = if self.name.is_empty() {
-            vec![ImageEffect {
-                effect_type: "scale".to_string(),
-                width: Some(width),
-                height: None,
-                output_format: Some(format.token().to_string()),
-            }]
-        } else {
-            self.effects(width, format)
-        };
+        let effects = self.effects(width, format);
         format!(
             "/files/styles/{}/{}",
             image_style::segment(
@@ -193,39 +184,40 @@ impl ImageSet {
     }
 
     /// What a site builder's edit would store, refused with every reason at
-    /// once.
-    pub fn validate(&self) -> Vec<String> {
+    /// once, each with the form field it is about.
+    pub fn validate(&self) -> Vec<(&'static str, String)> {
         let mut errors = Vec::new();
+        let mut err = |field: &'static str, message: String| errors.push((field, message));
         if !is_set_name(&self.name) {
-            errors.push(
+            err("name", 
                 "The machine name must be lowercase letters, digits and underscores, starting with a letter."
                     .to_string(),
             );
         }
         if self.label.trim().is_empty() {
-            errors.push("The label is required.".to_string());
+            err("label", "The label is required.".to_string());
         }
         if self.widths.is_empty() {
-            errors.push("List at least one width.".to_string());
+            err("widths", "List at least one width.".to_string());
         }
         if self.widths.len() > MAX_WIDTHS {
-            errors.push(format!("List at most {MAX_WIDTHS} widths."));
+            err("widths", format!("List at most {MAX_WIDTHS} widths."));
         }
         if self.widths.iter().any(|w| *w == 0 || *w > MAX_DIMENSION) {
-            errors.push(format!("Every width must be 1 to {MAX_DIMENSION} pixels."));
+            err("widths", format!("Every width must be 1 to {MAX_DIMENSION} pixels."));
         }
         if self.formats.is_empty() {
-            errors.push("Choose at least one format.".to_string());
+            err("formats", "Choose at least one format.".to_string());
         }
         if self
             .formats
             .iter()
             .any(|f| f != ORIGINAL && Format::parse(f).is_none_or(|p| p.token() != f))
         {
-            errors.push("A format must be avif, webp, jpeg, png or original.".to_string());
+            err("formats", "A format must be avif, webp, jpeg, png or original.".to_string());
         }
         if self.fallback_width < 1 || self.fallback_width > MAX_DIMENSION as i32 {
-            errors.push(format!(
+            err("fallback_width", format!(
                 "The fallback width must be 1 to {MAX_DIMENSION} pixels."
             ));
         }
@@ -234,13 +226,13 @@ impl ImageSet {
                 .iter()
                 .any(|r| *r == self.ratio && *r != "auto")
         {
-            errors.push("The ratio must be original or one of the aspect ratios.".to_string());
+            err("ratio", "The ratio must be original or one of the aspect ratios.".to_string());
         }
         if !matches!(self.fit.as_str(), "scale" | "crop") {
-            errors.push("The fit must be scale or crop.".to_string());
+            err("fit", "The fit must be scale or crop.".to_string());
         }
         if self.fit == "crop" && self.ratio_parts().is_none() {
-            errors.push("A set that crops needs a ratio.".to_string());
+            err("ratio", "A set that crops needs a ratio.".to_string());
         }
         if let Some((rw, rh)) = self.crop()
             && self
@@ -248,7 +240,7 @@ impl ImageSet {
                 .iter()
                 .any(|w| u64::from(*w) * u64::from(rh) > u64::from(MAX_DIMENSION) * u64::from(rw))
         {
-            errors.push(format!(
+            err("widths", format!(
                 "A width cropped to the ratio would be taller than {MAX_DIMENSION} pixels."
             ));
         }
@@ -410,20 +402,47 @@ pub struct Picture {
     pub height: Option<u32>,
 }
 
-/// The widths of `set` worth making of `file`: none wider than the original
-/// (nor, when the set crops, taller), and always at least the smallest.
+/// The pixel width of the derivative `width` wide that `set` makes of
+/// `file`: `width`, except where scaling to it would make an image taller
+/// than [`MAX_DIMENSION`], which the scale effect fits inside that height
+/// (as `image`'s `resize` does), so a `w` descriptor is the encoded width.
+fn made_width(set: &ImageSet, file: &PictureFile<'_>, width: u32) -> u32 {
+    match (set.crop(), file.width, file.height) {
+        (None, Some(ow), Some(oh)) if ow > 0 && oh > 0 => {
+            let ratio = f64::from(width) / f64::from(ow);
+            if (f64::from(oh) * ratio) as u32 <= MAX_DIMENSION {
+                width
+            } else {
+                ((f64::from(ow) * f64::from(MAX_DIMENSION) / f64::from(oh)).round() as u32).max(1)
+            }
+        }
+        _ => width,
+    }
+}
+
+/// Whether the derivative `width` wide is worth making of `file`: no wider
+/// than the original (nor, when the set crops, taller), and made at that
+/// width (not narrowed by the height limit).
+fn fits(set: &ImageSet, file: &PictureFile<'_>, width: u32) -> bool {
+    file.width.is_none_or(|ow| width <= ow)
+        && match (set.crop(), file.height) {
+            (Some(ratio), Some(oh)) => ImageSet::crop_height(width, ratio) <= oh,
+            _ => true,
+        }
+        && made_width(set, file, width) == width
+}
+
+/// The widths of `set` worth making of `file` ([`fits`]), and always at
+/// least the smallest.
 fn useful_widths(set: &ImageSet, file: &PictureFile<'_>) -> Vec<u32> {
     let mut widths = set.widths.clone();
     widths.sort_unstable();
     widths.dedup();
-    let fits = |w: u32| {
-        file.width.is_none_or(|ow| w <= ow)
-            && match (set.crop(), file.height) {
-                (Some(ratio), Some(oh)) => ImageSet::crop_height(w, ratio) <= oh,
-                _ => true,
-            }
-    };
-    let kept: Vec<u32> = widths.iter().copied().filter(|w| fits(*w)).collect();
+    let kept: Vec<u32> = widths
+        .iter()
+        .copied()
+        .filter(|w| fits(set, file, *w))
+        .collect();
     if kept.is_empty() {
         widths.into_iter().take(1).collect()
     } else {
@@ -436,19 +455,30 @@ pub fn picture(set: &ImageSet, file: &PictureFile<'_>, sizes: &str) -> Picture {
     let widths = useful_widths(set, file);
     let formats = set.formats_for(file.mime, file.path);
     let fallback = u32::try_from(set.fallback_width).unwrap_or(0);
-    // The fallback is the set's fallback width when it is made, else the
-    // widest width made below it, else the smallest.
-    let src_width = widths
-        .iter()
-        .copied()
-        .filter(|w| *w <= fallback)
-        .max()
-        .or_else(|| widths.first().copied())
-        .unwrap_or(fallback);
+    // The fallback is the set's fallback width when it is worth making,
+    // listed or not (the route makes it either way), else the widest width
+    // made below it, else the smallest.
+    let src_width = if fallback > 0 && fits(set, file, fallback) {
+        fallback
+    } else {
+        widths
+            .iter()
+            .copied()
+            .filter(|w| *w <= fallback)
+            .max()
+            .or_else(|| widths.first().copied())
+            .unwrap_or(fallback)
+    };
     let srcset = |format: Format| {
         widths
             .iter()
-            .map(|w| format!("{} {w}w", set.url(file.path, *w, format)))
+            .map(|w| {
+                format!(
+                    "{} {}w",
+                    set.url(file.path, *w, format),
+                    made_width(set, file, *w)
+                )
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -461,7 +491,7 @@ pub fn picture(set: &ImageSet, file: &PictureFile<'_>, sizes: &str) -> Picture {
             Some(ImageSet::crop_height(src_width, ratio)),
         ),
         (None, Some(ow), Some(oh)) => {
-            let shown = src_width.min(ow);
+            let shown = made_width(set, file, src_width).min(ow);
             let h = ((u64::from(oh) * u64::from(shown) + u64::from(ow) / 2) / u64::from(ow.max(1)))
                 .max(1) as u32;
             (Some(shown), Some(h))
@@ -559,18 +589,18 @@ pub fn responsive_image(
             if url.is_empty() {
                 return String::new();
             }
-            let path = if url.contains("://") || url.starts_with("//") {
-                None
-            } else {
-                Some(
-                    url.strip_prefix("/files/")
-                        .unwrap_or_else(|| url.trim_start_matches('/')),
-                )
-            };
+            // Only a file store address names an original, by its decoded
+            // path (the derivative URL encodes it again); any other address
+            // is drawn as it is.
+            let path = url
+                .strip_prefix("/files/")
+                .map(|rest| rest.split(['?', '#']).next().unwrap_or_default())
+                .and_then(|rest| urlencoding::decode(rest).ok())
+                .map(std::borrow::Cow::into_owned);
             owned = serde_json::json!({
                 "url": url,
                 "path": path,
-                "mime": path.and_then(Format::of_path).map(Format::mime),
+                "mime": path.as_deref().and_then(Format::of_path).map(Format::mime),
             });
             &owned
         }

@@ -523,6 +523,7 @@ pub async fn render(
             .collect(),
         ..Listing::default()
     };
+    let mut eager_pending = options.eager_first_image;
     for (index, row) in rows.into_iter().enumerate() {
         let Some((definitions, resolved, type_label)) = by_type.get(&row.item_type) else {
             continue;
@@ -543,9 +544,10 @@ pub async fn render(
             definitions: definitions.clone(),
             meta,
         };
-        // The page's first image is the first row's.
+        // The page's first image is the first the rows draw: a row that
+        // draws none passes the mark to the next.
         let first_context;
-        let row_context = if index == 0 && options.eager_first_image {
+        let row_context = if eager_pending {
             first_context = Context {
                 eager_first_image: true,
                 ..context.clone()
@@ -565,6 +567,7 @@ pub async fn render(
             path: TraversalPath::starting_at(item.id),
         };
         let mut tree = plan::plan_display(&input);
+        eager_pending &= !tree.eager_image;
         draw::draw(&mut tree, theme);
         // Only a row template reads the log; a caller drawing none (a feed)
         // skips its formatting.
