@@ -32,11 +32,12 @@ for (const option of options) {
       try {
         await useSettings({ palette: palettes[0], ...option });
       } catch (error) {
-        // A face the font budget refuses beside the theme's other default
-        // face is a pair no owner can save: it is swept beside the system
-        // stack instead.
+        // A face the font budget or the family cap (with a web code face,
+        // two web families are the most) refuses beside the theme's other
+        // default face is a pair no owner can save: it is swept beside the
+        // system stack instead.
         const [face] = Object.keys(option);
-        if (!/font budget/.test(error.message) || !(face in defaultFaces)) throw error;
+        if (!/font budget|web font families/.test(error.message) || !(face in defaultFaces)) throw error;
         const other = face === 'font_heading' ? 'font_body' : 'font_heading';
         await useSettings({ palette: palettes[0], ...option, [other]: 'system-sans' });
       }

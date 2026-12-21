@@ -3704,13 +3704,13 @@ its linked title only. `filtered_html` dropped `<caption>`.
   named by its caption, or "Table" without one; `base.css` scrolls it on
   its own (`overflow-x: auto`). `filtered_html` keeps `<caption>` (code and
   a migration for an unedited stored row).
-- **Font budget:** `font_budget_kb = 165`: Public Sans roman 34 KB and
-  italic 36 KB with JetBrains Mono roman 93 KB, 163 KB. The fonts offered
-  are Public Sans and the two system stacks. Atkinson Hyperlegible Next was
-  dropped: beside Public Sans and the code face it makes three web families,
-  which a write refuses ("Site fonts"), so an owner could only choose it as
-  heading and body together, and the option sweep, which sets one field at
-  a time, could not set it at all.
+- **Font budget:** `font_budget_kb = 195`. The defaults load 163 KB (Public
+  Sans roman 34 and italic 36, JetBrains Mono roman 93); Atkinson
+  Hyperlegible Next, which every theme offers, as heading and body beside
+  the code face loads 195 KB. Atkinson beside Public Sans makes three web
+  families with the code face, which a write refuses ("Site fonts"), so the
+  option sweep now pairs a face the family cap refuses beside the system
+  stack, as it already did for one the budget refuses.
 - **Palettes.** Terminale, Carta and Fosforo carry the design's key values;
   the other tokens are derived by the rules above, `--surface-header` 0.06
   lightness off the page in its own hue (darker in light, lighter in dark),
