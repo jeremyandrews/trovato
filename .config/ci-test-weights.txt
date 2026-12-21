@@ -315,7 +315,7 @@ trovato-kernel::pagefind_fragment_test 4.0
 trovato-kernel::password_policy_test 9.5
 trovato-kernel::password_reset_pages_test 3.8 0.7
 trovato-kernel::password_reset_test 4.0
-trovato-kernel::performance_test 153.6 0.1
+trovato-kernel::performance_test 42.2 0.1
 trovato-kernel::permission_grid_save_test 16.3
 trovato-kernel::permission_route_walk_test 178.3
 trovato-kernel::plugin_access_input_test 7.1

@@ -83,6 +83,10 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   times (5 for those past a sample of 40), two processes at once, shuffled,
   before it can merge
   ([docs/testing-ci.md](docs/testing-ci.md#tests-that-never-flake)).
+- A kernel migration is created with `./scripts/new-migration.sh <name>`, never
+  named by hand; when its version collides or no longer sorts after `main`'s,
+  renumber your branch's own file with `--renumber`, never one already on `main`
+  ([CONTRIBUTING.md](CONTRIBUTING.md#adding-a-kernel-migration)).
 - Every migration leaves the previous release working: expand now, contract in a
   later release ([docs/design/upgrades-and-probes.md](docs/design/upgrades-and-probes.md#3-the-compatibility-rule-expand-then-contract)).
 - No `.unwrap()` in production code; use `.expect("reason")` with a `# Panics`

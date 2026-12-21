@@ -661,6 +661,96 @@ mod tests {
         );
     }
 
+    /// The messages for every kernel migration version two or more files
+    /// share, naming each file and how to renumber. sqlx keys
+    /// `_sqlx_migrations` by the number before the first `_`, so a shared
+    /// one fails every startup with a primary key error, far from its cause.
+    fn version_collisions(file_names: &[String]) -> Vec<String> {
+        let mut by_version: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for name in file_names {
+            if let Some((version, _)) = name.split_once('_') {
+                by_version.entry(version).or_default().push(name);
+            }
+        }
+        by_version
+            .into_iter()
+            .filter(|(_, files)| files.len() > 1)
+            .map(|(version, mut files)| {
+                files.sort_unstable();
+                let listed = files
+                    .iter()
+                    .map(|f| format!("crates/kernel/migrations/{f}"))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                format!(
+                    "version {version} is used by {listed}. Renumber the one your branch \
+                     added, never one already on main: \
+                     scripts/new-migration.sh --renumber crates/kernel/migrations/<that file>"
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_shared_version_names_both_files_and_says_how_to_renumber() {
+        let names: Vec<String> = [
+            "20261231003601_a.sql",
+            "20261231003601_b.sql",
+            "20261231003602_c.sql",
+        ]
+        .map(String::from)
+        .to_vec();
+        let found = version_collisions(&names);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("crates/kernel/migrations/20261231003601_a.sql")
+                && found[0].contains("crates/kernel/migrations/20261231003601_b.sql")
+                && found[0].contains("scripts/new-migration.sh --renumber"),
+            "{}",
+            found[0]
+        );
+        assert!(version_collisions(&names[1..]).is_empty());
+    }
+
+    /// Every kernel migration has its own 14 digit version, so sqlx can
+    /// record each one. `scripts/new-migration.sh` names a new file so that
+    /// this holds; a collision fails here, in the pull request, before any
+    /// database test reaches the primary key error (B623).
+    #[test]
+    fn migration_versions_are_unique() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut names = Vec::new();
+        let mut malformed = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("read crates/kernel/migrations") {
+            let name = entry
+                .expect("read a migrations entry")
+                .file_name()
+                .to_string_lossy()
+                .to_string();
+            if !name.ends_with(".sql") {
+                continue;
+            }
+            let version = name.split_once('_').map_or("", |(v, _)| v);
+            if version.len() != 14 || !version.bytes().all(|b| b.is_ascii_digit()) {
+                malformed.push(name.clone());
+            }
+            names.push(name);
+        }
+        assert!(
+            malformed.is_empty(),
+            "kernel migrations must be named <14 digit version>_<name>.sql; \
+             create one with scripts/new-migration.sh <name>: {malformed:?}"
+        );
+        let collisions = version_collisions(&names);
+        assert!(
+            collisions.is_empty(),
+            "kernel migrations share a version, which sqlx refuses at startup \
+             (CONTRIBUTING.md, \"Adding a kernel migration\"):\n{}",
+            collisions.join("\n")
+        );
+    }
+
     /// Kernel migrations newer than this were written under the rule; older
     /// ones are history and are not re-litigated.
     const KERNEL_CUTOFF: u64 = 20261127160002;

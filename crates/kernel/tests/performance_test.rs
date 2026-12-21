@@ -22,7 +22,10 @@ use common::run_test;
 /// Held by a test that adds a comment row for a while (the measured comment
 /// post, BG18), by the test that adds items for a while (the media reference
 /// pages, B459) and by the test that counts the generated site's comments and
-/// revisions: the tests in a target run in parallel.
+/// revisions: the tests in a target run in parallel. A lock of this process
+/// alone is enough: the rows are the performance site's, on a scratch
+/// database each process makes for itself, so another process (the flake
+/// gate's other lane) never writes them.
 static COMMENT_ROWS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const BOTH: [Caches; 2] = [Caches::Cold, Caches::Warm];
@@ -559,10 +562,10 @@ fn one_more_query_on_the_item_page_fails_its_test() {
             return;
         }
         let expected = expected(&visit.key).expect("item.anonymous.warm is recorded");
-        assert_eq!(visit.counts.queries, expected.queries + 1);
         let diff = expected
             .mismatch(&visit.counts)
             .expect("one more query must not match the recorded counts");
+        assert_eq!(visit.counts.queries, expected.queries + 1, "{diff}");
         assert!(
             diff.contains(&format!(
                 "queries: expected {}, got {}",
@@ -584,6 +587,37 @@ fn one_more_query_on_the_item_page_fails_its_test() {
             caught.is_err(),
             "check() accepted a page doing one more query"
         );
+    });
+}
+
+/// A write that lets go of the site with its cache generation bump still on
+/// the way does not reach the next test's warm visit (B575ai). The site
+/// settings are written as the promoted front page test writes them (the
+/// value they hold, so nothing else changes), and the site is let go at once:
+/// the watcher's clear of the settings then emptied the view counter's cached
+/// setting between the item page's warm-up and its measured request, which
+/// read it again. The turn the visit takes is given only once every bump has
+/// been acted on.
+#[test]
+fn a_settings_write_just_before_does_not_reach_a_warm_visit() {
+    use trovato_kernel::models::SiteConfig;
+    run_test(async {
+        let site = shared_site();
+        let path = site.item_path.clone();
+        {
+            let _alone = site.alone().await;
+            let configured = SiteConfig::front_page(&site.app.db)
+                .await
+                .expect("read the front page")
+                .unwrap_or_default();
+            SiteConfig::set_front_page(&site.app.db, &configured)
+                .await
+                .expect("write the front page");
+        }
+        let visit = site
+            .visit("item", Visitor::Anonymous, Caches::Warm, &path)
+            .await;
+        check(&visit);
     });
 }
 
@@ -1349,7 +1383,7 @@ fn a_lens_listing_costs_the_same_at_5_and_20_rows() {
         for query in &queries {
             let gather = std::sync::Arc::clone(app.state.gather());
             let id = query.query_id.clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = gather.delete_query(&id).await;
             });
             app.state
@@ -1465,7 +1499,7 @@ fn a_grid_and_a_table_cost_the_same_at_5_and_20_rows() {
         for query in &queries {
             let gather = std::sync::Arc::clone(app.state.gather());
             let id = query.query_id.clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = gather.delete_query(&id).await;
             });
             app.state
@@ -1626,7 +1660,7 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
         for query in &queries {
             let gather = std::sync::Arc::clone(app.state.gather());
             let id = query.query_id.clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = gather.delete_query(&id).await;
             });
             app.state
@@ -1733,7 +1767,8 @@ fn the_promoted_front_page_costs_the_same_at_5_and_10_items() {
             let state = app.state.clone();
             let posts = posts.clone();
             let configured = configured.clone();
-            common::defer_cleanup(move || async move {
+            // Its front page write bumps the site settings' generation.
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = sqlx::query("UPDATE item SET promote = 0 WHERE id = ANY($1)")
                     .bind(&posts)
                     .execute(&pool)

@@ -251,13 +251,14 @@ async fn ensure_some_content(app: &TestApp) {
 const BULK_FORM_ID: &str = "content_bulk_form";
 
 /// The bulk form's `_token` and `_form_build_id`, from the content list. A
-/// viewer offered no bulk action has no bulk form: the page's token then, with
-/// no build id, which the permission checks refuse before the form is read.
+/// viewer offered no bulk action has no bulk form, and the page then carries
+/// no form token at all: the page's token if it has one, else none, with no
+/// build id, which the permission checks refuse before the form is read.
 fn bulk_fields(html: &str) -> String {
     if common::form_in(html, BULK_FORM_ID).is_some() {
         return common::form_fields(html, BULK_FORM_ID);
     }
-    let token = token_in(html).expect("the page carries a token");
+    let token = token_in(html).unwrap_or_default();
     format!("_token={}&_form_build_id=", urlencoding::encode(&token))
 }
 
