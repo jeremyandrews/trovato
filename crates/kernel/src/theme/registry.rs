@@ -503,6 +503,8 @@ pub async fn save_active(
             tenant,
         )
         .await?;
+        let note = format!("Chose {}", active.default);
+        super::site_theme::record(&mut tx, tenant, Some(&note)).await?;
         tx.commit().await?;
         // Rebuild from what is stored, so the default tenant keeps the
         // settings it saved for the theme it now uses. If the read fails,

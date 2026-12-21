@@ -220,6 +220,8 @@ pub const SITE_TAGGED_TABLES: &[&str] = &[
     "group_membership_role",
     "site_item_type",
     "site_text_format",
+    "site_theme_revision",
+    "site_theme_live",
     "item_unique",
     "item_reference",
     "item_tag_index",

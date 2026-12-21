@@ -28,6 +28,11 @@
 //! stylesheet those settings compile to (`theme_css.<machine name>`, themes
 //! part (c)), and the map carries it, so a page links its site's sheet
 //! without reading a row.
+//!
+//! A write to a site's look (`theme_default`, `theme_settings.*`) also
+//! records, in that transaction, a revision of the site's own theme
+//! ([`super::site_theme`]), and the map takes each site's look from its live
+//! revision; the rows stay in step for servers on the previous release.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -506,7 +511,11 @@ pub async fn read_rows(pool: &sqlx::PgPool) -> anyhow::Result<Vec<ThemeRow>> {
 /// use is kept and `false` returned, so a generation watcher retries. The
 /// caller holds `engine.lock_applying()`.
 pub(crate) async fn rebuild_locked(pool: &sqlx::PgPool, engine: &super::ThemeEngine) -> bool {
-    match read_rows(pool).await {
+    let rows = match read_rows(pool).await {
+        Ok(rows) => super::site_theme::live_rows(pool, rows).await,
+        Err(e) => Err(e),
+    };
+    match rows {
         Ok(rows) => {
             let previous = engine.map();
             engine.set_map(build_map_reusing(&engine.themes(), &rows, Some(&previous)));
@@ -662,10 +671,13 @@ pub async fn write(
     // For a settings write: the theme and the hash of the sheet the settings
     // compile to, stored in the same transaction.
     let mut sheet: Option<(&str, String)> = None;
+    // For a write to the site's look: the note of the revision it records.
+    let mut note = None;
     let stored = match key {
         DEFAULT_THEME_KEY => {
             let name = string(&value, key)?;
             check_stored_choice(pool, &themes, tenant, &name).await?;
+            note = Some(format!("Chose {name}"));
             Value::String(name)
         }
         THEMES_EXTRA_KEY => {
@@ -742,6 +754,7 @@ pub async fn write(
                 theme.schema.font_code,
             );
             sheet = Some((name, sheet_hash(&css)));
+            note = Some(format!("Saved the settings for {name}"));
             settings.to_stored()
         }
     };
@@ -750,19 +763,17 @@ pub async fn write(
         // Ordered with every reload on this server (see
         // `ThemeEngine::lock_applying`).
         let _applying = engine.lock_applying().await;
-        match &sheet {
-            Some((theme, sha256)) => {
-                // The settings and the hash of their sheet, in one
-                // transaction: no server ever reads one without the other.
-                let mut tx = pool.begin().await.map_err(anyhow::Error::from)?;
-                crate::models::SiteConfig::set_in(&mut *tx, key, stored.clone(), tenant).await?;
-                store_saved_sheet(&mut *tx, tenant, theme, sha256).await?;
-                tx.commit().await.map_err(anyhow::Error::from)?;
-            }
-            None => {
-                crate::models::SiteConfig::set_in(pool, key, stored.clone(), tenant).await?;
-            }
+        // The row, the hash of its sheet and the site theme's revision, in
+        // one transaction: no server ever reads one without the others.
+        let mut tx = pool.begin().await.map_err(anyhow::Error::from)?;
+        crate::models::SiteConfig::set_in(&mut *tx, key, stored.clone(), tenant).await?;
+        if let Some((theme, sha256)) = &sheet {
+            store_saved_sheet(&mut *tx, tenant, theme, sha256).await?;
         }
+        if let Some(note) = &note {
+            super::site_theme::record(&mut tx, tenant, Some(note)).await?;
+        }
+        tx.commit().await.map_err(anyhow::Error::from)?;
         rebuild_locked(pool, engine).await;
     }
     // A site using a theme gets the tiles it places out of the box, once. A
