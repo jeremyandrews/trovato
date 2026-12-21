@@ -1875,7 +1875,7 @@ fn plan_unit(
 /// stated rule: per run, a unit running `n` selected tests and its
 /// neighbours costs `@per_target`, its start (`START_SECONDS`, at most its
 /// weight) and the rest of its weight (or `@default`) times
-/// `(n + neighbours) / listed`.
+/// `PARALLEL_SHARE * (n + neighbours) / listed`, at most all of it.
 fn planned_seconds(units: &[Unit], costs: &Costs) -> f64 {
     let mut total = 0.0;
     for u in units {
@@ -1888,7 +1888,8 @@ fn planned_seconds(units: &[Unit], costs: &Costs) -> f64 {
             let listed = u.listed.max(running).max(1);
             let w = u.weight.unwrap_or(costs.default_weight);
             let start = super::plan::START_SECONDS.min(w);
-            total += costs.per_target + start + (w - start) * running as f64 / listed as f64;
+            let share = (super::plan::PARALLEL_SHARE * running as f64 / listed as f64).min(1.0);
+            total += costs.per_target + start + (w - start) * share;
         }
     }
     total
@@ -2009,14 +2010,10 @@ fn flake_budget_over_it_runs_the_changed_tests_first_and_never_past_it() {
             "{direct:?}"
         );
         // The changed tests get every run that fits before any other test
-        // gets one: one run more of them would not fit.
+        // gets one: one run more of them alone would not fit. (Another test
+        // may still run when it costs nothing more: one of a target that
+        // already runs whole.)
         if plan.direct_runs < RUNS {
-            assert!(
-                runs.iter()
-                    .filter(|r| !r.1.starts_with("changed_"))
-                    .all(|r| r.2 == 0 || plan.direct_runs == RUNS),
-                "{budget}: {out}"
-            );
             let mut more = budget_units();
             for u in &mut more {
                 let d = u.direct.clone();
@@ -2058,10 +2055,12 @@ fn flake_budget_over_it_runs_the_changed_tests_first_and_never_past_it() {
             "{out}"
         );
     }
-    // The changed tests cost 86.7 s at RUNS (the light target's two of three
-    // tests, 5 s a run; one heavy test, 1 s a run): all twenty runs fit 150 s.
+    // The changed tests cost 183.3 s at RUNS (the light target whole, 5 s a
+    // run; one heavy test, 1.2 s + 98.8 s x 3 / 100 a run): all twenty runs
+    // fit 200 s, and the light target's other selected test costs nothing
+    // more.
     let mut units = budget_units();
-    let (plan, out) = plan_of(&mut units, 5, Some(150.0));
+    let (plan, out) = plan_of(&mut units, 5, Some(200.0));
     assert_eq!(plan.direct_runs, RUNS, "{out}");
     assert!(!plan.sample.is_empty(), "{out}");
 }
@@ -2136,12 +2135,14 @@ fn flake_budget_the_gate_runs_each_test_as_often_as_planned() {
     let f = Fake::new();
     let mut u = f.unit(&["changed", "h1", "h2", "h3"], &[]);
     u.direct = ["changed".to_string()].into_iter().collect();
-    u.weight = Some(4.0 + super::plan::START_SECONDS);
-    u.listed = 4;
-    // A run of this target costs its start and 1 s a test: the changed test
-    // 2.2 s a run, 44 s; one more at 20 runs, 64 s, and nothing else fits;
-    // within 69 s one more at 5 runs; within 84 s a third at 20.
-    for (budget, want_full, want_reduced) in [(64.0, 2, 0), (69.0, 2, 1), (84.0, 3, 0)] {
+    u.weight = Some(12.0 + super::plan::START_SECONDS);
+    u.listed = 12;
+    // A run of this target costs its start, 1.2 s, and 3 s a test (12 s
+    // over 12 tests, times PARALLEL_SHARE): the changed test 84 s over 20
+    // runs; one more at 20 runs 60 s more, at 5 runs 15 s.
+    for (budget, want_full, want_reduced) in
+        [(98.0, 1, 0), (99.0, 1, 1), (144.0, 2, 0), (204.0, 3, 0)]
+    {
         let f2 = Fake::new();
         let mut u2 = u.clone();
         u2.binary = f2.binary();
@@ -2480,16 +2481,13 @@ fn daily(day: u64, budget: f64) -> (Vec<Unit>, super::plan::DailyPlan, String) {
 
 #[test]
 fn flake_daily_slices_cover_every_test_once_over_the_stated_days_within_budget() {
-    // 30 x 8 s and, of the heavy target, its start and 40 of 100 shares of
-    // the rest, a run, 20 runs: 4800 s + 20 x (1.2 + 198.8 x 0.4) s; a day of
-    // 1000 s.
+    // 30 x 8 s and the heavy target whole (40 of 100 tests, times
+    // PARALLEL_SHARE, is all of it), a run, 20 runs: 4800 s + 4000 s; a day
+    // of 1000 s.
     let budget = 1000.0;
     let mut seen: std::collections::BTreeMap<(String, String), usize> = Default::default();
     let (_, first, _) = daily(0, budget);
-    assert!(
-        (first.estimate - (4800.0 + 20.0 * (1.2 + 198.8 * 0.4))).abs() < 1e-6,
-        "{first:?}"
-    );
+    assert!((first.estimate - 8800.0).abs() < 1e-6, "{first:?}");
     assert!(first.days >= DAILY_DAYS);
     for day in 0..first.days as u64 {
         let (units, plan, out) = daily(1000 + day, budget);

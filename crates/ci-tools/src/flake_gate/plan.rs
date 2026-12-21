@@ -7,8 +7,9 @@
 //! twice, which is what one run of the gate does (its two lanes). A process
 //! pair that runs `n` of the target's `listed` tests is charged its start,
 //! [`START_SECONDS`] (or the whole weight, when less), in full and
-//! `n / listed` of the rest, plus `@per_target`; so a whole target costs its
-//! weight, as in the shard partition. A target or unit test binary with no
+//! [`PARALLEL_SHARE`] times `n / listed` of the rest, at most all of it,
+//! plus `@per_target`; so a whole target costs its weight, as in the shard
+//! partition. A target or unit test binary with no
 //! weight is charged the file's `@default` (10 s), the weight the shard
 //! partition gives a target it does not list.
 
@@ -28,10 +29,16 @@ pub const DEFAULT_WEIGHT: f64 = 10.0;
 
 /// What starting one unit's two processes costs a run whatever share of its
 /// tests they run, seconds: the bundle binary's start and the test
-/// fixture's. Measured on B575am's pull request (run 50863026609): runs of
-/// 14 and 15 units took 30 to 35 s where the tests' shares of their weights
-/// planned about 15.6 s, about 1.1 s more a unit.
+/// fixture's (with [`PARALLEL_SHARE`], fitted on B575am's pull request).
 pub const START_SECONDS: f64 = 1.2;
+
+/// How much more of a target's weight a few of its tests cost than their
+/// share: the weight is the target's wall time with its tests four at a time
+/// (`--test-threads` on CI's four core runners), and a test run alone, or
+/// with a few, has none to overlap with. Fitted with [`START_SECONDS`] on
+/// B575am's pull request: run 50869662180 took 36 s a run where this
+/// plans 35.7 s, and run 50863026609 30 to 35 s where it plans 41.8 s.
+pub const PARALLEL_SHARE: f64 = 3.0;
 
 /// The file's `@default` and `@per_target`, in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -138,7 +145,8 @@ impl<'a> Tally<'a> {
         let running = n + unit.neighbours.len();
         let listed = unit.listed.max(running).max(1);
         let start = START_SECONDS.min(w);
-        self.costs.per_target + start + (w - start) * running as f64 / listed as f64
+        let share = (PARALLEL_SHARE * running as f64 / listed as f64).min(1.0);
+        self.costs.per_target + start + (w - start) * share
     }
 
     /// What giving `t` `runs` runs adds (more than it has now).

@@ -78,8 +78,9 @@
 //! selection's test time is estimated from .config/ci-test-weights.txt
 //! ([`plan`]: a target's seconds are its two CI passes, which is one run of
 //! two lanes; a process pair running `n` of the target's tests is charged
-//! its start, [`plan::START_SECONDS`], and that share of the rest, plus
-//! `@per_target`; a target with no weight, a unit test binary
+//! its start, [`plan::START_SECONDS`], and [`plan::PARALLEL_SHARE`] times
+//! that share of the rest, at most all of it, plus `@per_target`; a target
+//! with no weight, a unit test binary
 //! among them, is charged `@default`, 10 s). The budget is
 //! `FLAKE_GATE_BUDGET` seconds when set; else the planned load of the
 //! slowest of `FLAKE_GATE_SHARDS` Test shards (`scripts/ci-test-shard.sh`'s
