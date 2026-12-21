@@ -5522,9 +5522,14 @@ impl ItemService {
             .await)
     }
 
-    /// List published items promoted to the front page.
-    pub async fn list_promoted(&self, limit: i64, offset: i64) -> Result<Vec<Item>> {
-        Item::list_promoted(&self.inner.pool, limit, offset).await
+    /// List published items promoted to the front page, each with its
+    /// comment count.
+    pub async fn list_promoted(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<crate::models::item::Promoted>> {
+        Item::list_promoted_counted(&self.inner.pool, limit, offset).await
     }
 
     /// One page of the admin content listing and how many items match; see

@@ -87,6 +87,17 @@ pub struct Item {
     pub comment_mode: Option<String>,
 }
 
+/// A promoted item and its stored comment count
+/// ([`Item::list_promoted_counted`]).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Promoted {
+    /// The item.
+    #[sqlx(flatten)]
+    pub item: Item,
+    /// Its comment count, kept by a trigger on `comment`.
+    pub comment_count: i32,
+}
+
 /// Item revision record.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct ItemRevision {
@@ -437,8 +448,22 @@ impl Item {
     /// promoted item that sits behind that many newer published items is
     /// simply never seen, however many promoted items the site has.
     pub async fn list_promoted(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Self>> {
-        let items = sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE status = 1 AND promote = 1 AND stage_id = $1 AND {kind}{tenant} ORDER BY sticky DESC, created DESC LIMIT $2 OFFSET $3",
+        Ok(Self::list_promoted_counted(pool, limit, offset)
+            .await?
+            .into_iter()
+            .map(|p| p.item)
+            .collect())
+    }
+
+    /// [`Self::list_promoted`], each item with its stored comment count, in
+    /// the same statement.
+    pub async fn list_promoted_counted(
+        pool: &PgPool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Promoted>> {
+        let items = sqlx::query_as::<_, Promoted>(AssertSqlSafe(format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, comment_count FROM item WHERE status = 1 AND promote = 1 AND stage_id = $1 AND {kind}{tenant} ORDER BY sticky DESC, created DESC LIMIT $2 OFFSET $3",
             kind = crate::content::kind::listable_predicate(),
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))

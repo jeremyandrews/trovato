@@ -3,7 +3,8 @@
 //! teaser carries the list image, and how the posts are grouped.
 //!
 //! `full` draws the body; `cards` and `grid` draw cards; `dense` and
-//! `titles` one line each; `log` and `sections` the summary teaser. The
+//! `titles` one line each, `dense`'s rows with their brief
+//! ([`super::brief`]); `log` and `sections` the summary teaser. The
 //! list image shows only in `log`, `cards`, `sections` and `grid`, and only
 //! when the theme lists `featured_images` with it set to `on`. `titles` is
 //! grouped by year, newest first, with a heading per year; `sections` by
@@ -179,8 +180,9 @@ async fn first_categories<'a>(
 /// The groups of `rows` under `shape` (by year for `titles`, by the
 /// categories with the newest posts for `sections`, one group otherwise),
 /// and the first category labels the shape read: every row's for
-/// `sections`, and for `log` those of the rows with no `field_place`, whose
-/// place they are. Each costs one batched load; nothing else does.
+/// `sections` and `dense`, and for `log` those of the rows with no
+/// `field_place`, whose place they are. Each costs one batched load;
+/// nothing else does.
 pub async fn shape_groups(
     state: &crate::state::AppState,
     viewer: &crate::tap::UserContext,
@@ -188,7 +190,9 @@ pub async fn shape_groups(
     rows: &[Row],
 ) -> (Vec<Group>, HashMap<Uuid, String>) {
     let categories = match shape.post_list {
-        Some(PostList::Sections) => first_categories(state, viewer, rows).await,
+        Some(PostList::Sections | PostList::Dense) => {
+            first_categories(state, viewer, rows).await
+        }
         Some(PostList::Log) => {
             let placeless = rows
                 .iter()
@@ -259,8 +263,8 @@ pub const LEAD_STORIES: usize = 3;
 /// Draw `rows` (in the list's order, sticky first, each already cut by its
 /// field access filter) as the active theme's `post_list` asks: through its
 /// lens, with or without the list image, grouped. One more query, for the
-/// category labels, only for `sections`, and for `log` when a post has no
-/// place. With `lead`, the first [`LEAD_STORIES`] rows are drawn above the
+/// category labels, only for `sections` and `dense`, and for `log` when a
+/// post has no place. With `lead`, the first [`LEAD_STORIES`] rows are drawn above the
 /// list instead of in it, so none appears twice, and through the summary
 /// lens whatever the list's, in the same batch. `also_files` are resolved
 /// in the rows' file lookup and returned in [`Drawn::files`].
@@ -292,6 +296,7 @@ pub async fn render(
     options.image = Some(shape.image);
     options.categories = Some(&categories);
     options.also_files = also_files;
+    options.brief = shape.post_list == Some(PostList::Dense);
     // The lead stories keep their shape whatever the list's: a summary, with
     // its photo unless list images are off.
     if held > 0 {
@@ -393,6 +398,7 @@ mod tests {
                 ..ItemMeta::default()
             },
             files: HashMap::new(),
+            comments: None,
         }
     }
 

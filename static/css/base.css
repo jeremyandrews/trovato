@@ -1330,6 +1330,13 @@ pre .tok-comment { color: var(--code-comment); }
     flex-shrink: 0;
 }
 
+/* A table in text scrolls inside its own box, never the page
+   (display::format::scroll_tables); the box takes keyboard focus. */
+.table-scroll {
+    max-width: 100%;
+    overflow-x: auto;
+}
+
 /* Regions (templates/elements/region.html, docs/design/themes.md "Regions").
    Every standard region has a style here, built from the palette's custom
    properties only, so a theme's light and dark palettes carry through. A

@@ -280,6 +280,71 @@ fn trim_entity_text(text: &str, left: usize, unit: Unit) -> (String, bool) {
     }
 }
 
+/// `html` (markup already through its text format) with each outermost
+/// table inside a box that scrolls it, never the page: focusable, so a
+/// keyboard can scroll it, and a region named by the table's caption, or
+/// `unnamed` for a table without one.
+pub fn scroll_tables(html: &str, unnamed: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = find_open(rest, "<table") {
+        let end = start + table_len(&rest[start..]);
+        let table = &rest[start..end];
+        let caption = table
+            .find("<caption")
+            .filter(|at| find_open(&table[6..], "<table").is_none_or(|inner| *at < inner + 6))
+            .and_then(|at| {
+                let inner = &table[at..];
+                Some(&inner[inner.find('>')? + 1..inner.find("</caption>")?])
+            })
+            .map(crate::content::page_meta::plain_text)
+            .filter(|name| !name.is_empty());
+        out.push_str(&rest[..start]);
+        out.push_str(&format!(
+            "<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"{}\">{table}</div>",
+            crate::routes::helpers::html_escape(caption.as_deref().unwrap_or(unnamed))
+        ));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where the element `open` (`<table`) starts in `html`: its name followed
+/// by a space or `>`, so `<tbody` is not `<table`.
+fn find_open(html: &str, open: &str) -> Option<usize> {
+    html.match_indices(open)
+        .find(|(at, _)| matches!(html.as_bytes().get(at + open.len()), Some(b' ' | b'>')))
+        .map(|(at, _)| at)
+}
+
+/// The length of the table `html` starts with, through the `</table>` that
+/// closes it (nested tables counted), or all of `html` when none does.
+fn table_len(html: &str) -> usize {
+    let mut depth = 0usize;
+    let mut at = 0;
+    while at < html.len() {
+        let rest = &html[at..];
+        let open = find_open(rest, "<table");
+        let close = rest.find("</table>");
+        match (open, close) {
+            (Some(o), Some(c)) if o < c => {
+                depth += 1;
+                at += o + 1;
+            }
+            (_, Some(c)) => {
+                at += c + "</table>".len();
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return at;
+                }
+            }
+            _ => break,
+        }
+    }
+    html.len()
+}
+
 /// The decimal and thousands separators of a locale.
 pub fn separators(locale: &str) -> (char, char) {
     match locale.split('-').next().unwrap_or(locale) {

@@ -686,7 +686,10 @@ fn prepare(
                 },
             };
             Prepared::Formatted {
-                html: FilterPipeline::for_format(format).process(text),
+                html: super::format::scroll_tables(
+                    &FilterPipeline::for_format(format).process(text),
+                    &crate::i18n::text("Table", &[]),
+                ),
             }
         }
         "text_plain" => {

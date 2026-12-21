@@ -668,10 +668,16 @@ body = '''
 machine_name = "kernel"
 name = "Kernel Weekly"
 authors = ["karin"]
+categories = ["Memory", "Scheduler", "Rust", "Filesystems", "Drivers", "Networking", "Releases", "Process"]
+index = "Topics"
+# A news site's week is the current one: its posts move so the newest is
+# from yesterday, keeping their days apart and their times of day.
+recent = true
 
 [[site.post]]
 title = "Merge window notes: a new reclaim heuristic lands in mm"
 author = "karin"
+category = "Memory"
 date = "2025-11-24 09:00"
 body = '''
 <p>The memory management pull for this cycle carries the patch set this site has followed since the summer: a change to how the page reclaim path picks between anonymous and file backed pages when a cgroup is close to its limit.</p>
@@ -896,8 +902,138 @@ by = "oskar"
 text = "Bookmarked. This is the clearest explanation of get_scan_count I have read."
 
 [[site.post]]
+title = "Stable update: what the 412 patches fix"
+author = "karin"
+category = "Releases"
+date = "2025-11-23 08:00"
+body = '''
+<p>The latest stable update is one of the larger ones this year. Most of it is driver fixes; three changes deserve a closer look: a use after free in the USB gadget layer, a missed wakeup in the futex code, and a regression in how ext4 reports free space on very large filesystems.</p>
+'''
+
+[[site.post.comment]]
+by = "oskar"
+text = "The free space regression bit us on a 60 TB array. Good to see it fixed."
+
+[[site.post.comment]]
+by = "priya"
+depth = 1
+text = "Was it reporting too little or too much?"
+
+[[site.post.comment]]
+by = "oskar"
+depth = 2
+text = "Too little, by about the size of one flex group. Enough to trip our alerts every night."
+
+[[site.post.comment]]
+by = "mei"
+text = "412 patches and the changelog still fits on one screen if you skip the drivers."
+
+[[site.post]]
+title = "Ask Kernel Weekly: why does my build need two compilers?"
+author = "karin"
+category = "Rust"
+date = "2025-11-22 10:30"
+body = '''
+<p>A reader building a kernel with the Rust drivers enabled asks why the build now wants both a C compiler and a Rust compiler of a particular version. The short answer: the Rust code calls into C through generated bindings, and the generator reads the C headers with the same compiler front end that will build them.</p>
+'''
+
+[[site.post.comment]]
+by = "tobias"
+text = "And the pinned Rust version is the part that surprises people coming from distribution packages."
+
+[[site.post.comment]]
+by = "dmitri"
+depth = 1
+text = "The minimum version moves forward about once a year now. It used to be every release."
+
+[[site.post]]
+title = "Benchmarks: the reclaim change on four workloads"
+author = "karin"
+category = "Memory"
+date = "2025-11-21 09:00"
+body = '''
+<p>We ran the new scan balance against the previous release on four workloads, each three times on the same machine with 64 GB of memory and a cgroup limit of 16 GB. Higher is better for throughput; lower is better for the refault count.</p>
+<table>
+<caption>The reclaim change on four workloads, median of three runs</caption>
+<thead>
+<tr><th>Workload</th><th>Throughput before</th><th>Throughput after</th><th>Change</th><th>Refaults before</th><th>Refaults after</th></tr>
+</thead>
+<tbody>
+<tr><td>PostgreSQL, read heavy</td><td>41 200 tps</td><td>43 050 tps</td><td>+4.5%</td><td>1 912 000</td><td>1 404 000</td></tr>
+<tr><td>PostgreSQL, write heavy</td><td>18 400 tps</td><td>18 350 tps</td><td>-0.3%</td><td>2 650 000</td><td>2 610 000</td></tr>
+<tr><td>Kernel build</td><td>212 s</td><td>209 s</td><td>+1.4%</td><td>380 000</td><td>301 000</td></tr>
+<tr><td>Web cache, 8 GB working set</td><td>96 800 req/s</td><td>101 900 req/s</td><td>+5.3%</td><td>3 120 000</td><td>2 280 000</td></tr>
+</tbody>
+</table>
+<p>The write heavy database run is flat within noise, as the cover letter of the series predicted. The other three gain a little, and every one of them refaults less.</p>
+'''
+
+[[site.post.comment]]
+by = "aisha"
+text = "Did you pin the CPU frequency? Five percent is inside the noise on some machines."
+
+[[site.post.comment]]
+by = "karin"
+depth = 1
+text = "Pinned, and turbo off. The spread between the three runs was under one percent for every workload."
+
+[[site.post.comment]]
+by = "mei"
+text = "The refault numbers are the interesting column. Throughput hides a lot."
+
+[[site.post.comment]]
+by = "tobias"
+depth = 1
+text = "Agreed. A refault is a disk read someone waited for."
+
+[[site.post.comment]]
+by = "priya"
+text = "Would love to see the same table with MGLRU enabled for comparison."
+
+[[site.post.comment]]
+by = "karin"
+depth = 1
+text = "Next week. It needs a different kernel configuration, so it is a separate run."
+
+[[site.post]]
+title = "io_uring gains a zero copy receive path"
+author = "karin"
+category = "Networking"
+date = "2025-11-20 08:15"
+body = '''
+<p>After two years of revisions, zero copy receive for io_uring has been merged into the networking tree. Packets land directly in memory the application registered in advance, so a busy receiver no longer copies every byte from kernel buffers into its own.</p>
+'''
+
+[[site.post.comment]]
+by = "dmitri"
+text = "Which drivers support it so far?"
+
+[[site.post.comment]]
+by = "aisha"
+depth = 1
+text = "Two, both for data centre cards. The driver has to split headers from payloads in hardware."
+
+[[site.post.comment]]
+by = "oskar"
+text = "The benchmark in the pull request is a single flow. I would like to see many small flows."
+
+[[site.post]]
+title = "A new maintainer for the floppy driver"
+author = "karin"
+category = "Drivers"
+date = "2025-11-19 09:45"
+body = '''
+<p>The floppy driver has a maintainer again, after three years listed as orphaned. Industrial machines, museum collections and emulators still depend on it, and its new maintainer has a drawer of drives to test with.</p>
+'''
+
+[[site.post.comment]]
+by = "hanna"
+text = "Our embroidery machines at work still read patterns from floppies. This is genuinely good news."
+
+[[site.post]]
 title = "The scheduler thread that would not end, in three quotes"
 author = "karin"
+category = "Scheduler"
 date = "2025-11-17 08:30"
 body = '''
 <p>Last week's discussion of the proposed latency nice interface ran to well over a hundred messages. Three of them, quoted in order, capture the argument better than any summary could:</p>
@@ -919,6 +1055,7 @@ body = '''
 [[site.post]]
 title = "Rust in the kernel, two years later: what the driver authors say"
 author = "karin"
+category = "Rust"
 date = "2025-11-10 09:15"
 body = '''
 <p>We asked six people who maintain drivers written in Rust what has changed since the first ones were merged. The answers were less about the language than about the build: toolchain versions, bindings, and how long it takes to get a new abstraction reviewed.</p>
@@ -928,6 +1065,7 @@ body = '''
 [[site.post]]
 title = "A small fix with a long history: the off by one in the ext4 extent cache"
 author = "karin"
+category = "Filesystems"
 date = "2025-11-03 08:45"
 body = '''
 <p>A one line patch to the ext4 extent status cache merged this week closes a bug first reported nine years ago. The fix:</p>
@@ -943,6 +1081,7 @@ body = '''
 [[site.post]]
 title = "Release candidate seven, and a quiet week"
 author = "karin"
+category = "Releases"
 date = "2025-10-27 09:00"
 body = '''
 <p>The seventh release candidate was the smallest of the cycle: forty one commits, mostly driver fixes, and a revert in the networking tree. The final release is expected next Sunday unless something surprising turns up.</p>
@@ -951,6 +1090,7 @@ body = '''
 [[site.post]]
 title = "Reading a lockdep splat, slowly"
 author = "karin"
+category = "Filesystems"
 date = "2025-10-20 08:30"
 body = '''
 <p>Lockdep reports look frightening and are mostly logical. This one, from a filesystem test run last week, is a classic inversion:</p>
@@ -969,6 +1109,7 @@ ffff888104b2c0a8 (&ei->i_data_sem){++++}, at: demo_map_blocks+0x8e/0x2f0
 [[site.post]]
 title = "Maintainer summit: five things that were decided and three that were not"
 author = "karin"
+category = "Process"
 date = "2025-10-13 10:00"
 body = '''
 <p>The maintainer summit met for a day this year, which is shorter than usual and, by most accounts, better. Decided: a common format for reporting regressions, a single place for the process documentation, and a longer review period for new system calls. Not decided: anything about email.</p>

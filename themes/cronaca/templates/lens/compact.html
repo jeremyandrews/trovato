@@ -1,0 +1,16 @@
+<div class="lens lens--compact lens--compact--{{ item.type }}">{#
+  Cronaca's index row: the linked title as the kernel draws it, then, in a
+  `dense` list (`brief`), a line of summary and the meta line: author,
+  date, category and comments, each left out when the post has none.
+#}{% include "lens/_regions.html" %}
+{%- if brief is defined %}
+{%- if brief.summary %}
+<p class="brief__summary">{{ brief.summary }}</p>
+{%- endif %}
+<p class="brief__meta">
+{%- if brief.author %}<span class="brief__author">{{ brief.author }}</span>{% endif %}
+{%- if log.day %}<time datetime="{{ log.date }}">{{ log.day }}</time>{% endif %}
+{%- if brief.category %}<span>{{ brief.category }}</span>{% endif %}
+{%- if brief.comments %}<span>{{ t(s="{count} comment", plural="{count} comments", count=brief.comments) }}</span>{% endif -%}
+</p>
+{%- endif %}</div>
