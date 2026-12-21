@@ -77,8 +77,8 @@ pub struct Group {
 
 /// Whether `shape`'s rows carry their brief: a `dense` list under a theme
 /// with the `most_discussed` signature, whose dense row draws it (Cronaca).
-/// Every other theme's dense row is its title alone and pays for neither
-/// the brief nor the category load.
+/// Every other theme's dense row is its title alone and pays for no
+/// brief.
 fn briefed(state: &crate::state::AppState, shape: Shape) -> bool {
     shape.post_list == Some(PostList::Dense)
         && state.theme().current_signature()
@@ -190,7 +190,7 @@ async fn first_categories<'a>(
 /// The groups of `rows` under `shape` (by year for `titles`, by the
 /// categories with the newest posts for `sections`, one group otherwise),
 /// and the first category labels the shape read: every row's for
-/// `sections` and a briefed `dense` (Cronaca's), and for `log` those of the rows with no
+/// `sections`, and for `log` those of the rows with no
 /// `field_place`, whose place they are. Each costs one batched load;
 /// nothing else does.
 pub async fn shape_groups(
@@ -201,9 +201,6 @@ pub async fn shape_groups(
 ) -> (Vec<Group>, HashMap<Uuid, String>) {
     let categories = match shape.post_list {
         Some(PostList::Sections) => first_categories(state, viewer, rows).await,
-        Some(PostList::Dense) if briefed(state, shape) => {
-            first_categories(state, viewer, rows).await
-        }
         Some(PostList::Log) => {
             let placeless = rows
                 .iter()
@@ -274,7 +271,7 @@ pub const LEAD_STORIES: usize = 3;
 /// Draw `rows` (in the list's order, sticky first, each already cut by its
 /// field access filter) as the active theme's `post_list` asks: through its
 /// lens, with or without the list image, grouped. One more query, for the
-/// category labels, only for `sections` and a briefed `dense` (Cronaca's), and for `log` when a
+/// category labels, only for `sections`, and for `log` when a
 /// post has no place. With `lead`, the first [`LEAD_STORIES`] rows are drawn above the
 /// list instead of in it, so none appears twice, and through the summary
 /// lens whatever the list's, in the same batch. `also_files` are resolved

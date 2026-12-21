@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Cronaca's front page aside, "Most discussed this week"
 //! (docs/design/themes.md, "Cronaca: technical news"): this site's posts of
-//! the last seven days with comments, at most five, most discussed first,
-//! in the sidebar whichever side it sits; none with the sidebar off.
+//! the last seven days with published comments, at most five, most
+//! discussed first, in the sidebar whichever side it sits; none with the
+//! sidebar off. The stored count it ranks by is published comments only.
 //!
 //! Requires Postgres + Redis; runs in CI.
 
@@ -107,9 +108,8 @@ async fn site(app: &'static TestApp, settings: serde_json::Value) -> (String, Uu
     (host, tenant, owner)
 }
 
-/// A promoted post on `tenant`'s site, `age` hours old, holding `comments`
-/// as its stored comment count.
-async fn post(app: &TestApp, tenant: Uuid, by: Uuid, title: &str, age: i64, comments: i32) {
+/// A promoted post on `tenant`'s site, `age` hours old.
+async fn post(app: &TestApp, tenant: Uuid, by: Uuid, title: &str, age: i64) -> Uuid {
     let scope = Scope {
         tenant,
         network_host: false,
@@ -138,13 +138,38 @@ async fn post(app: &TestApp, tenant: Uuid, by: Uuid, title: &str, age: i64, comm
             .id
     })
     .await;
-    sqlx::query("UPDATE item SET created = created - $1, comment_count = $2 WHERE id = $3")
+    sqlx::query("UPDATE item SET created = created - $1 WHERE id = $2")
         .bind(age * 3600)
-        .bind(comments)
         .bind(id)
         .execute(&app.db)
         .await
         .unwrap();
+    id
+}
+
+/// `count` comments by `by` on `item`, each with `status` (1 published, 2
+/// pending, 3 spam); they go with the item.
+async fn comment(app: &TestApp, tenant: Uuid, item: Uuid, by: Uuid, status: i16, count: i32) {
+    sqlx::query(
+        "INSERT INTO comment (id, item_id, author_id, body, status, created, changed, tenant_id) \
+         SELECT gen_random_uuid(), $1, $2, 'A comment.', $3, 0, 0, $4 FROM generate_series(1, $5)",
+    )
+    .bind(item)
+    .bind(by)
+    .bind(status)
+    .bind(tenant)
+    .bind(count)
+    .execute(&app.db)
+    .await
+    .unwrap();
+}
+
+async fn stored_count(app: &TestApp, item: Uuid) -> i32 {
+    sqlx::query_scalar("SELECT comment_count FROM item WHERE id = $1")
+        .bind(item)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
 }
 
 async fn front(app: &TestApp, host: &str) -> String {
@@ -179,10 +204,11 @@ fn order<'a>(html: &str, titles: &[&'a str]) -> Vec<&'a str> {
     found.into_iter().map(|(_, t)| t).collect()
 }
 
-/// Seven posts of this week with comments, one with none, one from last
-/// week with the most, and another site's most discussed post: the aside
-/// holds the five most discussed of this week, this site's only, wherever
-/// the sidebar sits; with the sidebar off there is no aside.
+/// Six posts of this week with published comments, one with only comments
+/// waiting in moderation, one from last week with the most, and another
+/// site's most discussed post: the aside holds the five with the most
+/// published comments this week, this site's only, wherever the sidebar
+/// sits; with the sidebar off there is no aside.
 #[test]
 fn the_aside_lists_this_sites_five_most_discussed_posts_of_the_week() {
     run_test(async {
@@ -191,24 +217,27 @@ fn the_aside_lists_this_sites_five_most_discussed_posts_of_the_week() {
         let m = suffix();
         let (_, other, other_owner) = site(app, json!({})).await;
         let elsewhere = format!("Elsewhere {m}");
-        post(app, other, other_owner, &elsewhere, 1, 90).await;
+        let id = post(app, other, other_owner, &elsewhere, 1).await;
+        comment(app, other, id, other_owner, 1, 90).await;
 
         for (sidebar, shown) in [("right", true), ("left", true), ("none", false)] {
             let (host, tenant, by) = site(app, json!({ "sidebar": sidebar })).await;
-            // (title, hours old, comments)
+            // (title, hours old, published comments, pending comments)
             let posts = [
-                ("Three", 2, 3),
-                ("Nine", 30, 9),
-                ("Silent", 3, 0),
-                ("Five", 50, 5),
-                ("One", 4, 1),
-                ("Seven", 100, 7),
-                ("Two", 6, 2),
-                ("Last week", 8 * 24, 40),
+                ("Three", 2, 3, 1),
+                ("Nine", 30, 9, 1),
+                ("Waiting", 3, 0, 20),
+                ("Five", 50, 5, 1),
+                ("One", 4, 1, 1),
+                ("Seven", 100, 7, 1),
+                ("Two", 6, 2, 1),
+                ("Last week", 8 * 24, 40, 0),
             ];
             let titles: Vec<String> = posts.iter().map(|(t, ..)| format!("{t} {m}")).collect();
-            for ((_, age, comments), title) in posts.iter().zip(&titles) {
-                post(app, tenant, by, title, *age, *comments).await;
+            for ((_, age, published, pending), title) in posts.iter().zip(&titles) {
+                let id = post(app, tenant, by, title, *age).await;
+                comment(app, tenant, id, by, 1, *published).await;
+                comment(app, tenant, id, by, 2, *pending).await;
             }
             let mut all: Vec<&str> = titles.iter().map(String::as_str).collect();
             all.push(&elsewhere);
@@ -232,5 +261,70 @@ fn the_aside_lists_this_sites_five_most_discussed_posts_of_the_week() {
                 assert!(aside.contains("9 comments"), "{aside}");
             }
         }
+    });
+}
+
+/// The stored count is the published comments only, kept as a comment is
+/// added, moderated, moved to spam or deleted.
+#[test]
+fn the_stored_count_follows_published_comments_through_moderation() {
+    run_test(async {
+        let app = app();
+        let (_, tenant, by) = site(app, json!({})).await;
+        let item = post(app, tenant, by, &format!("Moderated {}", suffix()), 1).await;
+        comment(app, tenant, item, by, 1, 2).await;
+        comment(app, tenant, item, by, 2, 3).await;
+        comment(app, tenant, item, by, 3, 1).await;
+        assert_eq!(
+            stored_count(app, item).await,
+            2,
+            "pending and spam are not counted"
+        );
+
+        let set = |from: i16, to: i16| {
+            sqlx::query(
+                "UPDATE comment SET status = $2 WHERE id = \
+                 (SELECT id FROM comment WHERE item_id = $3 AND status = $1 LIMIT 1)",
+            )
+            .bind(from)
+            .bind(to)
+            .bind(item)
+        };
+        set(2, 1).execute(&app.db).await.unwrap();
+        assert_eq!(
+            stored_count(app, item).await,
+            3,
+            "a pending comment published"
+        );
+        set(1, 3).execute(&app.db).await.unwrap();
+        assert_eq!(
+            stored_count(app, item).await,
+            2,
+            "a published comment marked spam"
+        );
+        sqlx::query("UPDATE comment SET body = 'Edited.' WHERE item_id = $1 AND status = 1")
+            .bind(item)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(stored_count(app, item).await, 2, "an edit counts nothing");
+        sqlx::query(
+            "DELETE FROM comment WHERE id = (SELECT id FROM comment WHERE item_id = $1 AND status = 1 LIMIT 1)",
+        )
+        .bind(item)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            stored_count(app, item).await,
+            1,
+            "a published comment deleted"
+        );
+        sqlx::query("DELETE FROM comment WHERE item_id = $1 AND status = 2")
+            .bind(item)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(stored_count(app, item).await, 1, "pending comments deleted");
     });
 }

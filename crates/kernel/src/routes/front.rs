@@ -496,10 +496,17 @@ async fn render_promoted_listing(
         .list_promoted(limit * 3, 0)
         .await
         .unwrap_or_default();
-    let comments: HashMap<Uuid, i64> = candidates
-        .iter()
-        .map(|p| (p.item.id, i64::from(p.comment_count)))
-        .collect();
+    // Only a theme that shows comment counts (`most_discussed`: its aside
+    // and its dense rows) keeps them.
+    let signature = state.theme().current_signature();
+    let comments: HashMap<Uuid, i64> = if signature == Some(Signature::MostDiscussed) {
+        candidates
+            .iter()
+            .map(|p| (p.item.id, i64::from(p.comment_count)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let candidates = candidates.into_iter().map(|p| p.item).collect();
     let mut promoted = state
         .items()
@@ -514,9 +521,7 @@ async fn render_promoted_listing(
     if promoted.is_empty() {
         return (crate::display::post_list::Drawn::default(), None, None);
     }
-    let theme = state.theme();
-    let signature = theme.current_signature();
-    let sidebar = theme.current_settings().sidebar;
+    let sidebar = state.theme().current_settings().sidebar;
     let stories = Stories {
         lead: signature == Some(Signature::Lead),
         // "Latest from each author": each author's newest item, newest

@@ -3657,24 +3657,29 @@ its linked title only. `filtered_html` dropped `<caption>`.
   and one template, `templates/lens/compact.html`, because a `dense` row
   needs markup the kernel's one line row does not have: the title as the
   kernel draws it, then a line of summary and the meta line (author, date,
-  category, "n comments", each left out when the post has none, separated
+  "n comments", each left out when the post has none, separated
   by a dot a screen reader reads as a comma). Public Sans for headings and
   body, JetBrains Mono for code (`font_code`); density `compact` (line
   height 1.55). The newest row's title is larger (the lead), rows sit
   between hairlines under a heavy rule, and the summary is one line from
   40rem, two on a phone. Labels (the aside's, a sidebar tile's title) are
   small capitals of the body face after a short accent bar. Tables take the
-  column's whole width while text keeps its measure, inside their scroll
-  box (below) with at most 70vh of height and the header row sticky.
+  column's whole width while text keeps its measure (a field's own children
+  are held to it, a table's scroll box is not), inside their scroll box
+  (below) with at most 70vh of height. Only the header row is sticky: a
+  `thead`, or a first body row of header cells only, painted
+  `--surface-header`, so a row's own `th` scrolls with it and nothing
+  overlaps.
 - **Options:** `post_list` `dense` (default), `titles`, `cards` (no image:
   Cronaca does not list `featured_images`); `header_style` `bar` (default:
   the masthead on `--surface-header` with a 1px `--border` rule under it and
   a 0.25rem accent rule over it) or `plain` (the page colour); `sidebar`
   `right` (default), `left`, `none`. From 60rem the `sidebar` region sits at
   the inline end (`right`) or start (`left`) of the index and
-  `sidebar_second`, when it has tiles, on the other side; with `none` the
-  index runs the full width and the sidebar's tiles follow it. On a phone
-  both follow the content. Grid areas exist only for a region that has
+  `sidebar_second`, when it has tiles, on the other side, whether or not
+  the `sidebar` has any (the start with `right` or `none`, the end with
+  `left`); with `none` the index runs the full width and the sidebar's
+  tiles follow it. Below 60rem both follow the content at its full width. Grid areas exist only for a region that has
   tiles, so an empty one leaves no column.
 - **Most discussed this week** (`signature = "most_discussed"`,
   `settings::Signature::MostDiscussed`). The gather system cannot count a
@@ -3689,21 +3694,36 @@ its linked title only. `filtered_html` dropped `<caption>`.
   (`list_promoted` is tenant scoped) and the viewer's only (the list's access
   filter ran first). A post the list does not draw is never counted: on a
   site writing more posts a week than the front page shows, or with sticky
-  posts holding some of its places, the aside can miss one.
+  posts holding some of its places, the aside can miss one. Ranking the
+  whole week instead needs either a query of its own or an access check of
+  rows the page does not draw, which decision 1 does not allow, so it is
+  left for a later part.
+- **The stored count is published comments.** `item.comment_count` had
+  counted every comment row whatever its status, so a post with pending or
+  spam comments outranked a discussed one. A migration
+  (`comment_count_counts_published`) makes the trigger count status 1 only,
+  following a status change, a move between items and a delete, and
+  recounts every item once. The column and its readers are unchanged, so
+  the previous release keeps working on the new schema.
 - **Comment counts and the brief.** A list row (`listing::Row`) carries
   `comments`, from `list_promoted` or a gather row's `comment_count`. Under
   a theme with the `most_discussed` signature a `dense` list draws each row
   with a `brief` (`display::brief`): the summary
-  field's text, else the body's, as plain text cut at 200 characters, the
-  author's name, the first category and the count; the date is the row's
-  `log`. Its first categories come from the one batched load `sections`
-  already used. Any other theme's `dense` list (Rivista's) builds no brief
-  and loads no categories, as before.
+  field's text, else the body's, read in every shape a stored text takes
+  (`{value, format}`, `{value}` or a bare string, the same reader the look
+  uses), as plain text cut at 200 characters, the author's name and the
+  count; the date is the row's `log`. It has no category: a category's
+  label costs a `category_tag` read the front page's statement counts do
+  not have, so the category on the meta line waits for a cached label.
+  The count map is built only under that signature. Any other theme's
+  `dense` list (Rivista's) builds no brief, as before.
 - **Tables in text, every theme.** `display::format::scroll_tables` puts
   each outermost table of formatted text in
   `<div class="table-scroll" tabindex="0" role="region" aria-label="…">`,
-  named by its caption, or "Table" without one; `base.css` scrolls it on
-  its own (`overflow-x: auto`). `filtered_html` keeps `<caption>` (code and
+  named by its own caption (a nested table's caption never names its
+  parent), or "Table" without one; `base.css` scrolls it on its own
+  (`overflow-x: auto`). It reads the HTML once from start to end, however
+  deep the tables nest, and returns text with no table as it came. `filtered_html` keeps `<caption>` (code and
   a migration for an unedited stored row).
 - **Font budget:** `font_budget_kb = 195`. The defaults load 163 KB (Public
   Sans roman 34 and italic 36, JetBrains Mono roman 93); Atkinson
@@ -3737,7 +3757,12 @@ its linked title only. `filtered_html` dropped `<caption>`.
   modes, at 390 and 1440, for every theme. `most-discussed.spec.mjs`, for a
   theme with the `most_discussed` signature: the aside sits at the inline
   end beside the list at 1440, at the inline start with the sidebar left,
-  after the list at 390, and is gone with the sidebar off.
+  after the list at 390 and 900, and is gone with the sidebar off. The
+  structural sweep's 390 and 1440 passes also check reflow.
+  `table-scroll.spec.mjs`, for every theme: the benchmark table's box is
+  focusable, a region named by the caption, reflows, and scrolls with the
+  arrow keys when it overflows; on Cronaca the table is wider than the
+  text's measure and only its header row stays put when the box scrolls.
 - **What the structural focus check found elsewhere.** With `post_list`
   `cards`, a card's image link drew its focus ring outside the image, where
   the card (`overflow: hidden` in `base.css`) clipped all of it but one
@@ -3748,9 +3773,14 @@ its linked title only. `filtered_html` dropped `<caption>`.
 - **Tests:** `tests/most_discussed_test.rs` (this site's five most
   discussed posts of the week, most first, on either side; none older than
   a week, none without comments, none of another site's; none with the
-  sidebar off), Cronaca's palettes, signature, faces, budget and code face
+  sidebar off, and a post with only pending comments never listed); the
+  stored count through publishing, spam, an edit and deletes in the same
+  file; Cronaca's palettes, signature, faces, budget and code face
   in `registry.rs`'s `the_shipped_themes_load_whole`, two table cases in the
-  look catalogue, and the recent demo shift in `generate::demo`.
+  look catalogue, `display::format` (outermost tables only, each named by
+  its own caption, siblings, an unclosed table, a multibyte caption, 500
+  levels of nesting), `display::brief` (every stored text shape), and the
+  recent demo shift in `generate::demo`.
 - **Screenshots:** `docs/images/bg27ga/cronaca.png` (front page and a post
   in each palette, light and dark, at 1440 and 390; each sidebar value, each
   header style and the other two lists at 1440),

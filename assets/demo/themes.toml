@@ -959,10 +959,10 @@ body = '''
 <tr><th>Workload</th><th>Throughput before</th><th>Throughput after</th><th>Change</th><th>Refaults before</th><th>Refaults after</th></tr>
 </thead>
 <tbody>
-<tr><td>PostgreSQL, read heavy</td><td>41 200 tps</td><td>43 050 tps</td><td>+4.5%</td><td>1 912 000</td><td>1 404 000</td></tr>
-<tr><td>PostgreSQL, write heavy</td><td>18 400 tps</td><td>18 350 tps</td><td>-0.3%</td><td>2 650 000</td><td>2 610 000</td></tr>
-<tr><td>Kernel build</td><td>212 s</td><td>209 s</td><td>+1.4%</td><td>380 000</td><td>301 000</td></tr>
-<tr><td>Web cache, 8 GB working set</td><td>96 800 req/s</td><td>101 900 req/s</td><td>+5.3%</td><td>3 120 000</td><td>2 280 000</td></tr>
+<tr><th>PostgreSQL, read heavy</th><td>41 200 tps</td><td>43 050 tps</td><td>+4.5%</td><td>1 912 000</td><td>1 404 000</td></tr>
+<tr><th>PostgreSQL, write heavy</th><td>18 400 tps</td><td>18 350 tps</td><td>-0.3%</td><td>2 650 000</td><td>2 610 000</td></tr>
+<tr><th>Kernel build</th><td>212 s</td><td>209 s</td><td>+1.4%</td><td>380 000</td><td>301 000</td></tr>
+<tr><th>Web cache, 8 GB working set</th><td>96 800 req/s</td><td>101 900 req/s</td><td>+5.3%</td><td>3 120 000</td><td>2 280 000</td></tr>
 </tbody>
 </table>
 <p>The write heavy database run is flat within noise, as the cover letter of the series predicted. The other three gain a little, and every one of them refaults less.</p>

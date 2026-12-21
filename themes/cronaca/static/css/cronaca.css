@@ -354,7 +354,10 @@ a {
     padding-block-start: var(--cr-gap);
 }
 
+/* Below 60rem a sidebar takes the whole width after the content, never a
+   column beside it. */
 .page-layout__sidebar {
+    inline-size: 100%;
     font-size: 0.9375rem;
 }
 
@@ -400,7 +403,14 @@ a {
         grid-template-areas: "main first";
     }
 
+    /* The second sidebar keeps its side whether or not the first has
+       tiles: the start with the sidebar right, the end with it left. */
     .page-layout:has(> .region--sidebar_second) {
+        grid-template-columns: 15rem minmax(0, 1fr);
+        grid-template-areas: "second main";
+    }
+
+    .theme-sidebar--left .page-layout:has(> .region--sidebar_second) {
         grid-template-columns: minmax(0, 1fr) 15rem;
         grid-template-areas: "main second";
     }
@@ -601,7 +611,10 @@ a {
     line-height: var(--leading);
 }
 
-.item__content > :not(.table-scroll) {
+/* A field's text sits in its field's box, so the measure holds each child
+   of a field but a table's box. */
+.item__content > :not(.field),
+.item__content > .field > :not(.table-scroll) {
     max-inline-size: var(--measure);
 }
 
@@ -672,10 +685,17 @@ th {
     white-space: nowrap;
 }
 
-thead th,
-tr:first-child > th {
+/* The header rows stay in view as one block: the whole `thead`, or, in a
+   table without one, a first row of header cells alone. A row heading
+   scrolls with its row. */
+thead,
+table:not(:has(> thead)) > tbody:first-of-type > tr:first-child:not(:has(> td)) {
     position: sticky;
     inset-block-start: 0;
+}
+
+thead th,
+table:not(:has(> thead)) > tbody:first-of-type > tr:first-child:not(:has(> td)) > th {
     background: var(--surface-header);
     font-weight: 700;
 }

@@ -1,7 +1,8 @@
 // The week's most discussed posts, for a theme whose front page signature
 // they are (docs/design/themes.md, "Cronaca: technical news"): beside the
 // list at the inline end from 60rem, at the inline start with the sidebar
-// on the left, after the list on a phone, and gone with the sidebar off.
+// on the left, after the list below 60rem (at 900px as on a phone), and
+// gone with the sidebar off.
 import { expect } from '@playwright/test';
 import { open, pages, palettes, signature, test, useSettings } from './demo.mjs';
 
@@ -21,8 +22,8 @@ const place = (page) =>
 
 if (signature === 'most_discussed') {
   for (const [sidebar, sizes] of [
-    ['right', [[1440, 'end'], [390, 'after']]],
-    ['left', [[1440, 'start'], [390, 'after']]],
+    ['right', [[1440, 'end'], [900, 'after'], [390, 'after']]],
+    ['left', [[1440, 'start'], [900, 'after'], [390, 'after']]],
     ['none', [[1440, null], [390, null]]],
   ]) {
     test.describe(`most discussed, sidebar ${sidebar}`, () => {

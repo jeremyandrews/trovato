@@ -555,17 +555,17 @@ pub async fn render(
         draw::draw(&mut tree, theme);
         // Only a row template reads the log; a caller drawing none (a feed)
         // skips its formatting.
-        let category = item
-            .id
-            .and_then(|id| options.categories?.get(&id))
-            .map(String::as_str);
         let log = if options.templates {
+            let category = item
+                .id
+                .and_then(|id| options.categories?.get(&id))
+                .map(String::as_str);
             super::log::Log::of(&item.fields, item.meta.created, category)
         } else {
             super::log::Log::default()
         };
-        let brief = (options.templates && options.brief)
-            .then(|| super::brief::Brief::of(&item, category, comments));
+        let brief =
+            (options.templates && options.brief).then(|| super::brief::Brief::of(&item, comments));
         for tag in &tree.cache_tags {
             crate::edge_cache::tags::record_tag(tag);
         }
