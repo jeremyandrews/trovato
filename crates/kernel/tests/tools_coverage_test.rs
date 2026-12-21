@@ -406,6 +406,14 @@ fn defined_functions(source: &str) -> BTreeSet<String> {
     names
 }
 
+/// `body` without its whole line comments.
+fn code_lines(body: &str) -> String {
+    body.lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// A handler's own text and that of every function of its file it reaches.
 fn reachable(source: &str, handler: &str) -> String {
     let defined = defined_functions(source);
@@ -419,9 +427,11 @@ fn reachable(source: &str, handler: &str) -> String {
         let Some(body) = function_body(source, &name) else {
             continue;
         };
-        text.push_str(body);
+        // A comment that names `web_tool::` puts nothing on the invoker.
+        let body = code_lines(body);
+        text.push_str(&body);
         text.push('\n');
-        for callee in callees(body, &defined) {
+        for callee in callees(&body, &defined) {
             queue.push(callee.to_string());
         }
     }
@@ -901,4 +911,18 @@ fn router() -> Router<AppState> {
             ("POST", "/z", "closure_target"),
         ]
     );
+}
+
+#[test]
+fn a_comment_naming_the_invoker_does_not_cover_a_handler() {
+    let source = "async fn save() {\n    // TODO: super::web_tool::run once the domain moves\n    \
+                  helper();\n}\n\nfn helper() {\n    // tools::invoke later\n    write();\n}\n\n\
+                  async fn moved() {\n    super::web_tool::run(&state, id, \"t\", input).await;\n}\n";
+    let save = reachable(source, "save");
+    assert!(save.contains("write();"), "{save}");
+    assert!(
+        !save.contains("web_tool::") && !save.contains("tools::invoke"),
+        "{save}"
+    );
+    assert!(reachable(source, "moved").contains("web_tool::"));
 }

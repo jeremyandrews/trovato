@@ -76,8 +76,8 @@ the worked example is `admin_field_access::save` and its tool
 `tools_coverage_test` fails on a state changing handler that is neither on the
 invoker nor on the reviewed allowlist (`ROUTES_ALLOWED`, only for handlers that
 change no site data). `crates/kernel/tests/tools_coverage_pending.txt` lists
-the handlers from before the rule; it never gains a line, and
-`ci-check-pending-list` fails a change that adds one.
+the handlers from before the rule; it never gains a line, and the guard
+`crates/ci-tools/src/bin/ci-check-pending-list.rs` fails a change that adds one.
 
 ## Hard rules
 
