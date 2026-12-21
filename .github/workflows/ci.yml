@@ -477,6 +477,11 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v5
+      # Before any step migrates a database: a version two migrations share
+      # fails here, naming both files, not as sqlx's primary key error in
+      # every test (B623).
+      - name: No two kernel migrations share a version
+        run: ./scripts/migration-version-check.sh --duplicates
 
       # The scripts that time the tests and hold them to the budget, tested
       # on their own before the main build (they build only the small image
@@ -708,6 +713,11 @@ jobs:
         run: echo "count=$TOTAL_SHARDS" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v5
+      # Before any step migrates a database: a version two migrations share
+      # fails here, naming both files, not as sqlx's primary key error in
+      # every test (B623).
+      - name: No two kernel migrations share a version
+        run: ./scripts/migration-version-check.sh --duplicates
 
       # No cache and no wasm target: nothing is compiled here. The toolchain
       # is the pinned one for `cargo metadata` (the partition) and for the
@@ -1323,6 +1333,11 @@ jobs:
           echo "the job started ${age} s before this step"
           echo "WATCHDOG_JOB_STARTED=$(( $(date +%s) - age ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
+      # Before any step migrates a database: a version two migrations share
+      # fails here, naming both files, not as sqlx's primary key error in
+      # every test (B623).
+      - name: No two kernel migrations share a version
+        run: ./scripts/migration-version-check.sh --duplicates
 
       # Same root-cause fix as the Test job — see that job's comment. Coverage is
       # the heavier of the two (llvm-cov instrumentation balloons target/ further),
@@ -2327,6 +2342,14 @@ jobs:
           fetch-tags: true
       - name: Require the version to be at most one release step past the newest tag
         run: ./scripts/version-check.sh "${{ github.event.pull_request.base.sha }}"
+      # No two kernel migrations share a version, a new one sorts after every
+      # one on the base, and none on the base is renamed or removed (B623), so
+      # a fresh install and an upgraded database apply them in one order. This
+      # job needs no build, so its message comes minutes before any database
+      # job could fail; the jobs that run the test suite also run --duplicates
+      # first.
+      - name: New kernel migrations sort after the base's
+        run: ./scripts/migration-version-check.sh "${{ github.event.pull_request.base.sha }}"
       # A comment saying which release added something ("Added by B273 in
       # 0.106.0") names one that has shipped or is next (B486). Needs the tags,
       # which this job fetches. See docs/design/Versioning.md.
