@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! The kernel has one notion of administrator (BL-33).
+//! The kernel has one notion of administrator (BL-33, then BG94).
 //!
 //! It used to have two. `require_admin` and `require_permission` read the
-//! `users.is_admin` column; `UserContext::is_admin()` read the presence of an
+//! `users.is_admin` column (since BG94 an account is an administrator by
+//! holding a role with `roles.is_admin`, and the column is gone); `UserContext::is_admin()` read the presence of an
 //! `"administer site"` string in the context's permission list, and the context
 //! builder pushed that string in for a column administrator. The two notions
 //! disagreed in both directions, and each direction was a real defect:
@@ -16,8 +17,9 @@
 //!   marker and nothing the administrator's roles really granted.
 //!
 //! `administer site` is now an ordinary permission: it opens the structure and
-//! configuration screens #92 gated on it, and nothing else. The column travels
-//! on the context as itself and `UserContext::can` is the one bypass.
+//! configuration screens #92 gated on it, and nothing else. The role
+//! property travels on the context as itself and `UserContext::can` is the one
+//! bypass.
 //!
 //! The plugin half — an administrator passing a plugin's own
 //! `current_user_has_permission` — is pinned in `ai_assistant_test.rs`, which
@@ -36,8 +38,9 @@ async fn user_holding(app: &TestApp, prefix: &str, permissions: &[&str]) -> Stri
     common::user_holding(app, prefix, permissions).await.1
 }
 
-/// Create a superuser (the `users.is_admin` column) with **no** roles, and log
-/// them in. Every pass they get is the column.
+/// Create an administrator: an account holding the `administrator` role and
+/// **no other** role, and log them in. Every pass they get is that role's
+/// every permission property.
 async fn superuser(app: &TestApp, prefix: &str) -> String {
     let name = username(prefix);
     app.create_test_admin(&name, "test-password-123", &format!("{name}@example.com"))
@@ -82,7 +85,7 @@ const ADD_CONFERENCE: &str = "/item/add/conference";
 /// The defect, stated as a test.
 ///
 /// A role holding `administer site` and nothing else was an administrator to
-/// every context-based check in the kernel. It is now a role holding one
+/// every context-based check in the kernel (and a flag is not what makes one now). It is now a role holding one
 /// ordinary permission, and that permission is not `create conference content`.
 #[test]
 fn administer_site_alone_does_not_open_an_item_route() {
@@ -96,7 +99,7 @@ fn administer_site_alone_does_not_open_an_item_route() {
         assert_eq!(
             status,
             StatusCode::FORBIDDEN,
-            "`administer site` is a permission, not a superuser flag: a role \
+            "`administer site` is a permission, not the administrator property: a role \
              holding it and nothing else must not reach {ADD_CONFERENCE}, got {status}"
         );
     });
@@ -121,9 +124,10 @@ fn the_named_permission_still_opens_the_item_route() {
     });
 }
 
-/// The column is still the one bypass, on the route the permission does not name.
+/// The administrator role is still the one bypass, on the route the permission
+/// does not name.
 #[test]
-fn the_superuser_column_still_opens_the_item_route() {
+fn the_administrator_role_still_opens_the_item_route() {
     run_test(async {
         let app = shared_app().await;
         app.ensure_conference_type().await;
@@ -134,8 +138,8 @@ fn the_superuser_column_still_opens_the_item_route() {
         assert_eq!(
             status,
             StatusCode::OK,
-            "the superuser column must still reach {ADD_CONFERENCE} with no role \
-             granting it, got {status}"
+            "the administrator role must still reach {ADD_CONFERENCE} with no other \
+             role granting it, got {status}"
         );
     });
 }

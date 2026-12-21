@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::audit::{SecurityEvent, SecurityEventKind};
 use crate::models::Role;
-use crate::models::role::GrantDiff;
+use crate::models::role::{AdminGuard, GrantDiff};
 use crate::permissions::PermissionService;
 use crate::services::audit::AuditTrail;
 
@@ -243,19 +243,34 @@ impl RoleService {
 
     /// Create a new role. The role and `role.created` commit together.
     pub async fn create(&self, name: &str) -> Result<Role> {
-        self.create_with(None, name).await
+        self.create_role(None, name, false).await
+    }
+
+    /// Create a new role with the every permission setting (`is_admin`) as
+    /// given. The role and `role.created` commit together.
+    pub async fn create_with(&self, name: &str, is_admin: bool) -> Result<Role> {
+        self.create_role(None, name, is_admin).await
     }
 
     /// Create a role, with the machine name given or one derived from the
-    /// label, and record it once.
-    async fn create_with(&self, machine_name: Option<&str>, label: &str) -> Result<Role> {
+    /// label and the every permission setting (`is_admin`) as given, and
+    /// record it once. The role and `role.created` commit together.
+    pub async fn create_role(
+        &self,
+        machine_name: Option<&str>,
+        label: &str,
+        is_admin: bool,
+    ) -> Result<Role> {
         let mut tx = self.inner.pool.begin().await?;
-        let role = match machine_name {
+        let mut role = match machine_name {
             Some(machine_name) => {
                 Role::create_with_machine_name(&mut *tx, machine_name, label).await?
             }
             None => Role::create(&mut *tx, label).await?,
         };
+        if is_admin && let Some(set) = Role::set_is_admin(&mut *tx, role.id, true).await? {
+            role = set;
+        }
         self.inner
             .audit
             .security_in(
@@ -272,22 +287,62 @@ impl RoleService {
     /// Create a role with the machine name given. The role and `role.created`
     /// commit together.
     pub async fn create_with_machine_name(&self, machine_name: &str, label: &str) -> Result<Role> {
-        self.create_with(Some(machine_name), label).await
+        self.create_role(Some(machine_name), label, false).await
     }
 
     /// Change a role's label. The machine name stays, so nothing that refers
     /// to the role is affected. The rename and `role.changed` commit together.
     pub async fn update(&self, id: Uuid, name: &str) -> Result<Option<Role>> {
+        self.update_with(id, name, None).await
+    }
+
+    /// Update a role's name and, when `is_admin` is given, its every
+    /// permission setting. Unticking the setting on the last role that gives
+    /// an active user every permission is refused ([`AdminGuard`]); the
+    /// change, its event and the check commit together.
+    pub async fn update_with(
+        &self,
+        id: Uuid,
+        name: &str,
+        is_admin: Option<bool>,
+    ) -> Result<Option<Role>> {
+        // The two implicit roles are held by nobody's assignment, so a role
+        // property read from assignments would never reach their holders:
+        // refuse it rather than advertise authority it cannot give.
+        if is_admin == Some(true)
+            && (id == crate::models::role::well_known::ANONYMOUS_ROLE_ID
+                || id == crate::models::role::well_known::AUTHENTICATED_ROLE_ID)
+        {
+            anyhow::bail!(
+                "the every permission setting cannot be turned on for a built-in role, \
+                 which nobody is assigned"
+            );
+        }
         let mut tx = self.inner.pool.begin().await?;
-        let role = Role::update(&mut *tx, id, name).await?;
+        let guard = AdminGuard::begin(&mut tx).await?;
+        let mut role = Role::update(&mut *tx, id, name).await?;
+        // Set when the every permission setting changed, for the audit event.
+        let mut property_change: Option<(bool, bool)> = None;
+        if let (Some(is_admin), Some(current)) = (is_admin, role.as_ref())
+            && current.is_admin != is_admin
+        {
+            property_change = Some((current.is_admin, is_admin));
+            role = Role::set_is_admin(&mut *tx, id, is_admin).await?;
+            if !is_admin {
+                guard
+                    .finish(
+                        &mut tx,
+                        "unticking the every permission setting on this role",
+                    )
+                    .await?;
+            }
+        }
         if let Some(ref r) = role {
-            self.inner
-                .audit
-                .security_in(
-                    &mut tx,
-                    role_event(SecurityEventKind::RoleChanged, r.id, &r.name),
-                )
-                .await?;
+            let mut event = role_event(SecurityEventKind::RoleChanged, r.id, &r.name);
+            if let Some((was, now)) = property_change {
+                event = event.detail("was_admin", was).detail("is_admin", now);
+            }
+            self.inner.audit.security_in(&mut tx, event).await?;
         }
         tx.commit().await?;
         if let Some(ref r) = role {
@@ -308,12 +363,14 @@ impl RoleService {
     /// delete and `role.deleted` commit together.
     pub async fn delete(&self, id: Uuid) -> Result<bool> {
         let mut tx = self.inner.pool.begin().await?;
+        let guard = AdminGuard::begin(&mut tx).await?;
         let name = Role::find_by_id(&mut *tx, id)
             .await?
             .map(|r| r.name)
             .unwrap_or_default();
         let deleted = Role::delete(&mut *tx, id).await?;
         if deleted {
+            guard.finish(&mut tx, "deleting this role").await?;
             self.inner
                 .audit
                 .security_in(
@@ -516,9 +573,13 @@ impl RoleService {
         user_id: Uuid,
         role_id: Uuid,
     ) -> Result<Option<MembershipChange>> {
+        let guard = AdminGuard::begin(tx).await?;
         if !Role::remove_from_user(&mut *tx, user_id, role_id).await? {
             return Ok(None);
         }
+        guard
+            .finish(tx, "removing this role from this user")
+            .await?;
         let name = membership_event_in(&self.inner.audit, tx, user_id, role_id, "removed").await?;
         Ok(Some(MembershipChange {
             role_id,

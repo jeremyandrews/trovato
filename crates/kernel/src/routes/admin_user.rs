@@ -16,11 +16,10 @@ use crate::state::AppState;
 use super::admin_form;
 use super::admin_list::{ListQuery, PER_PAGE};
 use super::helpers::{
-    admin_user_context, build_local_tasks, render_admin_template, render_error, render_forbidden,
-    render_not_found, render_server_error, require_permission, validate_password,
-    validate_username,
+    admin_user_context, build_local_tasks, last_administrator_refusal, render_admin_template,
+    render_error, render_forbidden, render_not_found, render_server_error, require_permission,
+    validate_password, validate_username,
 };
-use super::user_delete::blocks_last_admin;
 
 /// The add and edit user form.
 const USER_FORM_ID: &str = "user_form";
@@ -44,7 +43,6 @@ struct UserValues {
     name: String,
     mail: String,
     display_name: String,
-    is_admin: bool,
     status: bool,
     notify: bool,
     roles: Vec<String>,
@@ -68,7 +66,6 @@ impl UserValues {
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
-            is_admin: posted.contains("is_admin"),
             status: posted.contains("status"),
             notify: posted.contains("notify"),
             roles: posted
@@ -104,6 +101,8 @@ struct RoleRow {
     members: i64,
     /// How many permissions it grants.
     permissions: usize,
+    /// Whether the role gives every permission.
+    is_admin: bool,
     /// Whether this is one of the two roles the kernel depends on by id.
     built_in: bool,
 }
@@ -116,16 +115,16 @@ struct RoleRow {
 ///
 /// `administer users` is a grantable permission, and everything these screens
 /// write is made of permissions: a role carries them, an account holds them, the
-/// grid assigns them. So one rule covers all of it: a non-superuser may act only
+/// grid assigns them. So one rule covers all of it: a non-administrator may act only
 /// within the permissions they already hold, and can hand out what they have
-/// and no more. A superuser is unrestricted, as they are everywhere else.
+/// and no more. An administrator is unrestricted, as they are everywhere else.
 ///
 /// The rule is applied to a role's membership ([`plan_role_membership`]), to a
 /// role's deletion ([`delete_role`]), to each box on the permission grid
 /// ([`save_permissions`]), and to an account ([`may_act_on`]). It lives here, in
 /// [`Authority::covers`], so the four cannot drift apart.
 enum Authority {
-    /// A superuser.
+    /// An administrator.
     Unrestricted,
     /// Anyone else: exactly the permissions they hold.
     Holds(std::collections::HashSet<String>),
@@ -137,12 +136,22 @@ impl Authority {
     /// An error is returned rather than an empty set so that every caller has
     /// to decide, visibly, to refuse.
     async fn of(state: &AppState, actor: &User) -> anyhow::Result<Self> {
-        if actor.is_admin {
+        if state.permissions().is_administrator(actor).await {
             return Ok(Self::Unrestricted);
         }
         Ok(Self::Holds(
             state.permissions().user_permissions(actor).await?,
         ))
+    }
+
+    /// Whether this authority may grant, revoke or delete `role`: a role with
+    /// the every permission setting only an administrator may, whatever its
+    /// listed permissions; any other role by the permissions it lists.
+    fn covers_role(&self, role: &crate::models::Role, permissions: &[String]) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Holds(_) => !role.is_admin && self.covers(permissions),
+        }
     }
 
     /// Whether every one of `permissions` is within this authority.
@@ -154,20 +163,34 @@ impl Authority {
     }
 }
 
+/// Whether `user` holds a role with the every permission setting, whoever
+/// is asking: the target of an action, not the actor, so a token's narrowing
+/// does not apply. Fails closed to `true`, the more protected answer, when
+/// the roles cannot be read.
+async fn holds_administrator_role(state: &AppState, user: &User) -> bool {
+    match state.permissions().user_access(user).await {
+        Ok(access) => access.is_admin,
+        Err(e) => {
+            tracing::error!(error = %e, user = %user.id, "failed to load a user's roles");
+            true
+        }
+    }
+}
+
 /// Whether `actor` may edit, reset, block or delete `target`.
 ///
-/// The [`Authority`] rule applied to a person instead of a role: a superuser may
-/// act on anyone; nobody else may act on a superuser, whose authority is not a
+/// The [`Authority`] rule applied to a person instead of a role: an administrator may
+/// act on anyone; nobody else may act on an administrator, whose authority is not a
 /// set of permissions at all; otherwise the actor must hold every permission the
 /// target holds. Without this, `administer users` reached every account on the
-/// site through the password and email fields, superusers included.
+/// site through the password and email fields, administrators included.
 ///
 /// Fails closed: a permission set that cannot be loaded is a refusal.
 async fn may_act_on(state: &AppState, actor: &User, target: &User) -> bool {
-    if actor.is_admin {
+    if state.permissions().is_administrator(actor).await {
         return true;
     }
-    if target.is_admin {
+    if holds_administrator_role(state, target).await {
         return false;
     }
 
@@ -182,34 +205,6 @@ async fn may_act_on(state: &AppState, actor: &User, target: &User) -> bool {
         Ok(target_permissions) => authority.covers(&target_permissions),
         Err(e) => {
             tracing::error!(error = %e, target = %target.id, "failed to load the target's permissions");
-            false
-        }
-    }
-}
-
-/// Whether an edit takes an active superuser out of that role, by clearing the
-/// flag or by blocking the account.
-///
-/// Only the edit's effect on the superuser population is decided here; whether
-/// that leaves the site with none is [`blocks_last_admin`], the same rule self
-/// service account deletion uses.
-fn demotes_active_superuser(
-    was_admin: bool,
-    was_status: i16,
-    is_admin_after: bool,
-    status_after: i16,
-) -> bool {
-    was_admin && was_status == 1 && (!is_admin_after || status_after != 1)
-}
-
-/// Whether the site can afford to lose one active superuser.
-///
-/// Fails closed: a count that cannot be read refuses.
-async fn may_lose_a_superuser(state: &AppState) -> bool {
-    match state.users().active_admin_count().await {
-        Ok(count) => !blocks_last_admin(true, count),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to count active superusers");
             false
         }
     }
@@ -422,17 +417,6 @@ fn user_form(
                 .description("Blocked users cannot log in.")
                 .default_value(values.status)
                 .weight(0),
-        )
-        .child(
-            "is_admin",
-            FormElement::checkbox()
-                .title("Administrator")
-                .description(
-                    "Administrators have full access to the site. Only an administrator can \
-                     grant or remove this.",
-                )
-                .default_value(values.is_admin)
-                .weight(1),
         );
     if editing.is_none() {
         status = status.child(
@@ -791,13 +775,6 @@ async fn add_user_submit(
         // `User::find_by_mail`), and the stored value must agree or it would
         // collide on the unique index no other blank account does.
         mail: values.mail.trim().to_string(),
-        // Only a superuser may create another superuser. The route gate is
-        // `administer users`, which is a grantable permission; the superuser
-        // flag is what that permission is granted *by*, so letting it be set
-        // from here would make `administer users` a self-escalation to
-        // superuser. Checked on the field rather than the route so that
-        // managing ordinary users stays delegable.
-        is_admin: values.is_admin && current_user.is_admin,
         display_name: values.display_name.clone(),
     };
 
@@ -959,7 +936,6 @@ async fn edit_user_form(
         name: target_user.name.clone(),
         mail: target_user.mail.clone(),
         display_name: target_user.display_name.clone(),
-        is_admin: target_user.is_admin,
         status: target_user.status == 1,
         notify: false,
         roles: held,
@@ -1079,30 +1055,7 @@ async fn edit_user_submit(
         );
     }
 
-    // Only a superuser may change the superuser flag, in either direction:
-    // granting it would make `administer users` a self-escalation, and
-    // revoking it would let a delegated user administrator lock the real
-    // superusers out. For anyone else the stored value is preserved
-    // regardless of what the form submitted.
-    let is_admin_after = if current_user.is_admin {
-        values.is_admin
-    } else {
-        existing_user.is_admin
-    };
     let status_after: i16 = if values.status { 1 } else { 0 };
-
-    // A superuser may demote or block another, or themselves, but not the last
-    // one: a site with no active superuser cannot be administered back into
-    // having one.
-    if demotes_active_superuser(
-        existing_user.is_admin,
-        existing_user.status,
-        is_admin_after,
-        status_after,
-    ) && !may_lose_a_superuser(&state).await
-    {
-        return render_forbidden("Cannot demote or block the last active superuser.");
-    }
 
     let form_state = match checked {
         Ok(form_state) => form_state,
@@ -1125,7 +1078,6 @@ async fn edit_user_submit(
         name: Some(values.name.clone()),
         // Trimmed: see the create path's own comment on this.
         mail: Some(values.mail.trim().to_string()),
-        is_admin: Some(is_admin_after),
         status: Some(status_after),
         timezone: None,
         language: None,
@@ -1208,6 +1160,9 @@ async fn edit_user_submit(
         Ok(Some(saved)) => saved,
         Ok(None) => return render_not_found(),
         Err(e) => {
+            if let Some(refusal) = last_administrator_refusal(&e) {
+                return refusal;
+            }
             tracing::error!(error = %e, user_id = %user_id, "failed to update user");
             return render_server_error("Failed to update user.");
         }
@@ -1414,18 +1369,8 @@ async fn delete_user(
         Err(Err(response)) => return response,
     };
 
-    let target_user = match deletable_user(&state, &current_user, user_id).await {
-        Ok(user) => user,
-        Err(refusal) => return refusal,
-    };
-
-    // Unreachable today: only a superuser gets this far with a superuser
-    // target, and it cannot be themselves, so at least two exist. Checked
-    // anyway so the guard does not rest on that reasoning.
-    if demotes_active_superuser(target_user.is_admin, target_user.status, false, 0)
-        && !may_lose_a_superuser(&state).await
-    {
-        return render_forbidden("Cannot delete the last active superuser.");
+    if let Err(refusal) = deletable_user(&state, &current_user, user_id).await {
+        return refusal;
     }
 
     let user_ctx = admin_user_context(&state, &current_user).await;
@@ -1450,6 +1395,9 @@ async fn delete_user(
         }
         Ok(false) => render_not_found(),
         Err(e) => {
+            if let Some(refusal) = last_administrator_refusal(&e) {
+                return refusal;
+            }
             tracing::error!(error = %e, "failed to delete user");
             render_server_error("Failed to delete user.")
         }
@@ -1660,12 +1608,6 @@ async fn cancel_submit(
     let Some(method) = method else {
         return render_not_found();
     };
-    if demotes_active_superuser(target.is_admin, target.status, false, 0)
-        && !may_lose_a_superuser(&state).await
-    {
-        return render_forbidden("Cannot cancel the last active superuser.");
-    }
-
     let acting = admin_user_context(&state, &actor).await;
     match cancel_account(&state, &target, method, &acting).await {
         Ok(()) => {
@@ -1682,6 +1624,9 @@ async fn cancel_submit(
             Redirect::to("/admin/people").into_response()
         }
         Err(e) => {
+            if let Some(refusal) = last_administrator_refusal(&e) {
+                return refusal;
+            }
             tracing::error!(error = %e, user_id = %target.id, method = method.as_str(), "account cancellation failed");
             render_server_error("The account could not be cancelled.")
         }
@@ -1808,6 +1753,7 @@ async fn list_roles(State(state): State<AppState>, session: Session) -> Response
             name: role.name,
             members,
             permissions,
+            is_admin: role.is_admin,
             built_in,
         });
     }
@@ -1859,6 +1805,7 @@ fn machine_name_element(editing: bool, machine_name: &str, shown: &str, note: &s
 fn role_form(
     editing: Option<uuid::Uuid>,
     name: &str,
+    is_admin: bool,
     machine_name: &str,
     machine_words: (&str, &str),
     cancel: String,
@@ -1891,6 +1838,18 @@ fn role_form(
             ),
         )
         .element(
+            "is_admin",
+            FormElement::checkbox()
+                .title("Administrator role: has every permission")
+                .description(
+                    "A user holding this role passes every permission check, whatever the \
+                     permission grid says. Only an administrator can change this, and the \
+                     site must always keep an active user holding such a role.",
+                )
+                .default_value(is_admin)
+                .weight(2),
+        )
+        .element(
             "op",
             FormElement::submit(if editing.is_some() {
                 "Save changes"
@@ -1911,6 +1870,7 @@ async fn render_role_form(
     actor: &User,
     editing: Option<uuid::Uuid>,
     name: &str,
+    is_admin: bool,
     machine_name: &str,
     errors: &[ValidationError],
 ) -> Response {
@@ -1938,7 +1898,14 @@ async fn render_role_form(
         state,
         session,
         actor,
-        role_form(editing, name, machine_name, (&shown, &note), cancel),
+        role_form(
+            editing,
+            name,
+            is_admin,
+            machine_name,
+            (&shown, &note),
+            cancel,
+        ),
         errors,
     )
     .await
@@ -1972,7 +1939,7 @@ async fn add_role_form(State(state): State<AppState>, session: Session) -> Respo
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    render_role_form(&state, &session, &user, None, "", "", &[]).await
+    render_role_form(&state, &session, &user, None, "", false, "", &[]).await
 }
 
 /// Handle add role form submission.
@@ -1989,6 +1956,7 @@ async fn add_role_submit(
         Err(redirect) => return redirect,
     };
     let name = posted.get("name").unwrap_or_default().to_string();
+    let is_admin = posted.contains("is_admin");
     // The machine name is typed, or made from the label when left empty.
     let typed = posted
         .get("machine_name")
@@ -2040,20 +2008,31 @@ async fn add_role_submit(
         ));
     }
 
-    let form_state = match admin_form::check(&state, &session, &user, &posted, ROLE_FORM_ID, errors)
-        .await
-    {
-        Ok(form_state) => form_state,
-        Err(Ok(errors)) => {
-            return render_role_form(&state, &session, &user, None, &name, &machine_name, &errors)
+    let form_state =
+        match admin_form::check(&state, &session, &user, &posted, ROLE_FORM_ID, errors).await {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => {
+                return render_role_form(
+                    &state,
+                    &session,
+                    &user,
+                    None,
+                    &name,
+                    is_admin,
+                    &machine_name,
+                    &errors,
+                )
                 .await;
-        }
-        Err(Err(response)) => return response,
-    };
+            }
+            Err(Err(response)) => return response,
+        };
 
+    // Only an administrator may make a role give every permission: otherwise
+    // `administer users` would be a way to become one.
+    let is_admin = is_admin && state.permissions().is_administrator(&user).await;
     match state
         .roles()
-        .create_with_machine_name(&machine_name, &name)
+        .create_role(Some(&machine_name), &name, is_admin)
         .await
     {
         Ok(_) => {
@@ -2091,6 +2070,7 @@ async fn edit_role_form(
         &user,
         Some(role_id),
         &role.name,
+        role.is_admin,
         &role.machine_name,
         &[],
     )
@@ -2113,9 +2093,22 @@ async fn edit_role_submit(
     };
     let name = posted.get("name").unwrap_or_default().to_string();
     let existing_role = state.roles().find_by_id(role_id).await.ok().flatten();
+    // Only an administrator changes the setting; for anyone else it is kept.
+    let may_set = state.permissions().is_administrator(&user).await;
+    let is_admin = if may_set {
+        posted.contains("is_admin")
+    } else {
+        existing_role.as_ref().is_some_and(|role| role.is_admin)
+    };
 
     // Validate
     let mut errors = Vec::new();
+    if may_set && is_admin && (role_id == ANONYMOUS_ROLE_ID || role_id == AUTHENTICATED_ROLE_ID) {
+        errors.push(ValidationError::field(
+            "is_admin",
+            "A built-in role is held by nobody's assignment and cannot have the every permission setting.",
+        ));
+    }
     if let Some(existing_role) = &existing_role {
         if name.trim().is_empty() {
             errors.push(ValidationError::field("name", "Role name is required."));
@@ -2158,6 +2151,7 @@ async fn edit_role_submit(
                 &user,
                 Some(role_id),
                 &name,
+                is_admin,
                 machine_name,
                 &errors,
             )
@@ -2166,13 +2160,20 @@ async fn edit_role_submit(
         Err(Err(response)) => return response,
     };
 
-    match state.roles().update(role_id, &name).await {
+    match state
+        .roles()
+        .update_with(role_id, &name, may_set.then_some(is_admin))
+        .await
+    {
         Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(role_id = %role_id, "role updated");
             Redirect::to("/admin/people/roles").into_response()
         }
         Err(e) => {
+            if let Some(refusal) = last_administrator_refusal(&e) {
+                return refusal;
+            }
             tracing::error!(error = %e, "failed to update role");
             render_server_error("Failed to update role.")
         }
@@ -2180,7 +2181,7 @@ async fn edit_role_submit(
 }
 
 /// Whether the actor may delete the role `role_id`, answered as the refusal
-/// when they may not: a built-in role is never deleted, and a non-superuser
+/// when they may not: a built-in role is never deleted, and a non-administrator
 /// may delete only a role whose permissions they hold.
 async fn role_delete_refusal(
     state: &AppState,
@@ -2194,13 +2195,17 @@ async fn role_delete_refusal(
 
     // Deleting a role takes its permissions from every member, which is a
     // revocation, so it is held to the rule every other revocation is.
-    if !actor.is_admin {
+    if !state.permissions().is_administrator(actor).await {
         let covered = match (
             Authority::of(state, actor).await,
             state.roles().get_permissions(role_id).await,
+            state.roles().find_by_id(role_id).await,
         ) {
-            (Ok(authority), Ok(role_permissions)) => authority.covers(&role_permissions),
-            (Err(e), _) | (_, Err(e)) => {
+            (Ok(authority), Ok(role_permissions), Ok(Some(role))) => {
+                authority.covers_role(&role, &role_permissions)
+            }
+            (Ok(_), Ok(_), Ok(None)) => true,
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                 tracing::error!(error = %e, role_id = %role_id, "failed to load permissions for a role deletion");
                 false
             }
@@ -2331,6 +2336,9 @@ async fn delete_role(
         }
         Ok(false) => render_not_found(),
         Err(e) => {
+            if let Some(refusal) = last_administrator_refusal(&e) {
+                return refusal;
+            }
             tracing::error!(error = %e, "failed to delete role");
             render_server_error("Failed to delete role.")
         }
@@ -2350,8 +2358,8 @@ async fn delete_role(
 /// role holding permissions well beyond their own — `administer site` and the
 /// structure screens, say — by way of the screen they were given to manage
 /// usernames. (Since BL-33 that is an escalation of permissions and not a
-/// promotion to site administrator: the superuser column is not grantable here
-/// at all, and `administer site` is an ordinary permission.) So a non-superuser
+/// promotion to site administrator: the administrator role is not grantable here
+/// at all, and `administer site` is an ordinary permission.) So a non-administrator
 /// may only grant or revoke a role whose permissions they already hold
 /// themselves; see [`Authority`].
 ///
@@ -2386,8 +2394,9 @@ async fn plan_role_membership(
 
     let mut changes = Vec::new();
     // What the actor may delegate, loaded the first time it is needed; a
-    // superuser skips the query.
+    // administrator skips the query.
     let mut authority = None;
+    let is_administrator = state.permissions().is_administrator(actor).await;
     for role in &roles {
         let wanted = submitted.contains_key(&format!("role_{}", role.id));
         let currently = held.contains(&role.id);
@@ -2395,7 +2404,7 @@ async fn plan_role_membership(
             continue;
         }
 
-        if !actor.is_admin {
+        if !is_administrator {
             if authority.is_none() {
                 authority = Some(Authority::of(state, actor).await?);
             }
@@ -2405,7 +2414,7 @@ async fn plan_role_membership(
             // Fails closed: a role whose permissions cannot be read is one the
             // actor cannot be shown to hold.
             let may_delegate = match state.roles().get_permissions(role.id).await {
-                Ok(role_permissions) => authority.covers(&role_permissions),
+                Ok(role_permissions) => authority.covers_role(role, &role_permissions),
                 Err(_) => false,
             };
             if !may_delegate {
@@ -2435,13 +2444,14 @@ async fn apply_role_membership_in(
     plan: &[(uuid::Uuid, bool)],
 ) -> anyhow::Result<Vec<crate::services::role::MembershipChange>> {
     let mut changed = Vec::new();
-    for (role_id, wanted) in plan {
-        let change = if *wanted {
-            state.roles().assign_in(tx, target_id, *role_id).await?
-        } else {
-            state.roles().remove_in(tx, target_id, *role_id).await?
-        };
-        changed.extend(change);
+    // Additions first, so a form that swaps one administrator role for another
+    // never passes through a state with none (the last administrator guard
+    // checks after each removal).
+    for (role_id, _) in plan.iter().filter(|(_, wanted)| *wanted) {
+        changed.extend(state.roles().assign_in(tx, target_id, *role_id).await?);
+    }
+    for (role_id, _) in plan.iter().filter(|(_, wanted)| !*wanted) {
+        changed.extend(state.roles().remove_in(tx, target_id, *role_id).await?);
     }
     Ok(changed)
 }
@@ -2739,12 +2749,12 @@ async fn save_permissions(
     // Two filters on what the form claims it rendered, both of which leave a
     // dropped permission exactly as it was on every role.
     //
-    // A name the grid does not know is dropped for everyone, superusers
+    // A name the grid does not know is dropped for everyone, administrators
     // included: this screen can only have rendered names from
     // `grid_permissions`, so anything else was typed into the request, and it
     // is not a permission anything checks.
     //
-    // A permission the actor does not hold is dropped for a non-superuser, so
+    // A permission the actor does not hold is dropped for a non-administrator, so
     // it is neither granted nor revoked on any role: the grid is the
     // `plan_role_membership` rule applied one box at a time.
     let known: std::collections::HashSet<String> = grid_permissions(&state)
@@ -2912,7 +2922,7 @@ mod tests {
     }
 
     #[test]
-    fn a_superuser_covers_anything() {
+    fn a_administrator_covers_anything() {
         assert!(Authority::Unrestricted.covers(&set(&["administer site", "anything"])));
     }
 
@@ -2927,43 +2937,5 @@ mod tests {
     #[test]
     fn nothing_is_covered_by_anyone() {
         assert!(held(&[]).covers(&set(&[])));
-    }
-
-    #[test]
-    fn clearing_the_flag_or_blocking_demotes_an_active_superuser() {
-        assert!(demotes_active_superuser(true, 1, false, 1), "flag cleared");
-        assert!(demotes_active_superuser(true, 1, true, 0), "blocked");
-        assert!(demotes_active_superuser(true, 1, false, 0), "both");
-    }
-
-    #[test]
-    fn keeping_the_flag_and_the_status_demotes_nobody() {
-        assert!(!demotes_active_superuser(true, 1, true, 1));
-    }
-
-    #[test]
-    fn someone_who_is_not_an_active_superuser_cannot_be_demoted_from_it() {
-        assert!(
-            !demotes_active_superuser(false, 1, false, 0),
-            "not a superuser"
-        );
-        assert!(
-            !demotes_active_superuser(true, 0, false, 0),
-            "a blocked superuser is not counted as active"
-        );
-        assert!(
-            !demotes_active_superuser(false, 1, true, 1),
-            "promotion is not demotion"
-        );
-    }
-
-    /// The two halves together, as `edit_user_submit` combines them.
-    #[test]
-    fn the_last_active_superuser_cannot_be_demoted() {
-        let refused =
-            |count| demotes_active_superuser(true, 1, false, 1) && blocks_last_admin(true, count);
-        assert!(refused(1), "the last one");
-        assert!(refused(0), "a count that has already gone wrong");
-        assert!(!refused(2), "one of two may go");
     }
 }
