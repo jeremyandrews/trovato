@@ -1147,14 +1147,25 @@ fn owned_vocabularies_are_hidden_from_public_category_reads() {
         }
 
         // The pager counts what the caller may see: the total an anonymous
-        // caller is told is the number of vocabularies they can list.
-        let (_, body) = get(app, "", "/api/v1/categories?per_page=1").await;
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        let anonymous_listed = listed_vocabularies(app, "").await;
-        assert_eq!(
-            json["total"].as_u64().unwrap() as usize,
-            anonymous_listed.len()
-        );
+        // caller is told is the number of vocabularies they can list. Other
+        // tests (in this process and the other flake gate lane) add and
+        // remove vocabularies between two requests, so the total is compared
+        // with a listing only when the listings read before and after it
+        // agree: a snapshot no one changed while the total was read.
+        let mut compared = false;
+        for _ in 0..50 {
+            let before = listed_vocabularies(app, "").await;
+            let (_, body) = get(app, "", "/api/v1/categories?per_page=1").await;
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let after = listed_vocabularies(app, "").await;
+            if before != after {
+                continue;
+            }
+            assert_eq!(json["total"].as_u64().unwrap() as usize, after.len());
+            compared = true;
+            break;
+        }
+        assert!(compared, "the vocabularies never held still for one read");
 
         sqlx::query("DELETE FROM category WHERE id = $1")
             .bind(&site)
