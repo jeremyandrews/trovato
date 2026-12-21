@@ -1157,7 +1157,7 @@ with these paths and differences:
   JPEG bytes served as `image/png` is gone. The encoder version moved to 2
   for that, so every style has a new version.
 - **Dimensions.** `file_managed` gains `width` and `height` (migration
-  `20261231003700_file_dimensions.sql`, expand only), the upright size read
+  `20261231010612_file_dimensions.sql`, expand only), the upright size read
   from the header at upload and, for a file stored before, recorded by the
   derivative route the first time it reads the original. A picture's `width`
   and `height` are the fallback width and its height at the set's ratio, or
