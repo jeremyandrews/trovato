@@ -912,6 +912,9 @@ mod tests {
                 promote: true,
                 price: None,
                 alias: None,
+                format: filtered_html(),
+                blocks: None,
+                it: None,
                 comment: Vec::new(),
             })
             .collect();
