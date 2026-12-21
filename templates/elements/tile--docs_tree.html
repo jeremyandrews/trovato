@@ -1,0 +1,11 @@
+{#
+  A `menu` tile shown as a docs tree, on a page its menu links to. Override
+  it for one tile with `elements/tile--docs_tree--{machine_name}.html`.
+
+  Given: `tile` (the tile row) and `tree`, each entry `{ title, href,
+  current, open, children }`.
+#}
+{% import "macros/menu.html" as menu %}
+<nav class="docs-tree" aria-label="{{ t(s='Documentation') }}">
+<ul class="docs-tree__list">{{ menu::docs_items(links=tree) }}</ul>
+</nav>

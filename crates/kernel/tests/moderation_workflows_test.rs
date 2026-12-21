@@ -165,7 +165,16 @@ async fn merge_workflow(app: &TestApp, workflow: serde_json::Value) {
     .await
     .expect("store moderation.workflows");
     tx.commit().await.expect("commit the workflow merge");
+    forget_workflow_on_exit(app, id);
+}
 
+/// Remove workflow `id` from the stored `moderation.workflows` array when the
+/// test ends, under the same advisory lock `merge_workflow` takes. The removal
+/// is a read-modify-write of the one array every test here adds to: without
+/// the lock it can read the array just before another process's merge commits
+/// and then write it back without that merge's workflow, whose type then
+/// falls back to the built-in editorial workflow mid-test.
+fn forget_workflow_on_exit(app: &TestApp, id: String) {
     let pool = app.db.clone();
     common::defer_cleanup(move || async move {
         let Ok(mut tx) = pool.begin().await else {
@@ -492,34 +501,7 @@ fn importing_a_workflow_and_a_type_that_uses_it_succeeds() {
         // as `merge_workflow`'s cleanup, so a failed import (nothing written)
         // and a succeeding one (this cleanup) both leave the variable as they
         // found it.
-        let pool = app.db.clone();
-        let id_for_cleanup = workflow_id.clone();
-        common::defer_cleanup(move || async move {
-            let Ok(mut tx) = pool.begin().await else {
-                return;
-            };
-            let current: Option<serde_json::Value> =
-                sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1 AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'")
-                    .bind(moderation::WORKFLOWS_KEY)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .unwrap_or(None);
-            if let Some(current) = current {
-                let mut workflows: Vec<serde_json::Value> = current
-                    .get("workflows")
-                    .and_then(|w| w.as_array().cloned())
-                    .unwrap_or_default();
-                workflows.retain(|w| {
-                    w.get("id").and_then(|v| v.as_str()) != Some(id_for_cleanup.as_str())
-                });
-                let _ = sqlx::query("UPDATE site_config SET value = $2 WHERE key = $1 AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'")
-                    .bind(moderation::WORKFLOWS_KEY)
-                    .bind(serde_json::json!({ "workflows": workflows }))
-                    .execute(&mut *tx)
-                    .await;
-            }
-            let _ = tx.commit().await;
-        });
+        forget_workflow_on_exit(app, workflow_id.clone());
 
         let dir = TempConfigDir::new("import_ok");
         with_workflows_lock(&app.db, async {

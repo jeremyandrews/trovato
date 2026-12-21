@@ -2,14 +2,12 @@
 //! A site's own `elements/comments.html`.
 //!
 //! The comment form moved onto the form pipeline (B83), and the thread context
-//! lost `csrf_token` in exchange for a rendered `comment_form`. A site template
-//! written before that, printing `{{ csrf_token }}` into a hidden `_csrf`
-//! input, then failed to render for every viewer allowed to post, and the
-//! kernel drew the thread as an empty string: signed in members lost the
-//! comments and the form while anonymous readers, whose branch never touched
-//! the token, still saw them. These tests hold the old contract for its
-//! deprecation release, make a failed thread render visible to whoever can fix
-//! it, and pin every variable the thread context documents.
+//! exchanged `csrf_token` for a rendered `comment_form`. `csrf_token` and the
+//! `_csrf` field a site template posted it in were kept as deprecated aliases
+//! from 0.106.0 and are removed in 0.108.0. These tests prove the aliases are
+//! gone (a `_csrf` post is refused as one with no token, and a template still
+//! printing `csrf_token` fails), make a failed thread render visible to
+//! whoever can fix it, and pin every variable the thread context documents.
 //!
 //! # Why this file has its own apps
 //!
@@ -238,17 +236,7 @@ async fn seed_comment(app: &TestApp, cookies: &str, item_id: Uuid, body: &str) {
     assert_eq!(posted.status(), StatusCode::OK, "seed a comment over JSON");
 }
 
-/// The value of the hidden `_csrf` input the legacy template prints.
-fn legacy_token(page: &str) -> String {
-    let marker = "name=\"_csrf\" value=\"";
-    let start = page
-        .find(marker)
-        .unwrap_or_else(|| panic!("the site form carries `_csrf`, page was:\n{page}"))
-        + marker.len();
-    page[start..].split('"').next().unwrap().to_string()
-}
-
-/// Post the legacy site form, form encoded, with `fields` as its body.
+/// Post a comment form, form encoded, with `fields` as its body.
 async fn post_form(
     app: &TestApp,
     cookies: &str,
@@ -284,14 +272,17 @@ async fn comments_with_body(app: &TestApp, item_id: Uuid, body: &str) -> i64 {
 }
 
 // =============================================================================
-// The pre-B83 contract, kept for one release
+// The pre-B83 contract is gone
 // =============================================================================
 
-/// A signed in member sees a pre-B83 site template's thread and form. Before
-/// this, `{{ csrf_token }}` was undefined, the render failed and the member saw
-/// no comments at all.
+/// A pre-B83 site template, printing `{{ csrf_token }}` into a hidden `_csrf`
+/// input, fails to render once the thread context no longer carries
+/// `csrf_token` (deprecated in 0.106.0, removed in 0.108.0), as any template
+/// printing a variable the kernel never gives it does: someone who can fix the
+/// site is told, a member who may post sees no half rendered thread, and an
+/// anonymous reader, whose branch never touches the token, still sees it.
 #[test]
-fn a_pre_b83_site_template_shows_its_thread_and_form_to_a_member() {
+fn a_pre_b83_site_template_fails_for_a_viewer_who_may_post() {
     run_test(async {
         let app = legacy_app();
         ensure_item_type(app).await;
@@ -300,95 +291,84 @@ fn a_pre_b83_site_template_shows_its_thread_and_form_to_a_member() {
         seed_comment(app, &cookies, item_id, "A remark the site theme draws").await;
 
         let page = item_page(app, &cookies, item_id).await;
-
         assert!(
-            page.contains("class=\"site-comments\""),
-            "the site's own thread must render, page was:\n{page}"
+            !page.contains("class=\"site-comments\""),
+            "a member who may post gets no half rendered thread, page was:\n{page}"
         );
+        assert!(
+            !page.contains("comment template failed"),
+            "a member must not see the notice, page was:\n{page}"
+        );
+
+        let fixer = member_with(app, &["access content", "post comments", "administer site"]).await;
+        let page = item_page(app, &fixer, item_id).await;
+        assert!(
+            page.contains(FAILED_NOTICE),
+            "a holder of `administer site` must be told the thread failed, page was:\n{page}"
+        );
+
+        let page = item_page(app, "", item_id).await;
         assert!(
             page.contains("A remark the site theme draws"),
-            "the thread must hold its comments, page was:\n{page}"
-        );
-        assert!(
-            page.contains("class=\"site-comment-form\""),
-            "a member who may post gets the site's form, page was:\n{page}"
-        );
-        assert!(
-            !legacy_token(&page).is_empty(),
-            "`csrf_token` must hold a token"
+            "an anonymous reader still sees the thread, page was:\n{page}"
         );
     });
 }
 
-/// The site form, posted as a browser posts it: form encoded, its token in
-/// `_csrf`. It creates the comment, with the redirect the stock form gets.
+/// The comment form's `_token` and `_form_build_id` on `page`, unencoded.
+fn token_and_build_id(page: &str) -> (String, String) {
+    let form = common::form_in(page, "comment_form")
+        .unwrap_or_else(|| panic!("no comment form on the page:\n{page}"));
+    let token = common::input_value_in(form, "_token").expect("the form carries `_token`");
+    (token, common::form_build_id(page, "comment_form"))
+}
+
+/// `_csrf` is no longer an alias of `_token`: the page's live token posted in
+/// `_csrf`, with or without the form's build id, is refused exactly as a post
+/// with no token is, nothing is written, and the token is not spent. The same
+/// token in `_token` then posts.
 #[test]
-fn a_form_encoded_post_with_the_old_csrf_field_creates_the_comment() {
+fn a_post_with_the_token_only_in_the_old_csrf_field_is_refused_as_one_with_none() {
     run_test(async {
-        let app = legacy_app();
+        let app = contract_app();
         ensure_item_type(app).await;
         let item_id = create_item(app).await;
         let cookies = member(app).await;
         let page = item_page(app, &cookies, item_id).await;
-        let token = legacy_token(&page);
+        let (token, build_id) = token_and_build_id(&page);
+        let token = urlencoding::encode(&token).into_owned();
+        let build_id = urlencoding::encode(&build_id).into_owned();
 
-        let body = "Posted through a pre-B83 site form";
-        let response = post_form(
+        let body = "Refused: no token at all";
+        let none = post_form(
             app,
             &cookies,
             item_id,
             &format!(
-                "_csrf={}&parent_id=&body={}",
-                urlencoding::encode(&token),
+                "_form_build_id={build_id}&parent_id=&body={}",
                 urlencoding::encode(body)
             ),
         )
         .await;
-
-        assert_eq!(
-            response.status(),
-            StatusCode::SEE_OTHER,
-            "the stock form's redirect"
-        );
-        let location = location(&response);
+        assert_eq!(none.status(), StatusCode::SEE_OTHER, "no token");
+        let refused_to = location(&none);
         assert!(
-            location.contains("comment=posted"),
-            "the redirect must say the comment was posted, was {location}"
+            refused_to.contains("comment=error"),
+            "a post with no token must be refused, redirect was {refused_to}"
         );
-        assert_eq!(comments_with_body(app, item_id, body).await, 1);
-
-        let page = item_page(app, &cookies, item_id).await;
-        assert!(
-            page.contains(body),
-            "the new comment is in the thread, page was:\n{page}"
-        );
-    });
-}
-
-/// `_csrf` is checked exactly as `_token` is: a wrong value, a missing one and
-/// a spent one are each refused, and nothing is written.
-#[test]
-fn the_old_csrf_field_is_refused_when_wrong_missing_or_spent() {
-    run_test(async {
-        let app = legacy_app();
-        ensure_item_type(app).await;
-        let item_id = create_item(app).await;
-        let cookies = member(app).await;
-        let page = item_page(app, &cookies, item_id).await;
-        let token = legacy_token(&page);
+        assert_eq!(comments_with_body(app, item_id, body).await, 0);
 
         for (case, fields, body) in [
             (
-                "a wrong token",
-                format!("_csrf={}&parent_id=", "0".repeat(token.len())),
-                "Refused: wrong token",
+                "the token in `_csrf` alone",
+                format!("_csrf={token}&parent_id="),
+                "Refused: token in _csrf alone",
             ),
             (
-                "an empty token",
-                "_csrf=&parent_id=".to_string(),
-                "Refused: empty token",
+                "the token in `_csrf` beside the build id",
+                format!("_csrf={token}&_form_build_id={build_id}&parent_id="),
+                "Refused: token in _csrf beside the build id",
             ),
-            ("no token", "parent_id=".to_string(), "Refused: no token"),
         ] {
             let response = post_form(
                 app,
@@ -397,11 +377,11 @@ fn the_old_csrf_field_is_refused_when_wrong_missing_or_spent() {
                 &format!("{fields}&body={}", urlencoding::encode(body)),
             )
             .await;
-            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{case}");
-            let location = location(&response);
-            assert!(
-                location.contains("comment=error"),
-                "{case} must be refused, redirect was {location}"
+            assert_eq!(response.status(), none.status(), "{case}");
+            assert_eq!(
+                location(&response),
+                refused_to,
+                "{case} must be refused as a post with no token is"
             );
             assert_eq!(
                 comments_with_body(app, item_id, body).await,
@@ -410,54 +390,41 @@ fn the_old_csrf_field_is_refused_when_wrong_missing_or_spent() {
             );
         }
 
-        // The page's real token still works after the refusals (a wrong value
-        // does not spend it), once.
-        let first = "Accepted once";
+        let accepted = "Posted with the same token in _token";
         let response = post_form(
             app,
             &cookies,
             item_id,
             &format!(
-                "_csrf={}&parent_id=&body={}",
-                urlencoding::encode(&token),
-                urlencoding::encode(first)
+                "_token={token}&_form_build_id={build_id}&parent_id=&body={}",
+                urlencoding::encode(accepted)
             ),
         )
         .await;
-        assert!(location(&response).contains("comment=posted"));
-        assert_eq!(comments_with_body(app, item_id, first).await, 1);
-
-        let again = "Refused: spent token";
-        let response = post_form(
-            app,
-            &cookies,
-            item_id,
-            &format!(
-                "_csrf={}&parent_id=&body={}",
-                urlencoding::encode(&token),
-                urlencoding::encode(again)
-            ),
-        )
-        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let location = location(&response);
         assert!(
-            location(&response).contains("comment=error"),
-            "a token is single use under either name"
+            location.contains("comment=posted"),
+            "the token the refusals left unspent must post under `_token`, was {location}"
         );
-        assert_eq!(comments_with_body(app, item_id, again).await, 0);
+        assert_eq!(comments_with_body(app, item_id, accepted).await, 1);
     });
 }
 
-/// A post carrying `_token` is the pipeline's: a wrong `_token` is refused
-/// even beside the page's real token in `_csrf`, and that token stays unspent.
+/// A wrong `_token` is refused even beside the page's real token in `_csrf`,
+/// and that token stays unspent for the form's own `_token`.
 #[test]
 fn a_wrong_token_is_not_rescued_by_the_old_field() {
     run_test(async {
-        let app = legacy_app();
+        let app = contract_app();
         ensure_item_type(app).await;
         let item_id = create_item(app).await;
         let cookies = member(app).await;
         let page = item_page(app, &cookies, item_id).await;
-        let token = legacy_token(&page);
+        let (token, build_id) = token_and_build_id(&page);
+        let token_len = token.len();
+        let token = urlencoding::encode(&token).into_owned();
+        let build_id = urlencoding::encode(&build_id).into_owned();
 
         let body = "Refused: wrong _token beside a real _csrf";
         let response = post_form(
@@ -465,9 +432,8 @@ fn a_wrong_token_is_not_rescued_by_the_old_field() {
             &cookies,
             item_id,
             &format!(
-                "_token={}&_csrf={}&parent_id=&body={}",
-                "0".repeat(token.len()),
-                urlencoding::encode(&token),
+                "_token={}&_csrf={token}&_form_build_id={build_id}&parent_id=&body={}",
+                "0".repeat(token_len),
                 urlencoding::encode(body)
             ),
         )
@@ -478,15 +444,13 @@ fn a_wrong_token_is_not_rescued_by_the_old_field() {
         );
         assert_eq!(comments_with_body(app, item_id, body).await, 0);
 
-        // The refusal did not spend the page's token: posted alone, it works.
         let after = "Accepted after the refusal";
         let response = post_form(
             app,
             &cookies,
             item_id,
             &format!(
-                "_csrf={}&parent_id=&body={}",
-                urlencoding::encode(&token),
+                "_token={token}&_form_build_id={build_id}&parent_id=&body={}",
                 urlencoding::encode(after)
             ),
         )
@@ -496,128 +460,6 @@ fn a_wrong_token_is_not_rescued_by_the_old_field() {
             "the token the refusal left alone must still post"
         );
         assert_eq!(comments_with_body(app, item_id, after).await, 1);
-    });
-}
-
-/// `_csrf` beside a `_form_build_id` is the pipeline's own check with the
-/// token renamed: the build id is recalled, not ignored. A build id that names
-/// no saved state is refused even with a live token; the stock form's real
-/// build id posts.
-#[test]
-fn the_old_csrf_field_beside_a_build_id_goes_through_the_pipeline() {
-    run_test(async {
-        let app = contract_app();
-        ensure_item_type(app).await;
-        let item_id = create_item(app).await;
-        let cookies = member(app).await;
-        seed_comment(app, &cookies, item_id, "Build id probe").await;
-        let page = item_page(app, &cookies, item_id).await;
-        let marker = "[csrf_token=";
-        let start = page.find(marker).expect("csrf_token printed") + marker.len();
-        let token = page[start..].split(']').next().unwrap().to_string();
-        let build_id = common::form_build_id(&page, "comment_form");
-
-        let refused = "Refused: a build id that names nothing";
-        let response = post_form(
-            app,
-            &cookies,
-            item_id,
-            &format!(
-                "_csrf={}&_form_build_id=no-such-build&parent_id=&body={}",
-                urlencoding::encode(&token),
-                urlencoding::encode(refused)
-            ),
-        )
-        .await;
-        assert_eq!(
-            comments_with_body(app, item_id, refused).await,
-            0,
-            "a build id beside `_csrf` must be checked, not ignored"
-        );
-        assert!(
-            !location(&response).contains("comment=posted"),
-            "an unknown build id must not post"
-        );
-
-        // That check spent the token, as a `_token` post's would: a fresh page.
-        let page = item_page(app, &cookies, item_id).await;
-        let start = page.find(marker).expect("csrf_token printed") + marker.len();
-        let token = page[start..].split(']').next().unwrap().to_string();
-        let build_id_again = common::form_build_id(&page, "comment_form");
-        assert_ne!(build_id, build_id_again, "each page builds its own form");
-
-        let accepted = "Posted with _csrf and the real build id";
-        let response = post_form(
-            app,
-            &cookies,
-            item_id,
-            &format!(
-                "_csrf={}&_form_build_id={}&parent_id=&body={}",
-                urlencoding::encode(&token),
-                urlencoding::encode(&build_id_again),
-                urlencoding::encode(accepted)
-            ),
-        )
-        .await;
-        assert!(
-            location(&response).contains("comment=posted"),
-            "the real build id posts under `_csrf`"
-        );
-        assert_eq!(comments_with_body(app, item_id, accepted).await, 1);
-    });
-}
-
-/// The token in `csrf_token` is the one the stock form carries, not a second
-/// one: whichever name posts it first spends it for both.
-#[test]
-fn csrf_token_is_the_pipeline_token_not_a_second_one() {
-    run_test(async {
-        let app = contract_app();
-        ensure_item_type(app).await;
-        let item_id = create_item(app).await;
-        let cookies = member(app).await;
-        seed_comment(app, &cookies, item_id, "Context probe").await;
-        let page = item_page(app, &cookies, item_id).await;
-
-        let marker = "[csrf_token=";
-        let start = page.find(marker).expect("csrf_token printed") + marker.len();
-        let alias = page[start..].split(']').next().unwrap();
-        let fields = common::form_fields(&page, "comment_form");
-        assert!(
-            fields.starts_with(&format!("_token={}&", urlencoding::encode(alias))),
-            "csrf_token must be the comment form's own `_token`, page was:\n{page}"
-        );
-
-        // Spent through the stock form's `_token`...
-        let first = "Posted through the stock form";
-        let response = post_form(
-            app,
-            &cookies,
-            item_id,
-            &format!("{fields}&parent_id=&body={}", urlencoding::encode(first)),
-        )
-        .await;
-        assert!(location(&response).contains("comment=posted"));
-        assert_eq!(comments_with_body(app, item_id, first).await, 1);
-
-        // ...it is spent under `_csrf` too.
-        let again = "Refused: spent through the other name";
-        let response = post_form(
-            app,
-            &cookies,
-            item_id,
-            &format!(
-                "_csrf={}&parent_id=&body={}",
-                urlencoding::encode(alias),
-                urlencoding::encode(again)
-            ),
-        )
-        .await;
-        assert!(
-            location(&response).contains("comment=error"),
-            "one token, spent once, under either name"
-        );
-        assert_eq!(comments_with_body(app, item_id, again).await, 0);
     });
 }
 
@@ -694,7 +536,8 @@ fn a_member_or_reader_sees_nothing_extra_when_the_comment_template_fails() {
 
 /// Every variable the theming docs list for `elements/comments.html` is in
 /// the context. Tera refuses to print a missing one, so removing a variable
-/// fails the render and this test.
+/// fails the render and this test. `csrf_token`, deprecated in 0.106.0, is no
+/// longer among them, even for a viewer who may post.
 #[test]
 fn the_thread_context_carries_every_documented_variable() {
     run_test(async {
@@ -722,7 +565,7 @@ fn the_thread_context_carries_every_documented_variable() {
             "[comment_page=1]".to_string(),
             "[comment_pages=1]".to_string(),
             "[comment_form=<form".to_string(),
-            "[csrf_token=".to_string(),
+            "[csrf_token=absent]".to_string(),
             "[comment.id=".to_string(),
             "[comment.depth=0]".to_string(),
             "[comment.created=".to_string(),
