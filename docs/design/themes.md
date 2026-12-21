@@ -2332,15 +2332,16 @@ read in order, code first, news.* A manuale is a handbook.
      linked item's summary under it (no summary, no line);
   4. the latest posts (`h2` "News") in the chosen `post_list`, paged.
 - **Docs pages** (an item the `docs` menu links to, however the reader
-  came to it; markup is BG46b's):
+  came to it; markup is BG46b's, built as three tiles Manuale places
+  through its `[[tiles]]`, see "Part (m), second third"):
   - a navigation sidebar, `<nav>` labelled "Documentation", holding the
     `docs` menu as a nested list, the current page's link carrying
     `aria-current="page"` and every ancestor of it open (a `<details open>`
     per entry with children, so the tree works with scripts off);
   - an "On this page" contents list built from the body's `h2` and `h3`
-    (each heading gets an id the server derives from its position, `h-1`,
-    `h-2` and so on, added after the sanitizer to the headings it kept, so
-    no stored or typed id is ever trusted or needed), shown only when the page has at least three of them: at
+    (each heading without an `id` gets one the server derives from its
+    words, `#getting-started`, added after the sanitizer; an `id` the
+    heading has is kept), shown only when the page has at least three of them: at
     the inline end from 75rem, and below that as a closed `<details>` with
     the summary "On this page" above the body;
   - previous and next links at the end of the body, in the `docs` menu's
@@ -2366,8 +2367,9 @@ read in order, code first, news.* A manuale is a handbook.
   ("After the text"), `none` (the tree moves into a closed `<details>`
   "Documentation" above the body). Pages outside the docs show no tree and
   their text takes the whole content width, whichever value is set. The
-  `docs` menu is the owner's: they create a menu named `docs` in the menu
-  screen; Manuale creates none, and with no `docs` menu the front page's
+  `docs` menu is the owner's: they add links to a menu named `docs` in the
+  menu screen; Manuale places the three docs tiles naming it the first time
+  a site uses the theme (BG46b), and with no `docs` links the front page's
   grid, the tree and the previous and next links are left out.
 - **Featured images:** `on` or `off`, default `off`.
 - **Bilingual:** every label ("Documentation", "On this page", "Previous",
@@ -4372,6 +4374,102 @@ this: one palette (Fienile), Fraunces headings by default, and its own
 wordmark partial; everything else is Locanda's. Set the venue's details with
 `trovato config import --site <site>` (the `venue` key) and choose the theme
 with `trovato theme set`.
+
+## Part (m), second third: what this run built
+
+**Facts rechecked on `origin/main` at `98e7c2e3` (2026-12-19).** BG46a and
+BG101 are on `main`; BG100 (menus as configuration) is not, so the docs
+tiles are built on today's `menu` tile, which renders any menu by name, and
+the small default placement mechanism below is built here. Three facts
+differ from the design above, which is amended in place: heading ids come
+from the heading's words, not its position (`h-1`); the docs markup is three
+tiles an owner places, not partials in Manuale's templates; and a theme, not
+the owner, may create the docs placements. Manuale is not in the
+repository yet, so its own `[[tiles]]` land with its files (BG46c).
+A menu exists only as its links today, so "a `docs` menu Manuale creates
+empty" is a tile naming `docs`: it shows as soon as the owner adds links to
+a menu of that name.
+
+- **Three displays of the `menu` tile** (`services::tile::DOCS_DISPLAYS`),
+  chosen by its config's `display` (the tile form's "Show as"):
+  `docs_tree`, `docs_pager` and `page_contents`. Each draws only on a page
+  the menu it names links to, judged against the page's requested address,
+  its `/item/{id}` and its address in each language, all without their
+  language prefix and query; elsewhere it draws nothing at all, not even the
+  tile wrapper. The tree and the reading order come from one walk
+  (`menu::docs::docs_page`) of the viewer's menu tree the page context
+  already holds (`menus_by_name`: hidden links, links the viewer may not
+  follow and every link under them already gone, titles localized), so a
+  docs tile adds no statement and no cache lookup. The pager follows that
+  walk's depth first order, leaving out links to other hosts, and is left
+  out when the page has neither neighbour; contents need three headings.
+  A docs tile has no `h3` title of its own: each is a `nav` labelled from
+  the locale strings ("Documentation", "On this page", "Previous and next
+  page"), so the label follows the page's language, and with one tile of
+  each display on a page every landmark's label is unique. Templates: `elements/tile--docs_tree.html`,
+  `tile--docs_pager.html`, `tile--page_contents.html`, overridable per tile
+  as `tile--<display>--<machine name>.html`; the tree's entries come from the
+  `docs_items` macro in `macros/menu.html`.
+- **Tree markup:** nested `ul`; an entry with entries under it is a
+  `<details>` whose `summary` is its title, open when the page being read is
+  it or under it, and whose list starts with the entry's own link, so a
+  link never sits inside a `summary` (an interactive element in an
+  interactive element) and the tree works with scripts off. The current
+  page's link carries `aria-current="page"`.
+- **Heading anchors** (`content::headings::anchor_headings`): the item route
+  passes its rendered item (after every sanitizer, before the comments and
+  the page around it) through one function that gives every `h2` and `h3`
+  without an `id` one from its text (`deunicode`, lowercase, words joined
+  by single hyphens, everything else dropped, `section-<n>` when nothing is
+  left, `-2`, `-3` on a repeat), keeps an existing `id` (decoded as the
+  browser reads it), never hands out an id the item already has, and
+  returns the list the contents tile draws. Once the whole page is drawn,
+  `headings::settle` renames any id it gave that another element of the
+  page also has (a login tile's `password` field, say), in the heading and
+  in every link to it, so no list of the page's ids has to be kept in step
+  with the templates. It reads whole tags with quoted attribute values
+  honoured, skips comments and raw text elements (`script`, `style`,
+  `noscript` and the like), and inserts the attribute
+  straight after the tag name, so a heading written inside an attribute is
+  never touched and no id can break out of its attribute; the text comes
+  from `page_meta::text_of`, so markup never reaches an id.
+- **Default placements** (`theme::default_tiles`): `theme.toml` takes
+  `[[tiles]]` (`machine_name`, `label`, `region`, `tile_type`, `config`,
+  `weight`), checked against the theme's regions when it loads. Writing
+  `theme_default` for a site (the customise screen, `trovato theme set`)
+  creates each one the site has never been given
+  (and has no tile of that name) and records the name in the site's
+  `theme_tiles_placed`, in one transaction under a per site lock; a recorded
+  name is never placed again, so a tile the owner moved, edited or removed
+  stays that way across theme switches. A theme's own tiles only; a child
+  does not inherit its base's. A site that only inherits the network's
+  default theme writes no `theme_default`, so it is given none until its
+  theme is chosen.
+- **Stock styles** in `base.css`, from the palette's properties only, so
+  every theme gets them: plain lists, the current page marked by weight and
+  a rule (never colour alone), third level contents indented, the pager as
+  two outlined boxes that wrap.
+- **The project demo** (`generate --demo themes`, `assets/demo/themes.toml`):
+  a seventh site, `progetto`, the invented task runner Canapo: a `main` menu
+  ("Get started", "Documentation"), a `docs` menu of ten pages two levels
+  deep (a tutorial of four steps), Markdown bodies with TOML, shell and diff
+  fences and one long command that scrolls, a block editor Rust and
+  TOML code block (a new `field_blocks` on `demo_post`), six news posts, one
+  with a photo, and the three docs tiles placed through
+  `default_tiles::place`. Italian translations of the two main menu pages,
+  three docs pages and two posts are written when the network has the
+  content translation plugin's table (the Theme accessibility job's site
+  has none, so there those pages are English); the Italian labels are in
+  `assets/demo/it.po`, which the job's seed script imports. The page
+  addresses use the seed's `alias`, as the farm stay's do. The job checks the reference page (`docs` in `specs/demo.mjs`) like every
+  other page.
+- **Tests:** `tests/docs_tiles_test.rs` (the tree with the current page and
+  its open parent, the pager in depth first order skipping a hidden link and
+  another host, contents with three headings and not two, nothing on a page
+  outside the menu or for a menu no tile names, any menu name in any region,
+  heading ids, the Italian page), `tests/theme_default_tiles_test.rs`, a
+  `docs` row in `tenant_isolation_test.rs`'s menus and tiles test, and unit
+  tests in `content/headings.rs` and `menu/docs.rs`.
 
 ## Stock palette aware: what this run built
 

@@ -5,6 +5,7 @@
 //! - Navigation structure for admin/frontend
 //! - Permission requirements per route
 
+pub mod docs;
 pub mod navigation;
 mod registry;
 

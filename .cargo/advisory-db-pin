@@ -5,6 +5,6 @@
 #
 # One 40-character commit id, nothing else. Everything above it is commentary.
 #
-# Set 2026-12-20 to the head of the advisory database that day, by
+# Set 2026-12-21 to the head of the advisory database that day, by
 # .github/workflows/advisory-pin-bump.yml or scripts/advisory-pin-set.sh.
-c5d0516f42507460e57f18636b3dccc07e4344cb
+6fe4086e32f60eab01f048dee05c271c9b681994
