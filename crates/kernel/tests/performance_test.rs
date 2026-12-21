@@ -1687,7 +1687,11 @@ fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
                 &["class=\"spread-grid__cell\"", "class=\"look-image\""]
             };
             // The grid is its page's first spread: its first image is eager and
-            // fetched first, every other lazy, each with the cell's `sizes`.
+            // fetched first, every other lazy. The perf site does not enable
+            // `trovato_image_styles`, so each is the original file; the
+            // picture path (`image_set::picture`) adds no statement, being
+            // synchronous code over the in memory registry, and
+            // `image_sets_test` checks its markup.
             if i >= 8 {
                 assert_eq!(
                     visit
