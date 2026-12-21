@@ -195,8 +195,11 @@ async fn list(State(state): State<AppState>, session: Session) -> Response {
 // =============================================================================
 
 /// The image the previews draw: the newest image in the file store the
-/// viewer may be served, as `(uri, mime, width, height)`. `None` on a site
-/// with none.
+/// viewer uploaded, else the newest one they may be served (ties broken by
+/// id, so the choice is one image), as `(uri, mime, width, height)`. `None`
+/// on a site with none. The viewer's own come first because others' recent
+/// uploads, often not yet theirs to see, would crowd them out of the rows
+/// read.
 async fn sample(
     state: &AppState,
     user: &User,
@@ -204,8 +207,9 @@ async fn sample(
     let rows: Vec<(String, String, Option<i32>, Option<i32>)> = sqlx::query_as(
         "SELECT uri, filemime, width, height FROM file_managed \
          WHERE filemime LIKE 'image/%' AND uri LIKE 'local://%' \
-         ORDER BY created DESC LIMIT 20",
+         ORDER BY (owner_id = $1) IS TRUE DESC, created DESC, id DESC LIMIT 20",
     )
+    .bind(user.id)
     .fetch_all(state.db())
     .await
     .ok()?;

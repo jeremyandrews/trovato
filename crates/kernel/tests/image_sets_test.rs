@@ -313,6 +313,16 @@ fn an_edited_style_serves_its_new_derivative() {
         );
         let made = image::load_from_memory(&bytes(resp).await).unwrap();
         assert_eq!(made.width(), 4);
+        // Stored under its version. Checked now, while that version is current:
+        // once it is not, any process's sweep may remove it.
+        let storage = app.state.files().storage();
+        let old_dir = first.split('/').nth(3).unwrap().to_string();
+        assert!(
+            storage
+                .exists(&image_style::derivative_uri(&old_dir, &jpg))
+                .await
+                .unwrap()
+        );
 
         // The edit, as the admin saves it: the table, then every server's
         // registry.
@@ -346,10 +356,7 @@ fn an_edited_style_serves_its_new_derivative() {
 
         // The sweep removes the first version's directory and keeps the
         // current one.
-        let storage = app.state.files().storage();
-        let old_dir = first.split('/').nth(3).unwrap().to_string();
         let new_dir = second.split('/').nth(3).unwrap().to_string();
-        assert!(storage.stored_styles().await.unwrap().contains(&old_dir));
         app.state.files().sweep_stale_derivatives().await.unwrap();
         let dirs = storage.stored_styles().await.unwrap();
         assert!(
@@ -784,22 +791,12 @@ fn a_set_is_managed_and_previewed_in_the_admin() {
             page.contains("<picture><source type=\"image/avif\""),
             "{page}"
         );
-        // A 1:1 crop is as high as it is wide, whichever image the account
-        // may see is the newest (another test's upload can be).
-        let img = page
-            .split("<picture>")
-            .nth(1)
-            .and_then(|p| p.split("<img").nth(1))
-            .and_then(|i| i.split('>').next())
-            .expect("the picture's <img>");
-        let attr = |name: &str| {
-            img.split(&format!(" {name}=\""))
-                .nth(1)
-                .and_then(|rest| rest.split('"').next())
-                .map(str::to_string)
-        };
-        assert!(attr("width").is_some(), "{img}");
-        assert_eq!(attr("width"), attr("height"), "a 1:1 crop: {img}");
+        // The account's own upload is the sample, whatever others uploaded
+        // since: a 1:1 crop of it, 20 wide.
+        assert!(
+            page.contains("width=\"20\" height=\"20\""),
+            "a 1:1 crop: {page}"
+        );
         assert!(
             page.contains("&lt;picture&gt;"),
             "the markup is shown as text"
