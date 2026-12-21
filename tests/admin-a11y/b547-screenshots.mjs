@@ -35,8 +35,11 @@ async function stickyBar(browser, on) {
   const page = await context.newPage();
   await page.goto(`${BASE}/admin/appearance/customise?theme=stock`);
   await page.locator('#customise-sticky-bar').setChecked(on);
-  await page.locator('form.customise button[name="op"]').first().click();
-  await page.waitForLoadState('networkidle');
+  // Wait for the save's redirect, or closing the page could cancel it.
+  await Promise.all([
+    page.waitForURL(/said=saved/),
+    page.locator('form.customise button[name="op"]').first().click(),
+  ]);
   await context.close();
 }
 
