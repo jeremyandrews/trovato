@@ -71,7 +71,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | items | POST | `/item/{id}/revert/{rev_id}` | `item::revert_revision` | `item_revert` |
 | items | POST | `/item/{id}/revisions/{rev_id}/delete` | `item::delete_revision` | `item_revision_delete` |
 | content types and fields | POST | `/admin/structure/types/add` | `admin_content_type::add_content_type_submit` | pending |
-| content types and fields | POST | `/admin/structure/types/{type}/access` | `admin_field_access::save` | pending |
+| content types and fields | POST | `/admin/structure/types/{type}/access` | `admin_field_access::save` | (invoker) |
 | content types and fields | POST | `/admin/structure/types/{type}/edit` | `admin_content_type::edit_content_type_submit` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/fields/add` | `admin_content_type::add_field` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/fields/{field}/delete` | `admin_content_type::delete_field_submit` | pending |

@@ -105,7 +105,6 @@ POST /admin/structure/tiles/add tile_admin::add_tile_submit
 POST /admin/structure/tiles/{id}/delete tile_admin::delete_tile
 POST /admin/structure/tiles/{id}/edit tile_admin::edit_tile_submit
 POST /admin/structure/types/add admin_content_type::add_content_type_submit
-POST /admin/structure/types/{type}/access admin_field_access::save
 POST /admin/structure/types/{type}/edit admin_content_type::edit_content_type_submit
 POST /admin/structure/types/{type}/fields/add admin_content_type::add_field
 POST /admin/structure/types/{type}/fields/{field}/delete admin_content_type::delete_field_submit
