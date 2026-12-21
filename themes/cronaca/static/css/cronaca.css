@@ -586,6 +586,16 @@ a {
     display: none;
 }
 
+/* The kernel stores no size for a file, so the image's box is drawn
+   before it arrives and the text under it never moves. */
+.field--look-image img {
+    display: block;
+    inline-size: 100%;
+    block-size: auto;
+    aspect-ratio: 16 / 9;
+    object-fit: cover;
+}
+
 /* Text keeps its measure; a table takes the column's whole width. */
 .item__content {
     line-height: var(--leading);

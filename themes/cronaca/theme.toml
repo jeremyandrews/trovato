@@ -4,15 +4,15 @@ for = "Technical news sites"
 screenshot = "screenshot.png"
 screenshot_dark = "screenshot-dark.png"
 font_code = "jetbrains-mono"
-font_budget_kb = 195
-font_budget_reason = "Public Sans roman and italic with JetBrains Mono for code (163 KB), or Atkinson Hyperlegible Next as an owner may choose (195 KB)"
+font_budget_kb = 165
+font_budget_reason = "Public Sans roman and italic with JetBrains Mono for code (163 KB)"
 # The front page's sidebar opens with the week's most discussed posts.
 signature = "most_discussed"
 # The demo site the front page signature is drawn for (`trovato generate --demo themes`).
 demo_site = "kernel"
 
 [options]
-fonts = ["public-sans", "atkinson-hyperlegible-next", "system-sans", "system-serif"]
+fonts = ["public-sans", "system-sans", "system-serif"]
 header_style = ["bar", "plain"]
 post_list = ["dense", "titles", "cards"]
 sidebar = ["right", "left", "none"]

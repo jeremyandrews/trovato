@@ -3675,8 +3675,7 @@ its linked title only. `filtered_html` dropped `<caption>`.
   `sidebar_second`, when it has tiles, on the other side; with `none` the
   index runs the full width and the sidebar's tiles follow it. On a phone
   both follow the content. Grid areas exist only for a region that has
-  tiles, so an empty one leaves no column. Fonts: Public Sans, Atkinson
-  Hyperlegible Next and the two system stacks.
+  tiles, so an empty one leaves no column.
 - **Most discussed this week** (`signature = "most_discussed"`,
   `settings::Signature::MostDiscussed`). The gather system cannot count a
   week's comments without a query of its own, so the aside uses the stored
@@ -3705,12 +3704,13 @@ its linked title only. `filtered_html` dropped `<caption>`.
   named by its caption, or "Table" without one; `base.css` scrolls it on
   its own (`overflow-x: auto`). `filtered_html` keeps `<caption>` (code and
   a migration for an unedited stored row).
-- **Font budget:** `font_budget_kb = 195`. The defaults load 163 KB (Public
-  Sans roman 34 and italic 36, JetBrains Mono roman 93); Atkinson
-  Hyperlegible Next as the body beside the code face loads 195 KB.
-  `--font-code` is JetBrains Mono with the defaults and the system
-  monospace once the heading and body are two other web families (write
-  validation still refuses that pair, as "Site fonts" records).
+- **Font budget:** `font_budget_kb = 165`: Public Sans roman 34 KB and
+  italic 36 KB with JetBrains Mono roman 93 KB, 163 KB. The fonts offered
+  are Public Sans and the two system stacks. Atkinson Hyperlegible Next was
+  dropped: beside Public Sans and the code face it makes three web families,
+  which a write refuses ("Site fonts"), so an owner could only choose it as
+  heading and body together, and the option sweep, which sets one field at
+  a time, could not set it at all.
 - **Palettes.** Terminale, Carta and Fosforo carry the design's key values;
   the other tokens are derived by the rules above, `--surface-header` 0.06
   lightness off the page in its own hue (darker in light, lighter in dark),

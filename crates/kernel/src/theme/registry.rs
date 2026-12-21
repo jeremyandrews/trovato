@@ -912,25 +912,8 @@ post_list = "cards"
             (FontId::PublicSans, FontId::PublicSans)
         );
         assert!(font_kb(d.font_heading, d.font_body, schema.font_code) <= schema.font_budget_kb);
-        // Code is JetBrains Mono with the defaults, and the system monospace
-        // once the owner's heading and body are two other web families.
-        for (heading, code) in [
-            (FontId::PublicSans, FontId::JetbrainsMono.stack()),
-            (
-                FontId::AtkinsonHyperlegibleNext,
-                crate::theme::webfont::SYSTEM_MONO,
-            ),
-        ] {
-            let settings = crate::theme::settings::ThemeSettings {
-                font_heading: heading,
-                ..d.clone()
-            };
-            let css = crate::theme::compile::compile(&settings, None, schema.font_code);
-            assert!(
-                css.contains(&format!("--font-code: {code};")),
-                "{heading:?}"
-            );
-        }
+        let css = crate::theme::compile::compile(d, None, schema.font_code);
+        assert!(css.contains(&format!("--font-code: {};", FontId::JetbrainsMono.stack())));
 
         for theme in &themes[1..] {
             let schema = &theme.schema;
