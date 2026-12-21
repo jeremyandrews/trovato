@@ -418,9 +418,10 @@ pub struct ThemeSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub featured_images: Option<FeaturedImages>,
     /// Whether the page shows the sticky bar (Menu, a region, Back to
-    /// top) once its header has scrolled out of view. Off by default;
-    /// left out of the stored value when off.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// top) once its header has scrolled out of view. Off unless the theme
+    /// or the owner turns it on; always stored, so an owner's "off" holds
+    /// over a theme whose default is on.
+    #[serde(default)]
     pub sticky_bar: bool,
 }
 
@@ -1841,5 +1842,33 @@ mod tests {
             ..ThemeOptions::default()
         };
         assert_eq!(settings.body_classes(&options), ["theme-list--titles"]);
+    }
+
+    #[test]
+    fn an_owner_turns_off_a_sticky_bar_the_theme_turns_on() {
+        let manifest = ManifestSettings {
+            defaults: SettingsInput {
+                sticky_bar: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let schema = manifest.apply(&ThemeSchema::default(), true).unwrap();
+        assert!(schema.defaults.sticky_bar);
+        let off = ThemeSettings {
+            sticky_bar: false,
+            ..schema.defaults.clone()
+        };
+        let stored = off.to_stored();
+        assert_eq!(stored["values"]["sticky_bar"], json!(false));
+        let (read, issues) = ThemeSettings::read(&schema, &stored);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(
+            !read.sticky_bar,
+            "the owner's off holds over the theme's on"
+        );
+        // Nothing stored at all is the theme's default.
+        let (read, _) = ThemeSettings::read(&schema, &json!({ "values": {} }));
+        assert!(read.sticky_bar);
     }
 }

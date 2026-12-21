@@ -1139,8 +1139,9 @@ fn a_revoked_session_cannot_go_on_previewing() {
 /// B547: the Layout box turns the sticky bar on and off with no code. The
 /// box is on the form (`sticky_bar_shown`), so an unticked box posts off;
 /// on, the stored settings say so and every page of the site draws the bar
-/// (Menu, the `sticky_bar` region, Back to top) and its module; off, the
-/// key is left out of what is stored and no page draws it.
+/// (Menu, the `sticky_bar` region, Back to top) and its module; off is
+/// stored as off (so it holds over a theme that defaults the bar on) and
+/// no page draws it.
 #[test]
 fn the_layout_box_turns_the_sticky_bar_on_and_off() {
     run_test(async {
@@ -1187,10 +1188,8 @@ fn the_layout_box_turns_the_sticky_bar_on_and_off() {
         let saved = stored(app, b.tenant, "theme_settings.harbour")
             .await
             .unwrap();
-        assert!(
-            saved["values"].get("sticky_bar").is_none(),
-            "off is left out: {saved}"
-        );
+        // Off is stored, so it holds over a theme that defaults it on.
+        assert_eq!(saved["values"]["sticky_bar"], json!(false), "{saved}");
         let (_, front) = get(app, &b, "/").await;
         assert!(!front.contains("data-sticky-bar"), "{front}");
         assert!(!front.contains("sticky-bar.js"));

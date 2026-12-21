@@ -1,3 +1,5 @@
+  // The neighbours' full files, ahead of the next move.
+  for (const href of neighbours) decode(href);
 // Kernel behaviour `lightbox` (docs/design/display.md, sections 2 and 4):
 // an image link opens its image in a modal dialog. Without this module the
 // link opens the image itself.
@@ -28,14 +30,17 @@
 // Motion. A move is a crossfade of 240 ms, the incoming image drifting
 // 32 px from the side it comes from (ease out, mirrored right to left);
 // with `prefers-reduced-motion: reduce`, a 120 ms fade with no drift. The
-// timings live in base.css; a new move removes the image still leaving and
-// fades out the one arriving from wherever it is, so presses never queue.
+// timings live in base.css. A new move starts from the frame on screen:
+// the image covering most of it leaves from where it is, at the opacity
+// the images on stage cover together, and the rest go, so presses never
+// queue and the stage never flashes its background.
 //
 // Loading. The image box is the dialog's stage, a fixed size, the image
 // fitted inside it; so the dialog first shows what the link already shows
 // (the thumbnail, at the stage's size), then swaps in the full file in
 // place once `img.decode()` says it is ready: no flash, no size change.
-// The next and previous full files are fetched and decoded ahead.
+// The next and previous full files are fetched and decoded ahead; the
+// last few decoded are kept ready, and any other load is stopped.
 //
 // The dialog follows the WAI ARIA modal dialog pattern: a native `dialog`
 // opened with showModal() (the page behind is inert), labelled by the
@@ -106,13 +111,36 @@ function describe(link) {
   };
 }
 
-// Full files decoded so far, and those on their way.
-const decoded = new Set();
+// Full files decoded and kept, most recent last, and those on their way.
+// A kept file is held by its loader, so the browser keeps it ready to
+// draw; only the last few are kept, and a load nobody waits for any more
+// (the image and its neighbours have moved on, or the dialog closed) is
+// stopped, so a long run of fast moves leaves no trail of work behind it.
+const KEEP = 6;
+const decoded = new Map();
 const pending = new Map();
 
+function keep(href, loader) {
+  decoded.delete(href);
+  decoded.set(href, loader);
+  while (decoded.size > KEEP) decoded.delete(decoded.keys().next().value);
+}
+
+// A kept loader that can still draw its file at once.
+function ready(href) {
+  const loader = decoded.get(href);
+  if (!loader) return false;
+  if (loader.complete && loader.naturalWidth > 0) return true;
+  decoded.delete(href);
+  return false;
+}
+
 function decode(href) {
-  if (decoded.has(href)) return Promise.resolve(true);
-  if (pending.has(href)) return pending.get(href);
+  if (ready(href)) {
+    keep(href, decoded.get(href));
+    return Promise.resolve(true);
+  }
+  if (pending.has(href)) return pending.get(href).done;
   const loader = new Image();
   loader.decoding = "async";
   loader.src = href;
@@ -125,24 +153,39 @@ function decode(href) {
           loader.addEventListener("load", () => resolve(loader.naturalWidth > 0), { once: true });
           loader.addEventListener("error", () => resolve(false), { once: true });
         });
-  const done = loader
+  const entry = { loader, stopped: false };
+  entry.done = loader
     .decode()
     .then(() => true)
     .catch(loaded)
     .then((ok) => {
-      if (ok) decoded.add(href);
-      return ok;
+      const good = ok && !entry.stopped;
+      if (good) keep(href, loader);
+      return good;
     })
-    .finally(() => pending.delete(href));
-  pending.set(href, done);
-  return done;
+    .finally(() => {
+      if (pending.get(href) === entry) pending.delete(href);
+    });
+  pending.set(href, entry);
+  return entry.done;
 }
 
-// The address the dialog draws first: the full file when it is already
-// decoded, else what the link's own image already shows, else the full
-// file (nothing better is loaded).
+// Stop every load but those of `wanted` (all of them when it is empty).
+function settle(wanted) {
+  for (const [href, entry] of pending) {
+    if (wanted.has(href)) continue;
+    entry.stopped = true;
+    pending.delete(href);
+    // An empty address ends the request; the decode then fails quietly.
+    entry.loader.removeAttribute("src");
+  }
+}
+
+// The address the dialog draws first: the full file when a kept loader
+// can draw it at once, else what the link's own image already shows, else
+// the full file (nothing better is loaded).
 function firstSource(item) {
-  if (decoded.has(item.href)) return item.href;
+  if (ready(item.href)) return item.href;
   const thumb = item.thumb;
   if (thumb && thumb.complete && thumb.naturalWidth > 0 && thumb.currentSrc) return thumb.currentSrc;
   return item.href;
@@ -259,6 +302,8 @@ function build() {
     const opener = shown && shown.opener;
     shown = null;
     parts.stage.replaceChildren();
+    // Nothing is shown, so nothing is worth loading.
+    settle(new Set());
     if (opener && opener.isConnected) opener.focus();
   });
 }
@@ -282,29 +327,52 @@ function place(image, by) {
     shown.image = image;
     return;
   }
-  // The image still leaving from an earlier move goes now: a move never
-  // waits for the one before it.
-  for (const old of stage.querySelectorAll(".lightbox__image[data-leaving]")) old.remove();
   const reduce = reducedMotion();
   const side = (rtl(dialog) ? -1 : 1) * Math.sign(by);
+  // A move never waits for the one before it, and never drops the frame
+  // on screen. When an earlier move is still running, the image that
+  // covers most of the frame stays, held where it is drawn, at the opacity
+  // all of them cover together, and leaves from there; the others go. The
+  // stage never shows more than the leaving image and the arriving one,
+  // and never shows its empty background where an image was.
+  const onStage = [...stage.querySelectorAll(".lightbox__image")];
+  let leaving = current;
+  if (onStage.length > 1) {
+    let clear = 1;
+    let most = -1;
+    for (const element of onStage) {
+      const opacity = Number.parseFloat(getComputedStyle(element).opacity) || 0;
+      clear *= 1 - opacity;
+      if (opacity > most) {
+        most = opacity;
+        leaving = element;
+      }
+    }
+    const transform = getComputedStyle(leaving).transform;
+    leaving.style.transition = "none";
+    leaving.style.opacity = String(1 - clear);
+    leaving.style.transform = transform;
+    for (const element of onStage) if (element !== leaving) element.remove();
+  }
   image.dataset.entering = "";
   image.style.transition = "none";
   image.style.opacity = "0";
   image.style.transform = reduce ? "none" : `translateX(${DRIFT * side}px)`;
   stage.append(image);
-  // Read the layout so the start state is drawn before the transition.
+  // Read the layout so the start states are drawn before the transitions.
   void image.getBoundingClientRect();
   image.style.transition = "";
   image.style.opacity = "1";
   image.style.transform = "none";
   // The image that was arriving or shown leaves from where it is now.
-  delete current.dataset.entering;
-  current.dataset.leaving = "";
-  current.alt = "";
-  current.style.opacity = "0";
-  current.style.transform = reduce ? "none" : `translateX(${-DRIFT * side}px)`;
-  const gone = () => current.remove();
-  current.addEventListener("transitionend", (event) => {
+  delete leaving.dataset.entering;
+  leaving.dataset.leaving = "";
+  leaving.alt = "";
+  leaving.style.transition = "";
+  leaving.style.opacity = "0";
+  leaving.style.transform = reduce ? "none" : `translateX(${-DRIFT * side}px)`;
+  const gone = () => leaving.remove();
+  leaving.addEventListener("transitionend", (event) => {
     if (event.propertyName === "opacity") gone();
   });
   // Without a transition (none drawn, a hidden tab) it still goes.
@@ -322,6 +390,16 @@ function show(index, by) {
   const item = describe(links[shown.index]);
   const image = imageFor(item);
   place(image, by);
+  // Only this image's full file and its neighbours' are worth loading
+  // now; any other load still running is stopped.
+  const neighbours = [];
+  if (total > 1) {
+    for (const near of [shown.index + 1, shown.index - 1]) {
+      const at = (near + total) % total;
+      if (loop || at === near) neighbours.push(links[at].getAttribute("href"));
+    }
+  }
+  settle(new Set([item.href, ...neighbours]));
   // The full file replaces what the link showed, in place, once decoded.
   if (image.getAttribute("src") !== item.href) {
     const wanted = shown;

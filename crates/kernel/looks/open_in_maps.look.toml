@@ -1,7 +1,8 @@
 # The `open_in_maps` look (docs/design/display.md, section 2): a place as a
 # button that opens a short list of links to it in the visitor's maps app
-# (Apple Maps, Google Maps, optionally OpenStreetMap), each with driving
-# directions from a start the builder sets. No map and no tiles: the links
+# (Apple Maps, Google Maps, optionally OpenStreetMap), with driving
+# directions from a start the builder sets (OpenStreetMap without a start
+# marks the place on its map). No map and no tiles: the links
 # are navigations, so nothing is loaded from another origin.
 #
 # It reads a point the way the kernel stores one: a plugin field kind's
@@ -18,7 +19,7 @@ behaviour = "open_in_maps"
 [[settings]]
 name = "latitude_field"
 label = "Latitude field"
-help = "Empty is this field: its `lat` part, or its value when it is a number."
+help = "Empty is this field: its `lat` part, or its value when it is a number. A named field that is empty draws no place."
 type = "field"
 types = ["float"]
 default = ""

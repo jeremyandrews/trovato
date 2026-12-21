@@ -1100,10 +1100,14 @@ one heading per room, the photos under each, a page of places to visit):
   when it is decoded, else the thumbnail when it has loaded, else the full
   file. When the full file has decoded (`img.decode()` on a separate image)
   it replaces the thumbnail in place, with no change in the box's size. The
-  next and previous full files are fetched and decoded ahead. Until image
-  sets (B478h) a thumbnail is the full file, so the swap is a no op; the
-  browser check gives the full file an address of its own to prove it. The
-  carousel shares no code with the lightbox and is unchanged.
+  next and previous full files are fetched and decoded ahead; the last
+  few decoded stay ready, and a load for an image no longer shown or next
+  to it is stopped. A move started while another runs begins from the frame
+  on screen, so the stage never shows its background between images. The
+  thumbnail is the image style's derivative when the image look names a
+  style and the site serves styles, and the full file otherwise (then the
+  swap changes nothing); the browser check serves a full file of its own
+  size to prove the swap. The carousel shares no code with the lightbox and is unchanged.
 - **Open in maps.** The look `open_in_maps` (`looks/open_in_maps.look.toml`,
   values in `display/maps.rs`, template `looks/open_in_maps.html`) reads a
   point as the kernel stores one. The kernel has no core coordinate type:
@@ -1116,9 +1120,9 @@ one heading per room, the photos under each, a page of places to visit):
   place name (`label_field`, else the point's own `label`, else the item's
   title) or, with `button` set to `number`, the value of `number_field` (a
   pin number), the name then read by screen readers after it. Each link is
-  a setting: Apple Maps and Google Maps on, OpenStreetMap off. Every link
-  carries the destination's coordinates and driving mode, and the start
-  when `origin_latitude` and `origin_longitude` are set:
+  a setting: Apple Maps and Google Maps on, OpenStreetMap off. The Apple
+  and Google links carry the destination's coordinates and driving mode,
+  and the start when `origin_latitude` and `origin_longitude` are set:
   `https://maps.apple.com/directions?source=<olat>,<olon>&destination=<lat>,<lon>&mode=driving`
   (Apple's unified Maps URLs, `/directions` with `source`, `destination`
   and `mode`, checked on 2026-12-20 against
@@ -1126,8 +1130,11 @@ one heading per room, the photos under each, a page of places to visit):
   `https://www.google.com/maps/dir/?api=1&origin=<olat>,<olon>&destination=<lat>,<lon>&travelmode=driving`.
   Without a start the Apple link has no `source`, and web Apple Maps asks
   the visitor where to start; Google leaves `origin` out and starts from
-  the visitor's place. The start is set per look (in a lens configuration,
-  so once per item type and lens), not site wide. Coordinates are written
+  the visitor's place. OpenStreetMap, when on, is a driving route from the
+  start (`/directions` with `engine=fossgis_osrm_car`), or without a start
+  the place marked on its map, with no route and no mode. The start is set
+  per look (in a lens configuration, so once per item type and lens), not
+  site wide. Coordinates are written
   to at most six decimals. A value with no point in range draws nothing.
 - **The menu, with and without script.** The markup is a `details` with a
   `summary` (the disclosure button) and a list of plain links, so without

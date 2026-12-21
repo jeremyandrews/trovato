@@ -14,7 +14,8 @@
 // - The bar never covers the focused element (WCAG 2.4.11): while it shows,
 //   the page's scroll padding is its height (kept up to date as the bar's
 //   height changes), focus landing under it scrolls the element clear, and
-//   an element that had focus when the bar appeared is scrolled clear too.
+//   an element that had focus when the bar appeared, or that the bar
+//   reaches when it grows, is scrolled clear too.
 //   Elements in a modal dialog (the top layer, above the bar) are left
 //   alone.
 
@@ -69,8 +70,14 @@ if (bar && header && "IntersectionObserver" in window) {
     for (const entry of entries) show(!entry.isIntersecting);
   }).observe(header);
 
-  // The bar is 44 px below the narrow breakpoint and 48 px above it.
-  if ("ResizeObserver" in window) new ResizeObserver(pad).observe(inner);
+  // The bar is 44 px below the narrow breakpoint and 48 px above it: when
+  // it grows, the focused element it now reaches is scrolled clear too.
+  if ("ResizeObserver" in window) {
+    new ResizeObserver(() => {
+      pad();
+      uncover(document.activeElement);
+    }).observe(inner);
+  }
 
   menu?.addEventListener("click", () => setMenu(menu.getAttribute("aria-expanded") !== "true", false));
 

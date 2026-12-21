@@ -150,8 +150,10 @@ for (const width of WIDTHS) {
       const { context, page } = await open(browser, info, '/gather/b547_house', { width });
       await roomLink(page, 'Living room').click();
       await expect(counter(page)).toHaveText(`1 of ${TOTAL}`);
-      await page.evaluate(() => document.querySelector('.lightbox__next').click());
+      // The press and the reading in one task, so no round trip to the
+      // browser can outlast the transition being read.
       const moving = await page.evaluate(() => {
+        document.querySelector('.lightbox__next').click();
         const entering = document.querySelector('.lightbox__image[data-entering]');
         const leaving = document.querySelector('.lightbox__image[data-leaving]');
         const tx = (el) => new DOMMatrixReadOnly(getComputedStyle(el).transform).m41;
@@ -173,23 +175,40 @@ for (const width of WIDTHS) {
       await expect(page.locator('.lightbox__image')).toHaveCount(1);
       expect(await page.evaluate(() => getComputedStyle(document.querySelector('.lightbox__image')).transform)).toMatch(/none|matrix\(1, 0, 0, 1, 0, 0\)/);
 
-      // Five presses from the last image, faster than any move: each one
-      // cancels the one before, so at most two images are ever on stage
-      // and it comes to rest on the fifth with nothing left running.
+      // Five presses from the last image, faster than any move, and then
+      // two more each a few frames into the move before: each one cancels
+      // the one before, so at most two images are ever on stage, the frame
+      // on screen is never dropped (the images on stage cover as much of
+      // it after a press as before), and it comes to rest on the seventh
+      // with nothing left running.
       await page.keyboard.press('Escape');
       await roomLink(page, 'Garden', 6).click();
       await expect(counter(page)).toHaveText(`${TOTAL} of ${TOTAL}`);
-      const most = await page.evaluate(() => {
+      const run = await page.evaluate(async () => {
+        const cover = () => {
+          let clear = 1;
+          for (const el of document.querySelectorAll('.lightbox__image')) clear *= 1 - Number.parseFloat(getComputedStyle(el).opacity);
+          return 1 - clear;
+        };
+        const frame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
         let most = 0;
-        for (let i = 0; i < 5; i += 1) {
+        let drop = 0;
+        const press = () => {
+          const before = cover();
           document.querySelector('.lightbox__next').click();
+          drop = Math.max(drop, before - cover());
           most = Math.max(most, document.querySelectorAll('.lightbox__image').length);
+        };
+        for (let i = 0; i < 5; i += 1) press();
+        for (let i = 0; i < 2; i += 1) {
+          for (let f = 0; f < 4; f += 1) await frame();
+          press();
         }
-        return most;
+        return { most, drop };
       });
-      expect(most).toBeLessThanOrEqual(2);
-      await expect(counter(page)).toHaveText(`5 of ${TOTAL}`);
-      await expect(caption(page)).toHaveText('The old chestnut beams');
+      expect(run.most).toBeLessThanOrEqual(2);
+      expect(run.drop).toBeLessThan(0.01);
+      await expect(counter(page)).toHaveText(`7 of ${TOTAL}`);
       await expect(page.locator('.lightbox__image')).toHaveCount(1);
       expect(await page.evaluate(() => document.getAnimations().filter((a) => a.playState === 'running').length)).toBe(0);
       await context.close();
@@ -198,8 +217,9 @@ for (const width of WIDTHS) {
     test('with reduced motion a move is a 120 ms fade with no drift', async ({ browser }, info) => {
       const { context, page } = await open(browser, info, '/gather/b547_house', { width, reducedMotion: 'reduce' });
       await roomLink(page, 'Living room').click();
-      await page.evaluate(() => document.querySelector('.lightbox__next').click());
+      await expect(counter(page)).toHaveText(`1 of ${TOTAL}`);
       const moving = await page.evaluate(() => {
+        document.querySelector('.lightbox__next').click();
         const entering = document.querySelector('.lightbox__image[data-entering]');
         const leaving = document.querySelector('.lightbox__image[data-leaving]');
         const style = getComputedStyle(entering);
@@ -220,12 +240,16 @@ for (const width of WIDTHS) {
 
     test('the dialog shows the loaded thumbnail at full size, then the full file in place', async ({ browser }, info) => {
       const { context, page } = await open(browser, info, '/gather/b547_house', { width });
-      // Image sets are not built yet, so a thumbnail is the full file; the
-      // full file gets an address of its own here, which the test server
-      // holds back for a second and a half.
+      // The full file gets an address of its own here, held back by the
+      // test server until released and then answered with an image of its
+      // own size (2000 by 1500), so the swap is seen to happen and to
+      // bring a decoded full file.
+      const FULL = '<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1500" viewBox="0 0 4 3"><rect width="4" height="3" fill="#7a8b5c"/></svg>';
       const link = roomLink(page, 'Kitchen', 2);
       await link.scrollIntoViewIfNeeded();
       await expect.poll(() => link.evaluate((a) => a.querySelector('img').complete && a.querySelector('img').naturalWidth > 0)).toBe(true);
+      const thumbWidth = await link.evaluate((a) => a.querySelector('img').naturalWidth);
+      expect(thumbWidth).not.toBe(2000);
       const full = await link.evaluate((a) => {
         a.href = `${a.getAttribute('href')}?full=1`;
         return a.getAttribute('href');
@@ -234,7 +258,7 @@ for (const width of WIDTHS) {
       const held = new Promise((resolve) => { release = resolve; });
       await page.route(/\?full=1$/, async (route) => {
         await held;
-        await route.continue();
+        await route.fulfill({ status: 200, contentType: 'image/svg+xml', body: FULL });
       });
       await link.click();
       const stage = page.locator('.lightbox__image');
@@ -242,19 +266,67 @@ for (const width of WIDTHS) {
       const first = await stage.evaluate((img) => ({
         src: img.getAttribute('src'),
         loaded: img.complete && img.naturalWidth > 0,
+        natural: img.naturalWidth,
         box: img.getBoundingClientRect().toJSON(),
       }));
       expect(first.src).not.toBe(full);
       expect(first.loaded).toBe(true);
+      expect(first.natural).toBe(thumbWidth);
       // The box is the stage: as large as the dialog allows, not the
       // thumbnail's cell.
       const cell = await link.evaluate((a) => a.getBoundingClientRect().toJSON());
       expect(first.box.width).toBeGreaterThan(cell.width);
+      // Held back, the full file is not swapped in early.
+      await page.waitForTimeout(300);
+      expect(await stage.getAttribute('src')).toBe(first.src);
       release();
       await expect(stage).toHaveAttribute('src', full, { timeout: 10_000 });
-      const after = await stage.evaluate((img) => img.getBoundingClientRect().toJSON());
-      expect(after.width).toBe(first.box.width);
-      expect(after.height).toBe(first.box.height);
+      const after = await stage.evaluate(async (img) => {
+        await img.decode();
+        return { natural: [img.naturalWidth, img.naturalHeight], box: img.getBoundingClientRect().toJSON() };
+      });
+      expect(after.natural).toEqual([2000, 1500]);
+      expect(after.box.width).toBe(first.box.width);
+      expect(after.box.height).toBe(first.box.height);
+      await context.close();
+    });
+
+    test('a full file seen long ago opens on its thumbnail again, not on an empty stage', async ({ browser }, info) => {
+      const { context, page } = await open(browser, info, '/gather/b547_house', { width });
+      // The first Living room photo's full file, under an address of its
+      // own: answered at once the first time, held back on the return.
+      const link = roomLink(page, 'Living room');
+      await expect.poll(() => link.evaluate((a) => a.querySelector('img').complete && a.querySelector('img').naturalWidth > 0)).toBe(true);
+      const full = await link.evaluate((a) => {
+        a.href = `${a.getAttribute('href')}?seen=1`;
+        return a.getAttribute('href');
+      });
+      let hold = false;
+      let release;
+      const held = new Promise((resolve) => { release = resolve; });
+      await page.route(/\?seen=1$/, async (route) => {
+        if (hold) await held;
+        await route.continue();
+      });
+      await link.click();
+      await expect(page.locator('.lightbox__image')).toHaveAttribute('src', full, { timeout: 10_000 });
+      // On through ten more images, so that many others have been decoded
+      // since; then back to the first.
+      for (let n = 2; n <= 11; n += 1) {
+        await page.locator('.lightbox__next').click();
+        await expect(counter(page)).toHaveText(`${n} of ${TOTAL}`);
+      }
+      await page.keyboard.press('Escape');
+      hold = true;
+      await link.click();
+      const first = await page.locator('.lightbox__image').evaluate((img) => ({
+        src: img.getAttribute('src'),
+        loaded: img.complete && img.naturalWidth > 0,
+      }));
+      expect(first.src).not.toBe(full);
+      expect(first.loaded).toBe(true);
+      release();
+      await expect(page.locator('.lightbox__image')).toHaveAttribute('src', full, { timeout: 10_000 });
       await context.close();
     });
 
@@ -420,5 +492,36 @@ test('back to top with reduced motion jumps, without a smooth scroll', async ({ 
   await page.locator('.sticky-bar__top').click();
   // No smooth scroll: at the top at once.
   expect(await page.evaluate(() => window.scrollY)).toBe(0);
+  await context.close();
+});
+
+test('a bar that grows scrolls the focused field it would cover clear of it', async ({ browser }, info) => {
+  // Just below the narrow breakpoint the bar is 44 px. A field the test
+  // adds is focused 6 px under it; then the bar grows (as it does crossing
+  // the breakpoint, to 48 px, or with larger text; 60 px here, with nothing
+  // else on the page moving) and the field must be scrolled clear.
+  const { context, page } = await open(browser, info, '/gather/b547_house', { width: 760 });
+  await page.evaluate(() => window.scrollTo(0, 1600));
+  const inner = page.locator('[data-sticky-bar] .sticky-bar__inner');
+  await expect(inner).toBeVisible();
+  expect(await inner.evaluate((el) => el.getBoundingClientRect().height)).toBe(44);
+  await page.evaluate(() => {
+    const field = document.createElement('input');
+    field.id = 'b547-grow-field';
+    field.setAttribute('aria-label', 'Test field');
+    // Room below it, so it can be scrolled to just under the bar.
+    field.style.marginBlockEnd = '200vh';
+    document.querySelector('main').append(field);
+    const bottom = document.querySelector('[data-sticky-bar] .sticky-bar__inner').getBoundingClientRect().bottom;
+    window.scrollBy({ top: field.getBoundingClientRect().top - bottom - 6, behavior: 'instant' });
+    field.focus({ preventScroll: true });
+  });
+  const gap = () => page.evaluate(() =>
+    document.getElementById('b547-grow-field').getBoundingClientRect().top
+      - document.querySelector('[data-sticky-bar] .sticky-bar__inner').getBoundingClientRect().bottom);
+  expect(Math.round(await gap())).toBe(6);
+  await inner.evaluate((el) => el.style.setProperty('block-size', '60px', 'important'));
+  await expect.poll(gap).toBeGreaterThanOrEqual(0);
+  await expect(page.locator('#b547-grow-field')).toBeFocused();
   await context.close();
 });

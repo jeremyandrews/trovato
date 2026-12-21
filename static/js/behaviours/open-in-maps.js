@@ -1,3 +1,9 @@
+    if (!(menu instanceof HTMLDetailsElement) || !menu.matches(MENU)) return;
+    if (!menu.open) {
+      opened.delete(menu);
+      return;
+    }
+    opened.add(menu);
 // Kernel behaviour `open_in_maps` (docs/design/display.md, section 2): a
 // place's maps menu, `details[data-behaviour="open_in_maps"]` holding a
 // `summary` (the disclosure button) and a list of plain links. Without this
@@ -25,11 +31,18 @@
 const MENU = 'details[data-behaviour="open_in_maps"]';
 
 const links = (menu) => [...menu.querySelectorAll(".look-maps__links a[href]")];
-const openMenus = () => [...document.querySelectorAll(`${MENU}[open]`)];
+// The menus open now, kept up to date by `toggle`, so a click or a key
+// with no menu open costs nothing, however many menus the page holds.
+const opened = new Set();
+const openMenus = () => {
+  for (const menu of opened) if (!menu.open || !menu.isConnected) opened.delete(menu);
+  return [...opened];
+};
 
 function close(menu, focusButton) {
   if (!menu.open) return;
   menu.open = false;
+  opened.delete(menu);
   if (focusButton) menu.querySelector("summary")?.focus();
 }
 
@@ -39,8 +52,13 @@ document.addEventListener(
   "toggle",
   (event) => {
     const menu = event.target;
-    if (!(menu instanceof HTMLDetailsElement) || !menu.matches(MENU) || !menu.open) return;
+    if (!(menu instanceof HTMLDetailsElement) || !menu.matches(MENU)) return;
+    if (!menu.open) {
+      opened.delete(menu);
+      return;
+    }
     for (const other of openMenus()) if (other !== menu) close(other, false);
+    opened.add(menu);
   },
   true,
 );
@@ -72,7 +90,8 @@ document.addEventListener("keydown", (event) => {
   let next = null;
   if (onButton && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
     menu.open = true;
-    next = event.key === "ArrowDown" ? items[0] : items[items.length - 1];
+    opened.add(menu);
+    next =event.key === "ArrowDown" ? items[0] : items[items.length - 1];
   } else if (at >= 0) {
     if (event.key === "ArrowDown") next = items[(at + 1) % items.length];
     else if (event.key === "ArrowUp") next = items[(at - 1 + items.length) % items.length];

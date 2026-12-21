@@ -9,7 +9,7 @@
 #}
 {%- set s = display.settings -%}
 {%- set level = display.widget.heading_level -%}
-<div class="spread__rows {{ display.classes | join(sep=" ") }}" id="{{ display.rows_id }}" role="region" aria-label="{{ display.widget.label }}" data-behaviour="tabs" data-spread="tabs" data-orientation="{{ s.orientation }}" data-activation="{{ s.activation }}" data-accordion-below="{{ display.widget.accordion_below }}">
+<div class="spread__rows {{ display.classes | join(sep=" ") }}" id="{{ display.rows_id }}" role="region" aria-label="{{ display.widget.label }}"{% if display.widget.label %} data-lightbox-group="{{ display.widget.label }}"{% endif %} data-behaviour="tabs" data-spread="tabs" data-orientation="{{ s.orientation }}" data-activation="{{ s.activation }}" data-accordion-below="{{ display.widget.accordion_below }}">
     {%- for section in display.sections -%}
     {%- for row in section.rows %}
     <section class="spread-tabs__section">

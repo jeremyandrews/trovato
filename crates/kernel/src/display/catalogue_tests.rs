@@ -408,6 +408,25 @@ fn cases() -> Vec<Case> {
         case("open_in_maps", FieldType::Float, json!(43.5))
             .plan(&["[]"])
             .absent(&["<details"]),
+        // A named latitude field that holds no number is no place either:
+        // the field the look is on (a distance here) never stands in.
+        case("open_in_maps", FieldType::Float, json!(12))
+            .settings(json!({ "latitude_field": "lat", "longitude_field": "lon" }))
+            .sibling("lat", text(), json!("not a number"))
+            .sibling("lon", FieldType::Float, json!(11))
+            .plan(&["[]"])
+            .absent(&["<details", "destination="]),
+        case("open_in_maps", FieldType::Float, json!(12))
+            .settings(json!({ "latitude_field": "missing", "longitude_field": "lon" }))
+            .sibling("lon", FieldType::Float, json!(11))
+            .plan(&["[]"])
+            .absent(&["<details", "destination="]),
+        // Named and present, the latitude field is read, not this one.
+        case("open_in_maps", FieldType::Float, json!(12))
+            .settings(json!({ "latitude_field": "lat", "longitude_field": "lon" }))
+            .sibling("lat", FieldType::Float, json!(43.25))
+            .sibling("lon", FieldType::Float, json!(11))
+            .html(&["destination=43.25,11&amp;"]),
         case("image_background", FieldType::File, json!(IMAGE)).html(&[
             "alt=\"\"",
             "Boats at dawn",

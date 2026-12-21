@@ -223,12 +223,9 @@ impl Wanted {
         }
         values["accent"] = json!(self.accent.clone().unwrap_or_default());
         values["custom_palette"] = self.own.as_ref().map_or(json!(""), |own| json!(own));
-        // Off is the default and is stored by leaving the key out.
-        if self.sticky_bar {
-            values["sticky_bar"] = json!(true);
-        } else if let Some(values) = values.as_object_mut() {
-            values.remove("sticky_bar");
-        }
+        // Stored either way: a theme may default it on, and the owner's
+        // "off" must hold over that default.
+        values["sticky_bar"] = json!(self.sticky_bar);
         values
     }
 }

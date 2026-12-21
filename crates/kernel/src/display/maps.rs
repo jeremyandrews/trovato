@@ -24,13 +24,14 @@ use serde_json::{Map, Value, json};
 use super::plan::DisplayInput;
 use super::prepare::{sibling, stored_text};
 
-/// A latitude and a longitude, each in range.
+/// A latitude and a longitude, each finite and in range. [`Point::new`] is
+/// the only way to make one, so every link below carries a real place.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
     /// Degrees north, -90 to 90.
-    pub lat: f64,
+    lat: f64,
     /// Degrees east, -180 to 180.
-    pub lon: f64,
+    lon: f64,
 }
 
 impl Point {
@@ -41,6 +42,16 @@ impl Point {
             && (-90.0..=90.0).contains(&lat)
             && (-180.0..=180.0).contains(&lon))
         .then_some(Self { lat, lon })
+    }
+
+    /// Degrees north, -90 to 90.
+    pub fn lat(self) -> f64 {
+        self.lat
+    }
+
+    /// Degrees east, -180 to 180.
+    pub fn lon(self) -> f64 {
+        self.lon
     }
 
     /// `lat,lon`, each to at most six decimals (about 11 cm), with no
@@ -180,6 +191,13 @@ pub fn prepare(
         .and_then(stored_text)
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty());
+    // A named latitude field is the latitude: when it is empty, hidden from
+    // this viewer or not a number there is no place, never this field's own
+    // number in its stead.
+    let names_latitude = settings
+        .get("latitude_field")
+        .and_then(Value::as_str)
+        .is_some_and(|name| !name.trim().is_empty());
     let latitude = sibling(input, settings, "latitude_field").and_then(number);
     let longitude = sibling(input, settings, "longitude_field").and_then(number);
     let shown_number = (text("button") == "number")
@@ -193,11 +211,15 @@ pub fn prepare(
             }
         });
 
-    let points: Vec<(Point, Option<String>)> = if latitude.is_some() || !values.iter().any(is_point)
-    {
+    let points: Vec<(Point, Option<String>)> = if names_latitude || !values.iter().any(is_point) {
         // Numbers (`43.1`, or `{"value": 43.1}` as a Float may be stored):
-        // this field (or `latitude_field`) and `longitude_field`.
-        let lat = latitude.or_else(|| values.first().and_then(number));
+        // `latitude_field` when one is named, else this field, and
+        // `longitude_field`.
+        let lat = if names_latitude {
+            latitude
+        } else {
+            values.first().and_then(number)
+        };
         match (lat, longitude) {
             (Some(lat), Some(lon)) => Point::new(lat, lon)
                 .map(|p| (p, None))

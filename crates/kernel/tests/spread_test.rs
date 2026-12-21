@@ -1292,3 +1292,64 @@ fn a_gallery_says_its_lightbox_sequence_and_group_labels() {
         assert_eq!(inline_scripts(&html), 0);
     });
 }
+
+/// B547: an image look's lightbox finds its group label in every spread,
+/// not only the gallery, all from the plan: an accordion's and a table's
+/// groups each say their innermost heading, and the tabs and the carousel
+/// their name (the spread draws no group headings).
+#[test]
+fn every_spread_says_the_group_label_an_image_lightbox_shows() {
+    run_test(async {
+        let app = shared_app().await;
+        for spread in ["accordion", "table", "tabs", "carousel"] {
+            let named = matches!(spread, "tabs" | "carousel");
+            // Only the tabs and the carousel take a `label` setting.
+            let settings = if named {
+                serde_json::json!({ "label": "Rooms & views" })
+            } else {
+                serde_json::json!({})
+            };
+            let marker = stamp();
+            for (n, city) in [(1, "Lucca"), (2, "Pisa")] {
+                conference(
+                    app,
+                    &format!("Group label conf {marker} {n}"),
+                    serde_json::json!({ "field_city": city }),
+                )
+                .await;
+            }
+            let query_id = gather(
+                app,
+                &marker,
+                serde_json::json!({}),
+                serde_json::json!({
+                    "format": "list",
+                    "spread": { "name": spread, "settings": settings },
+                    "wrapper": { "grouping": [{ "field": "fields.field_city" }] },
+                }),
+            )
+            .await;
+            let html = get(app, &format!("/gather/{query_id}")).await;
+            let drawn = main_part(&html, &query_id);
+            if named {
+                let wanted = format!(
+                    "data-lightbox-group=\"Rooms &amp; views\" data-behaviour=\"{spread}\""
+                );
+                assert!(drawn.contains(&wanted), "{spread}: its name:\n{drawn}");
+            } else {
+                let after = if spread == "table" {
+                    ">".to_string()
+                } else {
+                    format!(" data-behaviour=\"{spread}\"")
+                };
+                for city in ["Lucca", "Pisa"] {
+                    assert!(
+                        drawn.contains(&format!("data-lightbox-group=\"{city}\"{after}")),
+                        "{spread}: the {city} group:\n{drawn}"
+                    );
+                }
+            }
+            assert_eq!(inline_scripts(&html), 0);
+        }
+    });
+}
