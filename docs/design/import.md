@@ -517,7 +517,7 @@ the kernel already makes on its own writes:
 - **Items and revisions**: the content type must exist; `fields` pass
   `field_value::check_json_fields` (the JSON API's check: each declared field
   in a shape its type reads, a long text's format one the writer may use) with
-  the text formats an administrator may use, i.e. every stored format; the
+  every text format the site has (with `--as`, those that user may use); the
   required fields the forms require (`compound::validate_required_fields`);
   then the checks `ItemService` runs on every create and update, in the same
   order: page builder pages against the component registry, owned category

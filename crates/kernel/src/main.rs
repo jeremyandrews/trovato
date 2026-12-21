@@ -3515,8 +3515,9 @@ async fn create_user_from_cli(
 }
 
 /// `trovato import`: content from another site, through `import::import`
-/// (`docs/design/import.md`). Runs as the operator, the bypass every command
-/// here runs with; the records are still checked as the forms check them.
+/// (`docs/design/import.md`). The records are checked as the forms check
+/// them, except that with no `--as` any text format the site has is accepted
+/// (`import::allowed_formats`); with `--as`, only those that user may use.
 ///
 /// When a server is serving the site, and `--in-process` is not given, the
 /// file goes to that server as an import job (`import::job`) and this process
@@ -3532,8 +3533,10 @@ async fn run_import_command(
 ) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let name = file.display().to_string();
-    // The flag is not carried to a server's import job, so it runs here.
-    let in_process = in_process || options.skip_upload_limits;
+    // Neither the flag nor `--as` is carried to a server's import job (a job
+    // acts as `system`), so either runs here.
+    let in_process =
+        in_process || options.skip_upload_limits || services::operator::is_acting_as_named();
 
     // Read once, for both paths, only when it is stdin: a file is opened
     // again by whichever path runs.

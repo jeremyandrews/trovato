@@ -609,6 +609,9 @@ pub async fn run_claimed(state: &AppState, job: Job, instance: &str) {
             Input::Stored(lines),
             job.dry_run,
             super::ImportOptions::default(),
+            // A job carries no `--as`: `trovato import` runs in its own
+            // process when one is given.
+            &crate::services::operator::Operator::System,
             Some(&run),
         )
         .await
