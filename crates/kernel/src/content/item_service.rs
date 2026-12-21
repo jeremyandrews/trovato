@@ -1177,7 +1177,7 @@ impl ItemService {
         if let Some(stage_id) = input.stage_id {
             let view = self.stage_view().await?;
             let from = view.default_stage();
-            if stage_id != from && !self.may_move(&view, from, stage_id, user) {
+            if stage_id != from && !Self::may_move(&view, from, stage_id, user) {
                 warn!(user_id = %user.id, stage = %stage_id, "create refused: no transition to this stage");
                 anyhow::bail!("access denied");
             }
@@ -1311,7 +1311,7 @@ impl ItemService {
                 None => {
                     let view = self.stage_view().await?;
                     let from = view.default_stage();
-                    if from != LIVE_STAGE_ID && !self.may_move(&view, from, LIVE_STAGE_ID, user) {
+                    if from != LIVE_STAGE_ID && !Self::may_move(&view, from, LIVE_STAGE_ID, user) {
                         warn!(user_id = %user.id, "create refused: no transition to Live for a media item");
                         anyhow::bail!("access denied");
                     }
@@ -2674,7 +2674,7 @@ impl ItemService {
         }
         if let Some(to) = input.stage_id {
             let view = self.stage_view().await?;
-            if !self.may_move(&view, existing.stage_id, to, user) {
+            if !Self::may_move(&view, existing.stage_id, to, user) {
                 warn!(user_id = %user.id, item_id = %id, stage = %to, "move refused: no transition");
                 anyhow::bail!("access denied");
             }
@@ -5955,7 +5955,7 @@ impl ItemService {
     /// Deny included), is the caller's, decided before this is asked. An
     /// administrator may move any item to any stage that exists. A stage that
     /// does not exist is never a target.
-    fn may_move(&self, view: &StageView, from: Uuid, to: Uuid, user: &UserContext) -> bool {
+    fn may_move(view: &StageView, from: Uuid, to: Uuid, user: &UserContext) -> bool {
         if view.stage(to).is_none() {
             return false;
         }
@@ -5977,9 +5977,55 @@ impl ItemService {
             .stages()
             .iter()
             .filter(|s| s.id != item.stage_id)
-            .filter(|s| self.may_move(&view, item.stage_id, s.id, user))
+            .filter(|s| Self::may_move(&view, item.stage_id, s.id, user))
             .cloned()
             .collect())
+    }
+
+    /// The stages `user` could move some item to, in stage order: every stage
+    /// `to` for which `may_move` holds from at least one other stage that
+    /// exists. Empty when they may move nothing anywhere.
+    ///
+    /// What a bulk move offers before any item is chosen; each item's move is
+    /// still decided by [`Self::update`] when it runs. Pure over `view`: no
+    /// query beyond the [`Self::stage_view`] the caller already read.
+    ///
+    /// Only the pairs that can pass are asked: any two stages for an
+    /// administrator, else the workflow's transitions (`may_move` allows a
+    /// non-administrator nothing else), so the cost follows the transitions
+    /// rather than every pair of stages.
+    pub fn stages_movable_to(view: &StageView, user: &UserContext) -> Vec<Stage> {
+        let targets: HashSet<Uuid> = if user.is_admin() {
+            match view.stages() {
+                [first, second, ..] => view
+                    .stages()
+                    .iter()
+                    .filter(|to| {
+                        let from = if to.id == first.id {
+                            second.id
+                        } else {
+                            first.id
+                        };
+                        Self::may_move(view, from, to.id, user)
+                    })
+                    .map(|s| s.id)
+                    .collect(),
+                _ => HashSet::new(),
+            }
+        } else {
+            view.workflow()
+                .transitions()
+                .iter()
+                .filter(|t| t.from != t.to && view.stage(t.from).is_some())
+                .filter(|t| Self::may_move(view, t.from, t.to, user))
+                .map(|t| t.to)
+                .collect()
+        };
+        view.stages()
+            .iter()
+            .filter(|s| targets.contains(&s.id))
+            .cloned()
+            .collect()
     }
 
     /// Get cache size.
@@ -6876,5 +6922,113 @@ mod tests {
             ItemService::gate_publish(&granted, Some(0), Some(1)),
             Ok(Some(0))
         );
+    }
+
+    /// A stage for [`stages_movable_to_is_the_targets_may_move_allows`].
+    fn movable_stage(name: &str, weight: i16) -> Stage {
+        Stage {
+            id: Uuid::now_v7(),
+            label: name.to_string(),
+            description: None,
+            machine_name: name.to_string(),
+            visibility: StageVisibility::Internal,
+            is_default: false,
+            weight,
+            created: 0,
+            changed: 0,
+        }
+    }
+
+    /// The stages offered to a bulk move are exactly the targets `may_move`
+    /// allows from some other stage: every stage for an administrator, a held
+    /// transition's target and nothing else, and nothing for a user who
+    /// holds no transition.
+    #[test]
+    fn stages_movable_to_is_the_targets_may_move_allows() {
+        let stages = vec![
+            movable_stage("draft", 0),
+            movable_stage("review", 1),
+            movable_stage("archive", 2),
+        ];
+        let workflow = Workflow::resolve(
+            Some(&serde_json::json!({ "transitions": [
+                { "from": "draft", "to": "review", "permission": "submit for review" },
+                { "from": "review", "to": "archive", "permission": "archive content" },
+            ]})),
+            &stages,
+        );
+        let view = StageView {
+            stages: stages.clone(),
+            workflow,
+        };
+        let ids = |user: &UserContext| -> Vec<Uuid> {
+            ItemService::stages_movable_to(&view, user)
+                .iter()
+                .map(|s| s.id)
+                .collect()
+        };
+        // What the function must agree with: `may_move`, asked pair by pair.
+        let by_may_move = |user: &UserContext| -> Vec<Uuid> {
+            stages
+                .iter()
+                .filter(|to| {
+                    stages.iter().any(|from| {
+                        from.id != to.id && ItemService::may_move(&view, from.id, to.id, user)
+                    })
+                })
+                .map(|s| s.id)
+                .collect()
+        };
+
+        let admin = UserContext::administrator(Uuid::now_v7(), Vec::new());
+        assert_eq!(
+            ids(&admin),
+            stages.iter().map(|s| s.id).collect::<Vec<_>>(),
+            "an administrator may move to every stage, in stage order"
+        );
+        assert_eq!(ids(&admin), by_may_move(&admin));
+
+        let reviewer = UserContext::authenticated(
+            Uuid::now_v7(),
+            vec![
+                "edit any content".to_string(),
+                "submit for review".to_string(),
+            ],
+        );
+        assert_eq!(
+            ids(&reviewer),
+            vec![stages[1].id],
+            "one held transition offers its target only"
+        );
+        assert_eq!(ids(&reviewer), by_may_move(&reviewer));
+
+        let editor =
+            UserContext::authenticated(Uuid::now_v7(), vec!["edit any content".to_string()]);
+        assert!(
+            ids(&editor).is_empty(),
+            "no transition permission, no stage"
+        );
+        assert_eq!(ids(&editor), by_may_move(&editor));
+        // A transition held from a stage the view no longer has offers
+        // nothing, as `may_move` from an existing stage never allows it.
+        let partial = StageView {
+            stages: stages[1..].to_vec(),
+            workflow: view.workflow.clone(),
+        };
+        let reviewer_targets: Vec<Uuid> = ItemService::stages_movable_to(&partial, &reviewer)
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert!(
+            reviewer_targets.is_empty(),
+            "a transition from a missing stage is no target"
+        );
+
+        // An administrator on a site with one stage has nowhere to move to.
+        let alone = StageView {
+            stages: stages[..1].to_vec(),
+            workflow: Workflow::default(),
+        };
+        assert!(ItemService::stages_movable_to(&alone, &admin).is_empty());
     }
 }
