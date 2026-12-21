@@ -23,20 +23,27 @@ fn field(name: &str, look: &str, html: &str) -> Value {
     json!({ "kind": "field", "field": { "field": name, "look": look, "html": html } })
 }
 
-/// A story drawn by `template`, its lens holding `fields` in order.
+/// A story drawn by `template`, its lens holding `fields` in order in a
+/// `stack`.
 fn story(template: &str, fields: Vec<Value>, author: Value) -> String {
-    render(
-        "pietra",
-        template,
-        json!({
-            "item": { "type": "demo_post", "title": "We bought a ruin", "url": "/item/1", "created": 1_676_147_400 },
-            "author": author,
-            "display": { "page_heading": false, "lens": { "layout": "stack", "regions": [
-                { "name": "body", "items": fields },
-            ] } },
-            "plugin_output": "",
-        }),
-    )
+    story_with(template, "stack", fields, json!({ "author": author }))
+}
+
+/// [`story`] with the lens `layout` and `extra` context.
+fn story_with(template: &str, layout: &str, fields: Vec<Value>, extra: Value) -> String {
+    let mut context = json!({
+        "item": { "type": "demo_post", "title": "We bought a ruin", "url": "/item/1", "created": 1_676_147_400 },
+        "author": null,
+        "display": { "page_heading": false, "lens": { "layout": layout, "regions": [
+            { "name": "body", "items": fields },
+        ] } },
+        "plugin_output": "",
+    });
+    context
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    render("pietra", template, context)
 }
 
 #[test]
@@ -96,7 +103,7 @@ fn the_byline_shows_the_avatar_then_the_writer_and_the_date() {
 }
 
 #[test]
-fn a_story_without_field_image_has_no_lead_photo_and_no_image_twice() {
+fn the_lead_photo_is_field_image_above_the_title_and_never_twice() {
     let body = field(
         "field_body",
         "text_formatted",
@@ -128,7 +135,32 @@ fn a_story_without_field_image_has_no_lead_photo_and_no_image_twice() {
             "{template}: no lead photo slot: {html}"
         );
         assert_eq!(html.matches("<img").count(), 1, "{template}: {html}");
+
+        // Another layout keeps the photo in its own region.
+        let html = story_with(
+            template,
+            "two_column",
+            vec![field("field_image", "image", PHOTO), body.clone()],
+            json!({}),
+        );
+        assert!(!html.contains("story__photo"), "{template}: {html}");
+        assert!(
+            html.contains("lens-layout--two_column"),
+            "{template}: {html}"
+        );
+        assert_eq!(html.matches("<img").count(), 1, "{template}: {html}");
     }
+}
+
+#[test]
+fn a_story_page_shows_its_read_count() {
+    let html = story_with(
+        "lens/full.html",
+        "stack",
+        vec![],
+        json!({ "view_count": 3 }),
+    );
+    assert!(html.contains(">3 reads</p>"), "{html}");
 }
 
 #[test]

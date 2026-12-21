@@ -20,7 +20,7 @@
     {% endif %}
 
     <section class="comment-page__form" aria-labelledby="comment-page-title">
-    {{ comment_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
+    {{ comment_form | safe }} {# SAFE: kernel form renderer output: every value in it is escaped by the form templates #}
     </section>
 </div>
 {% endblock %}

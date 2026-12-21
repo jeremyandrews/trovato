@@ -282,16 +282,6 @@ a {
     margin-block: 0 1em;
 }
 
-.story__comments {
-    margin-block: 1.5rem 0;
-    font-size: 1rem;
-}
-
-.story__comments a {
-    display: inline-block;
-    min-block-size: 1.5rem;
-}
-
 /* The lead photo: whole, never cropped, in a box drawn before the file
    arrives (the kernel stores no image size), at most 70vh tall. */
 .story__photo {
@@ -344,6 +334,12 @@ a {
 }
 
 .byline__date {
+    color: var(--text-muted);
+}
+
+.item__reads {
+    margin-block: calc(-0.5 * var(--pietra-gap)) var(--pietra-gap);
+    font-size: 1rem;
     color: var(--text-muted);
 }
 
@@ -403,7 +399,9 @@ a {
     padding-block: 0.375rem;
 }
 
-.lens a {
+/* Links standing alone in a card or a title row are 24 pixels tall; a
+   link inside a story's sentence stays inline. */
+.lens:not(.story) a {
     display: inline-block;
     min-block-size: 1.5rem;
 }
@@ -479,7 +477,8 @@ blockquote {
     padding: 0.75em 1em;
     background: var(--surface-quote);
     border-inline-start: 0.1875rem solid var(--accent);
-    border-radius: 0 0.375rem 0.375rem 0;
+    border-start-end-radius: 0.375rem;
+    border-end-end-radius: 0.375rem;
 }
 
 code, kbd, samp, pre {

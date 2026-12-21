@@ -3873,12 +3873,15 @@ carry no comment count.
   `lens/full--in-list.html` is a story in the `full` list and
   `lens/full.html` the story on its page (`lens/full--blog.html` includes
   it, since the kernel's own `full--blog.html` would otherwise win for a
-  `blog` post): the `field_image` field drawn first as the lead photo, then
-  the title, the byline and every other part of the lens. A story without
-  `field_image` has no photo slot, and an image in its body stays where the
-  author put it, so no image shows twice. A list story ends with a link to
-  its comments, named with the story's title for a screen reader; it shows
-  no count, which would be one more statement per front page.
+  `blog` post), sharing `lens/_photo.html` and `lens/_body.html`: for a
+  `stack` lens the `field_image` field drawn first as the lead photo, then
+  the title, the byline and every other part of the lens; any other layout
+  is drawn by the kernel's `lens/_regions.html`, its photo in its own
+  region. A story without `field_image` has no photo slot, and an image in
+  its body stays where the author put it, so no image shows twice. The post
+  page keeps the kernel's read count and log cell hook. A list story has no
+  "Comments (n)" link: the row knows neither the count nor whether its type
+  shows comments, and either would be a statement more per front page.
   `elements/comment-avatar.html` puts the avatar beside each comment, and
   `comment-page.html` is the kernel's comment pages with the reply page's
   heading "Reply to <name>" and the form in a `section` labelled by it.
@@ -3949,7 +3952,7 @@ carry no comment count.
   `display/catalogue_tests.rs` (a row template reads `author` and
   `item.created`).
 - **Not built here:** the header image (part (j)); a picture for an
-  account; the comment count on a list story; "In reply to" on a phone
+  account; the "Comments (n)" link on a list story; "In reply to" on a phone
   above depth 4; Pietra's styling of the six standard menus, which BG100
   adds to every theme when it lands.
 

@@ -1,0 +1,4 @@
+{#- A story's parts after its title: every part but the lead photo for a
+    stack, the lens's own layout otherwise. -#}
+{%- if display.lens.layout == "stack" %}{% for region in display.lens.regions %}{% for part in region.items %}{% if part.kind == "group" %}{{ part.group.html | safe }}{% elif part.field.field != "field_image" %}{{ part.field.html | safe }}{% endif %}{% endfor %}{% endfor %}{# SAFE: part.group.html and part.field.html are the display plan's drawn markup #}
+{%- else %}{% include "lens/_regions.html" %}{% endif %}
