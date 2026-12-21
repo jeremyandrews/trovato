@@ -258,6 +258,17 @@ jobs:
   #                path for nothing. Doc tests compile when they run (stable
   #                rustc cannot keep them), so they cannot be prebuilt at all.
   #
+  # THE FLAKE GATE (flake-gate.yml) compiles nothing either: it runs Build
+  # tests' artifact, and the binaries three other jobs already build, each
+  # handed over as an artifact of its own that only a selection needing it
+  # waits for: Unit tests (`prebuilt-unit-tests`), Cluster
+  # (`prebuilt-cluster-test`) and Pagefind Harness
+  # (`prebuilt-pagefind-harness`). Each job uploads before it runs its
+  # tests, a day's retention as `prebuilt-tests`, with the manifest lines the
+  # gate reads (`flake-gate --manifest-from`, from cargo's own messages).
+  # None of them is in Build tests: that would lengthen the path every Test
+  # shard waits on.
+  #
   # THE SHARD COUNT is the Test job's matrix, the one place it is set: the
   # partition, the job names and Test time budgets read it as
   # `strategy.job-total`. It was chosen by measurement (docs/testing-ci.md,
@@ -375,7 +386,8 @@ jobs:
       # start (`trovato`, `trovato-mcp`). cluster_test is not among them: the
       # Cluster job builds and runs it beside its image build, which is
       # longer than this whole job, so taking it from here would only make it
-      # wait. The manifest names each binary.
+      # wait; that job hands it to the Flake gate. The manifest names each
+      # binary.
       #
       # BUNDLE_PARTS: the kernel's targets as four bundles rather than one,
       # one for each of the runner's cores. rustc checks a crate on one core,
@@ -427,7 +439,8 @@ jobs:
   # `--test-threads=1`: what it guarded was the process environment, which
   # `EnvGuard` (crates/test-utils/src/env.rs) already locks and which no
   # other test process can see. Its own job since B219 (see "COMPILE ONCE"
-  # above): building them is most of it, and nothing waits for it.
+  # above): building them is most of it, and no Test shard waits for it; the
+  # Flake gate waits for its binaries when it selected a unit test.
   unit-tests:
     if: github.event_name != 'schedule'
     name: Unit tests
@@ -519,6 +532,34 @@ jobs:
 
       # NO `sqlx migrate run` STEP, as in the Test job (see its note).
 
+      # Every unit test binary, built once here, before the plugins: the
+      # nextest steps below find them built (`cargo nextest run` runs this
+      # same `cargo test --no-run`, a target selection at a time), and the
+      # Flake gate runs a selected unit test from them rather than building
+      # it again (flake-gate.yml). The paths are cargo's own messages, turned
+      # into manifest lines by the gate's tool. A compile error stops the job
+      # here.
+      - name: Build the unit tests
+        run: |
+          set -o pipefail
+          mkdir -p target/ci-prebuilt
+          cargo test --locked --no-run --workspace --lib --bins --message-format=json-render-diagnostics \
+            > "$RUNNER_TEMP/unit-tests.json"
+          ./scripts/flake-gate.sh --manifest-from "$RUNNER_TEMP/unit-tests.json" > target/ci-prebuilt/prebuilt-unit-tests.txt
+          ./scripts/ci-pack-prebuilt.sh target/ci-prebuilt/prebuilt-unit-tests.txt "$RUNNER_TEMP/prebuilt-unit-tests.tar.zst"
+      # Before the tests run, so the gate can start while they do; a day, as
+      # Build tests' prebuilt-tests (an expired one the gate builds itself).
+      - name: Keep the unit tests for the Flake gate
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-unit-tests
+          path: ${{ runner.temp }}/prebuilt-unit-tests.tar.zst
+          # Already compressed.
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
       # Some unit tests load the plugins.
       - name: Build WASM plugins
         id: plugins
@@ -527,7 +568,7 @@ jobs:
       # The expand-then-contract rule (docs/design/upgrades-and-probes.md §3):
       # a new migration that would break the previous release fails here unless
       # it carries `-- trovato:contract <release>: <reason>`. First, on its own,
-      # so a failure says what it is; the unit test step reuses its build.
+      # so a failure says what it is.
       - name: Migration compatibility rule
         run: cargo nextest run --no-fail-fast --workspace --lib --profile ci -E 'test(migration_rule)'
 
@@ -1635,6 +1676,28 @@ jobs:
         run: cargo fmt --manifest-path crates/pagefind-harness/Cargo.toml -- --check
       - name: Clippy
         run: cargo clippy --manifest-path crates/pagefind-harness/Cargo.toml --locked --all-targets -- -D warnings
+      # The test binaries first, for the Flake gate too, which runs a selected
+      # harness test from them rather than building it (the manifest lines
+      # come from cargo's messages, by the gate's tool in crates/ci-tools);
+      # the test step below finds them built.
+      - name: Build the tests
+        run: |
+          set -o pipefail
+          mkdir -p target/ci-prebuilt
+          cargo test --manifest-path crates/pagefind-harness/Cargo.toml --locked --no-run \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/harness-tests.json"
+          ./scripts/flake-gate.sh --manifest-from "$RUNNER_TEMP/harness-tests.json" > target/ci-prebuilt/prebuilt-pagefind-harness.txt
+          ./scripts/ci-pack-prebuilt.sh target/ci-prebuilt/prebuilt-pagefind-harness.txt "$RUNNER_TEMP/prebuilt-pagefind-harness.tar.zst"
+      - name: Keep the tests for the Flake gate
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-pagefind-harness
+          path: ${{ runner.temp }}/prebuilt-pagefind-harness.tar.zst
+          # Already compressed.
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
       - name: Tests, CLI comparisons included
         run: |
           # pipefail: without it `tee`'s status replaces cargo's and a failing
@@ -1993,7 +2056,8 @@ jobs:
   # the image (8.4 of them recompiling dependencies, 9.3 the kernel crate in
   # release), 4.8 building the test binary after it, and 0.6 the tests. So the
   # dependencies are a cached layer of their own (see "Build the dependency
-  # layer"), and the test binary builds while the image does.
+  # layer"), and the test binary builds while the image does. The binary goes
+  # to the Flake gate too, which no longer builds it (see "COMPILE ONCE").
   cluster:
     if: github.event_name != 'schedule'
     name: Cluster (two nodes)
@@ -2039,11 +2103,14 @@ jobs:
         with:
           tool: cargo-nextest
       # Started here and waited for after the image build, so the two builds
-      # overlap instead of adding up.
+      # overlap instead of adding up. The `cargo test --no-run` that
+      # `cargo nextest run` runs itself, so the test step finds it built, with
+      # cargo's messages kept: they name the binary handed to the Flake gate.
       - name: Build the cluster tests (in the background)
         run: |
           # shellcheck disable=SC2016 # expanded by the inner shell, on purpose
-          nohup sh -c 'cargo nextest run -p trovato-kernel --test cluster_test --no-run; \
+          nohup sh -c 'cargo test --locked --no-run -p trovato-kernel --test cluster_test \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/cluster-test-build.json"; \
             echo $? > "$RUNNER_TEMP/cluster-test-build.rc"' > "$RUNNER_TEMP/cluster-test-build.log" 2>&1 &
       # The builder image, the Dockerfile's base images and the cluster's
       # images all come from the CI mirror, a package of this repository
@@ -2108,6 +2175,23 @@ jobs:
           until [ -f "$RUNNER_TEMP/cluster-test-build.rc" ]; do sleep 2; done
           cat "$RUNNER_TEMP/cluster-test-build.log"
           exit "$(cat "$RUNNER_TEMP/cluster-test-build.rc")"
+      # cluster_test for the Flake gate, which would otherwise build it (Build
+      # tests leaves it out; see there), before the tests run.
+      - name: Pack the cluster tests for the Flake gate
+        run: |
+          mkdir -p target/ci-prebuilt
+          ./scripts/flake-gate.sh --manifest-from "$RUNNER_TEMP/cluster-test-build.json" > target/ci-prebuilt/prebuilt-cluster-test.txt
+          ./scripts/ci-pack-prebuilt.sh target/ci-prebuilt/prebuilt-cluster-test.txt "$RUNNER_TEMP/prebuilt-cluster-test.tar.zst"
+      - name: Keep the cluster tests for the Flake gate
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-cluster-test
+          path: ${{ runner.temp }}/prebuilt-cluster-test.tar.zst
+          # Already compressed.
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
       # One process per test under nextest, so the static lock that kept the
       # scenarios apart under libtest no longer can: the `cluster` test group
       # in .config/nextest.toml (max-threads = 1) does it instead. The

@@ -14,13 +14,20 @@ name: Flake gate
 # request, and a required check that never reports would hold that pull
 # request forever. Here it reports, selecting nothing.
 #
-# It runs from the prebuilt binaries of Build tests in the CI run of the same
-# commit (scripts/ci-wait-prebuilt.sh --sha), as a Test shard does, so it
-# compiles nothing for an integration test; a selected unit test is built
-# here. Re-running the CI run's jobs after its artifact expired (a day) builds
-# it again; then re-run this one. Thirteen tests that each passed once on
-# their author's machine and flaked on `main` (B575a to B575m) are why it
-# exists.
+# It compiles no test: it runs from the binaries the CI run of the same
+# commit built (scripts/ci-wait-prebuilt.sh --sha), Build tests' integration
+# targets as a Test shard does, and, only when the selection needs them, the
+# unit tests from the Unit tests job, cluster_test from the Cluster job and
+# the Pagefind harness from its job (each its own artifact; the gate says
+# which, `prebuilt-groups` in crates/ci-tools). Until they were handed over
+# the gate rebuilt those here, 10 to 21 minutes a run (runs 50740777214 and
+# 50700361186). One of the three that is missing (expired after its day, or
+# its job ended without it) is built here as before, and the log says so; a
+# re-run after Build tests' artifact expired needs the CI run's jobs re-run
+# first, then this one. A failure ends the gate as soon as both lanes of the
+# failing unit have exited: no further unit or run starts. Thirteen tests
+# that each passed once on their author's machine and flaked on `main`
+# (B575a to B575m) are why it exists.
 
 on:
   pull_request:
@@ -154,7 +161,8 @@ jobs:
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         id: profile
         run: echo "hash=$(awk '/^\[/ { p = /^\[profile\./ } p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-      # Build tests' cache, restored and never saved, for a unit test built here.
+      # Build tests' cache, restored and never saved, for a test the gate
+      # builds here because its artifact is missing.
       - uses: Swatinem/rust-cache@v2
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         with:
@@ -205,6 +213,42 @@ jobs:
           zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
           rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
           mkdir -p target/tmp
+
+      # The other binaries the selection needs, from the jobs of the same CI
+      # run that build them, a line `<artifact> <job>` each in the selection's
+      # `prebuilt` output: the unit tests (Unit tests), cluster_test (Cluster),
+      # the Pagefind harness (Pagefind Harness). Each is waited for in turn
+      # (--or-build), unpacked where it was built and its manifest lines
+      # appended to Build tests'. One the run cannot give (expired, or its job
+      # ended without it) is no error: the wait says so, and the gate builds
+      # those binaries itself (`note: ... so the gate builds`). For the same
+      # reason a failure of this step, or its timeout, does not fail the job.
+      # The limit catches a hang: the slowest of the three, the Cluster job,
+      # has 40 minutes.
+      - name: Fetch the other prebuilt tests the selection needs
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' && steps.select.outputs.prebuilt != '' }}
+        continue-on-error: true
+        timeout-minutes: 50
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ steps.wait.outputs.run_id }}
+          NEED: ${{ steps.select.outputs.prebuilt }}
+        run: |
+          set -euo pipefail
+          while read -r artifact job; do
+            [ -n "$artifact" ] || continue
+            found="$RUNNER_TEMP/$artifact.found"
+            GITHUB_OUTPUT=$found ./scripts/ci-wait-prebuilt.sh --artifact "$artifact" --job "$job" --or-build "$RUN" ""
+            grep -qx found=1 "$found" || continue
+            if ! gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n "$artifact" -D "$RUNNER_TEMP/$artifact"; then
+              echo "::notice::the download of $artifact from run $RUN failed, so the flake gate builds those test binaries itself"
+              continue
+            fi
+            zstd -d -q -c "$RUNNER_TEMP/$artifact/$artifact.tar.zst" | tar -xf -
+            rm -r "$RUNNER_TEMP/$artifact"
+            cat "target/ci-prebuilt/$artifact.txt" >> target/ci-prebuilt/manifest.txt
+            echo "merged $(wc -l < "target/ci-prebuilt/$artifact.txt") line(s) of $artifact into the prebuilt manifest"
+          done <<< "$NEED"
 
       - name: Run the flake gate
         id: gate
