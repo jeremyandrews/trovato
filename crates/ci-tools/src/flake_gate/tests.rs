@@ -2221,6 +2221,19 @@ fn flake_issues_parse_the_gates_own_failure_output() {
     assert!(f.reproduce.starts_with("(cd "), "{f:?}");
     assert!(f.reproduce.contains("--shuffle-seed=1002"), "{f:?}");
     assert_eq!(f.whole_gate, "FLAKE_GATE_SEED=1000 ./scripts/flake-gate.sh");
+    assert_eq!(
+        f.local, "./scripts/flake-gate.sh --test first_test flaky",
+        "{out}"
+    );
+    let unit = issues::Flake {
+        target: "pkg-u unit tests (pkg_u-0123abcd)".into(),
+        ..f.clone()
+    };
+    assert_eq!(issues::title_for(&unit), "Flake: flaky (pkg-u unit tests)");
+    assert!(
+        issues::body_for(f, "u", "", false)
+            .contains("./scripts/flake-gate.sh --test first_test flaky")
+    );
     let process = "::error::flake gate: pkg x_test: (the process: exit 101, 0 of 2 tests reported) failed (selected) in run 1 of 20, lane B, seed 5 (base seed 5)\n";
     let p = issues::parse_failures(process);
     assert_eq!(p[0].test, "(the process of pkg x_test)");

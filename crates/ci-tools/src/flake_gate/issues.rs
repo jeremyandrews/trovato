@@ -57,6 +57,8 @@ pub struct Flake {
     pub reproduce: String,
     /// The command that repeats the whole gate.
     pub whole_gate: String,
+    /// The command that runs the test alone on a machine of one's own.
+    pub local: String,
 }
 
 /// Every failing test in the gate's output `log`, in order.
@@ -86,13 +88,27 @@ pub fn parse_failures(log: &str) -> Vec<Flake> {
             format!("(cd {reproduce}")
         };
         let whole_gate = after("  or the whole gate: ");
+        let locals: Vec<String> = lines
+            .iter()
+            .skip(i + 1)
+            .take(8)
+            .take_while(|l| !l.starts_with("---- output"))
+            .filter_map(|l| l.strip_prefix("  or on your machine, that test alone: "))
+            .map(str::to_string)
+            .collect();
         let tests: Vec<String> = if g(2).starts_with("(the process: ") {
             vec![format!("(the process of {target})")]
         } else {
             g(2).split(", ").map(str::to_string).collect()
         };
         for test in tests {
+            let local = locals
+                .iter()
+                .find(|l| l.ends_with(&format!(" {test}")) || l.ends_with(&format!(" '{test}'")))
+                .cloned()
+                .unwrap_or_default();
             out.push(Flake {
+                local,
                 test,
                 target: target.clone(),
                 kind: g(3),
@@ -119,9 +135,14 @@ pub struct Issue {
     pub body: String,
 }
 
-/// The title of a new issue for `test`.
+/// The title of a new issue for `test`: its target without the unit test
+/// binary's hash, which changes with every build.
 pub fn title_for(f: &Flake) -> String {
-    format!("Flake: {} ({})", f.test, f.target)
+    let target = match f.target.split_once(" unit tests (") {
+        Some((pkg, _)) => format!("{pkg} unit tests"),
+        None => f.target.clone(),
+    };
+    format!("Flake: {} ({target})", f.test)
 }
 
 /// The issue that already names `test`, by its title or a `test:` line of
@@ -140,9 +161,9 @@ pub fn find_open<'a>(issues: &'a [Issue], test: &str) -> Option<&'a Issue> {
 /// again.
 pub fn body_for(f: &Flake, run_url: &str, sha: &str, again: bool) -> String {
     let head = if again {
-        "Failed again in the daily flake gate run on `main`."
+        "Failed again in a flake gate run that reports issues (the daily run on `main`)."
     } else {
-        "The daily flake gate run on `main` (the full selection, `select=all`) failed on this test."
+        "A flake gate run that reports issues (the daily run on `main`, a slice of the full selection) failed on this test."
     };
     let commit = if sha.is_empty() {
         String::new()
@@ -157,6 +178,12 @@ pub fn body_for(f: &Flake, run_url: &str, sha: &str, again: bool) -> String {
         b.push_str(&format!(
             "\nReproduce, as the gate ran it (the other lane ran at the same time):\n\n```sh\n{}\n```\n",
             f.reproduce
+        ));
+    }
+    if !f.local.is_empty() {
+        b.push_str(&format!(
+            "\nOn a machine of your own, that test alone (20 runs, two lanes):\n\n```sh\n{}\n```\n",
+            f.local
         ));
     }
     if !f.whole_gate.is_empty() {
