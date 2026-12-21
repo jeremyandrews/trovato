@@ -9,7 +9,8 @@
 # scripts/ci-check-pinned-images.sh), and the compose host port check
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
-# (scripts/ci-check-no-gha-cache-to.sh), the image contents check
+# (scripts/ci-check-no-gha-cache-to.sh), the self hosted trigger check
+# (scripts/ci-check-self-hosted-triggers.sh), the image contents check
 # (scripts/ci-check-image-contents.sh), the Docker Hub image guard
 # (crates/ci-tools, run as its binary), the Coverage shard script
 # (scripts/ci-coverage-shard.sh) and its watchdog (scripts/ci-watchdog.sh), the Test job's step conditions, the
@@ -1372,6 +1373,72 @@ expect "gha cache: a .yaml file is checked too" 1 gha '      cache-to: type=gha'
 expect "gha cache: a missing directory fails" 1 "$ROOT/scripts/ci-check-no-gha-cache-to.sh" "$WORK/no-such-directory"
 rm -rf "$WORK/gha-empty" && mkdir "$WORK/gha-empty"
 expect "gha cache: a directory with no workflow fails" 1 "$ROOT/scripts/ci-check-no-gha-cache-to.sh" "$WORK/gha-empty"
+
+# ── ci-check-self-hosted-triggers.sh (S25d) ─────────────────────────────────
+# A pull_request_target run can be started by anyone; it must never reach the
+# self hosted runner ks-amd64.
+
+sht() { # sht <workflow text> [file name]: the check run on a directory holding it
+  rm -rf "$WORK/sht" && mkdir "$WORK/sht" && printf '%s\n' "$1" > "$WORK/sht/${2:-w.yml}"
+  "$ROOT/scripts/ci-check-self-hosted-triggers.sh" "$WORK/sht"
+}
+expect "self hosted: the repository's workflows pass" 0 "$ROOT/scripts/ci-check-self-hosted-triggers.sh"
+expect "self hosted: pull_request_target with runs-on ks-amd64 fails" 1 sht 'on:
+  pull_request_target:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ks-amd64
+    steps:
+      - run: make'
+sht 'on:
+  pull_request_target:
+jobs:
+  build:
+    runs-on: ks-amd64' > "$WORK/sht.out" 2>&1 || true
+expect "self hosted: the failure names the file and both lines" 0 grep -q '^::error file=.*/w.yml,line=5::.*pull_request_target (line 2)' "$WORK/sht.out"
+expect "self hosted: ks-amd64 in an expression fails" 1 sht "on: pull_request_target
+jobs:
+  b:
+    runs-on: \${{ github.actor == 'x' && 'ks-amd64' || 'ubuntu-latest' }}"
+expect "self hosted: a flow sequence trigger fails" 1 sht 'on: [push, pull_request_target]
+jobs:
+  b:
+    runs-on: ks-amd64'
+expect "self hosted: a list trigger fails" 1 sht 'on:
+  - push
+  - "pull_request_target"
+jobs:
+  b:
+    runs-on: [self-hosted, ks-amd64]'
+expect "self hosted: ks-amd64 in a comment of such a workflow fails" 1 sht 'on: pull_request_target
+jobs:
+  b:
+    # not on ks-amd64
+    runs-on: ubuntu-latest'
+expect "self hosted: a .yaml file is checked too" 1 sht 'on: pull_request_target
+jobs: {b: {runs-on: ks-amd64}}' w.yaml
+expect "self hosted: ks-amd64 on pull_request passes" 0 sht 'on:
+  pull_request:
+jobs:
+  b:
+    runs-on: ks-amd64'
+expect "self hosted: pull_request_target without ks-amd64 passes" 0 sht 'on: pull_request_target
+jobs:
+  b:
+    runs-on: ubuntu-latest'
+expect "self hosted: pull_request_target in a comment only passes" 0 sht '# never pull_request_target here
+on: push
+jobs:
+  b:
+    runs-on: ks-amd64  # pull_request_target would be refused'
+rm -rf "$WORK/sht2" && mkdir "$WORK/sht2"
+printf 'on: pull_request_target\njobs: {b: {runs-on: ubuntu-latest}}\n' > "$WORK/sht2/a.yml"
+printf 'on: push\njobs: {b: {runs-on: ks-amd64}}\n' > "$WORK/sht2/b.yml"
+expect "self hosted: the trigger and the runner in two files pass" 0 "$ROOT/scripts/ci-check-self-hosted-triggers.sh" "$WORK/sht2"
+expect "self hosted: a missing directory fails" 1 "$ROOT/scripts/ci-check-self-hosted-triggers.sh" "$WORK/no-such-directory"
+rm -rf "$WORK/sht-empty" && mkdir "$WORK/sht-empty"
+expect "self hosted: a directory with no workflow fails" 1 "$ROOT/scripts/ci-check-self-hosted-triggers.sh" "$WORK/sht-empty"
 
 # ── ci-check-image-contents.sh (B412) ───────────────────────────────────────
 # A stub docker: `image inspect` answers a size (or fails for a missing

@@ -17,3 +17,27 @@
 </li>
 {%- endfor %}
 {% endmacro %}
+
+{#
+  The entries of a docs tree (`menu::docs::DocsLink`): an entry with entries
+  under it is a `<details>`, open when the page being read is it or under it,
+  whose summary is its title and whose list starts with its own link, so the
+  tree opens and closes without a script.
+#}
+{% macro docs_items(links) %}
+{%- for link in links %}
+<li class="docs-tree__item{% if link.current %} docs-tree__item--current{% endif %}">
+{%- if link.children %}
+<details class="docs-tree__group"{% if link.open %} open{% endif %}>
+<summary class="docs-tree__summary">{{ link.title }}</summary>
+<ul class="docs-tree__children">
+<li class="docs-tree__item"><a href="{{ link.href }}" class="docs-tree__link"{% if link.current %} aria-current="page"{% endif %}>{{ link.title }}</a></li>
+{{- self::docs_items(links=link.children) }}
+</ul>
+</details>
+{%- else %}
+<a href="{{ link.href }}" class="docs-tree__link"{% if link.current %} aria-current="page"{% endif %}>{{ link.title }}</a>
+{%- endif %}
+</li>
+{%- endfor %}
+{% endmacro %}

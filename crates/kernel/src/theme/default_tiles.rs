@@ -1,0 +1,109 @@
+//! Tiles a theme places on a site when the site first uses it.
+//!
+//! A theme's `[[tiles]]` are its placements out of the box: enabling the
+//! theme on a site creates each one the site has never been given, and the
+//! site remembers the name (`theme_tiles_placed` in its `site_config`). So a
+//! placement the owner moved, edited or removed is never put back, by this
+//! theme or another declaring the same name, whatever themes the site
+//! switches between.
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// The `site_config` key listing every default tile a site has been given.
+pub const PLACED_KEY: &str = "theme_tiles_placed";
+
+/// One `[[tiles]]` entry of `theme.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultTile {
+    /// The tile's machine name, which is also what the site remembers.
+    pub machine_name: String,
+    /// The tile's label.
+    pub label: String,
+    /// A region the theme declares.
+    pub region: String,
+    /// A tile type the kernel renders, `menu` for the docs tiles.
+    pub tile_type: String,
+    /// The tile's config, as the tile form writes it.
+    #[serde(default = "empty_object")]
+    pub config: serde_json::Value,
+    /// Its weight in the region.
+    #[serde(default)]
+    pub weight: i32,
+}
+
+fn empty_object() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+/// Check a theme's `[[tiles]]` against the regions it declares.
+pub(crate) fn check(
+    tiles: &[DefaultTile],
+    regions: &[super::regions::Region],
+) -> Result<(), String> {
+    for tile in tiles {
+        if !crate::routes::helpers::is_valid_machine_name(&tile.machine_name) {
+            return Err(format!(
+                "the tile {:?} has no valid machine name",
+                tile.machine_name
+            ));
+        }
+        if !regions.iter().any(|r| r.name == tile.region) {
+            return Err(format!(
+                "the tile {} is placed in {}, a region the theme does not declare",
+                tile.machine_name, tile.region
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Give `tenant` each of `tiles` it has never been given, on the live stage.
+/// A tile of the same name the site made itself is left as it is.
+pub async fn place(pool: &sqlx::PgPool, tenant: Uuid, tiles: &[DefaultTile]) -> anyhow::Result<()> {
+    if tiles.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    // Two saves at once must not both read the list before either writes it.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('theme_tiles_placed:' || $1::text))")
+        .bind(tenant)
+        .execute(&mut *tx)
+        .await?;
+    let mut placed: Vec<String> =
+        crate::models::SiteConfig::get_own_for_tenant(&mut *tx, PLACED_KEY, tenant)
+            .await?
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+    let now = chrono::Utc::now().timestamp();
+    for tile in tiles {
+        if placed.contains(&tile.machine_name) {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO tile (id, machine_name, label, region, tile_type, config, visibility, \
+             weight, status, plugin, stage_id, created, changed, tenant_id) \
+             SELECT $1, $2, $3, $4, $5, $6, '{}', $7, 1, 'core', $8, $9, $9, $10 \
+             WHERE NOT EXISTS (SELECT 1 FROM tile WHERE tenant_id = $10 AND stage_id = $8 \
+                               AND machine_name = $2)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(&tile.machine_name)
+        .bind(&tile.label)
+        .bind(&tile.region)
+        .bind(&tile.tile_type)
+        .bind(&tile.config)
+        .bind(tile.weight)
+        .bind(crate::models::stage::LIVE_STAGE_ID)
+        .bind(now)
+        .bind(tenant)
+        .execute(&mut *tx)
+        .await?;
+        placed.push(tile.machine_name.clone());
+    }
+    crate::models::SiteConfig::set_in(&mut *tx, PLACED_KEY, serde_json::json!(placed), tenant)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}

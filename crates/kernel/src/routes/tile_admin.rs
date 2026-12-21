@@ -56,6 +56,9 @@ pub struct TileFormData {
     pub format: String,
     /// A `menu` tile's menu machine name.
     pub menu_name: String,
+    /// How a `menu` tile shows its menu: blank for the menu itself, or one
+    /// of the docs displays ([`crate::services::tile::DOCS_DISPLAYS`]).
+    pub menu_display: String,
     /// A `gather_query` tile's query id.
     pub query_id: String,
     /// A `gather_query` tile's row count, as typed; blank for the default.
@@ -91,6 +94,15 @@ const TILE_CHOICES: &[(&str, &[(&str, &str)])] = &[
             ("language_switcher", "Language switcher"),
             ("user_login", "User login"),
             ("search_form", "Search form"),
+        ],
+    ),
+    (
+        "menu_display_options",
+        &[
+            ("", "The menu"),
+            ("docs_tree", "Docs tree"),
+            ("docs_pager", "Previous and next links"),
+            ("page_contents", "On this page"),
         ],
     ),
     (
@@ -213,6 +225,7 @@ impl TileFormData {
             body: config("body", ""),
             format: config("format", "filtered_html"),
             menu_name: config("menu_name", "main"),
+            menu_display: config("display", ""),
             query_id: config("query_id", ""),
             items: gather_tile_items(&tile.config)
                 .unwrap_or(GATHER_TILE_DEFAULT_ITEMS)
@@ -254,6 +267,7 @@ impl TileFormData {
             body: value("body"),
             format: value("format"),
             menu_name: value("menu_name"),
+            menu_display: value("menu_display"),
             query_id: value("query_id"),
             items: value("items"),
             route_args: posted.get("route_args").is_some(),
@@ -295,9 +309,18 @@ impl TileFormData {
                 "body": self.body,
                 "format": or(&self.format, "filtered_html"),
             }),
-            "menu" => serde_json::json!({
-                "menu_name": or(&self.menu_name, "main"),
-            }),
+            "menu" => {
+                let mut config = serde_json::json!({ "menu_name": or(&self.menu_name, "main") });
+                // Written only when set, so a plain menu tile keeps the config
+                // it always had.
+                if !self.menu_display.is_empty() {
+                    if !crate::services::tile::DOCS_DISPLAYS.contains(&self.menu_display.as_str()) {
+                        return Err("Choose one of the displays offered.");
+                    }
+                    config["display"] = serde_json::Value::String(self.menu_display.clone());
+                }
+                config
+            }
             "gather_query" => {
                 let mut config = serde_json::json!({
                     "query_id": self.query_id,
@@ -468,8 +491,18 @@ async fn tile_form(
                 .attribute("spellcheck", "false")
                 .attribute("autocapitalize", "none")
                 .prefix(group_start("menu"))
-                .suffix(GROUP_END)
                 .weight(6),
+        )
+        .element(
+            "menu_display",
+            FormElement::select(choices("menu_display_options"))
+                .title("Show as")
+                .description(
+                    "The docs displays show only on a page the menu links to: the menu as a tree with that page marked, links to the pages before and after it, or a list of its headings.",
+                )
+                .default_value(values.menu_display.clone())
+                .suffix(GROUP_END)
+                .weight(7),
         )
         .element(
             "query_id",
@@ -480,7 +513,7 @@ async fn tile_form(
                 .attribute("spellcheck", "false")
                 .attribute("autocapitalize", "none")
                 .prefix(group_start("gather_query"))
-                .weight(7),
+                .weight(8),
         )
         .element(
             "items",
@@ -491,7 +524,7 @@ async fn tile_form(
                 .attribute("min", "1")
                 .attribute("max", "50")
                 .attribute("step", "1")
-                .weight(8),
+                .weight(9),
         )
         .element(
             "route_args",
@@ -502,7 +535,7 @@ async fn tile_form(
                 )
                 .default_value(values.route_args)
                 .suffix(GROUP_END)
-                .weight(9),
+                .weight(10),
         )
         .element(
             "search_label",
@@ -511,7 +544,7 @@ async fn tile_form(
                 .description("The visible label above the search box. \"Search\" when blank.")
                 .default_value(values.search_label.clone())
                 .prefix(group_start("search_form"))
-                .weight(10),
+                .weight(11),
         )
         .element(
             "search_placeholder",
@@ -522,7 +555,7 @@ async fn tile_form(
                 )
                 .default_value(values.search_placeholder.clone())
                 .suffix(GROUP_END)
-                .weight(11),
+                .weight(12),
         )
         .element(
             "chat_note",
@@ -542,7 +575,7 @@ async fn tile_form(
                     note
                 }
             })
-            .weight(12),
+            .weight(13),
         )
         .element(
             "language_switcher_note",
@@ -553,7 +586,7 @@ async fn tile_form(
                     &[],
                 ),
             )
-            .weight(13),
+            .weight(14),
         )
         .element(
             "user_login_note",
@@ -564,7 +597,7 @@ async fn tile_form(
                     &[],
                 ),
             )
-            .weight(14),
+            .weight(15),
         )
         .element(
             "audience",
@@ -573,7 +606,7 @@ async fn tile_form(
                 .description("Who may see this tile, regardless of its other visibility rules.")
                 .default_value(values.audience.clone())
                 .required()
-                .weight(15),
+                .weight(16),
         )
         .element(
             "item_types",
@@ -586,21 +619,21 @@ async fn tile_form(
                 .default_value(values.item_types.clone())
                 .attribute("spellcheck", "false")
                 .attribute("autocapitalize", "none")
-                .weight(16),
+                .weight(17),
         )
         .element(
             "weight",
             FormElement::input("number")
                 .title("Weight")
                 .default_value(values.weight.clone())
-                .weight(17),
+                .weight(18),
         )
         .element(
             "status",
             FormElement::checkbox()
                 .title("Active")
                 .default_value(values.status)
-                .weight(18),
+                .weight(19),
         )
         .element(
             "op",
@@ -609,7 +642,7 @@ async fn tile_form(
                     r#"<a href="{BASE}" class="button button--secondary">{}</a>"#,
                     text.html("Cancel", &[])
                 ))
-                .weight(20),
+                .weight(21),
         )
 }
 

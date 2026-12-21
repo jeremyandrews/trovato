@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! `trovato generate --demo themes` (BG27fa): the six demo sites every
+//! `trovato generate --demo themes` (BG27fa): the seven demo sites every
 //! theme's screenshots and accessibility checks read, written once, into an
 //! empty database only.
 //!
@@ -99,10 +99,10 @@ async fn rows(pool: &sqlx::PgPool) -> Vec<i64> {
     counts
 }
 
-/// On an empty database the demo writes the six sites with what each is
+/// On an empty database the demo writes the seven sites with what each is
 /// for; a second run writes nothing.
 #[test]
-fn the_demo_writes_six_sites_once() {
+fn the_demo_writes_seven_sites_once() {
     run_test(async {
         let (_db, _uploads, app) = app("demo").await;
         let assets = common::project_root().join("assets/demo");
@@ -218,7 +218,26 @@ fn the_demo_writes_six_sites_once() {
             "four prices, the venue, /book in English and Italian"
         );
 
-        for machine in ["sailing", "family", "kernel", "photos", "magazine", "venue"] {
+        // The project site: a ten page `docs` menu and its three docs tiles.
+        let (docs_links, docs_tiles): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM menu_link m WHERE m.tenant_id = d.tenant_id \
+               AND m.menu_name = 'docs'), \
+               (SELECT count(*) FROM tile t WHERE t.tenant_id = d.tenant_id \
+               AND t.config->>'menu_name' = 'docs') \
+             FROM tenant_domain d WHERE d.hostname = 'progetto.demo.test'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (docs_links, docs_tiles),
+            (10, 3),
+            "the project site's manual"
+        );
+
+        for machine in [
+            "sailing", "family", "kernel", "photos", "magazine", "venue", "progetto",
+        ] {
             let tenant: uuid::Uuid =
                 sqlx::query_scalar("SELECT tenant_id FROM tenant_domain WHERE hostname = $1")
                     .bind(format!("{machine}.demo.test"))
