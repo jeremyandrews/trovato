@@ -967,6 +967,25 @@ fn a_row_template_reads_its_log() {
     );
 }
 
+/// A row template reads who wrote the row's item as `author` and when as
+/// `item.created`, for a byline the lens itself does not draw.
+#[test]
+fn a_row_template_reads_its_author_and_date() {
+    let (tree, mut item) = summary_row(json!({}));
+    item.meta.created = Some(1_676_147_400);
+    item.meta.author = Some(plan::Author {
+        name: "Marta Bellandi".into(),
+        url: None,
+    });
+    let mut tera = tera::Tera::default();
+    tera.add_raw_template("lens/summary.html", "{{ author.name }} {{ item.created }}")
+        .unwrap();
+    assert_eq!(
+        super::listing::render_row(&tera, &tree, &item, &super::log::Log::default()),
+        "Marta Bellandi 1676147400"
+    );
+}
+
 /// An image look naming a style draws the style's derivative only when
 /// the image styles plugin serves derivatives; without it, the original.
 #[test]

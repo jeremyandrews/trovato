@@ -29,6 +29,14 @@ mod bolina_tests;
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod fonts_tests;
+#[cfg(test)]
+// Tests are allowed to use unwrap/expect freely.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod pietra_tests;
+#[cfg(test)]
+// Tests are allowed to use unwrap/expect freely.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod shipped_tests;
 
 pub use engine::{
     ActiveThemes, BrokenTemplate, RenderScope, TemplateParseError, ThemeEngine,
