@@ -14,6 +14,13 @@ use trovato_kernel::models::api_token::ApiToken;
 use trovato_kernel::tools::{Channel, Mode, Principal, ToolError, invoke, proposals};
 use uuid::Uuid;
 
+/// `proposals::expire` expires every overdue proposal in the database, so a
+/// test that sweeps holds this alone, in every process on the database, and
+/// a test that backdates a proposal it expects no one else to expire holds it
+/// shared until its cleanup: otherwise a sweep in this or the other flake gate
+/// lane expires that proposal under it.
+static SWEEP: common::SiteLock = common::SiteLock::new("tool_proposals_test:expire_sweep");
+
 struct Actors {
     admin: Uuid,
     admin_cookies: String,
@@ -494,6 +501,7 @@ fn rejecting_and_expiring_change_nothing_and_leave_records() {
             ["proposal", "rejected"]
         );
 
+        SWEEP.hold().await;
         let expired = propose().await;
         sqlx::query("UPDATE tool_proposal SET expires = 1 WHERE id = $1::uuid")
             .bind(&expired)
@@ -682,6 +690,7 @@ fn a_stale_claim_is_never_run_again_or_closed_by_hand() {
 fn deciding_an_expired_proposal_expires_only_that_one() {
     run_test(async {
         let app = shared_app().await;
+        SWEEP.hold_shared().await;
         let a = actors(app).await;
         let input = || json!({"content_type": "page", "title": format!("late-{}", Uuid::now_v7().simple()), "fields": {}});
         let mine = mcp_proposal(app, a.admin, "item_create", input()).await;
