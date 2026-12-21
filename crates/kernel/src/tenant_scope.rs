@@ -205,6 +205,8 @@ pub const PER_SITE_TABLES: &[&str] = &[
 /// kernel's item writes, as are the tag index (`item_tag_index`) and the
 /// counts (`item_aggregate`, whose keys name their site's subjects and which
 /// has no `tenant_id`, so a plugin's SQL over it is refused on a site host).
+/// So do the site theme tables (`site_theme_revision`, `site_theme_live`,
+/// themes part (o1)).
 pub const SITE_TAGGED_TABLES: &[&str] = &[
     "plugin_queue",
     "config_revision",

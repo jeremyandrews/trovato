@@ -1603,6 +1603,22 @@ pub async fn settle_cache_generations() {
     tokio::time::sleep(std::time::Duration::from_millis(750)).await;
 }
 
+/// Delete the default tenant's site theme (themes part (o1)). A save of its
+/// theme keys records a revision, and that tenant is never deleted, so a
+/// test that deletes those keys afterwards deletes this too. Call it after
+/// deleting the keys: a rebuild between the two then finds nothing to record.
+pub async fn delete_default_site_theme(db: &sqlx::PgPool) {
+    for sql in [
+        "DELETE FROM site_theme_live WHERE tenant_id = $1",
+        "DELETE FROM site_theme_revision WHERE tenant_id = $1",
+    ] {
+        let _ = sqlx::query(sql)
+            .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+            .execute(db)
+            .await;
+    }
+}
+
 /// Create a non-superuser holding exactly `permissions`, and log them in.
 ///
 /// Returns the user's id and their session cookies.
