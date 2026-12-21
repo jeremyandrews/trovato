@@ -865,7 +865,15 @@ mod tests {
         assert_ne!(plain.version, webp.version);
         // One spelling of each derivative: no leading zero, no `jpg` alias.
         for bad in [
-            "w0", "w9999", "wabc", "w", "w+8", "w800_gif", "w800_", "w0800", "w800_jpg",
+            "w0",
+            "w9999",
+            "wabc",
+            "w",
+            "w+8",
+            "w800_gif",
+            "w800_",
+            "w0800",
+            "w800_jpg",
             "w800_JPEG",
         ] {
             assert!(resolve(bad).is_none(), "{bad}");

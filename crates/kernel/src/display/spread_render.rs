@@ -1063,7 +1063,9 @@ mod tests {
             "blank alt text: the label names the link"
         );
         assert_eq!(
-            row_image(&row, "fields.field_image", None, None).unwrap().alt,
+            row_image(&row, "fields.field_image", None, None)
+                .unwrap()
+                .alt,
             "field_image"
         );
         // A field the field access pass took out of the row shows nothing,

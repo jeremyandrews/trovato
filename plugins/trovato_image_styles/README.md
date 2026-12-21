@@ -36,6 +36,10 @@ with the `responsive_image` filter:
 {{ file | responsive_image(alt=file.alt, set="card", sizes="50vw") | safe }}
 ```
 
+The value is a resolved file entry, a `/files/` address or a bare file store
+path; any other address is drawn as a plain `<img>`. The gallery spread's
+thumbnails draw through the `thumbnail` set.
+
 Without the plugin, an image look draws the original file alone.
 
 ## Admin

@@ -509,7 +509,9 @@ fn read_style(
     };
     let mut effects = Vec::new();
     // Every slot the form drew: the first four, and any more it offered.
-    for n in (1..=MAX_EFFECTS).take_while(|n| *n <= EFFECT_SLOTS || posted.get(&format!("effect_{n}_type")).is_some()) {
+    for n in (1..=MAX_EFFECTS)
+        .take_while(|n| *n <= EFFECT_SLOTS || posted.get(&format!("effect_{n}_type")).is_some())
+    {
         let kind = get(&format!("effect_{n}_type"));
         let width_text = get(&format!("effect_{n}_width"));
         let height_text = get(&format!("effect_{n}_height"));
@@ -762,7 +764,10 @@ async fn edit_style_submit(
     values.name = style.name.clone();
     // A chain longer than the form can hold (an imported style) is never
     // replaced by the part of it the form showed.
-    if style.parsed_effects().is_ok_and(|stored| stored.len() > MAX_EFFECTS) {
+    if style
+        .parsed_effects()
+        .is_ok_and(|stored| stored.len() > MAX_EFFECTS)
+    {
         errors.push(ValidationError::form(format!(
             "This style has more than {MAX_EFFECTS} effects, more than this form holds; change it through a configuration import."
         )));

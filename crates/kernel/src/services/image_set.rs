@@ -204,7 +204,10 @@ impl ImageSet {
             err("widths", format!("List at most {MAX_WIDTHS} widths."));
         }
         if self.widths.iter().any(|w| *w == 0 || *w > MAX_DIMENSION) {
-            err("widths", format!("Every width must be 1 to {MAX_DIMENSION} pixels."));
+            err(
+                "widths",
+                format!("Every width must be 1 to {MAX_DIMENSION} pixels."),
+            );
         }
         if self.formats.is_empty() {
             err("formats", "Choose at least one format.".to_string());
@@ -214,19 +217,26 @@ impl ImageSet {
             .iter()
             .any(|f| f != ORIGINAL && Format::parse(f).is_none_or(|p| p.token() != f))
         {
-            err("formats", "A format must be avif, webp, jpeg, png or original.".to_string());
+            err(
+                "formats",
+                "A format must be avif, webp, jpeg, png or original.".to_string(),
+            );
         }
         if self.fallback_width < 1 || self.fallback_width > MAX_DIMENSION as i32 {
-            err("fallback_width", format!(
-                "The fallback width must be 1 to {MAX_DIMENSION} pixels."
-            ));
+            err(
+                "fallback_width",
+                format!("The fallback width must be 1 to {MAX_DIMENSION} pixels."),
+            );
         }
         if self.ratio != RATIO_ORIGINAL
             && !crate::theme::tokens::ASPECT_RATIOS
                 .iter()
                 .any(|r| *r == self.ratio && *r != "auto")
         {
-            err("ratio", "The ratio must be original or one of the aspect ratios.".to_string());
+            err(
+                "ratio",
+                "The ratio must be original or one of the aspect ratios.".to_string(),
+            );
         }
         if !matches!(self.fit.as_str(), "scale" | "crop") {
             err("fit", "The fit must be scale or crop.".to_string());
@@ -240,9 +250,12 @@ impl ImageSet {
                 .iter()
                 .any(|w| u64::from(*w) * u64::from(rh) > u64::from(MAX_DIMENSION) * u64::from(rw))
         {
-            err("widths", format!(
-                "A width cropped to the ratio would be taller than {MAX_DIMENSION} pixels."
-            ));
+            err(
+                "widths",
+                format!(
+                    "A width cropped to the ratio would be taller than {MAX_DIMENSION} pixels."
+                ),
+            );
         }
         errors
     }
@@ -596,7 +609,9 @@ pub fn responsive_image(
             // is, never rewritten under `/files/styles/`.
             let path = if let Some(rest) = url.strip_prefix("/files/") {
                 let rest = rest.split(['?', '#']).next().unwrap_or_default();
-                urlencoding::decode(rest).ok().map(std::borrow::Cow::into_owned)
+                urlencoding::decode(rest)
+                    .ok()
+                    .map(std::borrow::Cow::into_owned)
             } else if url.starts_with('/') || url.contains("://") {
                 None
             } else {
@@ -832,18 +847,11 @@ mod tests {
         assert_eq!((p.width, p.height), (None, None));
     }
 
-
     /// A fallback width the set does not list is still the `<img>`'s `src`
     /// (the width shown where `srcset` is not read).
     #[test]
     fn an_unlisted_fallback_width_is_the_src() {
-        let s = set(
-            "content",
-            &[400, 1200],
-            &["original"],
-            "original",
-            "scale",
-        );
+        let s = set("content", &[400, 1200], &["original"], "original", "scale");
         assert!(s.serves_width(800), "the route makes it");
         let p = picture(&s, &jpeg(Some(2000), Some(1000)), "100vw");
         assert!(p.src.contains("/content_800_jpeg."), "{}", p.src);
@@ -856,13 +864,7 @@ mod tests {
     /// a width the derivative does not have.
     #[test]
     fn a_tall_original_gets_no_width_the_height_limit_narrows() {
-        let s = set(
-            "content",
-            &[400, 1600],
-            &["original"],
-            "original",
-            "scale",
-        );
+        let s = set("content", &[400, 1600], &["original"], "original", "scale");
         // 1600 wide would be 6400 high: left out; 400 is 1600 high.
         let p = picture(&s, &jpeg(Some(2000), Some(8000)), "100vw");
         assert!(p.srcset.ends_with(" 400w"), "{}", p.srcset);
@@ -1014,14 +1016,25 @@ mod tests {
         // Each refusal names its form field, whatever its wording.
         assert_eq!(
             fields,
-            ["name", "label", "widths", "formats", "fallback_width", "ratio", "fit"],
+            [
+                "name",
+                "label",
+                "widths",
+                "formats",
+                "fallback_width",
+                "ratio",
+                "fit"
+            ],
             "{:?}",
             bad.validate()
         );
         let mut tall = set("tall", &[3000], &["original"], "2:3", "crop");
         tall.fallback_width = 400;
         assert_eq!(
-            tall.validate().into_iter().map(|(f, _)| f).collect::<Vec<_>>(),
+            tall.validate()
+                .into_iter()
+                .map(|(f, _)| f)
+                .collect::<Vec<_>>(),
             ["widths"]
         );
         assert!(!is_set_name("w400"));

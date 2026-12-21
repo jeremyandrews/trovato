@@ -865,12 +865,13 @@ fn the_filter_reads_a_file_address_as_its_path() {
         .await;
         let set = unique("b478h_fset");
         store_set(app, &set, &[4, 6], &["webp", "original"]).await;
-        let args = |pairs: &[(&str, &str)]| -> std::collections::HashMap<String, serde_json::Value> {
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
-                .collect()
-        };
+        let args =
+            |pairs: &[(&str, &str)]| -> std::collections::HashMap<String, serde_json::Value> {
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+                    .collect()
+            };
         let url = format!("/files/{}", image_style::encode_path(&jpg));
         assert!(url.contains("My%20Photo.jpg"), "{url}");
         let html = image_set::responsive_image(
@@ -1200,7 +1201,8 @@ fn the_first_image_shown_is_eager_past_a_row_without_one() {
             let cells: Vec<&str> = html.split(cell).skip(1).collect();
             assert_eq!(cells.len(), 3, "{html}");
             assert_eq!(
-                html.matches("loading=\"eager\" fetchpriority=\"high\"").count(),
+                html.matches("loading=\"eager\" fetchpriority=\"high\"")
+                    .count(),
                 1,
                 "one image fetched first: {html}"
             );
