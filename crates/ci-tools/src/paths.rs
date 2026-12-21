@@ -146,6 +146,14 @@ pub fn stem_suffix(name: &str) -> (&str, &str) {
 mod tests {
     use super::*;
 
+    /// THROWAWAY (B575am, reverted before merge): fails on purpose, so a
+    /// dispatched flake gate with `issues` opens a `flake` issue.
+    #[test]
+    fn throwaway_b575am_fails_on_purpose() {
+        let expected = 2;
+        assert_eq!(1 + 1, expected + 1, "B575am: a deliberate failure");
+    }
+
     #[test]
     fn stem_and_suffix_match_pathlib() {
         assert_eq!(stem_suffix("a-test.sh"), ("a-test", ".sh"));
