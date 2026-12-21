@@ -529,7 +529,10 @@ test('a bar that grows scrolls the focused field it would cover clear of it', as
   const gap = () => page.evaluate(() =>
     document.getElementById('b547-grow-field').getBoundingClientRect().top
       - document.querySelector('[data-sticky-bar] .sticky-bar__inner').getBoundingClientRect().bottom);
-  expect(Math.round(await gap())).toBe(6);
+  // Clear of the bar, but within the 16 px it is about to grow by.
+  const before = await gap();
+  expect(before).toBeGreaterThanOrEqual(0);
+  expect(before).toBeLessThan(16);
   await inner.evaluate((el) => el.style.setProperty('block-size', '60px', 'important'));
   await expect.poll(gap).toBeGreaterThanOrEqual(0);
   await expect(page.locator('#b547-grow-field')).toBeFocused();
