@@ -369,11 +369,11 @@ fn cases() -> Vec<Case> {
         case("image", FieldType::File, json!(PDF))
             .plan(&["[]"])
             .absent(&["<img"]),
-        case("image_background", FieldType::File, json!(IMAGE)).html(&[
-            "alt=\"\"",
-            "Boats at dawn",
-            "fetchpriority=\"high\"",
-        ]),
+        // Lazy outside a hero lens unless it is the page's first image
+        // (`docs/design/display.md`, "Performance rules").
+        case("image_background", FieldType::File, json!(IMAGE))
+            .html(&["alt=\"\"", "Boats at dawn", "loading=\"lazy\""])
+            .absent(&["fetchpriority"]),
         case("image_url", FieldType::File, json!(IMAGE))
             .html(&["/files/harbour.jpg"])
             .absent(&["<img"]),

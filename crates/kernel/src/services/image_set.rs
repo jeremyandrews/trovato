@@ -814,8 +814,9 @@ mod tests {
         // makes a set's fallback width as it makes its listed ones.
         assert!(p.src.contains("/hero_800_jpeg."), "{}", p.src);
         assert_eq!((p.width, p.height), (Some(800), Some(400)));
-        // A fallback wider than the original: the widest made below it.
-        let p = picture(&hero, &jpeg(Some(1000), Some(500)), "100vw");
+        // A fallback wider than the original, and every width too: the
+        // smallest.
+        let p = picture(&hero, &jpeg(Some(700), Some(350)), "100vw");
         assert!(p.src.contains("/hero_960_jpeg."), "{}", p.src);
         // A tiny original still gets the smallest width.
         let p = picture(&hero, &jpeg(Some(100), Some(50)), "100vw");
@@ -891,7 +892,9 @@ mod tests {
             vec![Format::Avif, Format::Png]
         );
         let p = picture(&s, &png, "100vw");
-        assert!(p.src.contains("content_400_png."), "{}", p.src);
+        // The fallback width (800), in the original's format.
+        assert!(p.src.contains("content_800_png."), "{}", p.src);
+        assert!(p.srcset.contains("content_400_png."), "{}", p.srcset);
         // A repeated format is drawn once.
         let s = set(
             "content",
