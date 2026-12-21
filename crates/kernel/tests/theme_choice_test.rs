@@ -340,7 +340,7 @@ fn a_child_theme_falls_back_along_its_base_and_a_cycle_is_refused() {
 // compile on `main`.
 
 use trovato_kernel::theme::choice::{self, WriteError, Writer};
-use trovato_kernel::theme::settings::{PostList, Scheme};
+use trovato_kernel::theme::settings::{PostList, Scheme, ThemeSchema};
 
 /// `get_own_for_tenant` reads a tenant's own row only: never the default
 /// tenant's, and never an `env:` reference resolved, for the default tenant
@@ -617,7 +617,7 @@ fn stored_settings_are_read_per_field_and_never_another_sites() {
         // No scope: stock defaults, none of the default tenant's settings.
         let outside = engine.current_settings();
         assert_eq!(outside.post_list, None);
-        assert_eq!(outside.scheme, Scheme::Device);
+        assert_eq!(outside.scheme, ThemeSchema::default().defaults.scheme);
         let inside =
             trovato_kernel::theme::scope_request("/", async { engine.current_settings() }).await;
         assert_eq!(

@@ -29,7 +29,7 @@ export const lineage = themeChain.map(({ name }) => name);
 const inherited = inheritedIn(themeChain);
 
 // A base's palettes first, then each child's additions.
-export const palettes = process.env.THEME_PALETTES?.split(',') ??
+export const palettes = process.env.THEME_PALETTES?.split(',') ?? (theme === 'stock' ? ['stock'] : undefined) ??
   [...chain].reverse().flatMap((text) =>
     [...text.matchAll(/^\[\[palettes\]\]\nid = "([a-z0-9_-]+)"/gm)].map((m) => m[1]));
 if (palettes.length === 0) throw new Error(`no palettes for ${theme}: set THEME_PALETTES`);

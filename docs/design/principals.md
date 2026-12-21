@@ -8,7 +8,7 @@ the acting principal is never read off an id.
 | Principal | What it is | Holds |
 |---|---|---|
 | `Anonymous` | A visitor who is not signed in. No account. | The `anonymous user` role's grants. |
-| `User(id)` | A signed in person, acting as their account. | Their roles' grants, plus the `authenticated user` role. An administrator (`users.is_admin`) also bypasses. |
+| `User(id)` | A signed in person, acting as their account. | Their roles' grants, plus the `authenticated user` role. A holder of a role with `is_admin` (an administrator) also bypasses. |
 | `System(id)` | Background work: cron, the queue worker, plugin background calls, the command line without `--as`. Acts as the `system` service account. | Only what the `system` role grants. |
 
 `tap::Actor` is the type; `UserContext::actor()` returns it. `UserContext::id`

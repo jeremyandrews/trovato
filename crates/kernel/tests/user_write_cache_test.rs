@@ -120,7 +120,6 @@ fn create_bumps_the_users_cache_once() {
             name: name.clone(),
             password: "test-password-123".to_string(),
             mail: format!("{name}@example.com"),
-            is_admin: false,
             display_name: String::new(),
         };
         let user = app

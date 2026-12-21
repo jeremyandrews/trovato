@@ -28,7 +28,7 @@ The document is one JSON object. Its shape is fixed by
 | `@context` | array | `["https://www.w3.org/ns/activitystreams", {"trovato": "https://trovato.rs/ns#"}]`, stated once for every object below |
 | `export_format` | string | `trovato-data-export-2` |
 | `site` | object | `name` (string) and `exported_at` (Unix seconds) |
-| `account` | object | `id`, `username`, `email`, `url` (the profile address), `created`, `last_login` (Unix seconds or null), `status`, `is_admin` |
+| `account` | object | `id`, `username`, `email`, `url` (the profile address), `created`, `last_login` (Unix seconds or null), `status`, `is_admin` (true when the account holds a role with the every permission setting) |
 | `consent` | object | `given` (boolean or null), `date` (RFC 3339 or null), `policy_version` (string or null), `data_retention_days` (integer or null). A null is written as null, never left out, so an account that never consented shows it |
 | `roles` | array of strings | The account's role names |
 | `sessions` | array | Device name, user agent, created and last seen, for each live session. Never the token |

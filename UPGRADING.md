@@ -40,6 +40,44 @@ finds a comment template that still prints the token, and
 `grep -rn "_csrf" <your templates>` finds a form that still posts it. Change
 both before upgrading.
 
+## Administrator is an ordinary role, not a flag on the account
+
+**Who this affects:** every install. This migration is named `incompatible`:
+the release before it reads the dropped `users.is_admin` column on every
+account load, so it cannot serve on the new schema, and the upgrade needs the
+brief downtime that comes with stopping the old release, migrating and starting
+the new one. A rollback across it refuses to start rather than run with every
+administrator demoted.
+
+**What changed:** `users.is_admin` is gone. A role
+carries an `is_admin` property ("Administrator role: has every permission" on
+the role form), and a user holding any such role has every permission. Nothing
+else grants every permission: no flag, no user id, no first account. The
+migration adds `roles.is_admin`, creates a role named `administrator` with it
+set (a role already named that is reused and given it), gives that role to
+every account that had `users.is_admin`, and drops the column. Existing
+administrators become `administrator` role holders automatically, and nobody
+gains or loses a permission. A role listed on every role keyed screen (the
+role list, the permission grid, AI budgets) now includes `administrator`; its
+AI budget row, for one, is read for administrators like for anyone else.
+
+A change that would leave no active user holding an `is_admin` role is
+refused with its reason: taking the role from the last such user, blocking or
+deleting them, deleting the last such role or unticking the property. If an
+operator is ever locked out, with shell access run
+`trovato user grant-role <username> administrator`. If a role named
+`administrator` already had members who were not administrators, the migration
+leaves it alone and gives the administrators a new role named
+`site administrator` (or that name with a number); grant that role instead,
+found on the role list as the one with the every permission setting.
+
+**Check before upgrading:** nothing is required. To see who will hold the role (on the release before this one, since the column is gone after):
+`SELECT name FROM users WHERE is_admin AND id <> '00000000-0000-0000-0000-000000000000';`.
+On a hosted network a network role with `is_admin` grants nothing on a site's
+host, exactly as the flag did not; a site's own roles are unchanged and none
+carries the property. A `config export` now writes `is_admin` for each role,
+and a `config import` of a file without it leaves a role an ordinary one.
+
 ## The plugin runtime is wasmtime 51.0.2
 
 **Who this affects:** every site, and nobody has to do anything. Wasmtime

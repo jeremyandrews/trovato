@@ -4,10 +4,10 @@
 //! The rule is the same for every principal, anonymous included: nothing is
 //! allowed unless the site configured it. A principal holds the permissions
 //! its roles grant, intersected with its token's scope when it acts through a
-//! token. One principal bypasses the role table: an administrator (the
-//! `users.is_admin` column, dropped by a token that lacks `full`). The kernel's
-//! background principal is the `system` service account and holds only what
-//! its role grants. It is never built from a request.
+//! token. One principal bypasses the role table: an administrator (a holder
+//! of a role with `is_admin`, dropped by a token that lacks `full`). The
+//! kernel's background principal is the `system` service account and holds
+//! only what its role grants. It is never built from a request.
 //!
 //! Everything here is pure: no database, no cache, no clock. The loaders
 //! (`PermissionService`) fetch role grants and hand them in; the request
@@ -71,7 +71,7 @@ pub enum Kind {
         /// The assigned roles (the implicit one is added by the model).
         roles: BTreeSet<RoleId>,
     },
-    /// A signed in user carrying the `users.is_admin` column. The roles still
+    /// A signed in user holding a role with `is_admin`. The roles still
     /// matter for [`Principal::effective_permissions`]; only the bypass looks
     /// past them.
     Admin {
