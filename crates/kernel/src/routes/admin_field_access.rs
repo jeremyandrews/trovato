@@ -419,7 +419,7 @@ async fn save(
     let mut errors = problems(fields, &roles, &choices);
     // A delegated editor may give only the access they hold themselves, so a
     // row they cannot grant is refused, not saved with the roles ignored.
-    if !user.is_admin {
+    if !state.permissions().is_administrator(&user).await {
         for field in fields {
             for op in OPERATIONS {
                 let key = (field.field_name.clone(), op);
