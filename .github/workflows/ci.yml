@@ -42,6 +42,14 @@ on:
         description: Flake hunt runs per shard (0 for none)
         default: "5"
         required: false
+      # A one off test of the self hosted runner: the Build tests job runs on
+      # `ks-amd64` for this dispatch only (see that job's `runs-on`).
+      build_tests_runner:
+        description: Build tests runner (ks-amd64 is a one off test of the self hosted runner)
+        type: choice
+        options: [hosted, ks-amd64]
+        default: hosted
+        required: false
   # Nightly, the flake hunt on `main`, and nothing else: every other job
   # skips a scheduled run.
   schedule:
@@ -245,7 +253,7 @@ jobs:
   # ten minutes of each shard's 17 to 27. Now:
   #
   #   Build tests  builds the WASM plugins and every integration target once,
-  #                the kernel's ~400 as four bundles whatever the shard count
+  #                the kernel's ~400 as one bundle a core whatever the shard count
   #                (scripts/ci-test-shard.sh, PREBUILD), and hands them to the
   #                shards as one artifact.
   #   Test         the shards: they start with everything else, set up,
@@ -257,6 +265,17 @@ jobs:
   #                handed to a shard would put their compile on the shards'
   #                path for nothing. Doc tests compile when they run (stable
   #                rustc cannot keep them), so they cannot be prebuilt at all.
+  #
+  # THE FLAKE GATE (flake-gate.yml) compiles nothing either: it runs Build
+  # tests' artifact, and the binaries three other jobs already build, each
+  # handed over as an artifact of its own that only a selection needing it
+  # waits for: Unit tests (`prebuilt-unit-tests`), Cluster
+  # (`prebuilt-cluster-test`) and Pagefind Harness
+  # (`prebuilt-pagefind-harness`). Each job uploads before it runs its
+  # tests, a day's retention as `prebuilt-tests`, with the manifest lines the
+  # gate reads (`flake-gate --manifest-from`, from cargo's own messages).
+  # None of them is in Build tests: that would lengthen the path every Test
+  # shard waits on.
   #
   # THE SHARD COUNT is the Test job's matrix, the one place it is set: the
   # partition, the job names and Test time budgets read it as
@@ -285,7 +304,30 @@ jobs:
   build-tests:
     if: github.event_name != 'schedule'
     name: Build tests
-    runs-on: ubuntu-latest
+    # This expression routes; it does not protect. A pull request can rewrite
+    # it, a fork's included, so what keeps other people's code off the self
+    # hosted runner is the runner's own job started hook
+    # (/opt/pozza/job-started.sh in the runner image), which refuses any job
+    # not from this repository, by jeremyandrews, on a push to main, a pull
+    # request from a branch of this repository or a dispatch. Here: `ks-amd64`
+    # for Jeremy's pushes to main, dispatches and same repository pull
+    # requests while the repository variable TROVATO_SELF_HOSTED is `on`, or
+    # for one dispatch that asks for it (`build_tests_runner`); `ubuntu-latest`
+    # in every other case. Setting the variable to anything but `on` sends
+    # everything back to `ubuntu-latest`. docs/testing-ci.md, "Build tests on
+    # the self hosted runner", says how the job differs there.
+    runs-on: >-
+      ${{ (github.repository == 'jeremyandrews/trovato'
+           && (   (vars.TROVATO_SELF_HOSTED == 'on'
+                   && (   (github.event_name == 'push' && github.ref == 'refs/heads/main')
+                       || (github.event_name == 'workflow_dispatch' && github.actor == 'jeremyandrews')
+                       || (github.event_name == 'pull_request'
+                           && github.event.pull_request.head.repo.full_name == github.repository
+                           && github.actor == 'jeremyandrews')))
+               || (github.event_name == 'workflow_dispatch'
+                   && github.actor == 'jeremyandrews'
+                   && inputs.build_tests_runner == 'ks-amd64')))
+          && 'ks-amd64' || 'ubuntu-latest' }}
     # BUDGET: expected time plus half, to catch a hang. Expected 8 minutes
     # warm (B219's runs: 7.5 to 9); a cold dependency cache adds about six,
     # and 14 plus half is 21, rounded up.
@@ -303,13 +345,60 @@ jobs:
       # the full debug info.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      # Self hosted only, and first: a persistent cache slot on the runner's
+      # volume, with the commit checked out, the toolchain rust-toolchain.toml
+      # pins installed and a warm target/ (claim-slot.sh in the runner image
+      # writes CARGO_TARGET_DIR, CARGO_HOME, RUSTUP_HOME and POZZA_SLOT_SRC to
+      # $GITHUB_ENV). The volume's owner and mode and the core count are
+      # printed first, so a failure to claim still shows them.
+      - name: Claim a cache slot (self hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "/cache: $(stat -c '%U:%G %a' /cache)"
+          echo "cores: $(nproc)"
+          if [ ! -w /cache ]; then
+            echo "::error::/cache is not writable by $(id -un) ($(id -u):$(id -g))"
+            exit 1
+          fi
+          /opt/pozza/claim-slot.sh
+
+      # Self hosted only. The test binaries carry their build's paths
+      # (CARGO_MANIFEST_DIR and CARGO_BIN_EXE_<name> are compiled in), and the
+      # shards run them on GitHub's runners at /home/runner/work/<repo>/<repo>,
+      # so they are built at that path here too: the slot's sources are copied
+      # there with their times (unchanged files keep the times the slot gave
+      # them, so Cargo sees them as built), and target/ there is a link to the
+      # slot's, which Cargo does not resolve, so the compiled in paths are the
+      # hosted ones. TROVATO_BUILD_TREE is where every later step runs.
+      - name: Lay the slot out at the hosted runners' path (self hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          name=${GITHUB_REPOSITORY#*/}
+          tree="/home/runner/work/$name/$name"
+          rm -rf "$tree"
+          mkdir -p "$tree" "$POZZA_SLOT_SRC/target"
+          tar -C "$POZZA_SLOT_SRC" --exclude=./target --exclude=./.git -cf - . | tar -C "$tree" -xf -
+          ln -s "$POZZA_SLOT_SRC/target" "$tree/target"
+          {
+            echo "CARGO_TARGET_DIR=$tree/target"
+            echo "TROVATO_BUILD_TREE=$tree"
+          } >> "$GITHUB_ENV"
+          echo "copied $(du -sh --exclude=./target "$tree" | cut -f1) of sources to $tree; its target/ is $POZZA_SLOT_SRC/target"
+
+      # Hosted only: the self hosted job builds in its slot's copy, not in the
+      # runner's workspace (the two steps above).
       - uses: actions/checkout@v5
+        if: runner.environment == 'github-hosted'
 
       # Reclaim the ~25-30 GB of preinstalled toolchains we never use, in the
       # background: nothing before the integration build needs the space,
       # and the deletion took 0.9 to 1.7 minutes of a shard's critical path
-      # when it ran in the foreground (run 45316035626).
+      # when it ran in the foreground (run 45316035626). Hosted only, as are
+      # the wait for it, the toolchain and the cache steps: the self hosted
+      # runner has no sudo, and its slot is the toolchain and the cache.
       - name: Free up runner disk space (in the background)
+        if: runner.environment == 'github-hosted'
         run: |
           df -h /
           # shellcheck disable=SC2016 # expanded by the inner shell, on purpose
@@ -319,6 +408,7 @@ jobs:
             touch "$RUNNER_TEMP/disk-reclaimed"' > "$RUNNER_TEMP/disk-reclaim.log" 2>&1 &
 
       - uses: dtolnay/rust-toolchain@master
+        if: runner.environment == 'github-hosted'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-wasip1
@@ -328,6 +418,7 @@ jobs:
       # run, and never saves them (runs 45406677098 to 45425763074 all restored
       # one key, through three different profiles).
       - name: Key the cache on the dev profile
+        if: runner.environment == 'github-hosted'
         id: profile
         run: echo "hash=$(awk '/^\[/ { p = /^\[profile\./ } p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
       # Every rust-cache step in this file saves on main only (`save-if`); a
@@ -345,8 +436,10 @@ jobs:
       # dependencies, built with the same environment. A key of their own
       # would start every one of them cold until main saved it, and add a
       # third entry against the 10 GB (see the Clippy job's note). Only this
-      # job saves it.
+      # job saves it, and only on a hosted runner: a self hosted build must
+      # never save the key the hosted jobs restore.
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: profile-${{ steps.profile.outputs.hash }}-test
@@ -354,7 +447,13 @@ jobs:
       # The one list of plugins the tests load lives in the script, which every
       # job that builds plugins calls; the Plugin Build Parity Guard fails a pull
       # request that builds them any other way (B235).
+      #
+      # This step and the two builds and the pack after it run in
+      # TROVATO_BUILD_TREE on the self hosted runner, written to $GITHUB_ENV
+      # above and so in the `env` context of every later step; on a hosted
+      # runner it is unset, and they run in the workspace (`.`), as before.
       - name: Build WASM plugins
+        working-directory: ${{ env.TROVATO_BUILD_TREE || '.' }}
         run: ./scripts/ci-build-plugins.sh
 
       # Only on a runner short of space. The runners B219 measured on had a
@@ -362,6 +461,7 @@ jobs:
       # 6 GB of it, so waiting there cost 32 s of the critical path for
       # nothing; a runner of the old ~14 GB free waits as the shards did.
       - name: Wait for the disk space, if short of it
+        if: runner.environment == 'github-hosted'
         run: |
           free=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
           if [ "$free" -ge 40 ]; then echo "${free} GB free: not waiting for the reclaim"; exit 0; fi
@@ -375,19 +475,23 @@ jobs:
       # start (`trovato`, `trovato-mcp`). cluster_test is not among them: the
       # Cluster job builds and runs it beside its image build, which is
       # longer than this whole job, so taking it from here would only make it
-      # wait. The manifest names each binary.
+      # wait; that job hands it to the Flake gate. The manifest names each
+      # binary.
       #
-      # BUNDLE_PARTS: the kernel's targets as four bundles rather than one,
-      # one for each of the runner's cores. rustc checks a crate on one core,
-      # so one bundle of ~400 targets kept one core busy for minutes while
-      # the other three idled (locally, 156 s of wall time for 206 s of CPU,
-      # and 9.7 GB at its peak). A shard does not care which part holds a
-      # target: the manifest says.
+      # BUNDLE_PARTS: the kernel's targets as one bundle for each of the
+      # runner's cores (`nproc`: 4 on GitHub's runners, 8 on the self hosted
+      # one) rather than one bundle. rustc checks a crate on one core, so one
+      # bundle of ~400 targets kept one core busy for minutes while the
+      # others idled (locally, 156 s of wall time for 206 s of CPU, and 9.7 GB
+      # at its peak). A shard does not care which part holds a target: the
+      # manifest says.
       - name: Build the integration tests
+        working-directory: ${{ env.TROVATO_BUILD_TREE || '.' }}
         env:
           PREBUILD: target/ci-prebuilt/manifest.txt
-          BUNDLE_PARTS: 4
         run: |
+          BUNDLE_PARTS=$(nproc)
+          export BUNDLE_PARTS
           mkdir -p target/ci-prebuilt
           ./scripts/ci-test-shard.sh
 
@@ -395,8 +499,11 @@ jobs:
       # and the shards unpack it with one command: the binaries the manifest
       # names, the manifest, and the plugins the tests load. Everything else
       # a test reads (sources, templates, migrations, fixtures) is in the
-      # shard's own checkout, at the same path as here.
+      # shard's own checkout, at the same path as here. On the self hosted
+      # runner the manifest's paths are under TROVATO_BUILD_TREE, this step's
+      # working directory, so `$PWD` strips them to the same relative paths.
       - name: Pack the tests
+        working-directory: ${{ env.TROVATO_BUILD_TREE || '.' }}
         run: |
           set -euo pipefail
           m=target/ci-prebuilt/manifest.txt
@@ -427,7 +534,8 @@ jobs:
   # `--test-threads=1`: what it guarded was the process environment, which
   # `EnvGuard` (crates/test-utils/src/env.rs) already locks and which no
   # other test process can see. Its own job since B219 (see "COMPILE ONCE"
-  # above): building them is most of it, and nothing waits for it.
+  # above): building them is most of it, and no Test shard waits for it; the
+  # Flake gate waits for its binaries when it selected a unit test.
   unit-tests:
     if: github.event_name != 'schedule'
     name: Unit tests
@@ -524,6 +632,34 @@ jobs:
 
       # NO `sqlx migrate run` STEP, as in the Test job (see its note).
 
+      # Every unit test binary, built once here, before the plugins: the
+      # nextest steps below find them built (`cargo nextest run` runs this
+      # same `cargo test --no-run`, a target selection at a time), and the
+      # Flake gate runs a selected unit test from them rather than building
+      # it again (flake-gate.yml). The paths are cargo's own messages, turned
+      # into manifest lines by the gate's tool. A compile error stops the job
+      # here.
+      - name: Build the unit tests
+        run: |
+          set -o pipefail
+          mkdir -p target/ci-prebuilt
+          cargo test --locked --no-run --workspace --lib --bins --message-format=json-render-diagnostics \
+            > "$RUNNER_TEMP/unit-tests.json"
+          ./scripts/flake-gate.sh --manifest-from "$RUNNER_TEMP/unit-tests.json" > target/ci-prebuilt/prebuilt-unit-tests.txt
+          ./scripts/ci-pack-prebuilt.sh target/ci-prebuilt/prebuilt-unit-tests.txt "$RUNNER_TEMP/prebuilt-unit-tests.tar.zst"
+      # Before the tests run, so the gate can start while they do; a day, as
+      # Build tests' prebuilt-tests (an expired one the gate builds itself).
+      - name: Keep the unit tests for the Flake gate
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-unit-tests
+          path: ${{ runner.temp }}/prebuilt-unit-tests.tar.zst
+          # Already compressed.
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
       # Some unit tests load the plugins.
       - name: Build WASM plugins
         id: plugins
@@ -532,7 +668,7 @@ jobs:
       # The expand-then-contract rule (docs/design/upgrades-and-probes.md §3):
       # a new migration that would break the previous release fails here unless
       # it carries `-- trovato:contract <release>: <reason>`. First, on its own,
-      # so a failure says what it is; the unit test step reuses its build.
+      # so a failure says what it is.
       - name: Migration compatibility rule
         run: cargo nextest run --no-fail-fast --workspace --lib --profile ci -E 'test(migration_rule)'
 
@@ -1650,6 +1786,28 @@ jobs:
         run: cargo fmt --manifest-path crates/pagefind-harness/Cargo.toml -- --check
       - name: Clippy
         run: cargo clippy --manifest-path crates/pagefind-harness/Cargo.toml --locked --all-targets -- -D warnings
+      # The test binaries first, for the Flake gate too, which runs a selected
+      # harness test from them rather than building it (the manifest lines
+      # come from cargo's messages, by the gate's tool in crates/ci-tools);
+      # the test step below finds them built.
+      - name: Build the tests
+        run: |
+          set -o pipefail
+          mkdir -p target/ci-prebuilt
+          cargo test --manifest-path crates/pagefind-harness/Cargo.toml --locked --no-run \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/harness-tests.json"
+          ./scripts/flake-gate.sh --manifest-from "$RUNNER_TEMP/harness-tests.json" > target/ci-prebuilt/prebuilt-pagefind-harness.txt
+          ./scripts/ci-pack-prebuilt.sh target/ci-prebuilt/prebuilt-pagefind-harness.txt "$RUNNER_TEMP/prebuilt-pagefind-harness.tar.zst"
+      - name: Keep the tests for the Flake gate
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-pagefind-harness
+          path: ${{ runner.temp }}/prebuilt-pagefind-harness.tar.zst
+          # Already compressed.
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
       - name: Tests, CLI comparisons included
         run: |
           # pipefail: without it `tee`'s status replaces cargo's and a failing
@@ -2008,7 +2166,8 @@ jobs:
   # the image (8.4 of them recompiling dependencies, 9.3 the kernel crate in
   # release), 4.8 building the test binary after it, and 0.6 the tests. So the
   # dependencies are a cached layer of their own (see "Build the dependency
-  # layer"), and the test binary builds while the image does.
+  # layer"), and the test binary builds while the image does. The binary goes
+  # to the Flake gate too, which no longer builds it (see "COMPILE ONCE").
   cluster:
     if: github.event_name != 'schedule'
     name: Cluster (two nodes)
@@ -2054,11 +2213,14 @@ jobs:
         with:
           tool: cargo-nextest
       # Started here and waited for after the image build, so the two builds
-      # overlap instead of adding up.
+      # overlap instead of adding up. The `cargo test --no-run` that
+      # `cargo nextest run` runs itself, so the test step finds it built, with
+      # cargo's messages kept: they name the binary handed to the Flake gate.
       - name: Build the cluster tests (in the background)
         run: |
           # shellcheck disable=SC2016 # expanded by the inner shell, on purpose
-          nohup sh -c 'cargo nextest run -p trovato-kernel --test cluster_test --no-run; \
+          nohup sh -c 'cargo test --locked --no-run -p trovato-kernel --test cluster_test \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/cluster-test-build.json"; \
             echo $? > "$RUNNER_TEMP/cluster-test-build.rc"' > "$RUNNER_TEMP/cluster-test-build.log" 2>&1 &
       # The builder image, the Dockerfile's base images and the cluster's
       # images all come from the CI mirror, a package of this repository
@@ -2123,6 +2285,23 @@ jobs:
           until [ -f "$RUNNER_TEMP/cluster-test-build.rc" ]; do sleep 2; done
           cat "$RUNNER_TEMP/cluster-test-build.log"
           exit "$(cat "$RUNNER_TEMP/cluster-test-build.rc")"
+      # cluster_test for the Flake gate, which would otherwise build it (Build
+      # tests leaves it out; see there), before the tests run.
+      - name: Pack the cluster tests for the Flake gate
+        run: |
+          mkdir -p target/ci-prebuilt
+          ./scripts/flake-gate.sh --manifest-from "$RUNNER_TEMP/cluster-test-build.json" > target/ci-prebuilt/prebuilt-cluster-test.txt
+          ./scripts/ci-pack-prebuilt.sh target/ci-prebuilt/prebuilt-cluster-test.txt "$RUNNER_TEMP/prebuilt-cluster-test.tar.zst"
+      - name: Keep the cluster tests for the Flake gate
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-cluster-test
+          path: ${{ runner.temp }}/prebuilt-cluster-test.tar.zst
+          # Already compressed.
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
       # One process per test under nextest, so the static lock that kept the
       # scenarios apart under libtest no longer can: the `cluster` test group
       # in .config/nextest.toml (max-threads = 1) does it instead. The

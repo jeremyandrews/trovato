@@ -1382,7 +1382,8 @@ fn the_arguments_parse_as_argparse_did() {
             base: "origin/x".into(),
             all: false,
             select_only: true,
-            prebuilt: Some("m.txt".into())
+            prebuilt: Some("m.txt".into()),
+            manifest_from: None,
         })
     );
     assert_eq!(
@@ -1391,7 +1392,8 @@ fn the_arguments_parse_as_argparse_did() {
             base: "y".into(),
             all: false,
             select_only: true,
-            prebuilt: None
+            prebuilt: None,
+            manifest_from: None,
         })
     );
     assert_eq!(
@@ -1400,11 +1402,20 @@ fn the_arguments_parse_as_argparse_did() {
             base: "origin/main".into(),
             all: true,
             select_only: true,
-            prebuilt: None
+            prebuilt: None,
+            manifest_from: None,
         })
     );
     assert!(
         matches!(a(&["--all=x"]), Parsed::Error(m) if m.contains("argument --all: ignored explicit argument 'x'"))
+    );
+    assert_eq!(
+        a(&["--manifest-from", "cargo.json"]),
+        Parsed::Run(Args {
+            base: "origin/main".into(),
+            manifest_from: Some("cargo.json".into()),
+            ..Args::default()
+        })
     );
     assert!(matches!(a(&["--base"]), Parsed::Error(_)));
     assert!(matches!(a(&["--nope"]), Parsed::Error(_)));
@@ -1435,4 +1446,381 @@ fn the_largest_seed_whose_lanes_fit_is_accepted() {
     assert_eq!(parse_seed("17"), Some(17));
     assert_eq!(parse_seed("+17"), None);
     assert_eq!(parse_seed("x"), None);
+}
+
+// ---------------------------------------------------------------------------
+// Binaries other jobs built: the manifest's unit and harness lines
+// ---------------------------------------------------------------------------
+
+#[test]
+fn flake_manifest_loads_module_test_and_unit_lines() {
+    let p = Plan::new();
+    let m = p.bins.path().join("manifest.txt");
+    std::fs::write(
+        &m,
+        "bundle /t/bundle1\n\
+         module alpha_test /t/bundle1\n\
+         test trovato-kernel cluster_test /t/cluster_test-1 /r/crates/kernel\n\
+         test harness h_test /h/h_test-2 /r/crates/harness\n\
+         unit trovato-kernel /t/trovato_kernel-3\n\
+         unit trovato-kernel /t/trovato-4\n\
+         unit trovato-kernel /t/trovato-4\n\
+         unit harness /h/harness-5\n\
+         bin /t/trovato\n",
+    )
+    .unwrap();
+    let got = load_manifest(Path::new("/r"), &m.to_string_lossy()).unwrap();
+    assert_eq!(
+        got.modules["alpha_test"],
+        Binary {
+            exe: "/t/bundle1".into(),
+            cwd: "/r/crates/kernel".into(),
+            prefix: "alpha_test::".into()
+        }
+    );
+    assert_eq!(
+        got.tests[&(KERNEL.to_string(), "cluster_test".to_string())],
+        Binary {
+            exe: "/t/cluster_test-1".into(),
+            cwd: "/r/crates/kernel".into(),
+            prefix: String::new()
+        }
+    );
+    assert_eq!(
+        got.tests[&("harness".to_string(), "h_test".to_string())].exe,
+        "/h/h_test-2"
+    );
+    let units: Vec<(String, Vec<String>)> = got.units.into_iter().collect();
+    assert_eq!(
+        units,
+        vec![
+            ("harness".to_string(), strings(&["/h/harness-5"])),
+            (
+                KERNEL.to_string(),
+                strings(&["/t/trovato_kernel-3", "/t/trovato-4"]),
+            ),
+        ],
+        "a line each, a repeated line once"
+    );
+}
+
+/// Cargo's message for a test executable `exe` of `pkg`'s target `name`.
+fn artifact(pkg: &str, name: &str, kind: &str, exe: &str, test: bool) -> String {
+    serde_json::json!({
+        "reason": "compiler-artifact",
+        "package_id": format!("path+file:///r/x#{pkg}@0.1.0"),
+        "target": {"name": name, "kind": [kind]},
+        "profile": {"test": test},
+        "executable": exe,
+    })
+    .to_string()
+}
+
+#[test]
+fn flake_manifest_lines_come_from_cargo_s_messages() {
+    let p = Plan::new();
+    let json = [
+        artifact(KERNEL, "trovato_kernel", "lib", "/t/trovato_kernel-1", true),
+        artifact(KERNEL, "trovato", "bin", "/t/trovato-2", true),
+        // The binary itself, not its tests: not a test executable.
+        artifact(KERNEL, "trovato", "bin", "/t/trovato", false),
+        artifact(KERNEL, "cluster_test", "test", "/t/cluster_test-3", true),
+        artifact("harness", "harness", "lib", "/h/harness-4", true),
+        artifact("harness", "h_test", "test", "/h/h_test-5", true),
+        r#"{"reason":"build-finished","success":true}"#.to_string(),
+        "not json".to_string(),
+    ]
+    .join("\n");
+    let built = cargo_artifacts(&json).unwrap();
+    let root = &p.repo.root;
+    let lines = manifest_lines(root, &built).unwrap();
+    let r = root.display();
+    assert_eq!(
+        lines,
+        vec![
+            format!("test harness h_test /h/h_test-5 {r}/crates/harness"),
+            "unit harness /h/harness-4".to_string(),
+            format!("test {KERNEL} cluster_test /t/cluster_test-3 {r}/crates/kernel"),
+            format!("unit {KERNEL} /t/trovato_kernel-1"),
+            format!("unit {KERNEL} /t/trovato-2"),
+        ]
+    );
+    // What it writes, the gate reads back as it would have built it.
+    let m = p.bins.path().join("lines.txt");
+    std::fs::write(&m, lines.join("\n") + "\n").unwrap();
+    let got = load_manifest(root, &m.to_string_lossy()).unwrap();
+    assert_eq!(
+        got.units[KERNEL],
+        strings(&["/t/trovato_kernel-1", "/t/trovato-2"])
+    );
+    assert_eq!(
+        got.tests[&("harness".to_string(), "h_test".to_string())].cwd,
+        format!("{r}/crates/harness")
+    );
+}
+
+#[test]
+fn flake_unit_tests_run_from_the_manifest_and_only_the_missing_are_built() {
+    let p = Plan::new();
+    let exe = p.fake("unit", &["thing::tests::unit_one", "plan::tests::p1"]);
+    p.repo.edit(
+        "crates/kernel/src/thing.rs",
+        "fn unit_one() {",
+        "fn unit_one() {\n        let _ = 0;",
+    );
+    p.repo.edit(
+        "crates/harness/tests/h_test.rs",
+        "assert!(true);",
+        "assert!(!false);",
+    );
+    let h = p.fake("h_test", &["h"]);
+    let m = p.bins.path().join("manifest.txt");
+    std::fs::write(&m, format!("unit {KERNEL} {exe}\n")).unwrap();
+    let picks = p.repo.select();
+    let mut asked: Vec<(BTreeSet<(String, String)>, BTreeSet<String>)> = Vec::new();
+    let mut build = |_: &Path,
+                     its: &BTreeSet<(String, String)>,
+                     units: &BTreeSet<String>,
+                     _: &mut dyn std::io::Write| {
+        asked.push((its.clone(), units.clone()));
+        Ok([(
+            (
+                "harness".to_string(),
+                "test".to_string(),
+                "h_test".to_string(),
+            ),
+            vec![h.clone()],
+        )]
+        .into_iter()
+        .collect())
+    };
+    let mut out = Vec::new();
+    let units = plan_units(
+        &p.repo.root,
+        &picks,
+        Some(&m.to_string_lossy()),
+        &mut build,
+        &mut out,
+    )
+    .map_err(|f| f.message)
+    .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(
+        asked,
+        vec![(
+            [("harness".to_string(), "h_test".to_string())]
+                .into_iter()
+                .collect(),
+            BTreeSet::new()
+        )],
+        "the unit tests the manifest names are not built: {out}"
+    );
+    assert!(
+        out.contains(
+            "note: the prebuilt manifest has no binary for harness's h_test, so the gate builds it"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("no unit test binary of"), "{out}");
+    let by_label: Vec<(&str, &str)> = units
+        .iter()
+        .map(|u| (u.label.as_str(), u.binary.exe.as_str()))
+        .collect();
+    assert_eq!(
+        by_label,
+        vec![
+            ("harness h_test", h.as_str()),
+            (&*format!("{KERNEL} unit tests (unit)"), exe.as_str()),
+        ]
+    );
+    assert_eq!(units[1].selected, strings(&["thing::tests::unit_one"]));
+
+    // With no unit line, the gate builds the package's unit tests and says so.
+    std::fs::write(&m, "").unwrap();
+    let mut asked_units: Vec<BTreeSet<String>> = Vec::new();
+    let mut build = |_: &Path,
+                     _: &BTreeSet<(String, String)>,
+                     units: &BTreeSet<String>,
+                     _: &mut dyn std::io::Write| {
+        asked_units.push(units.clone());
+        Ok(Built::new())
+    };
+    let mut out = Vec::new();
+    let _ = plan_units(
+        &p.repo.root,
+        &picks,
+        Some(&m.to_string_lossy()),
+        &mut build,
+        &mut out,
+    );
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(
+        asked_units,
+        vec![[KERNEL.to_string()].into_iter().collect()]
+    );
+    assert!(
+        out.contains(&format!(
+            "note: the prebuilt manifest has no unit test binary of {KERNEL}, so the gate builds them"
+        )),
+        "{out}"
+    );
+}
+
+fn pick(kind: &str, package: &str, target: &str) -> Pick {
+    Pick {
+        kind: kind.into(),
+        package: package.into(),
+        target: target.into(),
+        test: "*".into(),
+        reason: String::new(),
+        ignored: false,
+        path: String::new(),
+        names: Vec::new(),
+        prefix: String::new(),
+    }
+}
+
+#[test]
+fn flake_a_selection_waits_only_for_the_artifacts_it_needs() {
+    let pkgs = vec![
+        super::select::Package {
+            name: KERNEL.into(),
+            dir: "crates/kernel".into(),
+            workspace: String::new(),
+        },
+        super::select::Package {
+            name: "trovato-pagefind-harness".into(),
+            dir: "crates/pagefind-harness".into(),
+            workspace: "crates/pagefind-harness".into(),
+        },
+    ];
+    let names = |picks: &[Pick]| -> Vec<&'static str> {
+        prebuilt_groups(picks, &pkgs)
+            .iter()
+            .map(|g| g.artifact)
+            .collect()
+    };
+    assert!(names(&[pick("it", KERNEL, "alpha_test")]).is_empty());
+    assert_eq!(
+        names(&[pick("unit", KERNEL, "")]),
+        vec!["prebuilt-unit-tests"]
+    );
+    assert_eq!(
+        names(&[pick("it", KERNEL, "cluster_test")]),
+        vec!["prebuilt-cluster-test"]
+    );
+    assert_eq!(
+        names(&[
+            pick("it", "trovato-pagefind-harness", "tokenizer_parity"),
+            pick("it", KERNEL, "cluster_test"),
+            pick("unit", KERNEL, "thing"),
+        ]),
+        vec![
+            "prebuilt-unit-tests",
+            "prebuilt-cluster-test",
+            "prebuilt-pagefind-harness"
+        ]
+    );
+}
+
+#[test]
+fn flake_each_prebuilt_group_is_uploaded_by_the_job_it_names() {
+    let ci = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml"),
+    )
+    .unwrap();
+    // To the next job: a line indented two spaces, a key or a comment.
+    let next = regex::Regex::new(r"\n  [a-z#]").unwrap();
+    for g in PREBUILT_GROUPS {
+        let at = ci
+            .find(&format!("\n    name: {}\n", g.job))
+            .unwrap_or_else(|| panic!("ci.yml has no job named {}", g.job));
+        let job_end = next
+            .find(&ci[at + 1..])
+            .map_or(ci.len(), |m| at + 1 + m.start());
+        let job = &ci[at..job_end];
+        assert!(
+            job.contains(&format!("name: {}\n", g.artifact)),
+            "the {} job does not upload {}",
+            g.job,
+            g.artifact
+        );
+        assert!(
+            job.contains("--manifest-from"),
+            "the {} job does not write its manifest from cargo's messages",
+            g.job
+        );
+    }
+}
+
+/// A fake binary of its own for each of two units, the first failing in run
+/// `run` lane A.
+fn two_units(run: usize) -> (Fake, Fake, Vec<Unit>) {
+    let mut first = Fake::new();
+    first.set("FAIL_SEED", &(1000 + 2 * (run - 1)).to_string());
+    let second = Fake::new();
+    let units = vec![
+        Unit::new(
+            "pkg first_test",
+            first.binary(),
+            strings(&["flaky"]),
+            vec![],
+        ),
+        Unit::new(
+            "pkg second_test",
+            second.binary(),
+            strings(&["flaky", "steady"]),
+            vec![],
+        ),
+    ];
+    (first, second, units)
+}
+
+#[test]
+fn flake_a_failing_unit_stops_the_gate_before_any_later_unit_starts() {
+    let (first, second, units) = two_units(1);
+    let (rc, out) = first.gate(units);
+    assert_eq!(rc, 1, "{out}");
+    assert!(
+        second.lines().is_empty(),
+        "the unit after the failing one never started: {:?}",
+        second.lines()
+    );
+    assert_eq!(
+        first.counts()["flaky"],
+        2,
+        "both lanes of the failing unit ran, once"
+    );
+    assert!(
+        out.contains("::error::flake gate: pkg first_test: flaky failed (selected) in run 1 of 20, lane A, seed 1000 (base seed 1000)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("flake gate: stopped at unit 1 of 2 (pkg first_test) in run 1; no further unit or run starts"),
+        "{out}"
+    );
+    assert!(out.contains("  run 1/20: 2 process(es), FAILED"), "{out}");
+    assert!(out.contains("---- output of run 1, lane A: pkg first_test ----"));
+    // Both lanes' logs are whole: each ends with its result line.
+    let logs = first.logs().dir.unwrap();
+    for lane in ['A', 'B'] {
+        let log = std::fs::read_to_string(logs.join(format!("run1-lane{lane}-unit0.log"))).unwrap();
+        assert!(log.contains("test result:"), "lane {lane}: {log}");
+    }
+    assert!(!logs.join("run1-laneA-unit1.log").exists());
+}
+
+#[test]
+fn flake_a_failure_in_a_later_run_stops_that_run_at_its_unit() {
+    let (first, second, units) = two_units(3);
+    let (rc, out) = first.gate(units);
+    assert_eq!(rc, 1, "{out}");
+    assert_eq!(first.counts()["flaky"], 2 * 3);
+    assert_eq!(
+        second.counts()["flaky"],
+        2 * 2,
+        "the second unit ran in the two runs before, not in the run that failed"
+    );
+    assert!(out.contains("in run 3 of 20, lane A"), "{out}");
+    assert!(!out.contains("run 4/20"), "{out}");
 }

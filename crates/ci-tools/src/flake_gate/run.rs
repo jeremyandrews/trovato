@@ -47,25 +47,35 @@ pub type Builder<'a> = dyn FnMut(
     ) -> Result<Built, Fail>
     + 'a;
 
-/// The `module <target> <exe>` and `test <pkg> <target> <exe> <dir>` lines
-/// of the prebuilt manifest (scripts/ci-test-shard.sh).
-#[allow(clippy::type_complexity)] // The manifest's two maps, named in the docs.
-pub fn load_manifest(
-    root: &Path,
-    path: &str,
-) -> Result<(BTreeMap<String, Binary>, BTreeMap<(String, String), Binary>), Fail> {
+/// The binaries a prebuilt manifest names, by what the gate looks them up by.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Prebuilt {
+    /// `module <target> <exe>`: a kernel target and the bundle that holds it.
+    pub modules: BTreeMap<String, Binary>,
+    /// `test <pkg> <target> <exe> <dir>`: a target outside the bundle.
+    pub tests: BTreeMap<(String, String), Binary>,
+    /// `unit <pkg> <exe>`: one of a package's lib and bin unit test binaries,
+    /// a line each.
+    pub units: BTreeMap<String, Vec<String>>,
+}
+
+/// Reads a prebuilt manifest: the `module <target> <exe>` and `test <pkg>
+/// <target> <exe> <dir>` lines Build tests writes (scripts/ci-test-shard.sh,
+/// PREBUILD), and the `unit <pkg> <exe>` lines of the unit test binaries the
+/// jobs that build them write ([`manifest_lines`]). Other lines (`bundle`,
+/// `bin`) are the shards'.
+pub fn load_manifest(root: &Path, path: &str) -> Result<Prebuilt, Fail> {
     let text = read_text(Path::new(path)).map_err(|e| Fail::msg(format!("{path}: {e}")))?;
     let kernel_dir = root
         .join("crates")
         .join("kernel")
         .to_string_lossy()
         .into_owned();
-    let mut modules = BTreeMap::new();
-    let mut tests = BTreeMap::new();
+    let mut p = Prebuilt::default();
     for line in splitlines(&text) {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() == 3 && f[0] == "module" {
-            modules.insert(
+            p.modules.insert(
                 f[1].to_string(),
                 Binary {
                     exe: f[2].into(),
@@ -74,7 +84,7 @@ pub fn load_manifest(
                 },
             );
         } else if f.len() == 5 && f[0] == "test" {
-            tests.insert(
+            p.tests.insert(
                 (f[1].to_string(), f[2].to_string()),
                 Binary {
                     exe: f[3].into(),
@@ -82,9 +92,54 @@ pub fn load_manifest(
                     prefix: String::new(),
                 },
             );
+        } else if f.len() == 3 && f[0] == "unit" {
+            let exes = p.units.entry(f[1].to_string()).or_default();
+            if !exes.iter().any(|e| e == f[2]) {
+                exes.push(f[2].into());
+            }
         }
     }
-    Ok((modules, tests))
+    Ok(p)
+}
+
+/// The manifest lines for what a `cargo test --no-run` built: `test <pkg>
+/// <target> <exe> <dir>` for an integration target, `unit <pkg> <exe>` for a
+/// lib or bin unit test binary, `<dir>` the package's directory. What the
+/// jobs that build the unit tests, `cluster_test` and the Pagefind harness
+/// hand the gate (`flake-gate --manifest-from`).
+pub fn manifest_lines(root: &Path, built: &Built) -> Result<Vec<String>, Fail> {
+    let pkg_dir = package_dirs(root)?;
+    let mut lines = Vec::new();
+    for ((pkg, kind, target), exes) in built {
+        for exe in exes {
+            if kind == "test" {
+                let dir = pkg_dir.get(pkg).ok_or_else(|| {
+                    Fail::msg(format!(
+                        "{pkg}: not a package of this repository's workspaces"
+                    ))
+                })?;
+                lines.push(format!("test {pkg} {target} {exe} {dir}"));
+            } else {
+                lines.push(format!("unit {pkg} {exe}"));
+            }
+        }
+    }
+    Ok(lines)
+}
+
+/// Every package of the workspaces, by name: its directory, absolute.
+fn package_dirs(root: &Path) -> Result<BTreeMap<String, String>, Fail> {
+    Ok(workspace_packages(root)?
+        .into_iter()
+        .map(|p| {
+            let dir = if p.dir == "." {
+                root.to_path_buf()
+            } else {
+                root.join(&p.dir)
+            };
+            (p.name, dir.to_string_lossy().into_owned())
+        })
+        .collect())
 }
 
 /// Builds the test binaries with `cargo test --no-run`, one invocation per
@@ -156,9 +211,19 @@ fn cargo_build_one(
         .stderr(Stdio::inherit())
         .output()
         .map_err(|e| Fail::msg(format!("cannot run cargo: {e}")))?;
+    let built = cargo_artifacts(&String::from_utf8_lossy(&proc.stdout))?;
+    if !proc.status.success() {
+        return Err(Fail::msg("flake gate: the build failed (above)".into()));
+    }
+    Ok(built)
+}
+
+/// The test executables in the JSON messages of `cargo test --no-run
+/// --message-format=json...`, keyed as [`Built`] is: an integration target
+/// by its name, every other test binary (lib, bin) as the package's `unit`.
+pub fn cargo_artifacts(text: &str) -> Result<Built, Fail> {
     let mut built = Built::new();
-    let text = String::from_utf8_lossy(&proc.stdout);
-    for line in splitlines(&text) {
+    for line in splitlines(text) {
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
@@ -208,9 +273,6 @@ fn cargo_build_one(
             (pkg, "unit".to_string(), String::new())
         };
         built.entry(key).or_default().push(exe.to_string());
-    }
-    if !proc.status.success() {
-        return Err(Fail::msg("flake gate: the build failed (above)".into()));
     }
     Ok(built)
 }
@@ -404,31 +466,48 @@ pub fn plan_units(
         .filter(|p| p.kind == "unit")
         .map(|p| p.package.clone())
         .collect();
-    let (mut modules, mut tests) = (BTreeMap::new(), BTreeMap::new());
-    let built = if let Some(manifest) = prebuilt {
-        (modules, tests) = load_manifest(root, manifest)?;
+    let mut pre = Prebuilt::default();
+    let mut built = if let Some(manifest) = prebuilt {
+        pre = load_manifest(root, manifest)?;
         let missing: BTreeSet<(String, String)> = its
             .iter()
             .filter(|(p, t)| {
-                !modules.contains_key(t) && !tests.contains_key(&(p.clone(), t.clone()))
+                !pre.modules.contains_key(t) && !pre.tests.contains_key(&(p.clone(), t.clone()))
             })
             .cloned()
             .collect();
-        build(root, &missing, &unit_pkgs, out)?
+        let missing_units: BTreeSet<String> = unit_pkgs
+            .iter()
+            .filter(|p| !pre.units.contains_key(*p))
+            .cloned()
+            .collect();
+        // Said before cargo's own `building:` line, so a log tells a build
+        // the manifest could not spare from one it should have.
+        for (p, t) in &missing {
+            writeln!(
+                out,
+                "note: the prebuilt manifest has no binary for {p}'s {t}, so the gate builds it"
+            )?;
+        }
+        for p in &missing_units {
+            writeln!(
+                out,
+                "note: the prebuilt manifest has no unit test binary of {p}, so the gate builds them"
+            )?;
+        }
+        build(root, &missing, &missing_units, out)?
     } else {
         build(root, &its, &unit_pkgs, out)?
     };
-    let pkg_dir: BTreeMap<String, String> = workspace_packages(root)?
-        .into_iter()
-        .map(|p| {
-            let dir = if p.dir == "." {
-                root.to_path_buf()
-            } else {
-                root.join(&p.dir)
-            };
-            (p.name, dir.to_string_lossy().into_owned())
-        })
-        .collect();
+    for (pkg, exes) in &pre.units {
+        if unit_pkgs.contains(pkg) {
+            built
+                .entry((pkg.clone(), "unit".into(), String::new()))
+                .or_insert_with(|| exes.clone());
+        }
+    }
+    let (modules, tests) = (pre.modules, pre.tests);
+    let pkg_dir = package_dirs(root)?;
     let dir_of = |pkg: &str| {
         pkg_dir
             .get(pkg)
@@ -704,7 +783,9 @@ struct Failure {
 }
 
 /// Runs the units [`RUNS`] times in two lanes; 0 when every process passed.
-/// `rerun` is the command line that repeats the whole gate.
+/// The first unit whose lanes fail ends the gate once both have exited: no
+/// further unit or run starts, and it returns 1 with the report. `rerun` is
+/// the command line that repeats the whole gate.
 pub fn run_gate(
     units: &mut [Unit],
     seed: u64,
@@ -794,6 +875,7 @@ pub fn run_gate(
         // take more database connections than a server has.
         let mut failures: Vec<Failure> = Vec::new();
         let mut nprocs = 0;
+        let mut stopped_at: Option<usize> = None;
         for (ui, u) in units.iter().enumerate() {
             let names = u.names_for(run);
             if names.is_empty() {
@@ -875,6 +957,14 @@ pub fn run_gate(
                     });
                 }
             }
+            // Both lanes of this unit have exited, so both logs are whole: a
+            // failure is reported now, not when every other unit of the run
+            // has run (a failure in the first unit of a selection of 4226
+            // surfaced 75 minutes later, run 50700361186).
+            if !failures.is_empty() {
+                stopped_at = Some(ui);
+                break;
+            }
         }
         writeln!(
             out,
@@ -883,7 +973,14 @@ pub fn run_gate(
             t0.elapsed().as_secs_f64()
         )?;
         out.flush()?;
-        if !failures.is_empty() {
+        if let Some(ui) = stopped_at {
+            writeln!(
+                out,
+                "flake gate: stopped at unit {} of {} ({}) in run {run}; no further unit or run starts",
+                ui + 1,
+                units.len(),
+                units[ui].label
+            )?;
             for f in &failures {
                 let u = &units[f.unit];
                 let tests = if f.failed.is_empty() {

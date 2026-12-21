@@ -12,8 +12,8 @@ and a sixth holds them to their time budgets (B219, "Compile once" below):
 
 **Build tests** builds the WASM plugins (`scripts/ci-build-plugins.sh`) and
 every integration test target once, in one cargo invocation
-(`PREBUILD=<manifest> BUNDLE_PARTS=4 ./scripts/ci-test-shard.sh`): the
-kernel's ~400 targets as four bundles, the targets of the other packages
+(`PREBUILD=<manifest> BUNDLE_PARTS=$(nproc) ./scripts/ci-test-shard.sh`): the
+kernel's ~400 targets as one bundle a core, the targets of the other packages
 as their own binaries, and the binary the tests start (`trovato`).
 It packs them, the manifest that names them and the plugins
 into one artifact, `prebuilt-tests`.
@@ -97,9 +97,9 @@ fixture four times. Now:
 
 - **One build of the integration targets.** `PREBUILD` gives
   `scripts/ci-test-shard.sh` every target, not one shard's, and it builds
-  the kernel's bundleable ones as `ci_shard_bundle_all_1` to `_4`
-  (`BUNDLE_PARTS`, round robin in name order), the others as their own
-  binaries, in one cargo invocation, and writes the manifest:
+  the kernel's bundleable ones as `ci_shard_bundle_all_1` to `_N`
+  (`BUNDLE_PARTS`, the runner's `nproc`, round robin in name order), the
+  others as their own binaries, in one cargo invocation, and writes the manifest:
 
   ```text
   bundle <executable>                          one line a bundle
@@ -108,12 +108,13 @@ fixture four times. Now:
   bin <executable>                             a binary the tests start (CARGO_BIN_EXE_<name>)
   ```
 
-  Four bundles, not one: rustc checks a crate on one core, so one bundle of
-  every target held one core for minutes while the runner's other three
-  idled. Measured locally, one bundle took 156 s of wall time for 206 s of
-  CPU and 9.7 GB at its peak; four took 48 s for 226 s and 3.3 GB. The
-  number is fixed, not the shard count, so the build does not depend on how
-  the tests are shared out.
+  One bundle a core, not one: rustc checks a crate on one core, so one
+  bundle of every target held one core for minutes while the runner's
+  others idled. Measured locally, one bundle took 156 s of wall time for
+  206 s of CPU and 9.7 GB at its peak; four took 48 s for 226 s and 3.3 GB.
+  The number follows the runner's cores (4 on GitHub's runners, 8 on the
+  self hosted one), not the shard count, so the build does not depend on
+  how the tests are shared out.
 - **Shards that only run.** `PREBUILT` runs the shard's targets from the
   binaries the manifest names: the same partition, each kernel target in a
   process of its own from the bundle that holds it with its `--exact` test
@@ -163,6 +164,54 @@ It added about 6 GB to `target/` on B219's runs, on runners with a 145 GB
 volume and 87 GB free before anything was deleted. It still starts the
 reclaim of the preinstalled toolchains in the background, waits for it only
 on a runner with under 40 GB free, and prints the free space at the end.
+
+### Build tests on the self hosted runner
+
+Build tests is the critical path: every Test and Coverage shard and the
+Flake gate wait for its `prebuilt-tests` artifact. On GitHub's runners it
+took a median 9.4 minutes and queued up to 18.5 more behind the account's
+limit of 20 jobs at once. So it can run on `ks-amd64`, a self hosted scale
+set of ephemeral 8 core pods with a persistent cache volume at `/cache`
+(the runner image is `images/trovato-ci-runner/` in the k3s repository).
+Nothing else moves, and the artifact is the same, so no shard can tell
+where it was built.
+
+**Where it runs.** `runs-on` in ci.yml picks `ks-amd64` only in this
+repository, and only for Jeremy's own pushes to `main`, dispatches and pull
+requests from a branch of this repository, while the repository variable
+`TROVATO_SELF_HOSTED` is `on`; or for one dispatch with the
+`build_tests_runner` input set to `ks-amd64`, a one off test
+(`gh workflow run ci.yml --ref <branch> -f build_tests_runner=ks-amd64 -f runs=0`).
+Everything else goes to `ubuntu-latest`. The expression only routes: a pull
+request can rewrite it. The control is the runner's job started hook,
+which fails any job before its first step unless the repository, the
+event (push, pull request, dispatch), the actor, the triggering actor and
+the sender are right, a pull request is from a branch of this repository
+and a push is to `main`. `scripts/ci-check-self-hosted-triggers.sh`, run
+by `scripts/ci-scripts-test.sh`, fails CI if any workflow both runs on
+`pull_request_target` and names `ks-amd64`.
+
+**How the job differs there.** The first step runs the image's
+`/opt/pozza/claim-slot.sh`, which claims one of three persistent slots on
+`/cache`, checks the commit out in it, installs the toolchain
+`rust-toolchain.toml` pins (with `wasm32-wasip1`) and keeps `target/` warm
+between jobs; the step prints `/cache`'s owner and mode and `nproc` before
+it. The test binaries carry their build's paths (`CARGO_MANIFEST_DIR` and
+`CARGO_BIN_EXE_<name>` are compiled in) and the shards run them at
+`/home/runner/work/trovato/trovato`, so the next step copies the slot's
+sources to that path with their times, links `target/` there to the slot's
+(Cargo keeps the link's path, so the compiled in paths are the hosted
+ones), and writes it to `$GITHUB_ENV` as `TROVATO_BUILD_TREE`. The builds
+and the pack run there (`working-directory: ${{ env.TROVATO_BUILD_TREE || '.' }}`,
+which is the workspace on a hosted runner). Checkout, the disk reclaim and
+its wait, `dtolnay/rust-toolchain` and both cache steps run only on hosted
+runners: there is no sudo there, the slot is the toolchain and the cache,
+and a self hosted build must never save the rust-cache key the hosted jobs
+restore. `BUNDLE_PARTS` is `nproc` everywhere: 4 hosted, 8 there.
+
+**Rollback.** Set `TROVATO_SELF_HOSTED` to anything but `on`, or delete
+it, and every run goes back to `ubuntu-latest` at once; reverting the pull
+request that added the routing (S25d) removes the path altogether.
 
 ### Where CI's images come from
 
@@ -571,7 +620,9 @@ them. It prints the selection, then runs it:
   file's module), at `--test-threads` of the
   machine's cores, in a shuffled order: libtest's `--shuffle-seed`, one per
   lane and run, from one base seed it prints.
-- One failure fails the gate, which stops after that run and prints the test,
+- One failure fails the gate, which stops as soon as both lanes of the unit
+  (the binary and target) that failed have exited, starting no further unit
+  or run, and prints the test,
   whether it was selected or beside the selection, the run, the lane, the
   seed, the whole command that reproduces it and the output; every process's
   output stays in a directory of its own, which it names (in CI, the job's
@@ -596,10 +647,29 @@ request CI's Markdown filter skips still reports it. It runs the flake lint
 and the gate's own tests (`cargo test -p trovato-ci-tools flake_`), selects,
 and stops there in a few minutes, the toolchain and `crates/ci-tools` built,
 when nothing is selected; otherwise it waits for the CI
-run of the same commit and runs from its Build tests' prebuilt binaries, as a
-Test shard does (`scripts/ci-wait-prebuilt.sh`), with the Test job's services and
-switches (pgvector, the Pagefind CLI, MinIO), and builds only a selected unit
-test. Locally, `./scripts/pre-commit-check.sh --full` runs it last; it builds
+run of the same commit and runs from the binaries that run built, with the
+Test job's services and switches (pgvector, the Pagefind CLI, MinIO),
+compiling no test:
+
+- Build tests' integration targets (`prebuilt-tests`), as a Test shard does
+  (`scripts/ci-wait-prebuilt.sh`);
+- and only when the selection needs them, each from the job that already
+  builds it, as an artifact of its own uploaded before that job runs its
+  tests: the root workspace's unit tests from Unit tests
+  (`prebuilt-unit-tests`), `cluster_test` from Cluster
+  (`prebuilt-cluster-test`), the Pagefind harness from Pagefind Harness
+  (`prebuilt-pagefind-harness`). Each job writes its manifest lines from
+  cargo's own messages (`flake-gate --manifest-from`: `unit <package>
+  <executable>` for a unit test binary, `test ...` as Build tests writes for
+  a target), and the gate appends them to Build tests' manifest. None of them
+  is in Build tests, which every Test shard waits on.
+
+One of those three the run cannot give (expired after its day, or its job
+ended without it) is not an error: the wait prints a notice, the gate prints
+`note: the prebuilt manifest has no ...  so the gate builds ...` and builds
+those binaries itself with `cargo test --no-run`, as it built every one of
+them before (10 to 21 minutes a run, runs 50740777214 and 50700361186), so a
+re-run after the artifacts expired still works. Locally, `./scripts/pre-commit-check.sh --full` runs it last; it builds
 what it selected and needs Postgres and Redis (`DATABASE_URL`, `REDIS_URL`)
 when it selected an integration test. `--select-only` prints the selection
 alone. The proof that it catches each cause is

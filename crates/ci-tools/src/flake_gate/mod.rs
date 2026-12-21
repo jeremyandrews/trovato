@@ -5,6 +5,7 @@
 //! ./scripts/flake-gate.sh [--base REF] [--select-only] [--prebuilt MANIFEST]
 //! ./scripts/flake-gate.sh --all [--select-only] [--prebuilt MANIFEST]
 //! FLAKE_GATE_SEED=<base seed> ./scripts/flake-gate.sh   # repeat a run's orders
+//! ./scripts/flake-gate.sh --manifest-from CARGO_JSON    # manifest lines (CI)
 //! ```
 //!
 //! Selection (by diff against the merge base of HEAD and REF, default
@@ -45,9 +46,10 @@
 //! [`NEIGHBOUR_MAX_WEIGHT`] seconds), at the machine's parallelism
 //! (--test-threads), in a shuffled order (libtest's --shuffle-seed, a seed
 //! per lane and run, all derived from one printed base seed). Any failure in
-//! any process fails the gate, and the gate stops after the run it happened
-//! in, printing the test, the run, the lane, the seed, the command that
-//! reproduces it and the output.
+//! any process fails the gate. The gate stops as soon as both lanes of the
+//! unit that failed have exited, starting no further unit or run, and prints
+//! the test, the run, the lane, the seed, the command that reproduces it and
+//! the output.
 //!
 //! Full selection (`--all`, the workflow's manual dispatch with
 //! `select=all`): whatever the diff, the selection a change to every line of
@@ -64,9 +66,12 @@
 //! that skips a test or lowers the counts.
 //!
 //! Binaries: with --prebuilt (CI), the manifest `scripts/ci-test-shard.sh`
-//! PREBUILD wrote; the kernel's targets run from the bundle (one process per
-//! target, `--exact` names), the rest from their own binaries. Unit tests,
-//! and every test without --prebuilt, are built here with
+//! PREBUILD wrote, with the lines of the jobs that build the rest appended
+//! (the unit tests, `cluster_test`, the Pagefind harness: [`PREBUILT_GROUPS`],
+//! their lines written by `--manifest-from` from cargo's JSON messages); the
+//! kernel's targets run from the bundle (one process per target, `--exact`
+//! names), the rest from their own binaries. A binary the manifest does not
+//! name, and every test without --prebuilt, is built here with
 //! `cargo test --no-run`.
 //!
 //! Needs git and cargo for the selection; PostgreSQL and Redis
@@ -89,7 +94,10 @@ mod tests;
 use std::io::Write;
 use std::path::PathBuf;
 
-pub use run::{Binary, Logs, Unit, cargo_build, list_tests, load_weights, plan_units, run_gate};
+pub use run::{
+    Binary, Logs, Prebuilt, Unit, cargo_artifacts, cargo_build, list_tests, load_manifest,
+    load_weights, manifest_lines, plan_units, run_gate,
+};
 pub use select::{Pick, select, select_all};
 
 /// How many times each selected test runs.
@@ -103,6 +111,64 @@ pub const SAMPLE_CAP: usize = 40;
 /// run; a heavier one runs only its selected tests, so twenty runs of it stay
 /// inside the gate's budget. About ten seconds a pass.
 pub const NEIGHBOUR_MAX_WEIGHT: f64 = 20.0;
+
+/// A group of test binaries an earlier job of the CI run builds and hands
+/// the gate as an artifact, beside Build tests' `prebuilt-tests`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrebuiltGroup {
+    /// The artifact's name, and of its manifest (`target/ci-prebuilt/<name>.txt`).
+    pub artifact: &'static str,
+    /// The ci.yml job that builds and uploads it.
+    pub job: &'static str,
+}
+
+/// The unit tests of the root workspace, from the Unit tests job.
+pub const UNIT_TESTS: PrebuiltGroup = PrebuiltGroup {
+    artifact: "prebuilt-unit-tests",
+    job: "Unit tests",
+};
+/// `cluster_test`, from the Cluster job (Build tests leaves it out).
+pub const CLUSTER_TEST: PrebuiltGroup = PrebuiltGroup {
+    artifact: "prebuilt-cluster-test",
+    job: "Cluster (two nodes)",
+};
+/// The Pagefind harness's own workspace, from the Pagefind Harness job.
+pub const PAGEFIND_HARNESS: PrebuiltGroup = PrebuiltGroup {
+    artifact: "prebuilt-pagefind-harness",
+    job: "Pagefind Harness",
+};
+/// Every group, in the order the gate waits for them.
+pub const PREBUILT_GROUPS: [PrebuiltGroup; 3] = [UNIT_TESTS, CLUSTER_TEST, PAGEFIND_HARNESS];
+
+/// The groups beyond Build tests' artifact that `picks` need binaries from.
+pub fn prebuilt_groups(picks: &[Pick], pkgs: &[select::Package]) -> Vec<PrebuiltGroup> {
+    let ws = |name: &str| {
+        pkgs.iter()
+            .find(|p| p.name == name)
+            .map(|p| p.workspace.as_str())
+            .unwrap_or("")
+    };
+    let need = |g: &PrebuiltGroup| {
+        picks.iter().any(|p| {
+            let w = ws(&p.package);
+            if *g == UNIT_TESTS {
+                w.is_empty() && p.kind == "unit"
+            } else if *g == CLUSTER_TEST {
+                w.is_empty()
+                    && p.kind == "it"
+                    && p.package == "trovato-kernel"
+                    && p.target == "cluster_test"
+            } else {
+                w == "crates/pagefind-harness"
+            }
+        })
+    };
+    PREBUILT_GROUPS
+        .iter()
+        .filter(|g| need(g))
+        .copied()
+        .collect()
+}
 
 /// Why the gate stopped early: an exit code, and a message for stderr.
 #[derive(Debug)]
@@ -190,13 +256,14 @@ pub struct Args {
     pub select_only: bool,
     /// Run from the binaries this PREBUILD manifest names.
     pub prebuilt: Option<String>,
+    /// Print the manifest lines of the test binaries in this file of cargo's
+    /// JSON messages, and stop.
+    pub manifest_from: Option<String>,
 }
 
-const USAGE: &str =
-    "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT]";
+const USAGE: &str = "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT] [--manifest-from CARGO_JSON]";
 
-const HELP: &str =
-    "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT]
+const HELP: &str = "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT] [--manifest-from CARGO_JSON]
 
 The flake gate (docs/testing-ci.md, \"The flake gate\").
 
@@ -208,6 +275,10 @@ options:
                        selects, whatever the diff
   --select-only        print the selection and stop
   --prebuilt PREBUILT  run from the binaries this PREBUILD manifest names
+  --manifest-from CARGO_JSON
+                       print the prebuilt manifest lines of the test binaries
+                       in this file of `cargo test --no-run
+                       --message-format=json` output, and stop
 ";
 
 /// What parsing the command line decided.
@@ -224,7 +295,14 @@ pub enum Parsed {
 /// Parses the arguments as `argparse` did: `--opt value`, `--opt=value`, and
 /// any unambiguous prefix of an option.
 pub fn parse_args(argv: &[String]) -> Parsed {
-    const LONG: [&str; 5] = ["--base", "--all", "--select-only", "--prebuilt", "--help"];
+    const LONG: [&str; 6] = [
+        "--base",
+        "--all",
+        "--select-only",
+        "--prebuilt",
+        "--manifest-from",
+        "--help",
+    ];
     let mut args = Args {
         base: "origin/main".into(),
         ..Args::default()
@@ -295,6 +373,8 @@ pub fn parse_args(argv: &[String]) -> Parsed {
                 };
                 if opt == "--base" {
                     args.base = value;
+                } else if opt == "--manifest-from" {
+                    args.manifest_from = Some(value);
                 } else {
                     // An empty manifest path is no manifest, as before.
                     args.prebuilt = (!value.is_empty()).then_some(value);
@@ -328,7 +408,11 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
             return 2;
         }
     };
-    match gate(&args, out) {
+    let done = match &args.manifest_from {
+        Some(json) => write_manifest(json, out),
+        None => gate(&args, out),
+    };
+    match done {
         Ok(c) => c,
         Err(f) => {
             let _ = out.flush();
@@ -338,6 +422,27 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
             f.code
         }
     }
+}
+
+/// `--manifest-from`: the manifest lines of the test binaries cargo reported
+/// in `json`, for the jobs that build them to hand the gate. Fails when it
+/// names none, so a job that built nothing does not upload an empty manifest
+/// the gate would trust.
+fn write_manifest(json: &str, out: &mut dyn Write) -> Result<i32, Fail> {
+    let text = std::fs::read_to_string(json).map_err(|e| Fail::msg(format!("{json}: {e}")))?;
+    let cwd =
+        std::env::current_dir().map_err(|e| Fail::msg(format!("the working directory: {e}")))?;
+    let root = PathBuf::from(select::git(&cwd, &["rev-parse", "--show-toplevel"])?.trim());
+    let lines = manifest_lines(&root, &cargo_artifacts(&text)?)?;
+    if lines.is_empty() {
+        return Err(Fail::msg(format!(
+            "flake gate: {json} names no test executable"
+        )));
+    }
+    for l in &lines {
+        writeln!(out, "{l}")?;
+    }
+    Ok(0)
 }
 
 fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
@@ -370,6 +475,14 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
             .open(&gh_out)
             .map_err(|e| Fail::msg(format!("GITHUB_OUTPUT: {e}")))?;
         writeln!(f, "selected={}", picks.len())?;
+        // The artifacts beyond Build tests' that the workflow waits for, a
+        // line each, `<artifact> <job>`: the binaries of these picks that
+        // earlier jobs of the CI run built.
+        writeln!(f, "prebuilt<<PREBUILT_GROUPS_END")?;
+        for g in prebuilt_groups(&picks, &select::workspace_packages(&root)?) {
+            writeln!(f, "{} {}", g.artifact, g.job)?;
+        }
+        writeln!(f, "PREBUILT_GROUPS_END")?;
     }
     if args.select_only || picks.is_empty() {
         return Ok(0);
