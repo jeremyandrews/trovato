@@ -664,8 +664,12 @@ caption {
 th, td {
     padding: 0.375em 0.75em;
     text-align: start;
-    white-space: nowrap;
     border-block-end: var(--cr-hairline);
+}
+
+/* A header stays on one line; a cell of prose wraps. */
+th {
+    white-space: nowrap;
 }
 
 thead th,

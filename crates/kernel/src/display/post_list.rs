@@ -4,7 +4,7 @@
 //!
 //! `full` draws the body; `cards` and `grid` draw cards; `dense` and
 //! `titles` one line each, `dense`'s rows with their brief
-//! ([`super::brief`]); `log` and `sections` the summary teaser. The
+//! ([`super::brief`]) under a `most_discussed` theme; `log` and `sections` the summary teaser. The
 //! list image shows only in `log`, `cards`, `sections` and `grid`, and only
 //! when the theme lists `featured_images` with it set to `on`. `titles` is
 //! grouped by year, newest first, with a heading per year; `sections` by
@@ -73,6 +73,16 @@ pub struct Group {
     pub label: Option<String>,
     /// The rows, by index into the list.
     pub rows: Vec<usize>,
+}
+
+/// Whether `shape`'s rows carry their brief: a `dense` list under a theme
+/// with the `most_discussed` signature, whose dense row draws it (Cronaca).
+/// Every other theme's dense row is its title alone and pays for neither
+/// the brief nor the category load.
+fn briefed(state: &crate::state::AppState, shape: Shape) -> bool {
+    shape.post_list == Some(PostList::Dense)
+        && state.theme().current_signature()
+            == Some(crate::theme::settings::Signature::MostDiscussed)
 }
 
 /// The groups of `rows` under `shape`. `category_of` names each row's first
@@ -180,7 +190,7 @@ async fn first_categories<'a>(
 /// The groups of `rows` under `shape` (by year for `titles`, by the
 /// categories with the newest posts for `sections`, one group otherwise),
 /// and the first category labels the shape read: every row's for
-/// `sections` and `dense`, and for `log` those of the rows with no
+/// `sections` and a briefed `dense` (Cronaca's), and for `log` those of the rows with no
 /// `field_place`, whose place they are. Each costs one batched load;
 /// nothing else does.
 pub async fn shape_groups(
@@ -190,7 +200,10 @@ pub async fn shape_groups(
     rows: &[Row],
 ) -> (Vec<Group>, HashMap<Uuid, String>) {
     let categories = match shape.post_list {
-        Some(PostList::Sections | PostList::Dense) => first_categories(state, viewer, rows).await,
+        Some(PostList::Sections) => first_categories(state, viewer, rows).await,
+        Some(PostList::Dense) if briefed(state, shape) => {
+            first_categories(state, viewer, rows).await
+        }
         Some(PostList::Log) => {
             let placeless = rows
                 .iter()
@@ -261,7 +274,7 @@ pub const LEAD_STORIES: usize = 3;
 /// Draw `rows` (in the list's order, sticky first, each already cut by its
 /// field access filter) as the active theme's `post_list` asks: through its
 /// lens, with or without the list image, grouped. One more query, for the
-/// category labels, only for `sections` and `dense`, and for `log` when a
+/// category labels, only for `sections` and a briefed `dense` (Cronaca's), and for `log` when a
 /// post has no place. With `lead`, the first [`LEAD_STORIES`] rows are drawn above the
 /// list instead of in it, so none appears twice, and through the summary
 /// lens whatever the list's, in the same batch. `also_files` are resolved
@@ -294,7 +307,7 @@ pub async fn render(
     options.image = Some(shape.image);
     options.categories = Some(&categories);
     options.also_files = also_files;
-    options.brief = shape.post_list == Some(PostList::Dense);
+    options.brief = briefed(state, shape);
     // The lead stories keep their shape whatever the list's: a summary, with
     // its photo unless list images are off.
     if held > 0 {

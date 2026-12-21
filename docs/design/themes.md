@@ -3681,23 +3681,24 @@ its linked title only. `filtered_html` dropped `<caption>`.
   week's comments without a query of its own, so the aside uses the stored
   `item.comment_count` and the post date: the front page's
   `list_promoted` now selects `comment_count` in the same statement
-  (`Item::list_promoted_counted`), and the aside is the rows it already
-  loaded written in the last seven days with at least one comment, most
+  (`Item::list_promoted_counted`), and the aside is the rows the page draws
+  (the front page's item count, 10 by default) written in the last seven days with at least one comment, most
   first, newest first among equals, at most five, each linked with its
   count, in an `ol` under an `h2`, first in the `sidebar` region before its
   tiles. With `sidebar` `none` there is none. The rows are this site's only
   (`list_promoted` is tenant scoped) and the viewer's only (the list's access
-  filter ran first). A post older than the front page's candidates is never
-  counted; on a site writing more than thirty posts a week the aside can
-  miss one.
+  filter ran first). A post the list does not draw is never counted: on a
+  site writing more posts a week than the front page shows, or with sticky
+  posts holding some of its places, the aside can miss one.
 - **Comment counts and the brief.** A list row (`listing::Row`) carries
-  `comments`, from `list_promoted` or a gather row's `comment_count`. A
-  `dense` list draws each row with a `brief` (`display::brief`): the summary
+  `comments`, from `list_promoted` or a gather row's `comment_count`. Under
+  a theme with the `most_discussed` signature a `dense` list draws each row
+  with a `brief` (`display::brief`): the summary
   field's text, else the body's, as plain text cut at 200 characters, the
   author's name, the first category and the count; the date is the row's
   `log`. Its first categories come from the one batched load `sections`
-  already used. A theme that does not draw `brief` (Rivista's `dense`) shows
-  what it showed.
+  already used. Any other theme's `dense` list (Rivista's) builds no brief
+  and loads no categories, as before.
 - **Tables in text, every theme.** `display::format::scroll_tables` puts
   each outermost table of formatted text in
   `<div class="table-scroll" tabindex="0" role="region" aria-label="…">`,

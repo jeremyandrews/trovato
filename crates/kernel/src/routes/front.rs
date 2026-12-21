@@ -655,10 +655,10 @@ async fn draw_promoted(
 
 /// A row's address: its alias, else `/item/<id>`.
 fn href(row: &crate::display::listing::Row) -> Option<String> {
-    match (&row.meta.url, row.id) {
-        (Some(url), _) => Some(url.clone()),
-        (None, id) => Some(format!("/item/{}", id?)),
-    }
+    row.meta
+        .url
+        .clone()
+        .or_else(|| Some(format!("/item/{}", row.id?)))
 }
 
 /// "Latest from each author": the rows `latest` names, in its order,

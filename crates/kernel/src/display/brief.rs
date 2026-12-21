@@ -1,8 +1,8 @@
 //! What a row of a `dense` list shows under its title (docs/design/themes.md,
 //! "Cronaca: technical news"): a line of summary, then the author, category
-//! and comment count of the meta line, whose date is the row's `log`. Every
-//! theme's dense rows get it as `brief`; a theme that lays it out (Cronaca)
-//! reads it, and every other theme draws nothing more.
+//! and comment count of the meta line, whose date is the row's `log`. A
+//! theme with the `most_discussed` signature (Cronaca) gets it as `brief`
+//! on each dense row (`post_list::briefed`); no other theme pays for it.
 
 use serde_json::Value;
 
