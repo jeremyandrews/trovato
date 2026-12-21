@@ -701,8 +701,10 @@ for the change, which is what `./scripts/pre-commit-check.sh --full` runs.
 On a pull request the gate is never the job CI waits on last. Before its
 runs it estimates the selection's test time from
 `.config/ci-test-weights.txt`: a target's seconds are its two CI passes,
-which is what one run of the gate's two lanes does; a process that runs some
-of a target's tests is charged their share of it, plus `@per_target`; a
+which is what one run of the gate's two lanes does; a process pair that runs
+some of a target's tests is charged its start in full (`START_SECONDS`,
+1.2 s, measured on B575am's own runs) and their share of the rest of the
+weight, plus `@per_target`; a
 target the file does not list, and a unit test binary, is charged
 `@default` (10 s). The budget is what the slowest Test shard of the same CI
 run is planned to take: the most of the `planned load, shard N` lines that

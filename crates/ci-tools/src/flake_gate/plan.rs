@@ -5,10 +5,12 @@
 //! The estimate is the weights' own: a target's seconds in
 //! .config/ci-test-weights.txt are its two CI passes, the time of running it
 //! twice, which is what one run of the gate does (its two lanes). A process
-//! that runs `n` of the target's `listed` tests is charged `n / listed` of
-//! the weight, plus `@per_target` for starting it; a target or unit test
-//! binary with no weight is charged the file's `@default` (10 s), the weight
-//! the shard partition gives a target it does not list.
+//! pair that runs `n` of the target's `listed` tests is charged its start,
+//! [`START_SECONDS`] (or the whole weight, when less), in full and
+//! `n / listed` of the rest, plus `@per_target`; so a whole target costs its
+//! weight, as in the shard partition. A target or unit test binary with no
+//! weight is charged the file's `@default` (10 s), the weight the shard
+//! partition gives a target it does not list.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -23,6 +25,13 @@ use crate::pystr::splitlines;
 /// What a target the weights file does not list costs when the file has no
 /// `@default` line: the line's value when this was written.
 pub const DEFAULT_WEIGHT: f64 = 10.0;
+
+/// What starting one unit's two processes costs a run whatever share of its
+/// tests they run, seconds: the bundle binary's start and the test
+/// fixture's. Measured on B575am's pull request (run 50863026609): runs of
+/// 14 and 15 units took 30 to 35 s where the tests' shares of their weights
+/// planned about 15.6 s, about 1.1 s more a unit.
+pub const START_SECONDS: f64 = 1.2;
 
 /// The file's `@default` and `@per_target`, in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -128,7 +137,8 @@ impl<'a> Tally<'a> {
         let w = unit.weight.unwrap_or(self.costs.default_weight);
         let running = n + unit.neighbours.len();
         let listed = unit.listed.max(running).max(1);
-        self.costs.per_target + w * running as f64 / listed as f64
+        let start = START_SECONDS.min(w);
+        self.costs.per_target + start + (w - start) * running as f64 / listed as f64
     }
 
     /// What giving `t` `runs` runs adds (more than it has now).
