@@ -1,5 +1,3 @@
-  // The neighbours' full files, ahead of the next move.
-  for (const href of neighbours) decode(href);
 // Kernel behaviour `lightbox` (docs/design/display.md, sections 2 and 4):
 // an image link opens its image in a modal dialog. Without this module the
 // link opens the image itself.
@@ -408,12 +406,7 @@ function show(index, by) {
     });
   }
   // The neighbours' full files, ahead of the next move.
-  if (total > 1) {
-    for (const near of [shown.index + 1, shown.index - 1]) {
-      const at = (near + total) % total;
-      if (loop || at === near) decode(links[at].getAttribute("href"));
-    }
-  }
+  for (const href of neighbours) decode(href);
   const caption = item.caption || (item.group ? "" : item.alt);
   parts.group.textContent = item.group;
   parts.group.hidden = !item.group;

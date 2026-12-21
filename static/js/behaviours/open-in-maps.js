@@ -1,9 +1,3 @@
-    if (!(menu instanceof HTMLDetailsElement) || !menu.matches(MENU)) return;
-    if (!menu.open) {
-      opened.delete(menu);
-      return;
-    }
-    opened.add(menu);
 // Kernel behaviour `open_in_maps` (docs/design/display.md, section 2): a
 // place's maps menu, `details[data-behaviour="open_in_maps"]` holding a
 // `summary` (the disclosure button) and a list of plain links. Without this
@@ -91,7 +85,7 @@ document.addEventListener("keydown", (event) => {
   if (onButton && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
     menu.open = true;
     opened.add(menu);
-    next =event.key === "ArrowDown" ? items[0] : items[items.length - 1];
+    next = event.key === "ArrowDown" ? items[0] : items[items.length - 1];
   } else if (at >= 0) {
     if (event.key === "ArrowDown") next = items[(at + 1) % items.length];
     else if (event.key === "ArrowUp") next = items[(at - 1 + items.length) % items.length];

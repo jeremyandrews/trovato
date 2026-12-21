@@ -293,40 +293,50 @@ for (const width of WIDTHS) {
 
     test('a full file seen long ago opens on its thumbnail again, not on an empty stage', async ({ browser }, info) => {
       const { context, page } = await open(browser, info, '/gather/b547_house', { width });
-      // The first Living room photo's full file, under an address of its
-      // own: answered at once the first time, held back on the return.
+      // The dialog keeps only the last few full files ready to draw; one it
+      // let go of may have to be fetched again, so it opens on the loaded
+      // thumbnail, never on an image that is not there yet. The first Living
+      // room photo's full file gets an address of its own.
       const link = roomLink(page, 'Living room');
       await expect.poll(() => link.evaluate((a) => a.querySelector('img').complete && a.querySelector('img').naturalWidth > 0)).toBe(true);
       const full = await link.evaluate((a) => {
         a.href = `${a.getAttribute('href')}?seen=1`;
         return a.getAttribute('href');
       });
-      let hold = false;
-      let release;
-      const held = new Promise((resolve) => { release = resolve; });
-      await page.route(/\?seen=1$/, async (route) => {
-        if (hold) await held;
-        await route.continue();
-      });
       await link.click();
       await expect(page.locator('.lightbox__image')).toHaveAttribute('src', full, { timeout: 10_000 });
-      // On through ten more images, so that many others have been decoded
-      // since; then back to the first.
+      // On through ten more images, each shown in full before the next, so
+      // that many others have been decoded since; then back to the first.
       for (let n = 2; n <= 11; n += 1) {
         await page.locator('.lightbox__next').click();
         await expect(counter(page)).toHaveText(`${n} of ${TOTAL}`);
+        await expect.poll(() => page.evaluate((at) => {
+          const href = document.querySelectorAll('a[data-lightbox-item]')[at].getAttribute('href');
+          return document.querySelector('.lightbox__image:not([data-leaving])').getAttribute('src') === href;
+        }, n - 1)).toBe(true);
       }
       await page.keyboard.press('Escape');
-      hold = true;
-      await link.click();
-      const first = await page.locator('.lightbox__image').evaluate((img) => ({
-        src: img.getAttribute('src'),
-        loaded: img.complete && img.naturalWidth > 0,
-      }));
+      // The dialog's `close` event, a task after Escape, empties the stage.
+      await expect(page.locator('.lightbox__image')).toHaveCount(0);
+      // What the dialog draws first, read in the task that opens it.
+      const first = await link.evaluate((a) => {
+        a.click();
+        const img = document.querySelector('.lightbox__image');
+        return { src: img.getAttribute('src'), thumb: a.querySelector('img').currentSrc };
+      });
       expect(first.src).not.toBe(full);
-      expect(first.loaded).toBe(true);
-      release();
+      expect(first.src).toBe(first.thumb);
       await expect(page.locator('.lightbox__image')).toHaveAttribute('src', full, { timeout: 10_000 });
+      // Just seen, it is kept: closed and opened again, it is drawn in full
+      // at once.
+      await page.keyboard.press('Escape');
+      // The dialog's `close` event, a task after Escape, empties the stage.
+      await expect(page.locator('.lightbox__image')).toHaveCount(0);
+      const again = await link.evaluate((a) => {
+        a.click();
+        return document.querySelector('.lightbox__image').getAttribute('src');
+      });
+      expect(again).toBe(full);
       await context.close();
     });
 

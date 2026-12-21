@@ -1107,7 +1107,8 @@ one heading per room, the photos under each, a page of places to visit):
   thumbnail is the image style's derivative when the image look names a
   style and the site serves styles, and the full file otherwise (then the
   swap changes nothing); the browser check serves a full file of its own
-  size to prove the swap. The carousel shares no code with the lightbox and is unchanged.
+  size to prove the swap. The carousel shares no code with the lightbox
+  and is unchanged.
 - **Open in maps.** The look `open_in_maps` (`looks/open_in_maps.look.toml`,
   values in `display/maps.rs`, template `looks/open_in_maps.html`) reads a
   point as the kernel stores one. The kernel has no core coordinate type:
@@ -1116,7 +1117,9 @@ one heading per room, the photos under each, a page of places to visit):
   (`plugins/trovato_field_kind_ref`, `plugins/test_geo_caller`). The look
   also takes a Float field holding a latitude, with `longitude_field`
   naming the Float field beside it (or `latitude_field` and
-  `longitude_field` both set, on any Float field). The button shows the
+  `longitude_field` both set, on any Float field; a named `latitude_field`
+  that is empty, hidden from the viewer or not a number means no place,
+  and the look draws nothing). The button shows the
   place name (`label_field`, else the point's own `label`, else the item's
   title) or, with `button` set to `number`, the value of `number_field` (a
   pin number), the name then read by screen readers after it. Each link is
