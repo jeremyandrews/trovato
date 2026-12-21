@@ -17,6 +17,7 @@ use super::{
 };
 use crate::content::file_refs::{self, FileReferences};
 use crate::content::item_write::{ItemRow, WriteStage, apply_row_effects};
+use crate::content::media::{MediaTypeSettings, adopt_files, fill_metadata};
 use crate::models::Item;
 use crate::models::stage::LIVE_STAGE_ID;
 
@@ -90,7 +91,8 @@ async fn check_title(run: &Run<'_>, item_type: &str, title: &str) -> Result<()> 
 
 /// Check `fields` against `item_type` as the forms, the JSON API and
 /// `ItemService` check a write by an administrator, and return the file
-/// references they hold, after putting `fields` in its canonical shape.
+/// references they hold, after putting `fields` in its canonical shape,
+/// with the type's media settings when it is a media type.
 /// `previous` is the stored fields on a change, and `titles` the title
 /// written and the stored one, for the type's rules and title constraints.
 async fn check_fields(
@@ -99,7 +101,7 @@ async fn check_fields(
     fields: &mut Value,
     previous: Option<&Value>,
     titles: crate::content::item_checks::Titles<'_>,
-) -> Result<FileReferences> {
+) -> Result<(FileReferences, Option<MediaTypeSettings>)> {
     // From the database when the registry's copy has expired: an import runs
     // longer than the registry's time to live, and the cache alone answered
     // "does not exist" for a stored type from the moment its entry expired
@@ -175,7 +177,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
     // Telephone's `e164`), as every other write path does, so the comparison
     // with the stored item below sees what would be written.
     let same_type = stored.as_ref().filter(|_| type_change.is_none());
-    let refs = check_fields(
+    let (refs, media) = check_fields(
         run,
         &r.item_type,
         &mut fields,
@@ -186,20 +188,36 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         },
     )
     .await?;
+    // A media item's source writes its metadata (and refuses a file of a
+    // type it does not take, or a local address for a remote media), as
+    // every other write of one does.
+    if let Some(media) = &media {
+        fill_metadata(
+            &mut run.tx,
+            Some(run.state.files().storage().as_ref()),
+            media,
+            &mut fields,
+            same_type.map(|s| &s.fields),
+        )
+        .await?;
+    }
 
     // A change to an existing item while a stage other than Live is the
     // default stage (the one an import puts new items on) is that stage's
     // pending revision of the item (B441), never a write to Live before the
     // stage publishes. Only a Live item has one; an item
-    // of another stage is written on its own stage.
+    // of another stage is written on its own stage. A media item is Live
+    // only (BG15 part 2a): it is written on Live whatever the default stage.
     // Read only for an existing item: a new one goes where the insert puts
     // it, which reads the default stage itself.
     let default_stage: Option<Uuid> = match &stored {
-        Some(_) => sqlx::query_scalar("SELECT tag_id FROM stage_config WHERE is_default")
-            .fetch_optional(&mut *run.tx)
-            .await
-            .context("failed to read the default stage")?,
-        None => None,
+        Some(_) if media.is_none() => {
+            sqlx::query_scalar("SELECT tag_id FROM stage_config WHERE is_default")
+                .fetch_optional(&mut *run.tx)
+                .await
+                .context("failed to read the default stage")?
+        }
+        _ => None,
     };
     if let Some(stored) = &stored
         && let Some(stage) =
@@ -212,8 +230,17 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
                 r.id
             );
         }
-        return import_pending_revision(run, &r, stored, stage, status, &fields, revision_author)
-            .await;
+        return import_pending_revision(
+            run,
+            &r,
+            stored,
+            stage,
+            status,
+            &fields,
+            revision_author,
+            &refs.ids,
+        )
+        .await;
     }
 
     if let Some(stored) = &stored
@@ -284,12 +311,15 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         }
         // As `Item::create_with_file_refs`: the item without a current
         // revision, its revision, then the item pointing at it. No stage
-        // named: the default one, or Live if none is marked.
+        // named: the default one, or Live if none is marked; Live for a media
+        // item, which is Live only.
         sqlx::query(
             "INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
              changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id) \
              VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
-             COALESCE((SELECT tag_id FROM stage_config WHERE is_default), $11), $12, $1, $13)",
+             CASE WHEN $14 THEN $11 \
+                  ELSE COALESCE((SELECT tag_id FROM stage_config WHERE is_default), $11) END, \
+             $12, $1, $13)",
         )
         .bind(r.id)
         .bind(&r.item_type)
@@ -304,6 +334,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         .bind(LIVE_STAGE_ID)
         .bind(&language)
         .bind(run.tenant)
+        .bind(media.is_some())
         .execute(&mut *run.tx)
         .await
         .context("failed to insert the item")?;
@@ -378,6 +409,20 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
     .context("failed to update the item")?;
 
     file_refs::sync_item_file_references(&mut run.tx, r.id, &refs).await?;
+    // Every file a `File` value attaches gets a media item that owns it
+    // (BG15 part 2a), before the row's side effects index that usage.
+    adopt_files(
+        &mut run.tx,
+        ItemRow {
+            id: r.id,
+            item_type: &r.item_type,
+            fields: &fields,
+        },
+        &refs.ids,
+        Some(run.state.files().storage().as_ref()),
+        media.as_ref(),
+    )
+    .await?;
     // The row's side effects (its unique claims): a value another item
     // holds refuses the record, and the import rolls back. A type change
     // releases what the old type's fields claimed.
@@ -410,7 +455,9 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
 /// set to it, its base the item's current revision on the stage's first
 /// change. The item row and its file references are Live's and stay as they
 /// are. Unchanged when the stage's pending revision already says the same.
-/// The revision's unique values are claimed for the stage.
+/// The revision's unique values are claimed for the stage, after the files
+/// its `File` values attach (`file_ids`) get a media item each.
+#[allow(clippy::too_many_arguments)] // One record's write; a struct would only rename them.
 async fn import_pending_revision(
     run: &mut Run<'_>,
     r: &ItemRecord,
@@ -419,6 +466,7 @@ async fn import_pending_revision(
     status: i16,
     fields: &Value,
     revision_author: Uuid,
+    file_ids: &[Uuid],
 ) -> Result<Outcome> {
     let pending: Option<(String, i16, Value)> = sqlx::query_as(
         "SELECT rv.title, rv.status, rv.fields FROM stage_item_revision p \
@@ -473,6 +521,18 @@ async fn import_pending_revision(
         stored.current_revision_id,
         revision_author,
         r.changed,
+    )
+    .await?;
+    adopt_files(
+        &mut run.tx,
+        ItemRow {
+            id: stored.id,
+            item_type: &stored.item_type,
+            fields,
+        },
+        file_ids,
+        Some(run.state.files().storage().as_ref()),
+        None,
     )
     .await?;
     apply_row_effects(

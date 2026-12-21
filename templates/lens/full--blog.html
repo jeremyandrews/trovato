@@ -18,6 +18,8 @@
             <span class="item__author">{% if author.url %}{{ t(s="by", ctx="byline") }} <a href="{{ author.url }}">{{ author.name }}</a>{% else %}{{ t(s="by {name}", name=author.name) }}{% endif %}</span>
             {% endif %}
         </div>
+        {#- A theme that lays out the log cells (`log`) puts them here. #}
+        {%- include "elements/item-log.html" ignore missing %}
     </header>
 
     <div class="item__content">

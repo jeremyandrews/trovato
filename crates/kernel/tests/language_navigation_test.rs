@@ -91,7 +91,6 @@ async fn ensure_item_type(app: &TestApp) {
 struct Page {
     id: Uuid,
     alias: String,
-    link: Option<Uuid>,
 }
 
 async fn create_page(app: &TestApp, slug: &str, title: &str) -> Page {
@@ -116,6 +115,25 @@ async fn create_page(app: &TestApp, slug: &str, title: &str) -> Page {
         .await
         .expect("create item")
         .id;
+    // Removed when the test ends, pass or fail, and only this page's rows: a
+    // cleanup at the bottom of the body was skipped by a failed assert and
+    // left the item, its aliases and its menu link for every later target.
+    let items = app.state.items().clone();
+    let db = app.db.clone();
+    common::defer_cleanup(move || async move {
+        sqlx::query("DELETE FROM url_alias WHERE source = $1")
+            .bind(format!("/item/{id}"))
+            .execute(&db)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
+            .bind(id)
+            .execute(&db)
+            .await
+            .ok();
+        items.delete(id, &admin()).await.ok();
+        trovato_kernel::menu::navigation::invalidate_config_menus();
+    });
 
     let alias = format!("/{slug}");
     for language in ["en", "it"] {
@@ -132,11 +150,7 @@ async fn create_page(app: &TestApp, slug: &str, title: &str) -> Page {
         .expect("create alias");
     }
 
-    Page {
-        id,
-        alias,
-        link: None,
-    }
+    Page { id, alias }
 }
 
 async fn translate(app: &TestApp, item: Uuid, language: &str, title: &str) {
@@ -156,43 +170,9 @@ async fn translate(app: &TestApp, item: Uuid, language: &str, title: &str) {
     trovato_kernel::menu::navigation::invalidate_config_menus();
 }
 
-async fn add_menu_link(app: &TestApp, page: &mut Page, title: &str) {
-    let link = MenuLink::create(
-        &app.db,
-        CreateMenuLink {
-            menu_name: Some("main".to_string()),
-            path: page.alias.clone(),
-            title: title.to_string(),
-            parent_id: None,
-            weight: Some(0),
-            hidden: Some(false),
-            plugin: Some("core".to_string()),
-            stage_id: Some(LIVE_STAGE_ID),
-        },
-    )
-    .await
-    .expect("create menu link");
-    page.link = Some(link.id);
-}
-
-async fn cleanup(app: &TestApp, pages: &[Page]) {
-    for page in pages {
-        if let Some(link) = page.link {
-            sqlx::query("DELETE FROM menu_link WHERE id = $1")
-                .bind(link)
-                .execute(&app.db)
-                .await
-                .ok();
-        }
-        sqlx::query("DELETE FROM url_alias WHERE source = $1")
-            .bind(format!("/item/{}", page.id))
-            .execute(&app.db)
-            .await
-            .ok();
-        app.state.items().delete(page.id, &admin()).await.ok();
-    }
-    // The link deletes above are raw SQL too.
-    trovato_kernel::menu::navigation::invalidate_config_menus();
+/// A main-menu link to `page`, deleted when the test ends, pass or fail.
+async fn add_menu_link(app: &TestApp, page: &Page, title: &str) {
+    add_raw_menu_link(app, &page.alias, title).await;
 }
 
 async fn body_text(response: Response) -> String {
@@ -253,11 +233,11 @@ fn a_translated_menu_entry_is_prefixed_labelled_and_current() {
 
         let marker = Uuid::now_v7().simple().to_string();
         let title = format!("Why Trovato {marker}");
-        let mut page = create_page(app, &format!("why-{marker}"), &title).await;
+        let page = create_page(app, &format!("why-{marker}"), &title).await;
         let translated = format!("Perche Trovato {marker}");
         translate(app, page.id, "it", &translated).await;
         // The label mirrors the page title, which is the case worth translating.
-        add_menu_link(app, &mut page, &title).await;
+        add_menu_link(app, &page, &title).await;
 
         let (status, html) = get(app, &format!("/it{}", page.alias)).await;
         assert_eq!(status, StatusCode::OK, "body:\n{html}");
@@ -272,8 +252,6 @@ fn a_translated_menu_entry_is_prefixed_labelled_and_current() {
             html.contains(&translated),
             "the menu label must be the translated title:\n{html}"
         );
-
-        cleanup(app, &[page]).await;
     });
 }
 
@@ -291,14 +269,13 @@ fn a_menu_entry_with_no_translation_is_left_alone() {
 
         let marker = Uuid::now_v7().simple().to_string();
         let translated_title = format!("Translated {marker}");
-        let mut translated_page =
-            create_page(app, &format!("tr-{marker}"), &translated_title).await;
+        let translated_page = create_page(app, &format!("tr-{marker}"), &translated_title).await;
         translate(app, translated_page.id, "it", &format!("Tradotto {marker}")).await;
 
         let plain_title = format!("Plain {marker}");
-        let mut plain_page = create_page(app, &format!("plain-{marker}"), &plain_title).await;
-        add_menu_link(app, &mut translated_page, &translated_title).await;
-        add_menu_link(app, &mut plain_page, &plain_title).await;
+        let plain_page = create_page(app, &format!("plain-{marker}"), &plain_title).await;
+        add_menu_link(app, &translated_page, &translated_title).await;
+        add_menu_link(app, &plain_page, &plain_title).await;
 
         let (status, html) = get(app, &format!("/it{}", translated_page.alias)).await;
         assert_eq!(status, StatusCode::OK, "body:\n{html}");
@@ -312,8 +289,6 @@ fn a_menu_entry_with_no_translation_is_left_alone() {
             html.contains(&plain_title),
             "an untranslated target keeps its label:\n{html}"
         );
-
-        cleanup(app, &[translated_page, plain_page]).await;
     });
 }
 
@@ -328,11 +303,11 @@ fn a_hand_written_menu_label_survives_translation() {
 
         let marker = Uuid::now_v7().simple().to_string();
         let title = format!("Documentation {marker}");
-        let mut page = create_page(app, &format!("docs-{marker}"), &title).await;
+        let page = create_page(app, &format!("docs-{marker}"), &title).await;
         translate(app, page.id, "it", &format!("Documentazione {marker}")).await;
 
         let hand_written = format!("Read the docs {marker}");
-        add_menu_link(app, &mut page, &hand_written).await;
+        add_menu_link(app, &page, &hand_written).await;
 
         let (status, html) = get(app, &format!("/it{}", page.alias)).await;
         assert_eq!(status, StatusCode::OK, "body:\n{html}");
@@ -346,8 +321,6 @@ fn a_hand_written_menu_label_survives_translation() {
             html.contains(&hand_written),
             "a label that is not the page title is left as written:\n{html}"
         );
-
-        cleanup(app, &[page]).await;
     });
 }
 
@@ -388,8 +361,6 @@ fn available_translations_lists_the_languages_the_page_exists_in() {
             format!("/it{}", page.alias),
             "a non-default language is the same address behind its prefix"
         );
-
-        cleanup(app, &[page]).await;
     });
 }
 
@@ -439,8 +410,6 @@ fn hreflang_tags_name_the_translations_and_nothing_else() {
             !html.contains("hreflang="),
             "one language is nothing to alternate between:\n{html}"
         );
-
-        cleanup(app, &[translated_page, plain_page]).await;
     });
 }
 
@@ -533,15 +502,14 @@ fn a_gather_page_localizes_its_menus() {
 
         let marker = Uuid::now_v7().simple().to_string();
         let title = format!("Gather Nav {marker}");
-        let mut page = create_page(app, &format!("gnav-{marker}"), &title).await;
+        let page = create_page(app, &format!("gnav-{marker}"), &title).await;
         let translated = format!("Navigazione {marker}");
         translate(app, page.id, "it", &translated).await;
         // The label mirrors the page title, which is the case worth translating.
-        add_menu_link(app, &mut page, &title).await;
+        add_menu_link(app, &page, &title).await;
 
         let query_id = format!("lang_nav_{marker}");
-        register_gather_query(app, &query_id).await;
-        let gather_alias = alias_gather(app, &query_id, &format!("glist-{marker}")).await;
+        let gather_alias = owned_gather(app, &query_id, &format!("glist-{marker}")).await;
 
         let (status, html) = get(app, &format!("/it{gather_alias}")).await;
         assert_eq!(status, StatusCode::OK, "body:\n{html}");
@@ -558,14 +526,6 @@ fn a_gather_page_localizes_its_menus() {
             html.contains(&translated),
             "a menu label on a gather page must be the translated title:\n{html}"
         );
-
-        sqlx::query("DELETE FROM url_alias WHERE source = $1")
-            .bind(format!("/gather/{query_id}"))
-            .execute(&app.db)
-            .await
-            .ok();
-        app.state.gather().delete_query(&query_id).await.ok();
-        cleanup(app, &[page]).await;
     });
 }
 
@@ -592,9 +552,9 @@ fn with_content_translation_off_nothing_is_translated() {
         let marker = Uuid::now_v7().simple().to_string();
         let title = format!("Untranslated {marker}");
         let translated = format!("Tradotto {marker}");
-        let mut page = create_page(&app, &format!("off-{marker}"), &title).await;
+        let page = create_page(&app, &format!("off-{marker}"), &title).await;
         translate(&app, page.id, "it", &translated).await;
-        add_menu_link(&app, &mut page, &title).await;
+        add_menu_link(&app, &page, &title).await;
         let gather_alias = owned_gather(
             &app,
             &format!("lang_nav_off_{marker}"),
@@ -629,8 +589,6 @@ fn with_content_translation_off_nothing_is_translated() {
             html.contains(&translated),
             "with the plugin on, the menu label is translated:\n{html}"
         );
-
-        cleanup(&app, &[page]).await;
     });
 }
 
@@ -667,20 +625,25 @@ async fn add_raw_menu_link(app: &TestApp, path: &str, title: &str) {
 
 /// A gather this test owns, aliased in both languages, removed when the test
 /// ends. Returns the alias it is read at.
+///
+/// The cleanup is registered before anything is created, so a setup step that
+/// fails part way (the Italian alias after the English one) still removes what
+/// came before it.
 async fn owned_gather(app: &TestApp, query_id: &str, slug: &str) -> String {
-    register_gather_query(app, query_id).await;
-    let alias = alias_gather(app, query_id, slug).await;
-    let query_id = query_id.to_string();
-    common::defer_cleanup(move || async move {
-        let app = shared_app().await;
-        sqlx::query("DELETE FROM url_alias WHERE source = $1")
-            .bind(format!("/gather/{query_id}"))
-            .execute(&app.db)
-            .await
-            .ok();
-        app.state.gather().delete_query(&query_id).await.ok();
+    common::defer_cleanup({
+        let query_id = query_id.to_string();
+        move || async move {
+            let app = shared_app().await;
+            sqlx::query("DELETE FROM url_alias WHERE source = $1")
+                .bind(format!("/gather/{query_id}"))
+                .execute(&app.db)
+                .await
+                .ok();
+            app.state.gather().delete_query(&query_id).await.ok();
+        }
     });
-    alias
+    register_gather_query(app, query_id).await;
+    alias_gather(app, query_id, slug).await
 }
 
 /// A link to a gather page is a link to a page that exists in every language,
@@ -727,12 +690,8 @@ fn an_untranslated_item_link_is_active_on_its_prefixed_page() {
 
         let marker = Uuid::now_v7().simple().to_string();
         let title = format!("Plain Active {marker}");
-        let mut page = create_page(app, &format!("plain-active-{marker}"), &title).await;
-        add_menu_link(app, &mut page, &title).await;
-        let (id, alias, link) = (page.id, page.alias.clone(), page.link);
-        common::defer_cleanup(move || async move {
-            cleanup(shared_app().await, &[Page { id, alias, link }]).await;
-        });
+        let page = create_page(app, &format!("plain-active-{marker}"), &title).await;
+        add_menu_link(app, &page, &title).await;
 
         let (status, html) = get(app, &format!("/it{}", page.alias)).await;
         assert_eq!(status, StatusCode::OK, "body:\n{html}");
@@ -827,18 +786,6 @@ fn an_untranslated_item_link_with_a_fragment_keeps_its_address() {
 
         let marker = Uuid::now_v7().simple().to_string();
         let page = create_page(app, &format!("frag-{marker}"), &format!("Frag {marker}")).await;
-        let (id, alias) = (page.id, page.alias.clone());
-        common::defer_cleanup(move || async move {
-            cleanup(
-                shared_app().await,
-                &[Page {
-                    id,
-                    alias,
-                    link: None,
-                }],
-            )
-            .await;
-        });
         let href = format!("{}#details", page.alias);
         add_raw_menu_link(app, &href, &format!("Frag link {marker}")).await;
 

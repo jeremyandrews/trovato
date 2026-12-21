@@ -3467,6 +3467,7 @@ mod tests {
                 "group_type",
                 "group_membership_role",
                 "item_unique",
+                "item_aggregate",
                 "mine",
             ]
             .map(String::from),
@@ -3480,6 +3481,7 @@ mod tests {
                 scoping_for(&policy, "group_membership_role", Some(&untagged)),
                 scoping_for(&policy, "item_unique", Some(&notes)),
                 scoping_for(&policy, "mine", Some(&untagged)),
+                scoping_for(&policy, "item_aggregate", Some(&untagged)),
             )
         })
         .await;
@@ -3508,6 +3510,11 @@ mod tests {
             "the kernel's own claims stay the kernel's"
         );
         assert_eq!(answers.4, Ok(Scoping::Open), "a plugin's network table");
+        assert_eq!(
+            answers.5,
+            Err(host_errors::ERR_TABLE_NOT_DECLARED),
+            "the kernel's counts stay the kernel's"
+        );
         // Off a site host nothing is scoped.
         assert_eq!(
             scoping_for(&policy, "item", Some(&notes)),

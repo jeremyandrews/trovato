@@ -32,8 +32,8 @@ use trovato_kernel::models::{CreateItem, Item, ItemType};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
-const AUTH: &str = "authenticated user";
-const ANON: &str = "anonymous user";
+const AUTH: &str = "authenticated";
+const ANON: &str = "anonymous";
 
 fn role(name: &str, scope: RoleScope, site_roles: &[&str], perms: &[&str]) -> GroupRole {
     GroupRole {

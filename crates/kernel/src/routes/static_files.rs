@@ -1,5 +1,6 @@
 //! Static file serving, and the per site stylesheet route
-//! (`routes::theme_sheet`), mounted with it.
+//! (`routes::theme_sheet`) and the provider event intake (`routes::inbound`),
+//! mounted with it.
 
 use axum::{
     Router,
@@ -36,6 +37,7 @@ pub fn router() -> Router<AppState> {
         .route("/static/{*path}", get(serve_static))
         .layer(compression)
         .merge(super::theme_sheet::router())
+        .merge(super::inbound::router())
 }
 
 /// Whether a `Content-Type` is worth gzipping: text, JavaScript, JSON and SVG.

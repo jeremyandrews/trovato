@@ -21,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use trovato_kernel::timer::{
-    FiredTimer, KernelHandler, MAX_ATTEMPTS, TimerRefused, TimerRequest, TimerService,
-    TimerSettings,
+    FiredTimer, KernelHandler, MAX_ATTEMPTS, NOTIFY_CHANNEL, TimerRefused, TimerRequest,
+    TimerService, TimerSettings,
 };
 
 /// An owner no other test uses.
@@ -269,22 +269,62 @@ fn registering_an_earlier_timer_wakes_a_sleeping_loop() {
             .await
             .unwrap();
         let (token, handle) = start(&sleeper);
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // Asleep for the far timer: the sleep runs to the safety recheck, a
+        // minute away, unless something wakes it.
+        let until = tokio::time::Instant::now() + Duration::from_secs(20);
+        let recheck = loop {
+            if let Some(at) = sleeper.sleeping_until()
+                && at > Utc::now() + chrono::Duration::seconds(30)
+            {
+                break at;
+            }
+            assert!(
+                tokio::time::Instant::now() < until,
+                "the loop never went to sleep"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
 
-        // Another server's write; this process's loop hears it only by NOTIFY.
-        let other = service(&app.db, &owner);
+        // Another server's write as it reaches this process: the row and its
+        // NOTIFY in one transaction, with none of the in-process wake-up a
+        // write through this process's `TimerService` adds, so only the
+        // `LISTEN` connection can tell the sleeping loop.
         let at = in_secs(2);
-        other.set(&owner, &request("w:near", at)).await.unwrap();
+        let mut tx = app.db.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO scheduled_timer (owner, name, run_at, slot_at) \
+             VALUES ($1, 'w:near', to_timestamp($2), to_timestamp($2))",
+        )
+        .bind(&owner)
+        .bind(at as f64)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(NOTIFY_CHANNEL)
+            .bind((at * 1000).to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
         wait_for(&log, 1, Duration::from_secs(20)).await;
         stop(token, handle).await;
 
         let fires = log.lock().unwrap().clone();
         assert_eq!(fires.len(), 1, "{fires:?}");
         assert_eq!(fires[0].name, "w:near");
-        let late = (fires[0].seen_at - fires[0].run_at).num_milliseconds();
+        // Ordered against the two events that could have fired it, not against
+        // a number of milliseconds a loaded runner may overshoot: not before
+        // it was due, and before the sleep it interrupted would have ended, so
+        // the NOTIFY woke the loop rather than the recheck finding the timer.
         assert!(
-            (0..1000).contains(&late),
-            "woke for it: {late} ms late, where the safety recheck would be up to a minute"
+            fires[0].fired_at >= fires[0].run_at,
+            "fired before it was due: {fires:?}"
+        );
+        assert!(
+            fires[0].fired_at < recheck,
+            "claimed at {}, not before the safety recheck at {recheck}: the NOTIFY did not wake the loop",
+            fires[0].fired_at
         );
     });
 }

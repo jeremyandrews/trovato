@@ -9,7 +9,8 @@
 //!
 //! The kinds are rows, not code: registering one is an `INSERT` into
 //! `item_kind`. Only content, the default every listing shows, is known here,
-//! as the literal `kind = 0` of [`listable_predicate`].
+//! as the literal `kind = 0` of [`listable_predicate`], and media by name
+//! ([`MEDIA_KIND`]), whose types have a source.
 //!
 //! The predicates are literal SQL text, never a bound parameter, so a generic
 //! plan can still prove a partial index on `kind`. An explicit list of kinds
@@ -24,6 +25,11 @@ pub const CONTENT_KIND: &str = "content";
 
 /// The code of the content kind, which every listing shows by default.
 pub const CONTENT_CODE: i16 = 0;
+
+/// The name of the media kind (BG15 part 2a): a row of `item_kind` like any
+/// other, named here because the kernel gives its types a source
+/// ([`crate::content::media`]) and keeps its items on Live.
+pub const MEDIA_KIND: &str = "media";
 
 /// The constraint name the kind triggers raise a refused change under, so a
 /// caller can tell it from any other check violation.

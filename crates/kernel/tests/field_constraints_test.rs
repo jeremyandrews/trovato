@@ -601,7 +601,19 @@ fn an_update_is_judged_again_against_the_locked_row() {
             json!({ "code": "toolong", "rank": 2, "name": "Ada" }),
         )
         .await;
-        let items = app.state.items();
+        // An item service of the app's parts with a cache of its own. The
+        // app's item cache is cleared whenever any item write in the network
+        // bumps the item cache generation (the app's watcher sees it on its
+        // next poll), so a write by another test, or by another process on
+        // the same database, could empty it between the two reads below; no
+        // watcher clears this one.
+        let items = trovato_kernel::content::ItemService::new(
+            app.db.clone(),
+            app.state.tap_dispatcher().clone(),
+            app.state.tap_services().clone(),
+            std::time::Duration::from_secs(3600),
+            app.state.metrics().clone(),
+        );
 
         // The cache holds the stored copy.
         let cached = items.load(id).await.unwrap().expect("item loads");

@@ -265,7 +265,7 @@ fn a_role_limit_raises_the_limit_for_its_holders() {
         let small = role(app, "b381a_small").await;
         set_limits(
             app,
-            json!({ "default": 3000, "roles": { editor.name.clone(): 6000, small.name.clone(): 1000 } }),
+            json!({ "default": 3000, "roles": { editor.machine_name.clone(): 6000, small.machine_name.clone(): 1000 } }),
         )
         .await;
 
@@ -304,7 +304,7 @@ fn the_type_limit_caps_a_role_limit() {
         let editor = role(app, "b381a_editor").await;
         set_limits(
             app,
-            json!({ "default": 3000, "types": { "text": 4000 }, "roles": { editor.name.clone(): 6000 } }),
+            json!({ "default": 3000, "types": { "text": 4000 }, "roles": { editor.machine_name.clone(): 6000 } }),
         )
         .await;
         let (id, cookies, token) = user_with_roles(app, &[editor.id]).await;
@@ -335,7 +335,7 @@ fn the_ceiling_caps_everything() {
         let editor = role(app, "b381a_editor").await;
         set_limits(
             app,
-            json!({ "default": 9000, "types": { "text": 8000 }, "roles": { editor.name.clone(): 7000 } }),
+            json!({ "default": 9000, "types": { "text": 8000 }, "roles": { editor.machine_name.clone(): 7000 } }),
         )
         .await;
         let (id, _, _) = user_with_roles(app, &[editor.id]).await;
@@ -422,7 +422,7 @@ fn the_anonymous_role_applies_to_the_anonymous_user() {
         own_the_limits(app).await;
         set_limits(
             app,
-            json!({ "default": 3000, "roles": { "anonymous user": 1500 } }),
+            json!({ "default": 3000, "roles": { "anonymous": 1500 } }),
         )
         .await;
         let files = app.state.files();
@@ -452,7 +452,7 @@ fn the_block_editor_upload_enforces_the_limit() {
         let editor = role(app, "b381a_editor").await;
         set_limits(
             app,
-            json!({ "default": 3000, "roles": { editor.name.clone(): 5000 } }),
+            json!({ "default": 3000, "roles": { editor.machine_name.clone(): 5000 } }),
         )
         .await;
         let (id, cookies, token) = user_with_roles(app, &[editor.id]).await;
@@ -665,7 +665,7 @@ fn the_shown_limit_is_reachable_by_some_allowed_type() {
         set_limits(
             app,
             json!({
-                "roles": { editor.name.clone(): 9000 },
+                "roles": { editor.machine_name.clone(): 9000 },
                 "types": { "image": 1000, "document": 2000, "archive": 1000, "text": 1500 },
             }),
         )
@@ -746,7 +746,7 @@ fn the_admin_page_saves_and_validates_the_limits() {
         let saved = SiteConfig::get(&app.db, KEY).await.unwrap().unwrap();
         assert_eq!(saved["default"], json!(8 * MIB));
         assert_eq!(saved["types"]["image"], json!(5 * MIB));
-        assert_eq!(saved["roles"][&editor.name], json!(9 * MIB));
+        assert_eq!(saved["roles"][&editor.machine_name], json!(9 * MIB));
         let html = get_page(app, &cookies).await;
         assert!(html.contains("8 MiB") && html.contains("5 MiB") && html.contains("9 MiB"));
 
@@ -794,7 +794,7 @@ fn the_limit_the_server_reports_to_a_form_is_the_one_enforced() {
         let editor = role(app, "b381a_editor").await;
         set_limits(
             app,
-            json!({ "default": 3 * MIB, "roles": { editor.name.clone(): 25 * MIB } }),
+            json!({ "default": 3 * MIB, "roles": { editor.machine_name.clone(): 25 * MIB } }),
         )
         .await;
         for (roles, expect) in [(vec![editor.id], "25 MiB"), (vec![], "3 MiB")] {

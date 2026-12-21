@@ -121,7 +121,9 @@ pub struct GroupRole {
     /// Where it applies.
     pub scope: RoleScope,
     /// For outsider and insider roles: the site roles it is mapped from
-    /// (`anonymous user`, `authenticated user`, or any other role name).
+    /// by machine name (`anonymous`, `authenticated`, or any other role's).
+    /// A name from before machine names is stored as the machine name it
+    /// means ([`GroupType::with_site_role_machine_names`]).
     /// Unused for an individual role.
     #[serde(default)]
     pub site_roles: Vec<String>,
@@ -282,6 +284,24 @@ impl GroupType {
         self.content_types.iter().find(|c| c.item_type == item_type)
     }
 
+    /// The type with every role's site roles named by machine name
+    /// ([`crate::models::role::machine_name_of_reference`]), each once: what
+    /// is stored, so a caller that names a site role the old way (`authenticated
+    /// user`) maps the role it meant.
+    pub fn with_site_role_machine_names(&self) -> Self {
+        let mut t = self.clone();
+        for role in &mut t.roles {
+            let mut seen = HashSet::new();
+            role.site_roles = role
+                .site_roles
+                .iter()
+                .map(|s| crate::models::role::machine_name_of_reference(s))
+                .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+                .collect();
+        }
+        t
+    }
+
     /// The role named `name`.
     pub fn role(&self, name: &str) -> Option<&GroupRole> {
         self.roles.iter().find(|r| r.name == name)
@@ -432,5 +452,29 @@ mod tests {
         assert_eq!(t.governs.len(), 3);
         assert!(t.creator_membership);
         assert_eq!(t.visibility, GroupVisibility::Public);
+    }
+
+    #[test]
+    fn site_roles_are_stored_by_machine_name_whatever_the_caller_named_them() {
+        let mut t = GroupType::new("team", "Team", GroupVisibility::Private);
+        t.roles.push(GroupRole {
+            name: "member".into(),
+            label: "Member".into(),
+            scope: RoleScope::Insider,
+            site_roles: vec![
+                "authenticated user".into(),
+                "authenticated".into(),
+                "Anonymous User".into(),
+                "Site editor".into(),
+                "editor".into(),
+            ],
+            admin: false,
+            permissions: vec![],
+        });
+        let stored = t.with_site_role_machine_names();
+        assert_eq!(
+            stored.roles[0].site_roles,
+            ["authenticated", "anonymous", "site_editor", "editor"]
+        );
     }
 }

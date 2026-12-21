@@ -69,7 +69,7 @@ so a rerun gives the same ids and a second import changes nothing. The built in
 | --- | --- |
 | `node.type.*` with its `field.field.node.*` instances | `item_type.<type>.yml`, fields sorted by name in `settings.fields` |
 | `taxonomy.vocabulary.*` | `category.<vid>.yml` (hierarchy 2, since the source derives it from the terms) |
-| `user.role.*` | `role.<uuid>.yml`, named by label, with the permissions Trovato defines |
+| `user.role.*` | `role.<uuid>.yml`, with the source role id as `machine_name`, the label as `label`, and the permissions Trovato defines |
 | `filter.format.*` | `text_format.<id>.yml` |
 
 Permissions: a name in the kernel's permission list is kept. `use text format

@@ -1,0 +1,78 @@
+name: Refresh test weights
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+
+concurrency: refresh-test-weights
+
+jobs:
+  refresh:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: ci/refresh-weights
+    steps:
+      - uses: actions/checkout@v4
+      - name: Measure recent main runs
+        run: |
+          gh run list --workflow ci.yml --event push --branch main --status success --limit 8 --json databaseId --jq '.[].databaseId' > candidates
+          : > runs
+          while read -r id; do
+            total=$(gh run view "$id" --json jobs --jq '[.jobs[].name | select(startswith("Test (shard "))] | length')
+            if gh run download "$id" -p "test-timings-shard-*" -D "samples/$id" &&
+               scripts/ci-complete-timings.sh "samples/$id" "$total"; then
+              echo "$id" >> runs
+            else
+              echo "::notice::Skipping incomplete timing run $id"
+              rm -rf "samples/$id"
+            fi
+          done < candidates
+          test -s runs
+          scripts/ci-refresh-weights.sh samples/*/test-timings-shard-* > weights
+          mv weights .config/ci-test-weights.txt
+          if ! git diff --quiet -- .config/ci-test-weights.txt; then echo "changed=yes" >> "$GITHUB_ENV"; fi
+      - name: Publish weights
+        id: publish
+        if: env.changed == 'yes'
+        continue-on-error: true
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$BRANCH"
+          echo none > changelog.d/ci-refresh-weights.md
+          git add .config/ci-test-weights.txt changelog.d/ci-refresh-weights.md
+          git commit -m 'Refresh integration test weights from main'
+          git fetch origin '+refs/heads/ci/refresh-weights*:refs/remotes/origin/ci/refresh-weights*'
+          git push --force-with-lease origin "HEAD:refs/heads/$BRANCH"
+          body="Calibrated medians from main runs $(paste -sd, runs)."
+          pr=$(gh pr list --base main --head "$BRANCH" --json number --jq '.[0].number // empty')
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --body "$body"
+          else
+            gh pr create --base main --head "$BRANCH" --title 'Refresh integration test weights' --body "$body"
+          fi
+      - name: Start checks on the published branch
+        if: steps.publish.outcome == 'success'
+        run: |
+          gh workflow run ci.yml --ref "$BRANCH" -f runs=0
+          gh workflow run flake-gate.yml --ref "$BRANCH"
+      - name: Show unpublished changes
+        if: steps.publish.outcome == 'failure'
+        run: |
+          echo 'Unpublished weights' >> "$GITHUB_STEP_SUMMARY"
+          echo '```diff' >> "$GITHUB_STEP_SUMMARY"
+          git diff "$GITHUB_SHA" -- .config/ci-test-weights.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.publish.outcome == 'failure'
+        with:
+          name: refreshed-weights
+          path: .config/ci-test-weights.txt
+          include-hidden-files: true

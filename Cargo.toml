@@ -45,6 +45,8 @@ members = [
     "plugins/test_geo_caller",
     "plugins/test_doc_convert",
     "plugins/test_geo_provider",
+    "plugins/test_file_scan",
+    "plugins/test_file_scan_hash",
     # Edge caching CDN purge (B303): one tap_cache_purge plugin per CDN. The
     # plain HTTP POST plugin and the Cloudflare-specific one.
     "plugins/trovato_cdn_purge_http",
@@ -142,6 +144,7 @@ members = [
     # B278 precise-timer fixture: tap_timer and the `timer` host interface,
     # confined to its own timers; built with --target wasm32-wasip1.
     "plugins/test_timer",
+    "plugins/test_lifecycle_taps",
     "plugins/test_mail_slot_faulty",
     # BG54a fixture: a plugin table declared per site (`site_tables`); built
     # with --target wasm32-wasip1.
@@ -184,6 +187,12 @@ repository = "https://github.com/jeremyandrews/trovato"
 homepage = "https://github.com/jeremyandrews/trovato"
 
 [workspace.dependencies]
+# Deflate through flate2 on its default backend, miniz_oxide, never zlib-rs:
+# Cargo unifies flate2's features across the build, zlib-rs wins whenever any
+# crate enables it, and the search index must gzip as the pinned pagefind
+# 1.3.0 CLI does, byte for byte (`trovato-search-index`'s `codec::pack`).
+# Every crate that takes zip takes it from here.
+zip = { version = "9.3", default-features = false, features = ["deflate-flate2"] }
 trovato-money = { path = "crates/money" }
 proptest = { version = "1", default-features = false, features = ["std"] }
 axum = { version = "0.8", features = ["multipart"] }
@@ -198,7 +207,7 @@ tower-sessions-redis-store = "0.16"
 fred = { version = "10", features = ["subscriber-client", "enable-rustls"] }
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "json", "chrono", "uuid"] }
 sea-query = { version = "0.32", features = ["backend-postgres", "with-uuid"] }
-wasmtime = "51"
+wasmtime = "51.0.2"
 argon2 = "0.5"
 # FR-7a (D-34): the WebAuthn/passkey ceremony implementation. `danger-allow-state-
 # serialisation` is required to hold the in-flight PasskeyRegistration /
@@ -362,9 +371,9 @@ opt-level = 3
 # The search index (B218): tokenizing (the vendored fossick over lol_html), CBOR,
 # gzip and SHA-1 run for every page the index and gate tests build. Unoptimized
 # they took the crate's random update proof to 72 s on CI; optimized, 11 s
-# locally with every batch compared to a full build. The data export dependency
-# enables zlib-rs for flate2. Both gzip backends are listed so whichever one
-# flate2 uses stays optimized.
+# locally with every batch compared to a full build. flate2 runs on miniz_oxide
+# (zlib-rs would change the gzip bytes; see `zip` in [workspace.dependencies]).
+# Both gzip backends are listed so whichever one flate2 uses stays optimized.
 [profile.dev.package.trovato-search-index]
 opt-level = 3
 [profile.dev.package.lol_html]

@@ -191,6 +191,12 @@ struct Manifest {
     font_code: Option<super::settings::FontId>,
     #[serde(default)]
     titles_per_page: Option<u32>,
+    /// `lead_photo = true`: the theme's front page draws the lead item's
+    /// photo itself (`front_hero`), so the list leaves that item out.
+    #[serde(default)]
+    lead_photo: Option<bool>,
+    #[serde(default)]
+    signature: Option<super::settings::Signature>,
     #[serde(default)]
     options: super::settings::ManifestOptions,
     #[serde(default)]
@@ -221,6 +227,8 @@ impl Manifest {
             font_budget_reason: self.font_budget_reason.clone(),
             font_code: self.font_code,
             titles_per_page: self.titles_per_page,
+            signature: self.signature,
+            lead_photo: self.lead_photo,
             tokens: self.tokens.clone(),
         })
     }
@@ -831,13 +839,14 @@ post_list = "cards"
         assert!(!is_safe_relative("a/../../b"));
     }
 
-    /// Every theme under `themes/` loads: discovery refuses a palette that
+    /// Every theme under `themes/` loads (Rivista with its palettes, its lead
+    /// signature and its faces): discovery refuses a palette that
     /// breaks a part (d) rule, so none refused means every palette passes.
     /// Each font it offers fits its budget as the body face, and each
     /// screenshot it names is there.
     #[test]
     fn the_shipped_themes_load_whole() {
-        use crate::theme::settings::{FontId, font_kb};
+        use crate::theme::settings::{FontId, Signature, font_kb};
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes");
         let (themes, refused) = discover_with_refusals(&[root]);
         assert!(refused.is_empty(), "{refused:?}");
@@ -859,6 +868,25 @@ post_list = "cards"
             0,
             "Foglio loads no web font by default"
         );
+
+        let rivista = themes
+            .iter()
+            .find(|t| t.machine_name == "rivista")
+            .expect("themes/rivista");
+        let palettes: Vec<&str> = rivista
+            .schema
+            .palettes
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(palettes, ["edicola", "notturno", "primavera"]);
+        assert_eq!(rivista.schema.signature, Some(Signature::Lead));
+        let d = &rivista.schema.defaults;
+        assert_eq!(
+            (d.font_heading, d.font_body),
+            (FontId::Newsreader, FontId::PublicSans)
+        );
+        assert!(font_kb(d.font_heading, d.font_body, None) <= rivista.schema.font_budget_kb);
 
         for theme in &themes[1..] {
             let schema = &theme.schema;

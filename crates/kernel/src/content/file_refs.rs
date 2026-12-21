@@ -229,33 +229,48 @@ fn parse_definitions(raw: Option<serde_json::Value>) -> Vec<FieldDefinition> {
 /// The field definitions of `item_type` with its rules across fields (field
 /// anchored ones lifted) and title constraints, read in one statement inside
 /// the caller's transaction: what a write of one of its items is judged
-/// against. A type with no row has none of either.
+/// against. A type with no row has none of either. With them, the type's
+/// `settings.media` when it is a media type ([`crate::content::media`]),
+/// read in the same statement.
 pub(crate) async fn load_type_checks(
     conn: &mut PgConnection,
     item_type: &str,
-) -> Result<(Vec<FieldDefinition>, crate::content::rules::TypeRules)> {
+) -> Result<(
+    Vec<FieldDefinition>,
+    crate::content::rules::TypeRules,
+    Option<crate::content::media::MediaTypeSettings>,
+)> {
     type Row = (
         Option<serde_json::Value>,
         Option<serde_json::Value>,
         Option<serde_json::Value>,
         Option<String>,
+        Option<serde_json::Value>,
     );
     let row: Option<Row> = sqlx::query_as(
         "SELECT settings -> 'fields', settings -> 'rules', settings -> 'title_constraints', \
-                title_label FROM (\
-                SELECT type, settings, title_label, 0 AS rank FROM site_item_type \
-                WHERE tenant_id = $2 \
-                UNION ALL SELECT type, settings, title_label, 1 FROM item_type) t \
+                title_label, media FROM (\
+                SELECT type, settings, title_label, NULL::jsonb AS media, 0 AS rank \
+                FROM site_item_type WHERE tenant_id = $2 \
+                UNION ALL SELECT type, settings, title_label, \
+                       CASE WHEN kind = $3 THEN COALESCE(settings -> 'media', '{}'::jsonb) END, 1 \
+                FROM item_type) t \
              WHERE type = $1 ORDER BY rank LIMIT 1",
     )
     .bind(item_type)
     .bind(crate::tenant_scope::site_host_tenant())
+    .bind(crate::content::kind::MEDIA_KIND)
     .fetch_optional(&mut *conn)
     .await
     .context("failed to read the item type's fields and rules")?;
-    let Some((fields, rules, title_constraints, title_label)) = row else {
-        return Ok((Vec::new(), crate::content::rules::TypeRules::default()));
+    let Some((fields, rules, title_constraints, title_label, media)) = row else {
+        return Ok((
+            Vec::new(),
+            crate::content::rules::TypeRules::default(),
+            None,
+        ));
     };
+    let media = media.map(crate::content::media::settings_or_empty);
     let definitions: Vec<FieldDefinition> = match fields {
         Some(serde_json::Value::Array(defs)) => defs
             .into_iter()
@@ -276,7 +291,7 @@ pub(crate) async fn load_type_checks(
         &definitions,
         title_label.as_deref(),
     );
-    Ok((definitions, type_rules))
+    Ok((definitions, type_rules, media))
 }
 
 /// Rebuild `item_id`'s `file_reference` rows from `refs` and promote every file
@@ -330,16 +345,17 @@ pub(crate) async fn sync_item_file_references(
 
 /// Load `item_type`'s field definitions, extract what `fields` references and
 /// sync it, all on `conn`: the whole seam for a writer that has not already
-/// extracted the references (config import).
+/// extracted the references (config import). Returns what it found.
 pub(crate) async fn sync_item_file_references_for(
     conn: &mut PgConnection,
     item_id: Uuid,
     item_type: &str,
     fields: &serde_json::Value,
-) -> Result<()> {
+) -> Result<FileReferences> {
     let definitions = load_field_definitions(conn, item_type).await?;
     let refs = extract_file_references(fields, &definitions);
-    sync_item_file_references(conn, item_id, &refs).await
+    sync_item_file_references(conn, item_id, &refs).await?;
+    Ok(refs)
 }
 
 /// Remove stored references to files whose bytes are being erased. Resolve

@@ -1,0 +1,699 @@
+/* Locanda: a place people visit. The front page opens with one large photo
+   and the site's name on a dark ground below it, then the facts, the hours
+   and the address, the price list and gallery a venue places in Content
+   top, and the news last. A book button closes the header on every page and,
+   on a phone, a quick actions bar holds booking, calling and messaging.
+   Colours are the palette's, from the site's sheet, except the hero ground,
+   a fixed dark the white headline keeps 7:1 on in both modes. Layout uses
+   logical properties; sizes are rem or em. */
+
+:root {
+    --locanda-hero-ground: oklch(0.2 0.012 60);
+    --locanda-on-ground: oklch(1 0 0);
+    --locanda-on-ground-muted: oklch(0.88 0.01 70);
+    --locanda-gap: calc(1.5rem * var(--space-scale));
+    --locanda-wide: 72rem;
+    /* The phone bar grows with the reader's text size, so two lines of its
+       label always fit and the page keeps the same room free below. */
+    --locanda-bar: calc(3.5rem * var(--text-scale));
+    /* Two sidebars beside the content still leave it most of the width. */
+    --sidebar-width: 15rem;
+    --layout-gap: 2rem;
+    --shadow-xs: none;
+    --shadow-sm: none;
+    --shadow: none;
+    --shadow-lg: none;
+    --shadow-table: none;
+    --shadow-glow: none;
+    --radius: 0.375rem;
+    --radius-lg: 0.5rem;
+    --radius-xl: 0.5rem;
+    --radius-2xl: 0.5rem;
+    --gradient-hero: none;
+}
+
+body {
+    font-family: var(--font-body);
+    font-size: calc(1.0625rem * var(--text-scale));
+    line-height: var(--leading);
+    color: var(--text);
+    background: var(--page);
+    overflow-wrap: break-word;
+}
+
+h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-heading);
+    line-height: 1.2;
+    font-weight: 650;
+    letter-spacing: normal;
+}
+
+h1 { font-size: clamp(2rem, 1.5rem + 2.2vw, 3.25rem); }
+h2 { font-size: 1.5em; }
+h3 { font-size: 1.2em; }
+h4, h5, h6 { font-size: 1em; }
+
+a {
+    color: var(--accent);
+    text-decoration-line: underline;
+    text-decoration-thickness: from-font;
+    text-underline-offset: 0.15em;
+}
+
+img {
+    max-inline-size: 100%;
+    block-size: auto;
+}
+
+figure {
+    margin-inline: 0;
+}
+
+.container {
+    box-sizing: border-box;
+    max-inline-size: var(--locanda-wide);
+    margin-inline: auto;
+    padding-inline: 1.25rem;
+}
+
+/* The header: the name at the start, the menu, the book button at the end. */
+.header {
+    padding-block: 1rem;
+    background: var(--surface-header);
+    border-block-end: 0.0625rem solid var(--border);
+}
+
+.site-header .container {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem 1.5rem;
+    align-items: center;
+}
+
+.site-branding {
+    margin-inline-end: auto;
+}
+
+.site-branding__name {
+    display: inline-block;
+    min-block-size: 1.5rem;
+    font-family: var(--font-heading);
+    font-size: 1.375rem;
+    font-weight: 650;
+    color: var(--text);
+    text-decoration: none;
+}
+
+.site-branding__slogan {
+    display: block;
+    font-size: 0.875rem;
+    color: var(--text-muted);
+}
+
+.site-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 1.25rem;
+    font-size: 0.9375rem;
+}
+
+.site-nav ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 1.25rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.site-nav__link {
+    display: inline-block;
+    min-block-size: 1.5rem;
+    color: var(--text);
+    text-decoration-line: none;
+}
+
+.site-nav__link:hover,
+.site-nav__link[aria-current="page"] {
+    text-decoration-line: underline;
+}
+
+.site-nav__toggle {
+    min-block-size: 1.5rem;
+    padding: 0.25rem 0.75rem;
+    font: inherit;
+    color: var(--text);
+    background: none;
+    border: 0.0625rem solid var(--control-border);
+    border-radius: var(--radius);
+}
+
+.locanda-book {
+    display: inline-flex;
+    align-items: center;
+    min-block-size: 2.75rem;
+    padding: 0.5rem 1.25rem;
+    font-weight: 650;
+    color: var(--on-accent);
+    background: var(--accent);
+    border: 0.125rem solid var(--accent);
+    border-radius: var(--radius);
+    text-decoration: none;
+}
+
+.locanda-book:hover {
+    text-decoration-line: underline;
+}
+
+:focus-visible {
+    outline: 0.1875rem solid var(--text);
+    outline-offset: 0.1875rem;
+}
+
+/* The bar meets the screen's edges, so its ring sits inside each cell. */
+.locanda-bar a:focus-visible {
+    outline-color: currentColor;
+    outline-offset: -0.375rem;
+}
+
+/* A gather tile's "More" is a target, not a word in a sentence. */
+.tile-gather__more a {
+    display: inline-flex;
+    align-items: center;
+    min-block-size: 1.5rem;
+    min-inline-size: 1.5rem;
+}
+
+/* On the front page with a photo, header and hero are one dark block: the
+   header gives up its surface for the hero's ground. */
+body:has(.locanda-hero__photo) .header {
+    color: var(--locanda-on-ground);
+    background: var(--locanda-hero-ground);
+    border-block-end: 0;
+}
+
+body:has(.locanda-hero__photo) :is(.site-branding__name, .site-nav__link, .site-nav__toggle) {
+    color: var(--locanda-on-ground);
+}
+
+body:has(.locanda-hero__photo) .site-branding__slogan {
+    color: var(--locanda-on-ground-muted);
+}
+
+body:has(.locanda-hero__photo) .header :focus-visible {
+    outline-color: var(--locanda-on-ground);
+}
+
+body:has(.locanda-hero__photo) .site-nav__toggle {
+    border-color: var(--locanda-on-ground-muted);
+}
+
+/* The hero: the photo, its foot fading into the ground, and the name on the
+   ground below it, never on the photo. */
+.locanda-hero {
+    color: var(--locanda-on-ground);
+    background: var(--locanda-hero-ground);
+}
+
+.locanda-hero__frame {
+    position: relative;
+}
+
+.locanda-hero__photo {
+    display: block;
+    inline-size: 100%;
+    block-size: 60svh;
+    max-block-size: 85svh;
+    object-fit: cover;
+}
+
+.locanda-hero__frame::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0;
+    block-size: 40%;
+    background: linear-gradient(to bottom, transparent, var(--locanda-hero-ground));
+    pointer-events: none;
+}
+
+.locanda-hero__ground {
+    padding-block: 1rem 2.5rem;
+}
+
+.locanda-hero__title {
+    margin: 0;
+    color: var(--locanda-on-ground);
+}
+
+.locanda-hero__slogan {
+    margin: 0.5rem 0 0;
+    font-size: 1.125rem;
+    color: var(--locanda-on-ground-muted);
+}
+
+.locanda-hero--band {
+    color: var(--text);
+    background: var(--surface);
+    border-block-end: 0.0625rem solid var(--border);
+}
+
+.locanda-hero--band .locanda-hero__ground {
+    padding-block: 2.5rem;
+}
+
+.locanda-hero--band .locanda-hero__title {
+    color: var(--text);
+}
+
+.locanda-hero--band .locanda-hero__slogan {
+    color: var(--text-muted);
+}
+
+@media (min-width: 48rem) {
+    .locanda-hero__photo {
+        block-size: 70svh;
+    }
+}
+
+/* The front page's answers: the facts line, then hours and address side by
+   side on a wide screen, stacked on a phone. */
+.main {
+    padding-block: calc(2 * var(--locanda-gap));
+}
+
+.locanda-facts {
+    margin-block: 0 var(--locanda-gap);
+    font-size: 1.25rem;
+    font-weight: 500;
+    color: var(--text);
+}
+
+.locanda-venue {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+    gap: var(--locanda-gap);
+    margin-block-end: calc(2 * var(--locanda-gap));
+}
+
+.locanda-venue > * {
+    padding: var(--locanda-gap);
+    background: var(--surface);
+    border: 0.0625rem solid var(--border);
+    border-radius: var(--radius-lg);
+}
+
+.locanda-venue__heading {
+    margin-block: 0 0.75rem;
+    font-size: 1.125rem;
+}
+
+.locanda-hours__list {
+    margin: 0;
+}
+
+.locanda-hours__row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 1rem;
+    justify-content: space-between;
+    padding-block: 0.375rem;
+    border-block-end: 0.0625rem solid var(--border);
+}
+
+.locanda-hours__row:last-child {
+    border-block-end: 0;
+}
+
+.locanda-hours__row dt {
+    font-weight: 600;
+}
+
+.locanda-hours__row dd {
+    margin: 0;
+    font-variant-numeric: tabular-nums;
+}
+
+.locanda-address__lines {
+    font-style: normal;
+}
+
+.locanda-address__links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.25rem;
+    margin: 0.75rem 0 0;
+    padding: 0;
+    list-style: none;
+}
+
+.locanda-address a,
+.lens a {
+    display: inline-block;
+    min-block-size: 1.5rem;
+}
+
+/* The price list: name and price on one line where they fit, the
+   description under them. */
+.locanda-price {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 0.125rem 1rem;
+    margin: 0;
+    padding-block: 0.75rem;
+    border-block-end: 0.0625rem dotted var(--border);
+}
+
+.locanda-price__name {
+    font-weight: 600;
+}
+
+.locanda-price__price {
+    grid-column: 2;
+    grid-row: 1;
+    margin: 0;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    text-align: end;
+}
+
+.locanda-price__description {
+    grid-column: 1 / -1;
+    margin: 0;
+    color: var(--text-muted);
+}
+
+.locanda-price__description p,
+.locanda-price__price p {
+    margin: 0;
+}
+
+/* The regions inside the page take the venue's quiet cards. */
+.region--content_top,
+.region--content_bottom {
+    margin-block: 0 calc(2 * var(--locanda-gap));
+}
+
+.region--content_top > * + *,
+.region--content_bottom > * + * {
+    margin-block-start: calc(2 * var(--locanda-gap));
+}
+
+.region--sidebar,
+.region--sidebar_second {
+    padding: var(--locanda-gap);
+    background: var(--surface);
+    border-radius: var(--radius-lg);
+}
+
+.region-band--top_bar,
+.region-band--hero {
+    color: var(--locanda-on-ground);
+    background: var(--locanda-hero-ground);
+}
+
+.region-band--top_bar a,
+.region-band--hero a {
+    color: var(--locanda-on-ground);
+}
+
+.region--breadcrumb,
+.breadcrumb {
+    margin-block-end: var(--locanda-gap);
+    font-size: 0.875rem;
+    color: var(--text-muted);
+}
+
+.breadcrumb__separator {
+    padding-inline: 0.25rem;
+}
+
+/* The gallery: square photos edge to edge in their cells. */
+.spread-gallery__image {
+    inline-size: 100%;
+    aspect-ratio: 1;
+    object-fit: cover;
+    border-radius: var(--radius);
+}
+
+.spread-gallery__caption {
+    margin-block-start: 0.375rem;
+    font-size: 0.875rem;
+    color: var(--text-muted);
+}
+
+/* The news: cards of the shared teaser. */
+.locanda-news__title {
+    margin-block: 0 var(--locanda-gap);
+}
+
+/* The price list's and gallery's names read at the news's size: on the
+   front page they are its sections too. */
+.region--content_top .tile__title,
+.region--content_bottom .tile__title {
+    font-size: 1.5rem;
+}
+
+.lens--summary {
+    padding: var(--locanda-gap);
+    background: var(--surface);
+    border-radius: var(--radius-lg);
+}
+
+.field--look-image img {
+    inline-size: 100%;
+    aspect-ratio: 3 / 2;
+    object-fit: cover;
+    border-radius: var(--radius);
+}
+
+/* A card shows its overflow, so a focus ring is never cut at its edge; the
+   photo rounds its own top corners instead. */
+.lens--card {
+    overflow: visible;
+    background: var(--surface);
+    border-color: var(--border);
+    border-radius: var(--radius-lg);
+}
+
+.lens--card .look-image img {
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+}
+
+/* A post. */
+.item__type {
+    display: none;
+}
+
+.item__meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 0.75em;
+    margin-block-end: var(--locanda-gap);
+    font-size: 0.875rem;
+    color: var(--text-muted);
+}
+
+.item__content,
+.comments,
+.page-title {
+    max-inline-size: var(--measure);
+}
+
+pre {
+    padding: 0.75em 1em;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    background: var(--surface-code);
+}
+
+code, kbd, samp, pre {
+    font-family: var(--font-code);
+    font-size: 0.875em;
+}
+
+blockquote {
+    margin-inline: 1.5em 0;
+    color: var(--text-muted);
+}
+
+figcaption {
+    margin-block-start: 0.5rem;
+    font-size: 0.875rem;
+    color: var(--text-muted);
+}
+
+.comment {
+    background: none;
+}
+
+.comments__login-prompt a {
+    display: inline-block;
+    min-block-size: 1.5rem;
+}
+
+button.form-submit {
+    color: var(--on-primary);
+}
+
+/* The footer: the address and hours, then the footer regions, in columns
+   that close up around an empty one. */
+.footer {
+    padding-block: calc(2 * var(--locanda-gap));
+    color: var(--text);
+    background: var(--surface);
+    border-block-start: 0.0625rem solid var(--border);
+}
+
+.site-footer {
+    box-sizing: border-box;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+    gap: var(--locanda-gap);
+    max-inline-size: var(--locanda-wide);
+    margin-inline: auto;
+    padding-inline: 1.25rem;
+    font-size: 0.9375rem;
+    color: var(--text-muted);
+}
+
+.locanda-footer__venue {
+    display: contents;
+}
+
+.locanda-footer__venue .locanda-venue__heading {
+    color: var(--text);
+}
+
+.site-footer > .region--footer_bottom,
+.site-footer > .region--footer_top {
+    grid-column: 1 / -1;
+}
+
+.footer-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1rem;
+}
+
+.footer-nav a {
+    display: inline-block;
+    min-block-size: 1.5rem;
+}
+
+.scheme-choice {
+    box-sizing: border-box;
+    max-inline-size: var(--locanda-wide);
+    margin: 1rem auto 0;
+    padding-inline: 1.25rem;
+    border: 0;
+}
+
+.scheme-choice legend {
+    padding: 0;
+    font-weight: 600;
+}
+
+.scheme-choice label {
+    display: inline-flex;
+    gap: 0.25rem;
+    align-items: center;
+    min-block-size: 1.5rem;
+    margin-inline-end: 1rem;
+}
+
+/* The quick actions bar: a phone's; hidden on a wide screen, where the
+   header's book button stands. */
+.locanda-bar {
+    display: none;
+}
+
+@media (max-width: 47.99rem) {
+    .locanda-book-slot {
+        display: none;
+    }
+
+    body:has(.locanda-bar) {
+        padding-block-end: calc(var(--locanda-bar) + env(safe-area-inset-bottom, 0px));
+    }
+
+    html:has(.locanda-bar) {
+        scroll-padding-block-end: calc(var(--locanda-bar) + 1rem);
+    }
+
+    .locanda-bar {
+        display: block;
+        position: fixed;
+        inset: auto 0 0;
+        z-index: 10;
+        padding-block-end: env(safe-area-inset-bottom, 0px);
+        background: var(--surface-header);
+        border-block-start: 0.0625rem solid var(--border);
+    }
+
+    .locanda-bar__cells {
+        display: flex;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+    }
+
+    .locanda-bar__cells > li {
+        flex: 1 1 0;
+        min-inline-size: 0;
+    }
+
+    /* Booking takes half the bar, so its label has room to wrap. */
+    .locanda-bar__cells > li:first-child {
+        flex-grow: 2;
+    }
+
+    .locanda-bar a {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        box-sizing: border-box;
+        block-size: var(--locanda-bar);
+        padding-inline: 0.5rem;
+        font-size: calc(1rem * var(--text-scale));
+        line-height: 1.25;
+        font-weight: 650;
+        color: var(--text);
+        text-align: center;
+        text-decoration: none;
+    }
+
+    .locanda-bar .locanda-bar__book {
+        color: var(--on-accent);
+        background: var(--accent);
+    }
+
+    /* Two lines (2.5em) fit the bar's 3.5rem at any text size; a longer
+       label is cut there on screen, its whole text still the link's name. */
+    .locanda-bar__label {
+        display: -webkit-box;
+        overflow: hidden;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        line-clamp: 2;
+        overflow-wrap: anywhere;
+    }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .locanda-book,
+    .locanda-bar a {
+        transition: background-color 0.15s ease-out;
+    }
+}
+
+@media (forced-colors: active) {
+    .locanda-book,
+    .locanda-bar .locanda-bar__book {
+        border: 0.125rem solid ButtonText;
+    }
+}
+
+/* The hero says the slogan under the name; the header need not too. */
+body:has(.locanda-hero) .site-branding__slogan {
+    display: none;
+}

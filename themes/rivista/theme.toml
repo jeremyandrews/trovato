@@ -1,0 +1,144 @@
+name = "Rivista"
+description = "A magazine front page: a lead story and the two after it, then a section for each of the four categories with the newest stories, Newsreader headlines over Public Sans, light and dark."
+for = "Group and multi topic sites"
+screenshot = "screenshot.png"
+screenshot_dark = "screenshot-dark.png"
+font_budget_kb = 155
+font_budget_reason = "Newsreader Bold headlines over Public Sans (123 KB) or, as an owner may choose, Atkinson Hyperlegible Next (155 KB), roman and italic"
+# The front page opens with the lead story and the two after it.
+signature = "lead"
+# The demo site the front page signature is drawn for (`trovato generate --demo themes`).
+demo_site = "magazine"
+
+[options]
+fonts = ["newsreader", "public-sans", "atkinson-hyperlegible-next", "system-sans", "system-serif"]
+header_style = ["masthead", "compact"]
+post_list = ["sections", "cards", "dense"]
+sidebar = ["none", "right"]
+featured_images = ["on", "off"]
+
+[defaults]
+palette = "edicola"
+font_heading = "newsreader"
+font_body = "public-sans"
+header_style = "masthead"
+post_list = "sections"
+sidebar = "none"
+featured_images = "on"
+line_length = "medium"
+density = "regular"
+
+[[palettes]]
+id = "edicola"
+name = "Edicola"
+
+[palettes.light]
+page = "oklch(0.99 0.002 90)"
+surface = "oklch(0.97 0.002 90)"
+surface-quote = "oklch(0.955 0.002 90)"
+surface-code = "oklch(0.955 0.002 90)"
+surface-header = "oklch(0.97 0.002 90)"
+text = "oklch(0.2 0.01 270)"
+text-muted = "oklch(0.502 0.005 270)"
+text-faint = "oklch(0.502 0.005 270)"
+border = "oklch(0.662 0.002 90)"
+accent = "oklch(0.5 0.18 27)"
+ok = "oklch(0.35 0.11 145)"
+warn = "oklch(0.517 0.109 75)"
+error = "oklch(0.532 0.16 25)"
+diff-add = "oklch(0.97 0.04 145)"
+diff-del = "oklch(0.88 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.2 0.01 270)"
+surface = "oklch(0.23 0.01 270)"
+surface-quote = "oklch(0.25 0.01 270)"
+surface-code = "oklch(0.25 0.01 270)"
+surface-header = "oklch(0.23 0.01 270)"
+text = "oklch(0.93 0.004 90)"
+text-muted = "oklch(0.658 0.001 270)"
+text-faint = "oklch(0.658 0.001 270)"
+border = "oklch(0.499 0.01 270)"
+accent = "oklch(0.75 0.13 27)"
+ok = "oklch(0.754 0.12 145)"
+warn = "oklch(0.651 0.12 75)"
+error = "oklch(0.665 0.16 25)"
+diff-add = "oklch(0.23 0.04 145)"
+diff-del = "oklch(0.35 0.06 25)"
+
+[[palettes]]
+id = "notturno"
+name = "Notturno"
+
+[palettes.light]
+page = "oklch(0.98 0.006 270)"
+surface = "oklch(0.96 0.006 270)"
+surface-quote = "oklch(0.945 0.006 270)"
+surface-code = "oklch(0.945 0.006 270)"
+surface-header = "oklch(0.96 0.006 270)"
+text = "oklch(0.24 0.03 275)"
+text-muted = "oklch(0.496 0.021 274)"
+text-faint = "oklch(0.496 0.021 274)"
+border = "oklch(0.655 0.006 270)"
+accent = "oklch(0.48 0.14 290)"
+ok = "oklch(0.35 0.11 145)"
+warn = "oklch(0.5 0.1 75)"
+error = "oklch(0.527 0.16 25)"
+diff-add = "oklch(0.96 0.04 145)"
+diff-del = "oklch(0.87 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.19 0.03 275)"
+surface = "oklch(0.22 0.03 275)"
+surface-quote = "oklch(0.24 0.03 275)"
+surface-code = "oklch(0.24 0.03 275)"
+surface-header = "oklch(0.22 0.03 275)"
+text = "oklch(0.92 0.01 270)"
+text-muted = "oklch(0.65 0.018 273)"
+text-faint = "oklch(0.65 0.018 273)"
+border = "oklch(0.494 0.03 275)"
+accent = "oklch(0.8 0.1 290)"
+ok = "oklch(0.749 0.12 145)"
+warn = "oklch(0.646 0.12 75)"
+error = "oklch(0.66 0.16 25)"
+diff-add = "oklch(0.22 0.04 145)"
+diff-del = "oklch(0.34 0.06 25)"
+
+[[palettes]]
+id = "primavera"
+name = "Primavera"
+
+[palettes.light]
+page = "oklch(0.985 0.01 130)"
+surface = "oklch(0.965 0.01 130)"
+surface-quote = "oklch(0.95 0.01 130)"
+surface-code = "oklch(0.95 0.01 130)"
+surface-header = "oklch(0.965 0.01 130)"
+text = "oklch(0.25 0.02 150)"
+text-muted = "oklch(0.502 0.016 146)"
+text-faint = "oklch(0.502 0.016 146)"
+border = "oklch(0.658 0.01 130)"
+accent = "oklch(0.47 0.095 165)"
+ok = "oklch(0.35 0.11 145)"
+warn = "oklch(0.517 0.109 75)"
+error = "oklch(0.527 0.16 25)"
+diff-add = "oklch(0.965 0.04 145)"
+diff-del = "oklch(0.875 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.2 0.02 150)"
+surface = "oklch(0.23 0.02 150)"
+surface-quote = "oklch(0.25 0.02 150)"
+surface-code = "oklch(0.25 0.02 150)"
+surface-header = "oklch(0.23 0.02 150)"
+text = "oklch(0.92 0.01 130)"
+text-muted = "oklch(0.658 0.014 141)"
+text-faint = "oklch(0.658 0.014 141)"
+border = "oklch(0.497 0.02 150)"
+accent = "oklch(0.8 0.1 165)"
+ok = "oklch(0.754 0.12 145)"
+warn = "oklch(0.651 0.12 75)"
+error = "oklch(0.665 0.16 25)"
+diff-add = "oklch(0.23 0.04 145)"
+diff-del = "oklch(0.35 0.06 25)"
+

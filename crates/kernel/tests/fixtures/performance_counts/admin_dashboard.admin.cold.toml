@@ -1,0 +1,81 @@
+["admin_dashboard.admin.cold"]
+queries = 22
+cache_gets = 8
+cache_misses = 4
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 0
+renders = 1
+
+["admin_dashboard.admin.cold".statements."select:admin_preference:f8d9bdb0"]
+count = 2
+sql = "select prefs from admin_preference where user_id = $?"
+
+["admin_dashboard.admin.cold".statements."select:category_tag:66719876"]
+count = 1
+sql = "select ct.id, ct.label, ct.description, ct.weight, ct.created, ct.changed, sc.machine_name, sc.visibility, sc.is_default from category_tag ct join stage_config sc on ct.id = sc.tag_id where ct.category_id = ? order by ct.weight asc, ct.label asc"
+
+["admin_dashboard.admin.cold".statements."select:comment:8332c0d6"]
+count = 1
+sql = "select count(*) from comment where status = $?"
+
+["admin_dashboard.admin.cold".statements."select:item:0b891dbc"]
+count = 1
+sql = "select count(*) from item where status = ?"
+
+["admin_dashboard.admin.cold".statements."select:item:85166919"]
+count = 1
+sql = "select id from item where author_id = $? order by changed desc, id desc limit $?"
+
+["admin_dashboard.admin.cold".statements."select:item:eab80e49"]
+count = 1
+sql = "select count(*), count(*) filter (where status <> ?) from item where author_id = $?"
+
+["admin_dashboard.admin.cold".statements."select:item_type:e40ab088"]
+count = 1
+sql = "select type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings, kind from item_type order by label"
+
+["admin_dashboard.admin.cold".statements."select:plugin_queue:63b99373"]
+count = 1
+sql = "select count(*) from plugin_queue where status = ?"
+
+["admin_dashboard.admin.cold".statements."select:role_permissions:2e8fbc1c"]
+count = 1
+sql = "select distinct rp.permission from role_permissions rp join user_roles ur on rp.role_id = ur.role_id where ur.user_id = $?"
+
+["admin_dashboard.admin.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["admin_dashboard.admin.cold".statements."select:roles:e4ee5500"]
+count = 1
+sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
+
+["admin_dashboard.admin.cold".statements."select:select:2e8cf02e"]
+count = 1
+sql = "select id, item_type, title, author_id, changed, state, workflow, ahead from ( select i.id, i.type as item_type, r.title, r.author_id, r.created as changed, case when m.type is null then coalesce(r.moderation_state, case when r.status = ? then ? else ? end) when r.moderation_state = any(m.known) then r.moderation_state when r.status = ? then m.pub else m.def end as state, m.wf as workflow, (r.id is distinct from i.current_revision_id) as ahead from item i join item_type t on t.type = i.type and t.settings -> ? = ?::jsonb and i.kind = ? join lateral ( select ir.id, ir.title, ir.author_id, ir.created, ir.status, ir.moderation_state from ((select lr.id as rid, lr.created as at, lr.id as ord from item_revision lr where lr.item_id = i.id and lr.stage_id is null order by lr.created desc, lr.id desc limit ?) union all (select sp.revision_id, sp.published_at, sp.publish_order from stage_published_revision sp where sp.item_id = i.id order by sp.published_at desc, sp.publish_order desc limit ?)) w join item_revision ir on ir.id = w.rid order by w.at desc, w.ord desc limit ? ) r on true left join jsonb_to_recordset($?::jsonb) as m(type text, wf text, known text[], pub text, def text) on m.type = i.type ) latest where not (state = any($?)) and ($?::text[] is null or state = any($?)) and ($?::text is null or workflow = $?) order by changed desc, id desc limit $?"
+
+["admin_dashboard.admin.cold".statements."select:site_config:897f0424"]
+count = 3
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["admin_dashboard.admin.cold".statements."select:site_config:d511eadb"]
+count = 1
+sql = "select key, value from site_config where tenant_id = $? and key in (?)"
+
+["admin_dashboard.admin.cold".statements."select:system_log:809b84cf"]
+count = 1
+sql = "select count(*) from system_log where level = ? and created >= $?"
+
+["admin_dashboard.admin.cold".statements."select:system_log:e27b7b70"]
+count = 1
+sql = "select created, log_type, message from system_log where level = ? and created >= $? order by id desc limit $?"
+
+["admin_dashboard.admin.cold".statements."select:users:37216782"]
+count = 2
+sql = "select * from users where id = $?"
+
+["admin_dashboard.admin.cold".statements."select:users:5a42aa32"]
+count = 1
+sql = "select count(*) from users where status = ?"

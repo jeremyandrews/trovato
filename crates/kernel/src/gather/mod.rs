@@ -19,6 +19,8 @@ pub mod joinable;
 mod paging;
 mod query_builder;
 pub mod ranked;
+mod tag_cursor;
+pub mod term_taps;
 pub mod types;
 
 #[allow(unused_imports)]
@@ -33,8 +35,8 @@ pub use extension::{
 };
 #[allow(unused_imports)]
 pub use gather_service::{
-    FeedPathRefusal, GatherConfig, GatherService, MAX_ITEMS_PER_PAGE, PluginScope,
-    VocabularyViewCheck,
+    ExportPlan, ExportRefusal, ExportWindow, FeedPathRefusal, GatherConfig, GatherService,
+    MAX_ITEMS_PER_PAGE, PluginScope, VocabularyViewCheck,
 };
 #[allow(unused_imports)]
 pub use handlers::{HierarchicalInFilterHandler, JsonbArrayContainsFilterHandler};

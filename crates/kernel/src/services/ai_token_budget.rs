@@ -21,7 +21,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::models::SiteConfig;
-use crate::models::role::well_known::ANONYMOUS_ROLE_NAME;
+use crate::models::role::well_known::{ANONYMOUS_MACHINE_NAME, AUTHENTICATED_MACHINE_NAME};
 
 /// Site config key for budget configuration.
 const CONFIG_KEY: &str = "ai_token_budgets";
@@ -744,7 +744,7 @@ impl AiTokenBudgetService {
         let configured = config
             .as_ref()
             .and_then(|c| c.defaults.get(provider_id))
-            .and_then(|roles| roles.get(ANONYMOUS_ROLE_NAME))
+            .and_then(|roles| roles.get(ANONYMOUS_MACHINE_NAME))
             .copied();
         let limit = configured.unwrap_or(DEFAULT_ANONYMOUS_TOKEN_LIMIT);
         let period = config.as_ref().map_or(BudgetPeriod::Monthly, |c| c.period);
@@ -1017,7 +1017,7 @@ impl AiTokenBudgetService {
 
         let mut highest_limit: Option<u64> = None;
         for role in &roles {
-            if let Some(&role_limit) = provider_defaults.get(&role.name) {
+            if let Some(&role_limit) = provider_defaults.get(&role.machine_name) {
                 if role_limit == 0 {
                     return Ok(0); // Any role with 0 → unlimited
                 }
@@ -1026,8 +1026,9 @@ impl AiTokenBudgetService {
             }
         }
 
-        // Also check "authenticated" pseudo-role for any logged-in user
-        if let Some(&auth_limit) = provider_defaults.get("authenticated") {
+        // Every signed in user holds the authenticated role, whether or not it
+        // is listed among their assigned roles, so its limit applies to all.
+        if let Some(&auth_limit) = provider_defaults.get(AUTHENTICATED_MACHINE_NAME) {
             if auth_limit == 0 {
                 return Ok(0);
             }

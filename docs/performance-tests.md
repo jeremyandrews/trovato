@@ -21,7 +21,7 @@ on a pull request; `docs/performance/MEASURING.md` gives the exact commands.
 
 The tests live in `crates/kernel/tests/performance_test.rs`. The harness is
 `crates/kernel-test-common/src/perf.rs`. The expected numbers are in
-`crates/kernel/tests/fixtures/performance_counts.toml`.
+`crates/kernel/tests/fixtures/performance_counts/`.
 
 ## Writing a performance test
 
@@ -95,10 +95,10 @@ fn tag_cloud() {
 numbers:
 
 ```sh
-TROVATO_PERF_RECORD=1 cargo test -p trovato-kernel --test performance_test -- --test-threads=1
+TROVATO_BLESS_COUNTS=1 cargo test -p trovato-kernel --test performance_test -- --test-threads=1
 ```
 
-Record mode writes what the pages do now into `performance_counts.toml`. It
+Record mode writes what the pages do now into `performance_counts/`. It
 keeps the tables of tests it did not run, so a filtered run records one page.
 Remove a page's tables by hand when you remove its test.
 Read the diff before you commit it. A new page should have new tables and
@@ -115,7 +115,7 @@ A failure names the page, the visitor and the cache state, and lists what
 changed:
 
 ```
-item.anonymous.warm does different work than tests/fixtures/performance_counts.toml expects:
+item.anonymous.warm does different work than tests/fixtures/performance_counts/ expects:
   queries: expected 13, got 14
   select:users:3f2a9c1e: expected 0x, got 1x
       select * from users where id = $?

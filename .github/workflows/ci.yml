@@ -742,6 +742,7 @@ jobs:
           node-version: 22
       - name: Install the pinned Pagefind CLI for the index gates
         run: |
+          set -o pipefail
           curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
             | tar xz -C "$RUNNER_TEMP" pagefind
           "$RUNNER_TEMP/pagefind" --version
@@ -789,6 +790,7 @@ jobs:
       - name: Unpack the tests
         id: unpack
         run: |
+          set -o pipefail
           zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
           rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
           mkdir -p target/tmp target/ci-timings
@@ -1204,6 +1206,7 @@ jobs:
           node-version: 22
       - name: Install the pinned Pagefind CLI for the index gates
         run: |
+          set -o pipefail
           curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
             | tar xz -C "$RUNNER_TEMP" pagefind
           echo "PAGEFIND_BIN=$RUNNER_TEMP/pagefind" >> "$GITHUB_ENV"
@@ -1623,6 +1626,7 @@ jobs:
           cache-targets: false
       - name: Install the pinned Pagefind CLI
         run: |
+          set -o pipefail
           curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v${PAGEFIND_VERSION}/pagefind-v${PAGEFIND_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
             | tar xz -C "$RUNNER_TEMP" pagefind
           "$RUNNER_TEMP/pagefind" --version
@@ -1633,6 +1637,9 @@ jobs:
         run: cargo clippy --manifest-path crates/pagefind-harness/Cargo.toml --locked --all-targets -- -D warnings
       - name: Tests, CLI comparisons included
         run: |
+          # pipefail: without it `tee`'s status replaces cargo's and a failing
+          # test leaves the step green.
+          set -o pipefail
           cargo test --manifest-path crates/pagefind-harness/Cargo.toml --locked -- --nocapture 2>&1 | tee harness.log
           if grep -q "SKIPPED" harness.log; then
             echo "::error::a CLI comparison skipped although PAGEFIND_BIN is set"
@@ -1790,8 +1797,45 @@ jobs:
             ${{ runner.temp }}/trovato.log
           retention-days: 7
 
+  # Every directory under themes/ with a theme.toml, as a JSON array, so a
+  # new theme gets its own Theme accessibility shard without an edit here.
+  # The demo site each is checked on is its manifest's `demo_site`, which
+  # the manifest test resolves for every theme before any shard starts.
+  theme-a11y-themes:
+    name: Theme accessibility themes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      themes: ${{ steps.list.outputs.themes }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # The manifests and their reader only, not the themes' assets.
+          sparse-checkout: |
+            themes/*/theme.toml
+            tests/theme-a11y/specs/manifest.mjs
+            tests/theme-a11y/scripts/manifest.test.mjs
+          sparse-checkout-cone-mode: false
+      - name: List the themes
+        id: list
+        run: |
+          names=()
+          for f in themes/*/theme.toml; do
+            [ -f "$f" ] || continue
+            dir=${f%/theme.toml}
+            names+=("${dir#themes/}")
+          done
+          [ ${#names[@]} -gt 0 ] || { echo "::error::no themes/*/theme.toml found"; exit 1; }
+          themes=$(printf '%s\n' "${names[@]}" | jq -Rsc 'split("\n") | map(select(length > 0)) | sort')
+          echo "themes: $themes"
+          echo "themes=$themes" >> "$GITHUB_OUTPUT"
+      - name: Resolve each theme's demo site
+        run: node --test tests/theme-a11y/scripts/manifest.test.mjs
+
   theme-a11y:
     name: Theme accessibility (${{ matrix.theme }})
+    needs: theme-a11y-themes
     runs-on: ubuntu-latest
     # The CI mirror's images are packages of this repository (B620).
     permissions:
@@ -1802,8 +1846,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One shard per shipped theme; each theme part adds its own.
-        theme: [foglio]
+        # One shard per theme under themes/, found by theme-a11y-themes.
+        theme: ${{ fromJSON(needs.theme-a11y-themes.outputs.themes) }}
     services:
       postgres:
         image: ghcr.io/jeremyandrews/ci-mirror/postgres:16

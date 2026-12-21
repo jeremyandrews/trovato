@@ -604,8 +604,8 @@ the [Tally](#tally) counts from and are not folded into it.
 |---|---|---|---|---|---|
 | BL-164 (G-FEED-500-UNDER-LOAD) | `/blog/feed.xml` answers 500 to part of a burst: in the second of three back-to-back runs, 120 to 274 of 2,000 requests from 8 clients failed, on `main` and on every BG14 branch alike, and the first and third runs had none. Nothing is logged for them. Not investigated; the pattern (one run in three, every binary) points at something that expires or refreshes on a timer. | `crates/kernel/src/routes/feed.rs` (`build_feed_router`) | open | 1.0.x | n/a |
 | BL-165 (G-SEARCH-COUNTS-EVERY-MATCH) | A one-word search takes about 7 seconds at 20,000,000 posts (6.1 to 9.3 s over five requests). Both of its slow statements cross the alert threshold: the `SELECT COUNT(*), numnode(to_tsquery(...))` that counts every match for the pager, and the page of results after it. The common word matches millions of posts, and the count reads all of them to number the pages. (B307 changed the count's `websearch_to_tsquery` call to `to_tsquery` with a hand-built prefix query; the same statement is still the slow one.) | `crates/kernel/src/search/mod.rs:460-486` (the count), `:493-579` (the page) | open | 1.0.x | n/a |
-| BL-166 (G-TAG-PAGE-SLOW-AT-SCALE) | A tag page (`/blog/tag/topic-1`, about 80,000 posts tagged) takes 214 ms at the median at 20,000,000 posts, against 12 ms for an item page on the same site; it runs 15 statements warm in `performance_test`. Not explained yet; the gather selects posts by a tag held in `fields`. | the `trovato_blog` tag gather; `crates/kernel/src/gather/` | open | 1.0.x | n/a |
-| BL-167 (G-LISTINGS-COST-FOUR-ITEM-PAGES) | The front page and the feed each take 40 to 43 ms at the median at 20,000,000 posts, four times an item page (10 ms), and the front page runs 14 statements warm and 16 cold for a signed-out visitor (`performance_counts.toml`). These are the budgets BG11 starts from. | `crates/kernel/tests/fixtures/performance_counts.toml` (`front.*`, `feed.*`) | open | post | n/a |
+| BL-166 (G-TAG-PAGE-SLOW-AT-SCALE) | A tag page (`/blog/tag/topic-1`, about 80,000 posts tagged) takes 214 ms at the median at 20,000,000 posts, against 12 ms for an item page on the same site; it runs 15 statements warm in `performance_test`. Not explained yet; the gather selects posts by a tag held in `fields`. **BG11p7:** the counting scan (B399) was the likely cause, not measured at scale: it read up to 1,000 candidates by `OFFSET` from the field index to place the page and count the total, then read the page again. A tag page now reads `item_tag_index` by keyset, a batch of the page and one more entry, with no total and no count: one statement where there were two, so `performance_test` records 14 statements cold and 9 warm for a visitor (15 and 10 before; the 15 above is the cold count), 19 and 12 signed in (20 and 13). Latency at 20,000,000 posts not measured again. | the `trovato_blog` tag gather; `crates/kernel/src/gather/tag_cursor.rs` | fixed | closed | n/a |
+| BL-167 (G-LISTINGS-COST-FOUR-ITEM-PAGES) | The front page and the feed each take 40 to 43 ms at the median at 20,000,000 posts, four times an item page (10 ms), and the front page runs 14 statements warm and 16 cold for a signed-out visitor (`performance_counts/`). These are the budgets BG11 starts from. | `crates/kernel/tests/fixtures/performance_counts/` (`front.*`, `feed.*`) | open | post | n/a |
 | BL-168 (G-LOG-LINES-CARRY-URLS-AND-KEYS) | Four log lines carry what the telemetry spans are kept free of. Outgoing request warnings log the full URL, query string included; a Redis set failure logs the full cache key; the AI assist error logs reqwest's error, which carries the URL; sqlx's slow statement warning logs the whole SQL text, with any literal `format!` built into it. None was introduced by BG14; the spans, metrics and `Server-Timing` are checked by `telemetry_privacy_test`, the log at warn level is not. | `crates/kernel/src/host/http.rs:145-266`; `crates/kernel/src/cache/mod.rs:88`; `crates/kernel/src/routes/api_ai_assist.rs:159`; sqlx's `QueryLogger` | open | 1.0.x | n/a |
 | BL-169 (G-FRONT-PAGE-LOOKUP-UNCOUNTED) | The front page's path lookup runs before the request profile starts, so its one statement on a cold `/` is in no count, no span and no `Server-Timing`. | `crates/kernel/src/routes/front.rs` (`with_front_page`, outside `track_request_timing`) | open | post | n/a |
 | BL-170 (G-SQLX-EVENT-BUILT-PER-STATEMENT) | With the query listener installed, sqlx builds its statement event (the summary and a copy of the SQL) for every statement, in a request or not, whenever `RUST_LOG` has no DEBUG directive: `tracing-subscriber`'s per-layer filters cannot make `enabled!` say no for one layer. Under the default `RUST_LOG` of the time (`tower_http=debug`, until B428) sqlx already did this before BG14 through the `log` bridge. A listener that is a whole subscriber of its own, or an upstream change, would remove it. | `crates/kernel/src/telemetry/query_listener.rs` (module docs) | open | post | n/a |
@@ -624,15 +624,16 @@ row.
 
 ## Tally
 
-123 distinct findings after merging duplicates. By status: 82 open, 5 partly fixed
-(BL-03, BL-06, BL-07, BL-21, BL-25), 33 fixed, 2 that do not reproduce, and 1 decided
-(BL-109). By class: 23 proposed to block 1.0, 33 to ship in 1.0.x, 32 to wait until
-after 1.0, and 34 closed. The two partitions cross at three rows: of the two that do
+123 distinct findings after merging duplicates. By status: 81 open, 5 partly fixed
+(BL-03, BL-06, BL-07, BL-21, BL-25), 34 fixed, 2 that do not reproduce, and 1 decided
+(BL-109). By class: 23 proposed to block 1.0, 32 to ship in 1.0.x, 32 to wait until
+after 1.0, and 35 closed. The two partitions cross at three rows: of the two that do
 not reproduce, BL-14 is closed and BL-71 stays in 1.0.x until two consecutive runs
 on one database confirm it; and BL-02 is fixed in the kernel and stays in 1.0 for
-the SDK half its row names. So the 34 closed are 30 of the first 31 fixed, BL-14,
-BL-109, BL-82 and BL-83 (the two latter fixed by B358, see below). Everything not
-closed — 89 rows — is what "open" means in the paragraph
+the SDK half its row names. So the 35 closed are 30 of the first 31 fixed, BL-14,
+BL-109, BL-82 and BL-83 (the two latter fixed by B358, see below), and BL-166
+(fixed by BG11p7). Everything not
+closed — 88 rows — is what "open" means in the paragraph
 above, and the five partly fixed rows are inside it, each one open on the half its
 row names.
 

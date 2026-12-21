@@ -1,0 +1,67 @@
+# Italian for the interface the theme demo's farm stay shows (the venue site
+# of `trovato generate --demo themes`), so its Italian pages are Italian:
+#   trovato locale import --language it assets/demo/it.po
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "(quick actions)"
+msgstr "(azioni rapide)"
+
+msgid "Address"
+msgstr "Indirizzo"
+
+msgid "Book"
+msgstr "Prenota"
+
+msgid "Call"
+msgstr "Chiama"
+
+msgid "Colour scheme"
+msgstr "Schema di colori"
+
+msgid "Dark"
+msgstr "Scuro"
+
+msgid "Device"
+msgstr "Dispositivo"
+
+msgid "Directions in Apple Maps"
+msgstr "Indicazioni stradali con Apple Maps"
+
+msgid "Find on OpenStreetMap"
+msgstr "Trova su OpenStreetMap"
+
+msgid "Light"
+msgstr "Chiaro"
+
+msgid "Login"
+msgstr "Accedi"
+
+msgctxt "navigation"
+msgid "Main"
+msgstr "Principale"
+
+msgid "Menu"
+msgstr "Menu"
+
+msgid "Message"
+msgstr "Messaggio"
+
+msgid "More"
+msgstr "Altro"
+
+msgid "News"
+msgstr "Notizie"
+
+msgid "Opening hours"
+msgstr "Orari di apertura"
+
+msgid "Quick actions"
+msgstr "Azioni rapide"
+
+msgid "Skip to main content"
+msgstr "Vai al contenuto principale"
+
+msgid "© {site}. Powered by Trovato."
+msgstr "© {site}. Realizzato con Trovato."

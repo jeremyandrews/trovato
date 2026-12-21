@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! `trovato generate --demo themes` (BG27fa): the five demo sites every
+//! `trovato generate --demo themes` (BG27fa): the six demo sites every
 //! theme's screenshots and accessibility checks read, written once, into an
 //! empty database only.
 //!
@@ -99,10 +99,10 @@ async fn rows(pool: &sqlx::PgPool) -> Vec<i64> {
     counts
 }
 
-/// On an empty database the demo writes the five sites with what each is
+/// On an empty database the demo writes the six sites with what each is
 /// for; a second run writes nothing.
 #[test]
-fn the_demo_writes_five_sites_once() {
+fn the_demo_writes_six_sites_once() {
     run_test(async {
         let (_db, _uploads, app) = app("demo").await;
         let assets = common::project_root().join("assets/demo");
@@ -191,7 +191,34 @@ fn the_demo_writes_five_sites_once() {
             "each tag's hierarchy row is in the tag's site"
         );
 
-        for machine in ["sailing", "family", "kernel", "photos", "magazine"] {
+        // The farm stay (B244a): its posts and gallery photos, four price
+        // items, its `venue` variable and the booking page's alias in both
+        // languages.
+        let venue = site(pool, "venue.demo.test").await;
+        assert_eq!(
+            (venue.posts, venue.with_image, venue.sticky),
+            (10, 8, 1),
+            "{venue:?}"
+        );
+        let (prices, has_venue, book_aliases): (i64, bool, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM item i WHERE i.tenant_id = d.tenant_id \
+               AND i.type = 'price'), \
+               EXISTS (SELECT 1 FROM site_config c WHERE c.tenant_id = d.tenant_id \
+               AND c.key = 'venue'), \
+               (SELECT count(*) FROM url_alias a WHERE a.tenant_id = d.tenant_id \
+               AND a.alias = '/book') \
+             FROM tenant_domain d WHERE d.hostname = 'venue.demo.test'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (prices, has_venue, book_aliases),
+            (4, true, 2),
+            "four prices, the venue, /book in English and Italian"
+        );
+
+        for machine in ["sailing", "family", "kernel", "photos", "magazine", "venue"] {
             let tenant: uuid::Uuid =
                 sqlx::query_scalar("SELECT tenant_id FROM tenant_domain WHERE hostname = $1")
                     .bind(format!("{machine}.demo.test"))

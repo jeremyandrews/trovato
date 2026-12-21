@@ -25,6 +25,8 @@
 //! Requires Postgres and Redis.
 
 mod common;
+#[path = "common/route_walk.rs"]
+mod route_walk;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -109,92 +111,27 @@ struct Write {
 /// Every `.route("path", get(..).post(..))` under `src`, one entry per write
 /// method.
 fn registered_writes() -> (Vec<Write>, usize) {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    let mut stack = vec![root];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
+    let routes = route_walk::registered_routes();
     let mut writes = BTreeSet::new();
-    let mut routes = BTreeSet::new();
-    for file in files {
-        let text = std::fs::read_to_string(&file).unwrap();
-        let name = file.file_name().unwrap().to_string_lossy().into_owned();
-        let mut rest = text.as_str();
-        while let Some(at) = rest.find(".route(") {
-            rest = &rest[at + ".route(".len()..];
-            let Some(open) = rest.find('"') else { break };
-            // Only a literal path directly after the paren.
-            if !rest[..open].trim().is_empty() {
-                continue;
-            }
-            let Some(close) = rest[open + 1..].find('"') else {
-                break;
-            };
-            let path = rest[open + 1..open + 1 + close].to_string();
-            // The call ends at its matching paren.
-            let mut depth = 1usize;
-            let after_path = open + 1 + close + 1;
-            let mut end = rest.len();
-            for (i, c) in rest[after_path..].char_indices() {
-                let i = after_path + i;
-                match c {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = i;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let call = &rest[after_path..end];
-            routes.insert(path.clone());
-            for method in WRITE_METHODS {
-                let has = call.starts_with(&format!(",{method}("))
-                    || call.contains(&format!(", {method}("))
-                    || call.contains(&format!("\n{method}("))
-                    || call.contains(&format!(".{method}("))
-                    || call.contains(&format!("\n            {method}("));
-                if has {
-                    writes.insert(Write {
-                        method: method.to_uppercase(),
-                        path: path.clone(),
-                        file: name.clone(),
-                    });
-                }
+    for route in &routes {
+        let call = route.call.as_str();
+        for method in WRITE_METHODS {
+            let has = call.starts_with(&format!(",{method}("))
+                || call.contains(&format!(", {method}("))
+                || call.contains(&format!("\n{method}("))
+                || call.contains(&format!(".{method}("))
+                || call.contains(&format!("\n            {method}("));
+            if has {
+                writes.insert(Write {
+                    method: method.to_uppercase(),
+                    path: route.path.clone(),
+                    file: route.file.clone(),
+                });
             }
         }
     }
-    (writes.into_iter().collect(), routes.len())
-}
-
-fn concrete(path: &str) -> String {
-    let mut out = String::new();
-    let mut rest = path;
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let close = rest[open..].find('}').map_or(rest.len(), |c| open + c + 1);
-        let name = &rest[open + 1..close.saturating_sub(1)];
-        out.push_str(if name.starts_with('*') {
-            "x"
-        } else {
-            "00000000-0000-0000-0000-000000000001"
-        });
-        rest = &rest[close..];
-    }
-    out.push_str(rest);
-    out
+    let paths: BTreeSet<&str> = routes.iter().map(|r| r.path.as_str()).collect();
+    (writes.into_iter().collect(), paths.len())
 }
 
 fn is_public(path: &str) -> bool {
@@ -254,7 +191,7 @@ async fn send(app: &TestApp, write: &Write, bearer: Option<&str>) -> Answer {
     );
     let mut builder = Request::builder()
         .method(write.method.as_str())
-        .uri(concrete(&write.path))
+        .uri(route_walk::concrete_path(&write.path))
         .header("x-forwarded-for", &ip)
         .header(header::CONTENT_TYPE, "application/json");
     let mut cookies = String::new();

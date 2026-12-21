@@ -269,7 +269,7 @@ pub fn refusal_for(viewer: &UserContext, reason: impl Into<String>) -> crate::er
 
 /// Inject site-wide context variables into a Tera context.
 ///
-/// Adds: `site_name`, `site_slogan`, `menus`, `user_authenticated`, `user_name`
+/// Adds: `site_name`, `site_slogan`, `venue` (when the site sets one), `menus`, `user_authenticated`, `user_name`
 /// (signed-in only), `current_path`,
 /// `regions` (region name to its tiles' HTML), `region_list`, and the older
 /// `header_tiles`, `navigation_tiles`, `sidebar_tiles`, `footer_tiles`
@@ -406,6 +406,13 @@ pub async fn inject_site_context_for(
         &state.languages().prefix(&active_language),
     );
 
+    // A venue theme's details (`theme::venue`), from the settings read above.
+    if let Some(venue) = all_config.get("venue").and_then(|value| {
+        crate::theme::venue::Venue::read(value, &active_language, &state.default_language())
+    }) {
+        context.insert("venue", &venue);
+    }
+
     // The address as asked for, kept beside `current_path` rather than instead
     // of it. A route that knows the original sets it before calling this; the
     // fallback is `current_path`, which is right for every route that is never
@@ -507,9 +514,9 @@ pub async fn inject_site_context_for(
         context.insert("stage_preview", &banner);
     }
 
-    let mut user_roles = vec!["anonymous user".to_string()];
+    let mut user_roles = vec![crate::models::role::well_known::ANONYMOUS_MACHINE_NAME.to_string()];
     if viewer.authenticated {
-        user_roles.push("authenticated user".to_string());
+        user_roles.push(crate::models::role::well_known::AUTHENTICATED_MACHINE_NAME.to_string());
     }
     if viewer.is_admin() {
         user_roles.push("administrator".to_string());

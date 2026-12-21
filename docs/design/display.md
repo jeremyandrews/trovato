@@ -1273,7 +1273,7 @@ Departures from the text above:
   reference kind (items, categories) per reference depth, at most three
   depths, plus the constant extras a spread declares (the letter bar),
   whatever N is. `performance_test` pins this two ways. It pins absolute
-  counts, as it does for every page (`crates/kernel/tests/fixtures/performance_counts.toml`):
+  counts, as it does for every page (`crates/kernel/tests/fixtures/performance_counts/`):
   each display page's statements, cache lookups and plugin calls are recorded
   exactly, and the expected display share (the batched loads above, zero
   plugin calls beyond the gather's own access pass) is written beside them.

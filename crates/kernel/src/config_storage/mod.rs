@@ -685,6 +685,14 @@ pub trait ConfigStorage: Send + Sync {
         None
     }
 
+    /// Load what the category tag taps need, before an import writes a tag
+    /// or a stage: a storage that loads the plugins only when an import
+    /// needs them loads them here, and fails when it cannot, so no tag is
+    /// written without the taps it should call. A no-op otherwise.
+    async fn prepare_taps(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether the install this storage writes resolves sites by host
     /// (`host` mode), where each site's own gathers are served apart: what
     /// config import compares feed paths by. `false` (a single site, every

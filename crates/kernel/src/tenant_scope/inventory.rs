@@ -382,6 +382,13 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "gather_export_job",
+        kind: TableKind::Both,
+        export: ExportKey::NotExported,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "gather_query",
         kind: TableKind::Both,
         export: ExportKey::OwnTenantId,
@@ -453,6 +460,27 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "inbound_endpoint",
+        kind: TableKind::Operator,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "inbound_event",
+        kind: TableKind::Both,
+        export: ExportKey::NotExported,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "inbound_route",
+        kind: TableKind::Both,
+        export: ExportKey::NotExported,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "item",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
@@ -468,6 +496,17 @@ pub const TABLES: &[TableEntry] = &[
         export: ExportKey::ViaItem,
         violation: None,
         lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "item_aggregate",
+        kind: TableKind::Site,
+        export: ExportKey::Rebuilt,
+        violation: None,
+        lists: Lists {
+            site_tagged: true,
+            kernel_written: true,
+            ..Lists::NONE
+        },
     },
     TableEntry {
         name: "item_counter",
@@ -532,6 +571,17 @@ pub const TABLES: &[TableEntry] = &[
         violation: None,
         lists: Lists {
             per_site: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
+        name: "item_tag_index",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            site_tagged: true,
+            kernel_written: true,
             ..Lists::NONE
         },
     },
@@ -945,6 +995,13 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
+        name: "tlt_marker",
+        kind: TableKind::Fixture,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "tool_invocation",
         kind: TableKind::Site,
         export: ExportKey::ViaUser,
@@ -1123,6 +1180,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "config_stage_association",
     "config_translation",
     "data_export_job",
+    "gather_export_job",
     "doc_ingest_mapping",
     "doc_ingest_status",
     "editing_lock",
@@ -1138,7 +1196,10 @@ pub const EXPORT_ORDER: &[&str] = &[
     "group_type",
     "image_style",
     "import_job",
+    "inbound_event",
+    "inbound_route",
     "item_accessibility",
+    "item_aggregate",
     "item_counter",
     "item_embed_state",
     "item_embed_status",
@@ -1146,6 +1207,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "item_field_index",
     "item_reference",
     "item_revision",
+    "item_tag_index",
     "item_translation",
     "item_unique",
     "lens_config",
@@ -1572,13 +1634,16 @@ mod tests {
 
     #[test]
     fn the_registry_counts_are_the_designs_with_its_corrections() {
-        // The design's Inventory said 82 site, 17 both, 15 operator (16 with `background_turn`) and 9
+        // The design's Inventory said 82 site, 17 both (18 with `gather_export_job`), 15 operator (16 with `background_turn`) and 9
         // fixtures; `item_embed_state` (plugin `trovato_semantic`) is the
         // one site table added since it was written; `item_kind` (BG11 part 5a) is
-        // an operator table beside `item_type`.
-        assert_eq!(count(TableKind::Site), 83);
-        assert_eq!(count(TableKind::Both), 17);
-        assert_eq!(count(TableKind::Operator), 17);
-        assert_eq!(count(TableKind::Fixture), 9);
+        // an operator table beside `item_type`; `item_aggregate` and
+        // `item_tag_index` (BG11 part 7) are site tables; the inbound tables
+        // (B484a) are two both and one operator; `gather_export_job` (BG11
+        // part 15) is a both table.
+        assert_eq!(count(TableKind::Site), 85);
+        assert_eq!(count(TableKind::Both), 20);
+        assert_eq!(count(TableKind::Operator), 18);
+        assert_eq!(count(TableKind::Fixture), 10);
     }
 }

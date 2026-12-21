@@ -34,6 +34,8 @@ runs, so a target that is not here may still collide on a later run.
 
 The counts are of the two first runs. BG106b added 51 rows for targets it
 changed for the same reasons; each class section gives the new total.
+BG106e found one more class, outside those runs:
+[lock order across sites](#lock-order-across-sites).
 
 ## The gate on this pull request
 
@@ -115,6 +117,8 @@ in the classes below that this pull request does not fix, and
 | `external_login_test` | `oidc_callback_matches_verified_email_and_rotates_the_login_session` | process-local lock: the registration mode under `REGISTRATION` | fixed: `SiteLock("user_registration")` (two at once: 2 of 2 processes pass in the full local pass) |
 | `field_access_group_roles_test` | `a_write_is_gated_by_the_tier_of_the_items_own_group`, `one_viewer_holds_a_different_tier_on_each_group` | process-local lock: `plugin.trovato_field_access_ref.field_rules` under `RULES` | fixed: 40 of 40 processes pass |
 | `field_access_write_test` | `a_denied_field_is_in_neither_the_revision_preview_nor_the_compare`, `creating_an_item_with_a_denied_field_is_refused`, `editing_a_denied_field_is_refused_and_the_stored_value_survives`, `the_edit_form_shows_neither_the_input_nor_the_value` | unguarded network-wide state: `trovato_field_access_ref`'s `plugin_status` row switched off after every test | fixed: the plugin's status row under `SiteLock("plugin:trovato_field_access_ref")`, alone for the build, shared for each switch-off (two at once, 20 runs: 40 of 40 processes pass) |
+| `field_constraints_test` | `an_update_is_judged_again_against_the_locked_row` | counts disturbed (BG106c): the item cache generation; the other copy's item writes bump it, which clears this process's item cache between the test's two reads, so the stale copy it needs is gone ("the premise: the cache was not told", lane B) | fixed: the test reads and updates through an `ItemService` of the app's parts with a cache of its own, which no generation watcher clears (a `SiteLock("cache_generation:items")` around the file was tried first and failed the gate once in 20: a bump sent before the lock changed hands still reached this process's watcher after it) |
+| `file_scan_slot_test` | (whole file; full selection runs [50500229207](https://github.com/jeremyandrews/trovato/actions/runs/50500229207) and [50578193883](https://github.com/jeremyandrews/trovato/actions/runs/50578193883), run 1, both lanes) | connections run out (B575ag): a `TestApp` per test, pool of 4, never closed, 13 a process beside the shared app's 25, in both copies, past the server's 100 connections; the next test's seed pool, `AppState` plugin install or `SiteConfig::set` timed out (`PoolTimedOut`). Behind it, a process-local lock: the scripted providers' variables and `plugin_status` rows under the file's `TURN` mutex | fixed: `site` closes each app's pool when the test ends; `TURN` is `SiteLock("plugin:test_file_scan")` (two at once, 20 runs: 40 of 40 processes pass) |
 | `form_pipeline_test` | `a_non_admin_editor_adds_another_value`, `b83c_the_pathauto_patterns_form_is_a_pipeline_form`, `b83c_the_site_search_forms_are_get_pipeline_forms` | state left by another target: `language_prefix_default` left on; fixture plugins switched off by `restore_plugins` | fixed: `language_prefix_default` by the writers and the fixture; refusals and submit counts under `SiteLock("form_pipeline_refusals")`; the fixture plugins' status rows under `SiteLock("plugin:form_pipeline_fixtures")`, alone for the build, shared for each switch-off (two at once, 20 runs: 40 of 40 processes pass) |
 | `front_page_test` | `a_promoted_teaser_links_its_alias_with_the_language_prefix`, `a_translated_front_page_offers_its_translations`, `front_page_set_to_a_plugin_route_renders_it`, `promoted_item_behind_newer_published_items_is_listed`, `the_admin_form_saves_only_a_path_that_resolves` | process-local lock: `site_front_page` under `FRONT_PAGE` | fixed: 40 of 40 processes pass; BG106b also: the site form post holds `SiteLock("user_registration")` and the `llms.txt` test `SiteLock("llms_txt")` (two at once: 2 of 2 processes pass in the full local pass) |
 | `gather_access_test` | `whole_fields_projection_drops_denied_fields` | unguarded network-wide state: the field access plugin's `plugin_status` row restored or deleted while the other copy builds its app | fixed: the save, enable, boot and restore of the plugin's status row as one `SiteLock("plugin:trovato_field_access_ref")` turn (two at once, 20 runs: 40 of 40 processes pass) |
@@ -186,6 +190,7 @@ in the classes below that this pull request does not fix, and
 | `redis_reuse_test` | `page_views_open_no_redis_connection_of_their_own` | process-local lock: Redis `total_connections_received`, counted under `TURN` | fixed: 40 of 40 processes pass |
 | `registration_mode_test` | `the_open_mode_opens_the_register_route`, `the_admin_only_mode_closes_the_register_route`, `saving_the_mode_removes_the_superseded_boolean`, `a_stored_closed_mode_still_closes_registration`, `registration_is_closed_by_default`, `the_registration_submission_is_gated_as_well` | process-local lock: the registration mode under `REGISTRATION` | fixed: `SiteLock("user_registration")` (two at once: 2 of 2 processes pass in the full local pass) |
 | `retention_test` | `an_expired_item_is_deleted_with_its_alias_and_search_entry_and_others_stay` | process-local lock: `enforce_retention` deletes every expired item, under `ENFORCE` | fixed: 40 of 40 processes pass |
+| `ritrovo_paired_consumer_test` | `importer_worker_runs_through_v2_drain` (full selection run [50618364439](https://github.com/jeremyandrews/trovato/actions/runs/50618364439), run 1, both lanes, seeds 1036977526 and 1036977527: "worker returned → job consumed", 2 and 0 for 1) | process-local lock (B575ag): `ritrovo_importer`'s `plugin_queue` rows under the file's `SERIAL` mutex; each copy deleted or drained the other's job. Also the importer staged under the fixed `CARGO_TARGET_TMPDIR`, which the other copy rewrote while this one loaded it | fixed: `serial` also holds `SiteLock("plugin:ritrovo_importer")` and installs the TLS provider; the importer is staged in a `tempfile::tempdir()` of its own (two at once, 20 runs: 40 of 40 processes pass) |
 | `roles_admin_test` | `the_permission_grid_links_back_and_names_each_permissions_owner` | whole-network page size: the permission grid lists every role and passes the 4 MiB read cap | fixed: the grid read under `common::GRID_BODY_CAP` (two at once: 2 of 2 processes pass in the full local pass) |
 | `scheduled_publishing_form_test` | `an_item_scheduled_through_the_form_is_published_within_a_second` | unguarded network-wide state: both copies run a timer scheduler scoped to the same plugin over the same timer table, and the plugin's status row is switched off by the other copy | fixed: the two scheduler tests hold `SiteLock("timers:trovato_scheduled_publishing")`; the status row under `SiteLock("plugin:trovato_scheduled_publishing")` (two at once, 20 runs: 40 of 40 processes pass) |
 | `scheduled_publishing_page_test` | `the_scheduled_page_lists_scheduled_items_for_the_holder_of_the_permission` | state left by another target: `scheduled_publishing_form_test` left its scheduled items, which sort ahead of this test's on the 50-row page | fixed by the writer: `scheduled_publishing_form_test` removes its items and their timers (two at once, 20 runs: 40 of 40 processes pass) |
@@ -210,22 +215,23 @@ in the classes below that this pull request does not fix, and
 | `sitemap_chunks_test` | `an_item_edited_between_two_chunk_reads_is_not_listed_twice`, `an_item_whose_exclusion_field_is_checked_is_left_out_and_its_siblings_are_not`, `an_item_written_while_the_boundary_list_is_cached_is_listed_at_once`, `the_chunks_together_list_each_item_once_newest_change_first`, `the_index_lists_one_chunk_per_chunk_size_items_with_the_newest_change` | fixed names: fixed types `b501_*`, deleted with their items by cleanup | fixed: types named by `own` with a UUIDv7's random tail; `EXCLUSIONS` is `SiteLock("sitemap_exclusions")` (two at once: 2 of 2 processes pass in the full local pass) |
 | `slots_test` | `startup_refuses_a_plugin_that_is_not_enabled`, `the_admin_refuses_to_disable_the_plugin_filling_a_slot` | process-local lock: `trovato_mail_postmark`'s `plugin_status` row under `STATUS_TURN` | fixed: 40 of 40 processes pass; sign-in accounts from `common::owned_login` (a name per call, removed by `defer_cleanup`), which a fresh database otherwise saw both copies insert at once |
 | `smtp_config_source_test` | (whole file) | process-local lock: `smtp_*` rows under `SMTP_KEYS_LOCK`; the site form posts back the registration mode | fixed: each test runs inside `SiteLock("smtp_keys")` (`hold_while`); `post_site_form` takes `common::USER_REGISTRATION` (two at once: 2 of 2 processes pass in the full local pass) |
+| `spam_moderation_test` | `a_pending_comment_stays_pending_when_classification_is_unavailable` (full selection run [50578193883](https://github.com/jeremyandrews/trovato/actions/runs/50578193883), run 1, lane B, seed 1378737104: "the job must survive to be retried") | process-local lock (B575ag): `trovato_spam`'s `plugin_queue` rows under the file's `SERIAL` mutex; the other copy's `clean_queue` or drain took this copy's job | fixed: `serial` also holds `SiteLock("plugin:trovato_spam")` around each test, and installs the TLS provider, without which the target's own binary panicked "No provider set" (two at once, 20 runs: 40 of 40 processes pass) |
 | `stage_admin_test` | `clearing_the_only_default_is_refused` | unguarded network-wide state: the default stage, moved and dropped with no lock | fixed: `SiteLock("default_stage")` around the two tests that move or clear the default (two at once: 2 of 2 processes pass in the full local pass) |
 | `stage_workflow_test` | `a_user_holding_the_transition_permission_moves_an_item`, `save_item_moves_by_the_same_rule`, `the_bulk_action_moves_only_what_the_user_may_move`, `the_items_alias_and_menu_link_move_with_it`, `the_stage_selector_lists_only_the_reachable_stages` | process-local lock: `workflow.editorial` and the default stage under `SITE_WIDE` | fixed: 40 of 40 processes pass |
 | `system_log_login_test` | `a_failed_login_logs_the_username_and_never_the_password_and_retention_caps_rows` | pattern cleanup or count: the retention cap prunes and counts the whole `system_log` | fixed: `SiteLock("system_log_prune")` around the test (two at once: 2 of 2 processes pass in the full local pass) |
 | `teaser_lens_test` | `every_teaser_says_what_it_said_before_lenses` | pattern cleanup or count: `seed_post` deletes every item titled `LIKE '%zqteasersnapshot%'` | fixed: `SiteLock("teaser_snapshot")` around the test (two at once: 2 of 2 processes pass in the full local pass) |
-| `tenant_isolation_test` | (whole file) | whole-network page size: bodies read under an 8 MiB cap | fixed: bodies read under `common::GRID_BODY_CAP` (two at once: 2 of 2 processes pass in the full local pass) |
+| `tenant_isolation_test` | (whole file); BG106e: `seed item type` (`a_network_item_type_serves_every_site_and_no_site_edits_it` and others) | whole-network page size: bodies read under an 8 MiB cap; BG106e: [lock order across sites](#lock-order-across-sites), the fixture type seed deadlocked (`40P01`) with a cleanup deleting two sites in one statement | fixed: bodies read under `common::GRID_BODY_CAP` (two at once: 2 of 2 processes pass in the full local pass); BG106e: a statement deleting sites waits, before it locks a row, for every type being made (BG96) or deleted (BG106e) (the target two at once, 20 runs: 40 of 40 processes pass, no deadlock in the server log; `principals_test` two at once, 20 runs: 40 of 40) |
 | `tenant_one_domain_test` | `tenant_a_site_lives_at_its_machine_name_under_the_apex` | fixed names: fixed site machine name `jibnotes`, deleted by the other copy's seed | fixed: a `SiteLock("tenant_one_domain_test:<test>")` per test around its fixed site (two at once: 2 of 2 processes pass in the full local pass) |
 | `text_translate_slot_test` | `a_field_the_editor_may_not_view_is_never_translated`, `a_link_title_is_translated_and_a_field_named_prefill_saves`, `the_built_in_provider_is_held_to_use_ai_and_charges_the_editor`, `the_built_in_provider_meets_the_contract`, `the_fixture_plugin_meets_the_contract` | process-local lock: `ai_providers`, `ai_defaults`, the fixture plugin's status under `TURN` | fixed: 40 of 40 processes pass |
 | `timer_plugin_test` | (whole file) | process-local lock: the fixture's timers under `SERIAL`; a scheduler in the other copy claims them too | fixed: `serial` also takes `SiteLock("plugin:test_timer")` (two at once: 2 of 2 processes pass in the full local pass) |
-| `tokenizer_parity` | `each_page_alone_matches_a_full_cli_build`, `the_stress_corpus_matches_a_full_cli_build` | not a collision: nothing shared: the fragments differ from the CLI's in both lanes, every run | not fixed |
+| `tokenizer_parity` | `each_page_alone_matches_a_full_cli_build`, `the_stress_corpus_matches_a_full_cli_build` | not a collision: nothing shared: the fragments differ from the CLI's in both lanes, every run | fixed by BG106f (#707): passes in both lanes of full selection run [50578193883](https://github.com/jeremyandrews/trovato/actions/runs/50578193883) |
 | `tools_forms_items_test` | `cloning_by_the_form_and_by_the_tool_makes_the_same_draft` | pattern cleanup or count: clones counted by `title LIKE '%B419h clone%'`, the other copy's too | fixed: clones counted by this run's own unique title (two at once: 2 of 2 processes pass in the full local pass) |
 | `trovato_ai_field_rules_test` | `a_stored_field_rule_is_applied_on_item_save`, `disabled_field_rules_skip_the_provider_and_save_the_item` | process-local lock: `ai_providers`, `ai_defaults`, `field_rules`, `ai_switch` under the file's lock; fixed type `b374_note` | fixed: 40 of 40 processes pass |
 | `tutorial_test` | `test_part01_step03_item_viewable_as_html`, `test_part01_step05_aliases_resolvable_by_middleware_lookup`, `test_part01_step05_pathauto_generates_conference_aliases` | fixed names: fixed user `tut_view` and the shared conference aliases | fixed: every test holds `SiteLock("tutorial_data")`, and the alias tests `SiteLock("pathauto_patterns")`, the name `integration_test` takes; sign-in accounts from `common::owned_login` (a name per call, removed by `defer_cleanup`), which a fresh database otherwise saw both copies insert at once (two at once, 20 runs: 40 of 40 processes pass) |
 | `update_banner_test` | `an_admin_sees_an_alarm_for_a_security_release`, `no_banner_when_the_stored_release_is_older_than_the_running_one` | process-local lock: `update_status` under `BANNER_LOCK` | fixed: 40 of 40 processes pass |
 | `upload_limits_test` | `a_refused_file_record_does_not_block_its_later_deletion`, `a_role_limit_raises_the_limit_for_its_holders`, `import_refuses_an_over_limit_file_per_record_and_continues`, `nothing_set_means_ten_mebibytes`, `the_admin_page_saves_and_validates_the_limits`, `the_anonymous_role_applies_to_the_anonymous_user`, `the_block_editor_upload_enforces_the_limit`, `the_limit_the_server_reports_to_a_form_is_the_one_enforced`, `the_shown_limit_is_reachable_by_some_allowed_type`, `the_type_limit_caps_a_role_limit` | process-local lock: `upload_limits` under `LIMITS` | fixed: 40 of 40 processes pass |
 | `url_alias_test` | every test in the file | fixed names: fixed aliases (`/about-us`, `/my-page`, `/original-path`, ...) | fixed: a `SiteLock("url_alias_test:<test>")` per test (two at once: 2 of 2 processes pass in the full local pass) |
-| `user_export_plugins_test` | `large_sets_are_complete_and_a_failed_read_is_named` | fixed names (BG106c): 501 editing locks on entity ids `n1` to `n501`, the table's whole key, in both copies (duplicate key `editing_lock_pkey`) | fixed: entity ids under a prefix from `common::owned_name` |
+| `user_export_plugins_test` | `large_sets_are_complete_and_a_failed_read_is_named`; `plugins_contribute_only_the_asking_accounts_rows` (full selection run [50500229207](https://github.com/jeremyandrews/trovato/actions/runs/50500229207), run 1, lane A, seed 539420791: `export["plugins"]["test_user_export"]` was `Null`) | fixed names (BG106c): 501 editing locks on entity ids `n1` to `n501`, the table's whole key, in both copies (duplicate key `editing_lock_pkey`); process-local lock (B575ag): the six plugins' `plugin_status` rows under the file's `PLUGIN_STATE` mutex, so the other copy's restore removed the fixture's row mid-export | fixed: entity ids under a prefix from `common::owned_name`; `PLUGIN_STATE` is `SiteLock("plugin:test_user_export")`, and each test also holds `SiteLock("plugin:trovato_record_ref")`, the record targets' name for that plugin's row (two at once, 20 runs: 40 of 40 processes pass) |
 | `user_without_mail_test` | (whole file) | unguarded network-wide state: the registration mode saved and restored by `set_registration` with no lock | fixed: `set_registration` takes `common::USER_REGISTRATION` (two at once: 2 of 2 processes pass in the full local pass) |
 | `webauthn_authentication_test` | `a_counter_regression_is_rejected_and_flags_without_revoking` | fixed names: fixed user `wa_auth_counter`, whose credentials the other copy deletes | fixed: a `SiteLock("webauthn_authentication_test:<test>")` per test around its fixed users (two at once: 2 of 2 processes pass in the full local pass) |
 | `webauthn_management_test` | every test in the file | fixed names: the fixed users `fresh_user` clears of credentials | fixed: a `SiteLock("webauthn_management_test:<test>")` per test (two at once: 2 of 2 processes pass in the full local pass) |
@@ -297,7 +303,11 @@ moved seven more files whose locks were still process-local
 (`account_created_security_test`, `external_login_test`, `plugin_mail_test`,
 `plugin_write_clears_cache_test`, `registration_mode_test`,
 `smtp_config_source_test`, `timer_plugin_test`) to `SiteLock`: 59 rows in
-this class now.
+this class then. B575ag moved three more, found by full selections on
+`main`: `ritrovo_paired_consumer_test`, `spam_moderation_test` and
+`user_export_plugins_test`: 62 rows now. `file_scan_slot_test` had one
+too, behind its connections; its row is under
+[connections run out](#connections-run-out).
 
 ## Fixed names
 
@@ -387,7 +397,9 @@ than the pools wait for (`PoolTimedOut`).
 BG106b fixed all 3 rows: `edge_cache_test` and `page_cache_test` close
 each app's pool when the test ends, and `search_index_gates_test` uses
 pools of 3, closes each fork's pool after its full build, and the shared
-index fixture uses 2 connections, not 4.
+index fixture uses 2 connections, not 4. B575ag fixed a fourth,
+`file_scan_slot_test`, the same way as the first two: it closes each app's
+pool when the test ends.
 
 ## Counts disturbed
 
@@ -398,8 +410,14 @@ of a table another copy is seeding in one long transaction.
 counted one, or hold back the xmin horizon that `VACUUM ANALYZE` needs.
 
 **Fix.** A `SiteLock` around the counted section, named for what the
-writers change. BG106b did this for 5 of the 6 rows in this class (3 first
-found and 3 more); `group_test` is still open.
+writers change. BG106b did this for all 6 rows in this class (3 first
+found and 3 more), `group_test` last. BG106c added `field_constraints_test`, which
+the gate still failed on BG106b's last head (run
+[50226782812](https://github.com/jeremyandrews/trovato/actions/runs/50226782812)):
+its stale-cache test now reads through an item service of its own, whose
+cache no watcher clears. A lock does not fix this kind: the bump is sent
+from a background task and seen on the next 250 ms poll, so it can land
+after the writer has given the lock up.
 
 ## Whole-network page size
 
@@ -443,6 +461,63 @@ the performance site. BG106b fixed the one row: each process claims one of
 Redis databases 13, 14 and 15 with a PostgreSQL advisory lock held for its
 life, and links its plugins in a directory of its own.
 
+## Lock order across sites
+
+**Shared thing.** The `system` role of every site, and its grants. Inserting a network
+item type runs `item_type_grant_system_create`, which grants `create
+<type> content` to every `system` role, network and site, `FOR KEY SHARE`
+of each role in the order it scans `roles`. Deleting a network type runs
+`item_type_revoke_system_create`, which deletes those grants across every
+site in its own scan order. Deleting a site cascades to its roles and their
+grants.
+
+**Why.** A cleanup that deleted two sites in one statement
+(`DELETE FROM tenant WHERE id = ANY($1)`) locked the first site's roles and
+grants and then waited for the second's, while a concurrent type insert or delete held
+the second and waited for the first: a deadlock. With
+`log_lock_waits = on` and `deadlock_timeout = 100ms`, 20 two process runs
+of `tenant_isolation_test` alone (before the fix) logged two:
+
+```text
+Process 2430: DELETE FROM tenant WHERE id = ANY($1)
+Process 2087: INSERT INTO item_type (...) ON CONFLICT (type) DO NOTHING ...
+  (2430 locking a tuple in "roles" in the cascade
+   DELETE FROM ONLY "public"."roles" WHERE $1 = "tenant_id";
+   2087 locking a tuple in "roles" in grant_system_create's
+   INSERT INTO role_permissions ... FOR KEY SHARE OF r)
+
+Process 5733: DELETE FROM tenant WHERE id = ANY($1)
+Process 5614: DELETE FROM item_type WHERE type = $1
+  (5733 deleting a tuple in "role_permissions" in the cascade
+   DELETE FROM ONLY "public"."role_permissions" WHERE $1 = "role_id";
+   5614 deleting one in item_type_revoke_system_create's
+   DELETE FROM role_permissions rp USING roles r ...)
+```
+
+Both times the cleanup was the victim, which a `let _ =` hid (the two
+sites stayed behind); in CI (run 50317935248, shard 6, and B432's shard 2)
+and in BG96's flake gate the type seed was, and `.expect("seed item type")`
+failed. The multi-site deletes were in `tenant_isolation_test` (three),
+`group_access_agreement_test`, `group_listing_leak_test` and
+`background_fairness_test`. No product code deletes a site today, but the
+rule belongs to the database, not to the callers: an operator's script or
+a later site deletion command would meet the same triggers.
+
+**Fix.** One advisory lock, `(96, 1)`, orders the two sides. A statement
+deleting sites takes it alone before it locks any row
+(`tenant_delete_waits_for_grants`, a statement trigger), and every writer of
+every site's `system` grants takes it shared before it touches one:
+`grant_system_create` since BG96 (#654, migration
+`20261231003401_incompatible_role_machine_names.sql`), and
+`item_type_revoke_system_create` since BG106e (migration
+`20261231003501_revoke_system_create_waits_for_site_deletes.sql`). The
+reproduction above ran before either. `principals_test`'s
+`deleting_sites_waits_for_a_type_being_made_before_it_locks_a_role` and
+`deleting_sites_waits_for_a_type_being_deleted_before_it_locks_a_grant`
+hold a type write open, start a two-site delete, and assert it waits on that
+lock and that transaction; without the BG106e migration the second waits on
+a `role_permissions` row instead.
+
 ## Not a collision
 
 `tokenizer_parity` (pagefind harness) failed identically in both lanes on
@@ -450,6 +525,7 @@ both runs: 59 of 70 index files, mostly `fragment/*.pf_fragment`, differ
 from a full `pagefind` CLI build. Its output directories are per process.
 It needs `PAGEFIND_BIN`, which the gate sets and most local runs do not, so
 it is a real byte difference the gate exposes. Its own investigation.
+BG106f (#707) fixed the difference; it passes in both lanes since.
 
 ## BG106b status
 

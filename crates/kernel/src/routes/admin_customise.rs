@@ -8,12 +8,13 @@
 
 use crate::content::submission::PostedForm;
 use axum::extract::{Extension, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use tower_sessions::Session;
 use uuid::Uuid;
 
@@ -22,7 +23,7 @@ use crate::models::tenant::{DEFAULT_TENANT_ID, TenantContext};
 use crate::models::{SiteConfig, User};
 use crate::state::AppState;
 use crate::theme::accent;
-use crate::theme::choice::{self, SETTINGS_PREFIX, WriteError, Writer};
+use crate::theme::choice::{self, SETTINGS_PREFIX, SiteTheme, WriteError, Writer};
 use crate::theme::colour_name;
 use crate::theme::derive;
 use crate::theme::palette::Mode;
@@ -33,7 +34,7 @@ use super::admin_appearance::PERMISSION;
 use super::admin_form;
 use super::helpers::{
     render_admin_template, render_error, render_forbidden, render_not_found, render_server_error,
-    require_csrf, require_login,
+    require_csrf, require_csrf_header, require_login,
 };
 
 const BASE: &str = "/admin/appearance";
@@ -48,6 +49,7 @@ pub fn router() -> Router<AppState> {
             get(customise).post(customise_submit),
         )
         .route(&format!("{BASE}/customise/accent"), get(accent_fragment))
+        .route(&format!("{BASE}/preview"), post(preview))
 }
 
 /// Who is asking, and for which site.
@@ -184,7 +186,7 @@ fn refused(e: WriteError, key: &str) -> Response {
         WriteError::NotAllowed(m) => render_forbidden(&m),
         WriteError::Refused(m) => render_error(&m),
         WriteError::Storage(e) => {
-            tracing::error!(error = %e, key, "failed to save a theme choice");
+            tracing::error!(error = %e, key, "failed to check or save a theme choice");
             render_server_error("The theme could not be saved.")
         }
     }
@@ -207,6 +209,19 @@ impl Wanted {
             own: saved.custom_palette.clone(),
         }
     }
+
+    /// The settings to store: what is saved, with the screen's own options
+    /// replaced.
+    fn values(&self, saved: &ThemeSettings) -> Value {
+        let mut values = saved.to_stored()["values"].clone();
+        values["scheme"] = json!(self.scheme.as_str());
+        if let Some(palette) = &self.palette {
+            values["palette"] = json!(palette);
+        }
+        values["accent"] = json!(self.accent.clone().unwrap_or_default());
+        values["custom_palette"] = self.own.as_ref().map_or(json!(""), |own| json!(own));
+        values
+    }
 }
 
 /// The fields of the form, and of the accent fragment's query.
@@ -226,6 +241,21 @@ struct Fields {
 }
 
 impl Fields {
+    fn posted(posted: &PostedForm) -> Self {
+        let field = |name: &str| posted.get(name).map(str::to_string);
+        Self {
+            theme: field("theme").unwrap_or_default(),
+            palette: field("palette"),
+            accent: field("accent"),
+            accent_custom: field("accent_custom"),
+            scheme: field("scheme"),
+            colours: field("colours"),
+            own_page: field("own_page"),
+            own_text: field("own_text"),
+            own_accent: field("own_accent"),
+        }
+    }
+
     fn wanted(&self, saved: &ThemeSettings) -> Result<Wanted, &'static str> {
         let own = match self.colours.as_deref() {
             None => saved.custom_palette.clone(),
@@ -613,20 +643,9 @@ async fn customise_submit(
         Err(refusal) => return refusal,
     };
     let posted = PostedForm(pairs);
-    let field = |name: &str| posted.get(name).unwrap_or_default().to_string();
     let form = Submit {
-        op: field("op"),
-        fields: Fields {
-            theme: field("theme"),
-            palette: posted.get("palette").map(str::to_string),
-            accent: posted.get("accent").map(str::to_string),
-            accent_custom: posted.get("accent_custom").map(str::to_string),
-            scheme: posted.get("scheme").map(str::to_string),
-            colours: posted.get("colours").map(str::to_string),
-            own_page: posted.get("own_page").map(str::to_string),
-            own_text: posted.get("own_text").map(str::to_string),
-            own_accent: posted.get("own_accent").map(str::to_string),
-        },
+        op: posted.get("op").unwrap_or_default().to_string(),
+        fields: Fields::posted(&posted),
     };
     // `admin_form::check` verifies the CSRF token, which is single use: a
     // check here first would leave it spent.
@@ -662,15 +681,7 @@ async fn customise_submit(
                 Ok(wanted) => wanted,
                 Err(message) => return render_error(message),
             };
-            // Everything the screen does not own is what is saved already.
-            let mut values = saved.to_stored()["values"].clone();
-            values["scheme"] = json!(wanted.scheme.as_str());
-            if let Some(palette) = &wanted.palette {
-                values["palette"] = json!(palette);
-            }
-            values["accent"] = json!(wanted.accent.clone().unwrap_or_default());
-            values["custom_palette"] = wanted.own.as_ref().map_or(json!(""), |own| json!(own));
-            match try_write(&state, &who, &key, values).await {
+            match try_write(&state, &who, &key, wanted.values(&saved)).await {
                 Ok(()) => {}
                 // The screen again, as posted, with the reason: nothing was saved.
                 Err(WriteError::Refused(reason)) => {
@@ -697,8 +708,105 @@ async fn customise_submit(
         }
         _ => return render_error("Unknown action."),
     };
+    // Saved, discarded or reset: what was previewed is gone either way.
+    if let Err(e) = session.remove_value(&preview_key(who.tenant)).await {
+        tracing::warn!(error = %e, "failed to clear a theme preview");
+    }
     admin_form::submitted(&state, &who.user, &form_state, &posted).await;
     Redirect::to(&customise_url(&theme.machine_name, outcome)).into_response()
+}
+
+/// The session key of the owner's unsaved settings for `tenant` (themes part
+/// (l)): the only place they are kept.
+fn preview_key(tenant: Uuid) -> String {
+    format!("theme_preview.{tenant}")
+}
+
+/// What [`preview`] keeps in the session.
+#[derive(Serialize, Deserialize)]
+struct Unsaved {
+    theme: String,
+    /// As [`ThemeSettings::to_stored`] writes them.
+    settings: Value,
+}
+
+/// POST /admin/appearance/preview: the controls as they stand, checked as a
+/// save checks them, kept in the session for `/_theme/preview`. The token
+/// comes in the `X-CSRF-Token` header and is spent like any other; the answer
+/// carries the next one, which the following preview, or the Save, sends.
+async fn preview(
+    State(state): State<AppState>,
+    session: Session,
+    tenant: Option<Extension<TenantContext>>,
+    headers: HeaderMap,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let who = match require_themer(&state, &session, tenant).await {
+        Ok(who) => who,
+        Err(refusal) => return refusal,
+    };
+    if let Err(refusal) = require_csrf_header(&session, &headers).await {
+        return refusal.into_response();
+    }
+    let posted = PostedForm(pairs);
+    let fields = Fields::posted(&posted);
+    let Some(theme) = available(&state, &who, &fields.theme).await else {
+        return render_not_found();
+    };
+    let saved = match saved_settings(&state, who.tenant, &theme).await {
+        Ok(saved) => saved,
+        Err(refusal) => return refusal,
+    };
+    let values = match fields.wanted(&saved) {
+        Ok(wanted) => wanted.values(&saved),
+        Err(message) => return render_error(message),
+    };
+    let key = preview_key(who.tenant);
+    let settings = match choice::check_settings(
+        state.db(),
+        &state.theme().themes(),
+        who.tenant,
+        &theme.machine_name,
+        &values,
+    )
+    .await
+    {
+        Ok((_, settings)) => settings,
+        Err(e) => return refused(e, &key),
+    };
+    let unsaved = Unsaved {
+        theme: theme.machine_name,
+        settings: settings.to_stored(),
+    };
+    match session.insert(&key, unsaved).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to keep a theme preview");
+            render_server_error("The preview could not be kept.")
+        }
+    }
+}
+
+/// The theme `tenant` is previewed with in this session: the unsaved one,
+/// else the saved one.
+pub(super) async fn previewed_theme(
+    state: &AppState,
+    session: &Session,
+    tenant: Uuid,
+) -> SiteTheme {
+    let unsaved = session
+        .get::<Unsaved>(&preview_key(tenant))
+        .await
+        .ok()
+        .flatten();
+    match unsaved.and_then(|u| Some((state.theme().theme(&u.theme)?, u.settings))) {
+        Some((theme, stored)) => SiteTheme::unlinked(
+            theme.machine_name,
+            Arc::new(ThemeSettings::read(&theme.schema, &stored).0),
+            &theme.schema,
+        ),
+        None => state.theme().site_theme(tenant),
+    }
 }
 
 /// GET /admin/appearance/customise/accent: the accent section for the

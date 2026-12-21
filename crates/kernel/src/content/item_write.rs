@@ -12,10 +12,27 @@
 //! `ON DELETE CASCADE`.
 //!
 //! The effects: the unique field claims (`item_unique`,
-//! [`crate::content::unique`]) and the item reference index
-//! (`item_reference`, [`crate::content::references`]). Later parts add theirs
-//! here, beside them, not in each writer: aggregate deltas and tag parent
-//! edges.
+//! [`crate::content::unique`]), the item reference index
+//! (`item_reference`, [`crate::content::references`]), whose `File` values
+//! name the media items [`crate::content::media::adopt_files`] gave their
+//! files just before, in the same transaction, and the tag index with
+//! its aggregate deltas (`item_tag_index` and `item_aggregate`,
+//! [`crate::aggregate`]). Later parts add theirs here, beside them, not in
+//! each writer: tag parent edges.
+//!
+//! ## Aggregates
+//!
+//! A write of the row (not a stage revision) whose type has a field that
+//! holds tags rewrites the item's tag index rows when its tags, or what
+//! decides whether it is listed (its status, stage and date: [`Listing`]),
+//! may have changed, and each row added or removed moves its tag's `tagged`
+//! count by one ([`crate::aggregate::apply`]). Whether the item is listed is
+//! read from the row as the write left it. A writer that knows the row's
+//! listing before and after ([`apply_row_effects_listed`]) skips the rewrite
+//! when neither the tags nor the listing changed; any other writer's write
+//! of the row reads it again. An item delete releases its rows and their
+//! counts first ([`crate::aggregate::tag_index`]); the foreign keys'
+//! cascades are the fallback.
 //!
 //! ## Unique claims
 //!
@@ -48,6 +65,7 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::aggregate::tag_index;
 use crate::content::field_values::{FieldValueError, InvalidFieldValues};
 use crate::content::references;
 use crate::content::unique::{self, UniqueField};
@@ -90,6 +108,18 @@ impl WriteStage {
 /// before its holder could be read.
 const CLAIM_ATTEMPTS: usize = 3;
 
+/// What decides whether a row is listed under its tags: its status, its
+/// stage and its date ([`apply_row_effects_listed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listing {
+    /// The row's `status`.
+    pub status: i16,
+    /// The row's `stage_id`.
+    pub stage_id: Uuid,
+    /// The row's `created`.
+    pub created: i64,
+}
+
 /// Apply the side effects of one item write, inside its transaction on
 /// `conn`, after the write's own statements. The caller holds the item's row
 /// lock (`FOR UPDATE`, or the write's own `UPDATE` of the row), so two writes
@@ -100,20 +130,24 @@ const CLAIM_ATTEMPTS: usize = 3;
 /// create); `new` is what the write leaves (`None` when the holder goes: a
 /// discarded stage revision). `stage` says which holder the write is.
 ///
-/// A write of the row that leaves the type and fields as they were runs no
-/// statement. A stage save that does reads the type's field definitions
-/// (one statement), and writes the stage's references when the type has a
-/// field that names items: on the stage's first save they are what it
-/// continues from Live, and they stay the stage's when Live changes. Any
-/// other write takes the type's shared unique lock and then reads the
+/// A write of the row that leaves the type and fields as they were reads the
+/// type's field definitions and rewrites the item's tag index rows when the
+/// type has a field that holds tags (two statements, a third when a count
+/// moves), since its status or stage may have changed: a writer that knows
+/// they did not says so through [`apply_row_effects_listed`], and runs no
+/// statement. A stage save that leaves them as they were reads the type's
+/// field definitions (one statement), and writes the stage's references when
+/// the type has a field that names items: on the stage's first save they are
+/// what it continues from Live, and they stay the stage's when Live changes.
+/// Any other write takes the type's shared unique lock and then reads the
 /// type's field definitions (two statements), whatever the writer read
 /// before its transaction: a definition that turns `unique` on takes the
 /// lock exclusively (the `item_unique_definition_guard` trigger), so it
 /// either committed before and is read here, or waits for this write and
 /// then sees its values. The definitions are those of the item's own site,
 /// whichever host the write came from. A type with neither a unique field
-/// nor a field that names items stops there; one whose references are as
-/// they were writes none.
+/// nor a field that names items nor one that holds tags stops there; one
+/// whose references and tags are as they were writes none.
 ///
 /// # Errors
 ///
@@ -126,6 +160,23 @@ pub async fn apply_row_effects(
     new: Option<ItemRow<'_>>,
     stage: WriteStage,
 ) -> Result<()> {
+    apply_row_effects_listed(conn, old, new, stage, None).await
+}
+
+/// [`apply_row_effects`] for a writer that knows the row's [`Listing`]
+/// before and after the write (`listing`, `(before, after)`): when they are
+/// equal and the type and fields are as they were, no statement runs.
+///
+/// # Errors
+///
+/// As [`apply_row_effects`].
+pub async fn apply_row_effects_listed(
+    conn: &mut PgConnection,
+    old: Option<ItemRow<'_>>,
+    new: Option<ItemRow<'_>>,
+    stage: WriteStage,
+    listing: Option<(Listing, Listing)>,
+) -> Result<()> {
     let Some(new) = new else {
         // The holder went: what it alone held is released. An item delete
         // needs nothing: its claims and references go by the foreign keys'
@@ -135,6 +186,10 @@ pub async fn apply_row_effects(
         }
         return Ok(());
     };
+    // Whether the row's listing under its tags may have moved: a write of
+    // the row whose writer did not say it stayed.
+    let relisted =
+        stage == WriteStage::Row && listing.is_none_or(|(before, after)| before != after);
     if let Some(old) = old
         && old.item_type == new.item_type
         && (std::ptr::eq(old.fields, new.fields) || old.fields == new.fields)
@@ -149,7 +204,17 @@ pub async fn apply_row_effects(
                     .await?;
             if references::has_reference_fields(&definitions) {
                 let wanted = references::references_in(new.fields, &definitions);
-                references::write(conn, new.id, Some(stage), &wanted).await?;
+                let files = references::file_fields(&definitions);
+                references::write(conn, new.id, Some(stage), &wanted, &files).await?;
+            }
+        } else if relisted {
+            // Same tags; the status, stage or date may have moved.
+            let definitions =
+                crate::content::file_refs::load_item_field_definitions(conn, new.id, new.item_type)
+                    .await?;
+            if tag_index::has_tag_fields(&definitions) {
+                let tags = tag_index::tags_in(new.fields, &definitions);
+                tag_index::sync(conn, &[(new.id, tags)]).await?;
             }
         }
         return Ok(());
@@ -166,7 +231,44 @@ pub async fn apply_row_effects(
     if !fields.is_empty() || retyped {
         claim_effects(conn, old, new, stage, &fields, retyped).await?;
     }
-    reference_effects(conn, old, new, stage, &definitions, retyped).await
+    reference_effects(conn, old, new, stage, &definitions, retyped).await?;
+    tag_effects(conn, old, new, stage, &definitions, retyped, relisted).await
+}
+
+/// The tag index rows and `tagged` counts of one write of the row
+/// ([`apply_row_effects`]): rewritten when the type holds tags (or the write
+/// changed the type) and the tags or the listing may have changed. A stage
+/// revision lists nothing until its publish writes the row.
+async fn tag_effects(
+    conn: &mut PgConnection,
+    old: Option<ItemRow<'_>>,
+    new: ItemRow<'_>,
+    stage: WriteStage,
+    definitions: &[trovato_sdk::types::FieldDefinition],
+    retyped: bool,
+    relisted: bool,
+) -> Result<()> {
+    if stage != WriteStage::Row {
+        return Ok(());
+    }
+    let holds_tags = tag_index::has_tag_fields(definitions);
+    if !holds_tags && !retyped {
+        return Ok(());
+    }
+    let wanted = if holds_tags {
+        tag_index::tags_in(new.fields, definitions)
+    } else {
+        BTreeSet::new()
+    };
+    let unchanged = match old {
+        Some(o) => !retyped && !relisted && tag_index::tags_in(o.fields, definitions) == wanted,
+        // A new item: nothing to remove.
+        None => wanted.is_empty(),
+    };
+    if unchanged {
+        return Ok(());
+    }
+    tag_index::sync(conn, &[(new.id, wanted)]).await
 }
 
 /// The unique claims of one write ([`apply_row_effects`]): claim what the
@@ -225,7 +327,10 @@ async fn reference_effects(
         return Ok(());
     }
     let wanted = references::references_in(new.fields, definitions);
+    let files = references::file_fields(definitions);
     let unchanged = match old {
+        // A media item made for a file this write attaches has had the
+        // item's rows written already (`media::adopt_files`).
         Some(o) => {
             stage == WriteStage::Row
                 && !retyped
@@ -237,13 +342,13 @@ async fn reference_effects(
     if unchanged {
         return Ok(());
     }
-    references::write(conn, new.id, stage.pending(), &wanted).await?;
+    references::write(conn, new.id, stage.pending(), &wanted, &files).await?;
     if retyped && stage == WriteStage::Row {
         // The item's open stage revisions hold their values in the new type
         // too: their rows are the new type's references.
         for (stage_id, held) in references::pending_revisions(conn, new.id).await? {
             let held = references::references_in(&held, definitions);
-            references::write(conn, new.id, Some(stage_id), &held).await?;
+            references::write(conn, new.id, Some(stage_id), &held, &files).await?;
         }
     }
     Ok(())
