@@ -60,6 +60,25 @@ Refresh the generated facts below after changing what they list:
 UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
 ```
 
+## Adding a route or an admin screen
+
+A handler that changes site data (any `post`, `put`, `patch` or `delete`
+route outside `/api/`) makes its change through `tools::invoke`, even when the
+rest of its domain is not on the invoker yet. Before writing the handler,
+declare a tool for just that action in the domain's file under
+`crates/kernel/src/tools/` and call it from the handler through
+`routes::web_tool::run`. The recipe, with a forty line skeleton, is
+"Adding an admin write" in
+[docs/design/tools-coverage.md](docs/design/tools-coverage.md#adding-an-admin-write);
+the worked example is `admin_field_access::save` and its tool
+`field_access_set` in `crates/kernel/src/tools/content_type_ops.rs`.
+
+`tools_coverage_test` fails on a state changing handler that is neither on the
+invoker nor on the reviewed allowlist (`ROUTES_ALLOWED`, only for handlers that
+change no site data). `crates/kernel/tests/tools_coverage_pending.txt` lists
+the handlers from before the rule; it never gains a line, and
+`ci-check-pending-list` fails a change that adds one.
+
 ## Hard rules
 
 - The plugin contract (the WIT surface, `trovato-sdk`, the manifest semantics,
@@ -95,6 +114,9 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   ([CONTRIBUTING.md](CONTRIBUTING.md#coding-standards)).
 - Every state changing endpoint uses `require_csrf`
   ([CONTRIBUTING.md](CONTRIBUTING.md#coding-standards)).
+- Every state changing handler outside `/api/` changes site data through
+  `tools::invoke`, and the tools coverage pending list never gains a line
+  ([docs/design/tools-coverage.md](docs/design/tools-coverage.md#adding-an-admin-write)).
 - Every `| safe` in a Tera template carries a `{# SAFE: reason #}` comment
   ([CONTRIBUTING.md](CONTRIBUTING.md#coding-standards)).
 - A new `#[allow(clippy::...)]` carries a comment saying why
