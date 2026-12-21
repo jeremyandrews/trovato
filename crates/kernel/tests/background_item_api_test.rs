@@ -677,8 +677,8 @@ fn the_theme_command_makes_no_starting_servers_writes() {
         let suffix = &Uuid::now_v7().simple().to_string()[16..];
         let owner = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO users (id, name, pass, mail, status, is_admin) \
-             VALUES ($1, $2, '', $3, 1, false)",
+            "INSERT INTO users (id, name, pass, mail, status) \
+             VALUES ($1, $2, '', $3, 1)",
         )
         .bind(owner)
         .bind(format!("u40-cli-owner-{suffix}"))

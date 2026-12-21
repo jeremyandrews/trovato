@@ -42,7 +42,7 @@ async fn load_owned_batch(
         .map_err(|e| AppError::internal_ctx(e, "get batch operation"))?
         .ok_or_else(|| AppError::not_found_id("batch operation", id))?;
 
-    if op.owner_id != user.id && !user.is_admin() {
+    if op.owner_id != user.id && !user.is_network_admin() {
         // Do not leak that the id exists to a non-owner.
         return Err(AppError::not_found_id("batch operation", id));
     }

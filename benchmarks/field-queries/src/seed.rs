@@ -701,8 +701,8 @@ pub async fn seed(pool: &PgPool, opts: SeedOptions) -> Result<Vec<(String, f64)>
 
     // Users: one administrator and USERS members.
     sqlx::query(AssertSqlSafe(format!(
-        "INSERT INTO users (id, name, pass, mail, is_admin, status, created) \
-         SELECT {id}, 'bench_user_' || n, 'x', 'bench_user_' || n || '@example.invalid', n = 0, 1, \
+        "INSERT INTO users (id, name, pass, mail, status, created) \
+         SELECT {id}, 'bench_user_' || n, 'x', 'bench_user_' || n || '@example.invalid', 1, \
                 to_timestamp({NOW} - n * 3600) \
          FROM generate_series(0, {USERS}) n ON CONFLICT DO NOTHING",
         id = id_sql(seed, "user", "n")
@@ -710,6 +710,16 @@ pub async fn seed(pool: &PgPool, opts: SeedOptions) -> Result<Vec<(String, f64)>
     .execute(pool)
     .await
     .context("users")?;
+    // The administrator holds the `administrator` role, as any account does.
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO user_roles (user_id, role_id) \
+         SELECT {id}, id FROM roles WHERE is_admin AND tenant_id IS NULL \
+         ORDER BY name LIMIT 1 ON CONFLICT DO NOTHING",
+        id = id_sql(seed, "user", "0")
+    )))
+    .execute(pool)
+    .await
+    .context("the administrator role")?;
 
     // Tag category.
     sqlx::query(

@@ -283,15 +283,13 @@ async fn create_stage(pool: &PgPool, owned: &Owned, prefix: &str) -> Stage {
 async fn create_user(pool: &PgPool, prefix: &str) -> Uuid {
     let id = Uuid::now_v7();
     let name = format!("{prefix}_{}", id.simple());
-    sqlx::query(
-        "INSERT INTO users (id, name, pass, mail, status, is_admin) VALUES ($1, $2, 'test', $3, 1, false)",
-    )
-    .bind(id)
-    .bind(&name)
-    .bind(format!("{name}@example.com"))
-    .execute(pool)
-    .await
-    .expect("create user");
+    sqlx::query("INSERT INTO users (id, name, pass, mail, status) VALUES ($1, $2, 'test', $3, 1)")
+        .bind(id)
+        .bind(&name)
+        .bind(format!("{name}@example.com"))
+        .execute(pool)
+        .await
+        .expect("create user");
     let pool = pool.clone();
     common::defer_cleanup(move || async move {
         sqlx::query("DELETE FROM users WHERE id = $1")

@@ -101,8 +101,8 @@ impl Fixture {
             // delete of an id never inserted is a no-op).
             self.users.lock().unwrap().push(*id);
             sqlx::query(
-                "INSERT INTO users (id, name, pass, mail, status, is_admin) \
-                 VALUES ($1, $2, 'x', $3, 1, false)",
+                "INSERT INTO users (id, name, pass, mail, status) \
+                 VALUES ($1, $2, 'x', $3, 1)",
             )
             .bind(id)
             .bind(format!("b298d_{}", id.simple()))

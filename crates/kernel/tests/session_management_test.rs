@@ -515,12 +515,16 @@ fn an_admin_can_view_and_revoke_any_users_session() {
         assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
 
         // Audited as an ADMIN revocation, recording both the subject and the actor.
+        // This revocation's row, by the device it signed out: the subject's
+        // account and id outlive the test, and an earlier run's row (its admin
+        // deleted since, so its actor is NULL) can share this one's second.
         let row: (Option<uuid::Uuid>, Option<uuid::Uuid>) = sqlx::query_as(
             "SELECT user_id, actor_id FROM security_audit_log
              WHERE kind = 'session.revoked_by_admin' AND user_id = $1
-             ORDER BY created DESC LIMIT 1",
+               AND details->>'device_id' = $2",
         )
         .bind(subject_id)
+        .bind(device_id.to_string())
         .fetch_one(&app.db)
         .await
         .unwrap();
