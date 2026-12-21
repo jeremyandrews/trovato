@@ -1474,8 +1474,11 @@ impl ThemeEngine {
         //   {{ "/files/2026/12/photo.jpg" | responsive_image(alt="Photo", widths="400,800,1200") | safe }}
         //
         // The value is a resolved file entry (`{path, mime, width, height}`)
-        // or a file's address. `set` names an image set (`content` when it
-        // names none or one that does not exist); `widths`, the filter's
+        // or a file's address: `/files/<path>` (escaped as an address is) or
+        // a bare file store path; any other address is drawn as a plain
+        // `<img>`, never rewritten under `/files/styles/`. `set` names an
+        // image set (`content` when it names none or one that does not exist);
+        // `widths`, the filter's
         // older form, draws those widths in the `content` set's formats
         // through synthesised width styles. `sizes` defaults to `100vw`;
         // `loading="eager"` asks for the image first. Without the image
@@ -3259,7 +3262,7 @@ mod tests {
         )
         .unwrap();
         let mut ctx = tera::Context::new();
-        ctx.insert("url", "/uploads/photo.jpg");
+        ctx.insert("url", "/files/2026/12/photo.jpg");
         let result = tera.render("test", &ctx).unwrap();
 
         assert!(result.contains("<picture>"), "missing <picture>: {result}");
@@ -3281,7 +3284,7 @@ mod tests {
             result.contains("/files/styles/w800_jpeg."),
             "missing w800: {result}"
         );
-        assert!(result.contains("/uploads/photo.jpg 800w"), "{result}");
+        assert!(result.contains("/2026/12/photo.jpg 800w"), "{result}");
         assert!(result.contains("alt=\"Photo\""), "missing alt: {result}");
         assert!(
             result.contains("loading=\"lazy\""),
@@ -3303,7 +3306,7 @@ mod tests {
         )
         .unwrap();
         let mut ctx = tera::Context::new();
-        ctx.insert("url", "/uploads/a\"b.jpg");
+        ctx.insert("url", "/files/2026/12/a\"b.jpg");
         ctx.insert("alt", "Tom & <b>Jerry</b>\" onerror=\"alert(1)");
         ctx.insert("loading", "lazy\" onload=\"x");
         let result = tera.render("test", &ctx).unwrap();

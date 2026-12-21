@@ -232,7 +232,7 @@ impl ImageSet {
             err("fit", "The fit must be scale or crop.".to_string());
         }
         if self.fit == "crop" && self.ratio_parts().is_none() {
-            err("ratio", "A set that crops needs a ratio.".to_string());
+            err("fit", "A set that crops needs a ratio.".to_string());
         }
         if let Some((rw, rh)) = self.crop()
             && self
@@ -589,14 +589,19 @@ pub fn responsive_image(
             if url.is_empty() {
                 return String::new();
             }
-            // Only a file store address names an original, by its decoded
-            // path (the derivative URL encodes it again); any other address
-            // is drawn as it is.
-            let path = url
-                .strip_prefix("/files/")
-                .map(|rest| rest.split(['?', '#']).next().unwrap_or_default())
-                .and_then(|rest| urlencoding::decode(rest).ok())
-                .map(std::borrow::Cow::into_owned);
+            // A file store address (`/files/...`) names an original by its
+            // decoded path (the derivative URL encodes it again); a bare path
+            // (`2026/12/photo.jpg`, the filter's older input) is one as it
+            // is. Any other address, on this site or another, is drawn as it
+            // is, never rewritten under `/files/styles/`.
+            let path = if let Some(rest) = url.strip_prefix("/files/") {
+                let rest = rest.split(['?', '#']).next().unwrap_or_default();
+                urlencoding::decode(rest).ok().map(std::borrow::Cow::into_owned)
+            } else if url.starts_with('/') || url.contains("://") {
+                None
+            } else {
+                Some(url.to_string())
+            };
             owned = serde_json::json!({
                 "url": url,
                 "path": path,
