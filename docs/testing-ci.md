@@ -715,6 +715,12 @@ fallback `BUDGET_FALLBACK` in `crates/ci-tools/src/flake_gate/mod.rs`
 (600 s) applies and the gate says why; `FLAKE_GATE_BUDGET=<seconds>`
 overrides either.
 
+With a budget the gate waits only for the prebuilt binaries the tests the
+pull request adds or changes need. A target selected only through a changed
+helper whose binary comes from a slower job (`cluster_test`, from Cluster,
+about 27 minutes) would spend the whole budget waiting, so it is left to the
+daily run and the gate says so.
+
 A selection whose estimate fits runs as above. One that does not is planned
 in this order, never past the budget:
 

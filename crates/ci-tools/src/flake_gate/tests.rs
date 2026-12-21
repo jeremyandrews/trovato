@@ -2545,3 +2545,51 @@ fn flake_daily_is_a_flag_of_the_full_selection() {
     assert!(a.daily && a.all, "{a:?}");
     assert!(refused_outside_ci(&a, false), "the daily run is CI's");
 }
+
+#[test]
+fn flake_budget_leaves_a_helper_selected_target_with_no_prebuilt_binary_to_the_daily_run() {
+    let pick = |kind: &str, package: &str, target: &str, test: &str| Pick {
+        kind: kind.into(),
+        package: package.into(),
+        target: target.into(),
+        test: test.into(),
+        reason: String::new(),
+        ignored: false,
+        path: String::new(),
+        names: Vec::new(),
+        prefix: String::new(),
+    };
+    let bin = Binary {
+        exe: "/b".into(),
+        cwd: "/".into(),
+        prefix: String::new(),
+    };
+    let mut pre = Prebuilt::default();
+    pre.modules.insert("bundled_test".into(), bin.clone());
+    pre.units.insert("pkg-u".into(), vec!["/u".into()]);
+    let picks = vec![
+        pick("it", "trovato-kernel", "bundled_test", "*"),
+        pick("it", "trovato-kernel", "cluster_test", "*"),
+        pick("it", "trovato-kernel", "cluster_test", "a_changed_test"),
+        pick("unit", "pkg-u", "m", "*"),
+        pick("unit", "pkg-v", "m", "*"),
+    ];
+    let (keep, left) = without_prebuilt_binary(picks, &pre);
+    let names = |v: &[Pick]| -> Vec<String> {
+        v.iter()
+            .map(|p| format!("{} {} {}", p.package, p.target, p.test))
+            .collect()
+    };
+    assert_eq!(
+        names(&keep),
+        strings(&[
+            "trovato-kernel bundled_test *",
+            "trovato-kernel cluster_test a_changed_test",
+            "pkg-u m *",
+        ])
+    );
+    assert_eq!(
+        names(&left),
+        strings(&["trovato-kernel cluster_test *", "pkg-v m *"])
+    );
+}

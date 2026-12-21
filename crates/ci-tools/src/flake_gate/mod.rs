@@ -410,6 +410,24 @@ pub fn named_test_pick(root: &Path, target: &str, name: &str) -> Result<Pick, St
     })
 }
 
+/// `picks` split into those to run and those a budgeted gate leaves to the
+/// daily run: a pick selected only through a helper (`*`) whose binary the
+/// prebuilt manifest `pre` does not hold. A test the change adds or changes
+/// always runs, built here if need be.
+pub fn without_prebuilt_binary(picks: Vec<Pick>, pre: &Prebuilt) -> (Vec<Pick>, Vec<Pick>) {
+    picks.into_iter().partition(|p| {
+        p.test != "*"
+            || if p.kind == "it" {
+                pre.modules.contains_key(&p.target)
+                    || pre
+                        .tests
+                        .contains_key(&(p.package.clone(), p.target.clone()))
+            } else {
+                pre.units.contains_key(&p.package)
+            }
+    })
+}
+
 /// What parsing the command line decided.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Parsed {
@@ -645,7 +663,16 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
         // line each, `<artifact> <job>`: the binaries of these picks that
         // earlier jobs of the CI run built.
         writeln!(f, "prebuilt<<PREBUILT_GROUPS_END")?;
-        for g in prebuilt_groups(&picks, &select::workspace_packages(&root)?) {
+        // With a time budget, only what the tests the change adds or changes
+        // need: a group from a slow job (Cluster's is about 27 minutes) would
+        // spend the whole budget waiting, so the tests selected only through
+        // a helper whose binary it holds are left to the daily run.
+        let wanted: Vec<Pick> = if args.time_budget {
+            picks.iter().filter(|p| p.test != "*").cloned().collect()
+        } else {
+            picks.clone()
+        };
+        for g in prebuilt_groups(&wanted, &select::workspace_packages(&root)?) {
             writeln!(f, "{} {}", g.artifact, g.job)?;
         }
         writeln!(f, "PREBUILT_GROUPS_END")?;
@@ -653,10 +680,29 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
     if args.select_only || picks.is_empty() {
         return Ok(0);
     }
-    let runnable: Vec<Pick> = picks
+    let mut runnable: Vec<Pick> = picks
         .into_iter()
         .filter(|p| !(p.ignored && p.test != "*"))
         .collect();
+    if args.time_budget
+        && let Some(manifest) = &args.prebuilt
+    {
+        let pre = run::load_manifest(&root, manifest)?;
+        let (keep, left) = without_prebuilt_binary(runnable, &pre);
+        for p in &left {
+            writeln!(
+                out,
+                "note: {} {}: selected through a helper, and the prebuilt manifest has no binary for it (the gate does not wait for that job on a pull request): left to the daily run",
+                p.package,
+                if p.kind == "it" {
+                    p.target.as_str()
+                } else {
+                    "unit tests"
+                }
+            )?;
+        }
+        runnable = keep;
+    }
     if runnable.is_empty() {
         writeln!(
             out,
