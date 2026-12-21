@@ -673,7 +673,7 @@ mod tests {
         )
     }
 
-    /// A site administrator: the `users.is_admin` column, holding no
+    /// A site administrator: a holder of a role with `is_admin`, holding no
     /// permissions of their own. Since BL-33 that column is what makes an
     /// administrator — a role granted `administer site` is an ordinary viewer
     /// holding an ordinary permission.

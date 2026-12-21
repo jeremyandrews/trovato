@@ -382,7 +382,7 @@ pub enum OwnerAccess {
 
 /// Combine the plugin's answer with the user: an anonymous user is always
 /// refused; an unknown owner is not found; a plugin `deny` refuses anyone but
-/// a superuser; otherwise a superuser, a plugin `grant` or the declared
+/// an administrator; otherwise an administrator, a plugin `grant` or the declared
 /// permission admits.
 pub fn decide(
     owner: &RegisteredOwner,
