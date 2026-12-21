@@ -1426,3 +1426,536 @@ date = "2025-10-02 09:05"
 image = "photo-08.jpg"
 promote = false
 body = "<p>The field before the harvest.</p>"
+
+# A project's site: Canapo, an invented task runner. A front page of news,
+# a manual of ten pages read in order through the `docs` menu, and the docs
+# tiles that menu drives; English with some pages in Italian.
+[[site]]
+machine_name = "progetto"
+name = "Canapo"
+authors = ["priya", "oskar"]
+
+[[site.menu]]
+name = "main"
+link = [
+  { title = "Get started", path = "/docs/get-started" },
+  { title = "Documentation", path = "/docs" },
+]
+
+[[site.menu]]
+name = "docs"
+link = [
+  { title = "Get started", path = "/docs/get-started" },
+  { title = "Installing", path = "/docs/installing" },
+  { title = "Configuration", path = "/docs/configuration" },
+  { title = "Tutorial", path = "/docs/tutorial" },
+  { title = "Step 1: a first task", path = "/docs/tutorial/first-task", parent = "/docs/tutorial" },
+  { title = "Step 2: tasks that need other tasks", path = "/docs/tutorial/dependencies", parent = "/docs/tutorial" },
+  { title = "Step 3: variables", path = "/docs/tutorial/variables", parent = "/docs/tutorial" },
+  { title = "Step 4: watching files", path = "/docs/tutorial/watching", parent = "/docs/tutorial" },
+  { title = "Plugin basics", path = "/docs/plugins" },
+  { title = "Reference", path = "/docs/reference" },
+]
+
+[[site.tile]]
+machine_name = "docs_tree"
+label = "Documentation"
+region = "sidebar"
+tile_type = "menu"
+config = { menu_name = "docs", display = "docs_tree" }
+
+[[site.tile]]
+machine_name = "docs_contents"
+label = "On this page"
+region = "sidebar_second"
+tile_type = "menu"
+config = { menu_name = "docs", display = "page_contents" }
+
+[[site.tile]]
+machine_name = "docs_pager"
+label = "Previous and next page"
+region = "content_bottom"
+tile_type = "menu"
+config = { menu_name = "docs", display = "docs_pager" }
+
+[[site.post]]
+title = "Documentation"
+author = "priya"
+date = "2025-09-01 09:00"
+promote = false
+format = "markdown"
+alias = "/docs"
+body = '''
+Canapo runs the tasks a project keeps in one file, `Canapo.toml`, in the order they need each other.
+
+- **Get started** shows a whole task file in five minutes.
+- **Installing** covers every way to get the `canapo` command.
+- **Configuration** explains each table of the task file.
+- The **Tutorial** builds a small project in four steps.
+- **Plugin basics** shows how to add a command of your own in Rust.
+- The **Reference** lists every command, key and exit code.
+'''
+it = { title = "Documentazione", body = '''
+Canapo esegue i compiti che un progetto tiene in un solo file, `Canapo.toml`, nell'ordine in cui servono l'uno all'altro.
+
+- **Inizia** mostra un file di compiti completo in cinque minuti.
+- **Installazione** spiega ogni modo per avere il comando `canapo`.
+- **Configurazione** descrive ogni tabella del file.
+- Il **Tutorial** costruisce un piccolo progetto in quattro passi.
+- **Riferimento** elenca ogni comando, chiave e codice di uscita.
+''' }
+
+[[site.post]]
+title = "Get started"
+author = "priya"
+date = "2025-09-01 09:10"
+promote = false
+format = "markdown"
+alias = "/docs/get-started"
+body = '''
+Canapo reads `Canapo.toml` in the current directory and runs the task you name, after the tasks it needs.
+
+## A first task file
+
+```toml
+[tasks.build]
+run = "cargo build --release"
+
+[tasks.test]
+run = "cargo test"
+needs = ["build"]
+```
+
+## Running it
+
+```sh
+canapo run test
+```
+
+Canapo builds first, then tests, and stops at the first task that fails.
+
+## What to read next
+
+Installing covers the other ways to get Canapo; the tutorial builds a project step by step.
+'''
+it = { title = "Inizia", body = '''
+Canapo legge `Canapo.toml` nella cartella corrente ed esegue il compito indicato, dopo i compiti di cui ha bisogno.
+
+## Un primo file di compiti
+
+```toml
+[tasks.build]
+run = "cargo build --release"
+
+[tasks.test]
+run = "cargo test"
+needs = ["build"]
+```
+
+## Eseguirlo
+
+```sh
+canapo run test
+```
+
+Canapo compila prima, poi esegue i test, e si ferma al primo compito che fallisce.
+
+## Cosa leggere dopo
+
+Installazione spiega gli altri modi per avere Canapo; il tutorial costruisce un progetto passo per passo.
+''' }
+
+[[site.post]]
+title = "Installing"
+author = "oskar"
+date = "2025-09-01 09:20"
+promote = false
+format = "markdown"
+alias = "/docs/installing"
+body = '''
+Canapo is one binary with no runtime dependencies.
+
+## With Cargo
+
+```sh
+cargo install canapo --locked
+```
+
+## From a release archive
+
+Download the archive for your platform, check it, and put `canapo` on your path:
+
+```sh
+sha256sum --check canapo-0.6.2-x86_64-linux.tar.gz.sha256
+tar -xzf canapo-0.6.2-x86_64-linux.tar.gz -C ~/.local/bin canapo
+```
+
+## Checking the install
+
+```sh
+canapo --version
+```
+'''
+it = { title = "Installazione", body = '''
+Canapo è un solo eseguibile, senza dipendenze a tempo di esecuzione.
+
+## Con Cargo
+
+```sh
+cargo install canapo --locked
+```
+
+## Da un archivio di rilascio
+
+Scarica l'archivio per la tua piattaforma, verificalo e metti `canapo` nel tuo percorso:
+
+```sh
+sha256sum --check canapo-0.6.2-x86_64-linux.tar.gz.sha256
+tar -xzf canapo-0.6.2-x86_64-linux.tar.gz -C ~/.local/bin canapo
+```
+
+## Verificare l'installazione
+
+```sh
+canapo --version
+```
+''' }
+
+[[site.post]]
+title = "Configuration"
+author = "oskar"
+date = "2025-09-01 09:30"
+promote = false
+format = "markdown"
+alias = "/docs/configuration"
+body = '''
+Everything Canapo does is written in `Canapo.toml`, at the root of the project.
+
+## Tasks
+
+Each task is a table under `tasks`. `run` is the command; `needs` lists the tasks that must succeed first.
+
+## Variables
+
+Values under `vars` can be used in any `run` line as `{name}`.
+
+```toml
+[vars]
+profile = "release"
+
+[tasks.build]
+run = "cargo build --profile {profile}"
+```
+
+## Changing a task
+
+A change to a task is a change to one line, and reads well in review:
+
+```diff
+ [tasks.test]
+-run = "cargo test"
++run = "cargo test --all-features"
+ needs = ["build"]
+```
+'''
+it = { title = "Configurazione", body = '''
+Tutto quello che Canapo fa è scritto in `Canapo.toml`, nella radice del progetto.
+
+## Compiti
+
+Ogni compito è una tabella sotto `tasks`. `run` è il comando; `needs` elenca i compiti che devono riuscire prima.
+
+## Variabili
+
+I valori sotto `vars` si possono usare in ogni riga `run` come `{nome}`.
+
+```toml
+[vars]
+profile = "release"
+
+[tasks.build]
+run = "cargo build --profile {profile}"
+```
+
+## Cambiare un compito
+
+Cambiare un compito vuol dire cambiare una riga, che si legge bene in revisione:
+
+```diff
+ [tasks.test]
+-run = "cargo test"
++run = "cargo test --all-features"
+ needs = ["build"]
+```
+''' }
+
+[[site.post]]
+title = "Tutorial"
+author = "priya"
+date = "2025-09-01 09:40"
+promote = false
+format = "markdown"
+alias = "/docs/tutorial"
+body = '''
+In four steps this tutorial turns an empty directory into a project whose build, tests and documentation run from one command. Each step adds a few lines to the same `Canapo.toml`.
+'''
+
+[[site.post]]
+title = "Step 1: a first task"
+author = "priya"
+date = "2025-09-01 09:50"
+promote = false
+format = "markdown"
+alias = "/docs/tutorial/first-task"
+body = '''
+Make a directory and a task file with one task:
+
+```sh
+mkdir weather && cd weather
+canapo init
+```
+
+`canapo init` writes a `Canapo.toml` with a `hello` task. Run it with `canapo run hello`.
+'''
+
+[[site.post]]
+title = "Step 2: tasks that need other tasks"
+author = "priya"
+date = "2025-09-01 10:00"
+promote = false
+format = "markdown"
+alias = "/docs/tutorial/dependencies"
+body = '''
+Add a `fetch` task and make `report` need it:
+
+```toml
+[tasks.fetch]
+run = "curl -sO https://example.com/weather.csv"
+
+[tasks.report]
+run = "python3 report.py weather.csv"
+needs = ["fetch"]
+```
+
+`canapo run report` now fetches first. A task runs at most once per run, however many tasks need it.
+'''
+
+[[site.post]]
+title = "Step 3: variables"
+author = "oskar"
+date = "2025-09-01 10:10"
+promote = false
+format = "markdown"
+alias = "/docs/tutorial/variables"
+body = '''
+Move the file name into a variable, so it is written once:
+
+```toml
+[vars]
+data = "weather.csv"
+
+[tasks.report]
+run = "python3 report.py {data}"
+needs = ["fetch"]
+```
+
+A variable can be set for one run from the command line: `canapo run report --var data=june.csv`.
+'''
+
+[[site.post]]
+title = "Step 4: watching files"
+author = "oskar"
+date = "2025-09-01 10:20"
+promote = false
+format = "markdown"
+alias = "/docs/tutorial/watching"
+body = '''
+`canapo watch` runs a task again whenever a file it reads changes:
+
+```sh
+canapo watch report --paths 'report.py' --paths '*.csv'
+```
+
+Stop it with Ctrl+C. That is the whole tutorial: the Reference has every option.
+'''
+
+[[site.post]]
+title = "Plugin basics"
+author = "oskar"
+date = "2025-09-01 10:30"
+promote = false
+format = "markdown"
+alias = "/docs/plugins"
+body = '''
+A plugin adds a command to Canapo. It is a Rust library that implements one trait; Canapo loads it from the `plugins` table of the task file.
+
+## The trait
+
+Every plugin returns its name and runs with the task's arguments. The block below is the smallest plugin that does something.
+'''
+blocks = [
+  { type = "code", data = { language = "rust", code = """
+use canapo_plugin::{Context, Plugin, Result};
+
+pub struct Greet;
+
+impl Plugin for Greet {
+    fn name(&self) -> &str {
+        "greet"
+    }
+
+    fn run(&self, cx: &mut Context, args: &[String]) -> Result<()> {
+        let who = args.first().map_or("world", String::as_str);
+        cx.say(&format!("Hello, {who}!"));
+        Ok(())
+    }
+}""" } },
+  { type = "paragraph", data = { text = "Register it in the task file, and it runs like any built in command:" } },
+  { type = "code", data = { language = "toml", code = """
+[plugins]
+greet = { path = "plugins/greet" }
+
+[tasks.hello]
+run = "greet Canapo\"""" } },
+]
+
+[[site.post]]
+title = "Reference"
+author = "priya"
+date = "2025-09-01 10:40"
+promote = false
+format = "markdown"
+alias = "/docs/reference"
+body = '''
+Every command, task file key and exit code of Canapo 0.6.
+
+## Commands
+
+### canapo run
+
+Runs a task after the tasks it needs. `--var name=value` sets a variable for this run; `--dry-run` prints the commands without running them.
+
+```sh
+canapo run release --var profile=release --var target=x86_64-unknown-linux-gnu --dry-run --jobs 8 --keep-going --log-file target/canapo/release-run.log
+```
+
+### canapo list
+
+Lists the tasks of the task file with the tasks each one needs.
+
+### canapo watch
+
+Runs a task again when one of its `--paths` changes.
+
+## Task file keys
+
+### tasks
+
+`run` (a command), `needs` (a list of task names), `dir` (where to run it, relative to the task file).
+
+### vars
+
+Any string. Used in `run` as `{name}`; a variable named on the command line wins.
+
+### plugins
+
+A table of plugin names, each with the `path` of its crate.
+
+## Exit codes
+
+`0` when every task succeeded, `1` when a task failed, `2` when the task file could not be read.
+'''
+it = { title = "Riferimento", body = '''
+Ogni comando, chiave del file dei compiti e codice di uscita di Canapo 0.6.
+
+## Comandi
+
+### canapo run
+
+Esegue un compito dopo i compiti di cui ha bisogno. `--var nome=valore` imposta una variabile per questa esecuzione; `--dry-run` stampa i comandi senza eseguirli.
+
+```sh
+canapo run release --var profile=release --var target=x86_64-unknown-linux-gnu --dry-run --jobs 8 --keep-going --log-file target/canapo/release-run.log
+```
+
+### canapo list
+
+Elenca i compiti del file con i compiti di cui ognuno ha bisogno.
+
+### canapo watch
+
+Esegue di nuovo un compito quando cambia uno dei suoi `--paths`.
+
+## Chiavi del file dei compiti
+
+### tasks
+
+`run` (un comando), `needs` (un elenco di nomi di compiti), `dir` (dove eseguirlo, rispetto al file dei compiti).
+
+### vars
+
+Qualsiasi stringa. Si usa in `run` come `{nome}`; una variabile data sulla riga di comando ha la precedenza.
+
+### plugins
+
+Una tabella di nomi di plugin, ognuno con il `path` del suo crate.
+
+## Codici di uscita
+
+`0` quando ogni compito è riuscito, `1` quando un compito è fallito, `2` quando il file dei compiti non si può leggere.
+''' }
+
+[[site.post]]
+title = "Canapo 0.6 runs tasks in parallel"
+author = "priya"
+date = "2025-11-20 10:00"
+image = "photo-13.jpg"
+body = '''
+<p>Tasks that do not need each other now run at the same time, up to the number of cores. <code>--jobs 1</code> keeps the old order for anyone who relied on it.</p>
+'''
+it = { title = "Canapo 0.6 esegue i compiti in parallelo", body = '''
+<p>I compiti che non dipendono l'uno dall'altro ora girano insieme, fino al numero di core. <code>--jobs 1</code> mantiene il vecchio ordine per chi ci contava.</p>
+''' }
+
+[[site.post]]
+title = "A friendlier error for a missing task"
+author = "oskar"
+date = "2025-11-02 16:30"
+body = '''
+<p>Asking for a task that does not exist now lists the three nearest names instead of every task in the file.</p>
+'''
+
+[[site.post]]
+title = "Plugins can read the task file"
+author = "oskar"
+date = "2025-10-18 11:15"
+body = '''
+<p>The plugin context gained <code>task_file()</code>, so a plugin can read the variables and tasks around it without parsing the file again.</p>
+'''
+it = { title = "I plugin possono leggere il file dei compiti", body = '''
+<p>Il contesto dei plugin ha ora <code>task_file()</code>, così un plugin può leggere variabili e compiti senza analizzare di nuovo il file.</p>
+''' }
+
+[[site.post]]
+title = "Canapo 0.5: watch mode"
+author = "priya"
+date = "2025-09-30 09:00"
+body = '''
+<p><code>canapo watch</code> runs a task again whenever the files it names change. The tutorial's last step shows it on a small project.</p>
+'''
+
+[[site.post]]
+title = "Windows builds"
+author = "oskar"
+date = "2025-09-12 14:45"
+body = '''
+<p>Every release now has a Windows archive beside the Linux and macOS ones, built and tested on the same machines.</p>
+'''
+
+[[site.post]]
+title = "The manual is online"
+author = "priya"
+date = "2025-09-02 08:00"
+body = '''
+<p>The manual moved from the repository's wiki to this site: ten pages, read in order, with a tutorial in four steps.</p>
+'''

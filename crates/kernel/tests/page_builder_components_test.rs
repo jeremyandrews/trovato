@@ -329,8 +329,10 @@ fn a_page_using_them_saves_and_renders_the_snapshot() {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let page = body_string(response).await;
+        // With the anchors every item page gives its headings (BG46b).
+        let (anchored, _) = trovato_kernel::content::headings::anchor_headings(&rendered.html);
         assert!(
-            page.contains(&rendered.html),
+            page.contains(&anchored),
             "the item page renders the snapshot"
         );
         for sheet in &rendered.stylesheets {
