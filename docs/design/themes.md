@@ -3866,6 +3866,15 @@ carry no comment count.
   start of each comment; the kernel ships none, and the include trims its
   whitespace, so stock and every other theme render byte for byte as
   before.
+- **Each theme's templates parsed once.** Every theme loads the stock
+  templates again under its own, and `build_tera` parsed each file twice:
+  once to name a file that does not parse (B138), once to load it. It now
+  loads first and parses file by file only when loading fails, with the
+  same errors. A fifth theme had made each `trovato theme set` in the
+  Theme accessibility job about 4 s slower on CI, 62 times a shard, and
+  pushed Bolina's shard to its 30 minute limit; with the change the
+  command uses 1.6 s of debug CPU with five themes, against 2.6 s with
+  four before.
 - **Pietra,** `themes/pietra/`: `theme.toml`, `static/css/pietra.css` and
   six templates. `macros/pietra.html` holds the avatar (the writer's
   initials, first and last word, on `--surface-quote` in a 2.5rem circle,
