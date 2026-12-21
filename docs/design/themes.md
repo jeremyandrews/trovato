@@ -1679,15 +1679,16 @@ the base and its row the `[defaults]`, every other theme's row a
 `[kept.<machine name>]` table (note: "Created from existing settings").
 The old rows stay for one release (expand, then contract), and the release
 keeps them **in step**: a save writes the new revision and, in the same
-transaction, the legacy row of the chosen base and its `settings_rev`, and
-`site_theme_live` records that `settings_rev` as `legacy_rev`. A server still
-on the previous release writes only the legacy row and bumps `settings_rev`.
-A new server that finds a legacy `settings_rev` different from `legacy_rev`
-treats it as an edit made by an older server and imports it as a new
-revision (note "Imported from settings saved elsewhere") before its own
-compare and swap, so writes accepted by either release stay visible and
-conflict detection sees both. A mixed version test writes through each and
-reads through both. The following release drops the legacy writes and rows.
+transaction, the legacy row and, for settings, its `settings_rev`. A server
+still on the previous release, and a configuration import, write only the
+legacy rows. At every map rebuild a new server compares each site's legacy
+rows with its live revision and, where they differ, records them as a new
+revision (note "Imported from settings saved elsewhere"), so writes accepted
+by either release stay visible. (Part (o1) compares the rows themselves
+rather than a `legacy_rev` beside the pointer: a `theme_default` write and a
+configuration import never bump `settings_rev`.) A mixed version test writes
+through each and reads through both. The following release drops the legacy
+writes and rows.
 
 **The controls write into it.** Save on the customise screen builds a new
 revision from the live one with the changed `[defaults]` (and media
@@ -4394,14 +4395,16 @@ exported by `tenant_id`, and deleting a site deletes them.
 - **A revision** holds one file, `theme.toml`: `base` (the theme the blog
   chose; left out when it follows the network default), `[defaults]` (the
   stored `values` for that theme) and one `[kept.<machine name>]` table per
-  other theme it has settings for. Nulls are left out, since a null reads as
-  the theme's default. A look whose `theme.toml` would not read back as the
-  same look is refused, so no rebuild records it again and again.
+  other theme it has settings for. What TOML cannot hold (a null, a whole
+  number past `i64`) is left out: no setting takes it, so it reads as the
+  theme's default, and a save is never refused for it. A look whose
+  `theme.toml` would not read back as the same look is refused, so no
+  rebuild records it again and again.
 - **Every save** of `theme_default` or `theme_settings.*` through
   `choice::write` (the customise screen, the gallery, `trovato theme set`)
   and the network appearance save (`registry::save_active`) records a
   revision in the transaction that writes the row, numbered one past the
-  live one under a lock per site, and moves the pointer. The first save of a
+  newest one under a lock per site, and moves the pointer. The first save of a
   blog with nothing stored creates its site theme.
 - **The theme map** takes each blog's look from its live revision: one query
   at each rebuild, never at a request. Pages, the sheet hash and
@@ -4429,9 +4432,14 @@ the pointer move that swaps one map entry instead of rebuilding the map, and
 its measurement at 10,000 sites. The history screen, restore and the compare
 and swap on the pointer come with (o2).
 
+Cost, still to measure at 10,000 sites with the pointer move: each rebuild
+reads and parses every live `theme.toml`, and the first start after the
+upgrade records each blog with settings in a transaction of its own while
+the map waits for it.
+
 Tests: `crates/kernel/tests/site_theme_test.rs` (first save, second save,
 immutability, the migration with unchanged compiled sheets, an older
 server's save, another blog's revision by id, regions) and the unit tests in
-`site_theme.rs` (the `theme.toml` round trip, nulls). The contact sheet
+`site_theme.rs` (the `theme.toml` round trip, what TOML cannot hold). The contact sheet
 `docs/images/bg90b/unchanged.png` shows a demo blog's front page, light and
 dark at 1440 and 390, before and after the migration.

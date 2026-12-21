@@ -77,19 +77,24 @@ async fn save(app: &TestApp, tenant: Uuid, key: &str, value: Value) {
     .unwrap_or_else(|e| panic!("{key}: {e}"));
 }
 
-/// A row as a release before the site theme wrote it: straight to
-/// `site_config`, telling no server.
-async fn legacy_row(app: &TestApp, tenant: Uuid, key: &str, value: Value) {
-    sqlx::query(
-        "INSERT INTO site_config (tenant_id, key, value, updated) VALUES ($1, $2, $3, NOW()) \
-         ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value",
-    )
-    .bind(tenant)
-    .bind(key)
-    .bind(value)
-    .execute(&app.db)
-    .await
-    .unwrap();
+/// Rows as a release before the site theme wrote them: straight to
+/// `site_config`, telling no server, in one transaction, so no rebuild in
+/// another process records half of them.
+async fn legacy_rows(app: &TestApp, tenant: Uuid, rows: &[(&str, Value)]) {
+    let mut tx = app.db.begin().await.unwrap();
+    for (key, value) in rows {
+        sqlx::query(
+            "INSERT INTO site_config (tenant_id, key, value, updated) VALUES ($1, $2, $3, NOW()) \
+             ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(tenant)
+        .bind(key)
+        .bind(value)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
 }
 
 async fn revisions(app: &TestApp, tenant: Uuid) -> Vec<(i64, String)> {
@@ -201,28 +206,34 @@ fn existing_settings_become_one_revision_per_blog_and_compile_to_the_same_bytes(
         take_turn(app).await;
         let engine = app.state.theme();
         let (logbook, sheet, nothing) = (site(app).await, site(app).await, site(app).await);
-        legacy_row(app, logbook, "theme_default", json!("bolina")).await;
-        legacy_row(
+        legacy_rows(
             app,
             logbook,
-            "theme_settings.bolina",
-            json!({ "v": 1, "values": { "palette": "tramonto", "density": "airy", "mystery": 1 } }),
+            &[
+                ("theme_default", json!("bolina")),
+                (
+                    "theme_settings.bolina",
+                    json!({ "v": 1, "values": {
+                        "palette": "tramonto", "density": "airy", "mystery": 1 } }),
+                ),
+            ],
         )
         .await;
-        legacy_row(app, sheet, "theme_default", json!("foglio")).await;
-        legacy_row(
+        legacy_rows(
             app,
             sheet,
-            "theme_settings.foglio",
-            json!({ "v": 1, "values": { "palette": "seppia", "post_list": "full" } }),
-        )
-        .await;
-        legacy_row(
-            app,
-            sheet,
-            "theme_settings.bolina",
-            json!({ "v": 1, "values": { "custom_palette": {
-                "page": "#fff8e7", "text": "#2b2118", "accent": "#b5451b" } } }),
+            &[
+                ("theme_default", json!("foglio")),
+                (
+                    "theme_settings.foglio",
+                    json!({ "v": 1, "values": { "palette": "seppia", "post_list": "full" } }),
+                ),
+                (
+                    "theme_settings.bolina",
+                    json!({ "v": 1, "values": { "custom_palette": {
+                        "page": "#fff8e7", "text": "#2b2118", "accent": "#b5451b" } } }),
+                ),
+            ],
         )
         .await;
         let rows = choice::read_rows(&app.db).await.unwrap();
@@ -268,11 +279,13 @@ fn an_older_servers_save_becomes_a_new_revision() {
         let blog = site(app).await;
         save(app, blog, "theme_default", json!("bolina")).await;
 
-        legacy_row(
+        legacy_rows(
             app,
             blog,
-            "theme_settings.bolina",
-            json!({ "v": 1, "values": { "palette": "maestrale" } }),
+            &[(
+                "theme_settings.bolina",
+                json!({ "v": 1, "values": { "palette": "maestrale" } }),
+            )],
         )
         .await;
         registry::load_active(&app.db, app.state.theme()).await;
@@ -328,7 +341,7 @@ fn the_site_theme_keeps_its_base_themes_regions() {
         take_turn(app).await;
         let engine = app.state.theme();
         let blog = site(app).await;
-        legacy_row(app, blog, "theme_default", json!("bolina")).await;
+        legacy_rows(app, blog, &[("theme_default", json!("bolina"))]).await;
         let rows = choice::read_rows(&app.db).await.unwrap();
         let before = choice::build_map(&engine.themes(), &rows);
 

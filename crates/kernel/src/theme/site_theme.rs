@@ -80,8 +80,9 @@ pub async fn revision(
 }
 
 /// What the theme map reads of a site's look: the theme it chose and the
-/// `values` it stored for each theme, with nulls dropped, since a null
-/// reads as the theme's default.
+/// `values` it stored for each theme, without what TOML cannot hold (a null,
+/// a whole number past `i64`): no setting takes either, so each reads as
+/// the theme's default, and a save is never refused for one.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Look {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,17 +97,16 @@ fn is_look_key(key: &str) -> bool {
     key == DEFAULT_THEME_KEY || key.starts_with(SETTINGS_PREFIX)
 }
 
-fn without_nulls(value: &Value) -> Option<Value> {
+fn storable(value: &Value) -> Option<Value> {
     match value {
         Value::Null => None,
+        Value::Number(n) if n.is_u64() && n.as_i64().is_none() => None,
         Value::Object(map) => Some(Value::Object(
             map.iter()
-                .filter_map(|(k, v)| Some((k.clone(), without_nulls(v)?)))
+                .filter_map(|(k, v)| Some((k.clone(), storable(v)?)))
                 .collect(),
         )),
-        Value::Array(list) => Some(Value::Array(
-            list.iter().filter_map(without_nulls).collect(),
-        )),
+        Value::Array(list) => Some(Value::Array(list.iter().filter_map(storable).collect())),
         other => Some(other.clone()),
     }
 }
@@ -121,7 +121,7 @@ impl Look {
             if row.key == DEFAULT_THEME_KEY {
                 base.insert(row.tenant_id, row.value.as_str().map(str::to_string));
             } else if let Some(theme) = row.key.strip_prefix(SETTINGS_PREFIX) {
-                let values = row.value.get("values").and_then(without_nulls);
+                let values = row.value.get("values").and_then(storable);
                 let entry = settings.entry(row.tenant_id).or_default();
                 if let Some(Value::Object(values)) = values {
                     entry.insert(theme.to_string(), values);
@@ -229,16 +229,20 @@ pub(crate) async fn record(
     .fetch_all(&mut *conn)
     .await?;
     let look = Look::of_rows(&rows).remove(&tenant).unwrap_or_default();
-    let live: Option<(i64, sqlx::types::Json<BTreeMap<String, String>>)> = sqlx::query_as(
-        "SELECT revision, files FROM site_theme_revision JOIN site_theme_live \
-         USING (tenant_id, revision) WHERE tenant_id = $1",
+    // Numbered past the newest revision kept, not the live one, so a pointer
+    // moved back to an earlier revision never collides with a later one.
+    let (next, live): (i64, Option<sqlx::types::Json<BTreeMap<String, String>>>) = sqlx::query_as(
+        "SELECT (SELECT COALESCE(MAX(revision), 0) + 1 FROM site_theme_revision \
+                     WHERE tenant_id = $1), \
+                    (SELECT files FROM site_theme_revision JOIN site_theme_live \
+                     USING (tenant_id, revision) WHERE tenant_id = $1)",
     )
     .bind(tenant)
-    .fetch_optional(&mut *conn)
+    .fetch_one(&mut *conn)
     .await?;
     let note = match (note, &live) {
         (Some(note), _) => note,
-        (None, Some((_, files))) if Look::of_files(files).as_ref() == Some(&look) => {
+        (None, Some(files)) if Look::of_files(files).as_ref() == Some(&look) => {
             return Ok(false);
         }
         (None, None) if look == Look::default() => return Ok(false),
@@ -249,7 +253,6 @@ pub(crate) async fn record(
     let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(
         &files,
     )?));
-    let next = live.map_or(1, |(revision, _)| revision + 1);
     sqlx::query(
         "INSERT INTO site_theme_revision (id, tenant_id, revision, note, base_theme, files, sha256) \
          VALUES ($1, $2, $3, $4, $5, $6, $7)",
@@ -384,17 +387,19 @@ mod tests {
         }
     }
 
-    /// A null reads as the theme's default and a value with no `values`
-    /// object as all of them, so neither is part of the look.
+    /// A null or a number TOML cannot hold reads as the theme's default and a
+    /// value with no `values` object as all of them, so none is part of the
+    /// look, and the look can always be saved.
     #[test]
-    fn nulls_and_unreadable_settings_are_not_part_of_the_look() {
+    fn what_toml_cannot_hold_is_not_part_of_the_look() {
         let tenant = Uuid::now_v7();
         let rows = [
             row(tenant, DEFAULT_THEME_KEY, json!("bolina")),
             row(
                 tenant,
                 "theme_settings.bolina",
-                json!({ "v": 1, "values": { "palette": null, "density": "airy" } }),
+                json!({ "v": 1, "values": {
+                    "palette": null, "density": "airy", "lines": u64::MAX } }),
             ),
             row(tenant, "theme_settings.foglio", json!("not settings")),
         ];
@@ -404,5 +409,6 @@ mod tests {
             json!({ "density": "airy" }).as_object().cloned()
         );
         assert!(look.kept.is_empty());
+        assert!(look.files().is_ok());
     }
 }
