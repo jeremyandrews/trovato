@@ -15,8 +15,8 @@
         {% if element.placeholder %}placeholder="{{ t(s=element.placeholder) }}"{% endif %}
         {% if element.required %}required{% endif %}
         {% if element.disabled %}disabled{% endif %}
-        {% if field_error %}aria-describedby="error-{{ name }}" aria-invalid="true"{% endif %}
-        {% if element.attributes %}{% for key, value in element.attributes %} {{ key }}="{{ value }}"{% endfor %}{% endif %}
+        {% if admin_render() %}{% set described = "" %}{% if element.description %}{% set described = "description-" ~ name %}{% endif %}{% if element.attributes and element.attributes["aria-describedby"] %}{% set described = described ~ " " ~ element.attributes["aria-describedby"] %}{% endif %}{% if field_error %}{% set described = described ~ " error-" ~ name %}{% endif %}{% if described %}aria-describedby="{{ described | trim }}"{% endif %}{% if field_error %} aria-invalid="true"{% endif %}{% else %}{% if field_error %}aria-describedby="error-{{ name }}" aria-invalid="true"{% endif %}{% endif %}
+        {% if element.attributes %}{% for key, value in element.attributes %}{% if admin_render() and key == "aria-describedby" %}{% else %} {{ key }}="{{ value }}"{% endif %}{% endfor %}{% endif %}
     >{% if element.default_value %}{{ element.default_value }}{% endif %}</textarea>
 
     {% if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}
@@ -26,6 +26,6 @@
     {% endif %}
 
     {% if element.description %}
-    <p class="form-item__description">{{ t(s=element.description) }}</p>
+    <p{% if admin_render() %} id="description-{{ name }}"{% endif %} class="form-item__description">{{ t(s=element.description) }}</p>
     {% endif %}
 </div>

@@ -432,12 +432,20 @@ jobs:
     if: github.event_name != 'schedule'
     name: Unit tests
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     # BUDGET: expected time plus half, to catch a hang. Expected 15 minutes
     # warm (B219).
     timeout-minutes: 25
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16
+        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -450,7 +458,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -619,6 +630,11 @@ jobs:
     if: github.event_name != 'schedule'
     name: Test (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     # BUDGET: expected time plus half, to catch a hang, not to time a run,
     # in two parts since B219. The wait for Build tests' artifact has its
     # own 40 minutes (its step below): Build tests' 25 minute cancel and
@@ -637,18 +653,26 @@ jobs:
       # One shard's failure should not hide another's.
       fail-fast: false
       matrix:
-        # THE SHARD COUNT, the one place it is set (B219): the partition
-        # (TOTAL_SHARDS below), the job names and the Test time budgets job
-        # all read it as `strategy.job-total`. Four, chosen by measurement
-        # (docs/testing-ci.md, "Where a Test shard's minutes go"); to try
-        # another count, change this list, then set the `shard` budget in
-        # .config/ci-budgets.txt from that count's runs.
-        shard: [1, 2, 3, 4]
+        # THE SHARD COUNT (B219), here and in the Coverage job's list,
+        # which must match (scripts/ci-scripts-test.sh checks it): the
+        # partition (TOTAL_SHARDS below), the job names and the Test time
+        # budgets job all read it as `strategy.job-total`. Six since B619a,
+        # chosen by measurement (docs/testing-ci.md, "Where a Test shard's
+        # minutes go"): on four the suite had outgrown the `shard` budget
+        # (the busiest shard logged 1054 to 1085 s against 1100 s on the
+        # green `main` runs of 2026-12-16 to 18); replayed, the busiest of
+        # five cleared a fifth of headroom by 5 s at worst, of six by a
+        # third. To try another count, change both lists, then set the
+        # `shard` budget in .config/ci-budgets.txt from that count's runs.
+        shard: [1, 2, 3, 4, 5, 6]
     services:
       postgres:
         # PostgreSQL 16 with pgvector (B575k), so the pgvector gated tests run;
         # TROVATO_TEST_REQUIRE_PGVECTOR below fails them if it goes missing.
-        image: pgvector/pgvector:pg16
+        image: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -661,7 +685,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -715,6 +742,7 @@ jobs:
           node-version: 22
       - name: Install the pinned Pagefind CLI for the index gates
         run: |
+          set -o pipefail
           curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
             | tar xz -C "$RUNNER_TEMP" pagefind
           "$RUNNER_TEMP/pagefind" --version
@@ -762,6 +790,7 @@ jobs:
       - name: Unpack the tests
         id: unpack
         run: |
+          set -o pipefail
           zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
           rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
           mkdir -p target/tmp target/ci-timings
@@ -1095,6 +1124,11 @@ jobs:
     name: Flake hunt (shard ${{ matrix.shard }}/4)
     if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.runs || '5') != '0') }}
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     continue-on-error: true
     # A hang, not a slow run: a run of a shard is about 15 minutes of passes,
     # so 20 runs fit; 360 is the most a hosted job may take.
@@ -1107,7 +1141,10 @@ jobs:
       postgres:
         # PostgreSQL 16 with pgvector (B575k), so the pgvector gated tests run;
         # TROVATO_TEST_REQUIRE_PGVECTOR below fails them if it goes missing.
-        image: pgvector/pgvector:pg16
+        image: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -1120,7 +1157,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -1166,6 +1206,7 @@ jobs:
           node-version: 22
       - name: Install the pinned Pagefind CLI for the index gates
         run: |
+          set -o pipefail
           curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
             | tar xz -C "$RUNNER_TEMP" pagefind
           echo "PAGEFIND_BIN=$RUNNER_TEMP/pagefind" >> "$GITHUB_ENV"
@@ -1197,15 +1238,22 @@ jobs:
   # with "storage full", then `ld` dying with a Bus error), while every pull
   # request in that time showed green.
   #
-  # Four shards, the same partition as the Test job (scripts/ci-test-shard.sh)
-  # and for the same reason: one runner cannot hold every instrumented test
-  # binary. Each shard reports what its own tests covered and uploads it;
-  # Codecov merges the four uploads for the commit. One job, it took 42 to 48
-  # minutes and would have set every pull request's wall clock.
+  # As many shards as the Test job (six since B619a), the same partition
+  # (scripts/ci-test-shard.sh), and for the same reason: one runner cannot
+  # hold every instrumented test binary. Each shard reports what its own
+  # tests covered and uploads it; Codecov merges the uploads for the commit.
+  # One job, it took 42 to 48 minutes and would have set every pull
+  # request's wall clock; on four shards it took 15 to 25 minutes and, once
+  # the Test shards were six, would have been the slowest job.
   coverage:
     if: github.event_name != 'schedule'
-    name: Coverage (shard ${{ matrix.shard }}/4)
+    name: Coverage (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     # BUDGET: expected time plus half, to catch a hang. Expected 26 minutes
     # (B371, measured on its pull request); see docs/testing-ci.md.
     timeout-minutes: 40
@@ -1213,12 +1261,16 @@ jobs:
       # One shard's failure should not hide another's.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        # The Test job's count; keep the two lists the same.
+        shard: [1, 2, 3, 4, 5, 6]
     services:
       postgres:
         # PostgreSQL 16 with pgvector (B575k), so the pgvector gated tests run;
         # TROVATO_TEST_REQUIRE_PGVECTOR below fails them if it goes missing.
-        image: pgvector/pgvector:pg16
+        image: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -1231,7 +1283,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -1244,7 +1299,7 @@ jobs:
       TROVATO_TEST_REQUIRE_PGVECTOR: "1"
       REDIS_URL: redis://127.0.0.1:6379
       RUST_LOG: warn
-      TOTAL_SHARDS: 4
+      TOTAL_SHARDS: ${{ strategy.job-total }}
       # Coverage instrumentation (-C instrument-coverage) bloats every binary with
       # full debug info; line-tables-only keeps line coverage accurate while
       # shrinking the instrumented artifacts that drive this job's target/ size.
@@ -1571,6 +1626,7 @@ jobs:
           cache-targets: false
       - name: Install the pinned Pagefind CLI
         run: |
+          set -o pipefail
           curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v${PAGEFIND_VERSION}/pagefind-v${PAGEFIND_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
             | tar xz -C "$RUNNER_TEMP" pagefind
           "$RUNNER_TEMP/pagefind" --version
@@ -1581,6 +1637,9 @@ jobs:
         run: cargo clippy --manifest-path crates/pagefind-harness/Cargo.toml --locked --all-targets -- -D warnings
       - name: Tests, CLI comparisons included
         run: |
+          # pipefail: without it `tee`'s status replaces cargo's and a failing
+          # test leaves the step green.
+          set -o pipefail
           cargo test --manifest-path crates/pagefind-harness/Cargo.toml --locked -- --nocapture 2>&1 | tee harness.log
           if grep -q "SKIPPED" harness.log; then
             echo "::error::a CLI comparison skipped although PAGEFIND_BIN is set"
@@ -1638,10 +1697,18 @@ jobs:
   admin-a11y:
     name: Admin accessibility
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     timeout-minutes: 40
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16
+        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -1654,7 +1721,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -1727,18 +1797,63 @@ jobs:
             ${{ runner.temp }}/trovato.log
           retention-days: 7
 
+  # Every directory under themes/ with a theme.toml, as a JSON array, so a
+  # new theme gets its own Theme accessibility shard without an edit here.
+  # The demo site each is checked on is its manifest's `demo_site`, which
+  # the manifest test resolves for every theme before any shard starts.
+  theme-a11y-themes:
+    name: Theme accessibility themes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      themes: ${{ steps.list.outputs.themes }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # The manifests and their reader only, not the themes' assets.
+          sparse-checkout: |
+            themes/*/theme.toml
+            tests/theme-a11y/specs/manifest.mjs
+            tests/theme-a11y/scripts/manifest.test.mjs
+          sparse-checkout-cone-mode: false
+      - name: List the themes
+        id: list
+        run: |
+          names=()
+          for f in themes/*/theme.toml; do
+            [ -f "$f" ] || continue
+            dir=${f%/theme.toml}
+            names+=("${dir#themes/}")
+          done
+          [ ${#names[@]} -gt 0 ] || { echo "::error::no themes/*/theme.toml found"; exit 1; }
+          themes=$(printf '%s\n' "${names[@]}" | jq -Rsc 'split("\n") | map(select(length > 0)) | sort')
+          echo "themes: $themes"
+          echo "themes=$themes" >> "$GITHUB_OUTPUT"
+      - name: Resolve each theme's demo site
+        run: node --test tests/theme-a11y/scripts/manifest.test.mjs
+
   theme-a11y:
     name: Theme accessibility (${{ matrix.theme }})
+    needs: theme-a11y-themes
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # One shard per shipped theme; each theme part adds its own.
-        theme: [foglio]
+        # One shard per theme under themes/, found by theme-a11y-themes.
+        theme: ${{ fromJSON(needs.theme-a11y-themes.outputs.themes) }}
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16
+        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -1751,7 +1866,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -1880,6 +1998,11 @@ jobs:
     if: github.event_name != 'schedule'
     name: Cluster (two nodes)
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     # BUDGET: expected time plus half, to catch a hang, not to time a run.
     # Expected 27 minutes: the path a pull request that changes Cargo.lock
     # always takes, since the cached dependency layer is main's and no longer
@@ -1922,12 +2045,21 @@ jobs:
           # shellcheck disable=SC2016 # expanded by the inner shell, on purpose
           nohup sh -c 'cargo nextest run -p trovato-kernel --test cluster_test --no-run; \
             echo $? > "$RUNNER_TEMP/cluster-test-build.rc"' > "$RUNNER_TEMP/cluster-test-build.log" 2>&1 &
+      # The builder image, the Dockerfile's base images and the cluster's
+      # images all come from the CI mirror, a package of this repository
+      # (B620, .github/workflows/ci-image-mirror.yml), read with this
+      # workflow's token.
+      - name: Log in to the CI mirror
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       # The builder's own image, named so the registry guard sees it: the
-      # action's default, and on Docker Hub alone (allowlisted in
-      # crates/ci-tools/src/image_registries.rs).
+      # action's default, moby/buildkit, from the CI mirror.
       - uses: docker/setup-buildx-action@v3
         with:
-          driver-opts: image=moby/buildkit:buildx-stable-1
+          driver-opts: image=ghcr.io/jeremyandrews/ci-mirror/buildkit:buildx-stable-1
       # The dependency layer (the Dockerfile's `cook` stage) is the one layer
       # worth caching, and this step, on its own, is what writes it: only that
       # stage goes into the cache. Written on pushes to main alone, which every
@@ -1941,7 +2073,7 @@ jobs:
           context: .
           target: cook
           platforms: linux/amd64
-          build-args: BASE_REGISTRY=public.ecr.aws/docker/library
+          build-args: BASE_REGISTRY=ghcr.io/jeremyandrews/ci-mirror
           cache-from: type=gha,scope=cluster-cook
           cache-to: type=gha,scope=cluster-cook,mode=max
       # The release Dockerfile, as before, reading the dependency layer from
@@ -1956,9 +2088,9 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
-          # The Dockerfile's base images, same digests, from Docker's ECR
-          # Public mirror rather than Docker Hub (B575g).
-          build-args: BASE_REGISTRY=public.ecr.aws/docker/library
+          # The Dockerfile's base images, same digests, from the CI mirror
+          # (B620) rather than Docker Hub.
+          build-args: BASE_REGISTRY=ghcr.io/jeremyandrews/ci-mirror
           load: true
           tags: trovato-cluster:local
           cache-from: type=gha,scope=cluster-cook
@@ -1967,8 +2099,10 @@ jobs:
       # change to what ships shows what it cost.
       - name: Check the image contents
         run: ./scripts/ci-check-image-contents.sh trovato-cluster:local
+      # The override names each pulled image's copy in the CI mirror; the
+      # compose file itself keeps public registries for a local run.
       - name: Start the cluster
-        run: docker compose -f docker-compose.cluster.yml up -d --no-build
+        run: docker compose -f docker-compose.cluster.yml -f .github/docker-compose.cluster.ci.yml up -d --no-build
       - name: Wait for the cluster test build
         run: |
           until [ -f "$RUNNER_TEMP/cluster-test-build.rc" ]; do sleep 2; done
@@ -2006,9 +2140,17 @@ jobs:
     if: github.event_name != 'schedule'
     name: Rollback (previous binary on this schema)
     runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16
+        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -2021,7 +2163,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s

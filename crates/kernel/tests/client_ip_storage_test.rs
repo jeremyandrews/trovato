@@ -51,6 +51,10 @@ const STORED_SPACE: Space = (18, 0..250);
 const NONE_SPACE: Space = (19, 0..125);
 const TRUNCATED_SPACE: Space = (19, 125..250);
 
+/// The test transport's peer is 127.0.0.1 for every request, so a test that fills
+/// and resets the peer's bucket takes its turn with every other copy that does.
+static LOOPBACK_PEER: common::SiteLock = common::SiteLock::new("rate_limit_peer_127.0.0.1");
+
 /// A random address that may end up stored, and its /24 prefix.
 fn fresh_ip() -> (String, String) {
     fresh_ip_in(STORED_SPACE)
@@ -508,6 +512,7 @@ fn rate_limiting_still_separates_two_clients_under_none() {
 #[test]
 fn a_spoofed_forwarded_for_from_an_untrusted_peer_does_not_buy_a_new_budget() {
     run_test(async {
+        LOOPBACK_PEER.hold().await;
         let app = TestApp::with_rate_limits(|c| {
             storage(c, ClientIpStorage::Full);
             c.trusted_proxies = Default::default();
@@ -562,6 +567,7 @@ fn a_spoofed_forwarded_for_from_an_untrusted_peer_does_not_buy_a_new_budget() {
 #[test]
 fn the_deletion_step_up_limit_cannot_be_dodged_with_forwarded_for() {
     run_test(async {
+        LOOPBACK_PEER.hold().await;
         let app = TestApp::with_config(|c| {
             storage(c, ClientIpStorage::Full);
             c.trusted_proxies = Default::default();

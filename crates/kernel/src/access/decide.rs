@@ -56,10 +56,10 @@ pub const ACCESS_CONTENT: &str = "access content";
 pub const VIEW_OWN_UNPUBLISHED: &str = "view own unpublished content";
 
 /// The site role every anonymous visitor holds.
-pub const ANONYMOUS_ROLE: &str = crate::models::role::well_known::ANONYMOUS_ROLE_NAME;
+pub const ANONYMOUS_ROLE: &str = crate::models::role::well_known::ANONYMOUS_MACHINE_NAME;
 
 /// The site role every signed in user holds.
-pub const AUTHENTICATED_ROLE: &str = crate::models::role::well_known::AUTHENTICATED_ROLE_NAME;
+pub const AUTHENTICATED_ROLE: &str = crate::models::role::well_known::AUTHENTICATED_MACHINE_NAME;
 
 // ---------------------------------------------------------------------------
 // Facts: the plain values the rule reads
@@ -93,7 +93,7 @@ pub struct ViewerFacts {
     pub id: Uuid,
     /// Signed in.
     pub authenticated: bool,
-    /// The site administrator (the `users.is_admin` column).
+    /// The site administrator (a user holding a role with `is_admin`).
     pub admin: bool,
     /// The kernel's background principal, the `system` service account (cron and
     /// the queue worker). It bypasses nothing: it holds its role's grants, and it

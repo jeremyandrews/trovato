@@ -600,7 +600,7 @@ pub(crate) mod tests {
                 .all(|(_, reason)| !reason.starts_with("palette ")),
             "{refused:?}"
         );
-        let mut palettes: Vec<Palette> = Vec::new();
+        let mut palettes = crate::theme::settings::ThemeSchema::default().palettes;
         for palette in themes.into_iter().flat_map(|t| t.schema.palettes) {
             if !palettes.contains(&palette) {
                 palettes.push(palette);

@@ -71,6 +71,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | items | POST | `/item/{id}/revert/{rev_id}` | `item::revert_revision` | `item_revert` |
 | items | POST | `/item/{id}/revisions/{rev_id}/delete` | `item::delete_revision` | `item_revision_delete` |
 | content types and fields | POST | `/admin/structure/types/add` | `admin_content_type::add_content_type_submit` | pending |
+| content types and fields | POST | `/admin/structure/types/{type}/access` | `admin_field_access::save` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/edit` | `admin_content_type::edit_content_type_submit` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/fields/add` | `admin_content_type::add_field` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/fields/{field}/delete` | `admin_content_type::delete_field_submit` | pending |
@@ -159,6 +160,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | gather, text formats, languages and translations | POST | `/admin/gather/{id}/save` | `gather_admin::save_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance` | `admin_appearance::appearance_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance/customise` | `admin_customise::customise_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/appearance/preview` | `admin_customise::preview` | allowlisted: theme preview: keeps unsaved settings in the session alone, changes no site data |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance/use` | `admin_customise::use_theme` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/performance` | `admin_performance::handle_post` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/plugins/off` | `admin_site_plugins::turn_off` | pending |
@@ -222,6 +224,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | search, queue, timers, plugins | POST | `/admin/reports/timers/{id}/edit` | `admin_timers::edit_submit` | pending |
 | search, queue, timers, plugins | POST | `/admin/reports/timers/{id}/{action}` | `admin_timers::row_action` | pending |
 | search, queue, timers, plugins | ANY | `/{plugin page route}` | `plugin_api::tap_page` | allowlisted: a plugin's own page route (tap_page): its writes go through the host functions the manifest declares; plugins calling tools is out of scope here |
+| sign in, installer and plumbing | POST | `/_in/{endpoint_id}` | `inbound::receive` | allowlisted: inbound provider event, authenticated by the endpoint's scheme, not by a person |
 | sign in, installer and plumbing | POST | `/cron/status` | `cron::run_cron_status_key` | allowlisted: machine trigger of the scheduler, authenticated by its key, not by a person |
 | sign in, installer and plumbing | POST | `/cron/{key}` | `cron::run_cron` | allowlisted: machine trigger of the scheduler, authenticated by its key, not by a person |
 | sign in, installer and plumbing | POST | `/install/admin` | `install::install_admin_submit` | allowlisted: the installer: runs before any account or tool exists |

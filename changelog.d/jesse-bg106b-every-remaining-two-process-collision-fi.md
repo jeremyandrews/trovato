@@ -1,0 +1,1 @@
+Tests that collided when two processes shared one database, Redis and temporary directory take unique names and a named lock for network wide state, and several remove the accounts and rows they create.

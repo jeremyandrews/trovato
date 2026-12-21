@@ -21,6 +21,12 @@ use uuid::Uuid;
 
 const PASSWORD: &str = "correct-horse-battery-staple";
 
+/// The Recent errors panel counts every error since its cutoff and lists the
+/// newest five, across the database: a test that writes an error holds this,
+/// in every process, before it writes one and until its cleanup has removed
+/// it, so no other run's errors crowd its own out or into its count.
+static ERRORS: common::SiteLock = common::SiteLock::new("admin_dashboard_test:system_log_errors");
+
 fn tag() -> String {
     format!("db{}", Uuid::now_v7().simple())
 }
@@ -127,6 +133,7 @@ fn the_dashboard_panels_say_what_needs_the_viewer() {
         common::ensure_plugin_tables(app, "trovato_comments");
         app.ensure_plugin_enabled("trovato_comments").await;
         let (cookies, id) = admin(app).await;
+        ERRORS.hold().await;
         let tag = tag();
         let item_id = item(app, &format!("Draft {tag}"), id).await;
         trovato_kernel::system_log::insert(
@@ -393,6 +400,7 @@ fn the_accessibility_report_lists_images_without_a_text_alternative() {
 /// ends: an unpublished item by `author` with a comment waiting for
 /// moderation, a blocked account, and an error logged now.
 async fn seed_every_status(app: &TestApp, author: Uuid) {
+    ERRORS.hold().await;
     common::ensure_plugin_tables(app, "trovato_comments");
     app.ensure_plugin_enabled("trovato_comments").await;
     let tag = tag();
@@ -691,6 +699,7 @@ fn a_status_line_is_shown_only_to_whoever_may_open_all_it_counts() {
 fn the_recent_errors_count_and_rows_share_one_cutoff() {
     run_test(async {
         let app = shared_app().await;
+        ERRORS.hold().await;
         let tag = tag();
         // Far in the future, so no other error falls in the windows below.
         let at = 4_000_000_000_i64;

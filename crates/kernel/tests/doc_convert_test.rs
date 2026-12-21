@@ -460,6 +460,9 @@ fn the_service_refuses_what_it_cannot_or_may_not_convert() {
 fn settings_are_read_from_site_config() {
     run_test(async {
         let app = shared_app().await;
+        // The key is site wide: one writer at a time, in every process.
+        static DOC_CONVERT_KEY: common::SiteLock = common::SiteLock::new("site_config:doc_convert");
+        DOC_CONVERT_KEY.hold().await;
         let service = service(app);
         let pool = app.db.clone();
         defer_cleanup(move || async move {

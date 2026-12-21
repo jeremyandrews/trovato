@@ -250,20 +250,18 @@ async fn render_dashboard(
         })
         .collect();
 
-    // Build role entries
-    let role_entries: Vec<serde_json::Value> = {
-        let mut rv: Vec<serde_json::Value> = roles
-            .iter()
-            .map(|r| {
-                serde_json::json!({
-                    "name": r.name,
-                })
+    // One column per role: `name` is its machine name, which keys the limit,
+    // `label` what the heading reads. The authenticated role is the real one,
+    // listed once; the page used to add a second, invented column for it.
+    let role_entries: Vec<serde_json::Value> = roles
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "name": r.machine_name,
+                "label": r.name,
             })
-            .collect();
-        // Add "authenticated" pseudo-role
-        rv.push(serde_json::json!({ "name": "authenticated" }));
-        rv
-    };
+        })
+        .collect();
 
     // The defaults grid for the template: provider_id -> role_name -> limit,
     // or what was posted when the form is shown again.
@@ -361,6 +359,23 @@ async fn render_dashboard(
     context.insert("period_label", config.period.label());
     context.insert("provider_usage", &provider_usage);
     context.insert("user_usage", &user_usage);
+    let recent: Vec<serde_json::Value> = budget_svc
+        .recent_traced_calls(20)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|call| {
+            serde_json::json!({
+                "created": call.created,
+                "source": call.source,
+                "user_name": call.user_name,
+                "model": call.model,
+                "prefix": call.prompt_hash.chars().take(8).collect::<String>(),
+                "profile_surface": call.profile_surface,
+            })
+        })
+        .collect();
+    context.insert("recent_calls", &recent);
     context.insert("form", &form_html);
     context.insert("path", BASE);
 

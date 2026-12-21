@@ -144,6 +144,8 @@ async fn admin(app: &TestApp, prefix: &str) -> String {
 #[test]
 fn a_preview_renders_the_submission_and_saves_nothing() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("item_types:b158_preview");
+        TURN.hold().await;
         let app = shared_app().await;
         ensure_type(app, OPTIONAL, None).await;
         let cookies = admin(app, "b158prevadm").await;
@@ -225,6 +227,8 @@ fn a_preview_renders_the_submission_and_saves_nothing() {
 #[test]
 fn a_disabled_preview_offers_no_button() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("item_types:b158_preview");
+        TURN.hold().await;
         let app = shared_app().await;
         ensure_type(app, DISABLED, Some("disabled")).await;
         let cookies = admin(app, "b158prevdis").await;
@@ -245,6 +249,8 @@ fn a_disabled_preview_offers_no_button() {
 #[test]
 fn a_required_preview_withholds_save_until_previewed() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("item_types:b158_preview");
+        TURN.hold().await;
         let app = shared_app().await;
         ensure_type(app, REQUIRED, Some("required")).await;
         let cookies = admin(app, "b158prevreq").await;
@@ -300,6 +306,8 @@ fn a_required_preview_withholds_save_until_previewed() {
 #[test]
 fn the_type_form_sets_the_preview_mode() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("item_types:b158_preview");
+        TURN.hold().await;
         let app = shared_app().await;
         ensure_type(app, DISABLED, Some("disabled")).await;
         let cookies = admin(app, "b158prevtype").await;

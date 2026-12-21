@@ -7,6 +7,10 @@
 
 mod common;
 
+/// The site-wide AI rows (`ai_providers`, `ai_defaults`, `ai_switch`), under the name
+/// every file that writes them takes.
+static AI_SETTINGS: common::SiteLock = common::SiteLock::new("ai_settings");
+
 use serde_json::{Value, json};
 use trovato_kernel::auth_scope::TokenGrant;
 use trovato_kernel::models::{SiteConfig, api_token::ApiToken};
@@ -66,6 +70,9 @@ async fn restore(app: &common::TestApp, key: &str, previous: Option<Value>) {
 #[test]
 fn the_site_setting_and_the_ai_switch_each_turn_the_endpoint_off() {
     common::run_test(async {
+        // The AI providers, defaults and switch are site-wide rows: one turn at them,
+        // in this process and the other copy.
+        AI_SETTINGS.hold().await;
         let app = common::TestApp::new().await;
         let served = app.serve().await;
         let (user, _) = common::user_holding(&app, "mcp_switch", &["access content"]).await;

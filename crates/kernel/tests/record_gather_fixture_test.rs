@@ -180,8 +180,20 @@ async fn gather_rows(gather: &GatherService, viewer: UserContext) -> Vec<serde_j
         .items
 }
 
+/// `record_event`, which this test empties and then expects to hold only its
+/// own two rows: one copy at a time, under the name the other tests of the
+/// reference plugin's tables take.
+static RECORD_TABLES: trovato_kernel_test_common::SiteLock =
+    trovato_kernel_test_common::SiteLock::new("plugin:trovato_record_ref");
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lightweight_record_gather_enforces_published_and_field_access() {
+    RECORD_TABLES
+        .hold_while(lightweight_record_gather_enforces_published_and_field_access_in_turn())
+        .await;
+}
+
+async fn lightweight_record_gather_enforces_published_and_field_access_in_turn() {
     let pool = sqlx::postgres::PgPool::connect(&database_url())
         .await
         .expect("connect to test database");

@@ -99,6 +99,11 @@ pub const ROUTES_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "POST",
+        "/admin/appearance/preview",
+        "theme preview: keeps unsaved settings in the session alone, changes no site data",
+    ),
+    (
+        "POST",
         "/user/register",
         "sign up by a visitor: no principal exists yet; the account is made by the registration flow",
     ),
@@ -221,6 +226,11 @@ pub const ROUTES_ALLOWED: &[(&str, &str, &str)] = &[
         "POST",
         "/mail/webhook/mailgun",
         "inbound webhook, authenticated by the provider's signature, not by a person",
+    ),
+    (
+        "POST",
+        "/_in/{endpoint_id}",
+        "inbound provider event, authenticated by the endpoint's scheme, not by a person",
     ),
     (
         "ANY",

@@ -267,6 +267,10 @@ bshard() {
     FAKE_BUNDLE="$WORK/bb/bundle" KERNEL_DIR="$K" CARGO_TARGET_DIR="$WORK/btarget" WEIGHTS="$WORK/bweights.txt" \
     SHARD=1 TOTAL_SHARDS=1 "$@" "$ROOT/scripts/ci-test-shard.sh"
 }
+echo "@default 17" > "$WORK/bweights.txt"
+expect "partition: five unlisted targets" 0 bshard
+cp "$WORK/out" "$WORK/out.copy"
+expect "partition: each gets @default" 0 grep -F "planned load, shard 1: 85 s" "$WORK/out.copy"
 echo "@default 10" > "$WORK/bweights.txt"
 logs() { # logs <name> <text>: the fake cargo and bundle were called with the text
   if grep -qF -- "$2" "$WORK/bundle.log" 2> /dev/null; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     log:    /' "$WORK/bundle.log" 2> /dev/null; fi
@@ -487,10 +491,19 @@ expect "shard: a missing pass report fails" 1 tb shard "$WORK/s/nopass" 1
 # Weights drift, over every shard.
 mkshard "$WORK/d/1" 700 300 true 20 10 1
 mkshard "$WORK/d/2" 700 300 true 20 10 1
+mkdir -p "$WORK/run"
+cp -R "$WORK/d/1" "$WORK/run/test-timings-shard-1"
+expect "refresh: complete one shard matrix" 0 scripts/ci-complete-timings.sh "$WORK/run" 1
+expect "refresh: missing second shard" 1 scripts/ci-complete-timings.sh "$WORK/run" 2
+rm "$WORK/run/test-timings-shard-1/pass-2.txt"
+expect "refresh: missing pass" 1 scripts/ci-complete-timings.sh "$WORK/run" 1
+expect "refresh dispatches CI" 0 grep -F 'gh workflow run ci.yml --ref "$BRANCH" -f runs=0' .github/workflows/refresh-weights.yml
+expect "refresh dispatches flake gate" 0 grep -F 'gh workflow run flake-gate.yml --ref "$BRANCH"' .github/workflows/refresh-weights.yml
+expect "gate step preserves failure outcome" 0 grep -F "steps.gate.outcome == 'failure'" .github/workflows/flake-gate.yml
 expect "drift: targets near their weights pass" 0 tb drift "$WORK/d/1"
 mkshard "$WORK/d/far" 700 300 true 45 10 1
 expect "drift: 90 s against a weight of 40 fails" 1 tb drift "$WORK/d/far"
-tb_has "drift: the failure gives the line to write" "Change its line to: trovato-kernel::a_test 90.0"
+tb_has "drift: the failure gives the main refresh candidate" "Main refresh candidate: trovato-kernel::a_test 90.0"
 tb_has "drift: and the file" ".config/ci-test-weights.txt"
 mkshard "$WORK/d/fast" 700 300 true 8 10 1
 expect "drift: 16 s against a weight of 40 fails too" 1 tb drift "$WORK/d/fast"
@@ -498,8 +511,12 @@ mkshard "$WORK/d/small" 700 300 true 20 10 6
 expect "drift: 12 s against a weight of 2 is within @default of it and passes" 0 tb drift "$WORK/d/small"
 mkshard "$WORK/d/new" 700 300 true 20 10 1
 echo "trovato-kernel::new_test 11.0" >> "$WORK/d/new/pass-1.txt"; echo "trovato-kernel::new_test 11.0" >> "$WORK/d/new/pass-2.txt"
-expect "drift: an unlisted target over twice @default fails" 1 tb drift "$WORK/d/1" "$WORK/d/new"
-tb_has "drift: the failure gives the line to add" "Add the line: trovato-kernel::new_test 22.0"
+expect "drift: an unlisted target over twice @default passes" 0 tb drift "$WORK/d/1" "$WORK/d/new"
+tb_has "drift: notice names the target and time" "::notice::trovato-kernel::new_test measured 22.0 s"
+expect "refresh: calibrated median of both passes" 0 env BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-refresh-weights.sh" "$WORK/d/fast" "$WORK/d/new" "$WORK/d/far"
+tb_has "refresh: median" "trovato-kernel::a_test 40.0"
+tb_has "refresh: new target" "trovato-kernel::new_test 22.0"
+tb_has "refresh: preserves directives" "@per_target 3"
 mkshard "$WORK/d/new2" 700 300 true 20 10 1
 echo "trovato-kernel::new_test 9.0" >> "$WORK/d/new2/pass-1.txt"; echo "trovato-kernel::new_test 9.0" >> "$WORK/d/new2/pass-2.txt"
 expect "drift: an unlisted target under twice @default passes" 0 tb drift "$WORK/d/new2"
@@ -517,13 +534,13 @@ mkdrift "$WORK/d/slowrunner" 54 30
 expect "drift: 2.7 times its weight on a runner 1.5 times slower is 1.8 times at the index, and passes" 0 db drift "$WORK/d/slowrunner"
 mkdrift "$WORK/d/outlier" 50 20
 expect "drift: 2.5 times its weight with the others on theirs fails" 1 db drift "$WORK/d/outlier"
-tb_has "drift: and gives the line at the index" "Change its line to: trovato-kernel::w1_test 100.0"
+tb_has "drift: and gives the line at the index" "Main refresh candidate: trovato-kernel::w1_test 100.0"
 expect "drift: on main it warns instead" 0 env REPORT_ONLY=1 BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/far"
 tb_has "drift: and still says so" "::warning::trovato-kernel::a_test measured 90.0 s"
 expect "drift: a missing shard fails" 1 tb drift "$WORK/d/1" "$WORK/d/no-such-shard"
 mkshard "$WORK/d/with space" 700 300 true 45 10 1
 expect "drift: a directory with a space in its name is one directory" 1 tb drift "$WORK/d/with space"
-tb_has "drift: and is read" "Change its line to: trovato-kernel::a_test 90.0"
+tb_has "drift: and is read" "Main refresh candidate: trovato-kernel::a_test 90.0"
 mkshard "$WORK/d/junk" 700 300 true 20 10 1; echo "trovato-kernel::a_test soon" >> "$WORK/d/junk/pass-2.txt"
 expect "drift: a line whose time is not a number fails" 1 tb drift "$WORK/d/junk"
 
@@ -560,7 +577,7 @@ tb_has "suite: its index says so" "runner index 1.300"
 tb_has "suite: and it is normalized away" "the suite: 240 s of normalized test time"
 mksuite "$WORK/u/new" 5 5 new_test 7.5
 expect "suite: a new target adding 15 s, 6.3%, fails" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/new
-tb_has "suite: the failure gives the line to write" "suite 255 | <date and run>: <why the added time is worth it>"
+tb_has "suite: the failure gives the main refresh candidate" "suite 255 | <date and run>: <why the added time is worth it>"
 tb_has "suite: and the file" ".config/ci-budgets.txt"
 mksuite "$WORK/u/newslow" 6.5 6.5 new_test 9.75
 expect "suite: the same new target on a slow runner fails too" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/newslow
@@ -642,6 +659,42 @@ fi
 awk '/^  test-budgets:/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$ROOT/.github/workflows/ci.yml" > "$WORK/budgets-job"
 if grep -qE "^    if: .*needs\.test\.result" "$WORK/budgets-job"; then fail "budgets job: runs whatever the shards' result"; else pass "budgets job: runs whatever the shards' result"; fi
 if [ "$(grep -cE "^        if: .*needs\.test\.result == 'success'" "$WORK/budgets-job")" -eq 2 ]; then pass "budgets job: drift and suite wait for green shards"; else fail "budgets job: drift and suite wait for green shards"; fi
+
+# The Test and Coverage jobs share one partition (B619a): the same shard
+# list, and each job's one TOTAL_SHARDS line reads the count from its own
+# matrix, so changing one list without the other, or setting a literal
+# count, fails. Comments are not lines.
+shard_parity() {
+  awk '
+    /^  [a-z][a-z-]*:$/ { job = $1; sub(/:$/, "", job); next }
+    job != "test" && job != "coverage" { next }
+    /^[ \t]*#/ { next }
+    /^        shard: \[/ { list[job] = $0; lists[job]++ }
+    /^[ \t]*TOTAL_SHARDS:/ {
+      if ($0 == "      TOTAL_SHARDS: ${{ strategy.job-total }}") good[job]++; else bad[job]++
+    }
+    END {
+      ok = 1
+      for (i = 1; i <= 2; i++) {
+        j = (i == 1) ? "test" : "coverage"
+        if (lists[j] != 1) { print j ": " lists[j] + 0 " shard lists"; ok = 0 }
+        if (good[j] != 1 || bad[j] > 0) { print j ": TOTAL_SHARDS is not its matrix count alone"; ok = 0 }
+      }
+      if (list["test"] != list["coverage"]) { print "the shard lists differ"; ok = 0 }
+      exit !ok
+    }' "$1"
+}
+expect "shards: the workflow as committed passes" 0 shard_parity "$ROOT/.github/workflows/ci.yml"
+awk '/^  coverage:/ { c = 1 } /^  [a-z][a-z-]*:$/ && !/^  coverage:/ { c = 0 }
+  c && /^        shard: \[/ { print "        shard: [1, 2, 3, 4]"; next } { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/shards-list.yml"
+expect "shards: a Coverage list unlike the Test list fails" 1 shard_parity "$WORK/shards-list.yml"
+awk '/^  coverage:/ { c = 1 } /^  [a-z][a-z-]*:$/ && !/^  coverage:/ { c = 0 }
+  c && /^      TOTAL_SHARDS:/ { print "      # TOTAL_SHARDS: ${{ strategy.job-total }}"; print "      TOTAL_SHARDS: 6"; next } { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/shards-literal.yml"
+expect "shards: a literal Coverage count beside a commented-out one fails" 1 shard_parity "$WORK/shards-literal.yml"
+awk '/^  coverage:/ { c = 1 } /^  [a-z][a-z-]*:$/ && !/^  coverage:/ { c = 0 }
+  c && /^      TOTAL_SHARDS:/ { next }
+  /^      TOTAL_SHARDS: \$\{\{ strategy.job-total \}\}$/ && !c { print; print; next } { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/shards-twice.yml"
+expect "shards: two count lines in Test and none in Coverage fail" 1 shard_parity "$WORK/shards-twice.yml"
 
 
 # ── ci-check-plugin-build-parity.sh ──────────────────────────────────────────
@@ -2203,7 +2256,7 @@ expect "registries: setup-buildx without a builder image fails" 1 reg '      - u
 expect "registries: a Docker Hub builder image fails" 1 reg '      - uses: docker/setup-buildx-action@v3
         with:
           driver-opts: image=moby/buildkit:latest'
-expect "registries: the allowlisted builder image passes" 0 reg '      - uses: docker/setup-buildx-action@v3
+expect "registries: a Docker Hub builder image outside the mirror fails" 1 reg '      - uses: docker/setup-buildx-action@v3
         with:
           driver-opts: image=moby/buildkit:buildx-stable-1'
 expect "registries: the docker driver passes" 0 reg '      - uses: docker/setup-buildx-action@v3
@@ -2223,7 +2276,7 @@ expect "registries: a URL assigned to an IMAGE name passes" 0 reg 'IMAGE_URL=htt
 expect "registries: the ECR Public mirror passes" 0 reg '        image: public.ecr.aws/docker/library/postgres:16'
 expect "registries: GHCR passes" 0 reg '        image: ghcr.io/aquasecurity/trivy:0.76.2'
 expect "registries: a local registry passes" 0 reg '        image: localhost:5000/postgres:16'
-expect "registries: an allowlisted image passes" 0 reg '        image: pgvector/pgvector:pg16'
+expect "registries: an allowlisted image passes" 0 reg '        image: pgvector/pgvector:pg17'
 expect "registries: a variable passes" 0 reg '        image: ${{ matrix.image }}'
 expect "registries: a comment passes" 0 reg '        # image: postgres:16 was here'
 expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
@@ -2481,6 +2534,13 @@ echo FAIL > "$WAIT_DIR/runs.2"
 echo "$COUNTED" > "$WAIT_DIR/artifacts.1"
 echo "$READY" > "$WAIT_DIR/artifacts"
 expect "wait: --sha finds the run, then its artifact" 0 wait_prebuilt --sha abc123 pull_request
+has "wait: and writes that run's id" "$WAIT_DIR/output" "run_id=77"
+
+wait_scenario sha-events
+echo '{"workflow_runs":[]}' > "$WAIT_DIR/runs.1"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: --sha with two events finds the second's run" 0 wait_prebuilt --sha abc123 push,workflow_dispatch
+if [ "$(calls runs)" = 2 ] && [ "$(calls sleep)" = 0 ]; then pass "wait: asking both on the first poll"; else fail "wait: asking both on the first poll ($(calls runs) runs calls, $(calls sleep) sleeps)"; fi
 has "wait: and writes that run's id" "$WAIT_DIR/output" "run_id=77"
 
 # ── security-audit-issue.sh ──────────────────────────────────────────────────

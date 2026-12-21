@@ -40,6 +40,8 @@ fn input_value(html: &str, name: &str) -> Option<String> {
 /// read straight from the database rather than scraped, so posting them back
 /// unchanged never clobbers a value another test depends on.
 async fn base_pairs(app: &TestApp, html: &str) -> String {
+    // The site form carries the registration mode, which other tests write.
+    common::USER_REGISTRATION.hold().await;
     let at = html
         .find(r#"action="/admin/config/site""#)
         .expect("the site settings form");

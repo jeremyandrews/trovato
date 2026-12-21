@@ -95,7 +95,7 @@ comments — zero plugin hits). The create path dispatches exactly one tap,
 ## Measured phase breakdown
 
 Wall times for the five runs (with a password and one role,
-`--role 'authenticated user'`): **3.260s, 3.390s, 3.456s, 3.469s, 3.572s** —
+`--role 'authenticated user'`; since roles have machine names the same call is `--role authenticated`): **3.260s, 3.390s, 3.456s, 3.469s, 3.572s** —
 median **3.456s** (run 2). Its phase breakdown:
 
 | Phase | Time | What it covers |

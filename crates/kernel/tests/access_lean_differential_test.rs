@@ -122,7 +122,7 @@ fn disagreement(
 
 const OPERATIONS: [&str; 6] = ["view", "update", "edit", "delete", "create", "publish"];
 const ITEM_TYPES: [&str; 3] = ["page", "article", "club"];
-const SITE_ROLES: [&str; 4] = ["anonymous user", "authenticated user", "editor", "member"];
+const SITE_ROLES: [&str; 4] = ["anonymous", "authenticated", "editor", "member"];
 const GROUP_ROLE_NAMES: [&str; 3] = ["r1", "r2", "r3"];
 const GROUP_PERMISSIONS: [&str; 11] = [
     "view content",
@@ -286,10 +286,7 @@ fn group_role() -> impl Strategy<Value = GroupRoleFacts> {
 /// of such a type reaches the anonymous floor.
 fn anonymous_outsider_role() -> impl Strategy<Value = GroupRoleFacts> {
     (
-        prop::sample::select(vec![
-            vec!["anonymous user"],
-            vec!["anonymous user", "editor"],
-        ]),
+        prop::sample::select(vec![vec!["anonymous"], vec!["anonymous", "editor"]]),
         // Weighted to the permissions the clauses read, view most of all.
         prop::collection::vec(
             prop::sample::select(vec![

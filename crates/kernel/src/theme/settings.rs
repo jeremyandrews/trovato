@@ -133,6 +133,14 @@ closed_enum!(
 );
 
 closed_enum!(
+    /// A front page drawn by the kernel for one theme's design
+    /// (`signature` in `theme.toml`). `lead`: the lead story and the two
+    /// after it above the list, which leaves them out, and with the sidebar
+    /// on, each author's latest story in it.
+    Signature { Lead => "lead" }
+);
+
+closed_enum!(
     /// The fonts the kernel knows: the bundled web faces (part (e) ships
     /// them) and the two system stacks.
     FontId {
@@ -323,6 +331,12 @@ pub struct ThemeSchema {
     /// How many titles a `titles` front page lists (`titles_per_page`);
     /// `None` keeps the kernel's ten, as for every other list.
     pub titles_per_page: Option<u32>,
+    /// Its front page signature, when the kernel draws one.
+    pub signature: Option<Signature>,
+    /// Whether the theme's front page draws its lead item's photo
+    /// (`lead_photo`), which a `photo` header style then lifts out of the
+    /// list ([`ThemeSchema::lifts_lead_photo`]).
+    pub lead_photo: bool,
     /// Its breakpoints, gap scale and colour tokens, which display settings
     /// are checked against (`theme::tokens`).
     pub tokens: super::tokens::ThemeTokens,
@@ -345,19 +359,59 @@ impl ThemeSchema {
             _ => DEFAULT_FRONT_PAGE_LISTING,
         }
     }
+
+    /// Whether the default front page lifts its lead item out of the list
+    /// for the theme to draw as a photo: only a theme that says it draws one
+    /// (`lead_photo`), with the `photo` header style chosen. Any other theme
+    /// that offers `photo` keeps its lead in the list.
+    pub fn lifts_lead_photo(&self, settings: &ThemeSettings) -> bool {
+        self.lead_photo && settings.header_style == Some(HeaderStyle::Photo)
+    }
 }
 
 impl Default for ThemeSchema {
-    /// The stock theme's: no structural options, no palettes, the kernel's
-    /// defaults.
+    /// # Panics
+    /// Panics if the built-in colours fail validation, which the stock palette test checks.
     fn default() -> Self {
+        static STOCK: std::sync::LazyLock<Palette> = std::sync::LazyLock::new(|| {
+            const ACCENT: &str = "#6366f1";
+            // Only these constants reach this initializer.
+            #[allow(clippy::expect_used)]
+            let mut palette = super::derive::derive(&CustomPalette {
+                page: "#f8fafc".into(),
+                text: "#0f172a".into(),
+                accent: ACCENT.into(),
+            })
+            .expect("stock colours must pass the palette rules")
+            .palette;
+            // Stock's cards and header have always been white on the page,
+            // where derived surfaces step darker; the accent is adjusted to them again.
+            let white = super::colour::Oklch {
+                l: 1.0,
+                c: 0.0,
+                h: 0.0,
+            };
+            palette.light.surface = white;
+            palette.light.surface_header = white;
+            palette.light.accent = super::accent::adjust(&palette, Some(ACCENT)).light.accent;
+            palette.id = "stock".into();
+            palette.name = "Stock".into();
+            palette
+        });
         Self {
             options: ThemeOptions::default(),
-            palettes: Vec::new(),
-            defaults: ThemeSettings::kernel_defaults(),
+            palettes: vec![STOCK.clone()],
+            defaults: ThemeSettings {
+                palette: Some(STOCK.id.clone()),
+                // Stock was light only, so a site that chose nothing stays light.
+                scheme: Scheme::Light,
+                ..ThemeSettings::kernel_defaults()
+            },
             font_budget_kb: DEFAULT_FONT_BUDGET_KB,
             font_code: None,
             titles_per_page: None,
+            signature: None,
+            lead_photo: false,
             tokens: super::tokens::ThemeTokens::default(),
         }
     }
@@ -617,8 +671,8 @@ fn check_custom_palette(
     if value.as_str() == Some("") {
         return Ok(None);
     }
-    // Such a theme (stock) draws fixed colours of its own, a white header
-    // and a dark footer, which no palette's tokens are checked against.
+    // Such a theme, based directly on stock and declaring none, draws fixed
+    // colours of its own, which no palette's tokens are checked against.
     if schema.palettes.is_empty() {
         return Err(SettingsError::field(
             "custom_palette",
@@ -949,6 +1003,10 @@ pub struct ManifestSettings {
     pub font_code: Option<FontId>,
     /// `titles_per_page`.
     pub titles_per_page: Option<u32>,
+    /// `signature`.
+    pub signature: Option<Signature>,
+    /// `lead_photo`.
+    pub lead_photo: Option<bool>,
     /// `[breakpoints]`, `[gap_scale]` and `color_tokens`.
     pub tokens: super::tokens::ManifestTokens,
 }
@@ -1071,7 +1129,12 @@ impl ManifestSettings {
                 FeaturedImages::as_str,
             )?,
         };
-        let mut palettes = base.palettes.clone();
+        // A root theme supplies its own stylesheet and colour choices.
+        let mut palettes = if base_is_stock {
+            Vec::new()
+        } else {
+            base.palettes.clone()
+        };
         for palette in &self.palettes {
             if palettes.iter().any(|p| p.id == palette.id) {
                 return Err(format!(
@@ -1085,10 +1148,18 @@ impl ManifestSettings {
         let font_budget_kb = self.font_budget_kb.unwrap_or(base.font_budget_kb);
         let font_code = self.font_code.or(base.font_code);
         let titles_per_page = self.titles_per_page.or(base.titles_per_page);
+        let signature = self.signature.or(base.signature);
+        let lead_photo = self.lead_photo.unwrap_or(base.lead_photo);
 
         // The inherited defaults, each moved into the narrowed lists: the
         // first value offered when the base's default is no longer offered.
-        let inherited = &base.defaults;
+        // A root theme starts from the kernel's, not stock's palette and scheme.
+        let kernel = ThemeSettings::kernel_defaults();
+        let inherited = if base_is_stock {
+            &kernel
+        } else {
+            &base.defaults
+        };
         fn first_or_keep<T: Copy + PartialEq>(current: Option<T>, list: &[T]) -> Option<T> {
             match current {
                 Some(v) if list.contains(&v) => Some(v),
@@ -1125,6 +1196,8 @@ impl ManifestSettings {
             font_budget_kb,
             font_code,
             titles_per_page,
+            signature,
+            lead_photo,
             tokens,
         };
         // The manifest's own defaults, each within its own lists.
@@ -1206,8 +1279,7 @@ mod tests {
             font_budget_kb: Some(250),
             font_budget_reason: "Literata roman and italic".into(),
             font_code: None,
-            titles_per_page: None,
-            tokens: Default::default(),
+            ..Default::default()
         };
         manifest.apply(&ThemeSchema::default(), true).unwrap()
     }
@@ -1257,6 +1329,52 @@ mod tests {
             };
             assert!(bad.apply(&ThemeSchema::default(), true).is_err(), "{n}");
         }
+    }
+
+    #[test]
+    fn only_a_theme_that_draws_the_lead_photo_lifts_it_out_of_the_list() {
+        let photo = ThemeSettings {
+            header_style: Some(HeaderStyle::Photo),
+            ..ThemeSettings::kernel_defaults()
+        };
+        let plain = ThemeSettings {
+            header_style: Some(HeaderStyle::Plain),
+            ..ThemeSettings::kernel_defaults()
+        };
+        let options = || ManifestOptions {
+            header_style: Some(vec![HeaderStyle::Plain, HeaderStyle::Photo]),
+            ..Default::default()
+        };
+        // Offering `photo` (an uploaded header image) is not drawing a lead
+        // photo: the front page keeps its lead in the list.
+        let offers = ManifestSettings {
+            options: options(),
+            ..Default::default()
+        }
+        .apply(&ThemeSchema::default(), true)
+        .unwrap();
+        assert!(!offers.lifts_lead_photo(&photo));
+        assert!(!ThemeSchema::default().lifts_lead_photo(&photo));
+
+        let draws = ManifestSettings {
+            options: options(),
+            lead_photo: Some(true),
+            ..Default::default()
+        }
+        .apply(&ThemeSchema::default(), true)
+        .unwrap();
+        assert!(draws.lifts_lead_photo(&photo));
+        assert!(!draws.lifts_lead_photo(&plain), "only in the photo style");
+        // A child inherits it, and may say it does not draw one.
+        let child = ManifestSettings::default().apply(&draws, false).unwrap();
+        assert!(child.lifts_lead_photo(&photo));
+        let declines = ManifestSettings {
+            lead_photo: Some(false),
+            ..Default::default()
+        }
+        .apply(&draws, false)
+        .unwrap();
+        assert!(!declines.lifts_lead_photo(&photo));
     }
 
     #[test]
@@ -1617,9 +1735,16 @@ mod tests {
             (off.custom_palette, off.palette.as_deref()),
             (None, Some("burrasca"))
         );
+        let stock =
+            ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": own }))
+                .unwrap();
+        assert_eq!(stock.custom_palette.as_ref(), Some(&want));
         // Not a theme without palettes, whose own CSS draws fixed colours.
-        let e = ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": own }))
-            .unwrap_err();
+        let fixed = ThemeSchema {
+            palettes: Vec::new(),
+            ..ThemeSchema::default()
+        };
+        let e = ThemeSettings::validate(&fixed, &json!({ "custom_palette": own })).unwrap_err();
         assert_eq!(e.field.as_deref(), Some("custom_palette"));
         assert!(
             ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": "" }))

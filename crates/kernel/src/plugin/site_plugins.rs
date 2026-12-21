@@ -127,22 +127,32 @@ impl Snapshot {
     /// decides a plugin offered per site like any other site's would, and
     /// every other plugin runs there.
     fn active_on_network_host(&self, plugin: &str) -> bool {
-        match self.policy(plugin) {
+        self.active_on_network_host_under(plugin, self.policy(plugin))
+    }
+
+    /// [`Self::active_on_network_host`], were `plugin`'s policy `policy`.
+    fn active_on_network_host_under(&self, plugin: &str, policy: SitePolicy) -> bool {
+        match policy {
             SitePolicy::Required | SitePolicy::NetworkOnly => true,
             SitePolicy::SiteChoice | SitePolicy::OperatorAssigned => {
-                self.active_on(crate::models::tenant::DEFAULT_TENANT_ID, plugin)
+                self.active_on_under(crate::models::tenant::DEFAULT_TENANT_ID, plugin, policy)
             }
         }
     }
 
     fn active_on(&self, site: Uuid, plugin: &str) -> bool {
+        self.active_on_under(site, plugin, self.policy(plugin))
+    }
+
+    /// [`Self::active_on`], were `plugin`'s policy `policy`.
+    fn active_on_under(&self, site: Uuid, plugin: &str, policy: SitePolicy) -> bool {
         let row = || {
             self.enabled
                 .get(&site)
                 .and_then(|plugins| plugins.get(plugin))
                 .copied()
         };
-        match self.policy(plugin) {
+        match policy {
             SitePolicy::Required => true,
             SitePolicy::NetworkOnly => false,
             SitePolicy::SiteChoice => row().is_some(),
@@ -155,17 +165,19 @@ impl Snapshot {
 
     /// The sites whose stored rows make `plugin` run under its policy, by id.
     fn sites_running(&self, plugin: &str) -> Vec<Uuid> {
-        if matches!(
-            self.policy(plugin),
-            SitePolicy::Required | SitePolicy::NetworkOnly
-        ) {
+        self.sites_running_under(plugin, self.policy(plugin))
+    }
+
+    /// [`Self::sites_running`], were `plugin`'s policy `policy`.
+    fn sites_running_under(&self, plugin: &str, policy: SitePolicy) -> Vec<Uuid> {
+        if matches!(policy, SitePolicy::Required | SitePolicy::NetworkOnly) {
             return Vec::new();
         }
         let mut sites: Vec<Uuid> = self
             .enabled
             .keys()
             .copied()
-            .filter(|site| self.active_on(*site, plugin))
+            .filter(|site| self.active_on_under(*site, plugin, policy))
             .collect();
         sites.sort();
         sites
@@ -349,6 +361,17 @@ pub fn sites_running(plugin: &str) -> Vec<Uuid> {
     snapshot().sites_running(plugin)
 }
 
+/// [`sites_running`], were `plugin`'s policy `policy`: what a policy change
+/// would leave running, before it is stored.
+pub fn sites_running_under(plugin: &str, policy: SitePolicy) -> Vec<Uuid> {
+    snapshot().sites_running_under(plugin, policy)
+}
+
+/// Whether the network host would run `plugin` were its policy `policy`.
+pub fn network_host_runs_under(plugin: &str, policy: SitePolicy) -> bool {
+    snapshot().active_on_network_host_under(plugin, policy)
+}
+
 /// One catalogue plugin as a site's own roles see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offered {
@@ -427,6 +450,13 @@ async fn locked_policy(conn: &mut sqlx::PgConnection, plugin: &str) -> Result<Si
         .as_deref()
         .and_then(SitePolicy::parse)
         .unwrap_or(SitePolicy::Required))
+}
+
+/// The stored policy of `plugin`, read from the database (not the snapshot):
+/// [`SitePolicy::Required`] when none is stored.
+pub async fn stored_policy(pool: &PgPool, plugin: &str) -> Result<SitePolicy> {
+    let mut conn = pool.acquire().await?;
+    locked_policy(&mut conn, plugin).await
 }
 
 /// Set how the catalogue plugin `plugin` is offered to sites

@@ -57,7 +57,17 @@ fn app() -> &'static TestApp {
     })
 }
 
+/// The reference plugin's `plugin_status` row and its `record_leak` table: a
+/// build installs the plugin and then loads it, and each test switches it off
+/// after, so a build (and the table's creation) holds this alone and a
+/// switch-off holds it shared, in both copies of this target.
+static PLUGIN_STATUS: common::SiteLock = common::SiteLock::new("plugin:trovato_record_ref");
+
 async fn build_app() -> TestApp {
+    PLUGIN_STATUS.hold_while(build_app_in_turn()).await
+}
+
+async fn build_app_in_turn() -> TestApp {
     trovato_test_utils::env::load_dotenv();
 
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -83,11 +93,15 @@ async fn build_app() -> TestApp {
 /// Leave the fixture disabled so it does not load in other test binaries.
 fn disable_plugin_on_exit(app: &'static TestApp) {
     defer_cleanup(move || async move {
-        sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
-            .bind(PLUGIN)
-            .execute(&app.db)
-            .await
-            .ok();
+        PLUGIN_STATUS
+            .hold_shared_while(async {
+                sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
+                    .bind(PLUGIN)
+                    .execute(&app.db)
+                    .await
+                    .ok();
+            })
+            .await;
     });
 }
 
@@ -102,10 +116,14 @@ async fn seed(app: &'static TestApp) -> Uuid {
             .join("migrations/003_create_leak_record.sql"),
     )
     .expect("read the record_leak migration");
-    sqlx::query(sqlx::AssertSqlSafe(sql))
-        .execute(&app.db)
-        .await
-        .expect("create record_leak");
+    PLUGIN_STATUS
+        .hold_while(async {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&app.db)
+                .await
+                .expect("create record_leak");
+        })
+        .await;
 
     let id = Uuid::now_v7();
     sqlx::query(
@@ -224,9 +242,12 @@ fn row<'a>(rows: &'a [serde_json::Value], id: Uuid, what: &str) -> &'a serde_jso
         .unwrap_or_else(|| panic!("{what} lost the seeded row: {rows:?}"))
 }
 
-/// A signed in user's session cookies; the account is removed when the test
-/// ends.
-async fn signed_in(app: &'static TestApp, name: &str) -> String {
+/// A signed in user's session cookies, for an account named for `prefix` and
+/// this call alone (the other copy of this target signs in under the same
+/// prefix), removed when the test ends.
+async fn signed_in(app: &'static TestApp, prefix: &str) -> String {
+    let name = common::username(prefix);
+    let name = name.as_str();
     let cookies = app
         .create_and_login_user(
             name,

@@ -40,13 +40,12 @@ const SITE_CONTACT: &str = "owner@contact-test.local";
 const SITE_FROM: &str = "no-reply@contact-test.local";
 
 /// Serializes the tests that write `site_mail`, which is one site-wide key.
-static SITE_MAIL_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+static SITE_MAIL_LOCK: common::SiteLock = common::SiteLock::new("site_mail");
 
 /// `access site-wide contact form` on the anonymous and authenticated roles is
 /// site-wide: every test here reads with it granted, and the one that revokes it
 /// holds this for writing.
-static GRANTS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+static GRANTS: common::SiteLock = common::SiteLock::new("contact_form_grants");
 
 /// The rate-limit bucket this file's requests land in.
 ///
@@ -67,10 +66,11 @@ struct Fixture {
 static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
 static NO_MAIL_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
-/// Held while a fixture app is built, which installs the plugin and then loads it:
-/// the last test, which leaves the plugin disabled, takes it too, so it cannot
-/// disable the plugin between a build's install and its load.
-static BUILD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The plugin's `plugin_status` row, held while a fixture app is built, which
+/// installs the plugin and then loads it: the last test, which leaves the
+/// plugin disabled, takes it too, so neither it nor its copy in another
+/// process disables the plugin between a build's install and its load.
+static PLUGIN_STATUS: common::SiteLock = common::SiteLock::new("plugin:trovato_contact");
 
 /// An app with the contact plugin and no mail transport.
 fn no_mail_app() -> &'static TestApp {
@@ -103,7 +103,10 @@ fn fixture() -> &'static Fixture {
 }
 
 async fn build_app(smtp_port: Option<u16>) -> TestApp {
-    let _building = BUILD_LOCK.lock().await;
+    PLUGIN_STATUS.hold_while(build_app_in_turn(smtp_port)).await
+}
+
+async fn build_app_in_turn(smtp_port: Option<u16>) -> TestApp {
     trovato_test_utils::env::load_dotenv();
 
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -217,10 +220,21 @@ fn messages_for(sink: &SmtpSink, subject: &str) -> Vec<Envelope> {
         .collect()
 }
 
+/// Point the site's contact address at the sink, and start the plugin's mail
+/// bucket (`mail`, `plugin:trovato_contact`, 100 an hour, one for the whole
+/// network) empty. Called in a `site_mail` turn: the bucket counts every
+/// message both copies of this target send, and twenty gate runs of both send
+/// more than an hour's worth, so a turn that did not start it empty would be
+/// refused for the other copy's earlier messages.
 async fn set_site_contact(app: &TestApp) {
     SiteConfig::set_site_mail(&app.db, SITE_CONTACT)
         .await
         .expect("set the site contact address");
+    app.state
+        .rate_limiter()
+        .reset("mail", &format!("plugin:{PLUGIN}"))
+        .await
+        .expect("empty the plugin's mail bucket");
 }
 
 /// **All three surfaces, together.** An anonymous visitor loads the form, posts
@@ -229,9 +243,9 @@ async fn set_site_contact(app: &TestApp) {
 #[test]
 fn a_visitor_with_no_account_sends_a_message_to_the_site_owner() {
     common::run_test(async {
-        let _grants = GRANTS.read().await;
+        GRANTS.hold_shared().await;
         let fixture = fixture();
-        common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
+        SITE_MAIL_LOCK.hold().await;
         set_site_contact(&fixture.app).await;
 
         let form = get_form(&fixture.app).await;
@@ -285,7 +299,7 @@ fn a_visitor_with_no_account_sends_a_message_to_the_site_owner() {
 #[test]
 fn the_form_tells_a_public_visitor_only_when_the_site_cannot_send_mail() {
     common::run_test(async {
-        let _grants = GRANTS.read().await;
+        GRANTS.hold_shared().await;
         let notice = "This website is misconfigured and cannot send email right now";
         let cases = [
             (&fixture().app, "example.com", false),
@@ -313,7 +327,7 @@ fn the_form_tells_a_public_visitor_only_when_the_site_cannot_send_mail() {
 #[test]
 fn the_form_is_rendered_into_the_site_theme() {
     common::run_test(async {
-        let _grants = GRANTS.read().await;
+        GRANTS.hold_shared().await;
         let fixture = fixture();
 
         let response = fixture
@@ -373,7 +387,7 @@ fn the_form_is_rendered_into_the_site_theme() {
 #[test]
 fn the_themed_page_renders_its_title_as_the_page_heading() {
     common::run_test(async {
-        let _grants = GRANTS.read().await;
+        GRANTS.hold_shared().await;
         let fixture = fixture();
 
         let response = fixture
@@ -408,9 +422,9 @@ fn the_themed_page_renders_its_title_as_the_page_heading() {
 #[test]
 fn a_submission_with_no_token_is_refused_and_sends_nothing() {
     common::run_test(async {
-        let _grants = GRANTS.read().await;
+        GRANTS.hold_shared().await;
         let fixture = fixture();
-        common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
+        SITE_MAIL_LOCK.hold().await;
         set_site_contact(&fixture.app).await;
 
         let form = get_form(&fixture.app).await;
@@ -432,9 +446,9 @@ fn a_submission_with_no_token_is_refused_and_sends_nothing() {
 #[test]
 fn a_submission_with_a_forged_token_is_refused_and_sends_nothing() {
     common::run_test(async {
-        let _grants = GRANTS.read().await;
+        GRANTS.hold_shared().await;
         let fixture = fixture();
-        common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
+        SITE_MAIL_LOCK.hold().await;
         set_site_contact(&fixture.app).await;
 
         let form = get_form(&fixture.app).await;
@@ -460,9 +474,9 @@ fn a_submission_with_a_forged_token_is_refused_and_sends_nothing() {
 #[test]
 fn an_invalid_submission_can_be_corrected_and_resubmitted() {
     common::run_test(async {
-        let _grants = GRANTS.read().await;
+        GRANTS.hold_shared().await;
         let fixture = fixture();
-        common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
+        SITE_MAIL_LOCK.hold().await;
         set_site_contact(&fixture.app).await;
 
         let form = get_form(&fixture.app).await;
@@ -512,9 +526,9 @@ fn an_invalid_submission_can_be_corrected_and_resubmitted() {
 #[test]
 fn the_plugins_own_check_is_shown_on_the_form() {
     common::run_test(async {
-        let _grants = GRANTS.read().await;
+        GRANTS.hold_shared().await;
         let fixture = fixture();
-        common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
+        SITE_MAIL_LOCK.hold().await;
         set_site_contact(&fixture.app).await;
 
         let form = get_form(&fixture.app).await;
@@ -543,9 +557,9 @@ fn the_plugins_own_check_is_shown_on_the_form() {
 #[test]
 fn a_post_without_the_kernels_form_sends_nothing() {
     common::run_test(async {
-        let _grants = GRANTS.read().await;
+        GRANTS.hold_shared().await;
         let fixture = fixture();
-        common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
+        SITE_MAIL_LOCK.hold().await;
         set_site_contact(&fixture.app).await;
 
         let form = get_form(&fixture.app).await;
@@ -566,9 +580,9 @@ fn a_post_without_the_kernels_form_sends_nothing() {
 #[test]
 fn a_visitor_can_attach_a_copy_of_the_message() {
     common::run_test(async {
-        let _grants = GRANTS.read().await;
+        GRANTS.hold_shared().await;
         let fixture = fixture();
-        common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
+        SITE_MAIL_LOCK.hold().await;
         set_site_contact(&fixture.app).await;
 
         let form = get_form(&fixture.app).await;
@@ -593,9 +607,9 @@ fn a_visitor_can_attach_a_copy_of_the_message() {
 #[test]
 fn markup_a_visitor_types_comes_back_escaped() {
     common::run_test(async {
-        let _grants = GRANTS.read().await;
+        GRANTS.hold_shared().await;
         let fixture = fixture();
-        common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
+        SITE_MAIL_LOCK.hold().await;
         set_site_contact(&fixture.app).await;
 
         let form = get_form(&fixture.app).await;
@@ -621,7 +635,7 @@ fn markup_a_visitor_types_comes_back_escaped() {
 fn zz_leaves_the_plugin_disabled() {
     common::run_test(async {
         let fixture = fixture();
-        let _building = BUILD_LOCK.lock().await;
+        PLUGIN_STATUS.hold().await;
         sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
             .bind(PLUGIN)
             .execute(&fixture.app.db)
@@ -663,8 +677,7 @@ async fn status_of(app: &TestApp, request: Request<Body>, cookies: &str) -> Stat
 #[test]
 fn the_form_follows_the_access_site_wide_contact_form_permission() {
     common::run_test(async {
-        let guard = GRANTS.write().await;
-        common::hold_until_cleanup(guard);
+        GRANTS.hold().await;
         let fixture = fixture();
         let app = &fixture.app;
 

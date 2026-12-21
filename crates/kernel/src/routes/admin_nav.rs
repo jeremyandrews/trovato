@@ -192,7 +192,7 @@ pub enum Gate {
     /// Whoever may create some content type: `create content`, or one
     /// `create {type} content`, as the "Add content" chooser asks.
     CreatesContent,
-    /// The site administrator (`users.is_admin`), as `require_admin` asks.
+    /// The site administrator (a holder of a role with `is_admin`), as `require_admin` asks.
     Administrator,
 }
 
@@ -241,6 +241,12 @@ pub enum At {
     Network,
     /// On a site's own host in `host` mode only.
     Site,
+    /// On the install's own admin: a single site and the network host, never
+    /// a hosted Site's host (BG102). What such a page shows or changes
+    /// belongs to the whole install rather than to one Site: a setting stored
+    /// once, a log or report not filtered to the Site, a cache or queue every
+    /// Site shares, or a service every Site uses.
+    Install,
 }
 
 /// Where the current request is, as [`At::on`] asks.
@@ -266,7 +272,10 @@ impl At {
     fn on(self, here: Here) -> bool {
         matches!(
             (self, here),
-            (At::Anywhere, _) | (At::Network, Here::Network) | (At::Site, Here::Site)
+            (At::Anywhere, _)
+                | (At::Network, Here::Network)
+                | (At::Site, Here::Site)
+                | (At::Install, Here::Single | Here::Network)
         )
     }
 }
@@ -276,6 +285,85 @@ impl Link {
     /// what "Who can do this?" lists, whatever the viewer holds.
     pub fn exists_here(&self) -> bool {
         self.at.on(Here::now())
+    }
+}
+
+/// Addresses below a page's `also` that are the viewer's own controls, not
+/// the page: served on every host whatever the page they fall under. The
+/// stage switcher in the admin header uses these on any host a holder of
+/// `use stages` browses, though the Stages pages are the install's. Exact
+/// addresses only, so a page added below them later keeps its own [`At`].
+const ON_EVERY_HOST: &[&str] = &[
+    "/admin/stage/select",
+    "/admin/stage/switch",
+    "/admin/stage/current",
+];
+
+/// The kernel page `path` belongs to, among every [`LINKS`] entry whoever
+/// asks: the longest matching address or `also` prefix, as the sidebar's
+/// highlight finds it ([`current_page`]), with no allocation.
+fn kernel_page(path: &str) -> Option<&'static Link> {
+    longest_match(
+        path,
+        LINKS
+            .iter()
+            .map(|l| (std::iter::once(l.href).chain(l.also.iter().copied()), l)),
+    )
+}
+
+/// Of `entries`, each a page's address prefixes and the page, the one whose
+/// longest prefix of `path` is longest: the Dashboard's address matches only
+/// itself, and on a tie the earlier entry keeps it. The one rule
+/// [`current_page`] and [`kernel_page`] apply.
+fn longest_match<'a, T, P>(path: &str, entries: impl Iterator<Item = (P, T)>) -> Option<T>
+where
+    P: Iterator<Item = &'a str>,
+{
+    let mut best: Option<(usize, T)> = None;
+    for (prefixes, entry) in entries {
+        let len = prefixes
+            .filter(|prefix| {
+                if *prefix == DASHBOARD {
+                    path == DASHBOARD
+                } else {
+                    under(path, prefix)
+                }
+            })
+            .map(str::len)
+            .max();
+        if let Some(len) = len
+            && best.as_ref().is_none_or(|(b, _)| len > *b)
+        {
+            best = Some((len, entry));
+        }
+    }
+    best.map(|(_, entry)| entry)
+}
+
+/// Whether the admin address `path` exists on this request's host: the page
+/// it belongs to (the [`LINKS`] entry with the longest matching address)
+/// exists here by its [`At`], or it belongs to no kernel page. Reads the
+/// request's tenant scope only.
+pub fn path_exists_here(path: &str) -> bool {
+    if ON_EVERY_HOST.contains(&path) {
+        return true;
+    }
+    kernel_page(path).is_none_or(Link::exists_here)
+}
+
+/// The admin routers' shared host check (BG102): a request for a page that
+/// does not exist on this host by its [`At`] is answered with the not found
+/// page before its handler runs, whoever asks, so a page absent from every
+/// list on a host never serves there either. The handlers' own checks
+/// (`admin_network`, `admin_site_plugins`) stay.
+pub async fn only_where_it_exists(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if path_exists_here(request.uri().path()) {
+        next.run(request).await
+    } else {
+        super::helpers::render_not_found()
     }
 }
 
@@ -464,6 +552,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &["publish", "staging", "review", "go live", "conflicts"],
         ..page(
             Content,
@@ -532,6 +621,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &["records", "data"],
         ..page(
             Structure,
@@ -679,6 +769,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &["ban", "block", "allow", "deny", "registration"],
         ..page(
             People,
@@ -689,6 +780,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         icon: Some("lock"),
         synonyms: &["password", "minimum length", "expiry", "complexity"],
         ..page(
@@ -702,6 +794,7 @@ pub const LINKS: &[Link] = &[
     },
     // --- Extend ---
     Link {
+        at: At::Install,
         icon: Some("plug"),
         also: &["/admin/plugins"],
         synonyms: &["modules", "extensions", "add-ons", "enable", "disable"],
@@ -714,6 +807,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &[
             "ai off",
             "kill switch",
@@ -730,6 +824,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &["openai", "anthropic", "llm", "api keys", "models"],
         ..page(
             Extend,
@@ -740,6 +835,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &["tokens", "usage", "limits", "spending", "cost"],
         ..page(
             Extend,
@@ -750,6 +846,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &["chatbot", "assistant", "conversation"],
         ..page(
             Extend,
@@ -760,6 +857,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &["writing assistant", "copilot", "help"],
         ..page(
             Extend,
@@ -785,6 +883,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &[
             "name",
             "slogan",
@@ -802,6 +901,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &[
             "uploads", "images", "photos", "exif", "gps", "privacy", "metadata",
         ],
@@ -814,6 +914,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &["cache", "clear cache", "flush", "speed", "rebuild"],
         ..page(
             Configuration,
@@ -824,6 +925,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &[
             "language",
             "translation",
@@ -867,6 +969,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         also: &["/admin/stage"],
         synonyms: &["workflow", "editorial", "drafts", "live", "publishing"],
         ..page(
@@ -889,6 +992,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         plugin: Some(WEBHOOKS),
         synonyms: &[
             "callbacks",
@@ -906,6 +1010,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &[
             "password reset",
             "lost access",
@@ -922,6 +1027,7 @@ pub const LINKS: &[Link] = &[
     },
     // --- Reports ---
     Link {
+        at: At::Install,
         status: Some(Status::LogErrors),
         icon: Some("log"),
         synonyms: &["errors", "watchdog", "messages", "logs", "warnings"],
@@ -934,6 +1040,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &["tools", "mcp", "api calls", "invocations", "ai"],
         ..page(
             Reports,
@@ -961,6 +1068,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         plugin: Some(AUDIT_LOG),
         synonyms: &["history", "who changed", "trail", "security"],
         ..page(
@@ -972,6 +1080,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &[
             "requirements",
             "health",
@@ -988,6 +1097,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         status: Some(Status::CronLastRun),
         icon: Some("hourglass"),
         synonyms: &["scheduled tasks", "jobs", "queue", "background"],
@@ -1000,6 +1110,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         icon: Some("hourglass"),
         synonyms: &[
             "timer",
@@ -1043,6 +1154,7 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        at: At::Install,
         synonyms: &[
             "email",
             "outbox",
@@ -1186,13 +1298,13 @@ pub struct StatusLine {
     pub waiting: bool,
 }
 
-/// Whether `viewer` may see `status`: they pass the gate of the page that
-/// carries it. A count must never reveal what the viewer may not open.
+/// Whether `viewer` may see `status`: the page that carries it exists on
+/// this host and they pass its gate. A count must never reveal what the viewer may not open.
 fn may_see(status: Status, viewer: &UserContext) -> bool {
     LINKS
         .iter()
         .find(|l| l.status == Some(status))
-        .is_some_and(|l| l.gate.admits(viewer))
+        .is_some_and(|l| l.exists_here() && l.gate.admits(viewer))
 }
 
 /// The line `status` shows `viewer` now, or `None` when they may not see it
@@ -1374,7 +1486,8 @@ fn offered(
 /// a plugin link's plugin is never absent — it is the plugin that declared
 /// it — so there is no "no plugin required" case to fall through.
 fn offered_plugin(link: &PluginNavLink, viewer: &UserContext, enabled_plugins: &[String]) -> bool {
-    viewer.can(&link.permission) && enabled_plugins.iter().any(|e| e == &link.plugin)
+    crate::models::role::holds_here(viewer, &link.permission)
+        && enabled_plugins.iter().any(|e| e == &link.plugin)
 }
 
 /// One page the viewer may open, from either source.
@@ -1598,30 +1711,15 @@ fn under(path: &str, prefix: &str) -> bool {
 /// On a tie the earlier entry keeps it: kernel entries come first, so a
 /// plugin link can never take the highlight from one.
 fn current_page<'a>(pages: &'a [PageEntry], path: &str) -> Option<&'a PageEntry> {
-    pages
-        .iter()
-        .filter_map(|e| {
-            std::iter::once(e.href.as_str())
-                .chain(e.also.iter().map(String::as_str))
-                .filter(|prefix| {
-                    if *prefix == DASHBOARD {
-                        path == DASHBOARD
-                    } else {
-                        under(path, prefix)
-                    }
-                })
-                .map(str::len)
-                .max()
-                .map(|len| (len, e))
-        })
-        .fold(
-            None,
-            |best: Option<(usize, &PageEntry)>, candidate| match best {
-                Some(b) if b.0 >= candidate.0 => Some(b),
-                _ => Some(candidate),
-            },
-        )
-        .map(|(_, e)| e)
+    longest_match(
+        path,
+        pages.iter().map(|e| {
+            (
+                std::iter::once(e.href.as_str()).chain(e.also.iter().map(String::as_str)),
+                e,
+            )
+        }),
+    )
 }
 
 /// The group whose landing page `path` is.
@@ -1843,6 +1941,13 @@ fn placement_at(
         placement.permissions = vec!["access administration pages".to_string()];
         placement.known = true;
         placement.entry = placement.title.clone();
+        return placement;
+    }
+    // An address of a page that does not exist on this host is no page here,
+    // not a path below some other page that does.
+    if let Some(here) = here
+        && kernel_page(path).is_some_and(|l| !l.at.on(here))
+    {
         return placement;
     }
     let root = Crumb {
@@ -2376,7 +2481,10 @@ impl AdminAi {
         tz: chrono_tz::Tz,
     ) -> Self {
         let (_, notices) = state.ai_providers().switch_view(ai_switch);
-        let can_manage = viewer.can(super::admin_ai_switch::PERMISSION);
+        // The switch is an install page: on a Site's host there is nowhere
+        // to lead (BG102).
+        let can_manage =
+            viewer.can(super::admin_ai_switch::PERMISSION) && path_exists_here(AI_SWITCH_PATH);
         Self {
             notices: notices.iter().map(|n| AiNoticeView::new(n, tz)).collect(),
             can_manage,
@@ -3277,6 +3385,190 @@ mod tests {
         assert!(!placement_here(href, &[], &[]).known);
         assert!(placement(href, &[], &[]).known);
         assert!(!placement_here("/admin/network/overview", &[], &[]).known);
+    }
+
+    // --- install pages (BG102) ---
+
+    /// The pages whose data or setting belongs to the whole install: on a
+    /// single site and the network host, never on a Site's own host.
+    const INSTALL_PAGES: &[&str] = &[
+        "/admin/plugins",
+        "/admin/system/ai",
+        "/admin/system/ai-providers",
+        "/admin/system/ai-budgets",
+        "/admin/system/ai-chat",
+        "/admin/system/ai-assistant",
+        "/admin/config/performance",
+        "/admin/reports/log",
+        "/admin/reports/status",
+        "/admin/reports/cron",
+        "/admin/reports/timers",
+        "/admin/reports/tools",
+        "/admin/reports/mail",
+        "/admin/config/media",
+        "/admin/config/languages",
+        "/admin/config/people/security",
+        "/admin/config/site",
+        "/admin/config/webhooks",
+        "/admin/recovery",
+        "/admin/people/rules",
+        "/admin/structure/stages",
+        "/admin/content/stages",
+        "/admin/structure/records",
+        "/admin/reports/audit",
+    ];
+
+    #[test]
+    fn the_install_pages_are_exactly_those_tagged_install() {
+        let tagged: Vec<&str> = LINKS
+            .iter()
+            .filter(|l| l.at == At::Install)
+            .map(|l| l.href)
+            .collect();
+        for href in &tagged {
+            assert!(INSTALL_PAGES.contains(href), "{href} is tagged Install");
+        }
+        assert_eq!(tagged.len(), INSTALL_PAGES.len());
+    }
+
+    #[tokio::test]
+    async fn the_shared_check_answers_for_the_page_a_path_belongs_to() {
+        // On a Site's host: an install page and every address below it are
+        // not found; the Site's own pages, a path below them, an address
+        // that is no registry page and the stage switcher are served.
+        let on_site = |path: &'static str| on_host(false, move || path_exists_here(path));
+        for path in [
+            "/admin/reports/log",
+            "/admin/plugins/toggle",
+            "/admin/plugins/trovato_search/settings",
+            "/admin/system/ai/off",
+            "/admin/system/ai-providers/defaults",
+            "/admin/content/stages/3",
+            "/admin/reports/mail/5/retry",
+            "/admin/network/sites",
+            "/admin/stage",
+            "/admin/stage/select/more",
+        ] {
+            assert!(!on_site(path).await, "{path} on a Site");
+            assert!(
+                on_host(true, move || path_exists_here(path)).await,
+                "{path} on the network host"
+            );
+        }
+        for path in [
+            "/admin",
+            "/admin/content",
+            "/admin/content/files/3",
+            "/admin/mail",
+            "/admin/config/plugins",
+            "/admin/reports/overview",
+            "/admin/stage/select",
+            "/admin/stage/switch",
+            "/admin/stage/current",
+            "/admin/systematic",
+            "/admin/system/ai-providersx",
+        ] {
+            assert!(on_site(path).await, "{path} on a Site");
+        }
+        // On a single site every install page and the stage switcher serve;
+        // a Site's or the network's own page does not.
+        for path in INSTALL_PAGES {
+            assert!(path_exists_here(path), "{path} on a single site");
+            assert!(
+                on_host(true, move || path_exists_here(path)).await,
+                "{path} on the network host"
+            );
+        }
+        assert!(path_exists_here("/admin/stage/select"));
+        assert!(!path_exists_here("/admin/config/plugins"));
+        assert!(!path_exists_here("/admin/network/sites"));
+    }
+
+    /// [`offers`], with every plugin a registry page names enabled.
+    fn offers_with_plugins(href: &str) -> bool {
+        let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
+        let plugins: Vec<String> = LINKS
+            .iter()
+            .filter_map(|l| l.plugin.map(str::to_string))
+            .collect();
+        offered_pages(&admin, &plugins, &[], &[])
+            .iter()
+            .any(|p| p.href == href)
+    }
+
+    #[tokio::test]
+    async fn install_pages_exist_on_a_single_site_and_the_network_host_only() {
+        let offers = offers_with_plugins;
+        for href in INSTALL_PAGES {
+            assert!(
+                LINKS.iter().any(|l| l.href == *href),
+                "{href}: a registry page"
+            );
+            assert!(offers(href), "{href}: a single site");
+            assert!(on_host(true, || offers(href)).await, "{href}: network host");
+            assert!(!on_host(false, || offers(href)).await, "{href}: a Site");
+            // "Who can do this?" knows it where it exists; on a Site it is no
+            // page, not even a path below a Site's page such as Users.
+            let label = LINKS
+                .iter()
+                .find(|l| l.href == *href)
+                .map(|l| l.label.to_string());
+            assert_eq!(
+                placement_here(href, &[], &[]).entry,
+                label,
+                "{href}: who can"
+            );
+            assert!(
+                !on_host(false, || placement_here(href, &[], &[]).known).await,
+                "{href}: who can on a Site"
+            );
+        }
+        // A page that belongs to the Site stays on every host.
+        assert!(on_host(false, || offers("/admin/content")).await);
+        assert!(on_host(false, || offers("/admin/mail")).await);
+    }
+
+    #[tokio::test]
+    async fn a_site_shows_its_administrator_no_install_page_on_any_surface() {
+        let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
+        let on_site = |path: &'static str| {
+            let admin = admin.clone();
+            on_host(false, move || {
+                let sidebar: Vec<String> = sidebar(&admin, &[], path, &[])
+                    .into_iter()
+                    .flat_map(|s| s.links)
+                    .map(|l| l.href)
+                    .collect();
+                let landings: Vec<String> = GROUPS
+                    .iter()
+                    .flat_map(|g| landing(&admin, &[], g.group, &[], &[]).items)
+                    .map(|i| i.href)
+                    .collect();
+                // Each install page searched for by its own title.
+                let found: Vec<String> = LINKS
+                    .iter()
+                    .filter(|l| INSTALL_PAGES.contains(&l.href))
+                    .flat_map(|l| search(&admin, &[], &[], &[], l.label, &|s| s.to_string()))
+                    .map(|hit| hit.href)
+                    .collect();
+                (sidebar, landings, found)
+            })
+        };
+        let (sidebar, landings, found) = on_site("/admin").await;
+        for href in INSTALL_PAGES {
+            assert!(!sidebar.iter().any(|h| h == href), "{href}: sidebar");
+            assert!(!landings.iter().any(|h| h == href), "{href}: landing");
+            assert!(!found.iter().any(|h| h == href), "{href}: search");
+        }
+        // The Extend group holds nothing a Site's administrator may use here,
+        // so the dashboard offers no Extend card on a Site.
+        let cards = on_host(false, || dashboard(&admin, &[], &[], &[])).await;
+        assert!(!cards.iter().any(|c| c.group == Some(Extend)));
+        assert!(
+            dashboard(&admin, &[], &[], &[])
+                .iter()
+                .any(|c| c.group == Some(Extend))
+        );
     }
 
     // --- icons (B245) ---

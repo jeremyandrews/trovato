@@ -358,6 +358,7 @@ impl LanguageSet {
 pub fn is_served_per_language(path: &str) -> bool {
     !(path.starts_with("/static")
         || crate::routes::theme_sheet::is_sheet_path(path)
+        || crate::routes::inbound::is_intake_path(path)
         || path.starts_with("/api")
         || crate::routes::health::is_probe_path(path)
         || path.starts_with("/install"))

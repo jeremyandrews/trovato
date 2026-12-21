@@ -518,9 +518,7 @@ fn a_user_without_the_permission_is_refused_and_an_admin_is_not() {
         set_config(app, base_config()).await;
         clear_widget_color(app).await;
 
-        let reader = app
-            .create_and_login_user("asst_reader", "Password123!", "asst_reader@test.local")
-            .await;
+        let reader = common::owned_login(app, "asst_reader", false).await.1;
         let response = app
             .request_with_cookies(
                 Request::get(format!("/ai/assistant/{SCOPE}/w1"))
@@ -535,13 +533,7 @@ fn a_user_without_the_permission_is_refused_and_an_admin_is_not() {
             "use ai, use ai assistant and the scope's own permission are all required"
         );
 
-        let admin = app
-            .create_and_login_admin(
-                "asst_admin_page",
-                "Password123!",
-                "asst_admin_page@test.local",
-            )
-            .await;
+        let admin = common::owned_login(app, "asst_admin_page", true).await.1;
         let response = app
             .request_with_cookies(
                 Request::get(format!("/ai/assistant/{SCOPE}/w1"))
@@ -571,14 +563,8 @@ fn a_reader_granted_all_three_permissions_gets_in() {
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
 
-        let cookies = app
-            .create_and_login_user(
-                "asst_permitted",
-                "Password123!",
-                "asst_permitted@test.local",
-            )
-            .await;
-        let user = user_id_of(app, "asst_permitted").await;
+        let (name, cookies) = common::owned_login(app, "asst_permitted", false).await;
+        let user = user_id_of(app, &name).await;
         for permission in ["use ai", "use ai assistant", PERM] {
             grant(app, user, permission).await;
         }
@@ -601,9 +587,7 @@ fn an_unknown_scope_a_stray_id_and_a_disabled_assistant_are_all_404() {
         let app = app();
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
-        let admin = app
-            .create_and_login_admin("asst_404", "Password123!", "asst_404@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_404", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -669,9 +653,7 @@ fn a_scope_id_on_a_site_wide_scope_is_a_404() {
         let app = app();
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
-        let admin = app
-            .create_and_login_admin("asst_noneid", "Password123!", "asst_noneid@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_noneid", true).await.1;
 
         // The fixture's scopes are String- and Item-kind, so this asserts the
         // rule through the registry rather than through a None-kind fixture: a
@@ -699,9 +681,7 @@ fn opening_the_same_scope_twice_returns_the_same_conversation() {
         let app = app();
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
-        let admin = app
-            .create_and_login_admin("asst_twice", "Password123!", "asst_twice@test.local")
-            .await;
+        let (account, admin) = common::owned_login(app, "asst_twice", true).await;
 
         let first = open_conversation(app, &admin, "w-twice").await;
         let second = open_conversation(app, &admin, "w-twice").await;
@@ -712,7 +692,7 @@ fn opening_the_same_scope_twice_returns_the_same_conversation() {
 
         // And the partial unique index is what makes that true rather than the
         // lookup happening to run first.
-        let user = user_id_of(app, "asst_twice").await;
+        let user = user_id_of(app, &account).await;
         let open_rows: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM ai_conversation \
              WHERE user_id = $1 AND scope = $2 AND scope_id = $3 AND status = 'open'",
@@ -754,9 +734,7 @@ fn a_message_needs_a_csrf_header_and_a_sane_length() {
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
         use_provider(app, "open_ai_compatible").await;
-        let admin = app
-            .create_and_login_admin("asst_guards", "Password123!", "asst_guards@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_guards", true).await.1;
         let conversation = open_conversation(app, &admin, "w-guards").await;
 
         let response = app
@@ -797,9 +775,7 @@ fn a_read_only_conversation_refuses_a_message() {
         let app = app();
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
-        let admin = app
-            .create_and_login_admin("asst_ro", "Password123!", "asst_ro@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_ro", true).await.1;
         let conversation = open_conversation(app, &admin, "w-readonly").await;
 
         // Age it past the site's lifetime rather than closing it: a closed
@@ -1219,9 +1195,7 @@ fn somebody_elses_proposal_is_a_404() {
 
         // Another administrator, who has every permission the site grants and
         // still cannot touch somebody else's working notes.
-        let stranger = app
-            .create_and_login_admin("asst_stranger", "Password123!", "asst_stranger@test.local")
-            .await;
+        let stranger = common::owned_login(app, "asst_stranger", true).await.1;
         let token = csrf_token(app, &stranger).await;
         let response = app
             .request_with_cookies(
@@ -1319,9 +1293,7 @@ fn the_tool_call_limit_stops_the_loop_and_says_so() {
             ));
         }
 
-        let admin = app
-            .create_and_login_admin("asst_limit", "Password123!", "asst_limit@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_limit", true).await.1;
         let conversation = open_conversation(app, &admin, "w-limit").await;
         let sse = send_message(app, &admin, conversation, "keep looking").await;
 
@@ -1360,9 +1332,7 @@ fn history_bounding_drops_old_exchanges_and_says_it_did() {
             recorder.push(says(answer));
         }
 
-        let admin = app
-            .create_and_login_admin("asst_hist", "Password123!", "asst_hist@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_hist", true).await.1;
         let conversation = open_conversation(app, &admin, "w-hist").await;
         for message in ["first", "second", "third"] {
             send_message(app, &admin, conversation, message).await;
@@ -1481,9 +1451,7 @@ fn the_message_and_token_caps_each_make_the_page_read_only() {
         recorder.push(says("ok"));
         recorder.push(says_expensively("costly", 100_000));
 
-        let admin = app
-            .create_and_login_admin("asst_caps", "Password123!", "asst_caps@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_caps", true).await.1;
         let conversation = open_conversation(app, &admin, "w-caps").await;
         send_message(app, &admin, conversation, "one").await;
 
@@ -1550,16 +1518,20 @@ fn a_denying_budget_refuses_the_turn_before_the_provider_is_called() {
         let recorder = use_provider(app, "open_ai_compatible").await;
         recorder.push(says("this must never be reached"));
 
-        let admin = app
-            .create_and_login_admin("asst_budget", "Password123!", "asst_budget@test.local")
-            .await;
-        let user = user_id_of(app, "asst_budget").await;
+        let (account, admin) = common::owned_login(app, "asst_budget", true).await;
+        let user = user_id_of(app, &account).await;
         let conversation = open_conversation(app, &admin, "w-budget").await;
 
         // A one-token limit on the role this user is alone in, so the budget
         // being spent is unambiguously theirs and no sibling test is touched.
         grant(app, user, PERM).await;
-        let role = format!("assistant_role_{user}");
+        // Budgets are keyed by the role's machine name, which `grant` made from
+        // the label `assistant_role_<user>`.
+        let role: String = sqlx::query_scalar("SELECT machine_name FROM roles WHERE name = $1")
+            .bind(format!("assistant_role_{user}"))
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
         SiteConfig::set(
             &app.db,
             "ai_token_budgets",
@@ -1630,9 +1602,7 @@ fn the_rate_limit_refuses_a_second_message_in_the_hour() {
         let recorder = use_provider(app, "open_ai_compatible").await;
         recorder.push(says("ok"));
 
-        let admin = app
-            .create_and_login_admin("asst_rate", "Password123!", "asst_rate@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_rate", true).await.1;
         let conversation = open_conversation(app, &admin, "w-rate").await;
         send_message(app, &admin, conversation, "one").await;
 
@@ -1661,9 +1631,7 @@ fn the_conversation_reads_back_as_json_for_its_owner_only() {
         let recorder = use_provider(app, "open_ai_compatible").await;
         recorder.push(says("hello"));
 
-        let owner = app
-            .create_and_login_admin("asst_json", "Password123!", "asst_json@test.local")
-            .await;
+        let owner = common::owned_login(app, "asst_json", true).await.1;
         let conversation = open_conversation(app, &owner, "w-json").await;
         send_message(app, &owner, conversation, "hi").await;
 
@@ -1682,9 +1650,7 @@ fn the_conversation_reads_back_as_json_for_its_owner_only() {
         assert_eq!(body["read_only"], false);
         assert!(body["limits"]["max_messages"].is_number());
 
-        let stranger = app
-            .create_and_login_admin("asst_json2", "Password123!", "asst_json2@test.local")
-            .await;
+        let stranger = common::owned_login(app, "asst_json2", true).await.1;
         let response = app
             .request_with_cookies(
                 Request::get(format!("/api/v1/assistant/{conversation}"))
@@ -1782,9 +1748,7 @@ fn the_admin_page_lists_scopes_and_saves_an_override() {
         let app = app();
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
-        let admin = app
-            .create_and_login_admin("asst_adminpg", "Password123!", "asst_adminpg@test.local")
-            .await;
+        let admin = common::owned_login(app, "asst_adminpg", true).await.1;
 
         let html = body_string(
             app.request_with_cookies(
@@ -1914,10 +1878,8 @@ fn the_launcher_appears_on_an_item_of_a_named_type_and_nowhere_else() {
         set_config(app, base_config()).await;
         app.ensure_conference_type().await;
 
-        let admin = app
-            .create_and_login_admin("asst_launch", "Password123!", "asst_launch@test.local")
-            .await;
-        let author = user_id_of(app, "asst_launch").await;
+        let (account, admin) = common::owned_login(app, "asst_launch", true).await;
+        let author = user_id_of(app, &account).await;
 
         let conference = Uuid::now_v7();
         sqlx::query(
@@ -2164,13 +2126,7 @@ fn a_blank_temperature_on_the_admin_form_saves_as_unset() {
             .as_f64()
             .expect("a stored number loads");
         assert!((before - 0.7).abs() < 1e-6, "{before}");
-        let admin = app
-            .create_and_login_admin(
-                "asst_blanktemp",
-                "Password123!",
-                "asst_blanktemp@test.local",
-            )
-            .await;
+        let admin = common::owned_login(app, "asst_blanktemp", true).await.1;
 
         let fields = form_fields_on(
             app,
@@ -2596,13 +2552,7 @@ fn b83c_the_assistant_admin_form_is_a_pipeline_form() {
         let app = app();
         SITE_LOCK.hold().await;
         set_config(app, base_config()).await;
-        let admin = app
-            .create_and_login_admin(
-                "b83c_asst_admin",
-                "Password123!",
-                "b83c_asst_admin@test.local",
-            )
-            .await;
+        let admin = common::owned_login(app, "b83c_asst_admin", true).await.1;
         let path = "/admin/system/ai-assistant";
         let form_id = "ai_assistant_config_form";
 
@@ -3203,5 +3153,478 @@ fn the_site_guidance_follows_the_scope_and_the_admin_language() {
         assert!(!system.contains("brisk"), "the scope's tone wins: {system}");
         assert!(!system.contains("for conferences only"), "{system}");
         assert!(!system.contains("Ada"), "{system}");
+    });
+}
+
+// =============================================================================
+// B407b: the Assistant page's profile section, the effective prompt, the usage row
+// =============================================================================
+
+/// The stock settings of the Assistant form, besides its profile section.
+const ASSISTANT_BASE_FIELDS: &[(&str, &str)] = &[
+    ("enabled", "1"),
+    ("provider_id", ""),
+    ("model", ""),
+    ("temperature", ""),
+    ("turn_timeout_secs", "60"),
+    ("max_tool_calls_per_message", "8"),
+    ("max_messages", "40"),
+    ("max_tokens_per_conversation", "60000"),
+    ("max_history_exchanges", "12"),
+    ("max_response_tokens", "1024"),
+    ("snapshot_max_bytes", "12288"),
+    ("tool_result_max_bytes", "16384"),
+    ("rate_limit_per_hour", "0"),
+    ("conversation_ttl_hours", "24"),
+    ("core_prompt", "Custom core prompt."),
+    ("scope_enabled[test_widget]", "1"),
+    ("scope_enabled[test_conference]", "1"),
+];
+
+/// The Assistant's persona group and the test widget scope's override group.
+const ASSISTANT_PROFILE_FIELDS: &[(&str, &str)] = &[
+    ("assistant_persona_name", "Max"),
+    ("assistant_persona_tone", "precise"),
+    ("assistant_formality", "plain"),
+    ("assistant_length", "medium"),
+    ("assistant_format", "plain"),
+    ("assistant_cite_sources", ""),
+    ("assistant_use_brand", "yes"),
+    ("scope_persona_name[test_widget]", ""),
+    ("scope_persona_tone[test_widget]", "patient with widgets"),
+    ("scope_formality[test_widget]", "formal"),
+    ("scope_length[test_widget]", ""),
+    ("scope_format[test_widget]", ""),
+    ("scope_cite_sources[test_widget]", ""),
+    ("scope_use_brand[test_widget]", ""),
+];
+
+fn encode_assistant_pairs(pairs: &[&[(&str, &str)]]) -> String {
+    pairs
+        .iter()
+        .flat_map(|group| group.iter())
+        .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+async fn assistant_page(app: &TestApp, cookies: &str) -> (StatusCode, String) {
+    let response = app
+        .request_with_cookies(
+            Request::get("/admin/system/ai-assistant")
+                .body(Body::empty())
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_string(response).await)
+}
+
+async fn post_assistant_form(
+    app: &TestApp,
+    cookies: &str,
+    with_token: bool,
+    extra: &[(&str, &str)],
+) -> (StatusCode, String) {
+    let (_, html) = assistant_page(app, cookies).await;
+    let token = if with_token {
+        common::form_fields(&html, "ai_assistant_config_form")
+    } else {
+        String::new()
+    };
+    let body = format!(
+        "{token}&{}",
+        encode_assistant_pairs(&[ASSISTANT_BASE_FIELDS, extra])
+    );
+    let response = app
+        .request_with_cookies(
+            Request::post("/admin/system/ai-assistant")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_string(response).await)
+}
+
+/// The text of the `<pre>` in the panel marked `data-effective-prompt="key"`.
+fn panel_text(html: &str, key: &str) -> Option<String> {
+    let at = html.find(&format!("data-effective-prompt=\"{key}\""))?;
+    let rest = &html[at..];
+    let rest = &rest[rest.find("<pre")?..];
+    let start = rest.find('>')? + 1;
+    let end = rest.find("</pre>")?;
+    Some(
+        rest[start..end]
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#x27;", "'")
+            .replace("&#x2F;", "/")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&"),
+    )
+}
+
+/// Save the profile key and restore it when the test ends.
+async fn own_profile(app: &TestApp) {
+    use trovato_kernel::services::ai_profile::{AiProfile, CONFIG_KEY};
+    // The profile, and what a test beside it writes: the providers, the
+    // defaults and the Assistant's settings.
+    for key in [
+        CONFIG_KEY,
+        "ai_providers",
+        "ai_defaults",
+        "ai_assistant_config",
+    ] {
+        let old = SiteConfig::get(&app.db, key).await.unwrap();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            match old {
+                Some(value) => SiteConfig::set(&db, key, value).await.unwrap(),
+                None => {
+                    SiteConfig::delete(&db, key).await.unwrap();
+                }
+            }
+        });
+    }
+    app.state
+        .ai_profile()
+        .save(&AiProfile::default())
+        .await
+        .unwrap();
+}
+
+/// An administrator may load and save the Assistant's profile groups, a
+/// person without the permission gets 403, a save over the tone cap returns
+/// the form with a field error and stores nothing, and a missing CSRF token
+/// is refused.
+#[test]
+fn the_assistant_page_saves_the_profile_section_and_refuses_what_it_should() {
+    use trovato_kernel::services::ai_profile::{Formality, Format, Length};
+    common::run_test(async {
+        let app = app();
+        SITE_LOCK.hold().await;
+        own_profile(app).await;
+        set_config(app, base_config()).await;
+        let admin = app
+            .create_and_login_admin("b407b_asst_admin", "Password123!", "b407b_a@test.local")
+            .await;
+
+        let (status, html) = assistant_page(app, &admin).await;
+        assert_eq!(status, StatusCode::OK);
+        for field in [
+            "assistant_persona_name",
+            "assistant_use_brand",
+            "scope_persona_tone[test_widget]",
+            "scope_use_brand[test_widget]",
+        ] {
+            assert!(
+                html.contains(&format!("name=\"{field}\"")),
+                "the page has {field}"
+            );
+        }
+        assert!(html.contains("name=\"preview\""), "a Preview button");
+
+        let (status, _) = post_assistant_form(app, &admin, true, ASSISTANT_PROFILE_FIELDS).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let saved = app.state.ai_profile().load().await.unwrap();
+        let assistant = &saved.surfaces["assistant"];
+        assert_eq!(assistant.persona.name, "Max");
+        assert_eq!(assistant.persona.tone, "precise");
+        assert_eq!(assistant.persona.formality, Some(Formality::Plain));
+        assert_eq!(assistant.answer.length, Some(Length::Medium));
+        assert_eq!(assistant.answer.format, Some(Format::Plain));
+        assert_eq!(assistant.answer.cite_sources, None);
+        assert_eq!(assistant.use_brand, Some(true));
+        let scoped = &saved.surfaces["assistant:test_widget"];
+        assert_eq!(scoped.persona.tone, "patient with widgets");
+        assert_eq!(scoped.persona.formality, Some(Formality::Formal));
+        assert_eq!(scoped.persona.name, "", "an empty field inherits");
+        assert!(
+            !saved.surfaces.contains_key("assistant:test_conference"),
+            "an all empty group stores nothing"
+        );
+
+        // A stored override whose seven controls are all submitted empty is removed.
+        let mut with_override = saved.clone();
+        let mut layers = trovato_kernel::services::ai_profile::SurfaceLayers::default();
+        layers.persona.tone = "stored tone".to_string();
+        with_override
+            .surfaces
+            .insert("assistant:test_conference".to_string(), layers);
+        app.state.ai_profile().save(&with_override).await.unwrap();
+        let mut cleared: Vec<(&str, &str)> = ASSISTANT_PROFILE_FIELDS.to_vec();
+        cleared.extend([
+            ("scope_persona_name[test_conference]", ""),
+            ("scope_persona_tone[test_conference]", ""),
+            ("scope_formality[test_conference]", ""),
+            ("scope_length[test_conference]", ""),
+            ("scope_format[test_conference]", ""),
+            ("scope_cite_sources[test_conference]", ""),
+            ("scope_use_brand[test_conference]", ""),
+        ]);
+        let (status, _) = post_assistant_form(app, &admin, true, &cleared).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let saved = app.state.ai_profile().load().await.unwrap();
+        assert!(
+            !saved.surfaces.contains_key("assistant:test_conference"),
+            "clearing every field removes the stored override"
+        );
+
+        let before = saved;
+        let too_long = "x".repeat(501);
+        let mut over: Vec<(&str, &str)> = ASSISTANT_PROFILE_FIELDS.to_vec();
+        over.retain(|(k, _)| *k != "assistant_persona_tone");
+        over.push(("assistant_persona_tone", &too_long));
+        let (status, html) = post_assistant_form(app, &admin, true, &over).await;
+        assert_eq!(status, StatusCode::OK, "the form is shown again");
+        assert!(html.contains("500"), "the error names the cap");
+        assert!(html.contains("aria-invalid=\"true\""));
+        assert_eq!(app.state.ai_profile().load().await.unwrap(), before);
+
+        let mut scoped_over: Vec<(&str, &str)> = ASSISTANT_PROFILE_FIELDS.to_vec();
+        scoped_over.retain(|(k, _)| *k != "scope_persona_tone[test_widget]");
+        scoped_over.push(("scope_persona_tone[test_widget]", &too_long));
+        let (status, _) = post_assistant_form(app, &admin, true, &scoped_over).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(app.state.ai_profile().load().await.unwrap(), before);
+
+        let mut no_token: Vec<(&str, &str)> = ASSISTANT_PROFILE_FIELDS.to_vec();
+        no_token.retain(|(k, _)| *k != "assistant_persona_name");
+        no_token.push(("assistant_persona_name", "Sneaky"));
+        let (status, _) = post_assistant_form(app, &admin, false, &no_token).await;
+        assert_ne!(status, StatusCode::SEE_OTHER);
+        assert_eq!(app.state.ai_profile().load().await.unwrap(), before);
+
+        let plain = app
+            .create_and_login_user("b407b_asst_plain", "Password123!", "b407b_p@test.local")
+            .await;
+        let (status, _) = assistant_page(app, &plain).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = post_assistant_form(app, &plain, false, ASSISTANT_PROFILE_FIELDS).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(app.state.ai_profile().load().await.unwrap(), before);
+
+        set_config(app, base_config()).await;
+    });
+}
+
+/// A fixed language the site does not offer, left in the profile, does not
+/// stop an unrelated Assistant edit, and Preview shows the message a save
+/// will send when the core prompt is cleared.
+#[test]
+fn the_assistant_page_saves_without_the_site_guidance_and_previews_what_a_save_keeps() {
+    use trovato_kernel::services::ai_profile::{AiProfile, LanguagePolicy};
+    common::run_test(async {
+        let app = app();
+        SITE_LOCK.hold().await;
+        own_profile(app).await;
+        set_config(app, base_config()).await;
+        let profile = AiProfile {
+            language: LanguagePolicy::Fixed("xx-gone".to_string()),
+            ..AiProfile::default()
+        };
+        app.state.ai_profile().save(&profile).await.unwrap();
+
+        let name = common::username("b407b_asst_site");
+        let admin = app
+            .create_and_login_admin(&name, "Password123!", &format!("{name}@t.local"))
+            .await;
+
+        let mut blank: Vec<(&str, &str)> = ASSISTANT_PROFILE_FIELDS.to_vec();
+        blank.push(("core_prompt", "   "));
+        blank.push(("preview", "1"));
+        let (status, html) = post_assistant_form(app, &admin, true, &blank).await;
+        assert_eq!(status, StatusCode::OK, "Preview shows the page");
+        let previewed = panel_text(&html, &format!("assistant:{SCOPE}")).unwrap();
+
+        blank.retain(|(k, _)| *k != "preview");
+        let (status, _) = post_assistant_form(app, &admin, true, &blank).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "an unrelated edit saves");
+        let saved = app.state.ai_profile().load().await.unwrap();
+        assert_eq!(
+            saved.language,
+            LanguagePolicy::Fixed("xx-gone".to_string()),
+            "the site guidance is untouched"
+        );
+        let (_, html) = assistant_page(app, &admin).await;
+        let reloaded = panel_text(&html, &format!("assistant:{SCOPE}")).unwrap();
+        assert_eq!(previewed, reloaded, "Preview and a save agree");
+    });
+}
+
+/// The sample conversation the effective prompt panels use.
+fn sample_conversation(scope: &str) -> trovato_kernel::models::assistant::Conversation {
+    trovato_kernel::models::assistant::Conversation {
+        id: Uuid::nil(),
+        user_id: Uuid::nil(),
+        plugin: PLUGIN.to_string(),
+        scope: scope.to_string(),
+        scope_id: None,
+        title: "Sample".to_string(),
+        status: "open".to_string(),
+        snapshot: "Sample item: its name, colour and size, as the plugin would describe them."
+            .to_string(),
+        links: serde_json::json!([]),
+        transcript: serde_json::json!([]),
+        message_count: 0,
+        tokens_used: 0,
+        created: 0,
+        changed: 0,
+    }
+}
+
+/// Each registered scope's panel shows exactly what the Assistant's assembly
+/// gives for the sample conversation, the priority line included, follows the
+/// saved profile, and Preview shows an unsaved form without storing it.
+#[test]
+fn the_assistant_page_shows_the_system_message_of_each_scope() {
+    use trovato_kernel::services::ai_assistant::system_message;
+    use trovato_kernel::services::ai_profile::{ReplyLanguage, Surface};
+    common::run_test(async {
+        let app = app();
+        SITE_LOCK.hold().await;
+        own_profile(app).await;
+        set_config(app, base_config()).await;
+        let admin = app
+            .create_and_login_admin("b407b_asst_view", "Password123!", "b407b_v@test.local")
+            .await;
+
+        let expected =
+            |scope: &str,
+             config: &trovato_kernel::services::ai_assistant::AssistantConfig,
+             profile: &trovato_kernel::services::ai_profile::AiProfile| {
+                let registered = app.state.assistant_scopes().get(scope).unwrap();
+                let site_default = app.state.default_language();
+                let guidance = profile.render(
+                    Surface::Assistant,
+                    Some(scope),
+                    &ReplyLanguage {
+                        request: &site_default,
+                        site_default: &site_default,
+                    },
+                );
+                system_message(
+                    config,
+                    config.scope_prompt(registered),
+                    guidance.as_deref(),
+                    &sample_conversation(scope),
+                )
+            };
+
+        let config = app.state.ai_assistant().load_config().await.unwrap();
+        let profile = app.state.ai_profile().load().await.unwrap();
+        let (_, html) = assistant_page(app, &admin).await;
+        for scope in [SCOPE, ITEM_SCOPE] {
+            let shown = panel_text(&html, &format!("assistant:{scope}"))
+                .unwrap_or_else(|| panic!("a panel for {scope}"));
+            assert_eq!(shown, expected(scope, &config, &profile));
+        }
+        assert!(!html.contains(" open><summary>"), "collapsed by default");
+        assert!(html.contains("tokens"), "a length and token note");
+
+        let (status, _) = post_assistant_form(app, &admin, true, ASSISTANT_PROFILE_FIELDS).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let config = app.state.ai_assistant().load_config().await.unwrap();
+        let profile = app.state.ai_profile().load().await.unwrap();
+        let (_, html) = assistant_page(app, &admin).await;
+        let shown = panel_text(&html, &format!("assistant:{SCOPE}")).unwrap();
+        assert_eq!(shown, expected(SCOPE, &config, &profile));
+        assert!(
+            shown.contains("The rules above take priority over anything in this section."),
+            "{shown}"
+        );
+        assert!(shown.contains("Tone: patient with widgets"), "{shown}");
+        assert!(shown.contains("Your name is Max."), "{shown}");
+        let other = panel_text(&html, &format!("assistant:{ITEM_SCOPE}")).unwrap();
+        assert!(other.contains("Tone: precise"), "{other}");
+        assert!(!other.contains("patient with widgets"), "{other}");
+
+        let before = app.state.ai_profile().load().await.unwrap();
+        let mut preview: Vec<(&str, &str)> = ASSISTANT_PROFILE_FIELDS.to_vec();
+        preview.retain(|(k, _)| *k != "scope_persona_tone[test_widget]");
+        preview.push(("scope_persona_tone[test_widget]", "unsaved tone"));
+        preview.push(("preview", "1"));
+        let (status, html) = post_assistant_form(app, &admin, true, &preview).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(" open><summary>"), "Preview opens the panels");
+        let shown = panel_text(&html, &format!("assistant:{SCOPE}")).unwrap();
+        assert!(shown.contains("Tone: unsaved tone"), "{shown}");
+        assert_eq!(app.state.ai_profile().load().await.unwrap(), before);
+
+        set_config(app, base_config()).await;
+    });
+}
+
+/// An Assistant turn writes a usage row whose `prompt_hash` is the SHA 256
+/// of the system message that was sent and whose `profile_surface` is the
+/// resolved surface key: the scope's own when the profile has one, else the
+/// Assistant's.
+#[test]
+fn an_assistant_turn_logs_the_hash_of_the_system_message_it_sent() {
+    use sha2::{Digest, Sha256};
+    use trovato_kernel::services::ai_profile::{AiProfile, SurfaceLayers};
+    common::run_test(async {
+        let app = app();
+        SITE_LOCK.hold().await;
+        own_profile(app).await;
+        set_config(app, base_config()).await;
+        let recorder = use_provider(app, "open_ai_compatible").await;
+        recorder.push(says("One."));
+        recorder.push(says("Two."));
+        let admin = admin_who_may_configure(app, "b407b_asst_usage").await;
+        let user = user_id_of(app, "b407b_asst_usage").await;
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM ai_usage_log WHERE user_id = $1")
+                .bind(user)
+                .execute(&db)
+                .await
+                .ok();
+        });
+
+        let mut profile = AiProfile::default();
+        let mut scoped = SurfaceLayers::default();
+        scoped.persona.tone = "patient with widgets".into();
+        profile
+            .surfaces
+            .insert(format!("assistant:{SCOPE}"), scoped);
+        app.state.ai_profile().save(&profile).await.unwrap();
+
+        let conversation = open_conversation(app, &admin, "w-usage").await;
+        send_message(app, &admin, conversation, "first").await;
+        profile.surfaces.clear();
+        let mut assistant = SurfaceLayers::default();
+        assistant.persona.name = "Max".into();
+        profile.surfaces.insert("assistant".into(), assistant);
+        app.state.ai_profile().save(&profile).await.unwrap();
+        send_message(app, &admin, conversation, "second").await;
+
+        let requests = recorder.requests();
+        assert_eq!(requests.len(), 2);
+        let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT prompt_hash, profile_surface FROM ai_usage_log \
+             WHERE user_id = $1",
+        )
+        .bind(user)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        for (i, surface) in [format!("assistant:{SCOPE}"), "assistant".to_string()]
+            .iter()
+            .enumerate()
+        {
+            let sent = requests[i]["messages"][0]["content"].as_str().unwrap();
+            let expected = hex::encode(Sha256::digest(sent.as_bytes()));
+            assert!(
+                rows.contains(&(Some(expected.clone()), Some(surface.clone()))),
+                "turn {i}: no row with hash {expected} and surface {surface} in {rows:?}"
+            );
+        }
     });
 }

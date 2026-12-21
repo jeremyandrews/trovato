@@ -16,6 +16,8 @@
 //!
 //! Requires Postgres + Redis; runs in CI.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
@@ -40,6 +42,12 @@ const STATUS_PENDING: i16 = 2;
 /// rows. Serialized at the OS-thread level, as the queue-v2 suite is.
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// The same turn against every other process on the database: the flake
+/// gate's second copy of this binary drains and deletes the same
+/// `trovato_spam` rows, which [`SERIAL`] never saw (its `clean_queue` took this
+/// copy's job before the assertion read it). [`SERIAL`] is the in-process half.
+static TURN: common::SiteLock = common::SiteLock::new("plugin:trovato_spam");
+
 static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -49,7 +57,11 @@ static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 
 fn serial<F: std::future::Future<Output = ()>>(body: F) {
     let _guard = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    RT.block_on(body);
+    // No `TestApp` here installs it, and a reqwest client needs it: alone (the
+    // target's own binary, not CI's bundle), every test panicked "No provider
+    // set".
+    trovato_kernel::tls::install_crypto_provider();
+    RT.block_on(TURN.hold_while(body));
 }
 
 /// One runtime for the binary: each `PluginRuntime` reserves a large

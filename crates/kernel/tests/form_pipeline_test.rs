@@ -51,7 +51,17 @@ fn app() -> &'static TestApp {
     })
 }
 
+/// The fixture plugins' `plugin_status` rows: a build installs them and then
+/// loads them, and each test switches them off again after it, so a build
+/// holds this alone and the switch-offs hold it shared. Neither copy of this
+/// target switches the plugins off between the other's install and its load.
+static FIXTURE_STATUS: common::SiteLock = common::SiteLock::new("plugin:form_pipeline_fixtures");
+
 async fn build_app() -> TestApp {
+    FIXTURE_STATUS.hold_while(build_app_in_turn()).await
+}
+
+async fn build_app_in_turn() -> TestApp {
     trovato_test_utils::env::load_dotenv();
 
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -89,6 +99,12 @@ async fn build_app() -> TestApp {
 
 /// Put the plugins' status back so they do not load in other test binaries.
 async fn restore_plugins(app: &TestApp) {
+    FIXTURE_STATUS
+        .hold_shared_while(restore_plugins_in_turn(app))
+        .await;
+}
+
+async fn restore_plugins_in_turn(app: &TestApp) {
     sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = ANY($1)")
         .bind(
             FIXTURES
@@ -119,6 +135,12 @@ async fn restore_plugins(app: &TestApp) {
     }
 }
 
+/// The fixture plugin's refusal list (`b83b_refuse_forms`) and its submit
+/// counter are network-wide: a test that refuses a form, or counts submits,
+/// holds this alone, and every other test holds it shared, so no copy of any
+/// test sees a refusal or a count it did not make.
+static REFUSALS: common::SiteLock = common::SiteLock::new("form_pipeline_refusals");
+
 /// Run one test against the fixture app, restoring plugin status after.
 fn run<F, Fut>(test: F)
 where
@@ -127,6 +149,22 @@ where
 {
     common::run_test(async {
         let app = app();
+        REFUSALS.hold_shared().await;
+        test(app).await;
+        restore_plugins(app).await;
+    });
+}
+
+/// [`run`] for a test that refuses forms or counts submits: nothing else runs
+/// beside it, in this process or the other.
+fn run_refusing<F, Fut>(test: F)
+where
+    F: FnOnce(&'static TestApp) -> Fut + Send,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    common::run_test(async {
+        let app = app();
+        REFUSALS.hold().await;
         test(app).await;
         restore_plugins(app).await;
     });
@@ -200,7 +238,7 @@ async fn ensure_types(app: &TestApp) {
 }
 
 async fn body_string(response: axum::response::Response) -> String {
-    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+    let bytes = axum::body::to_bytes(response.into_body(), common::GRID_BODY_CAP)
         .await
         .expect("read body");
     String::from_utf8_lossy(&bytes).to_string()
@@ -947,7 +985,7 @@ fn a_conditional_field_is_hidden_dropped_and_not_required_while_false() {
 /// they may view and not one on a stage they cannot read.
 #[test]
 fn record_autocomplete_works_from_the_item_form_and_only_offers_viewable_targets() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         let (owner, _) = admin(app, "b71refown").await;
         let marker = format!("Zq{}", &Uuid::now_v7().simple().to_string()[24..]);
         let visible = seed_titled(
@@ -1168,7 +1206,7 @@ async fn b83b_user(app: &TestApp, prefix: &str, permissions: &[&str]) -> (Uuid, 
 /// and a refusal leaves the visitor signed out.
 #[test]
 fn b83b_the_login_form_is_altered_and_a_refusal_signs_nobody_in() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let (_, _, name) = b83b_user(app, "b83sitein", &[]).await;
         let ip = common::test_ip_for(&name);
@@ -1242,8 +1280,9 @@ fn b83b_the_login_form_is_altered_and_a_refusal_signs_nobody_in() {
 #[test]
 fn b83b_the_registration_form_is_altered_and_a_refusal_creates_no_account() {
     use trovato_kernel::models::{RegistrationMode, SiteConfig};
-    run(|app| async move {
+    run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
+        common::USER_REGISTRATION.hold().await;
         let saved = SiteConfig::get(&app.db, "user_registration")
             .await
             .ok()
@@ -1297,7 +1336,7 @@ fn b83b_the_registration_form_is_altered_and_a_refusal_creates_no_account() {
 /// changes no password.
 #[test]
 fn b83b_the_password_form_is_altered_and_a_refusal_keeps_the_password() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let (id, cookies, name) = b83b_user(app, "b83bpass", &[]).await;
         let ip = common::test_ip_for(&name);
@@ -1328,7 +1367,7 @@ fn b83b_the_password_form_is_altered_and_a_refusal_keeps_the_password() {
 /// confirmation are altered, and a refusal changes no preference.
 #[test]
 fn b83b_the_mail_preference_forms_are_altered_and_a_refusal_changes_nothing() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let (id, cookies, name) = b83b_user(app, "b83bmail", &[]).await;
         let ip = common::test_ip_for(&name);
@@ -1390,7 +1429,7 @@ fn b83b_the_mail_preference_forms_are_altered_and_a_refusal_changes_nothing() {
 /// nothing.
 #[test]
 fn b83b_the_account_deletion_forms_are_altered_and_a_refusal_deletes_nothing() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let (id, cookies, name) = b83b_user(app, "b83bdelete", &[]).await;
         let ip = common::test_ip_for(&name);
@@ -1465,7 +1504,7 @@ fn b83b_the_account_deletion_forms_are_altered_and_a_refusal_deletes_nothing() {
 /// form are altered, and a refusal writes nothing.
 #[test]
 fn b83b_the_comment_forms_are_altered_and_a_refusal_writes_nothing() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         app.ensure_plugin_enabled("trovato_comments").await;
         let (uid, cookies) = admin(app, "b83bcomment").await;
@@ -1576,7 +1615,7 @@ fn b83b_the_comment_forms_are_altered_and_a_refusal_writes_nothing() {
 #[test]
 fn b83b_the_password_reset_forms_are_altered_and_a_refusal_changes_nothing() {
     use trovato_kernel::models::password_reset::PasswordResetToken;
-    run(|app| async move {
+    run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let (id, _, name) = b83b_user(app, "b83breset", &[]).await;
         let ip = common::test_ip_for(&name);
@@ -1648,7 +1687,7 @@ fn b83b_the_password_reset_forms_are_altered_and_a_refusal_changes_nothing() {
 /// accepted post without script is told the flow needs it.
 #[test]
 fn b83b_the_recovery_form_is_altered_and_a_refusal_is_shown() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let ip = common::test_ip_for(&common::username("b83brecover"));
         let (cookies, html) = visit(app, "", "/user/recover", &ip).await;
@@ -1692,7 +1731,7 @@ fn b83b_the_recovery_form_is_altered_and_a_refusal_is_shown() {
 /// and without script an accepted post creates one and shows it once.
 #[test]
 fn b83b_the_api_token_form_is_altered_and_a_refusal_creates_no_token() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let (id, cookies, name) = b83b_user(app, "b83btoken", &[]).await;
         let ip = common::test_ip_for(&name);
@@ -1769,7 +1808,7 @@ fn b83b_the_api_token_form_is_altered_and_a_refusal_creates_no_token() {
 /// the form, and `tap_form_submit` hears of a submission the plugin accepted.
 #[test]
 fn b83b_a_plugin_served_form_is_altered_refused_and_submitted() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         const FORM: &str = "test_plugin_api_note";
         let ip = common::test_ip_for("b83b_plugin_form");
@@ -1828,7 +1867,7 @@ fn b83b_a_plugin_served_form_is_altered_refused_and_submitted() {
 /// refuses is a 500, and the submission did not happen.
 #[test]
 fn b489_a_plugin_form_redirect_is_submitted_only_when_followed() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         const FORM: &str = "test_plugin_api_note";
         let ip = common::test_ip_for("b489_plugin_form_redirect");
@@ -2034,7 +2073,7 @@ fn b83c_a_pathauto_regenerate_button_asks_first_and_then_regenerates() {
 /// `tap_form_submit` exactly once.
 #[test]
 fn b83c_admin_forms_are_altered_refused_and_submitted() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let (_, cookies) = admin(app, "b83cadmintaps").await;
         let ip = common::test_ip_for("b83cadmintaps");
@@ -3089,7 +3128,7 @@ fn b83c_the_site_search_forms_are_get_pipeline_forms() {
 /// page asks again through its own; none of them saves a state.
 #[test]
 fn b83c_the_admin_search_forms_are_get_pipeline_forms() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         let (_, cookies, _) =
             b83b_user(app, "b83c_admin_search", &["access administration pages"]).await;
         let ip = common::test_ip_for("b83c_admin_search");
@@ -3195,7 +3234,7 @@ fn associated_inputs(html: &str, form_id: &str) -> Vec<(String, String)> {
 /// went through the confirmation page.
 #[test]
 fn inputs_drawn_outside_the_form_and_a_confirmed_submission_reach_plugins() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         ensure_types(app).await;
         let (uid, cookies) = admin(app, "outside_inputs").await;
         let ip = common::test_ip_for("outside_inputs");
@@ -3295,7 +3334,7 @@ fn inputs_drawn_outside_the_form_and_a_confirmed_submission_reach_plugins() {
 /// of by `tap_form_submit`, as every other saved admin form is.
 #[test]
 fn settings_saved_without_a_field_form_reach_tap_form_submit() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         let (_, cookies) = admin(app, "settings_submit").await;
         let ip = common::test_ip_for("settings_submit");
         let key = "cron_interval_secs";
@@ -3354,7 +3393,7 @@ fn settings_saved_without_a_field_form_reach_tap_form_submit() {
 /// has expired", which reloading would never mend.
 #[test]
 fn a_plugin_refusal_of_a_delete_is_shown_as_written() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let (_, cookies) = admin(app, "refused_delete").await;
         let ip = common::test_ip_for("refused_delete");
@@ -3397,7 +3436,7 @@ fn a_plugin_refusal_of_a_delete_is_shown_as_written() {
 /// `tap_form_submit`, as the same form posted without the script is.
 #[test]
 fn adding_a_field_by_ajax_goes_through_the_form_taps() {
-    run(|app| async move {
+    run_refusing(|app| async move {
         common::hold_until_cleanup(B83B.lock().await);
         let machine = format!("ajaxfield{}", &Uuid::new_v4().simple().to_string()[..8]);
         let settings = json!({ "fields": [] });

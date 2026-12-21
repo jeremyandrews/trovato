@@ -104,8 +104,13 @@ Each template gets values to draw from. The ones Ritrovo uses most:
   `safe_urls` (its link fields, only when they are `http` or `https`), and
   `viewer` (who is looking).
 - A page template gets `title`, `content` (the item or gather, already drawn),
-  `breadcrumbs`, the menus, and one variable per region:
-  `header_tiles`, `navigation_tiles`, `sidebar_tiles` and `footer_tiles`.
+  `breadcrumbs`, the menus, and `regions`: the rendered tiles of each of the
+  theme's regions by machine name (the standard twelve are `top_bar`, `header`,
+  `navigation`, `hero`, `breadcrumb`, `content_top`, `content_bottom`,
+  `sidebar`, `sidebar_second`, `footer_top`, `footer` and `footer_bottom`; a
+  theme may declare more, see [Regions and tiles](../regions.md)).
+  `header_tiles`, `navigation_tiles`, `sidebar_tiles` and `footer_tiles` are
+  still filled and go in the next release.
 - A gather template gets `rows`, `total`, `page`, `total_pages`,
   `exposed_filters` and `filter_values`, and `pager` when there is more than one
   page.
@@ -433,9 +438,9 @@ Each tile has visibility rules. The kernel's are:
 - `paths` and `paths_exclude`, with `*` as a wildcard. Topic Cloud shows only on
   `/`, the welcome item, `/conferences` and `/topics*`. Conferences This Month
   shows everywhere except `/admin*`.
-- `roles`. My Subscriptions has `roles: [authenticated user]`.
+- `roles`. My Subscriptions has `roles: [authenticated]` (a role's machine name).
 - `audience`: `anonymous` or `authenticated`, decided by whether the visitor is
-  signed in. Every visitor holds the `anonymous user` role, so a role rule
+  signed in. Every visitor holds the `anonymous` role, so a role rule
   cannot mean "anonymous only"; this rule can.
 - `item_types`: only on a page showing an item of these types.
 

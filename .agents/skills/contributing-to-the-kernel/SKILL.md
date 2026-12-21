@@ -48,7 +48,7 @@ Read `docs/testing-ci.md` before writing an integration test. What it and
 
 - `./scripts/pre-commit-check.sh` mirrors every CI job that needs no
   infrastructure; `--quick` is fmt and clippy only (`CONTRIBUTING.md`).
-- CI splits the integration targets over four shards with a database each, so
+- CI splits the integration targets over six shards with a database each, so
   interference between files through shared fixtures can pass CI and fail a
   local `cargo test --all` on one database. A change to
   `crates/kernel-test-common/` or any shared fixture is checked with the full

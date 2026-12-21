@@ -2,8 +2,10 @@
 {% import "admin/macros/list.html" as list %}
 
 {#- A category's tags, in weight order. `list` is the filter and page
-    (routes::admin_list); the order is the tags' weights, so it has no
-    sort. -#}
+    (routes::admin_list). For a holder of `administer categories`
+    (`show_uses`), each tag's published items (`uses`, the aggregate store's
+    `tagged` count), and the listing's sort by weight or by them
+    (`?sort=-uses`, most used first). -#}
 
 {% block page_title %}{{ t(s="{category} - Tags", category=category.label) }}{% endblock page_title %}
 {% block page_intro %}<p class="page-intro">{{ t(s="The tags in this category, which content can be classified with.") }}</p>{% endblock page_intro %}
@@ -18,6 +20,9 @@
     {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
 </div>
 {% endif %}
+{% if show_uses %}
+{{ sort_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
+{% endif %}
 {% if tags %}
 <div class="admin-card">
 {{ list::count(list=list) }}
@@ -27,7 +32,12 @@
         <thead>
             <tr>
                 <th scope="col">{{ t(s="Name") }}</th>
+                {% if show_uses %}
+                {{ list::sort_th(label=t(s="Weight"), key="weight", list=list) }}
+                {{ list::sort_th(label=t(s="Published items"), key="uses", list=list) }}
+                {% else %}
                 <th scope="col">{{ t(s="Weight") }}</th>
+                {% endif %}
                 <th scope="col" class="operations">{{ t(s="Operations") }}</th>
             </tr>
         </thead>
@@ -36,6 +46,9 @@
             <tr>
                 <th scope="row"><span id="row-{{ tag.id }}">{{ tag.label }}</span></th>
                 <td>{{ tag.weight }}</td>
+                {% if show_uses %}
+                <td>{{ uses | get(key=tag.id, default=0) }}</td>
+                {% endif %}
                 <td class="operations">
                     {% if urls.offer.edit %}
                     {{ list::row_action(href=urls.term_base ~ "/" ~ tag.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ tag.id, row_id="row-" ~ tag.id) }}

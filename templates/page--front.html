@@ -2,12 +2,14 @@
 
 {% block title %}{{ site_name | default(value="Trovato") }}{% endblock %}
 
-{% block content %}
+{% block page_body %}
 <div class="front-page">
     <div class="front-hero">
         <h1>{{ site_name | default(value="Trovato") }}</h1>
         {% if site_slogan %}<p class="front-hero__slogan">{{ site_slogan }}</p>{% endif %}
     </div>
+    {#- A theme whose signature is the newest post (`latest`) draws it here. #}
+    {%- if latest is defined %}{% include "elements/latest-entry.html" ignore missing %}{% endif %}
 
     {% if content %}
     <div class="front-content">
@@ -21,4 +23,4 @@
     </div>
     {% endif %}
 </div>
-{% endblock %}
+{% endblock page_body %}

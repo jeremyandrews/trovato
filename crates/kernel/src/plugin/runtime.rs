@@ -736,6 +736,19 @@ impl PluginRuntime {
         discovered
     }
 
+    /// Compile the plugin in `plugin_dir` with this runtime's engine without
+    /// adding it to the runtime: what enabling a plugin no server has loaded
+    /// yet calls its lifecycle taps on ([`crate::plugin::lifecycle`]).
+    pub async fn compile_detached(&self, plugin_dir: &Path) -> Result<Arc<CompiledPlugin>> {
+        let engine = self.engine.clone();
+        let dir = plugin_dir.to_path_buf();
+        let (_, compiled) =
+            tokio::task::spawn_blocking(move || compile_plugin_from_dir(&engine, &dir))
+                .await
+                .context("plugin compilation task panicked")??;
+        Ok(compiled)
+    }
+
     /// Load only plugins whose names are in the enabled set.
     ///
     /// Similar to `load_all` but skips plugins not in the provided set.

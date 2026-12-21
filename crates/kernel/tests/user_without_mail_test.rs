@@ -85,6 +85,7 @@ fn delete_user_named_on_exit(app: &TestApp, name: &str) {
 /// Set the registration mode for the rest of this test, restoring whatever it
 /// was on exit (as `account_functions_test.rs` does).
 async fn set_registration(app: &TestApp, mode: RegistrationMode) {
+    common::USER_REGISTRATION.hold().await;
     let mut saved = Vec::new();
     for key in ["user_registration", "allow_user_registration"] {
         saved.push((key, SiteConfig::get(&app.db, key).await.ok().flatten()));

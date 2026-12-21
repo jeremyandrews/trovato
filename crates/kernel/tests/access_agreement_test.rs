@@ -72,8 +72,8 @@ use uuid::Uuid;
 
 const SEED: u64 = 401;
 const ITEMS: usize = 2000;
-const AUTH: &str = "authenticated user";
-const ANON: &str = "anonymous user";
+const AUTH: &str = "authenticated";
+const ANON: &str = "anonymous";
 const EVERYTHING: i64 = 1_000_000;
 
 fn role(name: &str, scope: RoleScope, site_roles: &[&str], perms: &[&str]) -> GroupRole {
@@ -258,9 +258,16 @@ impl Tally<'_> {
     }
 }
 
+/// This test reads every item in the network, so it takes the network to itself.
+static EVERY_ITEM: common::SiteLock = common::SiteLock::new("access_agreement_every_item");
+
 #[test]
 fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
     run_test(async {
+        // It lists every item a viewer may see and compares the list with the rule, so
+        // a row the other copy adds or removes meanwhile is a mismatch it did not
+        // cause; and two copies at once on the whole database take minutes.
+        EVERY_ITEM.hold().await;
         let app = shared_app().await;
         let sfx = Uuid::now_v7().simple().to_string();
         let sfx = &sfx[sfx.len() - 10..];

@@ -69,13 +69,13 @@ so a rerun gives the same ids and a second import changes nothing. The built in
 | --- | --- |
 | `node.type.*` with its `field.field.node.*` instances | `item_type.<type>.yml`, fields sorted by name in `settings.fields` |
 | `taxonomy.vocabulary.*` | `category.<vid>.yml` (hierarchy 2, since the source derives it from the terms) |
-| `user.role.*` | `role.<uuid>.yml`, named by label, with the permissions Trovato defines |
+| `user.role.*` | `role.<uuid>.yml`, with the source role id as `machine_name`, the label as `label`, and the permissions Trovato defines |
 | `filter.format.*` | `text_format.<id>.yml` |
 
 Permissions: a name in the kernel's permission list is kept. `use text format
 <x>` becomes `use <x>` when the format exists in the output or is built in
 (`use text format plain_text` is dropped, since everyone may use plain text).
-An `is_admin` role is granted `administer site`, and a note says so. Every
+An `is_admin` role carries across as a role with the same property (`is_admin` in the role file), and a note says so. Every
 other permission is reported once, with the roles that held it.
 
 Text formats: an enabled `filter_html` becomes "limit to allowed tags", its

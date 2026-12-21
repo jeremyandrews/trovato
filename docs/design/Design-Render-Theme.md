@@ -191,7 +191,7 @@ Every page template and every item template gets `viewer`, built by one function
 |---|---|
 | `viewer.id` | The user's id as a string; `null` for an anonymous visitor. |
 | `viewer.authenticated` | Whether the viewer is signed in. |
-| `viewer.roles` | The names of the viewer's roles, sorted: `anonymous user` for a visitor; every assigned role plus `authenticated user` for a member. |
+| `viewer.roles` | The names of the viewer's roles, sorted: `anonymous` for a visitor; every assigned role plus `authenticated` for a member, each by machine name. |
 
 ```jinja
 {% if viewer.authenticated %}
@@ -405,8 +405,8 @@ these, or `{}`, is visible to everyone. `audience` (`"anonymous"` or
 `"authenticated"`) is the login tile case: shown only to a signed-out visitor,
 or only to a signed-in one, decided from the viewer's actual signed-in state,
 not from `user_roles`: every viewer, signed in or not, can carry the
-`anonymous user` role there (`routes::helpers::inject_site_context` seeds it
-unconditionally, then adds `authenticated user` and `administrator` as they
+`anonymous` role there (`routes::helpers::inject_site_context` seeds it
+unconditionally, then adds `authenticated` and `administrator` as they
 apply), so a role rule alone cannot mean "anonymous only". The tile admin form
 exposes `audience` as a "Show to" field, merged into the tile's stored
 `visibility` so an existing `paths` or `roles` rule (set through `config

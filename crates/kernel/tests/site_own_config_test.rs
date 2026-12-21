@@ -35,7 +35,13 @@ use uuid::Uuid;
 
 const NETWORK_HOST: &str = "network.bg52a-test.invalid";
 const BASE_DOMAIN: &str = "bg52a-test.invalid";
-const ITEM_TYPE: &str = "bg52a_own_config_test";
+/// The fixture item type, one per process: the last test of a process to use
+/// it removes it, and two processes of this target on one database (the flake
+/// gate's two lanes) would otherwise remove the type under each other.
+fn item_type() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| format!("bg52a_own_config_{}", std::process::id()))
+}
 const TYPE_SEED_LOCK: i64 = 0x_B52A_0000_0001;
 const PASSWORD: &str = "test-password-123";
 const SITE_URL: &str = "http://network.bg52a-test.invalid";
@@ -156,7 +162,7 @@ async fn ensure_item_type(app: &TestApp) {
         *users -= 1;
         if *users == 0 {
             let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
-                .bind(ITEM_TYPE)
+                .bind(item_type())
                 .execute(&db)
                 .await;
         }
@@ -172,7 +178,7 @@ async fn ensure_item_type(app: &TestApp) {
          VALUES ($1, 'BG52a Test', 'Fixture type', true, 'Title', 'core', '{}'::jsonb) \
          ON CONFLICT (type) DO NOTHING",
     )
-    .bind(ITEM_TYPE)
+    .bind(item_type())
     .execute(&mut *tx)
     .await
     .expect("seed item type");
@@ -180,7 +186,7 @@ async fn ensure_item_type(app: &TestApp) {
     app.state
         .content_types()
         .replace(
-            ITEM_TYPE,
+            item_type(),
             "BG52a Test",
             Some("Fixture type"),
             json!({ "fields": [] }),
@@ -316,7 +322,7 @@ async fn item_on(app: &TestApp, tenant: Uuid, title: &str, author: Uuid, promote
             .items()
             .create(
                 CreateItem {
-                    item_type: ITEM_TYPE.to_string(),
+                    item_type: item_type().to_string(),
                     title: title.to_string(),
                     author_id: author,
                     status: Some(1),
@@ -427,6 +433,8 @@ async fn enabled_plugin(app: &TestApp, name: &str) {
 #[test]
 fn a_site_import_stores_its_name_slogan_front_page_and_plugin_settings() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("plugin_status:bg52a_own_config");
+        TURN.hold().await;
         let app = app();
         ensure_item_type(app).await;
         let (admin, _) = network_admin(app).await;
@@ -550,6 +558,8 @@ fn a_site_import_stores_its_name_slogan_front_page_and_plugin_settings() {
 fn a_plugin_variable_follows_the_sites_own_plugin_choice() {
     use trovato_kernel::plugin::site_plugins::{self, SitePolicy};
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("plugin_status:bg52a_own_config");
+        TURN.hold().await;
         let app = app();
         let (admin, _) = network_admin(app).await;
         let (_, one, one_name) = seed_site(app, "bg52a-choice1", admin).await;
@@ -791,6 +801,8 @@ fn each_site_serves_its_own_front_page() {
 #[test]
 fn a_plugin_reads_its_sites_own_settings() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new("plugin_status:bg52a_own_config");
+        TURN.hold().await;
         let app = app();
         ensure_item_type(app).await;
         let (admin, _) = network_admin(app).await;

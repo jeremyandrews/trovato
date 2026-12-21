@@ -266,10 +266,11 @@ value:
 ```
 
 and the same three lines for OpenAI, then a `plugin_defaults` line that caps
-Ritrovo's translation drafts at 20,000 tokens a day. The grid has a column
-**authenticated** beside **authenticated user**. The first is not a role you can
-give anyone: it is the kernel's name for every signed-in member, so the 20,000
-covers everyone who signs in, and an editor or publisher gets the higher line. A
+Ritrovo's translation drafts at 20,000 tokens a day. The grid has one column,
+**authenticated user** (the role's label, which you may rename; the limit is kept
+under its machine name, `authenticated`, the key in the lines above). It is the role every signed-in member holds without
+being given it, so the 20,000 covers everyone who signs in, and an editor or
+publisher gets the higher line. A
 member gets the highest limit among their roles. The administrator is a flag on
 the account, not a role, so your own calls count against the `authenticated`
 line.
@@ -336,6 +337,50 @@ first and gives the model the results. Its settings are at **Extend > AI chat**
 (`/admin/system/ai-chat`): the system prompt, how many search results it uses,
 the model's maximum tokens, how many turns of history it keeps, and
 **Requests per hour per user**, 20 in Ritrovo.
+
+### Teaching the AI your voice
+
+Everything the chat tile and the assistants say starts from rules the kernel
+keeps in front. The **AI chat** page (`/admin/system/ai-chat`) and the **AI
+Assistant** page (`/admin/system/ai-assistant`) let an editor add to those
+rules without being able to break them. There are three layers, and each one
+sits below the one before it:
+
+1. **The core prompt.** The rules every answer follows: use only the site's own
+   content, say plainly when it does not know, never invent a link or a price.
+   It is editable, with a **Reset core prompt** button that brings the stock
+   text back. Nothing below can override it.
+2. **Your guidance.** Optional, and all in plain words. On the chat page:
+   the **brand voice** (up to 2,000 characters, with a live count), the
+   **reply language** (not set, follow the visitor, the site's default, or
+   always one language you pick from the site's own), and the **boundaries**:
+   what to decline, what to say when it cannot help, and a link to a person who
+   can. For the chatbot and, separately, for the assistant: a **name**, a
+   **tone**, how **formal** it is, how **long** its answers are, whether it uses
+   **Markdown**, whether it **links the pages it used**, and whether it uses
+   the brand voice. Each assistant scope can override any of these; a field
+   left empty inherits the assistant's own, and the hint under it shows what
+   that is.
+3. **What the question brings.** The pages the chat found, or the thing the
+   assistant is helping with.
+
+Under each form is a collapsed panel, **The message the chatbot sends** (one per
+assistant scope on the other page). Open it to read the exact text the AI will
+receive, with its length in characters and a rough count in tokens, using a
+made up page where the real context would go. **Preview** shows the panel for
+the form as it is now, without saving it, so you can try a sentence of brand
+voice and read what it does before anyone is asked a question under it. The
+words "The rules above take priority over anything in this section." in the
+panel are the kernel's reminder to the AI that layer one wins.
+
+To trace an answer back, the **AI budgets** page (`/admin/system/ai-budgets`)
+lists the latest answers with a short fingerprint of the message each was sent
+with. Answers with different fingerprints were certainly sent different prompts;
+matching first characters are a strong hint, not proof. Open one to see
+whether it came from the chatbot or the Assistant, and which scope when that
+scope has settings of its own (a scope without them shows the Assistant as a
+whole). The
+prompt text itself is never stored.
 
 ### The conference assistant
 

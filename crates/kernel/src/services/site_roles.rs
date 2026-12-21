@@ -36,7 +36,8 @@ use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::middleware::SiteRateLimits;
 use crate::models::role::is_network_only;
 use crate::models::role::well_known::{
-    ANONYMOUS_ROLE_ID, ANONYMOUS_ROLE_NAME, AUTHENTICATED_ROLE_ID, AUTHENTICATED_ROLE_NAME,
+    ANONYMOUS_MACHINE_NAME, ANONYMOUS_ROLE_ID, ANONYMOUS_ROLE_LABEL, AUTHENTICATED_MACHINE_NAME,
+    AUTHENTICATED_ROLE_ID, AUTHENTICATED_ROLE_LABEL,
 };
 use crate::models::tenant::{DEFAULT_TENANT_ID, Tenant};
 
@@ -91,6 +92,7 @@ pub const OWNER_PERMISSIONS: &[&str] = &[
     "administer site item types",
     "administer site gathers",
     "administer site text formats",
+    "administer site group types",
     "administer site plugins",
     "use filtered_html",
     "use page builder",
@@ -124,10 +126,10 @@ pub const MODERATOR_PERMISSIONS: &[&str] = &[
 
 /// The site role a visitor who is not signed in holds on the site's own
 /// host, in place of the network's `anonymous user` there.
-pub const ANONYMOUS: &str = ANONYMOUS_ROLE_NAME;
+pub const ANONYMOUS: &str = ANONYMOUS_MACHINE_NAME;
 /// The site role every signed in account holds on the site's own host, in
 /// place of the network's `authenticated user` there.
-pub const AUTHENTICATED: &str = AUTHENTICATED_ROLE_NAME;
+pub const AUTHENTICATED: &str = AUTHENTICATED_MACHINE_NAME;
 
 /// A site's two implicit roles, each with the network role it is seeded
 /// from (by the database, when the site is inserted): held by everyone the
@@ -153,20 +155,34 @@ pub const SEEDED_ROLES: &[(&str, &[&str])] = &[
 /// A site role's storage key in `roles.name`, which is unique network wide
 /// (every plugin migration's `ON CONFLICT (name)` names that key): the role's
 /// name on its site, then `@` and the site's id. The name the role is known
-/// by, on its site and to group types, is `roles.local_name`.
+/// by, on its site and to group types, is `roles.machine_name`.
+///
+/// A site's two implicit roles keep the storage key the database seeds them
+/// under (`anonymous user@<site>`), whatever their label is now, so seeding and
+/// this function find the same row.
 fn storage_name(tenant: Uuid, name: &str) -> String {
-    format!("{name}@{tenant}")
+    format!("{}@{tenant}", implicit_label(name).unwrap_or(name))
 }
 
-/// A role name a site may use: what a role name is anywhere (not empty, no
-/// longer than the column), and no `@`, which the storage key reserves.
-fn validate_role_name(name: &str) -> Result<()> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed != name {
-        bail!("a role name may not be empty or start or end with a space");
+/// The label a site's implicit role starts with, `None` for any other role.
+fn implicit_label(machine_name: &str) -> Option<&'static str> {
+    match machine_name {
+        ANONYMOUS => Some(ANONYMOUS_ROLE_LABEL),
+        AUTHENTICATED => Some(AUTHENTICATED_ROLE_LABEL),
+        _ => None,
     }
-    if name.len() > 200 || name.contains('@') {
-        bail!("a site role name is at most 200 bytes and has no `@`");
+}
+
+/// A role name a site may use: the role's machine name, which names it for
+/// good on this site (the same shape as a network role's) and so cannot hold
+/// the `@` the storage key reserves. Its label starts as the same text.
+fn validate_role_name(name: &str) -> Result<()> {
+    if !crate::models::role::is_valid_machine_name(name) {
+        bail!(
+            "a site role's name is its machine name: lowercase letters, digits and \
+             underscores, at most {} long",
+            crate::models::role::MACHINE_NAME_MAX
+        );
     }
     Ok(())
 }
@@ -240,17 +256,38 @@ async fn create_role_counted_in(
     validate_role_name(name)?;
     refuse_network_only(tenant, permissions)?;
     refuse_renamed(permissions)?;
+    // A role of the site with this machine name is the role meant, whatever
+    // its storage key is (a migrated site role keeps the key it was created
+    // under): its permissions are added to rather than a second one made.
+    let existing: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND machine_name = $2")
+            .bind(tenant)
+            .bind(name)
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to look for the site role")?;
+    if let Some(id) = existing {
+        let mut added = 0;
+        for permission in permissions {
+            if crate::models::Role::add_permission(&mut *conn, id, permission).await? {
+                added += 1;
+            }
+        }
+        return Ok(RoleGrantsAdded { id, added });
+    }
     // An existing row of the storage name is this site's role only when it
     // belongs to this site: a network role that happens to hold the name is
     // never updated, so it can never be given the site role's permissions.
     let id: Option<Uuid> = sqlx::query_scalar(
-        "INSERT INTO roles (id, name, tenant_id, local_name) VALUES ($1, $2, $3, $4) \
+        "INSERT INTO roles (id, name, tenant_id, local_name, machine_name) \
+         VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
          WHERE roles.tenant_id = EXCLUDED.tenant_id RETURNING id",
     )
     .bind(Uuid::now_v7())
     .bind(storage_name(tenant, name))
     .bind(tenant)
+    .bind(implicit_label(name).unwrap_or(name))
     .bind(name)
     .fetch_optional(&mut *conn)
     .await
@@ -328,7 +365,7 @@ pub async fn add_role_counted(
 /// [`list_role_grants`] shows them.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RoleGrants {
-    /// The role's name on the site.
+    /// The role's machine name on the site.
     pub role: String,
     /// Its permissions, sorted by byte order.
     pub permissions: Vec<String>,
@@ -347,10 +384,10 @@ pub async fn list_role_grants(
 ) -> Result<Vec<RoleGrants>> {
     let tenant = find_site(pool, machine_name).await?;
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT r.local_name, p.permission FROM roles r \
+        "SELECT r.machine_name, p.permission FROM roles r \
          LEFT JOIN role_permissions p ON p.role_id = r.id \
-         WHERE r.tenant_id = $1 AND r.local_name IS NOT NULL \
-           AND ($2::text IS NULL OR r.local_name = $2)",
+         WHERE r.tenant_id = $1 AND r.machine_name IS NOT NULL \
+           AND ($2::text IS NULL OR r.machine_name = $2)",
     )
     .bind(tenant.id)
     .bind(role)
@@ -408,7 +445,7 @@ pub async fn delete_role(pool: &PgPool, machine_name: &str, name: &str) -> Resul
     }
     let tenant = find_site(pool, machine_name).await?;
     // Its grants and assignments go by the foreign keys' cascade.
-    let deleted = sqlx::query("DELETE FROM roles WHERE tenant_id = $1 AND local_name = $2")
+    let deleted = sqlx::query("DELETE FROM roles WHERE tenant_id = $1 AND machine_name = $2")
         .bind(tenant.id)
         .bind(name)
         .execute(pool)
@@ -461,7 +498,7 @@ pub async fn remove_permissions(
 /// network role is never assigned on a site: it is the network's, assigned
 /// network wide.
 async fn role_on_site(pool: &PgPool, tenant: Uuid, name: &str) -> Result<Option<Uuid>> {
-    sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND local_name = $2")
+    sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND machine_name = $2")
         .bind(tenant)
         .bind(name)
         .fetch_optional(pool)
@@ -586,7 +623,7 @@ pub struct Member {
 pub async fn list_members(pool: &PgPool, tenant: Uuid) -> Result<Vec<Member>> {
     let rows = sqlx::query_as::<_, (Uuid, String, String, Option<Vec<String>>)>(
         "SELECT u.id, u.name, u.mail, \
-                ARRAY_AGG(COALESCE(r.local_name, r.name) ORDER BY COALESCE(r.local_name, r.name)) \
+                ARRAY_AGG(r.machine_name ORDER BY r.machine_name) \
                     FILTER (WHERE r.id IS NOT NULL) \
          FROM user_tenant ut \
          JOIN users u ON u.id = ut.user_id \
@@ -614,8 +651,8 @@ pub async fn list_members(pool: &PgPool, tenant: Uuid) -> Result<Vec<Member>> {
 /// never listed.
 pub async fn list_roles(pool: &PgPool, tenant: Uuid) -> Result<Vec<String>> {
     sqlx::query_scalar(
-        "SELECT local_name FROM roles WHERE tenant_id = $1 AND local_name IS NOT NULL \
-         ORDER BY local_name",
+        "SELECT machine_name FROM roles WHERE tenant_id = $1 AND machine_name IS NOT NULL \
+         ORDER BY machine_name",
     )
     .bind(tenant)
     .fetch_all(pool)
@@ -915,6 +952,9 @@ mod tests {
                     // Granted to existing sites' owners by the part 10
                     // migration, checked in `plugin::site_plugins`.
                     .filter(|p| **p != crate::plugin::site_plugins::ADMINISTER_SITE_PLUGINS)
+                    // Granted to existing sites' owners by BG65's migration,
+                    // checked below.
+                    .filter(|p| **p != crate::models::role::ADMINISTER_SITE_GROUP_TYPES)
                     .map(|p| ((*role).to_string(), (*p).to_string()))
             })
             .collect();
@@ -930,6 +970,13 @@ mod tests {
             migration.contains(&DEFAULT_TENANT_ID.to_string()),
             "the migration must skip the default tenant"
         );
+        let group_types = include_str!("../../migrations/20261231003365_site_group_types.sql");
+        assert!(group_types.contains(&format!(
+            "'{}'",
+            crate::models::role::ADMINISTER_SITE_GROUP_TYPES
+        )));
+        assert!(group_types.contains(&DEFAULT_TENANT_ID.to_string()));
+        assert!(OWNER_PERMISSIONS.contains(&crate::models::role::ADMINISTER_SITE_GROUP_TYPES));
     }
 
     #[test]

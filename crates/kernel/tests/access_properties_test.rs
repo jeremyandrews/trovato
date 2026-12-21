@@ -81,7 +81,7 @@ fn viewer() -> impl Strategy<Value = ViewerFacts> {
         prop::bool::weighted(0.05),
         prop::bool::weighted(0.03),
         subset(&SITE_PERMISSIONS),
-        subset(&["editor", "authenticated user", "anonymous user"]),
+        subset(&["editor", "authenticated", "anonymous"]),
     )
         .prop_map(
             |(id, authenticated, admin, background, permissions, site_roles)| ViewerFacts {
@@ -136,7 +136,7 @@ fn role() -> impl Strategy<Value = GroupRoleFacts> {
             Just(RoleScope::Insider),
             Just(RoleScope::Individual)
         ],
-        subset(&["editor", "authenticated user", "anonymous user"]),
+        subset(&["editor", "authenticated", "anonymous"]),
         prop::bool::weighted(0.1),
         subset(&GROUP_PERMISSIONS),
     )

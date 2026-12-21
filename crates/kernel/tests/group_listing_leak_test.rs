@@ -30,8 +30,8 @@ use trovato_kernel::models::{CreateItem, ItemType, User};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
-const AUTH: &str = "authenticated user";
-const ANON: &str = "anonymous user";
+const AUTH: &str = "authenticated";
+const ANON: &str = "anonymous";
 const PERMS: [&str; 2] = ["access content", "search content"];
 
 /// Everything one test made, removed by [`Fixture::cleanup`].
@@ -60,7 +60,9 @@ impl Fixture {
             users: Arc::default(),
         };
         let deferred = fixture.clone();
-        defer_cleanup(move || async move { deferred.cleanup().await });
+        defer_cleanup(move || async move {
+            deferred.cleanup().await;
+        });
         app.state
             .content_types()
             .create(
@@ -156,59 +158,103 @@ impl Fixture {
             .id
     }
 
-    async fn cleanup(&self) {
+    /// Remove everything this fixture made. Every step runs even when one
+    /// before it fails; the failures are returned, for
+    /// [`Self::cleanup_and_check`] to name.
+    async fn cleanup(&self) -> Vec<String> {
+        let mut failed = Vec::new();
+        let mut note = |step: &str, result: anyhow::Result<()>| {
+            if let Err(e) = result {
+                failed.push(format!("{step}: {e:#}"));
+            }
+        };
         let like = format!("%{}%", self.marker);
-        let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE title LIKE $1")
+        let ids: Vec<Uuid> = match sqlx::query_scalar("SELECT id FROM item WHERE title LIKE $1")
             .bind(&like)
             .fetch_all(&self.db)
             .await
-            .unwrap_or_default();
+        {
+            Ok(ids) => ids,
+            Err(e) => {
+                note("find the items", Err(e.into()));
+                Vec::new()
+            }
+        };
         for t in &self.types[1..] {
-            let _ = self.groups.delete_type(t).await;
+            note(
+                &format!("delete group type {t}"),
+                self.groups.delete_type(t).await.map(|_| ()),
+            );
         }
         let users: Vec<Uuid> = self.users.lock().unwrap().clone();
-        sqlx::query(
-            "DELETE FROM group_relationship WHERE group_id = ANY($1) \
-             OR (target_type = 'item' AND target_id = ANY($1)) \
-             OR (target_type = 'user' AND target_id = ANY($2))",
-        )
-        .bind(&ids)
-        .bind(&users)
-        .execute(&self.db)
-        .await
-        .ok();
-        sqlx::query("DELETE FROM group_stats WHERE group_id = ANY($1)")
-            .bind(&ids)
-            .execute(&self.db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM item WHERE id = ANY($1) OR author_id = ANY($2)")
+        note(
+            "delete group relationships",
+            sqlx::query(
+                "DELETE FROM group_relationship WHERE group_id = ANY($1) \
+                 OR (target_type = 'item' AND target_id = ANY($1)) \
+                 OR (target_type = 'user' AND target_id = ANY($2))",
+            )
             .bind(&ids)
             .bind(&users)
             .execute(&self.db)
             .await
-            .ok();
+            .map(|_| ())
+            .map_err(Into::into),
+        );
+        note(
+            "delete group stats",
+            sqlx::query("DELETE FROM group_stats WHERE group_id = ANY($1)")
+                .bind(&ids)
+                .execute(&self.db)
+                .await
+                .map(|_| ())
+                .map_err(Into::into),
+        );
+        note(
+            "delete items",
+            sqlx::query("DELETE FROM item WHERE id = ANY($1) OR author_id = ANY($2)")
+                .bind(&ids)
+                .bind(&users)
+                .execute(&self.db)
+                .await
+                .map(|_| ())
+                .map_err(Into::into),
+        );
         for t in &self.types {
-            let _ = ItemType::delete(&self.db, t).await;
+            note(
+                &format!("delete item type {t}"),
+                ItemType::delete(&self.db, t).await.map(|_| ()),
+            );
         }
-        sqlx::query("DELETE FROM users WHERE id = ANY($1)")
-            .bind(&users)
-            .execute(&self.db)
-            .await
-            .ok();
+        note(
+            "delete users",
+            sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+                .bind(&users)
+                .execute(&self.db)
+                .await
+                .map(|_| ())
+                .map_err(Into::into),
+        );
+        failed
     }
 
-    /// Clean up now and assert nothing this fixture made is left.
+    /// Clean up now and assert nothing this fixture made is left. A step that
+    /// failed (a connection the loaded pool could not hand out in time, say)
+    /// is retried once: the cleanup is idempotent, and what this asserts is
+    /// that nothing is left, not that the first attempt never stumbled.
     async fn cleanup_and_check(&self) {
-        self.cleanup().await;
+        let mut failed = self.cleanup().await;
+        if !failed.is_empty() {
+            failed.extend(self.cleanup().await);
+        }
         let users: Vec<Uuid> = self.users.lock().unwrap().clone();
-        let left: i64 = sqlx::query_scalar(
-            "SELECT (SELECT COUNT(*) FROM item WHERE title LIKE $1) \
-             + (SELECT COUNT(*) FROM group_relationship \
-                WHERE target_type = 'user' AND target_id = ANY($2)) \
-             + (SELECT COUNT(*) FROM group_type WHERE machine_name = ANY($3)) \
-             + (SELECT COUNT(*) FROM item_type WHERE type = ANY($3)) \
-             + (SELECT COUNT(*) FROM users WHERE id = ANY($2))",
+        let left: (i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM item WHERE title LIKE $1), \
+                    (SELECT COUNT(*) FROM group_relationship \
+                     WHERE target_type = 'user' AND target_id = ANY($2)), \
+                    (SELECT COUNT(*) FROM group_type WHERE machine_name = ANY($3)), \
+                    (SELECT COUNT(*) FROM item_type WHERE type = ANY($3)), \
+                    (SELECT COUNT(*) FROM users WHERE id = ANY($2))",
         )
         .bind(format!("%{}%", self.marker))
         .bind(&users)
@@ -216,7 +262,12 @@ impl Fixture {
         .fetch_one(&self.db)
         .await
         .expect("leftover count");
-        assert_eq!(left, 0, "the fixture leaves nothing behind");
+        assert_eq!(
+            left,
+            (0, 0, 0, 0, 0),
+            "the fixture leaves nothing behind (items, memberships, group types, item types, \
+             users); the cleanup steps that failed: {failed:?}"
+        );
     }
 }
 

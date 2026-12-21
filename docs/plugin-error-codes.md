@@ -168,7 +168,7 @@ Returned by the `trovato:kernel/group-api` host functions (B298c).
 | -110 | `ERR_GROUP_INVALID` | The group id is not a uuid, the request is not a valid relationship, or a role or user name is unknown | Fix the request |
 | -111 | `ERR_GROUP_NOT_FOUND` | The group, item or user does not exist, or the id is not a group | Check the id |
 | -112 | `ERR_GROUP_DENIED` | The acting user may not do that in this group | Show the user why, or hide the control |
-| -113 | `ERR_GROUP_CONFLICT` | The join policy or the membership's state does not allow it: a closed group, a request already waiting, an invitation that expired, nothing to answer | Re read the membership and offer the action that fits |
+| -113 | `ERR_GROUP_CONFLICT` | The join policy or the membership's state does not allow it: a closed group, a request already waiting, an invitation that expired, nothing to answer. From `save-group-type`: the name is taken, by a network type, or, for a site's new type, by a network item type | Re read the membership and offer the action that fits; for a group type, choose another machine name |
 | -114 | `ERR_GROUP_LIMIT` | The group is at its `max_members` | Tell the user the group is full |
 
 ## Message Errors

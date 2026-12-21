@@ -32,8 +32,8 @@ use trovato_kernel::models::{CreateItem, Item, ItemType};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
-const AUTH: &str = "authenticated user";
-const ANON: &str = "anonymous user";
+const AUTH: &str = "authenticated";
+const ANON: &str = "anonymous";
 const OPS: [&str; 3] = ["view", "update", "delete"];
 
 fn role(name: &str, scope: RoleScope, site: &[&str], admin: bool, perms: &[&str]) -> GroupRole {
@@ -718,7 +718,7 @@ fn group_import_reports_violations_and_keeps_nothing() {
             "content_types": [{ "item_type": doc, "cardinality": 1 }],
             "roles": [
                 { "name": "lead", "label": "Lead", "scope": "individual", "permissions": ["update group"] },
-                { "name": "everyone", "label": "Everyone", "scope": "insider", "site_roles": ["authenticated user"] },
+                { "name": "everyone", "label": "Everyone", "scope": "insider", "site_roles": ["authenticated"] },
             ],
         });
         let setup = vec![

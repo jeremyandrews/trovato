@@ -89,9 +89,7 @@ fn dlq_list_shows_dead_jobs_for_admin() {
         let app = shared_app().await;
         let id = insert_dead(app, "dlq_list_reason").await;
 
-        let cookies = app
-            .create_and_login_admin("dlq_list_admin", "TestPassword123!", "dlq_list@test.com")
-            .await;
+        let cookies = common::owned_login(app, "dlq_list_admin", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -124,9 +122,7 @@ fn dlq_requeue_resets_job_to_ready() {
         let app = shared_app().await;
         let id = insert_dead(app, "requeue_reason").await;
 
-        let cookies = app
-            .create_and_login_admin("dlq_requeue_admin", "TestPassword123!", "dlq_rq@test.com")
-            .await;
+        let cookies = common::owned_login(app, "dlq_requeue_admin", true).await.1;
         let csrf = csrf_token(app, &cookies).await;
 
         // Without CSRF → forbidden.
@@ -178,9 +174,7 @@ fn dlq_delete_removes_job() {
         let app = shared_app().await;
         let id = insert_dead(app, "delete_reason").await;
 
-        let cookies = app
-            .create_and_login_admin("dlq_delete_admin", "TestPassword123!", "dlq_del@test.com")
-            .await;
+        let cookies = common::owned_login(app, "dlq_delete_admin", true).await.1;
         let csrf = csrf_token(app, &cookies).await;
 
         let ok = app

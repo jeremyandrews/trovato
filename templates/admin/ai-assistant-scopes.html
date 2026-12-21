@@ -30,6 +30,22 @@
     </details>
 
     {{ form::textarea(name="scope_prompt[" ~ scope.name ~ "]", id="scope_prompt_" ~ scope.name, label=t(s="Prompt override for {scope}", scope=scope.label), value=scope.prompt_override, rows=4, hint=t(s="Leave blank to use the plugin's prompt above.")) }}
+
+    {{ form::fieldset_start(legend=t(s="Persona and answers for {scope}", scope=scope.label), id="scope-profile-" ~ loop.index, hint=t(s="Every field is optional. A field left empty uses what the Assistant's own settings above say, shown under each field."), wrapper="ai-profile-group") }}
+        {% for field in scope.profile_fields %}
+        {% if field.literal %}{% set shown = field.inherits %}{% else %}{% set shown = t(s=field.inherits) %}{% endif %}
+        {% set hint = t(s="Leave empty to inherit: {value}", value=shown) %}
+        {% if field.kind == "select" %}
+        {{ form::select(name=field.name, id=field.id, label=t(s=field.label), options=field.options, value=field.value, empty=t(s="Not set"), translate_options=true, hint=hint, errors=errors) }}
+        {% elif field.rows == 1 %}
+        {{ form::field(name=field.name, id=field.id, label=t(s=field.label), value=field.value, hint=hint, errors=errors) }}
+        {% else %}
+        {{ form::textarea(name=field.name, id=field.id, label=t(s=field.label), value=field.value, rows=field.rows, hint=hint, errors=errors) }}
+        {% endif %}
+        {% endfor %}
+    {{ form::fieldset_end() }}
+
+    {{ scope.effective_prompt | safe }} {# SAFE: built by routes::admin_ai_profile::prompt_panel, which escapes the title, note and message #}
 </section>
 {% endfor %}
 {% else %}

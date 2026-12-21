@@ -39,7 +39,10 @@ const AUDIT_FILTER_SQL: &str = " WHERE (a.action ILIKE $1 OR a.entity_type ILIKE
      OR a.entity_id ILIKE $1 OR u.name ILIKE $1)";
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/admin/reports/audit", get(audit_report))
+    Router::new()
+        .route("/admin/reports/audit", get(audit_report))
+        // Not found where the page does not exist (BG102, `admin_nav::At`).
+        .layer(axum::middleware::from_fn(super::admin_nav::only_where_it_exists))
 }
 
 /// One row as the template shows it.

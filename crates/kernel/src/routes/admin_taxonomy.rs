@@ -930,9 +930,37 @@ async fn delete_tag(
 
 // ---- Shared with the owner routes ------------------------------------------
 
+/// The sorts a holder of `administer categories` may give the term list:
+/// by weight, the order the tags are kept in, or by use. The SQL half is
+/// unused: the list is sorted in memory.
+const TAG_SORTS: &[(&str, &str)] = &[("weight", "weight"), ("uses", "uses")];
+
+/// The `tagged` counts of `tags`, by tag id; an error page when they cannot
+/// be read, never a column of zeros.
+async fn tag_uses(state: &AppState, tags: &[Tag]) -> Result<HashMap<String, i64>, Response> {
+    let keys: Vec<String> = tags.iter().map(|t| t.id.to_string()).collect();
+    crate::aggregate::values(
+        state.db(),
+        crate::aggregate::TAGGED,
+        crate::aggregate::PUBLISHED,
+        &keys,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "failed to read the tags' uses");
+        render_server_error("Failed to load tags.")
+    })
+}
+
 /// The term list of `category`, filtered by the listing query in `params`.
-/// Terms keep their weight order, so the list has no sort. A row's Delete is
-/// a link to the confirmation page at the term's delete address.
+/// Terms keep their weight order. A row's Delete is a link to the
+/// confirmation page at the term's delete address.
+///
+/// A holder of `administer categories` (or the bypass) also sees each tag's
+/// use, the published Live content items holding it (the `tagged` count of
+/// the aggregate store, BG11 part 7), and may order the list by it or by
+/// weight with the listing's sort (`?sort=-uses`, most used first). Nobody else
+/// sees it: the count is of rows some readers cannot see.
 pub(crate) async fn term_list(
     state: &AppState,
     session: &Session,
@@ -952,10 +980,43 @@ pub(crate) async fn term_list(
             return render_server_error("Failed to load tags.");
         }
     };
+    let shows_uses = state
+        .permissions()
+        .user_has_permission(user, ADMINISTER)
+        .await
+        .unwrap_or(false);
+    let mut tags = tags;
+    // The listing's own sort, for those who see the uses: by weight (the
+    // order the tags are kept in) or by use. Stable either way: equal keys
+    // keep their weight order.
+    let sort = shows_uses.then(|| query.sort(TAG_SORTS, ("weight", false)));
+    let by_uses = sort.is_some_and(|s| s.key == "uses");
+    let mut uses: HashMap<String, i64> = HashMap::new();
+    if by_uses {
+        // Every tag's use, to order by it.
+        uses = match tag_uses(state, &tags).await {
+            Ok(uses) => uses,
+            Err(response) => return response,
+        };
+        let desc = sort.is_some_and(|s| s.desc);
+        tags.sort_by_cached_key(|t| {
+            let used = uses.get(&t.id.to_string()).copied().unwrap_or(0);
+            if desc { -used } else { used }
+        });
+    } else if sort.is_some_and(|s| s.desc) {
+        tags.sort_by_key(|t| std::cmp::Reverse(t.weight));
+    }
     let total = i64::try_from(tags.len()).unwrap_or(i64::MAX);
     let tags = page_of(&tags, &query);
+    if shows_uses && !by_uses {
+        // In weight order only the page's uses are shown.
+        uses = match tag_uses(state, &tags).await {
+            Ok(uses) => uses,
+            Err(response) => return response,
+        };
+    }
 
-    let list = query.view(total, tags.len(), None);
+    let list = query.view(total, tags.len(), sort.as_ref());
     let forms = match super::admin_list::render_forms(
         state,
         session,
@@ -976,6 +1037,8 @@ pub(crate) async fn term_list(
     context.insert("list", &list);
     context.insert("category", category);
     context.insert("tags", &tags);
+    context.insert("show_uses", &shows_uses);
+    context.insert("uses", &uses);
     context.insert("urls", urls);
     context.insert("path", &urls.list);
 
@@ -1399,18 +1462,16 @@ pub(crate) async fn term_edit_submit(
         weight: values.weight.parse().ok(),
     };
 
-    if let Err(e) = state.categories().update_tag(tag_id, input).await {
+    // The tag and, when the category has a hierarchy, its parents: one change,
+    // so one `tap_categories_term_update`.
+    let parents = (category.hierarchy > 0).then_some(parent_ids.as_slice());
+    if let Err(e) = state
+        .categories()
+        .update_tag_with_parents(tag_id, input, parents)
+        .await
+    {
         tracing::error!(error = %e, "failed to update tag");
         return render_server_error("Failed to update tag.");
-    }
-
-    // Update parent if hierarchy is enabled
-    if category.hierarchy > 0 {
-        match state.categories().set_parents(tag_id, &parent_ids).await {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!(%tag_id, "tag parents not set: not this site's tag"),
-            Err(e) => tracing::error!(error = %e, "failed to update tag parents"),
-        }
     }
 
     admin_form::submitted(state, &user, &form_state, &posted).await;

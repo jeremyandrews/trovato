@@ -111,6 +111,9 @@ pub fn shared_runtime_handle() -> tokio::runtime::Handle {
 /// teardown written at the bottom of a test body is teardown that is skipped on
 /// exactly the run where it mattered.
 pub fn run_test<F: std::future::Future<Output = ()> + Send>(f: F) {
+    // Every test client reaches for the process default TLS provider; a test that
+    // builds one before any app has started would panic with "No provider set".
+    trovato_kernel::tls::install_crypto_provider();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| SHARED_RT.block_on(f)));
     run_deferred_cleanups();
     if let Err(payload) = outcome {
@@ -346,6 +349,20 @@ async fn seed_test_languages(database_url: &str) {
     pool.close().await;
 }
 
+/// The registration mode (`user_registration`, and the legacy
+/// `allow_user_registration` it falls back to): one network-wide setting. A test
+/// that writes either, or that restores them after reading, holds this for the
+/// whole test, in both copies of its target.
+pub static USER_REGISTRATION: SiteLock = SiteLock::new("user_registration");
+
+/// The most a test reads of `/admin/people/permissions`. The grid has a box for
+/// every permission of every role in the network, and every content type any
+/// target left behind adds its own permissions, so on a database that has run
+/// other targets the page is megabytes: a cap sized for the page of a fresh
+/// database (4 MiB) made the reader fail on what earlier runs left, and not on
+/// anything it asserts.
+pub const GRID_BODY_CAP: usize = 64 * 1024 * 1024;
+
 /// Pool size for a `TestApp` built directly by a test file (`TestApp::new`,
 /// `with_config`, `for_site`, `with_rate_limits`) rather than through
 /// [`shared_app`]. Several of these may initialize at once (one per libtest
@@ -478,7 +495,12 @@ impl TestApp {
         seed_test_languages(&config.database_url).await;
 
         // Initialize the REAL AppState (database, redis, plugins, templates, etc.)
-        let state = AppState::new(&config)
+        // `AppState` snapshots `language_prefix_default` as it is built, so the
+        // build is a shared turn with the tests that change it: an app built
+        // while the other copy had it on would answer under `/en/` for good.
+        static PREFIX_DEFAULT: SiteLock = SiteLock::new("language_prefix_default");
+        let state = PREFIX_DEFAULT
+            .hold_shared_while(AppState::new(&config))
             .await
             .expect("Failed to initialize AppState");
 
@@ -1093,6 +1115,18 @@ impl TestApp {
                 .unwrap();
 
         if exists {
+            tx.commit().await.expect("commit conference type seed");
+            // Another process on this database (the flake gate's other lane)
+            // may have seeded the row after this app loaded its types: that
+            // process cached it, this app has not, and its pages would list
+            // no conference type.
+            if !self.state.content_types().exists("conference") {
+                self.state
+                    .content_types()
+                    .reload_from_db()
+                    .await
+                    .expect("load the conference type another process seeded");
+            }
             return;
         }
 
@@ -1302,21 +1336,58 @@ impl TestApp {
 
         let id = Uuid::now_v7();
 
-        sqlx::query(
-            r#"
-            INSERT INTO users (id, name, pass, mail, status, is_admin)
-            VALUES ($1, $2, $3, $4, 1, $5)
-            ON CONFLICT (tenant_id, (LOWER(name))) DO UPDATE SET pass = $3, is_admin = $5
+        // An administrator is an account holding a role with the every
+        // permission setting, nothing else: the network's `administrator` role
+        // the migration creates. One statement writes the account and its
+        // administrator role together, so another process removing an account
+        // of the same name cannot land between the two.
+        //
+        // The conflict target is the name, so a second process inserting the
+        // same account at the same moment can still hit the unique index on the
+        // mail address (checked only after the name), or lose the account to
+        // that process's cleanup before its role row lands. Either error means
+        // the other statement has finished, so the same statement run again
+        // takes the name conflict path or inserts afresh.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let written = sqlx::query(
+                r#"
+            WITH account AS (
+                INSERT INTO users (id, name, pass, mail, status)
+                VALUES ($1, $2, $3, $4, 1)
+                ON CONFLICT (tenant_id, (LOWER(name))) DO UPDATE SET pass = $3
+                RETURNING id
+            ),
+            granted AS (
+                INSERT INTO user_roles (user_id, role_id)
+                SELECT account.id, roles.id FROM account, roles
+                WHERE $5 AND roles.name = 'administrator' AND roles.is_admin
+                  AND roles.tenant_id IS NULL
+                ON CONFLICT DO NOTHING
+            ),
+            revoked AS (
+                DELETE FROM user_roles
+                WHERE NOT $5 AND user_id IN (SELECT id FROM account)
+                  AND role_id IN (SELECT id FROM roles WHERE is_admin)
+            )
+            SELECT 1
             "#,
-        )
-        .bind(id)
-        .bind(username)
-        .bind(&password_hash)
-        .bind(email)
-        .bind(is_admin)
-        .execute(&self.db)
-        .await
-        .expect("Failed to create test user");
+            )
+            .bind(id)
+            .bind(username)
+            .bind(&password_hash)
+            .bind(email)
+            .bind(is_admin)
+            .execute(&self.db)
+            .await;
+            match written {
+                Ok(_) => break,
+                Err(sqlx::Error::Database(e))
+                    if attempt < 5 && matches!(e.code().as_deref(), Some("23505" | "23503")) => {}
+                Err(e) => panic!("Failed to create test user: {e:?}"),
+            }
+        }
     }
 }
 
@@ -1545,6 +1616,32 @@ pub async fn user_holding(app: &TestApp, prefix: &str, permissions: &[&str]) -> 
     }
     let cookies = app.login(&name, "test-password-123").await;
     (id, cookies)
+}
+
+/// Create an account named for `prefix` and this call alone, an administrator
+/// when `admin`, sign it in, and remove it when the test ends.
+///
+/// For the account a test signs in as: a fixed name is created by both copies
+/// of the test at once when two processes share the database, and the second
+/// insert fails on the mail index, or one copy's cleanup removes the other's
+/// account. Returns the name and the session cookies.
+pub async fn owned_login(app: &TestApp, prefix: &str, admin: bool) -> (String, String) {
+    let name = username(prefix);
+    let mail = format!("{name}@test.local");
+    let password = "correct-horse-battery-staple";
+    let cookies = if admin {
+        app.create_and_login_admin(&name, password, &mail).await
+    } else {
+        app.create_and_login_user(&name, password, &mail).await
+    };
+    let (db, owned) = (app.db.clone(), name.clone());
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(&owned)
+            .execute(&db)
+            .await;
+    });
+    (name, cookies)
 }
 
 /// Create a stage with a unique label and machine name.

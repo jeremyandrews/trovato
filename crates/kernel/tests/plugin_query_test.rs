@@ -191,7 +191,13 @@ fn editor() -> UserContext {
     )
 }
 
+/// One turn at the seam types' rows, across both copies of this target.
+static TYPES_TURN: common::SiteLock = common::SiteLock::new("plugin_query_types");
+
 async fn ensure_types(app: &TestApp) {
+    // Every test here reads the newest rows of these three types, so a row the other
+    // copy seeds meanwhile is in its answer: one copy at a time.
+    TYPES_TURN.hold().await;
     for machine in [SITE, NEWS, DOCS] {
         sqlx::query(
             "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \

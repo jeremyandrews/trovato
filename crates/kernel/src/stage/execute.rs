@@ -751,6 +751,8 @@ async fn execute_batch(
             // target's now.
             crate::content::item_write::move_claims(tx, &ids, source, target).await?;
             crate::content::references::move_rows(tx, &ids, source, target).await?;
+            // On Live now: listed under their tags, and counted.
+            crate::aggregate::tag_index::refresh(tx, &ids).await?;
             counts.items_published += ids.len() as i64;
         }
         PublishStep::PublishRevision { .. } => {
@@ -758,6 +760,8 @@ async fn execute_batch(
             counts.items_published += ids.len() as i64;
         }
         PublishStep::DeleteItem { .. } => {
+            // The same items the delete takes, on whichever site.
+            crate::aggregate::tag_index::release_everywhere(tx, &ids).await?;
             let deleted = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
                 .bind(&ids)
                 .execute(&mut **tx)

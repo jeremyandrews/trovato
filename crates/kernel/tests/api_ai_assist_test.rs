@@ -99,18 +99,16 @@ fn ai_assist_validates_empty_text() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("ai_assist_empty", "TestPassword123!", "ai_empty@test.com")
-            .await;
+        let (account, cookies) = common::owned_login(app, "ai_assist_empty", true).await;
 
-        let csrf = get_csrf_token(app, &cookies, "ai_assist_empty").await;
+        let csrf = get_csrf_token(app, &cookies, &account).await;
 
         let response = app
             .request_with_cookies(
                 Request::post("/api/v1/ai/assist")
                     .header("content-type", "application/json")
                     .header("x-csrf-token", &csrf)
-                    .header("x-forwarded-for", common::test_ip_for("ai_assist_empty"))
+                    .header("x-forwarded-for", common::test_ip_for(&account))
                     .body(Body::from(
                         serde_json::json!({
                             "text": "",
@@ -138,18 +136,16 @@ fn ai_assist_validates_invalid_operation() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("ai_assist_badop", "TestPassword123!", "ai_badop@test.com")
-            .await;
+        let (account, cookies) = common::owned_login(app, "ai_assist_badop", true).await;
 
-        let csrf = get_csrf_token(app, &cookies, "ai_assist_badop").await;
+        let csrf = get_csrf_token(app, &cookies, &account).await;
 
         let response = app
             .request_with_cookies(
                 Request::post("/api/v1/ai/assist")
                     .header("content-type", "application/json")
                     .header("x-csrf-token", &csrf)
-                    .header("x-forwarded-for", common::test_ip_for("ai_assist_badop"))
+                    .header("x-forwarded-for", common::test_ip_for(&account))
                     .body(Body::from(
                         serde_json::json!({
                             "text": "Hello world",
@@ -182,11 +178,9 @@ fn ai_assist_validates_text_too_long() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("ai_assist_long", "TestPassword123!", "ai_long@test.com")
-            .await;
+        let (account, cookies) = common::owned_login(app, "ai_assist_long", true).await;
 
-        let csrf = get_csrf_token(app, &cookies, "ai_assist_long").await;
+        let csrf = get_csrf_token(app, &cookies, &account).await;
 
         // Text over 10,000 characters
         let long_text = "x".repeat(10_001);
@@ -196,7 +190,7 @@ fn ai_assist_validates_text_too_long() {
                 Request::post("/api/v1/ai/assist")
                     .header("content-type", "application/json")
                     .header("x-csrf-token", &csrf)
-                    .header("x-forwarded-for", common::test_ip_for("ai_assist_long"))
+                    .header("x-forwarded-for", common::test_ip_for(&account))
                     .body(Body::from(
                         serde_json::json!({
                             "text": long_text,
@@ -224,11 +218,9 @@ fn ai_assist_returns_503_without_provider() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("ai_assist_noprov", "TestPassword123!", "ai_noprov@test.com")
-            .await;
+        let (account, cookies) = common::owned_login(app, "ai_assist_noprov", true).await;
 
-        let csrf = get_csrf_token(app, &cookies, "ai_assist_noprov").await;
+        let csrf = get_csrf_token(app, &cookies, &account).await;
 
         // Valid request but no AI provider configured in test environment
         let response = app
@@ -236,7 +228,7 @@ fn ai_assist_returns_503_without_provider() {
                 Request::post("/api/v1/ai/assist")
                     .header("content-type", "application/json")
                     .header("x-csrf-token", &csrf)
-                    .header("x-forwarded-for", common::test_ip_for("ai_assist_noprov"))
+                    .header("x-forwarded-for", common::test_ip_for(&account))
                     .body(Body::from(
                         serde_json::json!({
                             "text": "Hello world",

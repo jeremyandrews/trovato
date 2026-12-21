@@ -34,9 +34,28 @@ target 150
 # (48725841235, 48730882859). The budget keeps the headroom the old 1200 s
 # had over the warm shards it was set on (997 s, about a fifth): 919 s and a
 # fifth is 1103 s, rounded to 1100 s. Before B219 it was 1200 s and shard
-# 4's 1300 s, with the building in. Raise a budget only with the job's
-# `timeout-minutes` and the budget table in docs/testing-ci.md, and say why
-# here.
+# 4's 1300 s, with the building in.
+#
+# B619a (2026-12-18): the suite outgrew four shards, not the budget. On
+# the nine green `main` runs 49927087467 to 50195777736 (2026-12-16 to 18,
+# listed in .config/ci-test-weights.txt) the busiest shard's *Shard time
+# budget* line logged 1054 to 1085 s (eight runs; 49966217400's log has
+# expired), with every test green, and pull requests went red on this gate
+# for no test of their own (1115, 1122 and 1134 s). Recomputed against one
+# set of weights (those before the refresh), the four shards added up to
+# 4101 to 4217 s. The shards went from four to six (the Test and Coverage
+# matrices in .github/workflows/ci.yml) and the weights were refreshed from
+# those runs. Replayed on the same runs, six shards plan 699 s each and the
+# busiest measures 687 to 740 s, at least 32.7% under 1100 s. The busiest of
+# five would measure 830 to 875 s, 24.5% to 20.5% under it: 5 s inside a
+# fifth at worst, where the suite's total moves about 3% from run to run
+# (about 25 s on a fifth of it) and grew about 5% from 2026-12-13 to 16
+# (the `suite` lines below), so five was not taken.
+# The budget stays 1100 s: it still sits a fifth over 919 s, the shard it
+# was set on, and lowering it to a fifth over 740 s (888 s) would put the
+# gate back at the edge the suite just crossed. Raise a budget only with
+# the job's `timeout-minutes` and the budget table in docs/testing-ci.md,
+# and say why here.
 shard 1100
 
 # Since B575a the shard budgets above compare normalized seconds: each
@@ -111,6 +130,7 @@ suite 3050 | 2026-12-07, B488 (47885550440, 47890022149, 47895051564, 4789608699
 suite 3248 | 2026-12-09, TP11 (48417367452): redis_stuck_test gains two tests that each wait out one real five second timeout (a peer that comes back after going silent, and eight callers on a hung connect), and measured 88.9 s over both passes against 42.7 s; performance_test measured 219.4 s against 108.4 s in the same run, on the shard with index 1.023
 suite 3253 | 2026-12-09, 48394167963 (3253 s, +6.7% over 3050): B358 adds plugin_settings_test (7 tests, each about 2 to 3 s) and three tests in config_admin_coverage_test, each booting an app, roughly 40 s; the rest is runner speed, two shards drew index 0.71 and 0.75, and main was not re-measured in this run
 suite 3267 | 2026-12-09, 48408019437: the site item type, gather and text format isolation tests (tenant_isolation_test) seed sites, items and definitions on one shared hosted app, adding test time; this is the isolation coverage the part requires
+suite 3266 | 2026-12-09, B531 (48390137992): two new targets (about 8 s) and a search vector function that skips view-limited fields with one extra lookup per text field on each item save; shard 2 drew a slow runner (index 0.738), the rest of the +7.1% is runner speed
 suite 3291 | 2026-12-10, B297d, 48482793890: the document ingest tests add about 20 s over both passes (twelve tests building one app and running real conversions through the queue); the rest of the rise over the 3050 s baseline is runner speed, as in the lines above
 suite 3133 | 2026-12-10, B575a: the measurement changed (each target divided by its own calibration, the runner index taken over the targets that move with the runner; see index_min above), so the baseline is re-measured the way the 3291 line was, on the same run 48482793890, which reads 3133 s on the new measure; the tolerance is the same 5%. Main measured 3081 to 3185 s on it on 2026-12-10 (docs/design/ci-flakes-2026-12/gate-inputs.md)
 suite 3328 | 2026-12-10, B298d, 48655460007: group_conversation_plan_test seeds 100,000 two member conversations, 190,000 messages and 200,000 memberships so the planner prefers indexes over sequential scans, which is what the test proves; the rest of the rise is runner speed
@@ -119,3 +139,4 @@ suite 3503 | 2026-12-11, 48787744049: the 404 log, item clone and no standalone 
 suite 3708 | 2026-12-12, 48975342799: webauthn_domain_move_test is a new integration target (six tests, each building one app and registering soft passkeys against the database); the rest of the rise over the 3503 s baseline is runner speed and the tests merged from main since
 suite 3906 | 2026-12-13, 49102942128: moderation_workflows_test measures 18.7 s against its old weight of 5 (the weight is corrected), and the one domain tests (tenant_one_domain_test, five tests, each building the one shared app and seeding a site) add test time; the rest of the rise over the 3708 s baseline is runner speed
 suite 4111 | 2026-12-16, 49704942283: item_edit_post_access_test is a new integration target (five tests, each building the one shared app, signing in users and seeding an item); the rest of the rise over the 3906 s baseline is runner speed and the tests merged from main since
+suite 4409 | 2026-12-18, 50321096767: the first six shard run since B619a refreshed every weight (the weights are the index's scale, and B619a added no total for them); BG96 adds role_machine_names_test, role_machine_names_config_test and role_machine_names_migration_test (eleven tests, about 17 s a pass locally: a shared app, roles renamed and exported, and one scratch database migrated); shard 2 ran on a runner of index 0.742 and normalized to 849 s against 694 to 733 s for the other five

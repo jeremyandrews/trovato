@@ -1,0 +1,48 @@
+# The worked example of a venue's own theme (B244a): a farm stay on
+# Locanda. Not shipped; `locanda_test` loads it from here.
+name = "Locanda child"
+description = "A test fixture: a farm stay's look on Locanda, with its own palette, serif headings and wordmark."
+for = "A farm stay"
+base = "locanda"
+
+[defaults]
+palette = "fienile"
+font_heading = "fraunces"
+
+[[palettes]]
+id = "fienile"
+name = "Fienile"
+
+[palettes.light]
+page = "oklch(0.97 0.025 90)"
+surface = "oklch(0.95 0.025 90)"
+surface-quote = "oklch(0.935 0.025 90)"
+surface-code = "oklch(0.935 0.025 90)"
+surface-header = "oklch(0.95 0.025 90)"
+text = "oklch(0.26 0.03 70)"
+text-muted = "oklch(0.485 0.03 72)"
+text-faint = "oklch(0.485 0.03 72)"
+border = "oklch(0.64 0.025 85)"
+accent = "oklch(0.44 0.1 30)"
+ok = "oklch(0.33 0.103 145)"
+warn = "oklch(0.496 0.104 75)"
+error = "oklch(0.511 0.16 25)"
+diff-add = "oklch(0.95 0.04 145)"
+diff-del = "oklch(0.86 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.21 0.02 70)"
+surface = "oklch(0.24 0.02 70)"
+surface-quote = "oklch(0.26 0.02 70)"
+surface-code = "oklch(0.26 0.02 70)"
+surface-header = "oklch(0.24 0.02 70)"
+text = "oklch(0.91 0.025 90)"
+text-muted = "oklch(0.665 0.022 80)"
+text-faint = "oklch(0.665 0.022 80)"
+border = "oklch(0.505 0.02 70)"
+accent = "oklch(0.8 0.08 50)"
+ok = "oklch(0.764 0.12 145)"
+warn = "oklch(0.661 0.12 75)"
+error = "oklch(0.675 0.16 25)"
+diff-add = "oklch(0.24 0.04 145)"
+diff-del = "oklch(0.36 0.06 25)"

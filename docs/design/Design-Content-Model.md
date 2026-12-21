@@ -70,7 +70,7 @@ them with the type.
 | `comment_mode` | TEXT | A per item override of the type's comment setting. |
 | `retention_days` | INTEGER | A per item retention period. |
 | `tenant_id` | UUID | The site the row belongs to. |
-| `kind` | SMALLINT | What the item is: 0 content, 1 comment, 2 tag, 3 form submission, 4 profile. A copy of its type's kind, set by a database trigger. |
+| `kind` | SMALLINT | What the item is: 0 content, 1 comment, 2 tag, 3 form submission, 4 profile, 5 media. A copy of its type's kind, set by a database trigger. |
 
 ### Item kinds
 
@@ -86,8 +86,9 @@ items in the one `item` table, told apart by a kind. A type has a kind
 | `tag` | 2 |
 | `form` | 3 |
 | `profile` | 4 |
+| `media` | 5 |
 
-The kinds are rows of a global `item_kind` registry table (`code`, `name`, `searchable`; no `tenant_id`), not code: a kind is registered by inserting one row, and `item_type.kind` is a foreign key to `item_kind.name`. The five above are seeded.
+The kinds are rows of a global `item_kind` registry table (`code`, `name`, `searchable`; no `tenant_id`), not code: a kind is registered by inserting one row, and `item_type.kind` is a foreign key to `item_kind.name`. The first five above are seeded by the item kinds migration; `media` is one more row, inserted by its own migration (BG15 part 2a).
 
 A `BEFORE INSERT OR UPDATE OF type, kind` trigger on `item` sets `kind` from the
 type, whatever the writer sent, so the writers that bypass `ItemService`
@@ -106,6 +107,60 @@ filter, never instead of it. A load by id, and a count that must include every
 kind (deletion, erasure, a type's item count before the type is deleted), are
 not listings and stay unfiltered. The design is in
 [everything-is-an-item.md](everything-is-an-item.md#item-kinds).
+
+### Media items
+
+A media object (an image, a document, a video, an audio file, a remote video)
+is an item of a type of kind `media`. Its title is the media name, filled from
+the file name on upload. A media type names its **source** and its source
+field in `item_type.settings.media`:
+
+```json
+{ "media": { "source": "image", "source_field": "file" } }
+```
+
+The sources are a registry in the kernel, `content::media::SOURCES`, each a
+plain definition: an id, a label, the kind of its source field (`File`, or a
+`Link` holding an absolute `http` or `https` address), the MIME types it
+accepts and the metadata fields it writes:
+
+| Source | Source field | Accepts | Metadata |
+|---|---|---|---|
+| `image` | File | `image/*` | `width`, `height`, `mime`, `filesize` |
+| `file` | File | any | `mime`, `filesize` |
+| `video_file` | File | `video/*` | `mime`, `filesize` |
+| `audio_file` | File | `audio/*` | `mime`, `filesize` |
+| `oembed` | Link (external) | none | `provider` (the address's host) |
+
+Every save of a type of kind `media` is checked: it names a known source and a
+field of the source's kind. The metadata fields are system fields
+(`settings.system` on the field): never on a form, written by the source on
+create and whenever the source field changes, and kept as stored otherwise.
+An image's width and height are read from its stored bytes with the `image`
+crate; a file the reader cannot parse leaves them empty, never an error. The
+`trovato_media` plugin ships five default types: `image`, `document`,
+`video`, `audio` and `remote_video`. A site adds fields to them in the field
+UI and may add media types of its own on any source.
+
+The binary stays in `FileStorage`. A file names its owner in
+`file_managed.media_id` (`REFERENCES item(id) ON DELETE SET NULL`, with an
+index): a file belongs to at most one media item. Replacing the file in a new
+revision uploads a new `file_managed` row owned by the same media item, and
+the earlier file keeps its owner. Deleting a file deletes the media item made
+for it while that item is untouched (unpublished, with only the revision it
+was made with, its current source field holding the file); a media item
+someone published or edited stays, and is deleted as an item. Every write
+that attaches a file through a `File` value (`ItemService`, `trovato
+import`, config import) calls `content::media::adopt_files` in its
+transaction: a file no media item owns gets a new unpublished media item of
+the type whose source accepts its MIME type, authored by the file's
+uploader, on Live and in the item's site. With no media type installed
+(`trovato_media` not enabled) a file stays a plain file. A media item's own
+source file is its own, never another media item's, and of a MIME type its
+source accepts. The usage of a media item is the item reference index: a
+`File` value names the media item owning its file. Media items are Live
+only for now: a media item's save in a stage is refused, and every writer
+puts a new one on Live.
 
 Beside the GIN indexes there are B-tree indexes on `type`, `author_id`,
 `status`, `created`, `changed`, `stage_id`, `language` and `item_group_id`.

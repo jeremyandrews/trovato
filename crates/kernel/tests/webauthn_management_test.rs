@@ -131,6 +131,10 @@ async fn credential_ids(app: &TestApp, user_id: uuid::Uuid) -> Vec<uuid::Uuid> {
 #[test]
 fn the_page_lists_credentials_with_their_metadata() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_management_test:the_page_lists_credentials_with_their_metadata",
+        );
+        TURN.hold().await;
         // AC-1: device name, registration date, and last-used time are visible.
         let app = common::shared_app().await;
         let (_user_id, cookies) = fresh_user(app, "wa_mgmt_list").await;
@@ -164,6 +168,9 @@ fn the_page_lists_credentials_with_their_metadata() {
 #[test]
 fn a_credential_can_be_renamed() {
     common::run_test(async {
+        static TURN: common::SiteLock =
+            common::SiteLock::new("webauthn_management_test:a_credential_can_be_renamed");
+        TURN.hold().await;
         let app = common::shared_app().await;
         let (user_id, cookies) = fresh_user(app, "wa_mgmt_rename").await;
         register_passkey(app, &cookies, Some("Old name")).await;
@@ -206,6 +213,10 @@ fn a_credential_can_be_renamed() {
 #[test]
 fn rename_rejects_an_empty_or_overlong_name() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_management_test:rename_rejects_an_empty_or_overlong_name",
+        );
+        TURN.hold().await;
         let app = common::shared_app().await;
         let (user_id, cookies) = fresh_user(app, "wa_mgmt_badname").await;
         register_passkey(app, &cookies, None).await;
@@ -237,6 +248,9 @@ fn rename_rejects_an_empty_or_overlong_name() {
 #[test]
 fn revoke_requires_csrf() {
     common::run_test(async {
+        static TURN: common::SiteLock =
+            common::SiteLock::new("webauthn_management_test:revoke_requires_csrf");
+        TURN.hold().await;
         // AC-2: revocation is state-changing, so it is POST + require_csrf.
         let app = common::shared_app().await;
         let (user_id, cookies) = fresh_user(app, "wa_mgmt_csrf").await;
@@ -261,6 +275,10 @@ fn revoke_requires_csrf() {
 #[test]
 fn a_credential_can_be_revoked_when_another_way_in_remains() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_management_test:a_credential_can_be_revoked_when_another_way_in_remains",
+        );
+        TURN.hold().await;
         let app = common::shared_app().await;
         let (user_id, cookies) = fresh_user(app, "wa_mgmt_revoke").await;
         register_passkey(app, &cookies, Some("Phone")).await;
@@ -295,6 +313,10 @@ fn a_credential_can_be_revoked_when_another_way_in_remains() {
 #[test]
 fn revoking_the_last_way_into_an_account_is_blocked_and_audited() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_management_test:revoking_the_last_way_into_an_account_is_blocked_and_audited",
+        );
+        TURN.hold().await;
         // AC-3, the case the invariant exists for. A passwordless account with
         // one passkey and no recovery path must not be able to remove it.
         let app = common::shared_app().await;
@@ -367,6 +389,10 @@ fn revoking_the_last_way_into_an_account_is_blocked_and_audited() {
 #[test]
 fn going_passwordless_is_blocked_without_a_recovery_path() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_management_test:going_passwordless_is_blocked_without_a_recovery_path",
+        );
+        TURN.hold().await;
         // D-33's deliberate friction. Until Story 4.6 supplies recovery paths,
         // `active_recovery_path_count` is structurally zero, so this refusal is
         // the correct and fail-safe behaviour rather than a gap.
@@ -423,6 +449,10 @@ fn going_passwordless_is_blocked_without_a_recovery_path() {
 #[test]
 fn going_passwordless_is_blocked_without_a_passkey() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_management_test:going_passwordless_is_blocked_without_a_passkey",
+        );
+        TURN.hold().await;
         let app = common::shared_app().await;
         let (user_id, cookies) = fresh_user(app, "wa_mgmt_nopasskey").await;
         // No passkey registered at all.
@@ -460,6 +490,10 @@ fn going_passwordless_is_blocked_without_a_passkey() {
 #[test]
 fn another_accounts_credential_cannot_be_renamed_or_revoked() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_management_test:another_accounts_credential_cannot_be_renamed_or_revoked",
+        );
+        TURN.hold().await;
         // Every management query is owner-scoped, so guessing a credential id
         // achieves nothing.
         let app = common::shared_app().await;
@@ -510,6 +544,10 @@ fn another_accounts_credential_cannot_be_renamed_or_revoked() {
 #[test]
 fn a_self_service_password_change_is_audited() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_management_test:a_self_service_password_change_is_audited",
+        );
+        TURN.hold().await;
         // The password-lifecycle emitter this story owns.
         let app = common::shared_app().await;
         let username = "wa_mgmt_pwchange";

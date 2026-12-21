@@ -61,7 +61,16 @@ fn app() -> &'static TestApp {
 ///
 /// `AppState` resolves its enabled plugin set at construction, so the database
 /// has to say "enabled" before the app exists.
+/// The reference plugin's `plugin_status` row: a build installs it and then
+/// loads it, and each test switches it off after, so a build holds this alone
+/// and a switch-off holds it shared, in both copies of this target.
+static PLUGIN_STATUS: common::SiteLock = common::SiteLock::new("plugin:trovato_field_access_ref");
+
 async fn build_app() -> TestApp {
+    PLUGIN_STATUS.hold_while(build_app_in_turn()).await
+}
+
+async fn build_app_in_turn() -> TestApp {
     trovato_test_utils::env::load_dotenv();
 
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -86,11 +95,15 @@ async fn build_app() -> TestApp {
 
 /// Leave the fixture disabled so it does not load in other test binaries.
 async fn disable_plugin(app: &TestApp) {
-    sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
-        .bind(PLUGIN)
-        .execute(&app.db)
-        .await
-        .expect("disable the fixture plugin");
+    PLUGIN_STATUS
+        .hold_shared_while(async {
+            sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
+                .bind(PLUGIN)
+                .execute(&app.db)
+                .await
+                .expect("disable the fixture plugin");
+        })
+        .await;
 }
 
 /// Seed the `person` type the plugin's default rules govern: `ssn` needs

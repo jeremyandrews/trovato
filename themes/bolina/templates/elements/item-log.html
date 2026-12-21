@@ -1,0 +1,9 @@
+{#- A post's log line under its title: place, conditions and a plain link
+    to the position on OpenStreetMap, never an embedded map. -#}
+{%- if log is defined and (log.place or log.conditions or log.map_url) %}
+<p class="item__log">
+{%- if log.place %}<span class="item__place">{{ log.place }}</span>{% endif %}
+{%- if log.conditions %} <span class="item__conditions">{{ log.conditions }}</span>{% endif %}
+{%- if log.map_url %} <a class="item__map" href="{{ log.map_url }}">{{ t(s="Position on OpenStreetMap") }}</a>{% endif -%}
+</p>
+{%- endif %}

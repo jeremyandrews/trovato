@@ -1,13 +1,15 @@
 // What every spec shares: the theme under test, its palettes and budget,
 // the demo pages, and switching the demo sites' settings.
 import { test as base, expect } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { get } from 'node:http';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { chainOf, demoSiteOf, inheritedIn, list, table, value } from './manifest.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '../../..');
 export const results = join(root, 'tests/theme-a11y/test-results');
@@ -20,32 +22,14 @@ const dirs = (process.env.THEMES_DIR || 'themes')
   .split(delimiter)
   .filter(Boolean)
   .map((dir) => resolve(root, dir));
-function manifestOf(name) {
-  for (const dir of [...dirs].reverse()) {
-    const file = join(dir, name, 'theme.toml');
-    if (existsSync(file)) return readFileSync(file, 'utf8');
-  }
-  throw new Error(`no theme ${name} in ${dirs.join(delimiter)}`);
-}
-// The lines of a `[name]` table, or the top level before any table.
-function table(text, name) {
-  const lines = text.split('\n');
-  const start = name ? lines.indexOf(`[${name}]`) + 1 : 0;
-  if (name && start === 0) return '';
-  const end = lines.findIndex((line, i) => i >= start && line.startsWith('['));
-  return lines.slice(start, end < 0 ? undefined : end).join('\n');
-}
-const value = (text, key) => text.match(new RegExp(`^${key} = "?([^"\\n]+?)"?\\s*$`, 'm'))?.[1];
-// The theme first, then each base it inherits from.
-const chain = [];
-for (let name = theme; name; name = value(table(chain.at(-1), ''), 'base')) {
-  chain.push(manifestOf(name));
-}
-// What the theme says, or the nearest base that says it.
-const inherited = (read) => chain.map(read).find((found) => found !== undefined);
+const themeChain = chainOf(theme, dirs);
+const chain = themeChain.map(({ text }) => text);
+// The theme and each base it inherits from, by name.
+export const lineage = themeChain.map(({ name }) => name);
+const inherited = inheritedIn(themeChain);
 
 // A base's palettes first, then each child's additions.
-export const palettes = process.env.THEME_PALETTES?.split(',') ??
+export const palettes = process.env.THEME_PALETTES?.split(',') ?? (theme === 'stock' ? ['stock'] : undefined) ??
   [...chain].reverse().flatMap((text) =>
     [...text.matchAll(/^\[\[palettes\]\]\nid = "([a-z0-9_-]+)"/gm)].map((m) => m[1]));
 if (palettes.length === 0) throw new Error(`no palettes for ${theme}: set THEME_PALETTES`);
@@ -53,21 +37,36 @@ export const fontBudget =
   1000 * Number(inherited((text) => value(table(text, ''), 'font_budget_kb')) ?? 120);
 // The fonts the theme offers, and the first that is a web font.
 export const fonts =
-  inherited((text) => table(text, 'options').match(/^fonts = \[(.*)\]/m)?.[1])
+  inherited((text) => list(table(text, 'options'), 'fonts'))
     ?.match(/"([a-z0-9-]+)"/g)
     .map((f) => f.slice(1, -1)) ?? [];
 export const firstWebFont = fonts.find((f) => !f.startsWith('system-'));
+// Each structural option the theme offers, with its values.
+export const structural = Object.fromEntries(
+  ['header_style', 'post_list', 'sidebar', 'featured_images'].flatMap((key) => {
+    const values = inherited((text) => list(table(text, 'options'), key));
+    return values ? [[key, values.match(/"([a-z_]+)"/g).map((v) => v.slice(1, -1))]] : [];
+  }),
+);
+// Whether the kernel draws the theme a lead story (`signature = "lead"`).
+export const drawsLead = inherited((text) => value(table(text, ''), 'signature')) === 'lead';
 // The theme's default faces (the kernel's are the system sans), and whether
 // they are web fonts.
 export const defaultFaces = Object.fromEntries(
   ['font_heading', 'font_body'].map((key) => [key, inherited((text) => value(table(text, 'defaults'), key)) ?? 'system-sans']),
 );
+// Every `[defaults]` value, a child's replacing its base's.
+const defaults = Object.assign(
+  {},
+  ...[...chain].reverse().map((text) =>
+    Object.fromEntries([...table(text, 'defaults').matchAll(/^([a-z_]+)\s*=\s*"([^"]*)"/gm)].map((m) => [m[1], m[2]]))),
+);
+// Settings as the kernel resolves them: a key left out takes its default.
+const effective = (settings) =>
+  JSON.stringify(Object.entries({ ...defaults, ...settings }).sort(([a], [b]) => a.localeCompare(b)));
 export const defaultsLoadFonts = Object.values(defaultFaces).some((font) => !font.startsWith('system-'));
 
-// The site each theme's signature is drawn for (docs/design/themes.md,
-// "Demo content (part (f))").
-const signature = process.env.THEME_SITE || { foglio: 'family' }[theme];
-if (!signature) throw new Error(`no signature site for ${theme}: set THEME_SITE`);
+export const demoSite = demoSiteOf(themeChain);
 
 const port = process.env.THEME_A11Y_PORT || '3000';
 export const url = (site, path = '/') => `http://${site}.demo.test:${port}${path}`;
@@ -81,16 +80,16 @@ export function item(site, title) {
 
 // Each page with a heading it must show, so no check passes on an error page.
 export const pages = [
-  ['front', url(signature), 'h1'],
+  ['front', url(demoSite), 'h1'],
   ['thread', url('family', item('family', 'The roof is on')), 'h1:text("The roof is on")'],
   [
     'code',
     url('kernel', item('kernel', 'Merge window notes: a new reclaim heuristic lands in mm')),
     'pre code',
   ],
-  ['search', url(signature, '/search?q=fig'), 'h1:text("Search")'],
-  ['login', url(signature, '/user/login'), 'input[type=password]'],
-  ['register', url(signature, '/user/register'), 'input[type=password]'],
+  ['search', url(demoSite, '/search?q=fig'), 'h1:text("Search")'],
+  ['login', url(demoSite, '/user/login'), 'input[type=password]'],
+  ['register', url(demoSite, '/user/register'), 'input[type=password]'],
 ];
 const sites = [...new Set(pages.map(([, address]) => new URL(address).hostname))];
 
@@ -162,28 +161,34 @@ export async function useSettings(settings) {
   // starts one after a failure) knows them; the seed leaves the defaults.
   const state = join(results, 'settings.json');
   const last = existsSync(state) ? readFileSync(state, 'utf8') : JSON.stringify({ palette: palettes[0] });
-  const changed = JSON.stringify(settings) !== last;
+  // Two settings that resolve alike (a structural value that is the
+  // default) serve the same sheet and classes: nothing to wait for.
+  const changed = effective(settings) !== effective(JSON.parse(last));
   const before = new Map();
-  for (const host of sites) before.set(host, await sheet(host));
+  for (const host of sites) before.set(host, await served(host));
+  // Every site at once: each call spends most of its time starting up.
   try {
-    for (const host of sites) {
-      execFileSync(
-        process.env.TROVATO || 'target/debug/trovato',
-        ['theme', 'set', host, theme, '--settings', file],
-        { cwd: root, stdio: 'pipe' },
-      );
-    }
+    await Promise.all(
+      sites.map((host) =>
+        promisify(execFile)(
+          process.env.TROVATO || 'target/debug/trovato',
+          ['theme', 'set', host, theme, '--settings', file],
+          { cwd: root },
+        ),
+      ),
+    );
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
   mkdirSync(results, { recursive: true });
   writeFileSync(state, JSON.stringify(settings));
   // The server rebuilds its theme map on the generation bump; until every
-  // site serves a new sheet, a check would test the previous settings.
+  // site serves a new sheet or, for a structural option alone, new `<body>`
+  // classes, a check would test the previous settings.
   if (!changed) return;
   for (const host of sites) {
     const deadline = Date.now() + 10_000;
-    while ((await sheet(host)) === before.get(host)) {
+    while ((await served(host)) === before.get(host)) {
       if (Date.now() > deadline) {
         throw new Error(`${host} still serves ${before.get(host)} 10 s after ${JSON.stringify(settings)}`);
       }
@@ -192,7 +197,8 @@ export async function useSettings(settings) {
   }
 }
 
-async function sheet(host) {
+// The site's stylesheet and `<body>` classes.
+async function served(host) {
   // node:http, because fetch drops a `host` header and would ask the stock site.
   const html = await new Promise((resolve, reject) => {
     get({ host: '127.0.0.1', port, path: '/user/login', headers: { host } }, (response) => {
@@ -202,7 +208,7 @@ async function sheet(host) {
   });
   const found = html.match(/\/_theme\/[0-9a-f]{64}\.css/)?.[0];
   if (!found) throw new Error(`${host} links no site stylesheet`);
-  return found;
+  return `${found} ${html.match(/<body class="([^"]*)"/)?.[1]}`;
 }
 
 // A screenshot kept with the run's results, named for the theme and `name`.

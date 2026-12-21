@@ -110,13 +110,7 @@ fn the_rendered_add_form_can_be_submitted() {
     run_test(async {
         let app = shared_app().await;
         ensure_types(app).await;
-        let cookies = app
-            .create_and_login_admin(
-                "k1formadd",
-                "correct-horse-battery-staple",
-                "k1formadd@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "k1formadd", true).await.1;
 
         // 1. The kernel renders the page.
         let page = app
@@ -210,13 +204,7 @@ fn the_json_api_path_is_unchanged() {
     run_test(async {
         let app = shared_app().await;
         ensure_types(app).await;
-        let cookies = app
-            .create_and_login_admin(
-                "k1formjson",
-                "correct-horse-battery-staple",
-                "k1formjson@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "k1formjson", true).await.1;
 
         // The CSRF token a JSON client obtains from the rendered page, sent the
         // way a JSON client sends it — in the header, not the body.
@@ -230,6 +218,8 @@ fn the_json_api_path_is_unchanged() {
             )
             .await;
         let csrf = input_value(&body_string(page).await, "_token").unwrap();
+        // A title of its own: the other copy of this test posts one too.
+        let title = common::owned_name("Posted as JSON");
 
         let response = app
             .request_with_cookies(
@@ -240,7 +230,7 @@ fn the_json_api_path_is_unchanged() {
                     .header("X-CSRF-Token", &csrf)
                     .body(Body::from(
                         json!({
-                            "title": "Posted as JSON",
+                            "title": title,
                             "status": 1,
                             "fields": {"field_headline": {"value": "wrapped"}}
                         })
@@ -254,12 +244,12 @@ fn the_json_api_path_is_unchanged() {
 
         // A JSON client's `{"value": …}` wrapper still renders back — the form
         // reads both shapes rather than picking a winner and stranding data.
-        let id: Uuid =
-            sqlx::query_scalar("SELECT id FROM item WHERE type = $1 AND title = 'Posted as JSON'")
-                .bind(TYPE)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE type = $1 AND title = $2")
+            .bind(TYPE)
+            .bind(&title)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
         let edit = app
             .request_with_cookies(
                 Request::builder()
@@ -305,13 +295,7 @@ fn a_form_submission_without_a_valid_token_is_refused() {
     run_test(async {
         let app = shared_app().await;
         ensure_types(app).await;
-        let cookies = app
-            .create_and_login_admin(
-                "k1formcsrf",
-                "correct-horse-battery-staple",
-                "k1formcsrf@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "k1formcsrf", true).await.1;
 
         for body in [
             "title=Forged&status=1".to_string(),
@@ -346,13 +330,7 @@ fn a_record_reference_survives_an_edit() {
     run_test(async {
         let app = shared_app().await;
         ensure_types(app).await;
-        let cookies = app
-            .create_and_login_admin(
-                "k1formref",
-                "correct-horse-battery-staple",
-                "k1formref@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "k1formref", true).await.1;
 
         // A target to point at.
         let target = Uuid::now_v7();
@@ -384,7 +362,7 @@ fn a_record_reference_survives_an_edit() {
             .await;
         let html = body_string(page).await;
         let form = format!(
-            "{}&title=Refers&field_target={target}&status=1",
+            "{}&title=Refers-{target}&field_target={target}&status=1",
             form_tokens(&html)
         );
         let created = app
@@ -400,12 +378,12 @@ fn a_record_reference_survives_an_edit() {
             .await;
         assert_eq!(created.status(), StatusCode::SEE_OTHER);
 
-        let id: Uuid =
-            sqlx::query_scalar("SELECT id FROM item WHERE type = $1 AND title = 'Refers'")
-                .bind(TYPE)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE type = $1 AND title = $2")
+            .bind(TYPE)
+            .bind(format!("Refers-{target}"))
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
 
         // Re-render the edit form: the reference must still be there.
         let edit = app
@@ -700,13 +678,14 @@ fn a_json_create_asking_to_publish_is_refused_without_the_permission() {
 
         let (_, html) = get_page(app, &format!("/item/add/{TYPE}"), &cookies).await;
         let csrf = input_value(&html, "_token").expect("csrf token");
+        let title = common::owned_name("Published by API");
 
         let (status, body) = post_json(
             app,
             &format!("/item/add/{TYPE}"),
             &cookies,
             &csrf,
-            json!({"title": "Published by API", "status": 1}),
+            json!({"title": title, "status": 1}),
         )
         .await;
         assert_eq!(
@@ -715,13 +694,13 @@ fn a_json_create_asking_to_publish_is_refused_without_the_permission() {
             "`status: 1` without `{PUBLISH}` must be 403, got {status}: {body}"
         );
 
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM item WHERE type = $1 AND title = 'Published by API')",
-        )
-        .bind(TYPE)
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item WHERE type = $1 AND title = $2)")
+                .bind(TYPE)
+                .bind(&title)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
         assert!(!exists, "the refused create must not have landed");
     });
 }

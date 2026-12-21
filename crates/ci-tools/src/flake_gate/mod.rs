@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! ./scripts/flake-gate.sh [--base REF] [--select-only] [--prebuilt MANIFEST]
+//! ./scripts/flake-gate.sh --all [--select-only] [--prebuilt MANIFEST]
 //! FLAKE_GATE_SEED=<base seed> ./scripts/flake-gate.sh   # repeat a run's orders
 //! ```
 //!
@@ -48,6 +49,13 @@
 //! in, printing the test, the run, the lane, the seed, the command that
 //! reproduces it and the output.
 //!
+//! Full selection (`--all`, the workflow's manual dispatch with
+//! `select=all`): whatever the diff, the selection a change to every line of
+//! the shared test fixture gets ([`select::select_all`], by the rules above:
+//! every test file that uses a shared helper, and the helper crates' own unit
+//! tests), so the gate's state on `main` can be checked by hand. The sample,
+//! the run counts and the seeds are those of any selection.
+//!
 //! More than [`SAMPLE_CAP`] selected tests: a seeded sample of
 //! [`SAMPLE_CAP`] runs [`RUNS`] times and the rest [`REDUCED_RUNS`] (5)
 //! times; both lists are printed. No test the selection names runs fewer
@@ -82,7 +90,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 pub use run::{Binary, Logs, Unit, cargo_build, list_tests, load_weights, plan_units, run_gate};
-pub use select::{Pick, select};
+pub use select::{Pick, select, select_all};
 
 /// How many times each selected test runs.
 pub const RUNS: usize = 20;
@@ -169,20 +177,26 @@ pub fn print_selection(
     Ok(())
 }
 
-/// The command line: `--base REF`, `--select-only`, `--prebuilt MANIFEST`.
+/// The command line: `--base REF`, `--all`, `--select-only`, `--prebuilt
+/// MANIFEST`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Args {
     /// The ref the change is measured against (its merge base with HEAD).
     pub base: String,
+    /// Select what a change to the whole shared test fixture selects,
+    /// whatever the diff (`--base` is then unused).
+    pub all: bool,
     /// Print the selection and stop.
     pub select_only: bool,
     /// Run from the binaries this PREBUILD manifest names.
     pub prebuilt: Option<String>,
 }
 
-const USAGE: &str = "usage: flake-gate.sh [-h] [--base BASE] [--select-only] [--prebuilt PREBUILT]";
+const USAGE: &str =
+    "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT]";
 
-const HELP: &str = "usage: flake-gate.sh [-h] [--base BASE] [--select-only] [--prebuilt PREBUILT]
+const HELP: &str =
+    "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT]
 
 The flake gate (docs/testing-ci.md, \"The flake gate\").
 
@@ -190,6 +204,8 @@ options:
   -h, --help           show this help message and exit
   --base BASE          the ref the change is measured against (its merge base
                        with HEAD)
+  --all                select what a change to the whole shared test fixture
+                       selects, whatever the diff
   --select-only        print the selection and stop
   --prebuilt PREBUILT  run from the binaries this PREBUILD manifest names
 ";
@@ -208,7 +224,7 @@ pub enum Parsed {
 /// Parses the arguments as `argparse` did: `--opt value`, `--opt=value`, and
 /// any unambiguous prefix of an option.
 pub fn parse_args(argv: &[String]) -> Parsed {
-    const LONG: [&str; 4] = ["--base", "--select-only", "--prebuilt", "--help"];
+    const LONG: [&str; 5] = ["--base", "--all", "--select-only", "--prebuilt", "--help"];
     let mut args = Args {
         base: "origin/main".into(),
         ..Args::default()
@@ -258,13 +274,15 @@ pub fn parse_args(argv: &[String]) -> Parsed {
                 }
                 return Parsed::Help;
             }
-            "--select-only" => {
+            "--select-only" | "--all" => {
                 if let Some(v) = inline {
-                    return err(format!(
-                        "argument --select-only: ignored explicit argument '{v}'"
-                    ));
+                    return err(format!("argument {opt}: ignored explicit argument '{v}'"));
                 }
-                args.select_only = true;
+                if opt == "--all" {
+                    args.all = true;
+                } else {
+                    args.select_only = true;
+                }
             }
             _ => {
                 let value = match inline {
@@ -326,16 +344,24 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
     let cwd =
         std::env::current_dir().map_err(|e| Fail::msg(format!("the working directory: {e}")))?;
     let root = PathBuf::from(select::git(&cwd, &["rev-parse", "--show-toplevel"])?.trim());
-    let merge_base = select::git(&root, &["merge-base", "HEAD", &args.base])?
-        .trim()
-        .to_string();
-    writeln!(
-        out,
-        "flake gate: changes since {} (merge base of HEAD and {}), working tree included",
-        merge_base.chars().take(12).collect::<String>(),
-        args.base
-    )?;
-    let (picks, notes) = select(&root, &merge_base)?;
+    let (picks, notes) = if args.all {
+        writeln!(
+            out,
+            "flake gate: full selection (--all): what a change to the whole shared test fixture selects"
+        )?;
+        select_all(&root)?
+    } else {
+        let merge_base = select::git(&root, &["merge-base", "HEAD", &args.base])?
+            .trim()
+            .to_string();
+        writeln!(
+            out,
+            "flake gate: changes since {} (merge base of HEAD and {}), working tree included",
+            merge_base.chars().take(12).collect::<String>(),
+            args.base
+        )?;
+        select(&root, &merge_base)?
+    };
     print_selection(&picks, &notes, out)?;
     if let Some(gh_out) = std::env::var_os("GITHUB_OUTPUT").filter(|v| !v.is_empty()) {
         let mut f = std::fs::OpenOptions::new()
@@ -403,11 +429,12 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
         )?;
         return Ok(1);
     }
-    let mut rerun = vec![
-        "./scripts/flake-gate.sh".to_string(),
-        "--base".into(),
-        args.base.clone(),
-    ];
+    let mut rerun = vec!["./scripts/flake-gate.sh".to_string()];
+    if args.all {
+        rerun.push("--all".into());
+    } else {
+        rerun.extend(["--base".into(), args.base.clone()]);
+    }
     if let Some(p) = &args.prebuilt {
         rerun.extend(["--prebuilt".into(), p.clone()]);
     }

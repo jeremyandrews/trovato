@@ -115,14 +115,22 @@ struct Resolved {
 /// The site's guidance for one Assistant scope, from its AI profile, in the
 /// person's interface language when the profile follows the visitor. A
 /// profile that cannot be read is logged and leaves the turn without
-/// guidance: the core rules still hold.
-async fn site_guidance(state: &AppState, user: &UserContext, scope: &str) -> Option<String> {
+/// guidance: the core rules still hold. Also returns the key of the profile
+/// surface that resolved, which the usage log records.
+async fn site_guidance(
+    state: &AppState,
+    user: &UserContext,
+    scope: &str,
+) -> (Option<String>, String) {
     use crate::services::ai_profile::{ReplyLanguage, Surface};
     let profile = match state.ai_profile().load_shared().await {
         Ok(profile) => profile,
         Err(e) => {
             tracing::warn!(error = %e, "could not load the AI profile; no site guidance");
-            return None;
+            return (
+                None,
+                crate::services::ai_profile::SURFACE_ASSISTANT.to_string(),
+            );
         }
     };
     let site_default = state.default_language();
@@ -134,13 +142,17 @@ async fn site_guidance(state: &AppState, user: &UserContext, scope: &str) -> Opt
     } else {
         site_default.clone()
     };
-    profile.render(
+    let guidance = profile.render(
         Surface::Assistant,
         Some(scope),
         &ReplyLanguage {
             request: &request,
             site_default: &site_default,
         },
+    );
+    (
+        guidance,
+        profile.surface_key(Surface::Assistant, Some(scope)),
     )
 }
 
@@ -869,7 +881,7 @@ async fn run_message(
         ..conversation
     };
 
-    let guidance = site_guidance(&state, &user, &conversation.scope).await;
+    let (guidance, profile_surface) = site_guidance(&state, &user, &conversation.scope).await;
 
     // Polled by the server after the request's tenant scope has ended: the
     // turn's tool calls keep the request's site (hosted tenancy part 2).
@@ -882,6 +894,7 @@ async fn run_message(
             resolved,
             user,
             guidance,
+            profile_surface,
         },
     ));
 

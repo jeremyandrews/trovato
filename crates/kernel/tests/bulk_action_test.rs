@@ -124,6 +124,45 @@ async fn published_among(app: &TestApp, ids: &[Uuid]) -> i64 {
         .unwrap()
 }
 
+/// A published item the viewer may open, with a title of its own, and the title.
+///
+/// The content list shows the bulk form when its page holds a row the viewer may
+/// open. An author with no right to see unpublished items sees none of the
+/// probes, so the form would depend on what other tests, and the other copy,
+/// have published. A listing narrowed to this title always holds this row.
+async fn viewable_anchor(app: &TestApp) -> String {
+    let tag = Uuid::now_v7().simple().to_string();
+    let title = format!("Bulk anchor {tag}");
+    let item = app
+        .state
+        .items()
+        .create(
+            CreateItem {
+                item_type: PLAIN.to_string(),
+                title: title.clone(),
+                author_id: Uuid::nil(),
+                status: Some(1),
+                promote: None,
+                sticky: None,
+                fields: Some(serde_json::json!({})),
+                stage_id: Some(LIVE_STAGE_ID),
+                language: Some("en".to_string()),
+                log: None,
+            },
+            &UserContext::administrator(Uuid::nil(), vec![]),
+        )
+        .await
+        .expect("create the anchor");
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(item.id)
+            .execute(&pool)
+            .await;
+    });
+    title
+}
+
 /// Post the content list's bulk form: the response's status and `Location`.
 async fn bulk(
     app: &TestApp,
@@ -132,7 +171,11 @@ async fn bulk(
     action: &str,
     ids: &[Uuid],
 ) -> (StatusCode, String) {
-    let (_, page) = get(app, cookies, "/admin/content", ip).await;
+    let uri = format!(
+        "/admin/content?q={}",
+        urlencoding::encode(&viewable_anchor(app).await)
+    );
+    let (_, page) = get(app, cookies, &uri, ip).await;
     let fields = common::form_fields(&page, "content_bulk_form");
     let mut body = format!("{fields}&action={action}");
     for id in ids {

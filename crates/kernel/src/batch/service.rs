@@ -119,6 +119,13 @@ impl BatchService {
         tally: Option<serde_json::Value>,
     ) -> Result<()> {
         let mut operation = self.get(id).await?.context("batch operation not found")?;
+        // A late report of an earlier step never undoes how the operation ended.
+        if matches!(
+            operation.status,
+            BatchStatus::Complete | BatchStatus::Failed
+        ) {
+            return Ok(());
+        }
         if tally.is_some() {
             operation.result = tally;
         }

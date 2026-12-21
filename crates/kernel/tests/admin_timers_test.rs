@@ -494,11 +494,16 @@ fn the_listing_pages_filters_and_shows_the_viewers_time() {
     });
 }
 
+/// The saved throttles are network-wide: a test that saves them takes the lock
+/// of that name, across processes.
+static SETTINGS: common::SiteLock = common::SiteLock::new("timer_settings");
+
 /// The throttles form saves what it is given, refuses what is not a
 /// positive number, and logs the change.
 #[test]
 fn the_throttles_form_saves_validates_and_logs() {
     run_test(async {
+        SETTINGS.hold().await;
         let app = shared_app().await;
         let (admin_id, cookies) = admin(app, "b278set").await;
         let before = timer::saved_settings(&app.db).await.unwrap();
@@ -622,6 +627,7 @@ fn the_cron_report_and_the_timers_report_link_each_other() {
 #[test]
 fn the_throttles_form_refuses_a_payload_limit_past_the_ceiling() {
     run_test(async {
+        SETTINGS.hold().await;
         let app = shared_app().await;
         let (_, cookies) = admin(app, "b278cap").await;
         let before = timer::saved_settings(&app.db).await.unwrap();

@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod access;
+pub mod aggregate;
 pub mod assistant;
 pub mod audit;
 pub mod auth_scope;
@@ -33,6 +34,7 @@ pub mod group;
 pub mod host;
 pub mod i18n;
 pub mod import;
+pub mod inbound;
 pub mod lockout;
 pub mod mcp;
 pub mod menu;

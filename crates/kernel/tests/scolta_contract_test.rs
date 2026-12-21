@@ -134,7 +134,7 @@ async fn ready(app: &'static TestApp, settings: SearchSettings) -> Arc<Stub> {
         "ai_token_budgets",
         serde_json::json!({
             "period": "monthly", "action_on_limit": "deny",
-            "defaults": {PROVIDER: {"anonymous user": 0}},
+            "defaults": {PROVIDER: {"anonymous": 0}},
         }),
     )
     .await

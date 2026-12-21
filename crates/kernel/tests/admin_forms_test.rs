@@ -325,7 +325,7 @@ fn the_unused_form_macros_are_gone() {
 // --- Through the app -------------------------------------------------------
 
 async fn body(response: axum::response::Response) -> String {
-    let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+    let bytes = axum::body::to_bytes(response.into_body(), common::GRID_BODY_CAP)
         .await
         .unwrap();
     String::from_utf8_lossy(&bytes).into_owned()
@@ -380,11 +380,11 @@ fn title(html: &str) -> String {
 
 async fn admin(app: &TestApp, prefix: &str) -> String {
     let name = common::username(prefix);
-    let prefix = prefix.to_string();
     let pool = app.db.clone();
+    let owned = name.clone();
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM users WHERE name LIKE $1")
-            .bind(format!("{prefix}-%"))
+        let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(owned)
             .execute(&pool)
             .await;
     });

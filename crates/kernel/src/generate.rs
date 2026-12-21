@@ -182,8 +182,8 @@ pub async fn generate(
     // never holds an account the security log does not know about.
     let mut tx = pool.begin().await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO users (id, name, pass, mail, is_admin, status, created, pass_changed) \
-         SELECT {id}, 'gen_user_' || n, $1, 'gen_user_' || n || '@example.invalid', false, 1, \
+        "INSERT INTO users (id, name, pass, mail, status, created, pass_changed) \
+         SELECT {id}, 'gen_user_' || n, $1, 'gen_user_' || n || '@example.invalid', 1, \
                 to_timestamp($2 - n * 3600), NOW() \
          FROM generate_series(1, $3::bigint) n",
         id = id_sql(seed, "user", "n")
@@ -195,8 +195,8 @@ pub async fn generate(
     .await
     .context("writing users")?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO users (id, name, pass, mail, is_admin, status, created, pass_changed) \
-         VALUES ({id}, 'gen_admin', $1, 'gen_admin@example.invalid', true, 1, to_timestamp($2), \
+        "INSERT INTO users (id, name, pass, mail, status, created, pass_changed) \
+         VALUES ({id}, 'gen_admin', $1, 'gen_admin@example.invalid', 1, to_timestamp($2), \
                  NOW())",
         id = id_sql(seed, "admin", "0")
     )))
@@ -205,8 +205,17 @@ pub async fn generate(
     .execute(&mut *tx)
     .await
     .context("writing the administrator")?;
-    // `generate` grants no role: the administrator flag is the one privilege
-    // it gives, and the administrator's event says so (`admin`).
+    // The administrator holds the `administrator` role, the one privilege
+    // `generate` gives, and the administrator's event says so (`admin`).
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO user_roles (user_id, role_id) \
+         SELECT {id}, id FROM roles \
+         WHERE name = 'administrator' AND is_admin AND tenant_id IS NULL",
+        id = id_sql(seed, "admin", "0")
+    )))
+    .execute(&mut *tx)
+    .await
+    .context("giving the administrator its role")?;
     let created = crate::services::user::account_created_event(Uuid::nil(), None, "generate", true);
     crate::audit::record_for_each_account(
         &mut tx,
@@ -238,15 +247,15 @@ pub async fn generate(
     // Tags.
     let started = Instant::now();
     progress("tags");
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    let tag_ids: Vec<uuid::Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO category_tag (id, category_id, label, weight, created, changed, slug) \
          SELECT {id}, 'tags', 'Topic ' || n, 0, $1, $1, 'topic-' || n \
-         FROM generate_series(1, $2::bigint) n",
+         FROM generate_series(1, $2::bigint) n RETURNING id",
         id = id_sql(seed, "tag", "n")
     )))
     .bind(now)
     .bind(i64::try_from(options.tags)?)
-    .execute(pool)
+    .fetch_all(pool)
     .await
     .context("writing tags")?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -258,6 +267,10 @@ pub async fn generate(
     .execute(pool)
     .await
     .context("writing tag hierarchy")?;
+    // Each tag is written with its (root) place: its tap, once.
+    for id in tag_ids {
+        crate::gather::term_taps::inserted_id(pool, id).await;
+    }
     report.phases.push(PhaseReport {
         name: "tags",
         rows: options.tags,
@@ -323,6 +336,15 @@ pub async fn generate(
         seconds: started.elapsed().as_secs_f64(),
     });
     claim_unique_values(pool, options, &progress).await?;
+    let started = Instant::now();
+    let indexed = index_tags(pool, options, &progress).await?;
+    if indexed > 0 {
+        report.phases.push(PhaseReport {
+            name: "tag index and counts",
+            rows: indexed,
+            seconds: started.elapsed().as_secs_f64(),
+        });
+    }
 
     // Comments: comment `n` belongs to post `1 + (n - 1) % items`, so the
     // newest posts have the most. With the comment triggers that write the
@@ -468,6 +490,57 @@ async fn claim_unique_values(
             .context("claiming the generated posts' unique values")?;
         }
         tx.commit().await?;
+        after = Some(last);
+    }
+}
+
+/// The tag index rows and `tagged` counts of the generated posts
+/// ([`crate::aggregate::tag_index`]), which the batched inserts above do not
+/// write: one statement per `options.batch` posts (and one for their counts),
+/// not one per post. A `blog` type with no field that holds tags writes none.
+/// Returns how many posts were read.
+async fn index_tags(
+    pool: &PgPool,
+    options: &GenerateOptions,
+    progress: &(impl Fn(&str) + Send + Sync),
+) -> Result<u64> {
+    let mut conn = pool.acquire().await?;
+    let definitions = crate::content::file_refs::load_field_definitions(&mut conn, "blog").await?;
+    drop(conn);
+    if !crate::aggregate::tag_index::has_tag_fields(&definitions) {
+        return Ok(0);
+    }
+    progress("tag index");
+    let batch = i64::try_from(options.batch.max(1))?;
+    let mut after: Option<Uuid> = None;
+    let mut read = 0u64;
+    loop {
+        let mut tx = pool.begin().await?;
+        let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
+            "SELECT id, fields FROM item WHERE type = 'blog' AND ($1::uuid IS NULL OR id > $1) \
+             ORDER BY id LIMIT $2",
+        )
+        .bind(after)
+        .bind(batch)
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(last) = rows.last().map(|r| r.0) else {
+            return Ok(read);
+        };
+        let tagged: Vec<(Uuid, std::collections::BTreeSet<Uuid>)> = rows
+            .iter()
+            .map(|(id, fields)| {
+                (
+                    *id,
+                    crate::aggregate::tag_index::tags_in(fields, &definitions),
+                )
+            })
+            .collect();
+        crate::aggregate::tag_index::sync(&mut tx, &tagged)
+            .await
+            .context("indexing the generated posts' tags")?;
+        tx.commit().await?;
+        read += rows.len() as u64;
         after = Some(last);
     }
 }

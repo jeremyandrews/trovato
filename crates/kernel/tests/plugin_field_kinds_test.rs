@@ -56,7 +56,24 @@ fn apps() -> &'static Apps {
     })
 }
 
+/// The fixture's `plugin_status` row, which both apps read as they boot:
+/// one copy of this file in another process setting it while this one boots
+/// would give the "on" app a disabled plugin. Each test holds it shared once
+/// both apps are built (a config import reads the row), so the other copy's
+/// build, which marks the plugin disabled while it boots its "off" app, never
+/// runs beside one.
+static STATUS_TURN: common::SiteLock = common::SiteLock::new("plugin:trovato_field_kind_ref");
+
 fn build_apps() -> Apps {
+    let handle = common::shared_runtime_handle();
+    handle.block_on(STATUS_TURN.hold_while(async {
+        tokio::task::spawn_blocking(build_apps_in_turn)
+            .await
+            .expect("app init task panicked")
+    }))
+}
+
+fn build_apps_in_turn() -> Apps {
     {
         let handle = common::shared_runtime_handle();
         let dir = common::plugin_copy::copy_with_manifest(PLUGIN, |manifest| manifest.to_string());
@@ -513,6 +530,7 @@ async fn seed(app: &TestApp, item_type: &str, title: &str, fields: Value) -> Uui
 fn the_plugin_declares_its_kind_and_the_add_field_form_offers_it() {
     run_test(async {
         let apps = apps();
+        STATUS_TURN.hold_shared().await;
         let registered = apps.on.state.field_kinds().get(KIND).expect("declared");
         assert_eq!(registered.plugin, PLUGIN);
         assert_eq!(registered.kind.parts.len(), 3);
@@ -546,6 +564,7 @@ fn the_plugin_declares_its_kind_and_the_add_field_form_offers_it() {
 fn the_admin_form_and_the_json_api_store_normalised_values() {
     run_test(async {
         let apps = apps();
+        STATUS_TURN.hold_shared().await;
         let app = &apps.on;
         let item_type = fresh_type(apps).await;
         let cookies = admin(app, "b314save").await;
@@ -602,6 +621,7 @@ fn the_admin_form_and_the_json_api_store_normalised_values() {
 fn a_refusal_shows_beside_the_right_input_and_in_the_api_body() {
     run_test(async {
         let apps = apps();
+        STATUS_TURN.hold_shared().await;
         let app = &apps.on;
         let item_type = fresh_type(apps).await;
         let cookies = admin(app, "b314refuse").await;
@@ -699,6 +719,7 @@ fn a_refusal_shows_beside_the_right_input_and_in_the_api_body() {
 fn the_item_page_shows_the_plugins_markup_sanitised() {
     run_test(async {
         let apps = apps();
+        STATUS_TURN.hold_shared().await;
         let app = &apps.on;
         let item_type = fresh_type(apps).await;
         let cookies = admin(app, "b314view").await;
@@ -729,6 +750,7 @@ fn the_item_page_shows_the_plugins_markup_sanitised() {
 fn an_untouched_save_keeps_the_stored_bytes() {
     run_test(async {
         let apps = apps();
+        STATUS_TURN.hold_shared().await;
         let app = &apps.on;
         let item_type = fresh_type(apps).await;
         let cookies = admin(app, "b314round").await;
@@ -792,6 +814,7 @@ fn an_untouched_save_keeps_the_stored_bytes() {
 fn with_the_plugin_disabled_items_still_show_and_unchanged_saves_pass() {
     run_test(async {
         let apps = apps();
+        STATUS_TURN.hold_shared().await;
         let item_type = fresh_type(apps).await;
         let id = seed(
             &apps.on,
@@ -863,6 +886,7 @@ fn with_the_plugin_disabled_items_still_show_and_unchanged_saves_pass() {
 fn a_validate_tap_that_traps_fails_the_write_closed() {
     run_test(async {
         let apps = apps();
+        STATUS_TURN.hold_shared().await;
         let app = &apps.on;
         let item_type = fresh_type(apps).await;
         let cookies = admin(app, "b314trap").await;
@@ -892,6 +916,7 @@ fn a_validate_tap_that_traps_fails_the_write_closed() {
 fn a_validate_tap_that_runs_past_its_budget_fails_the_write_closed() {
     run_test(async {
         let apps = apps();
+        STATUS_TURN.hold_shared().await;
         let app = &apps.on;
         let item_type = fresh_type(apps).await;
         let cookies = admin(app, "b314spin").await;
@@ -912,6 +937,7 @@ fn a_validate_tap_that_runs_past_its_budget_fails_the_write_closed() {
 fn a_render_tap_that_fails_falls_back_to_the_default_display() {
     run_test(async {
         let apps = apps();
+        STATUS_TURN.hold_shared().await;
         let app = &apps.on;
         let item_type = fresh_type(apps).await;
         let cookies = admin(app, "b314broken").await;
@@ -971,6 +997,7 @@ async fn author(app: &TestApp) -> Uuid {
 fn trovato_import_checks_and_normalises_values_of_the_kind() {
     run_test(async {
         let apps = apps();
+        STATUS_TURN.hold_shared().await;
         let app = &apps.on;
         let item_type = fresh_type(apps).await;
         let writer = author(app).await;
@@ -1010,6 +1037,7 @@ fn trovato_import_checks_and_normalises_values_of_the_kind() {
 fn trovato_import_refuses_a_kind_whose_plugin_is_disabled() {
     run_test(async {
         let apps = apps();
+        STATUS_TURN.hold_shared().await;
         let item_type = fresh_type(apps).await;
         let app = &apps.off;
         let writer = author(app).await;
@@ -1034,6 +1062,7 @@ fn trovato_import_refuses_a_kind_whose_plugin_is_disabled() {
 fn a_config_export_then_import_round_trips_and_a_disabled_plugin_refuses() {
     run_test(async {
         let apps = apps();
+        STATUS_TURN.hold_shared().await;
         let app = &apps.on;
         let item_type = fresh_type(apps).await;
         let id = seed(
@@ -1139,6 +1168,7 @@ fn a_gather_condition_on_a_part_of_a_single_value_field_works() {
 
     run_test(async {
         let apps = apps();
+        STATUS_TURN.hold_shared().await;
         let app = &apps.on;
         let item_type = fresh_type(apps).await;
         seed(

@@ -1030,6 +1030,16 @@ impl TimerService {
         self.fired.load(Ordering::Relaxed)
     }
 
+    /// When the loop's current sleep ends unless a write wakes it first, or
+    /// `None` while the loop is looking (or not running). Tests wait on it to
+    /// know the loop is asleep before they write.
+    pub fn sleeping_until(&self) -> Option<DateTime<Utc>> {
+        match self.wake_at_ms.load(Ordering::SeqCst) {
+            i64::MAX => None,
+            ms => DateTime::from_timestamp_millis(ms),
+        }
+    }
+
     /// Call `handler` for `owner`'s timers named `prefix` or starting with
     /// `prefix:`. Kernel code registers under [`KERNEL_OWNER`].
     pub fn register_handler(&self, owner: &str, prefix: &str, handler: KernelHandler) {

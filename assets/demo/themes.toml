@@ -80,6 +80,10 @@ display_name = "Tomás Ibarra"
 name = "hanna"
 display_name = "Hanna Virtanen"
 
+[[person]]
+name = "chiara"
+display_name = "Chiara Lunardi"
+
 # Alt text by photo: what is visible, said once.
 [alt]
 "avatar-1.jpg" = "A ripe yellow lemon hangs among green leaves on a branch against a blue sky."
@@ -128,11 +132,14 @@ display_name = "Hanna Virtanen"
 machine_name = "sailing"
 name = "Log of the Gabbiano"
 authors = ["elena", "bruno"]
+categories = ["Corsica, May 2025", "Gorgona, September 2025", "Cyclades, October 2025"]
+index = "Trips"
 
 [[site.post]]
 title = "Leaving Marina di Pisa before the wind fills in"
 author = "elena"
 date = "2025-05-03 06:40"
+category = "Corsica, May 2025"
 image = "sailing-02.jpg"
 place = "Marina di Pisa, Tuscany"
 conditions = "NW 8 kn, slight sea, clear"
@@ -147,6 +154,7 @@ body = '''
 title = "Capraia from the south"
 author = "bruno"
 date = "2025-05-04 18:15"
+category = "Corsica, May 2025"
 image = "sailing-04.jpg"
 place = "Cala del Porto, Capraia"
 conditions = "W 12 kn, moderate sea, good visibility"
@@ -160,6 +168,7 @@ body = '''
 title = "A day of no wind, and what we did with it"
 author = "elena"
 date = "2025-05-06 21:05"
+category = "Corsica, May 2025"
 image = "sailing-06.jpg"
 place = "Cala del Porto, Capraia"
 conditions = "Calm, glassy sea, 29 °C in the cockpit"
@@ -173,6 +182,7 @@ body = '''
 title = "Crossing to Corsica: thirty eight miles of everything the forecast did not mention"
 author = "bruno"
 date = "2025-05-08 20:30"
+category = "Corsica, May 2025"
 image = "sailing-03.jpg"
 place = "Macinaggio, Cap Corse"
 conditions = "NE 18 to 24 kn, rough sea, squalls"
@@ -187,6 +197,7 @@ body = '''
 title = "Round the cape"
 author = "elena"
 date = "2025-05-11 19:45"
+category = "Corsica, May 2025"
 image = "sailing-01.jpg"
 place = "Centuri, Cap Corse"
 conditions = "W 10 kn, slight sea, haze"
@@ -200,6 +211,7 @@ body = '''
 title = "Notes on anchoring in Saint Florent"
 author = "bruno"
 date = "2025-05-14 08:00"
+category = "Corsica, May 2025"
 image = "sailing-04.jpg"
 place = "Golfe de Saint Florent"
 conditions = "SW 6 kn, smooth sea"
@@ -213,6 +225,7 @@ body = '''
 title = "Weather day"
 author = "elena"
 date = "2025-05-16 17:20"
+category = "Corsica, May 2025"
 place = "Golfe de Saint Florent"
 conditions = "Mistral, W 30 kn gusting 40, rough"
 position = "42.6841, 9.2967"
@@ -225,6 +238,7 @@ body = '''
 title = "Calvi under a red sky"
 author = "bruno"
 date = "2025-05-19 21:40"
+category = "Corsica, May 2025"
 image = "sailing-05.jpg"
 place = "Calvi, Balagne"
 conditions = "NW 14 kn, moderate sea"
@@ -238,6 +252,7 @@ body = '''
 title = "Galéria and the red rocks"
 author = "elena"
 date = "2025-05-22 18:10"
+category = "Corsica, May 2025"
 image = "sailing-03.jpg"
 place = "Golfe de Galéria"
 conditions = "S 8 kn, slight sea"
@@ -250,6 +265,7 @@ body = '''
 title = "Back across, overnight"
 author = "bruno"
 date = "2025-05-26 07:30"
+category = "Corsica, May 2025"
 image = "sailing-01.jpg"
 place = "Off Gorgona"
 conditions = "E 10 kn, slight sea, moonlit"
@@ -263,6 +279,7 @@ body = '''
 title = "Home, and the list of things to fix"
 author = "elena"
 date = "2025-05-27 16:00"
+category = "Corsica, May 2025"
 image = "sailing-02.jpg"
 place = "Marina di Pisa, Tuscany"
 conditions = "SW 6 kn, smooth sea"
@@ -276,6 +293,7 @@ body = '''
 title = "Autumn shakedown to Gorgona"
 author = "bruno"
 date = "2025-09-20 19:00"
+category = "Gorgona, September 2025"
 image = "sailing-06.jpg"
 place = "Gorgona, Tuscan Archipelago"
 conditions = "N 12 kn, moderate sea, cool"
@@ -288,6 +306,7 @@ body = '''
 title = "Ένα ταξίδι στις Κυκλάδες"
 author = "bruno"
 date = "2025-10-12 12:00"
+category = "Cyclades, October 2025"
 language = "el"
 image = "sailing-05.jpg"
 place = "Νάουσα, Πάρος"
@@ -1129,7 +1148,8 @@ date = "2025-11-24 10:00"
 image = "photo-24.jpg"
 body = "<p>The oldest tree in the park, from twenty centimetres away.</p>"
 
-# A magazine: three authors, four categories and one sticky lead.
+# A magazine: three authors, four categories and one sticky lead; City
+# has three stories after the lead three, so a section fills a row.
 [[site]]
 machine_name = "magazine"
 name = "The Quarter"
@@ -1167,6 +1187,25 @@ image = "magazine-03.jpg"
 category = "Books"
 body = '''
 <p>December is for books you can finish in a week of evenings. Our six this year include a novel set entirely on a night train, a history of the lighthouse keepers of the northern coast, and a slim book of recipes from a monastery kitchen.</p>
+'''
+
+[[site.post]]
+title = "The tram depot opens its doors for one weekend"
+author = "hanna"
+date = "2025-11-30 11:00"
+category = "City"
+body = '''
+<p>Once a year the depot behind the north station lets the public in. Children drive a tram twenty metres along the yard, and the oldest car in the fleet, built in 1928, still rings its bell.</p>
+'''
+
+[[site.post]]
+title = "Where the city parks its bicycles"
+author = "amara"
+date = "2025-11-26 08:30"
+image = "magazine-04.jpg"
+category = "City"
+body = '''
+<p>Twelve new covered shelters went up this autumn, and by the second week every one was full by nine. We counted the bicycles, and asked the people locking them up what the city should build next.</p>
 '''
 
 [[site.post]]
@@ -1236,3 +1275,154 @@ category = "City"
 body = '''
 <p>Two screens, one projectionist, a cat called Fellini and a programme chosen by the owner's mood. It has outlived four multiplexes.</p>
 '''
+
+# A farm stay: the lead photo, its facts, hours and address, a price list,
+# a gallery, a page to book from and a little news. Every text the theme
+# shows is given in English and Italian.
+[[site]]
+machine_name = "venue"
+name = "Podere Le Fontanelle"
+slogan = "A farm stay among the olives, twenty minutes from Siena"
+authors = ["chiara"]
+
+[site.venue]
+facts = { en = "Six rooms, breakfast from 7:30, a pool among the olive trees", it = "Sei camere, colazione dalle 7:30, una piscina tra gli ulivi" }
+address = "Podere Le Fontanelle\nStrada di Vagliagli 12\n53019 Castelnuovo Berardenga SI\nItalia"
+phone = "+39 0577 000 000"
+
+[[site.venue.hours]]
+days = { en = "Monday to Saturday", it = "Dal lunedì al sabato" }
+time = { en = "8:00 to 20:00", it = "dalle 8:00 alle 20:00" }
+
+[[site.venue.hours]]
+days = { en = "Sunday", it = "Domenica" }
+time = { en = "9:00 to 13:00", it = "dalle 9:00 alle 13:00" }
+
+[site.venue.book]
+url = "/book"
+label = { en = "Book a stay", it = "Prenota un soggiorno" }
+
+[[site.post]]
+title = "Welcome to Le Fontanelle"
+author = "chiara"
+date = "2025-12-01 09:00"
+image = "family-01.jpg"
+sticky = true
+body = '''
+<p>An old stone farmhouse on a hill of olives and cypresses, with six rooms, a long table for breakfast and a pool that looks over the valley.</p>
+'''
+
+[[site.post]]
+title = "The new oil is in"
+author = "chiara"
+date = "2025-11-20 18:00"
+image = "family-02.jpg"
+body = '''
+<p>We finished picking on Tuesday. This year's oil is green and peppery; guests can taste it at breakfast and take a bottle home.</p>
+'''
+
+[[site.post]]
+title = "Closed for the winter break"
+author = "chiara"
+date = "2025-11-02 10:00"
+body = '''
+<p>We close from 8 January to 14 February to mend the roof terraces. Bookings for the spring are open now.</p>
+'''
+
+[[site.post]]
+title = "Book a stay"
+author = "chiara"
+date = "2025-10-01 09:00"
+promote = false
+alias = "/book"
+body = '''
+<p>Write to us with your dates and how many you are, or call between 8:00 and 20:00. We answer every message the same day.</p>
+'''
+
+[[site.post]]
+title = "Double room"
+author = "chiara"
+date = "2025-10-01 10:00"
+promote = false
+price = "€120 a night"
+body = '''
+<p>A large bed, a window over the olives, a shower room.</p>
+'''
+
+[[site.post]]
+title = "Family room"
+author = "chiara"
+date = "2025-10-01 10:01"
+promote = false
+price = "€160 a night"
+body = '''
+<p>A double bed and two singles under the old beams.</p>
+'''
+
+[[site.post]]
+title = "The tower suite"
+author = "chiara"
+date = "2025-10-01 10:02"
+promote = false
+price = "€210 a night"
+body = '''
+<p>Two floors in the dovecote tower, with a sitting room and a view of Siena.</p>
+'''
+
+[[site.post]]
+title = "Dinner at the long table"
+author = "chiara"
+date = "2025-10-01 10:03"
+promote = false
+price = "€38 a person"
+body = '''
+<p>Four courses from the garden and the farm, on Tuesday, Thursday and Saturday.</p>
+'''
+
+[[site.post]]
+title = "The kitchen garden"
+author = "chiara"
+date = "2025-10-02 09:00"
+image = "family-04.jpg"
+promote = false
+body = "<p>The garden in June.</p>"
+
+[[site.post]]
+title = "Bread from the wood oven"
+author = "chiara"
+date = "2025-10-02 09:01"
+image = "photo-20.jpg"
+promote = false
+body = "<p>Baked on Saturdays.</p>"
+
+[[site.post]]
+title = "Peaches from the old trees"
+author = "chiara"
+date = "2025-10-02 09:02"
+image = "photo-23.jpg"
+promote = false
+body = "<p>Picked in July.</p>"
+
+[[site.post]]
+title = "Lemons in the limonaia"
+author = "chiara"
+date = "2025-10-02 09:03"
+image = "photo-16.jpg"
+promote = false
+body = "<p>Kept under glass all winter.</p>"
+
+[[site.post]]
+title = "Geraniums on the stairs"
+author = "chiara"
+date = "2025-10-02 09:04"
+image = "photo-19.jpg"
+promote = false
+body = "<p>On every step to the tower.</p>"
+
+[[site.post]]
+title = "Wheat below the house"
+author = "chiara"
+date = "2025-10-02 09:05"
+image = "photo-08.jpg"
+promote = false
+body = "<p>The field before the harvest.</p>"

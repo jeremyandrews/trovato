@@ -52,21 +52,44 @@ fn kernel_migration_count() -> i64 {
         .count() as i64
 }
 
-/// A port for a `trovato serve` child the test must reach: bound, read,
-/// released.
+/// The port a `trovato serve` child bound, read from what it logged.
 ///
-/// Released because the child binds it itself, and a socket the test kept
-/// bound would make the child's `listen` fail on Linux, `SO_REUSEADDR` or not.
-/// Between the release and the child's bind another process can take the
-/// port; closing that window needs `serve` to accept a listening socket or to
-/// report the port it bound to `PORT=0`. A child the test never connects to
-/// gets `PORT=0`, and a port that must stay down is a [`ReservedPort`].
-fn free_port() -> u16 {
-    StdListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// The child is started with `PORT=0`, so the operating system picks a free
+/// port at the child's own bind and nothing can take it in between: a port
+/// picked by the test and released for the child to bind could be taken by
+/// another process first (two copies of this target at once), and the child
+/// then failed with "Address already in use". Both lines a server logs when it
+/// starts answering (the schema check of a `MIGRATE_ON_START=false` server
+/// and "Server listening") carry `bound=<address>`. `None` until one is
+/// logged; the reader of its output calls this on each line as it arrives and
+/// keeps the first port. A port that must stay down is a [`ReservedPort`].
+fn bound_port(line: &str) -> Option<u16> {
+    // Cheap before the copy; the colour codes split "bound" from its "=".
+    if !line.contains("bound") {
+        return None;
+    }
+    let line = strip_ansi(line);
+    let at = line.find("bound=")? + "bound=".len();
+    let addr = line[at..].split_whitespace().next()?;
+    addr.parse::<std::net::SocketAddr>().ok().map(|a| a.port())
+}
+
+/// `line` without its terminal colour codes (`ESC [ ... m`).
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A directory under the system temp directory, removed on drop.
@@ -97,7 +120,9 @@ fn command(bin: &Path, database_url: &str, work: &TempDir) -> Command {
         .env("DATABASE_URL", database_url)
         .env("REDIS_URL", trovato_test_utils::env::redis_url())
         .env("DATABASE_MAX_CONNECTIONS", "5")
-        .env("RUST_LOG", "warn")
+        // `trovato=info` for the line that names the port a `PORT=0` server
+        // bound (`bound_port`); everything else at `warn`.
+        .env("RUST_LOG", "warn,trovato=info")
         .env("TEMPLATES_DIR", repo_root().join("templates"))
         .env("STATIC_DIR", repo_root().join("static"))
         .env("UPLOADS_DIR", work.0.join("uploads"))
@@ -113,19 +138,19 @@ fn command(bin: &Path, database_url: &str, work: &TempDir) -> Command {
 /// A running `trovato serve`.
 struct Server {
     child: Child,
-    base: String,
     /// Everything the server has logged so far (its stdout).
     log: std::sync::Arc<parking_lot::Mutex<String>>,
+    /// The port it bound, once it has logged it.
+    port: std::sync::Arc<std::sync::OnceLock<u16>>,
     _work: TempDir,
 }
 
 impl Server {
     async fn start(bin: &Path, database_url: &str, env: &[(&str, &str)]) -> Self {
         let work = TempDir::new("serve");
-        let port = free_port();
         let mut cmd = command(bin, database_url, &work);
         cmd.arg("serve")
-            .env("PORT", port.to_string())
+            .env("PORT", "0")
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         for (k, v) in env {
@@ -135,10 +160,17 @@ impl Server {
         let log = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
         let stdout = child.stdout.take().unwrap();
         let sink = log.clone();
+        let port = std::sync::Arc::new(std::sync::OnceLock::new());
+        let bound = port.clone();
         tokio::spawn(async move {
             use tokio::io::AsyncBufReadExt;
             let mut lines = tokio::io::BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                if bound.get().is_none()
+                    && let Some(p) = bound_port(&line)
+                {
+                    let _ = bound.set(p);
+                }
                 let mut log = sink.lock();
                 log.push_str(&line);
                 log.push('\n');
@@ -146,10 +178,23 @@ impl Server {
         });
         Self {
             child,
-            base: format!("http://127.0.0.1:{port}"),
             log,
+            port,
             _work: work,
         }
+    }
+
+    /// The server's base URL, on the port it bound.
+    ///
+    /// # Panics
+    ///
+    /// Before the server has logged its port: call it once a probe answered.
+    fn base(&self) -> String {
+        let port = self
+            .port
+            .get()
+            .expect("the server has logged the port it bound");
+        format!("http://127.0.0.1:{port}")
     }
 
     fn logged(&self, needle: &str) -> bool {
@@ -175,7 +220,9 @@ impl Server {
     }
 
     async fn get(&self, path: &str, headers: &[(&str, &str)]) -> Option<(u16, String)> {
-        let mut request = http().get(format!("{}{path}", self.base));
+        // Nothing answers before the server has bound its port.
+        let port = *self.port.get()?;
+        let mut request = http().get(format!("http://127.0.0.1:{port}{path}"));
         for (k, v) in headers {
             request = request.header(*k, *v);
         }
@@ -1630,7 +1677,7 @@ async fn anonymous_health_reveals_no_pool_statistics() {
     // No probe sets a cookie.
     for path in ["/health", "/health/ready", "/health/live"] {
         let response = http()
-            .get(format!("{}{path}", server.base))
+            .get(format!("{}{path}", server.base()))
             .send()
             .await
             .unwrap();
@@ -1686,7 +1733,7 @@ async fn probes_are_not_rate_limited() {
     let mut post_limited = false;
     for _ in 0..10 {
         let status = http()
-            .post(format!("{}/health", server.base))
+            .post(format!("{}/health", server.base()))
             .send()
             .await
             .ok()
@@ -1729,7 +1776,7 @@ async fn sigterm_turns_readiness_off_and_finishes_in_flight_requests() {
 
     // A slow request: headers sent, body still to come, so its handler is
     // waiting on the client when the signal arrives.
-    let addr = server.base.trim_start_matches("http://").to_string();
+    let addr = server.base().trim_start_matches("http://").to_string();
     let mut slow = TcpStream::connect(&addr).await.unwrap();
     let body = "username=x";
     slow.write_all(
@@ -1830,7 +1877,7 @@ async fn a_request_that_never_finishes_is_cut_off_after_the_drain() {
         .await;
 
     // Headers only; the body never comes.
-    let addr = server.base.trim_start_matches("http://").to_string();
+    let addr = server.base().trim_start_matches("http://").to_string();
     let mut stuck = TcpStream::connect(&addr).await.unwrap();
     stuck
         .write_all(
@@ -1880,7 +1927,7 @@ async fn without_a_drain_in_flight_requests_are_not_cut_off() {
         .wait_for("/health/ready", 200, Duration::from_secs(60))
         .await;
 
-    let addr = server.base.trim_start_matches("http://").to_string();
+    let addr = server.base().trim_start_matches("http://").to_string();
     let mut slow = TcpStream::connect(&addr).await.unwrap();
     let body = "username=x";
     slow.write_all(
@@ -1926,7 +1973,7 @@ async fn a_half_sent_request_does_not_hold_up_the_hand_over() {
     server
         .wait_for("/health/live", 200, Duration::from_secs(60))
         .await;
-    let addr = server.base.trim_start_matches("http://").to_string();
+    let addr = server.base().trim_start_matches("http://").to_string();
     let mut stuck = TcpStream::connect(&addr).await.unwrap();
     // No blank line: the request is never finished.
     stuck
@@ -2198,7 +2245,7 @@ async fn previous_release_serves_on_this_schema() {
         .await;
     let admin = "rollbackadmin";
     let password = "rollback-admin-password";
-    install(&current.base, admin, password).await;
+    install(&current.base(), admin, password).await;
     current.stop().await;
 
     // The previous binary on that schema.
@@ -2269,7 +2316,7 @@ async fn previous_release_serves_on_this_schema() {
     println!("previous binary: anonymous GET / -> {}", front.0);
 
     let login = http()
-        .post(format!("{}/user/login/json", old.base))
+        .post(format!("{}/user/login/json", old.base()))
         .json(&serde_json::json!({"username": admin, "password": password}))
         .send()
         .await

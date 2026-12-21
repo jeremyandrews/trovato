@@ -26,8 +26,8 @@ use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
-const AUTH: &str = "authenticated user";
-const ANON: &str = "anonymous user";
+const AUTH: &str = "authenticated";
+const ANON: &str = "anonymous";
 const PASSWORD: &str = "ScreenshotPass123!";
 
 fn role(name: &str, label: &str, scope: RoleScope, admin: bool, perms: &[&str]) -> GroupRole {

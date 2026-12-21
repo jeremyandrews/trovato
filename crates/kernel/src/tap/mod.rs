@@ -7,7 +7,7 @@ mod dispatcher;
 mod registry;
 mod request_state;
 
-pub use dispatcher::{DispatchOutcome, HandlerOutcome, TapDispatcher, TapResult};
+pub use dispatcher::{DispatchOutcome, HandlerOutcome, LifecycleCall, TapDispatcher, TapResult};
 pub(crate) use dispatcher::{ExportCallError, instantiate_and_call_export};
 pub use registry::{TapHandler, TapRegistry};
 pub use request_state::{

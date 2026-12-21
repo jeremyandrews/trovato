@@ -392,7 +392,7 @@ impl Default for MenuRegistry {
 /// Empty permission means public. A site administrator holds every permission
 /// implicitly, which is what `can` carries.
 fn viewer_may_see(menu: &MenuDefinition, viewer: &crate::tap::UserContext) -> bool {
-    menu.permission.is_empty() || viewer.can(&menu.permission)
+    menu.permission.is_empty() || crate::models::role::holds_here(viewer, &menu.permission)
 }
 
 /// Whether one segment of a route path is a parameter: `:slug`, `*path`, or
@@ -673,7 +673,7 @@ mod tests {
         )
     }
 
-    /// A site administrator: the `users.is_admin` column, holding no
+    /// A site administrator: a holder of a role with `is_admin`, holding no
     /// permissions of their own. Since BL-33 that column is what makes an
     /// administrator — a role granted `administer site` is an ordinary viewer
     /// holding an ordinary permission.

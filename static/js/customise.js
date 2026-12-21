@@ -1,5 +1,5 @@
 // The customise screen: the page works without this file as plain form
-// posts. With it, the accent section follows the controls, and the one
+// posts. With it, the accent and own colours follow the controls, and the one
 // status region speaks the outcome of a save and an adjusted accent.
 (function () {
     "use strict";
@@ -44,6 +44,15 @@
         if (colour && drawnColour && colour !== document.activeElement) {
             colour.value = drawnColour.value;
         }
+        // Own colours keep what the owner set; off, they follow the palette.
+        var own = form.querySelector('input[name="colours"][value="own"]');
+        var freshOwn = next.querySelectorAll(".own-colour");
+        Array.prototype.forEach.call(form.querySelectorAll(".own-colour"), function (label, i) {
+            if (own && !own.checked) {
+                label.querySelector("input").value = freshOwn[i].querySelector("input").value;
+            }
+            label.querySelector(".own-colour__text").replaceWith(freshOwn[i].querySelector(".own-colour__text"));
+        });
         var compare = form.querySelector("#accent-compare");
         var freshCompare = next.querySelector("#accent-compare");
         if (compare && freshCompare) {
@@ -83,7 +92,7 @@
                 custom.checked = true;
             }
         }
-        if (["palette", "scheme", "accent", "accent_custom"].indexOf(name) !== -1) {
+        if (["palette", "scheme", "accent", "accent_custom", "colours", "own_page", "own_text", "own_accent"].indexOf(name) !== -1) {
             refresh();
         }
     });

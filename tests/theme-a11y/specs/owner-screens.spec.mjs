@@ -1,7 +1,9 @@
 // The owner's screens (docs/design/themes.md, "Picking and customising"): the
-// gallery and the customise screen, signed in as the family journal's owner,
-// in both modes at both sizes, and one run with the keyboard that changes a
-// palette, picks an accent the kernel adjusts, saves and resets.
+// gallery and the customise screen, with the theme's palettes and with your
+// own colours, signed in as the family journal's owner, in both modes at both
+// sizes; one run with the keyboard that changes a palette, picks an accent the
+// kernel adjusts, saves and resets; and one that sets own colours the kernel
+// adjusts, saves and switches back.
 import { expect } from '@playwright/test';
 import { axeViolations, expectEdged, focusVisible, keepsTextSpacing, reflows } from './checks.mjs';
 import { jobSizes, open, palettes, shoot, test, theme, url, useSettings, viewed } from './demo.mjs';
@@ -10,7 +12,13 @@ const password = process.env.THEME_A11Y_PASSWORD;
 const screens = [
   ['gallery', '/admin/appearance', '.theme-card'],
   ['customise', `/admin/appearance/customise?theme=${theme}`, 'form.customise'],
+  ['own-colours', `/admin/appearance/customise?theme=${theme}`, 'form.customise', chooseOwn],
 ];
+
+async function chooseOwn(page) {
+  await page.getByRole('radio', { name: 'Your own colours' }).check();
+  await expect(page.locator('.own-colours')).toBeVisible();
+}
 
 // Signed in from inside the page: only the browser resolves *.demo.test. Once
 // for the file, as the login is rate limited; a test takes the cookies.
@@ -41,7 +49,7 @@ test.describe('owner screens', () => {
     await useSettings({ palette: palettes[0] });
   });
 
-  for (const [screen, path, shows] of screens) {
+  for (const [screen, path, shows, choose] of screens) {
     for (const scheme of ['light', 'dark']) {
       for (const size of jobSizes) {
         test(`${screen}, ${scheme}, ${size.width}`, async ({ page }) => {
@@ -50,6 +58,7 @@ test.describe('owner screens', () => {
           await page.setViewportSize(size);
           await signIn(page);
           await open(page, url('family', path), shows);
+          if (choose) await choose(page);
           expect(await axeViolations(page, { check: 'axe', palette: palettes[0], scheme, width: size.width, page: screen })).toEqual([]);
           await reflows(page);
           await focusVisible(page);
@@ -85,7 +94,7 @@ test.describe('owner screens', () => {
     // Changing a palette announces nothing: the accent is still the palette's own.
     await expect(status).toBeEmpty();
 
-    await page.getByRole('radio', { name: /Your own colour/ }).focus();
+    await page.getByRole('radio', { name: /^Your own colour / }).focus();
     await page.keyboard.press('Space');
     await page.locator('input[name=accent_custom]').fill('#ffee00');
     await expect(status).toContainText('so the page shows');
@@ -100,6 +109,41 @@ test.describe('owner screens', () => {
     await page.getByRole('button', { name: 'Yes, reset' }).focus();
     await page.keyboard.press('Enter');
     await expect(status).toHaveText(/back/);
+  });
+
+  test('by keyboard: choose your own colours, see one adjusted, save, switch back', async ({ page }) => {
+    await signIn(page);
+    await open(page, url('family', screens[1][1]), 'form.customise');
+    const status = page.locator('#appearance-status');
+    await expect(status).toBeEmpty();
+
+    await page.getByRole('radio', { name: "The theme's palettes" }).focus();
+    await page.keyboard.press('ArrowDown');
+    await expect(page.getByRole('radio', { name: 'Your own colours' })).toBeChecked();
+    await page.keyboard.press('Tab');
+    const pageColour = page.locator('input[name=own_page]');
+    await expect(pageColour).toBeFocused();
+    await pageColour.fill('#ffb3c6');
+    await page.keyboard.press('Tab');
+    await page.locator('input[name=own_text]').fill('#000000');
+    await expect(status).toContainText('Your page colour was lightened');
+    const adjusted = page.locator('.accent-compare__row', { has: page.locator('strong', { hasText: /^Page$/ }) });
+    await expect(adjusted.locator('code')).toHaveCount(2);
+    await expect(adjusted.locator('code').first()).toHaveText('#ffb3c6');
+
+    await page.getByRole('button', { name: /^Save/ }).first().focus();
+    await page.keyboard.press('Enter');
+    await expect(status).toHaveText(/saved|in use/);
+    await expect(page.getByRole('radio', { name: 'Your own colours' })).toBeChecked();
+
+    await page.getByRole('radio', { name: 'Your own colours' }).focus();
+    await page.keyboard.press('ArrowUp');
+    await expect(page.getByRole('radio', { name: "The theme's palettes" })).toBeChecked();
+    await expect(page.locator('.own-colours')).toBeHidden();
+    await page.getByRole('button', { name: /^Save/ }).first().focus();
+    await page.keyboard.press('Enter');
+    await expect(status).toHaveText(/saved|in use/);
+    await expect(page.getByRole('radio', { name: "The theme's palettes" })).toBeChecked();
   });
 
   test.afterAll(async () => {

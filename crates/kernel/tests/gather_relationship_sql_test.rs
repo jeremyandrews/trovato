@@ -23,6 +23,9 @@ use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
 const ITEM_TYPE: &str = "gather_relsql_test";
+
+/// One turn at the tables and the item type, across both copies of this target.
+static TABLES_LOCK: common::SiteLock = common::SiteLock::new("gather_relationship_sql_tables");
 const TYPE_SEED_LOCK: i64 = 0x_1A46_0000_0379;
 const TABLES: [&str; 5] = [
     "test_follow",
@@ -533,6 +536,25 @@ async fn run(
 fn related_table_filters_and_sorts_return_the_right_rows() {
     run_test(async {
         let app = shared_app().await;
+        // The tables and the item type below have one name for the whole network.
+        TABLES_LOCK.hold().await;
+        let cleanup_db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            // Where the body failed before its own cleanup: the items of the type
+            // first, which keep the type from being deleted.
+            for sql in [
+                "DELETE FROM item WHERE type = $1",
+                "DELETE FROM item_type WHERE type = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(ITEM_TYPE).execute(&cleanup_db).await;
+            }
+            let _ = sqlx::query(
+                "DROP TABLE IF EXISTS test_follow, test_bookmark, test_count, \
+                 test_group_content, test_group_member",
+            )
+            .execute(&cleanup_db)
+            .await;
+        });
         ensure_item_type(app).await;
         register_tables();
         // A run that failed midway leaves its tables; start clean.

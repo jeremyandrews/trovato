@@ -82,7 +82,7 @@ async fn build_app() -> TestApp {
         .expect("connect for fixture setup");
 
     let keys = [
-        ("rate_limit.api.anonymous_user".to_string(), ANONYMOUS_API),
+        ("rate_limit.api.anonymous".to_string(), ANONYMOUS_API),
         (
             format!("rate_limit.api.{}", role_key("generous")),
             GENEROUS_API,
@@ -168,7 +168,7 @@ async fn answered_before_429(
     (ceiling, statuses)
 }
 
-/// An anonymous client gets the `anonymous user` role's count, not the bucket
+/// An anonymous client gets the `anonymous` role's count, not the bucket
 /// default of 100.
 #[test]
 fn an_anonymous_client_is_refused_at_the_anonymous_count() {
@@ -303,6 +303,8 @@ fn an_invalid_bearer_value_is_limited_per_ip() {
 fn three_registrations_an_hour_succeed_and_the_fourth_is_refused() {
     run_test(async {
         let app = app();
+        static REGISTRATION: common::SiteLock = common::SiteLock::new("user_registration");
+        REGISTRATION.hold().await;
 
         let previous = SiteConfig::get(&app.db, "user_registration")
             .await
@@ -380,14 +382,9 @@ fn e2e_login_rate_limit_blocks_after_threshold() {
     run_test(async {
         let app = app();
 
-        let unique = uuid::Uuid::now_v7().simple().to_string();
-        let username = format!("rlburst_{}", &unique[..12]);
-        // Unique bucket per test run (shared DB/Redis), reset to a clean slate.
-        let fake_ip = format!(
-            "10.77.{}.{}",
-            unique.as_bytes()[0] % 255,
-            (unique.as_bytes()[1] % 254) + 1
-        );
+        let username = common::username("rlburst");
+        // A bucket of its own per run (shared DB/Redis), reset to a clean slate.
+        let fake_ip = common::test_ip_for(&username);
         app.state.rate_limiter().reset("login", &fake_ip).await.ok();
 
         let mut statuses = Vec::new();

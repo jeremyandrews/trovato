@@ -88,10 +88,30 @@ pub struct CreateItemType {
     pub kind: String,
 }
 
+impl ItemType {
+    /// Refuse a written row of kind media whose `settings.media` names no
+    /// known source or source field
+    /// ([`crate::content::media::check_type_settings`]): what a writer that
+    /// merges into a stored definition (keeping its kind, patching its
+    /// settings, changing its fields) checks before it commits.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the media settings, naming the type.
+    pub(crate) fn refuse_invalid_media(&self) -> Result<()> {
+        if self.kind == crate::content::kind::MEDIA_KIND {
+            crate::content::media::check_type_settings(&self.type_name, &self.settings)?;
+        }
+        Ok(())
+    }
+}
+
 impl CreateItemType {
-    /// Refuse a kind the registry does not hold, and a kind other than content
+    /// Refuse a kind the registry does not hold, a kind other than content
     /// on a site's own type (a site's types are not in `item_type`, whose kind
-    /// the database copies onto items).
+    /// the database copies onto items), and a media type whose
+    /// `settings.media` names no known source or source field
+    /// ([`crate::content::media::check_type_settings`]).
     async fn check_kind(&self, pool: &PgPool, site: Option<Uuid>) -> Result<()> {
         use crate::content::kind::{CONTENT_KIND, kind_exists};
         if site.is_some() && self.kind != CONTENT_KIND {
@@ -107,6 +127,14 @@ impl CreateItemType {
                 self.type_name,
                 self.kind
             );
+        }
+        // A media type names a known source and its source field (BG15 part 2a).
+        if self.kind == crate::content::kind::MEDIA_KIND {
+            let settings = self
+                .settings
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({}));
+            crate::content::media::check_type_settings(&self.type_name, &settings)?;
         }
         Ok(())
     }
@@ -381,12 +409,15 @@ impl ItemType {
                  RETURNING {NETWORK_COLS}"
             ),
         };
-        Self::bind_input(
+        // A stored media type keeps its kind through an upsert that does not
+        // set it: the row written is checked, before it commits.
+        let mut tx = pool.begin().await.context("failed to start a type write")?;
+        let row = Self::bind_input(
             sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql)),
             input,
             site,
         )
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| match e {
             // The database refuses a change of kind for a type with items.
@@ -399,7 +430,12 @@ impl ItemType {
                 )
             }
             e => anyhow::Error::new(e).context("failed to upsert item type"),
-        })
+        })?;
+        row.refuse_invalid_media()?;
+        tx.commit()
+            .await
+            .context("failed to commit the type write")?;
+        Ok(row)
     }
 
     /// Create or update a content type a plugin declares, in one statement.
@@ -457,23 +493,33 @@ impl ItemType {
 
     /// Delete a content type: the request's site's own on a site's host (never
     /// a network type), the network's elsewhere.
+    ///
+    /// A network type's field permissions leave every role in the same
+    /// transaction (B531).
     pub async fn delete(pool: &PgPool, type_name: &str) -> Result<bool> {
+        let mut tx = pool.begin().await.context("failed to begin")?;
         let result = match crate::tenant_scope::site_host_tenant() {
             Some(site) => {
                 sqlx::query("DELETE FROM site_item_type WHERE tenant_id = $1 AND type = $2")
                     .bind(site)
                     .bind(type_name)
-                    .execute(pool)
+                    .execute(&mut *tx)
                     .await
             }
             None => {
-                sqlx::query("DELETE FROM item_type WHERE type = $1")
+                let result = sqlx::query("DELETE FROM item_type WHERE type = $1")
                     .bind(type_name)
-                    .execute(pool)
-                    .await
+                    .execute(&mut *tx)
+                    .await;
+                if result.is_ok() {
+                    crate::models::Role::revoke_field_permissions(&mut *tx, type_name, None)
+                        .await?;
+                }
+                result
             }
         }
         .context("failed to delete item type")?;
+        tx.commit().await.context("failed to commit")?;
 
         Ok(result.rows_affected() > 0)
     }

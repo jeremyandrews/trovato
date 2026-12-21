@@ -50,11 +50,11 @@ pub use mail::register_mail_functions;
 pub use message::register_message_functions;
 pub use plugin_api::register_plugin_api_functions;
 pub use query::register_query_functions;
+pub use queue::register_queue_functions;
 /// Kernel-internal queue producer (P11f / D-52): enqueue a job the kernel owns
 /// under a reserved `plugin_name`, reusing the P11d insert path. Not a
 /// plugin-facing host function.
-pub(crate) use queue::enqueue_kernel_job;
-pub use queue::register_queue_functions;
+pub(crate) use queue::{enqueue_for_tenant, enqueue_kernel_job};
 pub use request_context::register_request_context_functions;
 pub use text_format::register_text_format_functions;
 pub use timer::register_timer_functions;

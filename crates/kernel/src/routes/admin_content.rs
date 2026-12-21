@@ -1113,6 +1113,11 @@ fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>>
     if let Some(denied) = e.downcast_ref::<crate::content::WriteDenied>() {
         return Some(vec![crate::form::ValidationError::form(denied.to_string())]);
     }
+    if let Some(refused) = e.downcast_ref::<crate::content::media::MediaLiveOnly>() {
+        return Some(vec![crate::form::ValidationError::form(
+            refused.to_string(),
+        )]);
+    }
     e.downcast_ref::<crate::content::InvalidFieldValues>()
         .map(|invalid| {
             invalid
@@ -1786,7 +1791,7 @@ async fn show_batch(
 
     let id = uuid::Uuid::parse_str(id?).ok()?;
     let operation = state.batch().get(id).await.ok().flatten()?;
-    if operation.owner_id != viewer.id && !viewer.is_admin() {
+    if operation.owner_id != viewer.id && !viewer.is_network_admin() {
         return None;
     }
     let progress = &operation.progress;

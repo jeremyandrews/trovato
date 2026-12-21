@@ -18,11 +18,6 @@ use trovato_kernel::middleware::not_found_log;
 use trovato_kernel::models::CreateItem;
 use uuid::Uuid;
 
-/// `clear_resolved` removes every resolved entry in the database, so the two
-/// tests that call it and then count what it removed must not overlap: one
-/// would remove the entry the other is about to count.
-static CLEAR_RESOLVED: common::SiteLock = common::SiteLock::new("not_found_clear_resolved");
-
 /// A tiny router: the 404 log layer wrapping a fallback that always answers
 /// 404, exactly as it sits directly outside `check_redirect` in `main.rs`.
 /// `ResolvedLanguage` is set on the request directly rather than through
@@ -78,14 +73,6 @@ fn forget(app: &TestApp, path: &str, language: &str) {
 fn unique_path(prefix: &str) -> String {
     format!("/{prefix}-{}", Uuid::now_v7().simple())
 }
-
-/// Guards a save of the process-wide 404 log settings: every other test in
-/// this binary shares one `NotFoundLogState`, so a test that changes
-/// `enabled`, `max_rows` or the ignore list while another test is mid-flight
-/// could affect what that other test records. Held until the running test's
-/// cleanups run, the same pattern `appearance_test.rs`'s `THEMES` lock uses
-/// for the equally process-wide active theme.
-static SETTINGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A single 404 is recorded, keyed on the path and the resolved language, its
 /// referrer cut to its own path.
@@ -287,6 +274,22 @@ fn the_report_lists_entries_and_is_gated() {
         .await
         .unwrap();
 
+        // Other tests can fill the first page with more frequent paths.
+        // Verify both counts before moving them above the existing rows,
+        // preserving their difference and leaving every other path alone.
+        assert_eq!(row(app, &path, "en").await.unwrap().0, 1);
+        assert_eq!(row(app, &popular_path, "en").await.unwrap().0, 5);
+        let ranked = sqlx::query(
+            "UPDATE not_found_log SET hits = hits + (SELECT MAX(hits) FROM not_found_log) \
+             WHERE language = 'en' AND path IN ($1, $2)",
+        )
+        .bind(&path)
+        .bind(&popular_path)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(ranked.rows_affected(), 2);
+
         let (_, cookies) = user_holding(app, "b306reportviewer", &["access site reports"]).await;
         let response = app
             .request_with_cookies(
@@ -331,9 +334,28 @@ fn the_report_lists_entries_and_is_gated() {
 /// and only `administer site` may open it.
 #[test]
 fn settings_round_trip_and_are_gated() {
+    use trovato_kernel::models::SiteConfig;
+
     run_test(async {
-        common::hold_until_cleanup(SETTINGS.lock().await);
         let app = shared_app().await;
+        // Keep another process from restoring defaults between POST and reload.
+        let key = not_found_log::SETTINGS_KEY;
+        common::hold_across_processes(&app.db, key).await;
+        let previous = SiteConfig::get(&app.db, key)
+            .await
+            .expect("read 404 settings");
+        common::defer_cleanup(move || async move {
+            if let Some(value) = previous {
+                SiteConfig::set(&app.db, key, value)
+                    .await
+                    .expect("restore 404 settings");
+            } else {
+                SiteConfig::delete(&app.db, key)
+                    .await
+                    .expect("remove test 404 settings");
+            }
+            app.state.not_found_log().reload_settings(&app.db).await;
+        });
         let (_, cookies) = user_holding(app, "b306settingsadmin", &["administer site"]).await;
 
         let get_response = app
@@ -379,17 +401,6 @@ fn settings_round_trip_and_are_gated() {
         assert_eq!(settings.max_rows, 250);
         assert_eq!(settings.ignore, vec!["foo".to_string(), "bar".to_string()]);
         assert!(settings.enabled);
-
-        // Restore the default settings so other tests in this binary are not
-        // affected by this one's save.
-        trovato_kernel::models::SiteConfig::set(
-            &app.db,
-            not_found_log::SETTINGS_KEY,
-            not_found_log::NotFoundLogSettings::default().to_value(),
-        )
-        .await
-        .unwrap();
-        app.state.not_found_log().reload_settings(&app.db).await;
 
         let (_, no_perm_cookies) = user_holding(app, "b306settingsdenied", &[]).await;
         let refused = app
@@ -469,7 +480,6 @@ fn creating_a_redirect_clears_the_matching_404_entry() {
 #[test]
 fn clear_resolved_removes_entries_a_live_alias_or_item_now_answers_for() {
     run_test(async {
-        CLEAR_RESOLVED.hold().await;
         let app = shared_app().await;
 
         let alias_path = unique_path("b306aliasclear");
@@ -506,9 +516,70 @@ fn clear_resolved_removes_entries_a_live_alias_or_item_now_answers_for() {
             }
         });
 
-        let removed = not_found_log::clear_resolved(&app.db, false).await.unwrap();
-        assert!(removed >= 1);
+        // Among this test's own entry only: a whole log sweep would also take
+        // the entries other tests (and a second copy of this one) are counting.
+        let removed =
+            not_found_log::clear_resolved_among(&app.db, false, std::slice::from_ref(&alias_path))
+                .await
+                .unwrap();
+        assert_eq!(removed, 1, "the one entry the alias now answers for");
         assert!(row(app, &alias_path, "en").await.is_none());
+    });
+}
+
+/// `clear_resolved_among` clears only the entries it is given: another entry
+/// a Live alias answers for is left for the whole log sweep.
+#[test]
+fn clear_resolved_among_leaves_every_other_entry() {
+    run_test(async {
+        let app = shared_app().await;
+        let mine = unique_path("b619bclearmine");
+        let other = unique_path("b619bclearother");
+        for path in [&mine, &other] {
+            forget(app, path, "en");
+            not_found_log::insert_batch(
+                &app.db,
+                &not_found_log::coalesce(&[not_found_log::NotFoundHit {
+                    tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                    path: path.clone(),
+                    language: "en".to_string(),
+                    referrer: None,
+                    when: chrono::Utc::now().timestamp(),
+                }]),
+            )
+            .await
+            .unwrap();
+            common::defer_cleanup({
+                let pool = app.db.clone();
+                let path = path.clone();
+                move || async move {
+                    let _ = sqlx::query("DELETE FROM url_alias WHERE alias = $1")
+                        .bind(&path)
+                        .execute(&pool)
+                        .await;
+                }
+            });
+            sqlx::query(
+                "INSERT INTO url_alias (source, alias, language, stage_id, created) \
+                 VALUES ('/item/does-not-matter', $1, 'en', $2, 0)",
+            )
+            .bind(path)
+            .bind(trovato_kernel::models::stage::LIVE_STAGE_ID)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        }
+
+        let removed =
+            not_found_log::clear_resolved_among(&app.db, false, std::slice::from_ref(&mine))
+                .await
+                .unwrap();
+        assert_eq!(removed, 1, "only the entry it was given");
+        assert!(row(app, &mine, "en").await.is_none());
+        assert!(
+            row(app, &other, "en").await.is_some(),
+            "an entry it was not given stays, resolved or not"
+        );
     });
 }
 
@@ -518,7 +589,6 @@ fn clear_resolved_removes_entries_a_live_alias_or_item_now_answers_for() {
 #[test]
 fn clear_resolved_removes_an_entry_an_existing_items_item_uuid_now_answers_for() {
     run_test(async {
-        CLEAR_RESOLVED.hold().await;
         let app = shared_app().await;
         let item_id = app
             .state
@@ -570,8 +640,11 @@ fn clear_resolved_removes_an_entry_an_existing_items_item_uuid_now_answers_for()
         .unwrap();
         assert!(row(app, &item_path, "en").await.is_some());
 
-        let removed = not_found_log::clear_resolved(&app.db, false).await.unwrap();
-        assert!(removed >= 1);
+        let removed =
+            not_found_log::clear_resolved_among(&app.db, false, std::slice::from_ref(&item_path))
+                .await
+                .unwrap();
+        assert_eq!(removed, 1, "the one entry the item now answers for");
         assert!(row(app, &item_path, "en").await.is_none());
     });
 }

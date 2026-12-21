@@ -212,7 +212,7 @@ fn an_anonymous_visitor_is_named_in_the_page_and_item_templates() {
         .await;
 
         let html = page(app, &format!("/item/{id}"), "").await;
-        assert_viewer(&html, None, false, &["anonymous user"]);
+        assert_viewer(&html, None, false, &["anonymous"]);
         assert!(!html.contains("class=\"own-page\""), "{html}");
     });
 }
@@ -234,8 +234,14 @@ fn a_member_with_an_extra_role_is_named_with_their_id_and_roles() {
         app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
             .await;
         let uid = common::user_id_of(app, &name).await;
-        let role = format!("b74 reviewer {}", Uuid::now_v7().simple());
-        let role_id = common::create_test_role(app, &role).await;
+        let label = format!("b74 reviewer {}", Uuid::now_v7().simple());
+        let role_id = common::create_test_role(app, &label).await;
+        // The viewer lists machine names, which the label's words make.
+        let role: String = sqlx::query_scalar("SELECT machine_name FROM roles WHERE id = $1")
+            .bind(role_id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
         trovato_kernel::models::Role::assign_to_user(&app.db, uid, role_id)
             .await
             .expect("assign role");
@@ -243,8 +249,8 @@ fn a_member_with_an_extra_role_is_named_with_their_id_and_roles() {
         let cookies = app.login(&name, "test-password-123").await;
 
         let html = page(app, &format!("/item/{id}"), &cookies).await;
-        // Sorted: "authenticated user" before "b74 reviewer …".
-        assert_viewer(&html, Some(uid), true, &["authenticated user", &role]);
+        // Sorted: "authenticated" before "b74_reviewer_…".
+        assert_viewer(&html, Some(uid), true, &["authenticated", &role]);
         assert!(
             html.contains(&format!("<a class=\"own-page\" href=\"/user/{uid}\">")),
             "the item template can link to the viewer's own page: {html}"
@@ -272,7 +278,7 @@ fn an_administrator_is_named_with_their_id_and_roles() {
         let uid = common::user_id_of(app, &name).await;
 
         let html = page(app, &format!("/item/{id}"), &cookies).await;
-        assert_viewer(&html, Some(uid), true, &["authenticated user"]);
+        assert_viewer(&html, Some(uid), true, &["administrator", "authenticated"]);
     });
 }
 
@@ -334,8 +340,18 @@ fn a_role_name_with_markup_renders_escaped() {
         app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
             .await;
         let uid = common::user_id_of(app, &name).await;
+        // The viewer lists machine names. The kernel makes only plain ones, so a
+        // markup name is written by hand, as a plugin's SQL or an old release
+        // might, to prove the template still escapes what it prints.
         let role = format!("<script>alert({})</script>", Uuid::now_v7().simple());
-        let role_id = common::create_test_role(app, &role).await;
+        let role_id = Uuid::now_v7();
+        sqlx::query("INSERT INTO roles (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(role_id)
+            .bind(&role)
+            .execute(&app.db)
+            .await
+            .expect("insert a role with a markup machine name");
+        common::track_test_role(&app.db, role_id);
         trovato_kernel::models::Role::assign_to_user(&app.db, uid, role_id)
             .await
             .expect("assign role");

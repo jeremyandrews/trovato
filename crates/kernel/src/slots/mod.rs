@@ -65,6 +65,9 @@ pub const GEO_GEOCODE: &str = "geo.geocode";
 /// Machine translation of an item's text for an editor.
 pub const TEXT_TRANSLATE: &str = "text.translate";
 
+/// The file scan slot: every stored file is checked before it is visible.
+pub const FILE_SCAN: &str = "file.scan";
+
 /// The mail slots' failure rule: fall over only when the provider is certain it
 /// did not accept the message.
 const MAIL_FAILURE_RULE: &str = "services::mail_slot::ChainMailTransport::deliver";
@@ -129,6 +132,17 @@ pub const SLOTS: &[SlotDef] = &[
         failure_rule: "services::geo::GeoService::lookup",
         // A provider reads no site data and sends no mail: it is handed an
         // address and answers a point.
+        forbidden_interfaces: &["db", "mail"],
+        default_from: None,
+    },
+    SlotDef {
+        id: FILE_SCAN,
+        tap: "tap_slot_file_scan",
+        builtin: "builtin",
+        mode: Mode::All,
+        failure_rule: "services::file_scan::FileScanService::scan",
+        // A scanner is handed a file and answers a verdict: it reads no site
+        // data and sends no mail.
         forbidden_interfaces: &["db", "mail"],
         default_from: None,
     },

@@ -8,14 +8,14 @@
 //! did, read from the [`RequestProfileSnapshot`] the timing layer leaves in
 //! the response.
 //!
-//! The expected numbers live in `tests/fixtures/performance_counts.toml`, one
+//! The expected numbers live in `tests/fixtures/performance_counts/`, one
 //! table per page, visitor and cache state. A change that adds or removes a
 //! query, a cache call or a plugin call fails its page's test until the
 //! expected number is changed in the same commit, so the change shows in
-//! review as a one-line diff. To rewrite the file from what the pages do now:
+//! review as a one-line diff. To rewrite the files from what the pages do now:
 //!
 //! ```sh
-//! TROVATO_PERF_RECORD=1 cargo test -p trovato-kernel --test performance_test -- --test-threads=1
+//! TROVATO_BLESS_COUNTS=1 cargo test -p trovato-kernel --test performance_test -- --test-threads=1
 //! ```
 //!
 //! See `docs/performance-tests.md`.
@@ -43,12 +43,45 @@ const KERNEL_FEATURE_PLUGINS: &[&str] = &["trovato_comments"];
 /// The password of every generated account.
 pub const PASSWORD: &str = "perf-site-password-0";
 
-/// The Redis database number performance sites use, and flush.
-const REDIS_DB: u32 = 13;
+/// The Redis databases performance sites may use, and flush: one for each
+/// process running at once (the flake gate runs two copies of this target),
+/// claimed by [`claim_redis_db`]. `cache_test` has 12.
+const REDIS_DBS: [u32; 3] = [13, 14, 15];
 
-/// The expectations file.
+/// The connection that holds this process's claim on its Redis database, for
+/// as long as the process runs: the claim is a PostgreSQL advisory lock, which
+/// the server drops when the connection goes with the process.
+static REDIS_CLAIM: tokio::sync::Mutex<Option<sqlx::PgConnection>> =
+    tokio::sync::Mutex::const_new(None);
+
+/// Take the first of [`REDIS_DBS`] no other process running now has: a copy of
+/// this target in the other lane would otherwise flush the sessions and cache
+/// generation of this one.
+async fn claim_redis_db() -> u32 {
+    use sqlx::Connection;
+
+    let url = trovato_test_utils::env::database_url();
+    let mut conn = sqlx::PgConnection::connect(&url)
+        .await
+        .expect("connect to claim a performance Redis database");
+    for db in REDIS_DBS {
+        let claimed: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
+                .bind(format!("performance_site_redis_db_{db}"))
+                .fetch_one(&mut conn)
+                .await
+                .expect("claim a performance Redis database");
+        if claimed {
+            *REDIS_CLAIM.lock().await = Some(conn);
+            return db;
+        }
+    }
+    panic!("every performance Redis database ({REDIS_DBS:?}) is in use by another process");
+}
+
+/// The expectations directory.
 fn expectations_path() -> std::path::PathBuf {
-    super::project_root().join("crates/kernel/tests/fixtures/performance_counts.toml")
+    super::project_root().join("crates/kernel/tests/fixtures/performance_counts/")
 }
 
 /// Who is looking.
@@ -233,8 +266,8 @@ pub struct PerfSite {
     member_sessions: Mutex<Vec<String>>,
 }
 
-/// The Redis URL with the database number replaced by [`REDIS_DB`].
-fn perf_redis_url() -> String {
+/// The Redis URL with the database number replaced by `db`.
+fn perf_redis_url(db: u32) -> String {
     let base = trovato_test_utils::env::redis_url();
     let (base, query) = base
         .split_once('?')
@@ -245,8 +278,8 @@ fn perf_redis_url() -> String {
         None => base,
     };
     match query {
-        Some(q) => format!("{host_part}/{REDIS_DB}?{q}"),
-        None => format!("{host_part}/{REDIS_DB}"),
+        Some(q) => format!("{host_part}/{db}?{q}"),
+        None => format!("{host_part}/{db}"),
     }
 }
 
@@ -267,7 +300,7 @@ pub fn site_options() -> trovato_kernel::generate::GenerateOptions {
 
 /// A directory holding links to the [`SITE_PLUGINS`] directories only.
 fn site_plugins_dir() -> std::path::PathBuf {
-    // A fixed place under `target/`, replaced each run, so runs leave nothing:
+    // A place under `target/`, one per process and replaced each run:
     // `<target>/tmp`, which is what CARGO_TARGET_TMPDIR names. That variable is
     // set only when an integration test itself is compiled, not this library,
     // so the directory is found from the test binary, `<target>/<profile>/deps/`.
@@ -277,7 +310,9 @@ fn site_plugins_dir() -> std::path::PathBuf {
         .nth(3)
         .expect("a test binary under <target>/<profile>/deps")
         .join("tmp")
-        .join("perf-plugins");
+        // One per process: two copies of a target (the flake gate runs two at once) would
+        // remove and relink each other's.
+        .join(format!("perf-plugins-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create the perf plugin directory");
     for name in SITE_PLUGINS {
@@ -303,7 +338,7 @@ impl PerfSite {
         trovato_kernel::db::run_migrations(db.pool())
             .await
             .expect("migrate the performance site");
-        let redis_url = perf_redis_url();
+        let redis_url = perf_redis_url(claim_redis_db().await);
         let redis = redis::Client::open(redis_url.as_str()).expect("perf Redis URL");
         {
             let mut conn = redis
@@ -713,6 +748,12 @@ impl PerfSite {
         match caches {
             Caches::Cold => self.make_cold().await,
             Caches::Warm => {
+                // Warmed from empty, so every cache the page reads was loaded
+                // by the request just before: a cache kept for a time (the
+                // view counter's setting, 60 s) and loaded by an earlier test
+                // would otherwise expire between the two on a slow or busy
+                // machine and count its statement again.
+                self.make_cold().await;
                 self.request(visitor, path, false).await;
             }
         }
@@ -781,45 +822,40 @@ pub fn shared_site() -> &'static PerfSite {
     })
 }
 
-/// The expectations, read once; rewritten in record mode.
-static EXPECTED: Mutex<Option<BTreeMap<String, Counts>>> = Mutex::new(None);
-
-fn recording() -> bool {
-    std::env::var_os("TROVATO_PERF_RECORD").is_some()
+/// Whether this run regenerates expected counts.
+pub fn recording() -> bool {
+    std::env::var("TROVATO_BLESS_COUNTS").as_deref() == Ok("1")
 }
 
-/// The expected counts for `key`, or `None` if the file has none.
+/// Read the expected counts for one page, visitor and cache state.
 pub fn expected(key: &str) -> Option<Counts> {
-    let mut guard = EXPECTED.lock().unwrap_or_else(|p| p.into_inner());
-    let map = guard.get_or_insert_with(read_expectations);
-    map.get(key).cloned()
+    read_case(&expectations_path(), key)
 }
 
-/// The expectations file, parsed; empty if there is none. A file that does
-/// not parse is a failure, not an empty file: recording over it would drop
-/// every table the run did not visit.
-fn read_expectations() -> BTreeMap<String, Counts> {
-    let path = expectations_path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => toml::from_str(&text)
-            .unwrap_or_else(|e| panic!("{} does not parse: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+/// Read one case, rejecting misplaced tables and malformed files.
+pub fn read_case(dir: &std::path::Path, key: &str) -> Option<Counts> {
+    let path = dir.join(format!("{key}.toml"));
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => panic!("cannot read {}: {e}", path.display()),
-    }
+    };
+    let mut cases: BTreeMap<String, Counts> =
+        toml::from_str(&text).unwrap_or_else(|e| panic!("{} does not parse: {e}", path.display()));
+    assert_eq!(cases.len(), 1, "expected one case in {}", path.display());
+    Some(
+        cases
+            .remove(key)
+            .unwrap_or_else(|| panic!("missing {key} in {}", path.display())),
+    )
 }
 
-/// Record `counts` under `key` and rewrite the file (record mode only). The
-/// file is read first, so recording one test keeps every other table.
-fn record(key: &str, counts: &Counts) {
-    let mut guard = EXPECTED.lock().unwrap_or_else(|p| p.into_inner());
-    let map = guard.get_or_insert_with(read_expectations);
-    map.insert(key.to_string(), counts.clone());
-    let header = "# Expected work per page, read by tests/performance_test.rs.\n\
-                  # One table per page.visitor.caches. Regenerate with\n\
-                  #   TROVATO_PERF_RECORD=1 cargo test -p trovato-kernel --test performance_test -- --test-threads=1\n\
-                  # and commit the change with the code that caused it.\n\n";
-    let body = toml::to_string_pretty(map).expect("serialize expectations");
-    std::fs::write(expectations_path(), format!("{header}{body}")).expect("write expectations");
+/// Write one measured case without touching any other page.
+pub fn write_case(dir: &std::path::Path, key: &str, counts: &Counts) {
+    assert!(!key.contains(['/', '\\']));
+    let body = toml::to_string_pretty(&BTreeMap::from([(key, counts)])).expect("serialize counts");
+    std::fs::create_dir_all(dir).expect("create counts directory");
+    std::fs::write(dir.join(format!("{key}.toml")), body).expect("write counts");
 }
 
 /// Check `visit` against the file: panics with the difference, or records it.
@@ -830,6 +866,11 @@ pub fn check(visit: &Visit) {
 /// [`check`], for a request whose success answers `status` (a redirect after
 /// a form, `201` after a create).
 pub fn check_answered(visit: &Visit, status: u16) {
+    check_answered_in(visit, status, &expectations_path());
+}
+
+/// Check or regenerate a response in the supplied fixture directory.
+pub fn check_answered_in(visit: &Visit, status: u16, dir: &std::path::Path) {
     assert_eq!(
         visit.status, status,
         "{} answered {}: {}",
@@ -843,22 +884,22 @@ pub fn check_answered(visit: &Visit, status: u16) {
         visit.key
     );
     if recording() {
-        record(&visit.key, &visit.counts);
+        write_case(dir, &visit.key, &visit.counts);
         return;
     }
-    let Some(expected) = expected(&visit.key) else {
+    let Some(expected) = read_case(dir, &visit.key) else {
         panic!(
-            "no expected counts for {} in {}; record them with TROVATO_PERF_RECORD=1.\nActual: {:#?}",
+            "no expected counts for {} in {}; record them with TROVATO_BLESS_COUNTS=1.\nActual: {:#?}",
             visit.key,
-            expectations_path().display(),
+            dir.display(),
             visit.counts
         );
     };
     if let Some(diff) = expected.mismatch(&visit.counts) {
         panic!(
-            "{} does different work than tests/fixtures/performance_counts.toml expects:\n{diff}\
+            "{} does different work than tests/fixtures/performance_counts/ expects:\n{diff}\
              If the change is intended, update the file in the same commit \
-             (TROVATO_PERF_RECORD=1 rewrites it).",
+             (TROVATO_BLESS_COUNTS=1 rewrites it).",
             visit.key
         );
     }

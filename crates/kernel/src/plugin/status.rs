@@ -18,12 +18,17 @@ pub struct PluginStatus {
     pub version: String,
     pub installed_at: i64,
     pub updated_at: i64,
+    /// Whether its `tap_install` has run: set at its first enable, cleared
+    /// when it is uninstalled. A disabled plugin with this set has something
+    /// to uninstall.
+    pub tap_install_called: bool,
 }
 
 /// Get all plugin statuses.
 pub async fn get_all_statuses(pool: &PgPool) -> Result<Vec<PluginStatus>> {
     let rows = sqlx::query_as::<_, PluginStatus>(
-        "SELECT name, status, version, installed_at, updated_at FROM plugin_status ORDER BY name",
+        "SELECT name, status, version, installed_at, updated_at, tap_install_called \
+         FROM plugin_status ORDER BY name",
     )
     .fetch_all(pool)
     .await?;
@@ -98,6 +103,17 @@ pub async fn set_status(pool: &PgPool, name: &str, status: i16) -> Result<bool> 
     Ok(result.rows_affected() > 0)
 }
 
+/// Record the version of a plugin's files, leaving its status as it is.
+pub async fn set_version(pool: &PgPool, name: &str, version: &str) -> Result<()> {
+    sqlx::query("UPDATE plugin_status SET version = $1, updated_at = $2 WHERE name = $3")
+        .bind(version)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(name)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Return names of enabled plugins whose `tap_install` has not been called yet.
 ///
 /// Used at server startup to dispatch `tap_install` for newly-installed plugins
@@ -113,6 +129,18 @@ pub async fn get_pending_tap_install(pool: &PgPool) -> Result<Vec<String>> {
     .await?;
 
     Ok(rows.iter().map(|r| r.get("name")).collect())
+}
+
+/// Whether the plugin's `tap_install` has run (been claimed): `false` for a
+/// plugin never enabled since it was installed or uninstalled, or with no row.
+pub async fn tap_install_called(pool: &PgPool, name: &str) -> Result<bool> {
+    let called = sqlx::query_scalar::<_, bool>(
+        "SELECT tap_install_called FROM plugin_status WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
+    Ok(called.unwrap_or(false))
 }
 
 /// Claim a plugin's `tap_install` before dispatching it.

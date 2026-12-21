@@ -1,0 +1,10 @@
+{#- A price list row (docs/design/themes.md, "Locanda"): an item of type
+    `price` through the `compact` lens, as a definition list: its title, then
+    its short description (the body) and `field_price`. The classes are
+    fixed; no field name reaches one. -#}
+<dl class="lens lens--compact locanda-price">
+    <dt class="locanda-price__name">{{ item.title }}</dt>
+    {%- for region in display.lens.regions %}{% for part in region.items %}{% if part.kind == "field" and part.field.html and part.field.field != "title" %}
+    <dd class="{% if part.field.field == 'field_price' %}locanda-price__price{% else %}locanda-price__description{% endif %}">{{ part.field.html | safe }}</dd>{# SAFE: the display plan's drawn markup (look output, and text through its own text format) #}
+    {%- endif %}{% endfor %}{% endfor %}
+</dl>

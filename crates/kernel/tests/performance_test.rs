@@ -5,12 +5,12 @@
 //! kind of visitor it has, with cold and with warm caches, and compares the
 //! database statements, cache lookups, cache misses, cache writes, plugin
 //! calls, host calls, gathers, renders and the statements' fingerprints with
-//! `tests/fixtures/performance_counts.toml`. Counts, not timings, so the result
+//! `tests/fixtures/performance_counts/`. Counts, not timings, so the result
 //! is the same on every machine and every run.
 //!
 //! A page that starts doing more (or less) work fails here until the expected
-//! numbers change in the same commit. `TROVATO_PERF_RECORD=1` rewrites the
-//! file from what the pages do now.
+//! numbers change in the same commit. `TROVATO_BLESS_COUNTS=1` rewrites the
+//! files from what the pages do now.
 //!
 //! Requires Postgres + Redis; runs in CI.
 
@@ -555,7 +555,7 @@ fn one_more_query_on_the_item_page_fails_its_test() {
         let visit = site
             .visit_with("item", Visitor::Anonymous, Caches::Warm, &path, true)
             .await;
-        if std::env::var_os("TROVATO_PERF_RECORD").is_some() {
+        if common::perf::recording() {
             return;
         }
         let expected = expected(&visit.key).expect("item.anonymous.warm is recorded");
@@ -760,7 +760,9 @@ fn generate_records_every_account_it_creates() {
         let options = common::perf::site_options();
 
         let accounts: Vec<(uuid::Uuid, String, bool)> = sqlx::query_as(
-            "SELECT id, name, is_admin FROM users WHERE name LIKE 'gen\\_%' ORDER BY name",
+            "SELECT id, name, EXISTS (SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id \
+             WHERE ur.user_id = users.id AND r.is_admin) FROM users \
+             WHERE name LIKE 'gen\\_%' ORDER BY name",
         )
         .fetch_all(db)
         .await
@@ -1805,4 +1807,41 @@ fn the_promoted_front_page_costs_the_same_at_5_and_10_items() {
             assert_eq!(a.plugin_calls, b.plugin_calls, "{}", visits[ten].key);
         }
     });
+}
+
+#[test]
+fn count_files_round_trip_independently() {
+    if std::env::var_os("COUNT_CHILD").is_none() {
+        // Keep the child summary out of the shard timing parser, which reads the first result.
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "count_files_round_trip_independently"])
+            .env("TROVATO_BLESS_COUNTS", "1")
+            .env("COUNT_CHILD", "1")
+            .output()
+            .expect("run recording test");
+        assert!(output.status.success(), "recording test failed: {output:?}");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temporary counts");
+    let key = "item.anonymous.warm";
+    let original = expected(key).expect("recorded item counts");
+    let mut changed = original.clone();
+    changed.queries += 1;
+    common::perf::write_case(dir.path(), key, &original);
+    common::perf::write_case(dir.path(), "other", &original);
+    let other = dir.path().join("other.toml");
+    let before = std::fs::read(&other).expect("other case");
+    common::perf::check_answered_in(
+        &common::perf::Visit {
+            status: 200,
+            counts: changed.clone(),
+            key: key.into(),
+            body: String::new(),
+        },
+        200,
+        dir.path(),
+    );
+    assert_eq!(common::perf::read_case(dir.path(), key), Some(changed));
+    assert_eq!(std::fs::read(other).expect("other case"), before);
+    assert_eq!(dir.path().read_dir().expect("cases").count(), 2);
 }

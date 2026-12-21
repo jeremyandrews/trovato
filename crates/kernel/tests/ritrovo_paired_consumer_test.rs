@@ -59,6 +59,8 @@
 //! is the better trade. The version-compatibility rule itself (`major ==`, `minor <=`)
 //! is covered by `plugin/info_parser.rs`'s own tests.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
@@ -75,7 +77,15 @@ const IMPORTER: &str = "ritrovo_importer";
 /// below fails if the two disagree.
 const RITROVO_COMMIT: &str = "8e72d373c4c606ddb4c00ebb51d6c75e34aa37bd";
 
+/// The drain claims by `plugin_name`, so these tests take turns with the
+/// importer's `plugin_queue` rows. [`SERIAL`] is the in-process half.
 static SERIAL: Mutex<()> = Mutex::new(());
+
+/// The same turn against every other process on the database: the flake
+/// gate's second copy of this binary deleted this copy's job, or its drain
+/// consumed it, which [`SERIAL`] never saw.
+static TURN: common::SiteLock = common::SiteLock::new("plugin:ritrovo_importer");
+
 static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -86,7 +96,10 @@ static IMPORTER_DISPATCHER: OnceLock<Arc<TapDispatcher>> = OnceLock::new();
 
 fn serial<F: std::future::Future<Output = ()>>(body: F) {
     let _guard = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    RT.block_on(body);
+    // No `TestApp` here installs it, and a reqwest client needs it: alone (the
+    // target's own binary, not CI's bundle), a test panicked "No provider set".
+    trovato_kernel::tls::install_crypto_provider();
+    RT.block_on(TURN.hold_while(body));
 }
 
 /// Stage the built importer wasm + a manifest (mirroring the real one) in a
@@ -106,7 +119,11 @@ fn importer_dispatcher() -> Arc<TapDispatcher> {
                 "importer wasm missing at {wasm_src:?}; run ./scripts/ci-build-plugins.sh"
             );
 
-            let fixture = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(IMPORTER);
+            // A directory of this process's own: under the fixed
+            // `CARGO_TARGET_TMPDIR`, the other copy of this binary rewrote the
+            // files while this one loaded them. Removed once loaded.
+            let staging = tempfile::tempdir().unwrap();
+            let fixture = staging.path().join(IMPORTER);
             std::fs::create_dir_all(&fixture).unwrap();
             std::fs::copy(&wasm_src, fixture.join(format!("{IMPORTER}.wasm"))).unwrap();
             std::fs::write(
@@ -140,6 +157,7 @@ raw_sql = true
             runtime
                 .load_plugin(&fixture)
                 .expect("unmodified ritrovo_importer wasm must load on this kernel (ABI check)");
+            drop(staging);
             let runtime = Arc::new(runtime);
             let registry = Arc::new(TapRegistry::from_plugins(&runtime));
             Arc::new(TapDispatcher::new(runtime, registry))

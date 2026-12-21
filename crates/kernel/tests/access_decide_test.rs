@@ -127,7 +127,7 @@ fn every_variant_round_trips_through_json() {
     let role = |scope| GroupRoleFacts {
         name: "r".to_string(),
         scope,
-        site_roles: vec!["authenticated user".to_string()],
+        site_roles: vec!["authenticated".to_string()],
         admin: false,
         permissions: vec!["view content".to_string()],
     };

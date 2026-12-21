@@ -12,9 +12,11 @@ use tower_sessions::Session;
 use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::models::User;
-use crate::services::ai_chat::ChatConfig;
+use crate::services::ai_chat::{ChatConfig, DEFAULT_CHAT_CORE_PROMPT};
+use crate::services::ai_profile::{AiProfile, ReplyLanguage, Surface};
 use crate::state::AppState;
 
+use super::admin_ai_profile as profile_ui;
 use super::admin_form;
 use super::admin_nav::AdminText;
 use super::helpers::{
@@ -95,8 +97,15 @@ impl ChatValues {
     }
 }
 
-/// The chat configuration form.
-fn chat_form(text: &AdminText, values: ChatValues) -> crate::form::Form {
+/// The chat configuration form: the core prompt, the site's guidance and the
+/// chatbot's persona from `profile`, and `panel`, the effective prompt.
+fn chat_form(
+    state: &AppState,
+    text: &AdminText,
+    values: ChatValues,
+    profile: &AiProfile,
+    panel: String,
+) -> crate::form::Form {
     crate::form::Form::new(CHAT_FORM_ID)
         .action(PATH)
         .element(
@@ -106,11 +115,34 @@ fn chat_form(text: &AdminText, values: ChatValues) -> crate::form::Form {
                 .description(
                     "The rules every answer follows, sent before the site's AI profile \
                      guidance and the search context. Use {site_name} for the site name and \
-                     {assistant_name} for the chatbot persona's name.",
+                     {assistant_name} for the chatbot persona's name. The site guidance below can \
+                     add to these rules but can never override them.",
                 )
                 .default_value(values.system_prompt)
                 .weight(0),
         )
+        .element(
+            "site_guidance",
+            profile_ui::site_fieldset(state, text, profile),
+        )
+        .element(
+            "chatbot_surface",
+            profile_ui::surface_fieldset(
+                text,
+                "Chatbot persona and answers",
+                "Who the visitor chatbot is and how its answers are shaped. Every field is \
+                 optional.",
+                &profile_ui::SurfaceNames::flat(crate::services::ai_profile::SURFACE_CHATBOT),
+                &profile
+                    .surfaces
+                    .get(crate::services::ai_profile::SURFACE_CHATBOT)
+                    .cloned()
+                    .unwrap_or_default(),
+                "Not set uses the chatbot's default: yes.",
+            )
+            .weight(2),
+        )
+        .element("effective_prompt", FormElement::markup(panel).weight(3))
         .element(
             "rag",
             FormElement::fieldset()
@@ -140,7 +172,7 @@ fn chat_form(text: &AdminText, values: ChatValues) -> crate::form::Form {
                         .attribute("step", "0.01")
                         .weight(2),
                 )
-                .weight(1),
+                .weight(4),
         )
         .element(
             "model",
@@ -167,7 +199,7 @@ fn chat_form(text: &AdminText, values: ChatValues) -> crate::form::Form {
                         .attribute("step", "0.1")
                         .weight(1),
                 )
-                .weight(2),
+                .weight(5),
         )
         .element(
             "conversation",
@@ -179,7 +211,7 @@ fn chat_form(text: &AdminText, values: ChatValues) -> crate::form::Form {
                         "Number of previous conversation turns to include (0 = no history).",
                     ),
                 )
-                .weight(3),
+                .weight(6),
         )
         .element(
             "rate_limiting",
@@ -195,18 +227,29 @@ fn chat_form(text: &AdminText, values: ChatValues) -> crate::form::Form {
                     )
                     .description("Maximum chat requests per user per hour (0 = unlimited)."),
                 )
-                .weight(4),
+                .weight(7),
         )
         .element(
             "effect",
             effect(
                 text,
                 "what the site's AI chat tells the provider, how much site content it adds as \
-                 context, and how often each person may ask, for every chat message from now on.",
+                 context, and how often each person may ask, for every chat message from now on. \
+                 Preview shows the message without saving it.",
             )
             .weight(9),
         )
-        .element("op", FormElement::submit("Save configuration").weight(10))
+        .element(
+            "op",
+            FormElement::submit("Save configuration")
+                .suffix(format!(
+                    r#"<button type="submit" name="{preview}" value="1" class="button button--secondary">{}</button> <button type="submit" name="reset_core_prompt" value="1" class="button button--secondary">{}</button>"#,
+                    text.html("Preview", &[]),
+                    text.html("Reset core prompt", &[]),
+                    preview = profile_ui::PREVIEW,
+                ))
+                .weight(10),
+        )
 }
 
 /// What the chat form posted, checked: the configuration to save, or the
@@ -282,21 +325,103 @@ fn read_chat(posted: &PostedForm) -> Result<ChatConfig, Vec<ValidationError>> {
 // Handlers
 // =============================================================================
 
-/// Render the page with the chat form holding `values` and `errors`.
+/// The effective prompt panel for the chatbot: the exact system message the
+/// chat route would send for the sample context, from the core prompt in the
+/// form and `profile`.
+async fn chat_panel(
+    state: &AppState,
+    text: &AdminText,
+    core_prompt: &str,
+    rag_enabled: bool,
+    profile: &AiProfile,
+    open: bool,
+) -> String {
+    let site_name = crate::models::SiteConfig::site_name_here(state.db())
+        .await
+        .unwrap_or_else(|_| "Trovato".to_string());
+    let site_default = state.default_language();
+    let guidance = profile.render(
+        Surface::Chatbot,
+        None,
+        &ReplyLanguage {
+            request: &site_default,
+            site_default: &site_default,
+        },
+    );
+    let assistant_name = profile
+        .resolve(Surface::Chatbot, None)
+        .persona_name
+        .unwrap_or_default();
+    let config = ChatConfig {
+        core_prompt: if core_prompt.trim().is_empty() {
+            DEFAULT_CHAT_CORE_PROMPT.to_string()
+        } else {
+            core_prompt.to_string()
+        },
+        ..ChatConfig::default()
+    };
+    let core = config.core_prompt_for(&site_name, &assistant_name);
+    let message = state
+        .ai_chat()
+        .build_messages(
+            &core,
+            guidance.as_deref(),
+            // With retrieval off the chat route sends no context at all.
+            if rag_enabled {
+                profile_ui::SAMPLE_CHAT_CONTEXT
+            } else {
+                ""
+            },
+            &[],
+            "",
+        )
+        .into_iter()
+        .next()
+        .map(|m| m.content)
+        .unwrap_or_default();
+    profile_ui::prompt_panel(
+        text,
+        crate::services::ai_profile::SURFACE_CHATBOT,
+        "The message the chatbot sends",
+        &message,
+        open,
+    )
+}
+
+/// Render the page with the chat form holding `values`, the profile
+/// `profile` and `errors`; the effective prompt panel is open when `open`.
 async fn render_page(
     state: &AppState,
     session: &Session,
     user: &User,
     values: ChatValues,
+    profile: &AiProfile,
     errors: &[ValidationError],
+    open: bool,
 ) -> Response {
     let viewer = user_context_for(state, user).await;
     let text = AdminText::for_page(state, &viewer, PATH).await;
-    let form_html =
-        match admin_form::render(state, session, user, chat_form(&text, values), errors).await {
-            Ok(html) => html,
-            Err(response) => return response,
-        };
+    let panel = chat_panel(
+        state,
+        &text,
+        &values.system_prompt,
+        values.rag_enabled,
+        profile,
+        open,
+    )
+    .await;
+    let form_html = match admin_form::render(
+        state,
+        session,
+        user,
+        chat_form(state, &text, values, profile, panel),
+        errors,
+    )
+    .await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
 
     let mut context = tera::Context::new();
     context.insert("form", &form_html);
@@ -321,8 +446,24 @@ async fn chat_config_page(State(state): State<AppState>, session: Session) -> Re
             return render_server_error("Failed to load chat configuration.");
         }
     };
+    let profile = match state.ai_profile().load().await {
+        Ok(profile) => profile,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load the AI profile");
+            return render_server_error("Failed to load the AI profile.");
+        }
+    };
 
-    render_page(&state, &session, &user, ChatValues::of(&config), &[]).await
+    render_page(
+        &state,
+        &session,
+        &user,
+        ChatValues::of(&config),
+        &profile,
+        &[],
+        false,
+    )
+    .await
 }
 
 /// Save chat configuration.
@@ -331,16 +472,39 @@ async fn chat_config_page(State(state): State<AppState>, session: Session) -> Re
 async fn save_chat_config(
     State(state): State<AppState>,
     session: Session,
-    Form(pairs): Form<Vec<(String, String)>>,
+    Form(mut pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    let posted = PostedForm(pairs);
     let user = match require_permission(&state, &session, "configure ai").await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
+    // Reset puts the stock core prompt in the form, whatever it held.
+    let resetting = pairs.iter().any(|(name, _)| name == "reset_core_prompt");
+    if resetting {
+        pairs.retain(|(name, _)| name != "system_prompt");
+        pairs.push((
+            "system_prompt".to_string(),
+            DEFAULT_CHAT_CORE_PROMPT.to_string(),
+        ));
+    }
+    let posted = PostedForm(pairs);
+    let previewing = posted.contains(profile_ui::PREVIEW);
+
+    let mut profile = match state.ai_profile().load().await {
+        Ok(profile) => profile,
+        Err(e) => {
+            // Saving over a profile that could not be read would erase it.
+            tracing::error!(error = %e, "failed to read the AI profile");
+            return render_server_error("Failed to read the AI profile.");
+        }
+    };
+    profile_ui::read_chat_profile(&posted, &mut profile);
+    let viewer = user_context_for(&state, &user).await;
+    let text = AdminText::for_page(&state, &viewer, PATH).await;
 
     let parsed = read_chat(&posted);
-    let errors = parsed.as_ref().err().cloned().unwrap_or_default();
+    let mut errors = parsed.as_ref().err().cloned().unwrap_or_default();
+    errors.extend(profile_ui::check(true, &state, &text, &profile, &[]));
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, CHAT_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -350,7 +514,9 @@ async fn save_chat_config(
                     &session,
                     &user,
                     ChatValues::posted(&posted),
+                    &profile,
                     &errors,
+                    previewing,
                 )
                 .await;
             }
@@ -360,13 +526,36 @@ async fn save_chat_config(
         return super::helpers::render_not_found();
     };
 
+    if previewing {
+        // The unsaved form, as the page would show it, with its panel open.
+        return render_page(
+            &state,
+            &session,
+            &user,
+            ChatValues::posted(&posted),
+            &profile,
+            &[],
+            true,
+        )
+        .await;
+    }
+
     if let Err(e) = state.ai_chat().save_config(&config).await {
         tracing::error!(error = %e, "failed to save chat config");
         return render_server_error("Failed to save chat configuration.");
     }
+    if let Err(e) = state.ai_profile().save(&profile).await {
+        tracing::error!(error = %e, "failed to save the AI profile");
+        return render_server_error("Failed to save the AI profile.");
+    }
     admin_form::submitted(&state, &user, &form_state, &posted).await;
 
-    flash::set(&session, flash::Level::Status, "Chat configuration saved.").await;
+    let message = if resetting {
+        "Core prompt reset to the stock text."
+    } else {
+        "Chat configuration saved."
+    };
+    flash::set(&session, flash::Level::Status, message).await;
     Redirect::to(PATH).into_response()
 }
 

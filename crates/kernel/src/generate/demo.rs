@@ -12,6 +12,8 @@
 //! The posts are `demo_post` items, a network type only this command creates:
 //! the blog type's body and tags, plus the fields themes read when a type has
 //! them (`field_image`, `field_place`, `field_conditions`, `field_position`).
+//! A post with a `price` is a `price` item instead (a body and `field_price`),
+//! the rows of a venue's price list.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -30,13 +32,16 @@ use crate::state::AppState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Demo {
-    /// Five sites for the themes: a sailing log, a family journal, kernel
-    /// news, photography and a magazine.
+    /// Six sites for the themes: a sailing log, a family journal, kernel
+    /// news, photography, a magazine and a farm stay.
     Themes,
 }
 
 /// The item type of every demo post.
 pub const ITEM_TYPE: &str = "demo_post";
+
+/// The item type of a price list's rows.
+pub const PRICE_TYPE: &str = "price";
 
 /// Every demo site's host is `<machine name>.demo.test`.
 pub const BASE_DOMAIN: &str = "demo.test";
@@ -72,6 +77,12 @@ struct Site {
     authors: Vec<String>,
     #[serde(default)]
     categories: Vec<String>,
+    /// The label of a sidebar tile listing the categories, each linked to
+    /// its first post, with how many posts it holds (the log's trip index).
+    index: Option<String>,
+    slogan: Option<String>,
+    /// The site's `venue` variable (`theme::venue`), as written.
+    venue: Option<toml::Value>,
     post: Vec<Post>,
 }
 
@@ -92,6 +103,13 @@ struct Post {
     category: Option<String>,
     #[serde(default)]
     sticky: bool,
+    /// On the front page's list; a page or a gallery photo is not.
+    #[serde(default = "yes")]
+    promote: bool,
+    /// Makes the post a `price` item.
+    price: Option<String>,
+    /// A path the post is also at, in every language the demo has.
+    alias: Option<String>,
     #[serde(default)]
     comment: Vec<Comment>,
 }
@@ -110,6 +128,10 @@ struct Comment {
 
 fn english() -> String {
     "en".to_string()
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// The id of the demo row `key` names.
@@ -166,6 +188,23 @@ pub fn fields() -> Vec<FieldDefinition> {
     ]
 }
 
+/// The fields of `price`.
+pub fn price_fields() -> Vec<FieldDefinition> {
+    vec![
+        FieldDefinition::new("field_body", FieldType::TextLong)
+            .required()
+            .label("Description"),
+        FieldDefinition::new(
+            "field_price",
+            FieldType::Text {
+                max_length: Some(40),
+            },
+        )
+        .required()
+        .label("Price"),
+    ]
+}
+
 /// Seed `demo` from the files in `assets` into `state`'s database. Every
 /// account's password is `password`; `demo_admin` administers the network.
 pub async fn seed(
@@ -204,31 +243,42 @@ pub async fn seed(
         .map(|p| (p.name.as_str(), p.display_name.as_str(), false));
     for (name, display_name, admin) in people.chain([("demo_admin", "Demo administrator", true)]) {
         sqlx::query(
-            "INSERT INTO users (id, name, display_name, pass, mail, is_admin, status, created, \
-             pass_changed) VALUES ($1, $2, $3, $4, $2 || '@example.invalid', $5, 1, to_timestamp(1672531200), NOW())",
+            "INSERT INTO users (id, name, display_name, pass, mail, status, created, \
+             pass_changed) VALUES ($1, $2, $3, $4, $2 || '@example.invalid', 1, to_timestamp(1672531200), NOW())",
         )
         .bind(id(&format!("user:{name}")))
         .bind(name)
         .bind(display_name)
         .bind(&hash)
-        .bind(admin)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("writing the account {name}"))?;
+        if admin {
+            sqlx::query(
+                "INSERT INTO user_roles (user_id, role_id) \
+                 SELECT $1, id FROM roles WHERE is_admin AND tenant_id IS NULL AND name = 'administrator'",
+            )
+            .bind(id(&format!("user:{name}")))
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("giving {name} the administrator role"))?;
+        }
     }
     let created = crate::services::user::account_created_event(Uuid::nil(), None, "generate", true);
     // The database was empty, so these are exactly the accounts written above.
     crate::audit::record_for_each_account(
         &mut tx,
         &created,
-        "SELECT id FROM users WHERE NOT is_admin \
+        "SELECT id FROM users WHERE id NOT IN (SELECT ur.user_id FROM user_roles ur \
+         JOIN roles r ON r.id = ur.role_id WHERE r.is_admin) \
          AND id <> '00000000-0000-0000-0000-000000000000' ORDER BY 1",
     )
     .await?;
     crate::audit::record_for_each_account(
         &mut tx,
         &created.detail("admin", true),
-        "SELECT id FROM users WHERE is_admin",
+        "SELECT ur.user_id FROM user_roles ur JOIN roles r ON r.id = ur.role_id \
+         WHERE r.is_admin ORDER BY 1",
     )
     .await?;
     for (code, label) in [("it", "Italiano"), ("el", "Ελληνικά")] {
@@ -258,6 +308,22 @@ pub async fn seed(
     )
     .await?;
     save_lenses(pool, &definitions).await?;
+    let prices = price_fields();
+    crate::models::ItemType::create(
+        pool,
+        crate::models::CreateItemType {
+            kind: "content".to_string(),
+            type_name: PRICE_TYPE.to_string(),
+            label: "Price".to_string(),
+            description: Some("A row of a venue's price list".to_string()),
+            has_title: Some(true),
+            title_label: None,
+            plugin: "core".to_string(),
+            settings: Some(serde_json::json!({ "fields": prices })),
+        },
+    )
+    .await?;
+    save_price_lens(pool, &prices).await?;
 
     let mut posts = 0u64;
     for site in &content.site {
@@ -319,6 +385,24 @@ pub async fn seed(
             tenant,
         )
         .await?;
+        if let Some(slogan) = &site.slogan {
+            crate::models::SiteConfig::set_for_tenant(
+                pool,
+                "site_slogan",
+                serde_json::json!(slogan),
+                tenant,
+            )
+            .await?;
+        }
+        if let Some(venue) = &site.venue {
+            crate::models::SiteConfig::set_for_tenant(
+                pool,
+                "venue",
+                serde_json::to_value(venue)?,
+                tenant,
+            )
+            .await?;
+        }
 
         let mut photos: HashMap<&str, Uuid> = HashMap::new();
         let avatars = content
@@ -363,7 +447,12 @@ pub async fn seed(
             .bind(tenant)
             .execute(pool)
             .await?;
+            crate::gather::term_taps::inserted_id(pool, tag).await;
             tags.insert(label.as_str(), tag);
+        }
+
+        if let Some(label) = &site.index {
+            write_index(pool, site, tenant, label).await?;
         }
 
         for post in &site.post {
@@ -371,6 +460,13 @@ pub async fn seed(
             let mut fields = serde_json::json!({
                 "field_body": { "value": post.body.trim(), "format": "filtered_html" },
             });
+            let (item_type, definitions) = match &post.price {
+                Some(price) => {
+                    fields["field_price"] = serde_json::json!(price);
+                    (PRICE_TYPE, &prices)
+                }
+                None => (ITEM_TYPE, &definitions),
+            };
             if let Some(image) = &post.image {
                 let file = match photos.get(image.as_str()) {
                     Some(file) => *file,
@@ -423,7 +519,7 @@ pub async fn seed(
                  INSERT INTO item (id, current_revision_id, type, title, author_id, status, \
                                    created, changed, promote, sticky, fields, comment_count, \
                                    language, item_group_id, tenant_id) \
-                 VALUES ($1, $2, $9, $4, $3, 1, $6, $6, 1, $7, $5, 0, $10, $1, $8)",
+                 VALUES ($1, $2, $9, $4, $3, 1, $6, $6, $11, $7, $5, 0, $10, $1, $8)",
             )
             .bind(item)
             .bind(id(&format!("revision:{key}")))
@@ -433,13 +529,14 @@ pub async fn seed(
             .bind(created)
             .bind(i16::from(post.sticky))
             .bind(tenant)
-            .bind(ITEM_TYPE)
+            .bind(item_type)
             .bind(&post.language)
+            .bind(i16::from(post.promote))
             .execute(&mut *tx)
             .await
             .with_context(|| format!("writing {key}"))?;
             crate::content::file_refs::sync_item_file_references_for(
-                &mut tx, item, ITEM_TYPE, &fields,
+                &mut tx, item, item_type, &fields,
             )
             .await?;
             // The row's side effects, as every item write runs them.
@@ -448,13 +545,31 @@ pub async fn seed(
                 None,
                 Some(crate::content::item_write::ItemRow {
                     id: item,
-                    item_type: ITEM_TYPE,
+                    item_type,
                     fields: &fields,
                 }),
                 crate::content::item_write::WriteStage::Row,
             )
             .await
             .with_context(|| format!("claiming the unique values of {key}"))?;
+            if let Some(alias) = &post.alias {
+                for language in ["en", "it"] {
+                    sqlx::query(
+                        "INSERT INTO url_alias (id, source, alias, language, stage_id, created, \
+                         changed, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $6, $7)",
+                    )
+                    .bind(id(&format!("alias:{key}:{language}")))
+                    .bind(format!("/item/{item}"))
+                    .bind(alias)
+                    .bind(language)
+                    .bind(crate::models::stage::LIVE_STAGE_ID)
+                    .bind(created)
+                    .bind(tenant)
+                    .execute(&mut *tx)
+                    .await
+                    .with_context(|| format!("writing the alias of {key}"))?;
+                }
+            }
             let mut parents: Vec<Uuid> = Vec::new();
             for (n, comment) in post.comment.iter().enumerate() {
                 let depth = usize::try_from(comment.depth)?;
@@ -543,6 +658,63 @@ async fn store(
     Ok(stored.id)
 }
 
+/// The site's index tile in its first sidebar: a list of its categories,
+/// each linked to its first post and followed by its number of posts.
+async fn write_index(pool: &sqlx::PgPool, site: &Site, tenant: Uuid, label: &str) -> Result<()> {
+    let mut list = String::from("<ul>");
+    for category in &site.categories {
+        let posts: Vec<&Post> = site
+            .post
+            .iter()
+            .filter(|p| p.category.as_deref() == Some(category.as_str()))
+            .collect();
+        let Some(first) = posts.iter().min_by_key(|p| &p.date) else {
+            continue;
+        };
+        let item = id(&format!("item:{}:{}", site.machine_name, first.title));
+        list.push_str(&format!(
+            "<li><a href=\"/item/{item}\">{}</a> {}</li>",
+            crate::routes::helpers::html_escape(category),
+            match posts.len() {
+                1 => "1 entry".to_string(),
+                n => format!("{n} entries"),
+            },
+        ));
+    }
+    list.push_str("</ul>");
+    sqlx::query(
+        "INSERT INTO tile (id, machine_name, label, region, tile_type, config, visibility, \
+         weight, status, plugin, stage_id, created, changed, tenant_id) \
+         VALUES ($1, $2, $3, 'sidebar', 'custom_html', $4, '{}', 0, 1, 'core', $5, 0, 0, $6)",
+    )
+    .bind(id(&format!("tile:{}:index", site.machine_name)))
+    .bind(format!("{}_index", site.machine_name))
+    .bind(label)
+    .bind(serde_json::json!({ "body": list, "format": "filtered_html" }))
+    .bind(crate::models::stage::LIVE_STAGE_ID)
+    .bind(tenant)
+    .execute(pool)
+    .await
+    .with_context(|| format!("writing the {} index", site.machine_name))?;
+    Ok(())
+}
+
+/// A price row's `compact` lens: its description and price, which
+/// Locanda's `lens/compact--price.html` draws under the title.
+async fn save_price_lens(pool: &sqlx::PgPool, definitions: &[FieldDefinition]) -> Result<()> {
+    let mut config = lens::ResolvedLens::generated(lens::COMPACT, definitions).config;
+    config.fields = ["field_body", "field_price"]
+        .into_iter()
+        .map(|name| LensField::new(name, None, serde_json::Map::new(), LabelPosition::Hidden))
+        .collect();
+    if let Err(errors) =
+        crate::display::store::save(pool, PRICE_TYPE, lens::COMPACT, &config, definitions).await?
+    {
+        bail!("the {} lens of {PRICE_TYPE}: {errors:?}", lens::COMPACT);
+    }
+    Ok(())
+}
+
 /// Draw the image on the post page and in the front page teaser: the
 /// generated lenses draw a File field as a link.
 async fn save_lenses(pool: &sqlx::PgPool, definitions: &[FieldDefinition]) -> Result<()> {
@@ -568,4 +740,95 @@ async fn save_lenses(pool: &sqlx::PgPool, definitions: &[FieldDefinition]) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+// A test fails by panicking, naming what was wrong.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// A top level string key of `themes/<name>/theme.toml`, and the theme's
+    /// base; `None` for a theme not under `themes/` (stock is built in).
+    fn manifest_key(
+        themes: &Path,
+        name: &str,
+        key: &str,
+    ) -> Option<(Option<String>, Option<String>)> {
+        let text = std::fs::read_to_string(themes.join(name).join("theme.toml")).ok()?;
+        let manifest: toml::Value =
+            toml::from_str(&text).unwrap_or_else(|e| panic!("themes/{name}/theme.toml: {e}"));
+        let string = |k: &str| {
+            manifest.get(k).map(|v| {
+                v.as_str()
+                    .unwrap_or_else(|| panic!("themes/{name}/theme.toml: {k} is not a string"))
+                    .to_string()
+            })
+        };
+        Some((string(key), string("base")))
+    }
+
+    /// Every theme under `themes/` names the demo site its signature is
+    /// drawn for, `demo_site` in its `theme.toml` or its base's, and the site
+    /// is one this generator writes. The Theme accessibility job runs a shard
+    /// for every theme there and checks it on that site, so a new theme
+    /// without one fails here rather than at its shard's start.
+    #[test]
+    fn every_theme_names_a_demo_site_the_generator_writes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let demo = root.join("assets/demo/themes.toml");
+        let content: Content = toml::from_str(
+            &std::fs::read_to_string(&demo).unwrap_or_else(|e| panic!("{}: {e}", demo.display())),
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", demo.display()));
+        let sites: Vec<&str> = content
+            .site
+            .iter()
+            .map(|s| s.machine_name.as_str())
+            .collect();
+
+        let themes = root.join("themes");
+        let mut names: Vec<String> = std::fs::read_dir(&themes)
+            .expect("themes/ is readable")
+            .filter_map(|entry| {
+                let path = entry.expect("a themes/ entry").path();
+                path.join("theme.toml").is_file().then(|| {
+                    path.file_name()
+                        .expect("a name")
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            })
+            .collect();
+        names.sort();
+        assert!(!names.is_empty(), "no themes/*/theme.toml");
+
+        for name in &names {
+            let mut current = Some(name.clone());
+            let mut found = None;
+            // A chain is at most child, base, stock; the bound only stops a loop.
+            for _ in 0..crate::theme::registry::MAX_DEPTH {
+                let Some(theme) = current.take() else { break };
+                let Some((site, base)) = manifest_key(&themes, &theme, "demo_site") else {
+                    break;
+                };
+                if site.is_some() {
+                    found = site;
+                    break;
+                }
+                current = base;
+            }
+            let site = found.unwrap_or_else(|| {
+                panic!(
+                    "themes/{name}/theme.toml names no demo site: add demo_site = \"<site>\" at \
+                     its top level (one of {sites:?}), or give it a base that does"
+                )
+            });
+            assert!(
+                sites.contains(&site.as_str()),
+                "themes/{name}: demo_site = {site:?} is not a site `trovato generate --demo \
+                 themes` writes ({sites:?}, assets/demo/themes.toml)"
+            );
+        }
+    }
 }

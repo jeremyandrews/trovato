@@ -1,0 +1,12 @@
+{#- The venue's opening hours (theme::venue), one row a line. Nothing when
+    the site gives none. -#}
+{%- if venue is defined and venue.hours %}
+<div class="locanda-hours">
+    <h2 class="locanda-venue__heading">{{ t(s="Opening hours") }}</h2>
+    <dl class="locanda-hours__list">
+        {%- for row in venue.hours %}
+        <div class="locanda-hours__row"><dt>{{ row.days }}</dt><dd>{{ row.time }}</dd></div>
+        {%- endfor %}
+    </dl>
+</div>
+{%- endif %}

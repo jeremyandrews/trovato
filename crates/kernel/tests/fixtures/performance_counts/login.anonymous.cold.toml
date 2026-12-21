@@ -1,0 +1,33 @@
+["login.anonymous.cold"]
+queries = 7
+cache_gets = 3
+cache_misses = 3
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 0
+renders = 0
+
+["login.anonymous.cold".statements."insert:form_state_cache:56dca877"]
+count = 1
+sql = "insert into form_state_cache (form_build_id, form_id, state, created, updated) values ($?) on conflict (form_build_id) do update set state = excluded.state, updated = excluded.updated"
+
+["login.anonymous.cold".statements."select:menu_link:17337ab4"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? order by menu_name asc, weight asc, title asc"
+
+["login.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["login.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["login.anonymous.cold".statements."select:site_config:897f0424"]
+count = 2
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["login.anonymous.cold".statements."select:tile:d8c5d665"]
+count = 1
+sql = "select * from tile where stage_id = $? and status = ? order by weight asc, label asc"

@@ -41,7 +41,7 @@ be recorded, with its reasoning and a review date. Its ignore list is empty:
 every advisory against a crate in `Cargo.lock` has been fixed by upgrading the
 dependency.
 
-The plugin runtime is wasmtime 51.0.1, the version `Cargo.lock` holds, and no
+The plugin runtime is wasmtime 51.0.2, the version `Cargo.lock` holds, and no
 advisory against it or any other locked crate is carried on a justification.
 `sqlx` 0.9 makes `rsa` an opt-in MySQL feature, so it is not in the lock file,
 and `libsqlite3-sys` is not compiled because Trovato uses PostgreSQL only.
@@ -303,7 +303,7 @@ not a provenance check, and it is worth knowing which of the two it is.
 
 ### The local test gate is stronger than CI
 
-CI splits the integration tests across four shards with four separate
+CI splits the integration tests across six shards with six separate
 databases. A local `cargo test --all` runs every target against one database, so
 it catches cross-file interference through shared fixtures that CI can miss. The
 local run is the stronger gate; see CONTRIBUTING.md.

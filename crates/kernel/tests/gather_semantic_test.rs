@@ -68,6 +68,49 @@ fn result_ids(items: &[serde_json::Value]) -> Vec<String> {
         .collect()
 }
 
+/// A live conference item of this test's own, with its embeddings removed
+/// and the item deleted when the test ends. A test that took "the first
+/// conference items by title" could get another test's, which that test (or
+/// its copy in another process) deletes while this one reads it.
+async fn own_conference(app: &common::TestApp, title: &str) -> Uuid {
+    let user = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
+    let id = app
+        .state
+        .items()
+        .create(
+            CreateItem {
+                item_type: "conference".to_string(),
+                title: title.to_string(),
+                author_id: Uuid::nil(),
+                status: Some(1),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02" })),
+                stage_id: Some(LIVE_STAGE_ID),
+                language: Some("en".to_string()),
+                log: None,
+            },
+            &user,
+        )
+        .await
+        .expect("create conference item")
+        .id;
+    let db = app.db.clone();
+    common::defer_cleanup(move || async move {
+        sqlx::query("DELETE FROM item_embeddings WHERE item_id = $1")
+            .bind(id)
+            .execute(&db)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await
+            .ok();
+    });
+    id
+}
+
 /// Read path — degradation: a `semantic_similarity` filter with no embedding
 /// provider configured must yield an empty result set (no-match), NOT widen to
 /// all items and NOT error. Proves the operator path runs end to end through
@@ -133,16 +176,13 @@ fn semantic_filter_without_provider_returns_empty_not_all() {
 fn id_in_rewrite_selects_only_listed_items() {
     run_test(async {
         let app = shared_app().await;
-        app.ensure_conference_items().await;
+        app.ensure_conference_type().await;
 
-        let ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM item WHERE type = 'conference' AND stage_id = $1 ORDER BY title LIMIT 2",
-        )
-        .bind(LIVE_STAGE_ID)
-        .fetch_all(&app.db)
-        .await
-        .expect("failed to load conference ids");
-        assert_eq!(ids.len(), 2, "need at least two seeded conferences");
+        // Two conference items of its own, beside whatever others exist.
+        let ids = vec![
+            own_conference(app, "Id In Rewrite A").await,
+            own_conference(app, "Id In Rewrite B").await,
+        ];
 
         let definition = QueryDefinition {
             base_table: "item".to_string(),
@@ -279,19 +319,29 @@ fn embedding_search_feeds_gather_when_pgvector_available() {
             println!("pgvector unavailable — skipping store→gather composition test");
             return;
         }
-        app.ensure_conference_items().await;
+        app.ensure_conference_type().await;
 
-        let target: Uuid = sqlx::query_scalar(
-            "SELECT id FROM item WHERE type = 'conference' AND stage_id = $1 ORDER BY title LIMIT 1",
-        )
-        .bind(LIVE_STAGE_ID)
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
+        // A conference item of its own: the first one by title may be another
+        // test's, which that test deletes when it ends.
+        let target = own_conference(app, "PF-4 Embedding Target").await;
 
-        let model = "pf4-test-model";
+        // A model of its own: the other copy of this test stores under the same
+        // vector, and each removes only its own embedding.
+        let model = format!("pf4-test-model-{}", Uuid::now_v7().simple());
+        let model = model.as_str();
         let embedding = vec![0.10_f32, 0.20, 0.30, 0.40];
         common::semantic::store_embedding(&app.db, target, "_content", model, &embedding).await;
+        {
+            let (db, model) = (app.db.clone(), model.to_string());
+            common::defer_cleanup(move || async move {
+                sqlx::query("DELETE FROM item_embeddings WHERE item_id = $1 AND model = $2")
+                    .bind(target)
+                    .bind(model)
+                    .execute(&db)
+                    .await
+                    .ok();
+            });
+        }
 
         // The ranking is the `trovato_semantic` plugin's, asked as the kernel asks.
         let ids = common::semantic::candidates(&app.db, &embedding, model, 100, false).await;
@@ -332,12 +382,6 @@ fn embedding_search_feeds_gather_when_pgvector_available() {
             returned.iter().any(|r| r == &target.to_string()),
             "target item should be returned via the id-set gather"
         );
-
-        sqlx::query("DELETE FROM item_embeddings WHERE item_id = $1")
-            .bind(target)
-            .execute(&app.db)
-            .await
-            .ok();
     });
 }
 
@@ -361,8 +405,6 @@ fn semantic_relevance_order_default_and_sort_override() {
         }
         app.ensure_conference_type().await;
 
-        let user = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
-
         // Three items whose alphabetical title order (Alpha, Mike, Zeta)
         // deliberately differs from their relevance order so the two
         // assertions below can't both pass by coincidence.
@@ -373,33 +415,16 @@ fn semantic_relevance_order_default_and_sort_override() {
         ];
         let mut item_ids = Vec::new();
         for title in titles {
-            let created = app
-                .state
-                .items()
-                .create(
-                    CreateItem {
-                        item_type: "conference".to_string(),
-                        title: title.to_string(),
-                        author_id: Uuid::nil(),
-                        status: Some(1),
-                        promote: Some(0),
-                        sticky: Some(0),
-                        fields: Some(serde_json::json!({ "field_start_date": "2026-05-01", "field_end_date": "2026-05-02" })),
-                        stage_id: Some(LIVE_STAGE_ID),
-                        language: Some("en".to_string()),
-                        log: None,
-                    },
-                    &user,
-                )
-                .await
-                .expect("create conference item");
-            item_ids.push(created.id);
+            item_ids.push(own_conference(app, title).await);
         }
         let (zeta, mike, alpha) = (item_ids[0], item_ids[1], item_ids[2]);
 
         // Seed embeddings so the query vector [1,0,0,0] ranks Zeta closest,
-        // then Mike, then Alpha (ascending cosine distance).
-        let model = "pf41-relevance-model";
+        // then Mike, then Alpha (ascending cosine distance). A model of its
+        // own: the ranking reads every embedding of the model, and the other
+        // copy of this test seeds three more under the same vectors.
+        let model = common::owned_name("pf41-relevance-model");
+        let model = model.as_str();
         let q = vec![1.0_f32, 0.0, 0.0, 0.0];
         for (id, vector) in [
             (zeta, vec![1.0_f32, 0.0, 0.0, 0.0]),
@@ -485,19 +510,5 @@ fn semantic_relevance_order_default_and_sort_override() {
             vec![alpha.to_string(), mike.to_string(), zeta.to_string()],
             "explicit title sort must override relevance order"
         );
-
-        // Cleanup.
-        for id in &item_ids {
-            sqlx::query("DELETE FROM item_embeddings WHERE item_id = $1")
-                .bind(*id)
-                .execute(&app.db)
-                .await
-                .ok();
-            sqlx::query("DELETE FROM item WHERE id = $1")
-                .bind(id)
-                .execute(&app.db)
-                .await
-                .ok();
-        }
     });
 }

@@ -51,7 +51,7 @@ Run `./scripts/ci-build-plugins.sh` once per checkout first:
 The full suite needs PostgreSQL and Redis (`docker compose up` starts both):
 `createdb trovato_test`, point `DATABASE_URL` at it, then `cargo test --all`.
 The database need not be fresh or migrated ([CONTRIBUTING.md](CONTRIBUTING.md#the-local-gate-is-stronger-than-ci)).
-CI runs the integration targets in four shards with a database each, twice;
+CI runs the integration targets in six shards with a database each, twice;
 [docs/testing-ci.md](docs/testing-ci.md) says how.
 
 Refresh the generated facts below after changing what they list:
@@ -116,6 +116,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
 - Kernel version, `[workspace.package]` in `Cargo.toml`: `0.107.0`
 - Plugin API, `KERNEL_API_VERSION` in `crates/kernel/src/plugin/mod.rs`: `(0, 107)`, declared in a manifest as `api_version = "0.107"`
 - CLI subcommands, from `crates/kernel/src/main.rs`:
+  - `trovato aggregates`: `rebuild`
   - `trovato ai`: `off`, `on`, `status`
   - `trovato cache`: `clear`
   - `trovato config`: `export`, `import`
@@ -132,7 +133,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `trovato mail`: `limits`, `suppress`, `suppressed`, `unsuppress`
   - `trovato message`: `send`
   - `trovato migrate`
-  - `trovato plugin`: `disable`, `enable`, `install`, `list`, `migrate`, `new`, `policy`, `site-tables`
+  - `trovato plugin`: `disable`, `enable`, `install`, `list`, `migrate`, `new`, `policy`, `site-tables`, `uninstall`
   - `trovato queue-runner`: `disable`, `enable`, `show`
   - `trovato references`: `rebuild`
   - `trovato search`: `rebuild`
@@ -163,7 +164,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `user-api`: `current-user-has-permission`, `current-user-id`, `find-user-by-name`, `find-users-by-name-prefix`, `load-users`
   - `variables`: `get`, `set`
   - `vocabulary`: `create-owned`, `list-owned`
-- Taps a plugin may export, from `crates/wit/kernel.wit` (the exported symbol is the snake case name): `tap-account-recovery`, `tap-admin-nav`, `tap-ai-request`, `tap-assistant-context`, `tap-assistant-scopes`, `tap-cache-purge`, `tap-categories-term-delete`, `tap-categories-term-insert`, `tap-categories-term-update`, `tap-chat-actions`, `tap-comment-access`, `tap-comment-delete`, `tap-comment-insert`, `tap-comment-update`, `tap-cron`, `tap-disable`, `tap-enable`, `tap-field-access`, `tap-field-kinds`, `tap-field-render`, `tap-field-validate`, `tap-form-ajax`, `tap-form-alter`, `tap-form-submit`, `tap-form-validate`, `tap-gather-extend`, `tap-group-relationship`, `tap-install`, `tap-item-access`, `tap-item-delete`, `tap-item-info`, `tap-item-insert`, `tap-item-presave`, `tap-item-update`, `tap-item-update-index`, `tap-item-view`, `tap-item-view-alter`, `tap-menu`, `tap-page`, `tap-perm`, `tap-preprocess-item`, `tap-queue-info`, `tap-queue-worker`, `tap-ranked-candidates`, `tap-slot-geo-geocode`, `tap-slot-mail-transport`, `tap-slot-message-send`, `tap-slot-text-translate`, `tap-theme`, `tap-timer`, `tap-tool`, `tap-tools`, `tap-uninstall`, `tap-user-delete`, `tap-user-export`, `tap-user-login`, `tap-user-logout`, `tap-user-register`, `tap-user-update`, `tap-vocabulary-owner-access`, `tap-vote`
+- Taps a plugin may export, from `crates/wit/kernel.wit` (the exported symbol is the snake case name): `tap-account-recovery`, `tap-admin-nav`, `tap-ai-request`, `tap-assistant-context`, `tap-assistant-scopes`, `tap-cache-purge`, `tap-categories-term-delete`, `tap-categories-term-insert`, `tap-categories-term-update`, `tap-chat-actions`, `tap-comment-access`, `tap-comment-delete`, `tap-comment-insert`, `tap-comment-update`, `tap-cron`, `tap-disable`, `tap-enable`, `tap-field-access`, `tap-field-kinds`, `tap-field-render`, `tap-field-validate`, `tap-form-ajax`, `tap-form-alter`, `tap-form-submit`, `tap-form-validate`, `tap-gather-extend`, `tap-group-relationship`, `tap-install`, `tap-item-access`, `tap-item-delete`, `tap-item-info`, `tap-item-insert`, `tap-item-presave`, `tap-item-update`, `tap-item-update-index`, `tap-item-view`, `tap-item-view-alter`, `tap-menu`, `tap-page`, `tap-perm`, `tap-preprocess-item`, `tap-queue-info`, `tap-queue-worker`, `tap-ranked-candidates`, `tap-slot-file-scan`, `tap-slot-geo-geocode`, `tap-slot-mail-transport`, `tap-slot-message-send`, `tap-slot-text-translate`, `tap-theme`, `tap-timer`, `tap-tool`, `tap-tools`, `tap-uninstall`, `tap-user-delete`, `tap-user-export`, `tap-user-login`, `tap-user-logout`, `tap-user-register`, `tap-user-update`, `tap-vocabulary-owner-access`, `tap-vote`
 - Manifest `[capabilities]` keys, from `PluginCapabilities` in `crates/kernel/src/plugin/info_parser.rs`: `ai_background`, `db_tables`, `host_interfaces`, `http_max_transfer`, `item_background`, `mail_addresses`, `mail_users`, `public_functions`, `raw_sql`, `site_tables`, `user_directory`
 - Plugin error codes, from `crates/plugin-sdk/src/host_errors.rs` (meanings in `docs/plugin-error-codes.md`):
   - `ERR_MEMORY_MISSING = -1`, `ERR_PARAM1_READ = -2`, `ERR_PARAM2_OR_OUTPUT = -3`, `ERR_PARAM3_READ = -4`

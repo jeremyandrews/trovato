@@ -27,35 +27,50 @@ use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
 const PLUGIN: &str = "trovato_groups";
-const AUTH: &str = "authenticated user";
+const AUTH: &str = "authenticated";
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
-/// The plugin's status row before this file installed it: `None` when there
-/// was none. The shared database must come back as it was, or every other
-/// target would see the plugin enabled.
-static PRIOR_STATUS: std::sync::OnceLock<Option<i16>> = std::sync::OnceLock::new();
+/// One turn at the `trovato_groups` status row, across every file that moves
+/// it (`plugin_api_test`, `site_group_types_test`), held from reading the row until it
+/// is put back: another process could otherwise read the row this one
+/// installed as the state to restore and leave the plugin enabled for every
+/// later target, or put the row back while this one's app is still loading
+/// the plugins.
+static GROUPS_TURN: common::SiteLock = common::SiteLock::new("plugin_trovato_groups");
 
-/// Put the plugin's status row back as it was found.
-async fn restore_plugin_status(db: &sqlx::PgPool) {
-    let Some(prior) = PRIOR_STATUS.get() else {
-        return;
-    };
+/// The plugin's whole status row, every column, or `None` with no row.
+async fn plugin_row(pool: &sqlx::PgPool) -> Option<serde_json::Value> {
+    sqlx::query_scalar("SELECT to_jsonb(p) FROM plugin_status p WHERE name = $1")
+        .bind(PLUGIN)
+        .fetch_optional(pool)
+        .await
+        .expect("read the plugin status row")
+}
+
+/// Put the plugin's status row back as [`plugin_row`] found it: every column
+/// of a row there was, or no row at all.
+async fn restore_plugin_row(pool: &sqlx::PgPool, prior: Option<&serde_json::Value>) {
     match prior {
-        Some(status) => {
-            sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
-                .bind(status)
-                .bind(PLUGIN)
-                .execute(db)
-                .await
-                .ok();
+        Some(row) => {
+            sqlx::query(
+                "UPDATE plugin_status p SET (status, version, installed_at, updated_at, \
+                 tap_install_called) = (r.status, r.version, r.installed_at, r.updated_at, \
+                 r.tap_install_called) \
+                 FROM jsonb_populate_record(NULL::plugin_status, $1) r WHERE p.name = $2",
+            )
+            .bind(row)
+            .bind(PLUGIN)
+            .execute(pool)
+            .await
+            .expect("restore the plugin status row");
         }
         None => {
             sqlx::query("DELETE FROM plugin_status WHERE name = $1")
                 .bind(PLUGIN)
-                .execute(db)
+                .execute(pool)
                 .await
-                .ok();
+                .expect("remove the plugin status row");
         }
     }
 }
@@ -78,22 +93,29 @@ async fn build_app() -> TestApp {
         .connect(&database_url)
         .await
         .expect("connect for fixture setup");
-    let prior: Option<i16> = sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
-        .bind(PLUGIN)
-        .fetch_optional(&pool)
+    GROUPS_TURN
+        .hold_while(async {
+            let prior = plugin_row(&pool).await;
+            trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "0.106.0")
+                .await
+                .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
+            // Built on its own task so that a panic while building still puts
+            // the row back before it is raised again.
+            let built = tokio::spawn(TestApp::with_config(move |config| {
+                if std::env::var_os("PLUGINS_DIR").is_none() {
+                    config.plugins_dirs = vec![common::project_root().join("plugins")];
+                }
+            }))
+            .await;
+            // The app has loaded the plugin (or failed to): the whole shared
+            // row goes back as it was found, at once, or every other target
+            // would start with the plugin enabled or another version.
+            restore_plugin_row(&pool, prior.as_ref()).await;
+            let app = built.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+            pool.close().await;
+            app
+        })
         .await
-        .expect("read the plugin status");
-    let _ = PRIOR_STATUS.set(prior);
-    trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "0.106.0")
-        .await
-        .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
-    pool.close().await;
-    TestApp::with_config(|config| {
-        if std::env::var_os("PLUGINS_DIR").is_none() {
-            config.plugins_dirs = vec![common::project_root().join("plugins")];
-        }
-    })
-    .await
 }
 
 async fn body_text(response: axum::response::Response) -> String {
@@ -170,7 +192,6 @@ async fn world(tag: &str, policy: JoinPolicy, visibility: GroupVisibility) -> Wo
             .await
             .ok();
         let _ = ItemType::delete(&db, &gt).await;
-        restore_plugin_status(&db).await;
         let users: Vec<Uuid> = users.lock().unwrap().clone();
         sqlx::query("DELETE FROM users WHERE id = ANY($1)")
             .bind(&users)

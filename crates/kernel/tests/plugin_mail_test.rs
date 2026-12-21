@@ -40,8 +40,7 @@ const SITE_FROM: &str = "no-reply@example.test";
 /// Serializes the tests that write the site-wide `site_mail` key, the way
 /// `update_banner_test.rs` serializes the ones that write `update_status`. One
 /// key, one shared database, and tests that need it to say different things.
-static SITE_MAIL_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+static SITE_MAIL: common::SiteLock = common::SiteLock::new("site_mail");
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -143,6 +142,15 @@ async fn post_mail(
     attach: bool,
 ) -> (StatusCode, serde_json::Value) {
     let (user, _) = common::user_holding(app, "mail_member", &["access content"]).await;
+    // The plugin's `mail` bucket (`plugin:test_plugin_api`, 100 an hour) is one
+    // for the whole network and counts every send of both copies of this
+    // target, whose twenty gate runs together send more than that; what these
+    // tests ask about is the send, so each starts it empty.
+    app.state
+        .rate_limiter()
+        .reset("mail", &format!("plugin:{PLUGIN}"))
+        .await
+        .expect("empty the plugin's mail bucket");
     let raw = common::tool_token(app, user).await;
     let fields = serde_json::json!({"subject": subject, "body": body, "attach": attach});
     let (status, json) = common::call_tool(app, &raw, "test_plugin_api_send_mail", fields).await;
@@ -174,7 +182,7 @@ fn messages_for(sink: &SmtpSink, subject: &str) -> Vec<Envelope> {
 fn a_plugin_sends_mail_to_the_site_contact_address() {
     common::run_test(async {
         let fixture = with_smtp();
-        common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
+        SITE_MAIL.hold().await;
         SiteConfig::set_site_mail(&fixture.app.db, SITE_CONTACT)
             .await
             .expect("set the site contact address");
@@ -224,7 +232,7 @@ fn a_plugin_sends_mail_to_the_site_contact_address() {
 fn an_attachment_arrives_as_a_mime_part() {
     common::run_test(async {
         let fixture = with_smtp();
-        common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
+        SITE_MAIL.hold().await;
         SiteConfig::set_site_mail(&fixture.app.db, SITE_CONTACT)
             .await
             .expect("set the site contact address");
@@ -261,7 +269,7 @@ fn an_attachment_arrives_as_a_mime_part() {
 fn with_no_site_contact_address_the_send_is_refused() {
     common::run_test(async {
         let fixture = with_smtp();
-        common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
+        SITE_MAIL.hold().await;
         SiteConfig::set_site_mail(&fixture.app.db, "")
             .await
             .expect("clear the site contact address");

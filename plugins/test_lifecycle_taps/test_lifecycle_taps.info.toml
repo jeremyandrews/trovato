@@ -1,0 +1,31 @@
+name = "test_lifecycle_taps"
+description = "B611a fixture: records each lifecycle and category tag tap"
+version = "0.107.0"
+api_version = "0.107"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = [
+    "tap_install",
+    "tap_enable",
+    "tap_disable",
+    "tap_uninstall",
+    "tap_categories_term_insert",
+    "tap_categories_term_update",
+    "tap_categories_term_delete",
+]
+weight = 0
+
+# `variables` is where each tap records its call, so the suite reads it back
+# (per site); `db` and `raw_sql` read `category_tag` to see whether a tag write
+# had committed when its tap ran; `logging` is referenced by the macros' error
+# paths.
+[capabilities]
+host_interfaces = ["variables", "db", "logging"]
+db_tables = ["category_tag"]
+raw_sql = true
+
+# One table of its own, so an uninstall has a table to drop.
+[migrations]
+files = ["migrations/001_tlt_schema.sql"]

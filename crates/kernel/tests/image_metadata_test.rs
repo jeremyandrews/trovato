@@ -854,16 +854,14 @@ async fn filesize_of(app: &common::TestApp, id: Uuid) -> i64 {
 
 /// Held for the whole of a test that changes, or depends on, the site's image
 /// metadata settings: they are shared by every test of the binary, under
-/// libtest as well as under nextest (which also groups them).
-fn policy_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+/// libtest as well as under nextest (which also groups them), and taken across
+/// processes, as `admin_media_config_test` takes it.
+static POLICY: common::SiteLock = common::SiteLock::new("file_metadata_policy");
 
 #[test]
 fn uploads_follow_the_site_setting() {
-    let _policy = policy_lock();
     run_test(async {
+        POLICY.hold().await;
         let app = shared_app().await;
         let name = common::username("b380a");
         let cookies = app
@@ -946,8 +944,8 @@ fn uploads_follow_the_site_setting() {
 
 #[test]
 fn storing_the_same_id_twice_writes_nothing_the_second_time() {
-    let _policy = policy_lock();
     run_test(async {
+        POLICY.hold().await;
         use trovato_kernel::file::{FileStatus, MetadataChoice, StoreFile};
         let app = shared_app().await;
         let name = common::username("b380a_idem");
@@ -995,8 +993,8 @@ fn storing_the_same_id_twice_writes_nothing_the_second_time() {
 
 #[test]
 fn heic_and_malformed_uploads_are_refused() {
-    let _policy = policy_lock();
     run_test(async {
+        POLICY.hold().await;
         let app = shared_app().await;
         let owner = Uuid::nil();
         let mut heic = vec![0, 0, 0, 0x18];

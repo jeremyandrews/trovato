@@ -183,6 +183,12 @@ enum Commands {
         #[command(subcommand)]
         action: ReferencesAction,
     },
+    /// The aggregate store (`item_aggregate`): counts kept as items change,
+    /// and the tag index they move with.
+    Aggregates {
+        #[command(subcommand)]
+        action: AggregatesAction,
+    },
     /// Item and revision management commands.
     Item {
         #[command(subcommand)]
@@ -555,8 +561,8 @@ enum SiteRoleAction {
     },
     /// Take permissions from one of the site's roles, printing how many it
     /// held; with no `--permission`, delete a role the site added. The roles
-    /// every site has (`owner`, `author`, `moderator`, `anonymous user`,
-    /// `authenticated user`) are never deleted.
+    /// every site has (`owner`, `author`, `moderator`, `anonymous`,
+    /// `authenticated`) are never deleted.
     Remove {
         /// The site's machine name.
         machine_name: String,
@@ -820,6 +826,23 @@ enum ReferencesAction {
 }
 
 #[derive(Subcommand)]
+enum AggregatesAction {
+    /// Recount the aggregates from their source, online: for `tagged`, the
+    /// tag index is rewritten from the items' fields (1,000 items per
+    /// transaction), then each tag's count is recounted in its own short
+    /// transaction under the count's row lock, so no write made meanwhile is
+    /// lost or counted twice. Safe to run on a live site, and again. Run once
+    /// after upgrading to the release that adds the store, and to repair it.
+    Rebuild {
+        /// The aggregate to rebuild (`tagged`); every one otherwise.
+        name: Option<String>,
+        /// Rebuild only this site (its machine name); every site otherwise.
+        #[arg(long)]
+        site: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum LocaleAction {
     /// Import a gettext `.po` file's translations of the interface into one
     /// language: every translated entry, added or replacing the one stored.
@@ -944,18 +967,21 @@ enum UserAction {
         #[arg(long)]
         site: Option<String>,
     },
-    /// Give a user a role.
+    /// Give a user a role: the operator's way back in when no active user
+    /// holds an administrator role (`trovato user grant-role <user> administrator`).
+    /// It needs shell access to the server, and nothing else grants it.
+    #[command(alias = "grant-role")]
     RoleAdd {
         /// Username.
         username: String,
-        /// Role name.
+        /// Role machine name (as `trovato user roles` lists it).
         role: String,
     },
     /// Take a role away from a user.
     RoleRemove {
         /// Username.
         username: String,
-        /// Role name.
+        /// Role machine name (as `trovato user roles` lists it).
         role: String,
     },
     /// List the roles a user holds.
@@ -1144,6 +1170,13 @@ enum PluginAction {
         /// Plugin machine name.
         name: String,
     },
+    /// Uninstall a disabled plugin: its `tap_uninstall` runs, then the
+    /// tables its migrations created are dropped and its migrations and
+    /// status forgotten. Refused while it is enabled. Its files stay.
+    Uninstall {
+        /// Plugin machine name.
+        name: String,
+    },
     /// Set how a catalogue plugin is offered to sites in `host` mode, live
     /// without a restart: `site_choice` (each site enables it for itself),
     /// `required` (on for every site, the default), `network_only` (never
@@ -1232,6 +1265,7 @@ async fn main() -> Result<()> {
         Some(Commands::Domain { action }) => run_domain_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::References { action }) => run_references_command(action).await,
+        Some(Commands::Aggregates { action }) => run_aggregates_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
         Some(Commands::Stage { action }) => run_stage_command(action).await,
         Some(Commands::Drupal { action }) => run_drupal_command(action).await,
@@ -2116,8 +2150,11 @@ async fn wait_for_schema(
     listener
         .set_nonblocking(true)
         .context("failed to configure the listening socket")?;
+    // The address the socket really holds, as "Server listening" reports it
+    // later: a `PORT=0` server waiting here is reachable only on this port.
+    let bound = listener.local_addr().unwrap_or(addr);
     let waiting = WaitingServer::start(listener).context("failed to share the listening socket")?;
-    info!(%addr, "MIGRATE_ON_START=false: checking the schema; answering probes only until it is ready");
+    info!(%addr, %bound, "MIGRATE_ON_START=false: checking the schema; answering probes only until it is ready");
 
     let signal = signalled(stop_signal);
     tokio::pin!(signal);
@@ -2386,16 +2423,27 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
             return Ok(());
         }
         PluginAction::Install { name } => {
-            plugin::cli::cmd_plugin_install(&pool, &config.plugins_dirs, &name).await?;
+            let state = lifecycle_state(&config).await?;
+            plugin::cli::cmd_plugin_install(&state, &name).await?;
         }
         PluginAction::Migrate { name } => {
             plugin::cli::cmd_plugin_migrate(&pool, &config.plugins_dirs, name.as_deref()).await?;
         }
         PluginAction::Enable { name } => {
-            plugin::cli::cmd_plugin_enable(&pool, &config.plugins_dirs, &name).await?;
+            let state = lifecycle_state(&config).await?;
+            plugin::cli::cmd_plugin_enable(&state, &name).await?;
         }
-        PluginAction::Disable { name } => {
-            plugin::cli::cmd_plugin_disable(&pool, &config.slots, &name).await?;
+        PluginAction::Disable { name } => match lifecycle_state(&config).await {
+            Ok(state) => plugin::cli::cmd_plugin_disable(&state, &config.slots, &name).await?,
+            // A plugin that stops the plugins loading must still be possible
+            // to turn off: disabled without its tap_disable, which says so.
+            Err(e) => {
+                plugin::cli::cmd_plugin_disable_unloaded(&pool, &config.slots, &name, &e).await?;
+            }
+        },
+        PluginAction::Uninstall { name } => {
+            let state = lifecycle_state(&config).await?;
+            plugin::cli::cmd_plugin_uninstall(&state, &name).await?;
         }
         PluginAction::SiteTables {
             name,
@@ -2426,7 +2474,22 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
                      operator_assigned"
                 )
             })?;
-            let changed = plugin::site_plugins::set_policy(&pool, &name, parsed).await?;
+            // In `host` mode a policy changes which sites run the plugin, so
+            // its tap_enable and tap_disable run there (`plugin::lifecycle`).
+            let changed = if matches!(
+                config.runtime.tenant_resolution,
+                trovato_kernel::middleware::TenantResolution::Host
+            ) {
+                let state = lifecycle_state(&config).await?;
+                let (changed, warnings) =
+                    plugin::lifecycle::set_policy(&state, &name, parsed).await?;
+                for warning in warnings {
+                    eprintln!("Warning: {warning}");
+                }
+                changed
+            } else {
+                plugin::site_plugins::set_policy(&pool, &name, parsed).await?
+            };
             println!(
                 "{name} is {parsed} on sites{}.",
                 if changed { "" } else { " (it already was)" }
@@ -2447,6 +2510,15 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
     println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
 
     Ok(())
+}
+
+/// The application state a plugin lifecycle command calls the plugin's taps
+/// with ([`plugin::lifecycle`]): the plugins loaded as `trovato serve` loads
+/// them, without a starting server's writes ([`AppState::for_inspection`]).
+async fn lifecycle_state(config: &Config) -> Result<AppState> {
+    AppState::for_inspection(config)
+        .await
+        .context("failed to load the plugins")
 }
 
 /// Run a config CLI command with a minimal context (pool only).
@@ -2479,7 +2551,14 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
                 &config.files_url,
             )?,
         )
-        .with_upload_ceiling(config.runtime.upload_max_file_size),
+        .with_upload_ceiling(config.runtime.upload_max_file_size)
+        .with_scan_unavailable(
+            config
+                .slots
+                .providers(trovato_kernel::slots::FILE_SCAN)
+                .iter()
+                .any(|p| matches!(p, trovato_kernel::slots::Provider::Plugin(_))),
+        ),
     );
     // Plugin config tables are named in the manifests on disk.
     let plugins = config_storage::PluginConfigSet::discover(&config.plugins_dirs).await;
@@ -2491,6 +2570,13 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
             config.runtime.tenant_resolution,
             trovato_kernel::middleware::TenantResolution::Host
         ));
+    // An import that writes calls the plugins' taps as every other writer
+    // does: a plugin status it switches through `plugin::lifecycle`, a tag it
+    // writes through `gather::term_taps`, which loading the plugins connects.
+    let storage = match &action {
+        ConfigAction::Import { dry_run: false, .. } => storage.with_lifecycle(config.clone()),
+        _ => storage,
+    };
     // The field kinds the enabled plugins declare, so an import can check the
     // values of a plugin kind (nothing is loaded when no enabled plugin
     // declares one). An export reads no values through them, so it loads none.
@@ -2670,9 +2756,12 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 services::role::record_membership(&audit, user.id, role.id, &name, "added").await;
             }
             if already {
-                println!("User '{username}' already had role '{}'.", role.name);
+                println!(
+                    "User '{username}' already had role '{}'.",
+                    role.machine_name
+                );
             } else {
-                println!("User '{username}' now has role '{}'.", role.name);
+                println!("User '{username}' now has role '{}'.", role.machine_name);
                 println!(
                     "{}",
                     bump_from_cli(&config, &[CacheKind::Permissions]).await
@@ -2684,13 +2773,20 @@ async fn run_user_command(action: UserAction) -> Result<()> {
             // The removal and its `user.roles_changed` commit together.
             let audit = services::audit::AuditTrail::offline(pool.clone()).await;
             let mut tx = pool.begin().await?;
+            let guard = models::role::AdminGuard::begin(&mut tx).await?;
             models::Role::remove_from_user(&mut *tx, user.id, role.id).await?;
+            guard
+                .finish(&mut tx, "removing this role from this user")
+                .await?;
             let name =
                 services::role::membership_event_in(&audit, &mut tx, user.id, role.id, "removed")
                     .await?;
             tx.commit().await?;
             services::role::record_membership(&audit, user.id, role.id, &name, "removed").await;
-            println!("User '{username}' no longer has role '{}'.", role.name);
+            println!(
+                "User '{username}' no longer has role '{}'.",
+                role.machine_name
+            );
             println!(
                 "{}",
                 bump_from_cli(&config, &[CacheKind::Permissions]).await
@@ -2726,7 +2822,7 @@ async fn run_user_command(action: UserAction) -> Result<()> {
             } else {
                 println!("User '{username}' holds {} role(s):", roles.len());
                 for role in roles {
-                    println!("  {}", role.name);
+                    println!("  {}", role.machine_name);
                 }
             }
         }
@@ -3191,15 +3287,16 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                     plugin,
                 } => (machine_name, plugin, false),
             };
-            let changed = if enable {
-                // The plugins' routes come from `tap_menu`, so the plugins are
-                // loaded, and the routes built, as `trovato serve` does, to
-                // refuse a plugin whose route shape another plugin on the
-                // site serves.
-                let (state, skips) = plugin_routes_from_cli(&config).await?;
+            // The plugins' routes come from `tap_menu`, so the plugins are
+            // loaded, and the routes built, as `trovato serve` does, to
+            // refuse a plugin whose route shape another plugin on the site
+            // serves; the same state calls the plugin's tap_enable or
+            // tap_disable on that site (`plugin::lifecycle`).
+            let (state, skips) = plugin_routes_from_cli(&config).await?;
+            let outcome = if enable {
                 let menus: Vec<_> = state.menu_registry().all().cloned().collect();
-                plugin::site_plugins::enable_for_site(
-                    &pool,
+                plugin::lifecycle::enable_on_site(
+                    &state,
                     &machine_name,
                     &plugin_name,
                     &menus,
@@ -3207,9 +3304,12 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 )
                 .await?
             } else {
-                plugin::site_plugins::set_for_site(&pool, &machine_name, &plugin_name, false)
-                    .await?
+                plugin::lifecycle::disable_on_site(&state, &machine_name, &plugin_name).await?
             };
+            for warning in &outcome.warnings {
+                eprintln!("Warning: {plugin_name}'s tap_disable failed: {warning}");
+            }
+            let changed = outcome.changed;
             println!(
                 "{plugin_name} is {} on {machine_name}{}.",
                 if enable { "enabled" } else { "disabled" },
@@ -3330,7 +3430,7 @@ async fn create_user_from_cli(
     .await;
     let mut roles = Vec::new();
     for name in &account.roles {
-        match models::Role::find_by_name(state.db(), name).await? {
+        match models::Role::find_by_machine_name(state.db(), name).await? {
             Some(role) => roles.push(role),
             None => problems.push(form::ValidationError::form(format!(
                 "Role '{name}' not found."
@@ -3346,9 +3446,6 @@ async fn create_user_from_cli(
         name: account.username.clone(),
         password: password.unwrap_or_default(),
         mail: account.mail.clone(),
-        // Never a superuser: the form allows it only to a superuser, and
-        // nobody is signed in here.
-        is_admin: false,
         display_name: account.display_name.clone(),
     };
     let nobody = tap::UserContext::anonymous();
@@ -3368,7 +3465,7 @@ async fn create_user_from_cli(
     let mut missing = Vec::new();
     for role in &roles {
         if let Err(e) = state.roles().assign_to_user(user.id, role.id).await {
-            missing.push((role.name.as_str(), e));
+            missing.push((role.machine_name.as_str(), e));
         }
     }
     if !missing.is_empty() {
@@ -3395,7 +3492,7 @@ async fn create_user_from_cli(
     let status = if account.blocked { "blocked" } else { "active" };
     println!("Created {status} user '{}' ({}).", user.name, user.id);
     if !roles.is_empty() {
-        let names: Vec<&str> = roles.iter().map(|r| r.name.as_str()).collect();
+        let names: Vec<&str> = roles.iter().map(|r| r.machine_name.as_str()).collect();
         println!("Roles: {}.", names.join(", "));
     }
     if user.pass.is_empty() {
@@ -4068,7 +4165,9 @@ async fn run_stage_command(action: StageAction) -> Result<()> {
 
 /// Resolve a username and a role name, or say which one was not found.
 ///
-/// Both lookups are by name rather than id, because a name is what an operator
+/// The role is found by its machine name, never its label: a label can be
+/// renamed and a machine name cannot. Both lookups are by name rather than id,
+/// because a name is what an operator
 /// has in front of them. Naming the missing one matters: "not found" on its own
 /// leaves them checking both.
 async fn find_user_and_role(
@@ -4079,7 +4178,7 @@ async fn find_user_and_role(
     let user = models::User::find_by_name(pool, username)
         .await?
         .context(format!("User '{username}' not found."))?;
-    let role = models::Role::find_by_name(pool, role)
+    let role = models::Role::find_by_machine_name(pool, role)
         .await?
         .context(format!("Role '{role}' not found."))?;
     Ok((user, role))
@@ -4407,6 +4506,29 @@ async fn run_references_command(action: ReferencesAction) -> Result<()> {
                     "Rebuilt the references of {} items on '{name}': {} references.",
                     report.items, report.references
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `trovato aggregates rebuild`.
+async fn run_aggregates_command(action: AggregatesAction) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    match action {
+        AggregatesAction::Rebuild { name, site } => {
+            let report =
+                trovato_kernel::aggregate::rebuild_site(&pool, name.as_deref(), site.as_deref())
+                    .await?;
+            println!("Indexed the tags of {} items.", report.items);
+            for (name, keys) in &report.keys {
+                println!("Recounted {keys} keys of '{name}'.");
+            }
+            if report.orphans > 0 {
+                println!("Deleted {} counts of deleted tags.", report.orphans);
             }
         }
     }

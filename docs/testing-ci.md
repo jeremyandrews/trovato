@@ -18,10 +18,10 @@ as their own binaries, and the binary the tests start (`trovato`).
 It packs them, the manifest that names them and the plugins
 into one artifact, `prebuilt-tests`.
 
-**Test**, four shards. Each shard is one runner with its own Postgres and
-Redis, which builds nothing. It starts with every other job, sets up (Node,
-the Pagefind CLI, MinIO), waits for the `prebuilt-tests` artifact and unpacks
-it, then:
+**Test**, six shards (four until B619a). Each shard is one runner with its
+own Postgres and Redis, which builds nothing. It starts with every other
+job, sets up (Node, the Pagefind CLI, MinIO), waits for the `prebuilt-tests`
+artifact and unpacks it, then:
 
 1. Runs its share of the integration test targets
    (`PREBUILT=<manifest> ./scripts/ci-test-shard.sh`) twice, against the same
@@ -55,14 +55,14 @@ of each shard and the suite against their budgets.
 **Cluster** builds the release image and runs `cluster_test` against two
 kernels behind a proxy, under nextest.
 
-**Coverage**, four shards, on every pull request as on every push to `main`.
+**Coverage**, six shards like the Test job, on every pull request as on every push to `main`.
 The number it reports gates nothing, but the job runs every test again under
 instrumentation and can fail like any other. It ran only after a merge until
 B371, and so failed on every push to `main` for two days while every pull
 request showed green. Shard 1 runs the library unit tests and shard 2 the
 binary targets' (no doc tests), and every shard its share of the integration
-targets over four shards, through `scripts/ci-test-shard.sh`, once,
-building its own binaries: `SHARD=1 TOTAL_SHARDS=4
+targets over six shards, through `scripts/ci-test-shard.sh`, once,
+building its own binaries: `SHARD=1 TOTAL_SHARDS=6
 ./scripts/ci-coverage-shard.sh` is the whole step. It builds under the
 environment `cargo llvm-cov show-env` sets, so plain `cargo test` and
 `cargo nextest run` build instrumented binaries, and the shard's kernel
@@ -166,30 +166,94 @@ on a runner with under 40 GB free, and prints the free space at the end.
 
 ### Where CI's images come from
 
-No job pulls a container image from Docker Hub when a mirror of the same
-image exists. An anonymous Docker Hub pull fails the job whenever Docker
-Hub's token service answers 504 or rate limits the runner, which turned
-unrelated pull requests red (B575g). The official images, the service
-containers' `postgres:16` and `redis:7`, the Cluster compose file's Redis
-and HAProxy and the Dockerfile's base images in the Cluster build (its
-`BASE_REGISTRY` build argument), come from Docker's own mirror on Amazon ECR
-Public, `public.ecr.aws/docker/library/<name>:<tag>`, which serves the same
-manifest digests under the same tags and needs no account; other images come
-from their publisher's own registry (Trivy from `ghcr.io/aquasecurity`,
-tflint from `ghcr.io/terraform-linters`, MinIO from `cgr.dev`).
-Two images are published only to Docker Hub and stay there:
-`pgvector/pgvector` and the BuildKit builder the Cluster job's
-`docker/setup-buildx-action` starts (`moby/buildkit:buildx-stable-1`, named
-in the step so the check sees it).
-The image guard, `ci-check-image-registries` in `crates/ci-tools` (run in
-the Format job and by `scripts/pre-commit-check.sh`, see "How the guards
-run" below), fails
-on any other Docker Hub reference in a workflow, a compose file or a CI
-script (test scripts, which only feed it made up files, aside); an image
-with no mirror goes on its allowlist (`ALLOWED` in
-`crates/ci-tools/src/image_registries.rs`) with the reason. The two exceptions
-mean a Docker Hub outage can still fail the jobs that pull them. The production image (`docker-publish.yml`) still builds from
-Docker Hub by default.
+Every container image a workflow names, every service container, the
+Cluster build's base images and builder, and the cluster's own images, comes
+from the project's own registry, `ghcr.io/jeremyandrews/ci-mirror/<repo>:<tag>`,
+pulled with the workflow's own `GITHUB_TOKEN` (B620). Three images that
+scripts pull keep their publishers' registries (MinIO, tflint and Trivy;
+see the end of this section). Anonymous pulls fail for reasons that have nothing to
+do with the change under test: Docker Hub's token service answered 504 or
+rate limited the runner (B575g), and Amazon ECR Public, which CI used next,
+caps anonymous downloads at 500 GB a month per source IP. GitHub hosted
+runners share IPs, so jobs failed with `toomanyrequests: Data limit
+exceeded`, and rerunning did not help.
+
+The mirror holds the service containers' `postgres:16`, `redis:7` and
+`pgvector:pg16`, the Cluster compose file's `pgvector:pg17`, `redis:7-alpine`
+and `haproxy:2.9-alpine`, the BuildKit builder the Cluster job's
+`docker/setup-buildx-action` starts (`buildkit:buildx-stable-1`), and the
+Dockerfile's two base images at the digests it pins (`rust:1-bookworm` and
+`debian:bookworm-slim`). Each copy carries every architecture its source has
+and the source's manifest digest, so the Cluster build's
+`BASE_REGISTRY=ghcr.io/jeremyandrews/ci-mirror` resolves the same `@sha256`
+pins the Dockerfile names. The images and versions are the ones CI used
+before; only where they come from changed.
+
+How a workflow pulls from it:
+
+* a `services:` container names `ghcr.io/jeremyandrews/ci-mirror/<repo>:<tag>`
+  with `credentials:` of `${{ github.actor }}` and
+  `${{ secrets.GITHUB_TOKEN }}`;
+* a build, a builder image or a `docker run` follows a `docker/login-action`
+  step for `ghcr.io` in the same job;
+* the job (or the whole workflow) is granted `packages: read`;
+* the Cluster job starts `docker-compose.cluster.yml` with
+  `.github/docker-compose.cluster.ci.yml` laid over it, which names the
+  mirror's copy of each image the compose file pulls. The compose files keep
+  their public registries for a local run: the mirror is CI's, and holds
+  only what CI pulls.
+
+**The list.** `MIRROR_IMAGES` in `.github/workflows/ci-image-mirror.yml` is
+the one list of what the mirror carries, one image a line as Docker Hub names
+it (`library/postgres:16`, `pgvector/pgvector:pg16`, and
+`@sha256:<digest>` for a pinned copy). The copy is named by the last part,
+`ci-mirror/postgres:16`. The workflow copies an official image (`library/`)
+from ECR Public, or from Docker Hub when ECR Public refuses, and any other
+image from Docker Hub, its publisher's registry; four tries with growing
+pauses, so one source's limit does not stop it.
+
+**Adding an image.** Add its line to `MIRROR_IMAGES`, push the branch and run
+the mirror workflow on it (`gh workflow run ci-image-mirror.yml --ref
+<branch>`), and wait for it to finish; then name the copy in the workflow,
+with `credentials:` and `packages: read` as above. In that order: a pull
+request naming a copy the mirror does not have yet fails at its first pull.
+
+**Refreshing.** The workflow runs every Monday, so a moving tag such as
+`postgres:16` follows its upstream's patch releases, and by hand with
+`gh workflow run ci-image-mirror.yml --ref main`. A copy already at the
+source's digest is left alone. A Dockerfile digest bump goes in the same
+pull request as a change to its `MIRROR_IMAGES` line, and the mirror
+workflow runs on that branch before CI can pull it.
+
+**The guard.** `ci-check-image-registries` in `crates/ci-tools` (run in the
+Format job and by `scripts/pre-commit-check.sh`, see "How the guards run"
+below) holds every file under `.github/` (the workflows, the composite
+actions, the Cluster override) to the mirror: an image that is not
+`ghcr.io/jeremyandrews/ci-mirror/<repo>:<tag>` fails, as does one the
+mirror's list does not carry, a digest that is not the list's, a
+`BASE_REGISTRY` build argument that is not the mirror, an image named
+through a variable (which it cannot check), any `public.ecr.aws` or Docker
+Hub text, a job naming the mirror without `packages: read` (its own
+`permissions:` replace the workflow's), a service container from the mirror
+without `credentials:`, a build or builder image before a login to
+`ghcr.io`, and a `docker compose` command that starts the cluster without
+the override. It also fails when a `FROM` in the Dockerfile pulls around
+`${BASE_REGISTRY}`, when one of its base images is not in the list at its
+pinned digest, and when a service of `docker-compose.cluster.yml` that pulls
+an image has no copy in the override, or a copy of another image or tag. The mirror workflow is the one file exempt: it
+names the sources.
+
+Outside `.github/` the rules are the ones CI had before the mirror. No
+compose file or CI script names a Docker Hub image when a mirror of it
+exists; an image with no mirror goes on the allowlist (`ALLOWED` in
+`crates/ci-tools/src/image_registries.rs`) with the reason (today
+`pgvector/pgvector:pg17`, which the compose files use for a local run).
+The scripts CI runs that also run on a developer's machine keep their
+publisher's own registry, which no anonymous pull limit has failed:
+MinIO from Chainguard (`cgr.dev`, `scripts/ci-start-minio.sh`) and tflint
+and Trivy from their publishers' GHCR (`scripts/ci-infra-check.sh`). The
+production image (`docker-publish.yml`) still builds from Docker Hub by
+default, and `deploy/` pulls through its own ECR pull through cache.
 
 ### No new Python
 
@@ -392,8 +456,7 @@ Nowhere in particular: there is no list to add it to.
 - A doc test runs in the Doc tests job.
 - A new file in `crates/*/tests/` is found by `cargo metadata`, built by Build
   tests and given to one shard. Until its time is recorded in `.config/ci-test-weights.txt` it is
-  scheduled at the `@default` weight, and once it measures over twice that,
-  the weights drift gate fails until its line is added.
+  scheduled at the `@default` weight. The drift check reports its time as a notice.
 
 An integration target must pass alone on a fresh database: the shard it lands
 in, and which targets share its database, change whenever the weights do. If it
@@ -461,6 +524,11 @@ skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
    says it otherwise, it cannot see, and the rule still holds.
 
 ### The flake gate
+
+A red Flake gate fails its pull request, and `Flake gate` is a required check,
+so it blocks the merge. Fix the test it names, or the code under it, and push
+again; there is no label, variable or retry that lets a red gate through. How
+to check `main` with the full selection is at the end of this section.
 
 `scripts/flake-gate.sh` (the `flake-gate` binary of `crates/ci-tools`, whose
 module docs in `src/flake_gate/mod.rs` are its specification) selects, by
@@ -537,6 +605,13 @@ when it selected an integration test. `--select-only` prints the selection
 alone. The proof that it catches each cause is
 [b575n-gate-proof.md](design/ci-flakes-2026-12/b575n-gate-proof.md).
 
+To check the gate's state on `main` by hand, dispatch the full selection:
+`gh workflow run flake-gate.yml --ref main -f select=all`. It ignores the
+diff and selects what a change to every line of the shared fixture would
+(`./scripts/flake-gate.sh --all` locally), with the same sample of 40, run
+counts and seeds, from the prebuilt binaries of `main`'s push CI run of that
+commit; it takes hours. A pull request's gate ignores the switch.
+
 ## The budgets
 
 | What | Budget | Where |
@@ -544,7 +619,7 @@ alone. The proof that it catches each cause is
 | One test | 30 s, else on the allowlist with its time and reason | `scripts/ci-slow-tests.sh`, `.config/slow-tests.txt` |
 | An allowlisted test | twice its recorded time | the same |
 | One target's test time, twice its faster pass, calibrated | 150 s, else an `@target` line with its time and reason | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` (see "Keeping tests short") |
-| A shard's integration passes, its targets calibrated | 1100 s, and 1500 s of wall time, as measured (`shard_wall`) | the same |
+| A shard's integration passes, its targets calibrated | 1100 s, set on four shards and kept on six since B619a (the busiest measured 740 s replayed, a third under it), and 1500 s of wall time, as measured (`shard_wall`) | the same |
 | The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | the same |
 | A Test shard | 70 minutes: 40 to wait for Build tests (its own step cancel: Build tests' 25 and 15 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
@@ -627,11 +702,29 @@ queued beside these), and kept four, the lowest pull request wall clock:
 More shards shorten the Test job, but not the pull request: from four shards
 up the Test shards end within a minute or two of Coverage's slowest shard and
 Cluster, and each extra shard is one more job in the runner queue. To
-measure a count again, change the Test job's matrix on a branch, push, and
-compare the runs' wall clocks and each shard's *Shard time budget* line.
+measure a count again, change the Test job's matrix and the Coverage job's
+(the two lists must match; `scripts/ci-scripts-test.sh` checks it) on a
+branch, push, and compare the runs' wall clocks and each shard's *Shard
+time budget* line.
 A new count changes each shard's share of the targets, so set the `shard`
 budget again from that count's runs (.config/ci-budgets.txt says how it
 was set); the `@per_target` weight is per target and holds at any count.
+
+B619a (2026-12-18) went to six. The suite had grown about a quarter since
+B219, and the busiest of four shards logged 1054 to 1085 s against the
+1100 s `shard` budget on eight green `main` runs (the *Shard time budget*
+lines of 49927087467 to 50195777736), so pull requests went red on the
+budget with every test green; the Test shards had also become the end of
+the run (27 to 31 minutes on pull requests, Coverage ending three to eight
+minutes before them). Replayed on those runs with the refreshed weights,
+the busiest of five shards measures 830 to 875 s, 24.5% to 20.5% under the
+budget, and of six 687 to 740 s, at least a third under it. Five was not
+taken: a replay is not a measurement, and the suite's total moves about
+3% from run to run (4101 to 4217 s over those runs), about 25 s on a fifth
+of it, five times the 5 s by which the worst replay cleared a fifth of
+headroom. The Coverage job moved with the Test job, so it does not become
+the end of the run instead. The measurement is in `.config/ci-budgets.txt`,
+above `shard`.
 
 Run 46748047179, the same change before the `--workspace` fix below, took
 18.3, 20.7, 15.0 and 14.2 minutes. Against 45438628822, the pass 1 and 2
@@ -685,7 +778,7 @@ measured on; `scripts/ci-time-budgets.sh` is the one script that reads it.
 | --- | --- | --- | --- |
 | Target | each Test shard, step *Target time budget* | `target 150` | a target's tests, their own times in its faster pass, doubled and divided by its calibration, come to more than 150 s, or more than twice its `@target` line in `.config/slow-tests.txt`; or its slower pass alone does |
 | Shard | each Test shard, step *Shard time budget* | `shard 1100` | the shard's two integration passes, building and linking included as measured and each target divided by its calibration, take more than its budget, or more than `shard_wall` seconds of wall time; it prints the shard's ten most expensive targets |
-| Weights drift | *Test time budgets* job, after the Test shards | `drift 2` | a target, twice its faster pass divided by its calibration (below), measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it), or an unlisted target measures over twice `@default` |
+| Weights drift | *Test time budgets* job, after the Test shards | `drift 2` | a target, twice its faster pass divided by its calibration (below), measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it). Unlisted targets only produce notices |
 | Suite ratchet | *Test time budgets* job | the last `suite` line, plus `suite_tolerance 5` percent | every Test shard's targets, both passes, each divided by its calibration, add up to more than 5% over the baseline |
 
 How each one measures:
@@ -840,19 +933,17 @@ ways out, and a reviewer sees which one was taken:
 
 1. **Make the test faster.** The shard gate's table and the target gate's
    list say where the time went. This is the fix to try first.
-2. **Rebalance the weights.** A drift failure gives the exact line for
-   `.config/ci-test-weights.txt`; write it in the same pull request, and the
-   partition moves the target where it fits. A shard over budget while the
-   suite is inside its own usually means the weights are stale: refresh them
-   (below) and the shards even out.
+2. **Check the nightly refresh.** Feature pull requests never edit
+   `.config/ci-test-weights.txt`. Investigate listed drift and check the
+   refresh pull request for stale weights.
 3. **Raise a budget, with a reason a reviewer reads.** For one target, an
    `@target <package>::<target> | <seconds> | <reason>` line in
    `.config/slow-tests.txt` (it still fails at twice the time). For the suite,
    a new last line in `.config/ci-budgets.txt`: `suite <seconds> | <date and
    run>: <why the added time is worth it>`, the normalized seconds the gate
-   printed. A pull request that made the suite faster may add a lower one, and
-   one that refreshes the weights adds the total the gate printed for it,
-   since the weights are the index's scale. The `shard` budgets move only
+   printed. A pull request that made the suite faster may add a lower one.
+   Routine weights refreshes retain the existing suite budget. Check the
+   normalized total in the dispatched CI run before merging. The `shard` budgets move only
    with the Test job's `timeout-minutes` and the table above.
 
 The first baselines (2026-12-02), from the warm runs after B396 listed in the
@@ -865,6 +956,13 @@ shard gate fails shard 4 (1469 and 1392 s). B488 changed the suite line to
 normalized test time; its first baseline is in `.config/ci-budgets.txt`.
 
 ## Remeasuring
+
+Daily or on manual dispatch from `main`, the weights workflow feeds eight
+recent successful main runs to `scripts/ci-refresh-weights.sh` and updates
+one pull request from `ci/refresh-weights`. It skips runs missing shard
+timings and dispatches CI and the Flake gate on the published branch.
+If publication fails, download
+the artifact and review the diff in the job summary.
 
 Each shard uploads its timings as the `test-timings-shard-N` artifact: one
 line per integration target per pass (`pass-N.txt`), one per integration test
@@ -912,7 +1010,7 @@ export DATABASE_URL=postgres://trovato:trovato@localhost:5432/trovato_test
 export REDIS_URL=redis://127.0.0.1:6379
 
 # one shard, as CI runs it, with its timings
-time SHARD=1 TOTAL_SHARDS=4 TIMINGS_FILE=/tmp/shard1.txt ./scripts/ci-test-shard.sh
+time SHARD=1 TOTAL_SHARDS=6 TIMINGS_FILE=/tmp/shard1.txt ./scripts/ci-test-shard.sh
 ./scripts/ci-slow-tests.sh /tmp/shard1.txt
 
 # the unit tests, with the JUnit report the guard reads
@@ -970,3 +1068,13 @@ log. The job may go red; the workflow does not, and it never runs on a pull
 request. `scripts/ci-flake-hunt-test.sh` tests the script itself with
 stand-ins for the shard script, the Postgres client and Redis.
 
+
+## Regenerating page counts
+
+When a page intentionally changes its work, regenerate its expectations.
+Never edit the counts by hand. Review the changed cases under
+`crates/kernel/tests/fixtures/performance_counts/` and commit them with the code.
+
+```sh
+TROVATO_BLESS_COUNTS=1 cargo test -p trovato-kernel --test performance_test -- --test-threads=1
+```

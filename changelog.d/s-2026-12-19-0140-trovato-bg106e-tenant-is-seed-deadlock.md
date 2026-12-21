@@ -1,0 +1,1 @@
+Deleting a network item type takes the lock a statement deleting sites takes alone, as creating one already did, so revoking every site's `system` grant for the type no longer deadlocks with a delete of several sites.

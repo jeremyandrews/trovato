@@ -124,9 +124,10 @@ that migration did not reach (`book_page`, `doc_ingest_mapping`,
 `doc_ingest_status`, `external_identity`, `pagefind_index_status`,
 `record_event`, `record_leak`, `record_legacy`): 114 tables. The
 `trovato_record_ref` tables are a reference plugin's (off by default, but it
-ships). The nine tables of the test plugins under `plugins/test_*`
+ships). The ten tables of the test plugins under `plugins/test_*`
 (`b71_form_submits`, `b83b_form_submits`, `b83b_refuse_forms`, `bg54_coded`,
-`bg54_note`, `callee_owned`, `tov_club`, `tov_manager`, `tpa_notes`) are test
+`bg54_note`, `callee_owned`, `tlt_marker`, `tov_club`, `tov_manager`,
+`tpa_notes`) are test
 fixtures, never on an install, and are not counted; the guard of part S3
 names them as fixtures so it still covers every table a migration creates.
 
@@ -140,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 117 tables: 83 site, 17 both, 17 operator (item_kind, BG11 part 5a; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
+**Counts.** 123 tables: 85 site, 20 both, 18 operator (item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -169,6 +170,7 @@ so 29 are open.
 | `config_stage_association` | site | `stage_id` | via stage | V12 | no `tenant_id` |
 | `config_translation` | site | none | `tenant_id` | V18 | plugin `trovato_config_translation` |
 | `data_export_job` | both | `tenant_id` (nullable) | not exported | - | expired before a move; archives under `data-export/` |
+| `gather_export_job` | both | `tenant_id` (nullable) | not exported | - | background gather exports; expire 24 hours after they finish, parts under `data-export/gather/` |
 | `doc_ingest_mapping` | site | none | `tenant_id` | V26 | plugin `trovato_doc_ingest`; keyed by item type |
 | `doc_ingest_status` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_doc_ingest` |
 | `editing_lock` | site | `tenant_id` (trigger) | not exported | - | plugin `trovato_content_locking`; transient |
@@ -186,8 +188,12 @@ so 29 are open.
 | `group_type` | both | `tenant_id`; NULL network | `tenant_id` | V13 | network types read live |
 | `image_style` | site | none | `tenant_id` | V26 | plugin `trovato_image_styles` |
 | `import_job` | site | `tenant_id` | not exported | - | job history; transient |
+| `inbound_endpoint` | operator | none | - | - | provider event endpoints, B484a |
+| `inbound_event` | both | `tenant_id` | not exported | - | provider events, B484a |
+| `inbound_route` | both | `tenant_id` | not exported | - | a plugin's provider account to site routes, B484a |
 | `item` | site | `tenant_id` | `tenant_id` | - | part 2 |
 | `item_accessibility` | site | `item_id` | via item | - | derived |
+| `item_aggregate` | site | none | rebuilt | - | maintained counts (BG11 part 7); keys name per site tags and items, rebuilt by `trovato aggregates rebuild` |
 | `item_counter` | site | `item_id` | via item | - | view counts |
 | `item_embed_status` | site | none | via item | V26 | plugin `trovato_semantic` |
 | `item_embed_state` | site | none | via item | V26 | plugin `trovato_semantic`; replaced `item_embed_status` for the plugin bookkeeping (S3 found it missing) |
@@ -196,6 +202,7 @@ so 29 are open.
 | `item_kind` | operator | none (catalogue) | catalogue hash | - | the item kinds, a registry of rows seeded by the migration (BG11 part 5a) |
 | `item_reference` | site | `tenant_id` | `tenant_id` | - | written by item saves |
 | `item_revision` | site | `tenant_id` | `tenant_id` | - | part 2 |
+| `item_tag_index` | site | `tenant_id` | `tenant_id` | - | written by item saves; the tag page's ordered copy (BG11 part 7) |
 | `item_translation` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_content_translation` |
 | `item_type` | operator | none (catalogue) | catalogue hash | V7 | read live by every site |
 | `item_unique` | site | `tenant_id` | `tenant_id` | - | unique field claims |
@@ -437,7 +444,8 @@ within each group by what breaks a move.
   keeps replaying its own erasures on a restored backup. Part S26.
 - **V4. Network assignments applied on every site. Closed by BG56:**
   `models/role.rs` `Role::get_user_permissions` still reads `user_roles` with
-  no site filter, and `permissions.rs` still honours `users.is_admin`, but
+  no site filter, and `permissions.rs` honours a network role's `is_admin`
+  only off a site (BG94; it was `users.is_admin` before), but
   since BG56 only default tenant accounts hold either (triggers on
   `user_roles`), and they do not sign in on a site's host. Part S1 (BG56);
   S2 asserts it on a site host.
@@ -1203,7 +1211,7 @@ would reuse.
 
 ## What S3 built
 
-`crates/kernel/src/tenant_scope/inventory.rs` holds the `### Tables` table as code: `TABLES` names every table a kernel or in tree plugin migration creates with its kind (`Site`, `Both`, `Operator`, `Fixture`), its export key, its violation and which hand kept list it is in, and `EXPORT_ORDER` lists the 100 site and both tables parents first. Counts: 83 site, 17 both, 16 operator, 9 fixture. One correction: `item_embed_state` was missing here (the design counted 82 site). `item.current_revision_id` and `item_revision.item_id` reference each other, so the order writes `item` first and `DEFERRED_REFERENCES` names that one edge.
+`crates/kernel/src/tenant_scope/inventory.rs` holds the `### Tables` table as code: `TABLES` names every table a kernel or in tree plugin migration creates with its kind (`Site`, `Both`, `Operator`, `Fixture`), its export key, its violation and which hand kept list it is in, and `EXPORT_ORDER` lists the 105 site and both tables parents first. Counts: 85 site, 20 both, 18 operator, 9 fixture. One correction: `item_embed_state` was missing here (the design counted 82 site). `item.current_revision_id` and `item_revision.item_id` reference each other, so the order writes `item` first and `DEFERRED_REFERENCES` names that one edge.
 
 The guard is a unit test that scans every `CREATE TABLE` in `crates/kernel/migrations/` and `plugins/*/migrations/` (minus tables a later migration drops, renames followed). It needs no database, so it covers `item_embeddings` and the plugins whose migrations a scratch `trovato migrate` does not run. It fails naming each table the registry lacks or names without a migration. `PER_SITE_TABLES`, `SITE_TAGGED_TABLES`, `PLUGIN_SITE_TABLES`, `KERNEL_WRITTEN_TABLES` and `NETWORK_ONLY_TABLES` stay constants (the callers use them as slices); a test checks each against the registry flags, so none can drift. Deriving them is left for the part that makes a table per site and changes its list.
 
@@ -1761,7 +1769,7 @@ another site's, and rolls back and refuses with `item-access-denied` if one is
 
 **Refused shapes.** The rewriter fails closed: a shape it cannot scope is refused
 with `table-not-declared` and logged with the statement and the reason, never
-run unscoped. The guard rejects `TABLE x` first, with `ddl-rejected`. The rewriter refuses `ts_stat` (SQL text in a string), `item_search_vector` (reads items inside the database), `group_stats`, `group_membership_role` (no site column) and `audit_log` (the network only);
+run unscoped. The guard rejects `TABLE x` first, with `ddl-rejected`. The rewriter refuses `ts_stat` (SQL text in a string), `item_search_vector` (reads items inside the database), `group_stats`, `group_membership_role`, `item_aggregate` (no site column) and `audit_log` (the network only);
 a column alias list or an aliased join over a scoped table; a scoped
 table used as a function; a `FULL JOIN`, or an outer join with `USING` or
 `NATURAL`, over a scoped table; an `INSERT` with no column list, `DEFAULT
@@ -1869,7 +1877,7 @@ become unique per site too. The amendments below are the history of parts 2,
 belongs to one tenant" below). One thing below still changes: on a site's
 host a user's effective roles are the site's own only, their assignments on
 the site plus the site's `authenticated user` (or, signed out, its
-`anonymous user`). Since BG56 no network assignment and no `users.is_admin`
+`anonymous user`). Since BG56 no network assignment and no network role with `is_admin`
 reaches a site host, because only network accounts hold them and they do not
 sign in there; the network's implicit roles still add the network only
 grants they hold (`use ai`) on every site (V5). Part S2 ends that: a network
@@ -1894,8 +1902,8 @@ with roles and assignments optionally scoped to a site:
   sites may each have a `jeremy`, and they are two accounts. Every id stays a
   UUID and a site's accounts point only at rows of that site, so a site can
   move to another install with its accounts. The network's administrators
-  (`users.is_admin`, roles assigned network wide in `user_roles`) are default
-  tenant accounts: they administer sites from the main site and the CLI,
+  (the `administrator` role and other roles assigned network wide in `user_roles`) are default
+  tenant accounts: they administer sites from the network host and the CLI,
   and do not sign in on a site's host. A site's people hold its roles through
   `user_tenant_role`. Triggers keep it so: a network role is assigned to a
   default tenant account only, a membership or site role to an account of that
@@ -1946,7 +1954,7 @@ with roles and assignments optionally scoped to a site:
   without touching any other site. A network only permission cannot be held
   by a site role, so the network's two roles still grant those (`use ai`) on
   every site; only what a site role may hold moves. An account's own network
-  roles still apply on every site, and `is_admin` is unchanged. The site's
+  roles still apply on every site, and a network role's `is_admin` grants nothing on a site's host (BG94). The site's
   `authenticated user` role is read in the statement that reads the
   account's assignments on the site, and its `anonymous user` role in the
   one statement that read the network's for the anonymous visitor, so a load
@@ -1967,9 +1975,10 @@ with roles and assignments optionally scoped to a site:
   leaving the site without the role.
 - **Seeded roles.** `trovato site create` seeds `owner` (everything on the
   site's content, its categories, comments, redirects and groups, `bypass
-  group access`, `administer site members`; not `administer group types`,
-  which is network only until item types are per site, because saving a
-  group type creates its item type), `author` (create
+  group access`, `administer site members`, and `administer site group
+  types` for the site's own group types (BG65); not `administer group
+  types`, which stays network only because a network group type reaches every
+  site), `author` (create
   content, edit and delete and publish their own, comments) and `moderator`
   (moderate comments), and assigns `owner` to the owner. A site adds its own
   roles, or permissions to one, through `services::site_roles::add_role`.
@@ -1979,7 +1988,12 @@ with roles and assignments optionally scoped to a site:
   theme and template editing, whatever it is named:
   `models::role::NETWORK_ONLY_PERMISSIONS` (and every `use <format>` beyond
   a short allowlist) is refused when granted to a site role and dropped from
-  what any assignment on a site grants when it is read.
+  what any assignment on a site grants when it is read. `administer group
+  types` is one of them: a network group type reaches every site. Its site
+  counterpart, `administer site group types`, opens a site's own group types
+  on the site's host; there a gate a plugin declared on `administer group
+  types` (the `trovato_groups` type screens and their admin link) is decided
+  by the counterpart (`models::role::SITE_COUNTERPARTS`; every gate asks `holds_here`).
 - **Members.** `services::site_roles::add_member` adds an account by its
   exact username or email with one or more of the site's roles; it answers
   the same, from the same statements, whether or not the account exists.
@@ -2544,11 +2558,11 @@ these places, and the code was followed (each amended above):
 | Item page canonical and Open Graph links | `routes/item.rs` (`PageMeta::for_item`) | per site |
 | Front page canonical link | `routes/helpers.rs` (`PageMeta::for_path`) | per site |
 | Comment notice item link | `routes/comment.rs` `comment_mail_context` | per site |
-| Group invitation links | `group/flows.rs` `group_url`, `my_groups_url` | network wide (follow up) |
-| Account verification, password reset, account admin mail | `routes/auth.rs`, `routes/password_reset.rs`, `routes/admin_user.rs` | per site |
-| Plugin mail unsubscribe link | `host/mail.rs` | network wide (accounts) |
+| Group invitation links | `group/flows.rs` `group_url`, `my_groups_url` | per site (BG39) |
+| Account verification, password reset, account admin mail | `routes/auth.rs`, `routes/password_reset.rs`, `routes/admin_user.rs` | per site, address resolved at send (BG39) |
+| Plugin mail unsubscribe link and footer | `host/mail.rs` | per site (BG39); the token stays network wide |
 | WebAuthn relying party | `state.rs` (`build_webauthn`) | network wide |
-| Form action origin kept by `full_html` | `content/filter.rs` `set_site_origin` | network wide (follow up) |
+| Form action origin kept by `full_html` | `content/filter.rs` `set_site_origin` | network wide: the filter is a process wide function with no directory or site at hand, so on a site an absolute action to its own address is dropped (the safe side); BG39 decided to leave it |
 | Boot warning for an unusable `SITE_URL` | `main.rs` (`SiteProblems::log`) | network wide |
 
 **What changed.** `AppState::base_url` gives the request's site its
@@ -3324,3 +3338,57 @@ a value read before a write never outlives the write's clear; a broken
 front page is logged once per site and path. Moving the rewrite inside the tenant layer was rejected
 as the larger change: axum picks the route before any layer runs.
 
+
+## What BG39 built: account and group mail links name their site
+
+Re-verified against `main` first. `routes/auth.rs`, `routes/password_reset.rs`
+and `routes/admin_user.rs` already read the site's address from
+`AppState::base_url`, which returns the site's primary domain from the
+in-memory directory (never the requesting host), so the owner's own domain is
+used whenever it is primary. What still named `SITE_URL` were the group
+invitation links, the plugin mail unsubscribe link and footer, and, more
+subtly, every link in mail that waits in the outbox: it was written at queue
+time, so a domain made primary meanwhile was not the one it carried.
+
+**What changed.** `EmailService` holds the domain directory
+(`set_domains`) and builds a link's start with `link_base`: inside a site's
+scope it is `SITE_URL_MARKER`, and everywhere else (single site, network
+host, no scope) exactly `SITE_URL` without
+a trailing slash, so a single site's queued rows and sent mail are byte for
+byte what they were. The `MailWorker` replaces the marker, in the text body,
+the HTML body and the `List-Unsubscribe` URL, with the primary domain of the
+row's `tenant_id` read from the directory at the moment of sending, as it
+mints a one time secret at that moment. The tenant already rides on the
+outbox row (`mail_outbox.tenant_id`, from `write_tenant()` at queue time, so a
+job queued under `tenant_scope::for_job` carries its site); no payload field
+was added. `AppState::mail_base_url` is `link_base` for the account mail
+routes. The mail log shows the marker as `[the site's address]`. The
+site name was already per site (`SiteConfig::site_name_here`, request or
+job). The CLI, which has no scope, mails `SITE_URL` as before (`trovato user reset-password` sends no mail). A site the directory does not know at queue time still gets its marker, and the worker falls back to `SITE_URL` if it is still unknown at send. The worker replaces the marker only in a site's mail, so a single site's mail is never rewritten.
+
+**Form action origin.** `content/filter.rs` `set_site_origin` stays network
+wide. The `full_html` filter is a pure function over a text, run from
+templates, saves and jobs alike, with a process wide `OnceLock` origin and no
+handle on the directory; giving it one would make every filter call read the
+current site from a task local it may not run under. The cost of leaving it
+is on the safe side: on a site, an absolute form action to the site's own
+address is dropped like any other absolute action, where a path (what the
+editor should write) is kept.
+
+**Inventory of `site_url`, `SITE_URL` and `site_name` in outgoing mail.**
+
+| Use | Scope after BG39 |
+|---|---|
+| Verification link and "new registration" notice (`routes/auth.rs` `do_register`) | per site, resolved at send |
+| Email change confirmation (`routes/auth.rs` `profile_update`) | per site, resolved at send |
+| Password reset (`routes/password_reset.rs`) | per site, resolved at send |
+| Administrator created account mail (`routes/admin_user.rs`) | per site, resolved at send |
+| Account deletion notice (`routes/user_delete.rs`) | names the site (`site_name_here`), carries no link |
+| Plugin mail to a user: footer and unsubscribe URL (`host/mail.rs`) | per site, resolved at send |
+| Plugin mail to an address: footer (`host/mail.rs`) | per site, resolved at send |
+| Group join request, approval and invitation links (`group/flows.rs`) | per site, resolved at send |
+| Comment notice item link (`routes/comment.rs`) | per site, resolved at send |
+| Data export notice (`services/data_export.rs`) | per site, resolved at send |
+| `From` name and `Reply-To` (`services/mail_worker.rs` `sender`) | per site (BG52a) |
+| WebAuthn relying party (`state.rs` `build_webauthn`) | network wide: passkeys, out of scope |
+| Form action origin kept by `full_html` | network wide, see above |

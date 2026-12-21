@@ -1309,7 +1309,7 @@ pub(crate) async fn render_thread(
     // Author names, one cached lookup per distinct author on this page.
     // An author's name links to their account page when this viewer may read
     // it (B156): an active account, and `access user profiles`.
-    let may_read_profiles = viewer.is_admin()
+    let may_read_profiles = viewer.is_network_admin()
         || viewer.has_permission(super::user_profile::ACCESS_USER_PROFILES)
         || viewer.has_permission("administer users");
     let depth_of = |comment: &Comment| if settings.threaded { comment.depth } else { 0 };
@@ -2239,7 +2239,7 @@ pub(crate) async fn comment_mail_context(
         to,
         site_name,
         // The item's own site address (hosted tenancy part 5).
-        action_url: format!("{}/item/{}", state.base_url(), item.id),
+        action_url: format!("{}/item/{}", state.mail_base_url(), item.id),
         item_title: item.title.clone(),
         item_author_id: item.author_id,
         commenter_name: commenter_name.unwrap_or("Someone").to_string(),

@@ -1226,8 +1226,15 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
 
 /// The recovery router.
 pub fn router() -> Router<AppState> {
-    super::account::serve(Router::new(), ACCOUNT_ROUTES).route(
-        "/admin/recovery",
-        get(admin_recovery_page).post(admin_recovery_save),
+    super::account::serve(Router::new(), ACCOUNT_ROUTES).merge(
+        Router::new()
+            .route(
+                "/admin/recovery",
+                get(admin_recovery_page).post(admin_recovery_save),
+            )
+            // Not found where the page does not exist (BG102, `admin_nav::At`).
+            .layer(axum::middleware::from_fn(
+                super::admin_nav::only_where_it_exists,
+            )),
     )
 }

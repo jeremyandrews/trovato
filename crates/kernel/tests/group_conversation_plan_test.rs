@@ -69,6 +69,10 @@ fn uses_index(plan: &[(String, Option<String>, Option<String>)], index: &str) ->
 #[test]
 fn the_inbox_and_the_thread_read_through_indexes() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "conversation_seed:the_inbox_and_the_thread_read_through_indexes",
+        );
+        TURN.hold().await;
         let app = shared_app().await;
         let seed = Seed::write(
             app,

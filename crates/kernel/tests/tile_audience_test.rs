@@ -3,7 +3,7 @@
 //!
 //! The classic case is a login tile: a site used to need a template check
 //! (`{% if not viewer.authenticated %}`) to hide it once a visitor signed in,
-//! because `{"roles": ["anonymous user"]}` matches every viewer — signed in or
+//! because `{"roles": ["anonymous"]}` matches every viewer — signed in or
 //! not, everyone carries that role in the list tile rendering is matched
 //! against. `audience` is decided from the viewer's actual signed-in state
 //! instead, so the rule means what it says.

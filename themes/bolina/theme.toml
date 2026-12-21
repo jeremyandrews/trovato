@@ -1,0 +1,142 @@
+name = "Bolina"
+description = "A logbook: each entry a row with its date, place and conditions, the latest position in a band above them, wide photographs in posts, light and dark."
+for = "Sailing, travel and outdoor logs"
+screenshot = "screenshot.png"
+screenshot_dark = "screenshot-dark.png"
+font_budget_kb = 250
+font_budget_reason = "Atkinson Hyperlegible Next headings over Literata roman and italic, 246 KB, the faces the theme is drawn in"
+# The demo site the front page signature is drawn for (`trovato generate --demo themes`).
+demo_site = "sailing"
+
+[options]
+sidebar = ["none", "right"]
+fonts = ["atkinson-hyperlegible-next", "literata", "source-serif-4", "system-sans", "system-serif"]
+header_style = ["plain", "photo"]
+post_list = ["log", "cards", "full"]
+featured_images = ["on", "off"]
+
+[defaults]
+palette = "bonaccia"
+font_heading = "atkinson-hyperlegible-next"
+font_body = "literata"
+header_style = "plain"
+post_list = "log"
+featured_images = "on"
+sidebar = "none"
+line_length = "medium"
+density = "regular"
+
+[[palettes]]
+id = "bonaccia"
+name = "Bonaccia"
+
+[palettes.light]
+page = "oklch(0.985 0.006 230)"
+surface = "oklch(0.965 0.006 230)"
+surface-quote = "oklch(0.95 0.006 230)"
+surface-code = "oklch(0.95 0.006 230)"
+surface-header = "oklch(0.965 0.006 230)"
+text = "oklch(0.27 0.03 240)"
+text-muted = "oklch(0.497 0.022 239)"
+text-faint = "oklch(0.497 0.022 239)"
+border = "oklch(0.658 0.006 230)"
+accent = "oklch(0.5 0.098 230)"
+ok = "oklch(0.34 0.105 145)"
+warn = "oklch(0.511 0.107 75)"
+error = "oklch(0.525 0.16 25)"
+diff-add = "oklch(0.965 0.04 145)"
+diff-del = "oklch(0.875 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.21 0.025 240)"
+surface = "oklch(0.24 0.025 240)"
+surface-quote = "oklch(0.26 0.025 240)"
+surface-code = "oklch(0.26 0.025 240)"
+surface-header = "oklch(0.24 0.025 240)"
+text = "oklch(0.93 0.01 230)"
+text-muted = "oklch(0.666 0.016 236)"
+text-faint = "oklch(0.666 0.016 236)"
+border = "oklch(0.504 0.025 240)"
+accent = "oklch(0.78 0.09 220)"
+ok = "oklch(0.78 0.12 145)"
+warn = "oklch(0.663 0.12 75)"
+error = "oklch(0.677 0.16 25)"
+diff-add = "oklch(0.24 0.04 145)"
+diff-del = "oklch(0.36 0.06 25)"
+
+[[palettes]]
+id = "maestrale"
+name = "Maestrale"
+
+[palettes.light]
+page = "oklch(0.99 0.003 250)"
+surface = "oklch(0.97 0.003 250)"
+surface-quote = "oklch(0.955 0.003 250)"
+surface-code = "oklch(0.955 0.003 250)"
+surface-header = "oklch(0.97 0.003 250)"
+text = "oklch(0.24 0.02 255)"
+text-muted = "oklch(0.501 0.014 255)"
+text-faint = "oklch(0.501 0.014 255)"
+border = "oklch(0.661 0.003 250)"
+accent = "oklch(0.47 0.15 260)"
+ok = "oklch(0.34 0.105 145)"
+warn = "oklch(0.514 0.108 75)"
+error = "oklch(0.528 0.16 25)"
+diff-add = "oklch(0.97 0.04 145)"
+diff-del = "oklch(0.88 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.19 0.02 255)"
+surface = "oklch(0.22 0.02 255)"
+surface-quote = "oklch(0.24 0.02 255)"
+surface-code = "oklch(0.24 0.02 255)"
+surface-header = "oklch(0.22 0.02 255)"
+text = "oklch(0.92 0.008 250)"
+text-muted = "oklch(0.646 0.013 253)"
+text-faint = "oklch(0.646 0.013 253)"
+border = "oklch(0.494 0.02 255)"
+accent = "oklch(0.8 0.1 255)"
+ok = "oklch(0.78 0.12 145)"
+warn = "oklch(0.646 0.12 75)"
+error = "oklch(0.66 0.16 25)"
+diff-add = "oklch(0.22 0.04 145)"
+diff-del = "oklch(0.34 0.06 25)"
+
+[[palettes]]
+id = "tramonto"
+name = "Tramonto"
+
+[palettes.light]
+page = "oklch(0.975 0.012 80)"
+surface = "oklch(0.955 0.012 80)"
+surface-quote = "oklch(0.94 0.012 80)"
+surface-code = "oklch(0.94 0.012 80)"
+surface-header = "oklch(0.955 0.012 80)"
+text = "oklch(0.28 0.03 260)"
+text-muted = "oklch(0.491 0.017 260)"
+text-faint = "oklch(0.491 0.017 260)"
+border = "oklch(0.65 0.012 80)"
+accent = "oklch(0.51 0.12 40)"
+ok = "oklch(0.34 0.105 145)"
+warn = "oklch(0.503 0.106 75)"
+error = "oklch(0.518 0.16 25)"
+diff-add = "oklch(0.955 0.04 145)"
+diff-del = "oklch(0.865 0.06 25)"
+
+[palettes.dark]
+page = "oklch(0.22 0.03 265)"
+surface = "oklch(0.25 0.03 265)"
+surface-quote = "oklch(0.27 0.03 265)"
+surface-code = "oklch(0.27 0.03 265)"
+surface-header = "oklch(0.25 0.03 265)"
+text = "oklch(0.93 0.015 80)"
+text-muted = "oklch(0.673 0.002 292)"
+text-faint = "oklch(0.673 0.002 292)"
+border = "oklch(0.51 0.03 265)"
+accent = "oklch(0.8 0.1 60)"
+ok = "oklch(0.78 0.12 145)"
+warn = "oklch(0.67 0.12 75)"
+error = "oklch(0.684 0.16 25)"
+diff-add = "oklch(0.25 0.04 145)"
+diff-del = "oklch(0.37 0.06 25)"
+

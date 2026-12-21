@@ -1,0 +1,3 @@
+Themes declare their regions, every built in theme supports a standard set of twelve (top bar, hero, breadcrumb, second sidebar, footer rows and more), and tiles placed in Content top or Content bottom now show.
+
+A theme lists its regions in `theme.toml` with `[[regions]]`, and a child theme inherits its base's. A tile in a region the active theme does not declare is kept, listed as "Not shown by this theme", and shows again under a theme that declares it. `header_tiles`, `navigation_tiles`, `sidebar_tiles` and `footer_tiles` are still filled and go in the next release; templates should read `regions` (see UPGRADING.md).

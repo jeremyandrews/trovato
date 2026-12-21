@@ -93,6 +93,10 @@ fn example(path: &str, param: Param, token: &str) -> String {
 #[test]
 fn no_stored_redirect_takes_over_a_kernel_account_route() {
     run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "redirect_account_routes_test:no_stored_redirect_takes_over_a_kernel_account_route",
+        );
+        TURN.hold().await;
         let app = app();
         let s = Uuid::now_v7().simple().to_string();
         let token = format!("b426-token-{}", &s[20..]);

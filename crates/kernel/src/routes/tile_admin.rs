@@ -82,16 +82,6 @@ pub struct TileFormData {
 /// translated by the select template.
 const TILE_CHOICES: &[(&str, &[(&str, &str)])] = &[
     (
-        "region_options",
-        &[
-            ("sidebar", "Sidebar"),
-            ("header", "Header"),
-            ("footer", "Footer"),
-            ("content_top", "Content top"),
-            ("content_bottom", "Content bottom"),
-        ],
-    ),
-    (
         "tile_type_options",
         &[
             ("custom_html", "Custom HTML"),
@@ -133,6 +123,29 @@ fn choices(key: &str) -> Vec<(String, String)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The tenant whose theme the tile form and listing speak for.
+fn current_tenant() -> Uuid {
+    crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID)
+}
+
+/// The regions the tile form offers: the regions the active theme declares,
+/// by label, then, when `current` is a region it does not declare, that one
+/// too, marked, so editing a tile placed under another theme keeps its place.
+fn region_choices(state: &AppState, current: &str) -> Vec<(String, String)> {
+    let regions = state.theme().front_regions(current_tenant());
+    let mut options: Vec<(String, String)> = regions
+        .iter()
+        .map(|r| (r.name.clone(), r.label.clone()))
+        .collect();
+    if !current.is_empty() && !regions.iter().any(|r| r.name == current) {
+        options.push((
+            current.to_string(),
+            format!("{current} (not shown by this theme)"),
+        ));
+    }
+    options
 }
 
 /// The `audience` values the tile form's select may post, besides "" for
@@ -372,6 +385,9 @@ fn description_group(tile_type: &str, html: &str) -> FormElement {
     ))
 }
 
+/// The AI chat settings page the chat tile's note leads to.
+const AI_CHAT_PATH: &str = "/admin/system/ai-chat";
+
 /// The add and edit form, showing `values`. `editing` is the tile being
 /// edited, `None` for a new one.
 async fn tile_form(
@@ -386,6 +402,7 @@ async fn tile_form(
     };
     let viewer = super::helpers::user_context_for(state, user).await;
     let text = super::admin_nav::AdminText::for_page(state, &viewer, &action).await;
+    let region_options = region_choices(state, &values.region);
     let mut machine_name = FormElement::textfield()
         .title("Machine name")
         .description("Lowercase letters, numbers, and underscores only")
@@ -411,7 +428,7 @@ async fn tile_form(
         )
         .element(
             "region",
-            FormElement::select(choices("region_options"))
+            FormElement::select(region_options)
                 .title("Region")
                 .default_value(values.region.clone())
                 .required()
@@ -509,17 +526,22 @@ async fn tile_form(
         )
         .element(
             "chat_note",
-            description_group(
-                "chat",
-                &format!(
-                    r#"{} <a href="/admin/system/ai-chat">{}</a>"#,
-                    text.html(
-                        "The chat widget will be rendered in this region. Its settings are on the AI chat page.",
-                        &[]
-                    ),
-                    text.html("Configure AI chat", &[])
-                ),
-            )
+            description_group("chat", &{
+                let note = text.html(
+                    "The chat widget will be rendered in this region. Its settings are on the AI chat page.",
+                    &[],
+                );
+                // The AI chat page is the install's: no link where it does
+                // not exist (a site's host).
+                if super::admin_nav::path_exists_here(AI_CHAT_PATH) {
+                    format!(
+                        r#"{note} <a href="{AI_CHAT_PATH}">{}</a>"#,
+                        text.html("Configure AI chat", &[])
+                    )
+                } else {
+                    note
+                }
+            })
             .weight(12),
         )
         .element(
@@ -672,6 +694,15 @@ async fn list_tiles(
     context.insert("list", &list);
     context.insert("tiles", &tiles);
     context.insert("by_region", &by_region);
+    // Regions the active theme does not declare: their tiles are kept and
+    // drawn again under a theme that does.
+    let declared = state.theme().front_regions(current_tenant());
+    let undeclared: Vec<&str> = by_region
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !declared.iter().any(|r| r.name == *name))
+        .collect();
+    context.insert("undeclared_regions", &undeclared);
     context.insert("path", BASE);
 
     render_admin_template(

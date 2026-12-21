@@ -228,6 +228,9 @@ struct AppStateInner {
     /// registry of them.
     batch_executor: Arc<crate::batch::BatchExecutor>,
 
+    /// Runs the background exports of stored gathers.
+    gather_export: Arc<crate::batch::GatherExportExecutor>,
+
     /// Stage service for publish operations.
     stage: Arc<StageService>,
 
@@ -236,6 +239,12 @@ struct AppStateInner {
     /// when the languages page changes anything, so a language added there
     /// is served at once (B161); before, the set was frozen at startup.
     languages: parking_lot::RwLock<Arc<LanguageSet>>,
+
+    /// Held through a whole [`AppState::reload_languages`], so two reloads
+    /// never interleave: without it a reload that read the table before a
+    /// language was added could store its stale set after the reload that
+    /// saw the addition, and the new prefix would be a 404.
+    languages_reload: tokio::sync::Mutex<()>,
 
     /// User service for user CRUD with tap integration and caching.
     users: Arc<services::user::UserService>,
@@ -888,6 +897,35 @@ impl AppState {
             config.geocode_cache_days,
         ));
 
+        // The file scan service (`file.scan` slot, `SLOT_FILE_SCAN`), given to the
+        // file service built earlier so every store passes through it.
+        let scan_providers: Vec<services::file_scan::ScanProvider> = config
+            .slots
+            .providers(crate::slots::FILE_SCAN)
+            .iter()
+            .map(|p| services::file_scan::ScanProvider {
+                provider: p.clone(),
+                input: match p {
+                    crate::slots::Provider::Plugin(name) => {
+                        services::file_scan::ScanInput::from_manifest(
+                            enabled_discovered
+                                .get(name)
+                                .and_then(|(info, _)| info.slots.input.get(crate::slots::FILE_SCAN))
+                                .map(String::as_str),
+                        )
+                    }
+                    crate::slots::Provider::Builtin => services::file_scan::ScanInput::Hash,
+                },
+            })
+            .collect();
+        files.set_scanner(Arc::new(services::file_scan::FileScanService::new(
+            db.clone(),
+            scan_providers,
+            tap_dispatcher.clone(),
+            slot_services.clone(),
+            config.file_scan,
+        )));
+
         use crate::tap::{RequestServices, RequestState, UserContext};
 
         // Dispatch tap_install for enabled plugins that haven't had it called yet.
@@ -897,10 +935,18 @@ impl AppState {
         //
         // Runs in a background task so the HTTP server starts immediately rather
         // than blocking for up to 150 s per plugin.
-        let pending = if writes {
+        //
+        // Only plugins this server loaded: another server, or a plugin
+        // enabled after this one read the statuses, is not ours to install.
+        // Claiming it would spend its tap_install on a server that has no
+        // handler for it and run its first tap_enable from here.
+        let pending: Vec<String> = if writes {
             plugin_status::get_pending_tap_install(&db)
                 .await
                 .context("failed to query pending tap_install")?
+                .into_iter()
+                .filter(|name| plugin_runtime.get_plugin(name).is_some())
+                .collect()
         } else {
             Vec::new()
         };
@@ -912,9 +958,15 @@ impl AppState {
         let mut tap_install_items: Option<
             tokio::sync::oneshot::Sender<(Arc<ItemService>, Arc<GatherService>)>,
         > = None;
+        // The plugins whose tap_install this server claimed: their first
+        // tap_enable follows, through `plugin::lifecycle` once the state is
+        // built (per site, and stopping the plugin if it fails).
+        let mut first_enables: Option<tokio::sync::oneshot::Receiver<Vec<String>>> = None;
         if !pending.is_empty() {
             let (items_tx, items_rx) = tokio::sync::oneshot::channel();
             tap_install_items = Some(items_tx);
+            let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel();
+            first_enables = Some(claimed_rx);
             let tap_install_db = db.clone();
             let tap_install_dispatcher = tap_dispatcher.clone();
             let tap_install_limiter = rate_limiter.clone();
@@ -936,11 +988,12 @@ impl AppState {
                     );
                     return;
                 };
+                let mut claimed = Vec::new();
                 for plugin_name in &pending {
                     // Claim before dispatching: with several servers starting
                     // together, only the one whose claim lands runs it.
                     match plugin_status::claim_tap_install(&tap_install_db, plugin_name).await {
-                        Ok(true) => {}
+                        Ok(true) => claimed.push(plugin_name.clone()),
                         Ok(false) => {
                             info!(plugin = %plugin_name, "tap_install already claimed by another server");
                             continue;
@@ -971,7 +1024,7 @@ impl AppState {
                     install_services.set_item_service(&items);
                     install_services.set_gather_service(&gather);
                     let install_state =
-                        RequestState::new(UserContext::anonymous(), install_services);
+                        RequestState::new(UserContext::anonymous(), install_services.clone());
                     // The claim stands whatever happens; to retry, set
                     // tap_install_called = FALSE in plugin_status and restart.
                     match tap_install_dispatcher
@@ -994,6 +1047,7 @@ impl AppState {
                         }
                     }
                 }
+                let _ = claimed_tx.send(claimed);
             });
         }
 
@@ -1448,6 +1502,9 @@ impl AppState {
         items.set_page_builder_components(page_builder_components.clone());
         items.set_audit_trail(audit_trail.clone());
         items.set_field_kinds(field_kinds.clone());
+        items.set_content_types((*content_types).clone());
+        // A media item's source reads an image's dimensions from the store.
+        items.set_file_storage(files.storage().clone());
         // The viewers' group grants are cached in the shared tier (B298b).
         items.group_rules().set_cache(cache.clone());
 
@@ -1468,6 +1525,9 @@ impl AppState {
         tap_services.set_gather_service(&gather);
         tap_services.set_group_service(&groups);
         tap_services.set_geo_service(&geo);
+        // The category tag taps go through this process's dispatcher from
+        // here on (`gather::term_taps`): the tag models hold no state.
+        crate::gather::term_taps::connect(tap_dispatcher.clone(), tap_services.clone());
 
         // The document conversion service, for the `doc-convert` host interface.
         // Cron holds the strong reference, as the services hold it weakly.
@@ -1527,6 +1587,15 @@ impl AppState {
             Arc::new(crate::batch::BulkActionRegistry::kernel_actions()),
         ));
         cron.set_batch_executor(batch_executor.clone());
+        // And the background exports of stored gathers, drained beside it.
+        let gather_export = Arc::new(crate::batch::GatherExportExecutor::new(
+            batch.clone(),
+            gather.clone(),
+            permissions.clone(),
+            files.clone(),
+            db.clone(),
+        ));
+        cron.set_gather_export_executor(gather_export.clone());
 
         // Create stage service
         let stage = Arc::new(
@@ -1756,6 +1825,9 @@ impl AppState {
         };
 
         let tenant_domains = Arc::new(crate::middleware::TenantDirectory::default());
+        if let Some(email) = &email {
+            email.set_domains(tenant_domains.clone());
+        }
 
         let comments = OnceLock::new();
         if enabled_set.contains("trovato_comments") {
@@ -1914,8 +1986,10 @@ impl AppState {
                 rate_limiter,
                 batch,
                 batch_executor,
+                gather_export,
                 stage,
                 languages: parking_lot::RwLock::new(language_set),
+                languages_reload: tokio::sync::Mutex::new(()),
                 users,
                 roles,
                 tiles,
@@ -2071,6 +2145,18 @@ impl AppState {
                 async move { state.clear_local_invalidation(invalidation).await }
             },
         );
+
+        if let Some(claimed) = first_enables {
+            let starting = state.clone();
+            tokio::spawn(async move {
+                let Ok(claimed) = claimed.await else {
+                    return;
+                };
+                for plugin in claimed {
+                    crate::plugin::lifecycle::enable_at_start(&starting, &plugin).await;
+                }
+            });
+        }
 
         Ok(state)
     }
@@ -2594,6 +2680,11 @@ impl AppState {
         &self.inner.batch_executor
     }
 
+    /// The executor of background gather exports.
+    pub fn gather_export(&self) -> &Arc<crate::batch::GatherExportExecutor> {
+        &self.inner.gather_export
+    }
+
     /// Get the stage service.
     pub fn stage(&self) -> &Arc<StageService> {
         &self.inner.stage
@@ -2618,6 +2709,7 @@ impl AppState {
     /// next request: what a change on the languages page, here or on another
     /// server, does (`CacheKind::Languages`).
     pub async fn reload_languages(&self) -> Result<()> {
+        let _reload = self.inner.languages_reload.lock().await;
         let set = LanguageSet::load(self.db())
             .await
             .context("failed to reload languages")?;
@@ -2860,6 +2952,17 @@ impl AppState {
             .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID)
             .and_then(|tenant| self.inner.tenant_domains.address_of(tenant));
         crate::tenant_scope::base_url_for(&self.inner.runtime.site_url, address.as_deref())
+    }
+
+    /// What a link in account mail queued by this request starts with: the
+    /// site's own marker ([`services::email::SITE_URL_MARKER`], which the mail
+    /// worker resolves to the site's primary domain when it sends) on a site,
+    /// and exactly [`Self::base_url`] on a single site and the network host.
+    pub fn mail_base_url(&self) -> String {
+        match self.inner.email.as_ref() {
+            Some(email) => email.link_base(),
+            None => self.base_url().into_owned(),
+        }
     }
 
     /// The hostname-to-tenant directory `TenantResolution::Host` reads.

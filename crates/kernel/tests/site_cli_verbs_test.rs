@@ -280,7 +280,7 @@ fn site_role_grants_are_listed_counted_and_taken_back() {
     run_test(async {
         let app = shared_app().await;
         let (site, tenant) = seed_site(&app.db, "bg52c-roles").await;
-        let role = "bg52c editor";
+        let role = "bg52c_editor";
         let grants = ["access content", "post comments"];
 
         let add: Vec<&str> = ["site", "role", "add", &site, role]
@@ -331,13 +331,7 @@ fn site_role_grants_are_listed_counted_and_taken_back() {
         assert_eq!(count(&trovato_ok(&remove).await, "grants removed"), 0);
         assert!(listed_grants(&site, role).await.is_empty());
 
-        for seeded in [
-            "owner",
-            "author",
-            "moderator",
-            "anonymous user",
-            "authenticated user",
-        ] {
+        for seeded in ["owner", "author", "moderator", "anonymous", "authenticated"] {
             let (ok, stdout, stderr) = trovato(&["site", "role", "remove", &site, seeded]).await;
             assert!(!ok, "{seeded} must not be deleted:\n{stdout}");
             assert!(
@@ -346,15 +340,15 @@ fn site_role_grants_are_listed_counted_and_taken_back() {
             );
         }
         let still: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM roles WHERE tenant_id = $1 AND local_name = ANY($2)",
+            "SELECT COUNT(*) FROM roles WHERE tenant_id = $1 AND machine_name = ANY($2)",
         )
         .bind(tenant)
         .bind(vec![
             "owner",
             "author",
             "moderator",
-            "anonymous user",
-            "authenticated user",
+            "anonymous",
+            "authenticated",
         ])
         .fetch_one(&app.db)
         .await
@@ -609,7 +603,7 @@ fn revoking_visitor_access_delivers_one_edge_purge() {
                     "role",
                     "remove",
                     &site,
-                    "anonymous user",
+                    "anonymous",
                     "--permission",
                     "access content",
                 ],
@@ -635,10 +629,14 @@ fn only_one_concurrent_role_deletion_succeeds() {
     run_test(async {
         let pool = &shared_app().await.db;
         let (site, _) = seed_site(pool, "bg52c-delete").await;
-        let name = "editor\twith\ncontrols\r\x1b";
+        // A site role is named by its machine name, so a name carrying control
+        // characters is refused before anything is stored or printed.
+        let controls = "editor\twith\ncontrols\r\x1b";
+        assert!(add_role(pool, &site, controls, &[]).await.is_err());
+        let name = "editor_with_controls";
         add_role(pool, &site, name, &[]).await.unwrap();
         let plain = trovato_ok(&["site", "role", "list", &site, name]).await;
-        assert_eq!(plain, "editor with controls  \n");
+        assert_eq!(plain, "editor_with_controls\n");
         let (a, b) = tokio::join!(
             delete_role(pool, &site, name),
             delete_role(pool, &site, name)

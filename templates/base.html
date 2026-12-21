@@ -99,9 +99,13 @@
     {% block body %}
     <a href="#main-content" class="skip-link">{{ t(s="Skip to main content") }}</a>
 
+    {% block top_bar %}{% endblock %}
+
     <header class="header">
         {% block header %}{% endblock %}
     </header>
+
+    {% block hero %}{% endblock %}
 
     <main id="main-content" class="main">
         <div class="container">

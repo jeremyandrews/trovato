@@ -1,9 +1,12 @@
 {% extends "page--admin.html" %}
 
 {% block page_title %}{{ t(s="AI Chat Configuration") }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Three layers decide what the chatbot says. The core prompt holds the rules and always comes first. Your site guidance (brand voice, reply language, boundaries) and the chatbot's persona come next and can add to the rules, never override them. Then the pages found for the visitor's question. Use Preview to see the exact message before you save.") }}</p>{% endblock page_intro %}
 
 {% block content %}
 <div class="admin-card">
     {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </div>
 {% endblock content %}
+
+{% block scripts %}<script src="/static/js/ai-profile-admin.js"></script>{% endblock scripts %}

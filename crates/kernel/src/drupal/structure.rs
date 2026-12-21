@@ -26,12 +26,18 @@ pub type Configs = BTreeMap<String, PhpValue>;
 pub struct RoleFile {
     /// Derived from the Drupal role id, except the two built in roles.
     pub id: Uuid,
-    /// The role's name.
+    /// The role's machine name: the Drupal role id, or the built in role's.
+    pub machine_name: String,
+    /// The role's label, what a person reads.
+    #[serde(rename = "label")]
     pub name: String,
     /// A fixed time, so a rerun writes the same bytes.
     pub created: String,
     /// The permissions kept, sorted.
     pub permissions: Vec<String>,
+    /// Drupal's `is_admin` role property, carried straight across: a user
+    /// holding the role has every permission.
+    pub is_admin: bool,
 }
 
 /// What the structure half produced.
@@ -255,17 +261,31 @@ fn roles(
             continue;
         };
         let id = text(data, "id").unwrap_or_else(|| fallback.to_string());
-        let (uuid, role_name) = match id.as_str() {
+        let (uuid, machine_name, role_name) = match id.as_str() {
             "anonymous" => (
                 well_known::ANONYMOUS_ROLE_ID,
-                well_known::ANONYMOUS_ROLE_NAME.to_string(),
+                well_known::ANONYMOUS_MACHINE_NAME.to_string(),
+                well_known::ANONYMOUS_ROLE_LABEL.to_string(),
             ),
             "authenticated" => (
                 well_known::AUTHENTICATED_ROLE_ID,
-                well_known::AUTHENTICATED_ROLE_NAME.to_string(),
+                well_known::AUTHENTICATED_MACHINE_NAME.to_string(),
+                well_known::AUTHENTICATED_ROLE_LABEL.to_string(),
             ),
             _ => (
                 ids.id("role", &id),
+                // Drupal's role id is already a machine name: kept as it is
+                // when it fits ours, derived (and reported) when it does not.
+                if crate::models::role::is_valid_machine_name(&id) {
+                    id.clone()
+                } else {
+                    report.unmapped(
+                        "role_machine_name_derived",
+                        "role id is not a valid machine name here, one was derived from it",
+                        &id,
+                    );
+                    crate::models::role::machine_name_from_label(&id)
+                },
                 text(data, "label").unwrap_or_else(|| id.clone()),
             ),
         };
@@ -299,19 +319,21 @@ fn roles(
                 );
             }
         }
-        if data.get("is_admin").and_then(PhpValue::as_bool) == Some(true) {
-            kept.insert("administer site".to_string());
+        let is_admin = data.get("is_admin").and_then(PhpValue::as_bool) == Some(true);
+        if is_admin {
             report.note(
                 "admin_role",
-                "an is_admin role is granted administer site",
+                "an is_admin role carries over as a role with the every permission setting",
                 &id,
             );
         }
         out.push(RoleFile {
             id: uuid,
+            machine_name,
             name: role_name,
             created: FIXED_TIME.to_string(),
             permissions: kept.into_iter().collect(),
+            is_admin,
         });
         report.mapped("roles");
     }

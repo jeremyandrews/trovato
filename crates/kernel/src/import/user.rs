@@ -11,8 +11,8 @@
 //! a Drupal hash is stored as given and replaced by an Argon2id hash on the
 //! account's first sign in. Anything else is refused, never stored,
 //! and never echoed. No `tap_user_register`: a migrated account gets no
-//! welcome mail. Roles are granted by name; none is taken away, and the
-//! superuser flag is not something a file can set.
+//! welcome mail. Roles are granted by name, the administrator role like any
+//! other (an import runs with an operator's authority); none is taken away.
 //!
 //! Not through `UserService` (no tap, the file's id and date, one
 //! transaction), but with the same security events it writes, built by the
@@ -81,7 +81,6 @@ impl StoredUser {
             name: &self.name,
             mail: &self.mail,
             status: self.status,
-            is_admin: false,
         }
     }
 }
@@ -183,13 +182,13 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     let mut roles = Vec::new();
     for role in &r.roles {
         let id: Option<Uuid> = if run.tenant == crate::models::tenant::DEFAULT_TENANT_ID {
-            sqlx::query_scalar("SELECT id FROM roles WHERE name = $1 AND tenant_id IS NULL")
+            sqlx::query_scalar("SELECT id FROM roles WHERE machine_name = $1 AND tenant_id IS NULL")
                 .bind(role)
                 .fetch_optional(&mut *run.tx)
                 .await
         } else {
             // A site's account holds the site's own roles.
-            sqlx::query_scalar("SELECT id FROM roles WHERE local_name = $1 AND tenant_id = $2")
+            sqlx::query_scalar("SELECT id FROM roles WHERE machine_name = $1 AND tenant_id = $2")
                 .bind(role)
                 .bind(run.tenant)
                 .fetch_optional(&mut *run.tx)
@@ -232,7 +231,15 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         return Ok(Outcome::Unchanged);
     }
 
-    if stored.is_some() {
+    if let Some(before) = &stored {
+        // Blocking the last active holder of an administrator role is refused
+        // here as everywhere else. Only a status change can do it, so an
+        // update that leaves the status alone neither takes the lock nor counts.
+        let guard = if before.status != wanted.status {
+            Some(crate::models::role::AdminGuard::begin(&mut run.tx).await?)
+        } else {
+            None
+        };
         // `pass_changed` only moves when the hash actually changes (compared
         // to `pass` as the row held it before this statement, which is what
         // every expression in its `SET` list reads from); a re-import that
@@ -255,11 +262,14 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         .execute(&mut *run.tx)
         .await
         .context("failed to update the user")?;
+        if let Some(guard) = guard {
+            guard.finish(&mut run.tx, "blocking this user").await?;
+        }
     } else {
         sqlx::query(
-            "INSERT INTO users (id, name, pass, mail, is_admin, status, created, display_name, \
+            "INSERT INTO users (id, name, pass, mail, status, created, display_name, \
              pass_changed, tenant_id) \
-             VALUES ($1, $2, $3, $4, false, $5, to_timestamp($6), $7, \
+             VALUES ($1, $2, $3, $4, $5, to_timestamp($6), $7, \
                       CASE WHEN $3 = '' THEN NULL ELSE NOW() END, $8)",
         )
         .bind(r.id)
@@ -349,7 +359,7 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
 /// something stored still points at it (an item, a revision, a comment, a
 /// file it owns, or one of the two administrative provenance columns
 /// `User::delete_in` otherwise clears silently) or it is the site's one
-/// remaining active superuser, in which case the import fails naming the
+/// remaining active administrator, in which case the import fails naming the
 /// record, and nothing is written (`docs/design/import.md`, "Delete"). Every
 /// other deletion path (`UserService::delete`, the admin delete button) hands
 /// referencing rows to the anonymous author instead of refusing; import does
@@ -363,30 +373,18 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
 pub(crate) async fn delete_user(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
     refuse_other_tenant(run, id).await?;
-    let stored: Option<(bool, i16)> = sqlx::query_as(
-        "SELECT is_admin, status FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
-    )
-    .bind(id)
-    .bind(run.tenant)
-    .fetch_optional(&mut *run.tx)
-    .await
-    .context("failed to look up the user")?;
-    let Some((is_admin, status)) = stored else {
+    let stored: Option<i16> =
+        sqlx::query_scalar("SELECT status FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(run.tenant)
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to look up the user")?;
+    if stored.is_none() {
         return Ok(Outcome::Unchanged);
-    };
-    // The same guard the admin delete button applies
-    // (`routes::user_delete::blocks_last_admin`): a site with no active
-    // administrator cannot be administered back into having one. A count
-    // that cannot be read refuses, the same fail-closed choice that guard
-    // makes.
-    if is_admin && status == 1 {
-        let active_admins = run.state.users().active_admin_count().await.unwrap_or(0);
-        if crate::routes::user_delete::blocks_last_admin(true, active_admins) {
-            anyhow::bail!(
-                "user {id} is the site's last active superuser and cannot be deleted by import"
-            );
-        }
     }
+    // The last active holder of an administrator role is refused by
+    // `User::delete_in` itself, with its reason, as it is on every path.
     for (table, column, what) in USER_REFERENCES {
         let sql = format!("SELECT 1 FROM {table} WHERE {column} = $1 LIMIT 1");
         let referenced: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))

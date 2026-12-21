@@ -206,7 +206,7 @@ const LEDGER_TABLES: &[&str] = &[
 /// A pool whose `search_path` puts a fresh copy of the four search index
 /// tables ahead of `public`, dropped when the test ends.
 async fn isolated_ledger(db: &PgPool) -> PgPool {
-    isolated_ledger_with(db, 4).await
+    isolated_ledger_with(db, 3).await
 }
 
 /// [`isolated_ledger`] with a pool of `connections`.
@@ -1219,6 +1219,9 @@ async fn assert_equals_full_build(db: &PgPool, pool: &PgPool, out: &Path, site: 
     build(&fork, &full_out, &site.docs())
         .await
         .expect("the full build of the same state");
+    // Its connections go now: a gate forks once per assertion, and a pool left open
+    // until the test ends is what ran the server out of connections.
+    fork.close().await;
     let ours = decoded(&read_published(out).expect("the incremental index reads"));
     let theirs = decoded(&read_published(&full_out).expect("the full index reads"));
     assert_eq!(
@@ -1528,6 +1531,9 @@ async fn queries_match_a_full_build(
     build(&fork, &full_out, &site.docs())
         .await
         .expect("full build");
+    // Its connections go now: a gate forks once per assertion, and a pool left open
+    // until the test ends is what ran the server out of connections.
+    fork.close().await;
     let ours = run_queries(node, &read_bundle(out).unwrap(), language, queries);
     let theirs = run_queries(node, &read_bundle(&full_out).unwrap(), language, queries);
     for query in queries {

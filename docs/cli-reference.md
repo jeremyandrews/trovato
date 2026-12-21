@@ -28,20 +28,21 @@ account; the content importer keeps each record's own author.
 | `trovato migrate` | Apply pending kernel and plugin migrations. |
 | `trovato plugin new <name>` | Scaffold a plugin under `plugins/`. |
 | `trovato plugin list` | List discovered plugins and their status. |
-| `trovato plugin install <name>` | Run a plugin's migrations and enable it. |
+| `trovato plugin install <name>` | Run a plugin's migrations and enable it: its `tap_install`, then `tap_enable`, run. |
 | `trovato plugin migrate [<name>]` | Run pending migrations for one plugin, or all. |
-| `trovato plugin enable <name>` / `disable <name>` | Change a plugin's stored status (servers apply it on restart). |
+| `trovato plugin enable <name>` / `disable <name>` | Change a plugin's stored status (servers apply it on restart), calling its `tap_enable` (after its pending migrations, and `tap_install` on a first enable) or `tap_disable`. A failed `tap_enable` leaves it disabled and is the command's error; a failed `tap_disable` is printed and the plugin is disabled anyway. When the plugins cannot be loaded, `disable` still stores the plugin disabled, without its `tap_disable`, and says so. |
+| `trovato plugin uninstall <name>` | Uninstall a disabled plugin: its `tap_uninstall` runs, then the tables its applied migrations created are dropped and those migrations forgotten. It stays installed and disabled; enabling it again sets it up afresh. Refused while it is enabled, and when the tables cannot be known (its files are gone or a migration cannot be read). |
 | `trovato config export [<dir>] [--clean] [--site <name>]` | Export configuration to YAML; with `--site`, one site's own configuration only. |
 | `trovato config import [<dir>] [--dry-run] [--site <name>]` | Import configuration from YAML; with `--site`, into that site and nowhere else. |
 | `trovato install --admin-user <user> [--admin-mail <address>] --admin-password-stdin --site-name <name> [--site-mail <address>]` | Create the first administrator and complete the site step, with no browser involved. Idempotent: does nothing on an already installed site. |
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
 | `trovato user reset-password <user> [<password>] [--site <name>]` | Set a password (read from stdin if omitted) and end the user's sessions. With `--site`, the account of that site; without it, the network's. |
 | `trovato user replay-erasures` | Delete again every account the erasure ledger lists that exists in the database. Run it right after restoring a backup. See [data retention](deployment/data-retention.md). |
-| `trovato user role-add <user> <role>` / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. |
+| `trovato user role-add <user> <role>` (alias `grant-role`) / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. `role-add <user> <role>` with a role that has the every permission setting (`administrator` unless an ordinary role already held the name) is the way back in when no active user holds an administrator role; it needs shell access. `role-remove` refuses to take the last administrator role from the last active holder. |
 | `trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]` | Create a site, seed its owner, author and moderator roles, and create the owner as an account of the site (no password) holding `owner`. |
 | `trovato site domain add <machine_name> <hostname>` | Route a further host name to an existing site; only `default` may take the `BASE_DOMAIN` apex. |
 | `trovato site domain primary <machine_name> <hostname>` / `remove <machine_name> <hostname>` | Make one of a site's domains its primary (the address its links name), or remove a domain that is not the primary; each says whether anything changed. |
-| `trovato site plugin enable <machine_name> <plugin>` / `disable <machine_name> <plugin>` | Switch a `site_choice` or `operator_assigned` plugin on one site, live; enabling is refused when another plugin on the site serves one of its route shapes. |
+| `trovato site plugin enable <machine_name> <plugin>` / `disable <machine_name> <plugin>` | Switch a `site_choice` or `operator_assigned` plugin on one site, live; enabling is refused when another plugin on the site serves one of its route shapes. The plugin's `tap_enable` or `tap_disable` runs on that site alone. |
 | `trovato site member add <machine_name> <username_or_email> --role <role>...` / `member list <machine_name>` | Add an account to a site holding one or more of its roles (the same answer whether or not the account exists); list the site's members. |
 | `trovato site role add <machine_name> <role> [--permission <p>]...` | Add a role of the site's own, or permissions to one; a network only permission is refused. Prints `grants added: <n>`. |
 | `trovato site role list <machine_name> [<role>] [--json]` | List the site's own roles and their permissions, one grant a line, sorted. |
@@ -58,6 +59,7 @@ account; the content importer keeps each record's own author.
 | `trovato cache clear [--kind <kind>]...` | Tell every running server to drop its in-memory caches (all kinds, or the ones named). |
 | `trovato item revision-delete <item> <revision>` | Delete a past revision of an item. |
 | `trovato item delete <id>...` | Delete items through the kernel's delete, as the admin delete button does. |
+| `trovato aggregates rebuild [<name>] [--site <name>]` | Recount the aggregate store (`tagged`: published items per tag) and rewrite the tag index from the items' fields, for every site or one; online, idempotent. |
 | `trovato references rebuild [--site <name>]` | Rewrite the item reference index (which items reference which) from the items' fields, for every site or one; online, idempotent. |
 | `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
@@ -117,10 +119,10 @@ other commands refuse to run on a kernel schema that is behind, and say so.
 Once it is current, `plugin install`, `plugin migrate` and `config import`
 apply the plugin migrations they need, under the lock.
 
-With `MIGRATE_ON_START=false`, enabling a plugin whose migrations never ran
-(`plugin enable`, or the admin UI) leaves every server that restarts
-afterwards not ready until `trovato migrate` runs. Run it right after the
-enable.
+Enabling a plugin (`plugin enable`, the admin UI, a config import) runs its
+pending migrations first, under the lock, so its `tap_enable` finds its
+tables and a server that restarts afterwards has nothing left to apply for
+it, `MIGRATE_ON_START=false` or not.
 
 See [docs/deployment/upgrades.md](deployment/upgrades.md).
 
@@ -217,7 +219,7 @@ printf '%s\n' "$NEW_PASSWORD" | trovato user create ada --mail ada@example.com -
 It must be 12 to 128 characters, as on the form. With `--no-password` nothing
 is read and the account has no password: it cannot sign in until
 `trovato user reset-password <user>` or a password reset sets one.
-`--blocked` creates the account blocked. The command never creates a superuser.
+`--blocked` creates the account blocked. The command never creates an administrator.
 
 At a terminal the password is not shown as it is typed.
 
@@ -380,8 +382,8 @@ type maps to them by name there.
   prints `grants removed: <n>`, the grants it held; a rerun prints
   `grants removed: 0`. Without `--permission` it deletes a role the site
   added, with its grants and every member's assignment of it. The roles
-  every site has, `owner`, `author`, `moderator`, `anonymous user` and
-  `authenticated user`, are refused with the reason; take permissions from
+  every site has, `owner`, `author`, `moderator`, `anonymous` and
+  `authenticated`, are refused with the reason; take permissions from
   them instead. When a role or grant is removed the command sends a purge
   to the configured edge cache plugin before it exits.
 - `disable` makes the site answer `503` "not available" to every visitor but
@@ -655,6 +657,38 @@ not this item's, or one that does not exist.
 
 Bumps the `Items` cache generation, the same as any other write to an item or
 its revisions, so a running server's cached copy of the item drops.
+
+## `trovato aggregates rebuild`
+
+```
+trovato aggregates rebuild [<name>] [--site <machine_name>]
+```
+
+Recounts the aggregate store (`item_aggregate`: counts of items kept as the
+items change, one row per name, key and scope) from its source. Its one name
+so far is `tagged`, the published Live content items holding each tag, which
+moves with the tag index (`item_tag_index`, the ordered copy a tag page reads
+by cursor). Every item write keeps both exact in its own transaction, so this
+is for after the upgrade that adds them (they start empty), after a rollback
+and upgrade again, after a type's field definitions change which fields hold
+tags, and for repair.
+
+For `tagged` it first rewrites the tag index from the items' fields, 1,000
+items per transaction with the batch's rows locked, then walks the tags by
+id and recounts each in its own short transaction: it locks the count's row,
+counts the tag's index rows, and writes the count. A save that moves the
+count meanwhile waits for that lock or is already in the count, so nothing is
+lost or counted twice: it runs on a live site, and a second run changes
+nothing. Without a name it rebuilds every name; without `--site`, every site,
+and it then deletes the counts of tags that no longer exist. It prints:
+
+```
+Indexed the tags of 1204 items.
+Recounted 37 keys of 'tagged'.
+```
+
+A failure stops the run with a nonzero exit; what was rebuilt before it stays
+written, and running it again starts over.
 
 ## `trovato references rebuild`
 

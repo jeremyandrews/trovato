@@ -214,6 +214,10 @@ pub(super) fn write_error(e: anyhow::Error) -> ToolError {
             .join("; ");
         return ToolError::invalid(format!("/fields/{first}"), message);
     }
+    // A media item saved in a stage, or moved to one: media are Live only.
+    if let Some(refused) = e.downcast_ref::<crate::content::media::MediaLiveOnly>() {
+        return ToolError::conflict(refused.to_string(), None);
+    }
     match e.downcast_ref::<WriteDenied>() {
         Some(denied) => ToolError::forbidden(denied.to_string()),
         None => internal(e),
@@ -1640,5 +1644,21 @@ mod write_error_tests {
             }
             other => panic!("expected an input error, got {other:?}"),
         }
+    }
+
+    /// A media item saved in a stage is a conflict that says media are Live
+    /// only, never an internal failure.
+    #[test]
+    fn a_media_item_in_a_stage_is_a_conflict() {
+        match super::write_error(crate::content::media::MediaLiveOnly.into()) {
+            ToolError::Conflict { message, .. } => {
+                assert!(message.contains("Live only"), "{message}");
+            }
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+        let status = super::write_error(crate::content::media::MediaLiveOnly.into())
+            .to_app_error()
+            .status();
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
     }
 }

@@ -221,11 +221,11 @@ pub(crate) async fn write_document(
     user: &User,
     out: &mut (impl Write + Send),
 ) -> Result<()> {
-    let roles: Vec<_> = Role::get_user_roles(&mut *conn, user.id)
-        .await?
-        .into_iter()
-        .map(|r| r.name)
-        .collect();
+    let held = Role::get_user_roles(&mut *conn, user.id).await?;
+    // The export format keeps `account.is_admin`: true when the account holds
+    // a role with the every permission setting.
+    let administrator = held.iter().any(|r| r.is_admin);
+    let roles: Vec<_> = held.into_iter().map(|r| r.name).collect();
     let sessions: Vec<_> = sessions
         .list(user.id)
         .await?
@@ -262,7 +262,7 @@ pub(crate) async fn write_document(
         "account": {
             "id": user.id, "username": user.name, "email": user.mail, "url": profile,
             "created": user.created.timestamp(), "last_login": user.login.map(|t| t.timestamp()),
-            "status": user.status, "is_admin": user.is_admin
+            "status": user.status, "is_admin": administrator
         },
         "consent": {
             "given": user.consent_given,
@@ -533,8 +533,11 @@ impl ArchiveWorker {
         if let Some(mail) = &self.mail
             && !user.mail.trim().is_empty()
         {
-            let address = crate::tenant_scope::tenant().and_then(|id| self.domains.address_of(id));
-            let base = crate::tenant_scope::base_url_for(&self.site_url, address.as_deref());
+            // A site's job gets the marker, filled with its primary domain when the
+            // mail is sent; the network and a single site keep this worker's `SITE_URL`.
+            let base = Some(mail.link_base())
+                .filter(|base| base.contains(crate::services::email::SITE_URL_MARKER))
+                .unwrap_or_else(|| self.site_url.clone());
             let text = format!(
                 "{subject}. {message}\n\nSign in at {}/user/data-export",
                 base.trim_end_matches('/')

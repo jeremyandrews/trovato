@@ -27,7 +27,16 @@ const BACKGROUND_TAPS: &[&str] = &[
     "tap_timer",
     // The account export runs in a queued job (B382b).
     "tap_user_export",
+    // Lifecycle setup and teardown, like `tap_install` (B611a).
+    "tap_enable",
+    "tap_disable",
+    "tap_uninstall",
 ];
+
+/// The lifecycle taps whose guest error text the caller reads: an `Err` from
+/// `tap_enable` is the reason shown when an enable is refused, and from
+/// `tap_disable` and `tap_uninstall` the reason logged and shown (B611a).
+const LIFECYCLE_TAPS: &[&str] = &["tap_enable", "tap_disable", "tap_uninstall"];
 
 /// One handler's outcome from [`TapDispatcher::dispatch_each`].
 #[derive(Debug, Clone)]
@@ -299,6 +308,85 @@ impl TapDispatcher {
     }
 }
 
+/// What became of a lifecycle tap (`tap_enable`, `tap_disable`,
+/// `tap_uninstall`) called on one plugin ([`TapDispatcher::call_lifecycle`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LifecycleCall {
+    /// The tap returned `Ok`.
+    Done,
+    /// The plugin does not implement the tap.
+    NotImplemented,
+    /// The tap returned `Err(reason)`, or the call failed (a trap, the CPU or
+    /// wall clock budget): the reason, as the operator is shown it.
+    Failed(String),
+}
+
+impl LifecycleCall {
+    /// The failure's reason, `None` for a tap that returned `Ok` or is not
+    /// implemented.
+    pub fn failure(&self) -> Option<&str> {
+        match self {
+            Self::Failed(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+impl TapDispatcher {
+    /// Call the lifecycle tap `tap_name` on `plugin`, a plugin compiled with
+    /// this dispatcher's engine, whether or not it is one of the plugins this
+    /// dispatcher was built with: enabling a plugin calls `tap_enable` before
+    /// any server has loaded it. The tap runs whatever site the current scope
+    /// is; the per site plugin filter of [`TapRegistry::get_handlers`] does
+    /// not apply, since the caller has already decided where it runs.
+    pub async fn call_lifecycle(
+        &self,
+        plugin: &Arc<CompiledPlugin>,
+        tap_name: &str,
+        state: RequestState,
+    ) -> LifecycleCall {
+        if !plugin.info.taps.implements.iter().any(|t| t == tap_name) {
+            return LifecycleCall::NotImplemented;
+        }
+        let handler = TapHandler {
+            plugin: Arc::clone(plugin),
+            weight: plugin.info.taps.weight,
+        };
+        match self.invoke_handler(tap_name, "{}", &handler, state).await {
+            Ok(_) => LifecycleCall::Done,
+            Err(ExportCallError::ExportMissing) => {
+                warn!(
+                    plugin = %plugin.info.name,
+                    tap = %tap_name,
+                    "plugin declares a lifecycle tap it does not export"
+                );
+                LifecycleCall::NotImplemented
+            }
+            Err(ExportCallError::Failed(cause)) => {
+                match cause.downcast_ref::<QueueGuestFailure>() {
+                    Some(guest) => {
+                        warn!(
+                            plugin = %plugin.info.name,
+                            tap = %tap_name,
+                            reason = %guest.0,
+                            "lifecycle tap returned an error"
+                        );
+                        LifecycleCall::Failed(guest.0.clone())
+                    }
+                    None => {
+                        error!(plugin = %plugin.info.name, tap = %tap_name, error = %cause, "lifecycle tap failed");
+                        LifecycleCall::Failed(format!("{cause:#}"))
+                    }
+                }
+            }
+            Err(e) => {
+                error!(plugin = %plugin.info.name, tap = %tap_name, error = %e, "lifecycle tap failed");
+                LifecycleCall::Failed(e.to_string())
+            }
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct QueueGuestFailure(String);
@@ -545,6 +633,7 @@ async fn call_export_in_store(
         func,
         input_json,
         export == "tap_queue_worker",
+        LIFECYCLE_TAPS.contains(&export),
     )
     .await
     .map_err(|e| {
@@ -588,6 +677,7 @@ async fn call_export_function(
     func: TypedFunc<(i32, i32), i64>,
     input_json: &str,
     queue_worker: bool,
+    lifecycle: bool,
 ) -> Result<String> {
     let memory = instance
         .get_memory(&mut *store, "memory")
@@ -666,9 +756,12 @@ async fn call_export_function(
     let output_len = (result & 0xFFFFFFFF) as i32;
 
     let failed = output_len < 0;
-    // Only the queue consumes guest error text. Other exports keep their
-    // existing numeric diagnostic, including plugin to plugin calls.
-    if failed && !queue_worker {
+    // Two callers consume guest error text: the queue worker and the
+    // lifecycle taps (`tap_enable`, `tap_disable`, `tap_uninstall`), whose
+    // reason the operator is shown. Both carry it as a `QueueGuestFailure`.
+    // Other exports keep their existing numeric diagnostic, including plugin
+    // to plugin calls.
+    if failed && !queue_worker && !lifecycle {
         anyhow::bail!("tap returned error code: {output_len}");
     }
     let output_len = output_len.unsigned_abs() as usize;

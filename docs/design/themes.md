@@ -211,6 +211,90 @@ that follows the reader. Accessibility is a design input, not an audit:
 visible focus, a skip link, landmarks, navigation that works by keyboard and
 screen reader, and forced colours support. That is the design below.
 
+## Regions
+
+*Added by BG101.* A region is a place on the page a tile can be put. Before
+this change the kernel kept the list in three places that disagreed (the tile
+form offered five, `routes/helpers.rs` drew four, `page.html` knew four), so a
+tile placed in Content top or Content bottom was saved and never shown. The
+theme now declares its regions, and everything that needs the list asks the
+active theme.
+
+### Survey
+
+Read from each system's documentation; region names are the ones the
+documentation or the default theme uses.
+
+| System | What it offers | Taken |
+|---|---|---|
+| Olivero (a front end default theme) | `social`, `header`, `primary_menu`, `secondary_menu`, `hero`, `highlighted`, `breadcrumb`, `content_above`, `content`, `sidebar`, `content_below`, `footer_top`, `footer_bottom` | `hero`, `breadcrumb`, `content_top` and `content_bottom` (above and below), `footer_top`, `footer_bottom`, a sidebar |
+| Claro (an admin theme) | `header`, `pre_content`, `breadcrumb`, `highlighted`, `help`, `content`, `page_top`, `page_bottom`, `sidebar_first` | `breadcrumb`; `pre_content` is `content_top`; `highlighted` and `help` are the page's status messages, which Trovato draws from `messages`, not from a region |
+| WordPress block themes | Template parts `header` and `footer`; a theme may add its own parts; classic themes register widget areas (a `sidebar`, `footer-1` to `footer-4`) | `header`, `footer`, a sidebar, footer rows |
+| Ghost | No regions; fixed header and footer navigation, an announcement bar, a secondary navigation | `top_bar` (the announcement bar) |
+| Squarespace 7.1 | Announcement bar, header, footer, a sidebar for posts, a footer with several blocks | `top_bar`, `header`, `footer`, a sidebar |
+
+Every system has a header, a footer and one sidebar; the ones with a front
+page feature have a `hero`; other systems let a theme add more.
+No region most of them ship was left out: `social` is a menu tile in `header`
+or `footer`, and `highlighted` is the status messages.
+
+### The standard set
+
+Every built in theme supports all twelve. The names that exist today keep
+them, so no placement moves.
+
+| Machine name | Label | Landmark | Where |
+|---|---|---|---|
+| `top_bar` | Top bar | none | a thin strip above the header (notices, utility links) |
+| `header` | Header | banner (the page's `header`) | beside the site name and logo |
+| `navigation` | Navigation | `nav`, labelled | under the header |
+| `hero` | Hero | `section`, labelled | full width under the navigation, for a front page feature |
+| `breadcrumb` | Breadcrumb | `nav`, labelled `Breadcrumb`, `aria-current` on the last crumb | top of the main column, with the page's trail |
+| `content_top` | Content top | none | above the page content |
+| `content_bottom` | Content bottom | none | below the page content |
+| `sidebar` | Sidebar | `aside`, labelled (`complementary`) | the first sidebar |
+| `sidebar_second` | Second sidebar | `aside`, labelled | the second sidebar |
+| `footer_top` | Footer top | contentinfo (the page's `footer`) | above the footer's main row |
+| `footer` | Footer | contentinfo | the footer's main row |
+| `footer_bottom` | Footer bottom | contentinfo | small print, legal |
+
+There is one `header` element (the banner) and one `footer` (contentinfo) in
+`base.html`; the footer rows are plain boxes inside that one footer, never
+three landmarks. With neither sidebar the main column fills the width; with
+one or two they sit beside it, and below 768 px they stack after the content.
+A region with no visible tile emits no markup at all.
+
+### How a theme declares regions
+
+`theme.toml` takes `[[regions]]` tables, each with `name`, `label` and an
+optional `landmark` (`region` by default; `complementary`, `navigation`,
+`banner`, `contentinfo` or `none`). A theme inherits its base's regions
+(the stock theme's twelve, for a theme whose base is stock) and adds its own;
+a region named like an inherited one replaces its label and landmark in
+place. A name must be lowercase letters, digits and underscores.
+
+The page draws a region declared beyond the standard set after Content
+bottom (the `extra_regions` block), unless the theme's own layout empties
+that block and places it with
+`{% set region_name = "promo" %}{% include "elements/region.html" %}`.
+
+### What the kernel does
+
+- The page context carries `regions` (machine name to the tiles' HTML, left
+  out when empty) and `region_list` (the declared regions in order).
+  `header_tiles`, `navigation_tiles`, `sidebar_tiles` and `footer_tiles` are
+  still filled for one release and go in the next (UPGRADING.md).
+- One statement, `Tile::list_active`, loads every active tile of the page's
+  stage; the page groups them by region and judges visibility as before.
+- The tile form's region select lists the active theme's regions with their
+  labels. A tile in a region the theme does not declare is kept, listed on the
+  tiles page as "Not shown by this theme", and drawn again when a theme that
+  declares the region is enabled. Switching themes never rewrites a placement.
+- Hosted: tiles stay per site (`tile.tenant_id`), and the region list is the
+  site's own theme's.
+- The stylesheet gives every region a style in light and dark; a test fails a
+  theme in the repository that lacks a standard region.
+
 ## Design principles
 
 1. **Smallest design that gives variety.** Seven themes times three palettes
@@ -384,6 +468,7 @@ extra_only = false                              # true: offered only through a s
 font_budget_kb = 120                            # at most 250, with a reason when over 120
 font_budget_reason = ""
 # titles_per_page = 30                         # a `titles` front page lists this many, 1 to 50; 10 when left out
+demo_site = "sailing"                           # the demo site the signature is drawn for; see below
 
 [options]
 sidebar = ["none", "right"]
@@ -411,6 +496,20 @@ name = "Bonaccia"          # shown with a plain description to the owner
 A manifest that names an option value outside the kernel enum, more than
 three structural values, or a default outside its own list is refused with a
 warning at discovery, the same way a manifest that does not parse is today.
+
+`demo_site` names the site of `trovato generate --demo themes` (`sailing`,
+`family`, `kernel`, `photos`, `magazine` or `venue`) whose front page the
+theme's signature is drawn for, which its gallery screenshots and the
+`Theme accessibility` job use. A child takes its base's unless it names its
+own. The kernel ignores the key, as it ignores every top level key it does
+not read; `generate::demo`'s unit test refuses a theme under `themes/` that
+names no site the generator writes, directly or through its base, and
+`tests/theme-a11y/scripts/manifest.test.mjs` checks that the job's own reader
+(`specs/manifest.mjs`) resolves one for each. The job runs one shard for
+every directory under `themes/` with a `theme.toml`, so a new theme needs no
+edit to a shared test or workflow file (BG106g). The farm stay's own checks
+(`venue.spec.mjs`) read Locanda's markup, so they run for Locanda or a child
+of it drawn for `venue`.
 
 **Storage.** Per site, in `site_config` under BG4c's `(tenant_id, key)`:
 
@@ -655,6 +754,8 @@ scheduled theme changes, settings import and export (BL candidates later).
 
 ### Colour and contrast (part (d))
 
+Stock uses palette tokens for its chrome. The header tints the header surface and the footer reverses page and text.
+
 - Each palette is designed in **OKLCH** for light and dark and defines these
   tokens per mode: `--page`, `--surface` (cards), `--surface-quote`,
   `--surface-code`, `--surface-header`, `--text`, `--text-muted`,
@@ -769,16 +870,8 @@ scheduled theme changes, settings import and export (BL candidates later).
     `--text-muted` sits on), with the least share of `--text` that reaches
     4.5:1 against every surface in both modes, declared once.
   - `--code-punctuation` is `--text` (`--gray-900`).
-
-  They are derived when the sheet compiles, never written in `theme.toml`.
-  The stock theme, which has one mode, gives `--code-l`, `--code-c`,
-  `--code-comment` and `--code-keyword` fixed values in `base.css`: its
-  `--primary` is `theme.css`'s #6366f1, which reads 4.27:1 on its greys, so
-  the keyword is its own indigo. They are held to 4.5:1 on the page and
-  card greys of `base.css` alone and of `base.css` under `theme.css`, and
-  on the darkest point of `theme.css`'s background mesh (#ecedfa, where
-  its first gradient's centre lies over the faint third, at any viewport;
-  stock's `pre` has no background, so code sits on the mesh). A test
+  Stock uses these same values in both modes. Without a site sheet,
+  administration pages use the component sheet defaults. A test
   holds every role of every palette, in both modes and with every
   accent of the colour vision test, to 4.5:1 on every surface, and asserts
   the sheet itself sets the values a palette must set. Tokens differ by hue
@@ -794,15 +887,15 @@ Any theme with palettes takes an owner's own colours in place of them: three
 light mode colours, `page`, `text` and `accent`, each `#rrggbb`, stored as
 `custom_palette` (empty is off). The `palette` setting stays as it was, so
 turning them off returns to it, and `accent` still adjusts on top of the
-derived accent exactly as on a theme palette. What is stored is the input;
-the palette is derived wherever it is needed (`theme/derive.rs`, pure
-functions), like the adjusted accent.
+derived accent exactly as on a theme palette (the customise screen stores
+`accent` as `""` while own colours are on; see part two below). What is
+stored is the input; the palette is derived wherever it is needed
+(`theme/derive.rs`, pure functions), like the adjusted accent.
 
-A theme without palettes (stock) refuses them, as it refuses `palette`:
-its own CSS draws fixed colours (a frosted white header, a dark footer, the
-hero gradients) that no palette's tokens are checked against, so the
-derived `--gray-400` came out at about 2.4:1 on stock's footer. A theme's
-`[defaults]` may not set `custom_palette` either: a theme offers palettes
+Stock accepts the same three colours as Foglio. A theme based directly on
+stock that declares no palettes refuses them, as it refuses `palette`: its
+own CSS draws fixed colours that no palette's tokens are checked against.
+A theme's `[defaults]` cannot set `custom_palette`. A theme offers palettes
 by name, and own colours are the owner's.
 
 **Derivation.** In OKLCH, from the light page `P`, text `T` and accent `A`:
@@ -1268,7 +1361,7 @@ while BG27kb is still in progress; (n5) is the only part that waits on it.
   kernel schema does not have.
 - A child theme is no longer needed for brand colours on a theme with
   palettes: any site using it sets its own (`custom_palette`, "An owner's
-  own palette"); stock takes none. A child is still for
+  own palette"). A child is still for
   what settings cannot say: template overrides (a wordmark that is
   markup), its own CSS, options narrowed and defaults changed, and named
   palettes it offers to every site that uses it.
@@ -1411,7 +1504,8 @@ and "Customise" and "Use this theme" buttons.
   A control change announces nothing by itself, except through one
   `role="status"` region, present and empty (never hidden) from page load,
   which receives the sentence when the kernel changed the owner's choice (an
-  adjusted accent, code switched to the system monospace) and the outcome of
+  adjusted accent, own colours moved or refused, code switched to the system
+  monospace) and the outcome of
   Save, Discard and Reset. "Phone" and "Desktop" are a radio pair; "Dark" is a
   separate toggle button with `aria-pressed`. The preview frame has a title
   ("Preview of your site with unsaved changes").
@@ -1455,7 +1549,7 @@ and "Customise" and "Use this theme" buttons.
 - The preview page carries no inline style.
 - **The one frame override.** Only the `GET /_theme/preview` handler may send
   `X-Frame-Options: SAMEORIGIN` and `frame-ancestors 'self'`. It does so by
-  inserting a response *extension* (`FramePolicy::SameOrigin`, a struct with a
+  inserting a response *extension* (`FramePolicy::same_origin()`, a struct with a
   private field and a `pub(crate)` constructor in `security_headers.rs`; a
   layer that rebuilds the response drops it and so fails safe to `DENY`, and
   the route test runs through the full router stack), not a header, so no
@@ -2338,7 +2432,7 @@ assertion is shown failing in the pull request, then restored).
 | (e) | `static/fonts/metrics.toml` matches the font files it describes (the test recomputes the overrides from each file). |
 | (j) | Upload ownership: before BG4e merges, an upload setting written on any site but the default tenant's is refused; a deleted file, an SVG, an oversized image and another user's unattached upload are each refused; once BG4e merges, a file id from another site (by id guess or by replay) is refused, added in part (j) then; a dark mode without a dark logo renders the name as text. |
 | (j) | Serving: an unreferenced `Permanent` file stays 404 to anonymous; the current logo is 200 on its own site's host and 404 on another site's host; a replaced logo stops being served. |
-| (k) | The customise screen: every control reachable and operable by keyboard, no control change announces anything except through the one status region, which speaks only for an adjusted accent, a code font switch, and Save, Discard or Reset, axe clean. |
+| (k) | The customise screen: every control reachable and operable by keyboard, no control change announces anything except through the one status region, which speaks only for an adjusted accent, own colours moved or refused, a code font switch, and Save, Discard or Reset, axe clean. |
 | (l) | The frame override stays on one route; the preview stylesheet is never public (anonymous gets 403), never cached (`no-store`), never in the memory cache. |
 | (l) | `?path=/user/tokens`, `/admin`, `//x` and `/_theme/preview.css` are each refused by the preview route. |
 
@@ -3175,13 +3269,14 @@ export DATABASE_URL=postgres://…/theme_check TENANT_RESOLUTION_METHOD=host \
 tests/theme-a11y/scripts/seed-site.sh
 target/debug/trovato serve &          # PORT 3000, or set THEME_A11Y_PORT
 cd tests/theme-a11y && npm ci && npx playwright install chromium
-THEME_SITE=family npm test            # the demo site the theme is drawn for
+npm test                              # THEME_SITE=family overrides demo_site
 node scripts/summary.mjs              # the axe and performance tables
 ```
 
-`THEME_SITE` names the demo site whose front page, search and account pages
-are checked (`sailing`, `family`, `kernel`, `photos` or `magazine`); a theme
-the job already knows needs none. The theme is found as the kernel finds it,
+The demo site whose front page, search and account pages are checked is the
+theme's `demo_site` (`sailing`, `family`, `kernel`, `photos`, `magazine` or
+`venue`), or its base's; `THEME_SITE` overrides it, and a theme with neither
+stops the run naming the key to add. The theme is found as the kernel finds it,
 in each `THEMES_DIR` entry with a later one winning, and its palettes, fonts,
 defaults and font budget are read from its `theme.toml` and, for what a
 child leaves out, its base's. `THEME_PALETTES` (`bianco,seppia`) narrows
@@ -3370,7 +3465,7 @@ is not on `main` yet. syntect's default syntaxes have no TOML, so a fenced
 
 **Facts rechecked on `origin/main` at `eb290c31` (2026-12-16).** As the
 sections above describe them, with these differences from the task: the
-only shipped theme is Foglio (`bianco`, `seppia`, `inchiostro`), stock has
+only shipped theme is Foglio (`bianco`, `seppia`, `inchiostro`), stock originally had
 no palettes; the site role allowlist is by key
 (`SITE_ROLE_KEY_PREFIXES` = `theme_settings.`), not by option, so a site
 role already writes every option in its settings and nothing was added for
@@ -3394,10 +3489,7 @@ on for every theme with palettes.
   colours`, which no theme palette may hold, as its space is not allowed in
   one.
 - **Compiling:** `SheetPalette::new` takes the derived palette when the
-  settings hold one that derives, else the chosen theme palette. Stock
-  refuses own colours: compiled light only, as first built here, they left
-  its dark footer's text at about 2.4:1, and in dark mode
-  its frosted white header carried light text.
+  settings hold one that derives, else the chosen theme palette. Stock now uses the same path.
   `build_map_reusing` keys its shared palettes by theme, palette, accent
   and own colours, and keeps a site's derived palette across rebuilds while
   they are unchanged. `SheetPalette` also holds the code colours'
@@ -3494,3 +3586,700 @@ controls to the saved values.
   `owner-screens.spec.mjs` signs in as the family journal's owner and runs
   axe, reflow, focus, forced colours and text spacing on both screens in both
   modes at 390 and 1440, then a keyboard run.
+
+## Owner palettes, part two: what this run built
+
+**Facts rechecked on `origin/main` at `dbbc0b75` (2026-12-18).** As the
+sections above describe them, with these differences: Foglio is still the
+only shipped theme with palettes, so the second theme in the screenshots is
+the `harbour` test fixture (Lakeside's `base.html`); `theme::derive` returns
+its sentences in `Derived::moved` without saying which colour each is for,
+so the screen pairs colours by comparing hex values and lists the sentences
+after the pairs.
+
+- **The control.** In the Colours group, after the palette swatches,
+  "Colours from" is a radio pair, "The theme's palettes" or "Your own
+  colours". The second shows three colour inputs, Page, Text and Accent,
+  each labelled with its plain colour name and hex in text, prefilled from
+  the chosen palette's light tokens. The show and hide is CSS (`:has()` on
+  the checked radio), so it works without the script. While own colours are
+  on, the accent group is hidden and a save stores `accent` as `""`: own
+  colours carry their own accent, and another on top would hide it.
+- **One write path.** A save sends `custom_palette` (the three colours, or
+  `""` for the theme's palettes) with the screen's other options through
+  `choice::write`, so what is stored is what `ThemeSettings::validate`
+  returns. "The theme's palettes" and Save clears it; `palette` was kept, so
+  the palette the owner had returns. Discard and Reset are unchanged.
+- **Adjusted and refused.** The accent fragment
+  (`/admin/appearance/customise/accent`) also renders the own colours: for
+  each colour `derive` moved, the asked and the used colour side by side in
+  the accent comparison's markup, then `derive`'s sentences, which the
+  script puts in the one status region as it does an adjusted accent. A set
+  `derive` refuses shows the reason there. A save `choice::write` refuses
+  redraws the screen with the colours as posted and "Nothing was saved."
+  and the reason in the status region (422); nothing is written.
+- **Tests.** `theme_gallery_test`: own colours stored as `validate` returns
+  them; an adjusted set shows both colours and the sentence before saving; a
+  refused set keeps the saved value and shows the reason; switching back
+  clears them; another site's owner is refused and CSRF is required on the
+  new fields and the fragment. The `Theme accessibility` job's
+  `owner-screens.spec.mjs` runs its checks with own colours on, both modes,
+  390 and 1440, and a keyboard run that chooses own colours, enters a pink
+  page the kernel lightens (asserting the sentence), saves and switches back.
+- **Screenshots** (`docs/images/bg87b/own-colours.png`): the Colours group
+  with own colours at 390 and 1440 in both modes, one adjusted set, and the
+  family demo's front page after saving on Foglio and on `harbour`, light
+  and dark, with a labelled tile in each of the twelve standard regions.
+- **Focus not covered.** The action bar wraps to three rows at 390, taller
+  than the 6rem of `scroll-padding-bottom` it had, so the job found a focused
+  scheme radio under it; the padding is now 11rem.
+- **Seen, not changed here.** The top bar and hero bands draw
+  `--hero-fill`, a fixed dark fill the compiler keeps in both modes for the
+  hero lens, so they stay dark on every palette and on own colours (the
+  tiles inside them take the owner's surfaces). `harbour` links stock's
+  sheet; stock's footer now reads its palette (below). The fill is not a palette
+  colour.
+
+## Part (i), first half: what this run built
+
+**Facts rechecked on `origin/main` at `46c4a96c` (2026-12-19).** As the
+sections above describe them, with these differences. The front page lists
+`list_promoted` in `sticky DESC, created DESC` order, so its first row is
+already the newest sticky story, else the newest; the lead takes the list's
+first three rows and adds no query. `[BG101]` is on `main` (every theme
+inherits the twelve standard regions); `[BG100]` is not, so Rivista styles
+the menus the page has today and none of the six standard menus. The
+magazine demo had ten posts over four categories, which left no category
+with three stories after the lead three, so no section could fill a row.
+
+- **`signature = "lead"`** in `theme.toml` (`settings::Signature`, a closed
+  enum, inherited by a child like `titles_per_page`;
+  `ThemeEngine::current_signature`). On the default front page
+  (`routes/front.rs`) the first three rows of the list are drawn above it
+  by `post_list::render`, in `<section class="lead-stories">` under a
+  visually hidden "Top stories" `h2`: `.lead-stories__lead` holds the
+  first, `.lead-stories__more` the next two, and the list's groups are made
+  from the rows after them, so none appears twice. The three are drawn
+  through the `summary` lens whatever `post_list` the list uses, in the same
+  batch as the list (`listing::Options::lead`), so a `cards` or `dense`
+  list keeps the lead's shape and runs no extra query. Every title on the page
+  is then an `h3` under an `h2` (a section label, or "More stories" for a
+  `cards` or `dense` list). A theme without the signature draws exactly what
+  it did: the rows, the groups and the heading levels are unchanged.
+- **The author sidebar.** With the lead signature and `sidebar` `right`,
+  the front page puts "Latest from each author" first in the `sidebar`
+  region, before its tiles: each author's newest row of the same list by
+  date (the list puts sticky rows first), newest first, linked, under the
+  author's name. It is built from rows already loaded, so
+  an author whose latest story is not among the front page's ten is not
+  named. The sidebar repeats titles from the lead and sections by design:
+  it is a list of links by author, not a story.
+- **Rivista,** `themes/rivista/`: `theme.toml` and
+  `static/css/rivista.css`, no template of its own. Newsreader Bold headlines
+  over Public Sans; three heading sizes (the lead and a post's title,
+  section labels, every other headline); section labels in capitals of the
+  body face at 0.08em with a rule in the accent on the inline start side and
+  a hairline above; the accent only there and on links. The lead's photo
+  fills the inline start half beside its headline and summary from 48rem
+  (`:has()` on the photo, so a lead with none runs its words the full
+  width, as it does with `featured_images` `off`); the two stories after it stand beside the lead from 75rem when
+  the page has no sidebar, and in two columns under it otherwise from 48rem,
+  headline and summary with no photo.
+  Sections are a grid, three items a row from 60rem, two from 40rem, one on
+  a phone, each label a row of its own; an item is photo, headline,
+  summary, then date and byline on one line. `masthead` centres the name
+  large over the navigation between a heavy and a hairline rule;
+  `compact` puts name and navigation on one row. Either header names the
+  site, so the front page's `h1` is visually hidden under both. With a sidebar the page is
+  a two column grid from 48rem, the content spanning both rows and the
+  second sidebar stacked right under the first;
+  on a phone both follow the content. Every standard region has a rule in
+  the sheet: tiles are plain words between rules, not cards.
+- **Options:** `post_list` `sections` (default), `cards`, `dense`;
+  `header_style` `masthead` (default), `compact`; `sidebar` `none`
+  (default), `right`; `featured_images` `on` (default), `off`, which hides
+  every list's and the lead's photos in the sheet too (the post page keeps
+  its own), since the demo's stored `summary`
+  lens draws its image whatever the rule. Fonts: Newsreader, Public Sans,
+  Atkinson Hyperlegible Next and the two system stacks.
+- **Font budget:** `font_budget_kb = 155`. The defaults load 123 KB
+  (Newsreader Bold 53, Public Sans roman 34 and italic 36); the sweep sets
+  Atkinson Hyperlegible Next as the body under Newsreader, 155 KB.
+- **Palettes.** Edicola, Notturno and Primavera carry the design's key
+  values and the rest derived by the rules, except these, moved because a
+  part (d) rule or the job refused the derived value:
+
+  | Palette, mode | Token | By the rule | Shipped | Why |
+  |---|---|---|---|---|
+  | Primavera light | `accent` | `oklch(0.47 0.11 165)` | `oklch(0.47 0.095 165)` | the design's value is outside sRGB |
+  | Edicola, Primavera light | `text-muted`, `text-faint` | 0.512, 0.507 | 0.502 | under 4.5:1 on the secondary button fill |
+  | Notturno light | `text-muted`, `text-faint` | 0.506 | 0.496 | as above |
+  | Edicola, Primavera dark | `text-muted`, `text-faint` | 0.653 | 0.658 | as above |
+  | Notturno dark | `text-muted`, `text-faint` | 0.645 | 0.65 | as above |
+  | every light set | `ok` | about 0.52 | 0.35 | under 0.08 from `error` in deuteranopia (Foglio's value) |
+  | every light set | `warn`, `error` | about 0.54, 0.555 | `error` 0.527 (Edicola 0.532); `warn` 0.517 (Notturno 0.50, chroma 0.10) | under 4.5:1 on their message fill; Notturno's `warn` also measured 4.4:1 by axe on the register page's notice |
+  | every dark set | `ok` | about 0.61 | 0.749, 0.754 | under 0.08 from `error` in deuteranopia |
+  | every dark set | `warn`, `error` | about 0.62, 0.64 | 0.646 to 0.651, 0.66 to 0.665 | under 4.5:1 on their message fill |
+  | every set | `diff-del` | 0.03 from `diff-add` | 0.09 (light), 0.12 (dark) | as Foglio: under 0.08 apart in achromatopsia |
+
+- **The demo:** two City stories added to the magazine ("The tram depot
+  opens its doors for one weekend", no photo, and "Where the city parks its
+  bicycles"), so City has three stories after the lead three.
+- **The job:** a `rivista` shard in the `Theme accessibility` matrix, on the
+  magazine site. `sweep.spec.mjs` also sweeps every structural value the
+  theme's manifest offers, each alone: axe in light and dark at 390 and
+  1440, then reflow and text spacing at 320 by 256, so Foglio's shard now
+  sweeps its `post_list` and `header_style` values too. A value that
+  resolves to the settings already served (the default, alone) waits for
+  no change of sheet.
+- **Tests:** `tests/lead_stories_test.rs` (the lead is the newest sticky
+  story, else the newest; the two after it follow; none appears again in
+  the list; two sticky stories lead newest first; a lead with no photo has
+  no image box; stock draws none of it; the lead is three summaries under
+  `sections`, `cards` and `dense`; the sidebar names each author's newest
+  story once even when an older one is sticky, and nothing with the
+  sidebar off), Rivista's palettes, signature and default faces in
+  `registry.rs`'s `the_shipped_themes_load_whole`, and the job's
+  `lead.spec.mjs`, for a theme with the lead signature: a lead with no
+  stories after it keeps the whole row at 1440, and with list images off
+  the lead's words take its width and no list shows a photo, a list drawn
+  outside the front page included.
+- **Screenshots:** `docs/images/bg27ia/rivista.png` (front page and post in
+  each palette, light and dark, at 390, 800 and 1440; each header style and
+  the author sidebar at 1440), `docs/images/bg27ia/rivista-regions.png` (a
+  labelled tile in every standard region) and `docs/images/bg27ia/themes.png`
+  (the front pages of the themes shipped on `main`, light and dark: stock,
+  which has no dark scheme, Foglio, Locanda and Rivista).
+
+## Part (l), first half: what this run built
+
+**Facts rechecked on `origin/main` at `dbbc0b75` (2026-12-18).** As the
+sections above describe them, with these differences from the task: the
+owner check the customise screens use, `admin_customise::require_themer`,
+also admits a network administrator, so "owner" here means either; the
+session layer covers `/_theme/`, so the preview routes read the session
+without a new layer, while the session index and required action layers
+skipped the whole prefix and now skip only the hashed sheets
+(`theme_sheet::is_public_sheet_path`): a preview is an owner's page, so a
+revoked session is ended there and a password change that is owed blocks it; and BG101's
+regions are on `main`, so a render's regions come from its theme. Merged
+with `0e99f5e5` (BG87b): a preview carries own colours too, as Save does.
+
+- **`POST /admin/appearance/preview`** (`routes::admin_customise`): the
+  customise form's fields (`theme`, `palette`, `accent`, `accent_custom`,
+  `scheme`, `colours` and the three own colours), the token in `X-CSRF-Token` (`require_csrf_header`: spent like
+  any other, and the answer carries the next one for the following preview
+  or the Save), from a network administrator or the request site's
+  owner. The theme must be in the site's
+  `available_stored` list (another site's `extra_only` theme is 404, as on
+  every customise route), and the settings are what a save would store: the
+  saved ones with the screen's options replaced (`Wanted::values`,
+  shared with Save), checked by `choice::check_settings`, the offered and
+  installed check and `ThemeSettings::validate` that `choice::write` now
+  calls too. The result goes to the session under `theme_preview.<tenant>`
+  as `{ "theme", "settings" }`, the settings as `to_stored` writes them, and
+  the answer is 204. Nothing is written to `site_config`. Save, Save and use
+  this theme, Discard and Reset each remove the key; logout flushes the
+  session.
+- **`GET /_theme/preview`** and **`GET /_theme/preview.css`**
+  (`routes::theme_sheet`, routed before `/_theme/{name}`): the requester
+  must pass the same check for the host's site (the render scope's tenant,
+  as the hashed sheet uses), so anonymous, another site's owner and a
+  session from another host get 403. A `path` in the page's query is 404
+  until `?path=` is built, and so is the page reached as the configured
+  front page, so `/` falls back to the stock front page and is never
+  framed. The previewed theme is the session's
+  value read back through `ThemeSettings::read`, or the site's saved theme
+  when there is none. The stylesheet is `compile()` of it on every request,
+  `Cache-Control: no-store, private`, and never enters the memory cache; the
+  public `/_theme/{sha256}.css` answers only from the map, so the hash of a
+  preview's bytes gets the site's own sheet as `private`.
+- **The page.** The stock front page handler's body is
+  `front::render_front_page`; the preview calls it inside
+  `theme::in_preview`, a task local holding the previewed `SiteTheme`.
+  Every lookup a front end render makes of its site's theme (the template
+  set, settings, body classes, front page listing, stylesheets and regions)
+  goes through `engine::with_site`, which answers with the preview's entry
+  inside that scope and the map's otherwise, and `site_sheet_url` links
+  `/_theme/preview.css` there. So the preview is drawn by the same page path
+  and tiles as `/`, and a tile in a region the previewed theme does not
+  declare is left out and kept, as a theme switch does. The response carries
+  `no-store, private`, which the page and edge caches never store, and no
+  inline style.
+- **The one frame override** is as designed: `FramePolicy` in
+  `security_headers.rs`, a private field and the `pub(crate)` constructor
+  `FramePolicy::same_origin()`, called once, by `preview_page`.
+  `inject_security_headers` removes it from the response's extensions and
+  passes it to `apply`, which then sends `SAMEORIGIN` and the second policy
+  `SecurityHeaders::from_lookup` builds once by replacing
+  `frame-ancestors 'none'` with `'self'` in the assembled policy, report URI
+  and report only mode kept. A response that is not a success is never framed,
+  so an error page that replaces a failed preview keeps `DENY`. Every other
+  response's headers are unchanged; a unit test checks that the preview page
+  is the one caller of `FramePolicy::same_origin()`.
+- **Not built here (BG27lb):** `?path=`, link rewriting in the preview, and
+  the frame on the customise screen. A site whose `site_front_page` names a
+  path previews the stock front page (its promoted items) until then. The
+  preview renders in the site's default language, since `/_theme/` is
+  outside language negotiation.
+- **Tests** (`tests/theme_gallery_test.rs`, whose app now loads
+  `bg101_themes` too): a preview checked like a save and kept only in the
+  session, with its sheet never on the public URL nor in the memory cache;
+  both preview routes refused to anonymous and to another site's owner; the
+  preview page as the front page in the unsaved theme, its regions the
+  previewed theme's, with `SAMEORIGIN` and `frame-ancestors 'self'`; every
+  route the source registers, requested with an owner session that holds a
+  preview, sending `DENY` and `frame-ancestors 'none'`
+  (`route_walk::registered_routes`, the walk `permission_route_walk_test`
+  already used, now in `tests/common/route_walk.rs`); Save, Discard and logout ending the
+  preview; and the preview post in the cross site and CSRF tests. The
+  `security_headers.rs` unit tests cover the override, a route set
+  `X-Frame-Options: SAMEORIGIN` overwritten with `DENY`, and report only mode
+  keeping the report URI. Further tests: `?path=` refused, the preview
+  configured as the front page leaving `/` unframed, and a session whose
+  index entry is gone ended on its next preview request; logout is checked
+  with the signed out session's own cookie. `theme_sheet_test` no longer expects
+  `/_theme/preview.css` to be 404.
+
+## Part (h), second half: what this run built
+
+**Facts rechecked on `origin/main` at `98e7c2e3` (2026-12-19).** As the
+sections above describe them, with these differences from the task: Foglio
+was then the only shipped theme, and Locanda and Rivista landed beside
+this work, so Bolina is the fourth shard of the `Theme accessibility` job;
+BG101's regions are on `main` and BG100's menus are not, so Bolina styles
+the twelve standard regions and leaves menus as they are. The demo's
+sailing log had no categories, so it had no trips for a trip index; the
+seed now gives it three.
+
+- **The log cells, for every theme.** `display::log::Log` holds what a log
+  entry shows beside its title: the date (`YYYY-MM-DD`), its weekday and the
+  date as the render's language writes it, the place (`field_place`, else
+  the item's first category the viewer may read), the conditions
+  (`field_conditions`) and a map link. Every list row's template
+  (`listing::render_row`) and the post page get it as `log`; a theme that
+  does not read it draws exactly what it drew. The category is read only
+  for a `log` list with a post that has no place, through the loader
+  `sections` already uses (`post_list::shape_groups`): every uuid such a
+  post's fields hold is a candidate (a category reference, but also a file
+  or a referenced item, since the list has no field definitions to tell
+  them apart), and when there is any, one batched `category_tag` read
+  loads them, its vocabularies' access decided from the category cache.
+  A placeless post holding no uuid costs nothing. So the sailing front
+  page, and every page `performance_test` counts, runs no new statement,
+  and a Bolina `log` list holding a placeless post with any uuid runs that
+  one statement per list. A list that draws no row templates (a feed)
+  formats no log. The post page reads `field_place` only, with no
+  category fallback, since it makes no term load of its own.
+- **The map link** is built by `log::Position`, a private type: `parse`
+  takes `field_position` only as two plain decimals (`-?digits[.digits]`)
+  separated by a comma, latitude within 90 and longitude within 180, and
+  `map_url` writes `https://www.openstreetmap.org/?mlat=<lat>&mlon=<lon>`
+  from the numbers, never the text. Anything else (an exponent, `NaN`, a
+  sign other than minus, a third number, any other character) is no link.
+  It is a plain link: the page asks nothing of another host and the CSP is
+  unchanged.
+- **The newest post, for a signature.** `post_list::render` returns
+  `latest`: the most recently written row (a list puts sticky posts first,
+  whatever their age), with its title, address, log and the first `image`
+  look its row drew that holds exactly one image (an image URL, a gallery
+  or a carousel is none), and no image when `featured_images` is `off`, and the front page puts
+  it in the context. The kernel's `page--front.html` and the `full` lens
+  templates include `elements/latest-entry.html` and `elements/item-log.html`
+  with `ignore missing`: the kernel ships neither, so stock and every other
+  theme render as before, and a theme that ships them draws its signature
+  and its post log line there.
+- **Bolina,** `themes/bolina/`: `theme.toml`, `static/css/bolina.css` and
+  three templates. `lens/summary.html` is the log row: the row's fields as
+  the kernel draws them, then a line of its log cells, each left out when
+  the entry has none (and the line when it has none), with a visually
+  hidden "; " between cells so a screen reader pauses where the visible
+  "·" or the column stands. Being the theme's `summary` template, every
+  summary on a Bolina site carries the log line, but only a `log` list
+  lays it out as a row: a summary in any other listing keeps every field
+  its lens draws, with the line under them, and a log row keeps its title
+  whether its lens draws it as the title or as linked text. On desktop the date
+  is a column of its own (weekday over date, tabular figures), the title
+  above the place and conditions, the 4.5rem square thumbnail at the row's
+  end, one rule between rows; on phones the three cells are one line, then
+  the thumbnail, then the title. A row with no photograph has no
+  thumbnail track, so its title takes the width. The row's own date, author, teaser text and
+  "Read more" give way to the cells. `elements/latest-entry.html` is the
+  latest position strip: a band on `--surface` above the log, whichever
+  list style is chosen, with the newest entry's photo at the inline start
+  (3:2, half the band) beside its place, title, date and conditions on
+  desktop and above them on phones, and no photo slot when the entry has
+  none. The strip repeats the newest entry, which also heads the log, as
+  the design asks. `elements/item-log.html` puts the place, the conditions and the map
+  link under a post's title. A post's words sit at `--measure`; its lead
+  photo and every figure in its body break out to `min(100%, 72rem)` of the
+  main column (a container query, so a sidebar narrows them too), captions
+  under them in muted text at the measure. The header is the site's name
+  and navigation on the page colour over one rule; `photo` draws the same
+  until part (j) uploads a header image. The sidebar option places the
+  `sidebar` region: `right` sets it beside the main column from 48rem, the
+  second sidebar under the first, and `none` (and every phone) puts both
+  after the content at full width; a page with no sidebar tile has no
+  sidebar column. The top bar and hero bands are `--surface-header` with a
+  rule, so they follow the palette in both modes instead of the kernel's
+  fixed dark fill.
+- **The trip index** is a tile in the `sidebar` region. The seed gives the
+  sailing log three trips (Corsica in May, Gorgona in September, the
+  Cyclades in October) and, from a site's `index` label in
+  `assets/demo/themes.toml`, a `custom_html` tile listing its categories,
+  each linked to its first entry and followed by its number of entries.
+  Bolina draws a sidebar list as rows with the count at the end. The tile
+  is content, so the sailing site shows it under every theme.
+- **Fonts.** Atkinson Hyperlegible Next headings (roman, 49 KB) over
+  Literata roman and italic (98 and 99 KB): 246 KB, so `font_budget_kb =
+  250`, the most a theme may declare, with the reason in `theme.toml`.
+- **Palettes.** Bonaccia, Maestrale and Tramonto carry the design's key
+  values and every other token derived by the rules under "The seven
+  themes". Moved, because a part (d) rule refused the value:
+
+  | Palette, mode | Token | By the rule | Shipped | Why |
+  |---|---|---|---|---|
+  | Bonaccia light | `accent` | `oklch(0.5 0.11 230)` (the design's) | `oklch(0.5 0.098 230)` | outside sRGB; chroma reduced to the gamut |
+  | Tramonto light | `accent` | `oklch(0.52 0.12 40)` (the design's) | `oklch(0.51 0.12 40)` | 4.42:1 on `--surface-quote` under deuteranopia |
+  | Bonaccia, Maestrale, Tramonto light | `text-muted`, `text-faint` | L 0.507, 0.511, 0.501 | L 0.497, 0.501, 0.491 | 4.43, 4.40, 4.44:1 on the secondary button fill |
+  | Bonaccia, Tramonto dark | `text-muted`, `text-faint` | L 0.661, 0.668 | L 0.666, 0.673 | 4.47, 4.45:1 on the same fill |
+  | every light set | `ok` | about `oklch(0.495 0.11 145)` | `oklch(0.34 0.105 145)` | under 0.08 from `error` in protanopia (Bonaccia, Maestrale), 4.47:1 on its own fill (Tramonto) |
+  | every dark set | `ok` | about `oklch(0.645 0.12 145)` | `oklch(0.78 0.12 145)` | under 0.08 from `error` in deuteranopia, 4.48:1 on its fill (Tramonto) |
+  | every light set | `diff-add`, `diff-del` | 0.03 apart | 0.09 apart | as Foglio: 0.03 apart leaves `diff-del` out of gamut |
+  | every dark set | `diff-add`, `diff-del` | 0.03 apart | 0.12 apart | as Foglio: 0.012 apart in protanopia |
+
+  Each move was checked by putting the rule's value back alone: every one
+  is refused by discovery, so none is kept without a failing rule.
+
+- **The job.** The `bolina` shard runs every check of the job on the
+  sailing log (front page, search, login, register) and the shared thread
+  and code pages, in the three palettes, light and dark, at 390 and 1440.
+  The structural sweep (Rivista's, above) covers Bolina's `post_list`,
+  `header_style`, `sidebar` and `featured_images` values. A face the
+  font budget refuses beside the theme's other default face (Source Serif
+  4 headings over Literata come to 274 KB) is a pair no owner can save, so
+  the token sweep sweeps it beside the system stack instead. With a fourth
+  theme's checks the shard ran past the job's 30 minutes: 57 settings
+  changes each set the three demo sites one after another, about 15 s a
+  change in CI. `useSettings` now sets the sites at once, which took the
+  shard from 18.3 to 10.3 minutes locally for every theme's checks.
+- **Tests.** `display/log.rs` (each cell read and a missing one left out,
+  the place falling back to the category; the map link from every valid
+  position and from no malformed one, a hair past either limit included),
+  `display/post_list.rs` (the strip's post is the newest, not a sticky one
+  listed first; its photograph is one image drawn by the `image` look),
+  `display/catalogue_tests.rs` (a row
+  template reads `log`), `theme/bolina_tests.rs` (Bolina loads with its
+  options, palettes and font budget; its log row and strip draw their cells
+  and leave out what an entry lacks, the strip's photo first), and the
+  job's `log-rows.spec.mjs`, in the `bolina` shard only (a row without a
+  photograph has no thumbnail track at 390 and 1440; a linked text title
+  stays the row's link; a summary outside the log keeps its fields).
+- **Not built here:** the header image (part (j)); Bolina's styling of the
+  six standard menus, which BG100 adds to every theme when it lands; the
+  first body image as a teaser's or the strip's photograph when a post has
+  no `field_image` (above, "Content fields themes read"). The kernel's list
+  image rule takes a File field only, for every theme, so that fallback
+  changes Foglio's and stock's cards as well and belongs to the change
+  that builds it for all of them.
+
+## Locanda: a base theme for local venues
+
+*Added by B244a.* For a place people visit: a farm stay, a small hotel, a
+restaurant, a shop. Its visitors come with three questions (is it open, where
+is it, how do I book) and a fourth that decides them (does it look like
+somewhere I want to be). Every theme above leads with a list of posts;
+Locanda leads with a photograph and the answers, and keeps the news last.
+
+**Survey.** Read for this design: the sites of small hotels and guest
+houses, independent restaurants and Italian farm stays (agriturismi),
+looked at on a phone first. Worth copying: one large photograph of the place
+before anything else; the opening hours and the address within a thumb's
+reach of the top; a booking action that never has to be hunted for, often a
+bar at the foot of a phone screen; a short list of rooms or dishes with
+prices in plain text; a small gallery. Worth avoiding: a slideshow that
+moves by itself and hides the one photo that mattered; text set over a busy
+photo with no ground behind it; hours and menus published as images or PDFs
+nobody can read or zoom; an embedded map that loads a third party's
+scripts and cookies before the visitor has asked for directions; a booking
+widget that is the only way to find the phone number. Nothing here is
+copied from any of them: the layout, the artwork and the code are Locanda's
+own.
+
+**Front page, in order:** the hero (the photo, the site name as the page's
+one `h1`, the slogan), then tiles in the `hero` region; a key facts line;
+the hours and the address side by side (stacked on a phone); the `content_top`
+region, where a venue places its price list and gallery tiles; the latest
+news, the promoted items, if there are any; `content_bottom`. Every block is
+left out when its source is empty, never drawn as an empty box.
+
+### Decisions
+
+- **Mechanism.** Built like every base theme: `theme.toml` with its options,
+  defaults, three palettes and fonts; `static/css/locanda.css`, custom
+  properties and component rules; template overrides only where the markup
+  must differ (listed under "What B244a built"). No new setting type and
+  nothing generated; one new top level manifest key, `lead_photo` (see the
+  hero), beside `titles_per_page`.
+- **Venue details come from one site variable, `venue`.** The settings
+  schema has no free text or URL kind (every setting is an enum, a bounded
+  number, a colour or an upload), and adding one is out of bounds, so the
+  address, phone, opening hours, key facts and booking link are one JSON
+  value in `site_config` under the key `venue`, per site. It joins
+  `SITE_SHOWN_KEYS` (read by the query that already loads the site's name
+  and slogan on every page, so no statement is added) and `SITE_CONFIG_KEYS`
+  (so `trovato config import --site` and `config export --site` carry it).
+  The kernel reads it in `theme::venue` into a plain view for templates and
+  never passes a stored string to CSS or a class name:
+
+  ```json
+  {
+    "facts": "Six rooms, breakfast from 7:30, a pool among the olives",
+    "address": "Podere Le Fontanelle\nStrada di Vagliagli 12\n53019 Castelnuovo Berardenga SI",
+    "phone": "+39 0577 000 000",
+    "hours": [{ "days": "Monday to Saturday", "time": "8:00 to 20:00" }],
+    "book": { "url": "/book", "label": "Book a stay" }
+  }
+  ```
+
+  Any text may instead be an object of language codes (`{"en": "…", "it":
+  "…"}`), read in the page's language, then the site's default language,
+  then the first by language code. A field that is missing, empty or does
+  not parse is left out with its block. The book `url` must be a local path (`/`, never
+  `//`) or an `https://` or `http://` address; anything else is dropped, so
+  `javascript:` never reaches an `href`. The phone's `tel:` and `sms:`
+  addresses keep only a leading `+` and digits.
+- **Map links, no map.** The address renders as text with two links:
+  `https://maps.apple.com/?daddr=<address>` and
+  `https://www.openstreetmap.org/search?query=<address>`, the address
+  percent encoded (every byte outside the unreserved set) by the kernel, then
+  autoescaped by the template. No embedded map, no request to another host
+  at page load, no CSP source.
+- **The book slot.** When `venue.book` has a usable `url`, a solid accent
+  button labelled with its `label` (default "Book", translated) sits at the
+  inline end of the header on every page; below 48rem the header button is
+  hidden and the same action is the first cell of a bar fixed to the foot of
+  the viewport, beside Call and Message cells when a phone number is set.
+  Plain links, no script. The two have different accessible names (the bar's
+  says it is the quick actions bar's), and the bar is a `nav` labelled
+  "Quick actions". Booking takes half the bar; its label wraps to at most
+  two lines (longer is cut on screen, the whole label still the link's
+  name), and the bar's height scales with the reader's text size, so the
+  label never leaves it. With no usable `url` nothing renders. While the bar shows,
+  the page keeps its height free at the bottom (`padding-block-end` on the
+  body, `scroll-padding-block-end` on the root) so it never covers
+  `footer_bottom` or a focused control.
+- **The hero.** With `header_style = "photo"` (the default; `plain` turns
+  the photo off and keeps the name on its palette band, the page's `h1`)
+  the front page opens with one full width photo: the image field of the
+  front page's lead item, the newest sticky promoted item, which then leaves
+  the news list so its photo is not shown twice. A theme says it draws that
+  photo with `lead_photo = true` in `theme.toml`, inherited by a child; only
+  then does the `photo` header style lift the lead out of the list, since in
+  other themes `photo` means the uploaded header image and their front page
+  would otherwise lose its sticky item. The photo is
+  60% of the viewport height on a phone and 70% from 48rem, never more than
+  85% (`svh` units, so a phone's toolbar does not change it), cropped with
+  `object-fit: cover`. The kernel stores no file's width or height, so the
+  box is sized by the viewport, never by the image, and nothing moves when
+  it arrives. Its foot fades
+  through a gradient into a fixed dark ground on which the white headline
+  and slogan sit: the gradient is drawn on the photo, the words on the
+  ground below it, so the headline keeps at least 7:1 whatever the photo, and
+  the job's rule that no text box intersects an image holds (see "Uploaded
+  images": no theme places text on a photograph). On the front page the
+  header drops its own surface and takes the same ground, so header and
+  hero read as one dark block. Without a lead photo the hero is a plain
+  palette band with the site name, never a broken image. A carousel gather
+  tile placed in the `hero` region renders right after the photo, or as the
+  hero when there is no photo. The lead's image is resolved in the listing's
+  own file lookup, so the front page runs no extra statement while its list
+  shows images (Locanda's `cards`).
+- **Price list and gallery.** A price list is a gather of items drawn with
+  the `list` spread, each row through Locanda's `compact` lens template for
+  items of type `price`, as a definition list: the title (`dt`), then the
+  body as its short description and `field_price` (`dd` each). The gallery is
+  the kernel's `gallery` spread. Locanda styles both; no plugin, no new
+  spread, no new lens.
+- **Palettes.** Three original palettes, light and dark each: *Pietrasanta*
+  is neutral (a cool grey ground, a deep teal accent), *Cotto* warm (a stone
+  ground with a terracotta accent) and *Oliveto* warm (a cream ground with an
+  olive accent). Every value passes the part (d) rules in both modes; a value
+  that fails is moved and listed under "What B244a built", never the check.
+- **Fonts.** Public Sans for body and labels, and for headings by default;
+  Fraunces (bundled, 29 KB) or the system serif for a serif heading
+  (`font_heading`). Fraunces headings over Public Sans load 99 KB, inside
+  the 120 KB budget. The list is Public Sans, Fraunces, the system sans and
+  the system serif: every face in it must fit beside the default in either
+  role, and Newsreader (123 KB as a heading over Public Sans) and Atkinson
+  Hyperlegible Next (136 KB as the body) do not.
+- **Regions and menus.** Locanda keeps the standard twelve regions and adds
+  none. Each is styled in its character, light and dark, phone and desktop:
+  the top bar and hero bands on the dark ground, sidebars as quiet cards that
+  stack under the content below 48rem, the footer rows in the footer's
+  three column grid beside the address and hours (on every page but the
+  front, which shows them in its body), which collapses with no
+  empty column when a region is empty. The six standard menus are
+  `[BG100]`'s and are not on `main` yet; that run adds them to every theme.
+- **A venue site is a child.** A farm stay's own look is a theme with
+  `base = "locanda"`: it inherits every option, palette, region and
+  template, adds palettes, sets defaults, and overrides only the partials
+  it must. The header wordmark is its own partial
+  (`locanda/wordmark.html`) so that a child can replace the name with its
+  own lettering without copying the header. The test fixture
+  `locanda_child` is the worked example.
+
+### What B244a built
+
+**Theme files.** `themes/locanda/theme.toml` (options, defaults, the three
+palettes, a 120 KB font budget), `static/css/locanda.css` (14 KB) and these
+template overrides, each because the markup must differ, not only its look:
+
+- `page.html`: a copy of stock's, since a theme's template replaces stock's
+  of the same name and cannot extend it. It differs in four places: the
+  wordmark is the `locanda/wordmark.html` partial, in its own block so the
+  slogan beside it is not the sentence the link sits in; the book button
+  after the navigation; the address and hours in the footer, in a block
+  the front page empties since its body shows them; the quick
+  actions bar before the logout form.
+- `page--front.html`: extends `page.html` and replaces the hero, content
+  (keeping the breadcrumb region's tiles, as stock's page does) and footer
+  venue
+  blocks with the front page order above.
+- `locanda/wordmark.html`, `locanda/address.html`, `locanda/hours.html`,
+  `locanda/bar.html`: partials, so the front page and the footer share one
+  address and one hours list, and a child replaces one piece without copying
+  the page.
+- `lens/compact--price.html`: the price row as a definition list, its
+  classes fixed in the template, never taken from the item.
+
+**Kernel.** `theme::venue` reads the `venue` site variable into the view the
+templates use; `inject_site_context_for` adds it as `venue`. `venue` joins
+`SITE_SHOWN_KEYS` and `SITE_CONFIG_KEYS`; a network level `venue` row is
+never shown on a site, since a venue is one place. The front page, when the
+site's theme declares `lead_photo` (`ThemeSchema::lifts_lead_photo`, carried
+in the theme map as `SiteTheme::lead_photo`) and its `header_style` is
+`photo`, lifts the lead sticky item out of
+the promoted list and resolves its image in the listing's own file lookup
+(`also_files` on `display::listing::Options`), so `front_hero` costs no
+statement. Should that file prove not to be an image the viewer may be
+served, the list is drawn again with the lead in it, so no item goes
+missing; only that case pays for a second lookup. No other theme declares
+`lead_photo` (Foglio offers only the `plain` header style), so every other
+front page is unchanged.
+
+**Palette values moved** to pass part (d), each from the first draft:
+
+| Palette | Mode | Token | Draft | Shipped | Why |
+|---|---|---|---|---|---|
+| Pietrasanta | light | accent | `oklch(0.45 0.09 200)` | `oklch(0.45 0.07 200)` | outside sRGB |
+| Cotto, Oliveto | light | ok | `oklch(0.344 0.108 145)` | `oklch(0.329 0.103 145)` | 4.36:1 on its fill |
+| Cotto, Oliveto | light | warn | `oklch(0.51 0.107 75)` | `oklch(0.496 0.104 75)` | 4.36:1 on its fill |
+| Cotto, Oliveto | light | error | `oklch(0.525 0.16 25)` | `oklch(0.511 0.16 25)` | 4.36:1 on its fill |
+| Cotto, Oliveto | dark | ok | lightness 0.766 | 0.764 | 4.50:1 on its fill, under the rule |
+| Cotto, Oliveto | dark | warn | lightness 0.654 | 0.661 | 4.50:1 on its fill, under the rule |
+| Cotto, Oliveto | dark | error | lightness 0.668 | 0.675 | 4.50:1 on its fill, under the rule |
+
+**Font bytes.** A pair loads the heading's roman and the body's roman and
+italic. Public Sans is 34 KB roman and 36 KB italic: 70 KB by default.
+Fraunces headings add 29 KB (99 KB); the system faces add nothing. The
+Theme accessibility job's option sweep sets each listed face beside the
+defaults, which is why Newsreader and Atkinson Hyperlegible Next, drafted
+into the list, left it: beside Public Sans they load 123 KB and 136 KB.
+
+**Demo.** The `venue` site in `assets/demo/themes.toml` (Podere Le
+Fontanelle, in English and Italian), its price items (a new `price` item
+type in the themes demo) and gallery photos (the demo's existing CC0
+photos), two gathers and two tiles under `assets/demo/venue/`, and the
+Italian strings in `assets/demo/it.po`. The tiles are placed on the front
+page only (`visibility.paths: ["/"]`, which the front page is in every
+language), so no other page runs their gathers, and each gather hides its
+tile when it has nothing to list (`wrapper.hide_empty`). The venue's facts,
+hours, address and booking label are in both languages; its posts, prices
+and the tiles' labels are English only, as tile labels have no translation
+yet. `tests/theme-a11y/scripts/seed-site.sh` imports the gathers, tiles and
+strings after `trovato generate --demo themes`, as `config import` and
+`locale import` do for any site.
+
+**Checks.** `locanda_test` (loads, contrast of the headline on the hero
+ground, every empty block left out, every standard region on the front page,
+map links, a hostile address, the book slot, the demo's tiles front page
+only and hidden when empty, a child theme), the `lead_photo` unit test in
+`theme::settings`, and the `locanda` shard of the Theme accessibility job,
+whose `venue.spec` checks the front page in English and Italian at 320, 390
+and 1440, scripts on and off: served in its language, the photo and
+headline in view, the book button in view without scrolling, both map
+links, the price list and gallery present (and absent from the booking
+page), no sideways scroll, the bar never covering the footer, axe in both
+modes; and the phone bar at 320 with the largest text, its Italian label
+inside the button.
+
+**How a venue becomes a child.** Make `themes/<venue>/theme.toml` with
+`base = "locanda"`, a `name`, any palettes of its own and the defaults it
+wants; copy only the partials it changes into
+`themes/<venue>/templates/locanda/`. The fixture
+`crates/kernel/tests/fixtures/b244a_themes/locanda_child/` does exactly
+this: one palette (Fienile), Fraunces headings by default, and its own
+wordmark partial; everything else is Locanda's. Set the venue's details with
+`trovato config import --site <site>` (the `venue` key) and choose the theme
+with `trovato theme set`.
+
+## Stock palette aware: what this run built
+
+Stock offers one palette, `stock`. The kernel derives it once from the
+original slate page, dark heading ink and indigo link colour. It checks
+the result under the same rules as an owner's colours. The footer uses
+the text colour as its background and the page colour for its text, so
+it keeps the body contrast ratio in either mode. The header mixes its
+surface with transparency.
+
+In light mode the palette keeps stock's white cards and header over the
+slate page; the derivation would step them darker. The sign in band
+reverses the same pair as the footer. Links in running text are
+underlined, so colour is not their only signal, and a submit button's
+label reads `--on-primary` in both modes. Stock's defaults keep the light
+scheme, since stock had no dark mode; an owner or a reader may choose dark,
+and the reader's scheme control now shows under stock's footer as it does
+under any theme with a palette.
+
+What moved with no own colours, light mode, each value as the browser
+draws it, with the alias table (`COMPONENT_ALIASES` in `compile.rs`) entry
+it now reads and the rule that sets it:
+
+| Stock name | Before | After | Reads | Rule |
+|---|---|---|---|---|
+| `--primary`, `-dark`, `-darker` | `#6366f1`, `#4f46e5`, `#4338ca` | `#514fd8` | `--accent` | 4.5:1 on every surface |
+| `--primary-light` | `#e0e7ff` | `#e1e6fc` | accent 15% into surface | focus ring tint |
+| `--primary-50` (nav hover fill) | `#eef2ff` | `#f8fafc` | `--page` | accent text keeps 4.5:1 on its fill |
+| `--gray-100` | `#f1f5f9` | `#ffffff` | `--surface` | surface step |
+| `--gray-200`, `--gray-300` (borders) | `#e2e8f0`, `#cbd5e1` | `#8c929d` | `--border` | 3:1 for an edge |
+| `--gray-400` | `#94a3b8` | `#424a5b` | `--text-faint` | 4.5:1 for text |
+| `--gray-500`, `--gray-600` | `#64748b`, `#475569` | `#363e4f` | `--text-muted` | 4.5:1 for text |
+| `--gray-700`, `--gray-800` (body) | `#334155`, `#1e293b` | `#0f172a` | `--text` | 7:1 for body text |
+| `--success`, `--warning`, `--danger` | `#10b981`, `#f59e0b`, `#ef4444` | `#06320c`, `#734c00`, `#a12628` | `--ok`, `--warn`, `--error` | 4.5:1 for state text |
+| amber `--accent`, `-dark`, `-light` | `#f59e0b`, `#d97706`, `#fef3c7` | `#514fd8`, `#734c00`, `#f1ece6` | accent, warn, warn notice | as above |
+| `--teal-dark`, `--teal-light` | `#0d9488`, `#ccfbf1` | `#06320c`, `#e4e9e4` | ok, ok notice | as above |
+| `--rose`, `--rose-light` | `#f43f5e`, `#ffe4e6` | `#a12628`, `#f8eae8` | error, error notice | as above |
+
+Unchanged: `--gray-50` (`#f8fafc`, the page), `--gray-900` (`#0f172a`, the
+text), white cards and header.
+
+Gradients, each now one token: the brand name, current link and primary
+button (`#6366f1` to `#a78bfa`) take the accent; the hero and dark home
+panel (`#0f172a` to `#312e81`) take `--text`; the home cards take accent,
+warn, ok and error; the messages take their notice fill. The footer
+(`#0f172a` to `#020617`) takes `--text`: no token lies beyond the text
+colour, and `color-mix()` only blends between two. The body mesh
+(`rgba(99,102,241,.08)` and two fainter washes over the page) is gone: it
+tints the ground under every body text by an amount no palette rule
+checks, which at the 4.5:1 floor for muted text an owner's colours may
+reach, and a background image leaves axe unable to decide any text on it.
+Text on the hero and home panels that was white at 50 to 80% opacity is
+the solid page colour. The contact sheet is
+`docs/images/bg87c/stock.png`: main, then the branch with no own colours,
+then the four owner sets (with the device's scheme), light and dark at
+1440 and 390.
+
+A theme based directly on stock supplies its own palette list because
+it replaces the stock stylesheet. Its children still inherit that list.
+Compiler revision 5 refreshes cached site sheets.

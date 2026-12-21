@@ -27,8 +27,9 @@ use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::models::{SiteConfig, User};
 use crate::plugin::PluginInfo;
+use crate::plugin::lifecycle::{self, LifecycleError};
 use crate::plugin::runtime::PluginRuntime;
-use crate::plugin::status::{self, STATUS_DISABLED, STATUS_ENABLED};
+use crate::plugin::status::{self, STATUS_ENABLED};
 use crate::settings_schema::form::{build_form, form_errors, posted_values, values_from_post};
 use crate::settings_schema::{FieldKind, SettingsSchema, ValidationContext};
 use crate::state::AppState;
@@ -55,6 +56,10 @@ struct PluginRow {
     dependencies: String,
     status: String,
     is_installed: bool,
+    /// Installed and set up (enabled at least once since it was installed or
+    /// last uninstalled, or holding applied migrations): something to
+    /// uninstall, so a disabled one offers Uninstall.
+    set_up: bool,
     default_enabled: bool,
     /// The manifest grants `raw_sql`; the listing marks it.
     raw_sql: bool,
@@ -87,7 +92,7 @@ fn toggle_request(posted: &PostedForm) -> (String, String) {
     if let (Some(name), Some(action)) = (posted.get("plugin_name"), posted.get("action")) {
         return (name.to_string(), action.to_string());
     }
-    ["enable", "disable"]
+    ["enable", "disable", "uninstall"]
         .iter()
         .find_map(|action| {
             posted
@@ -159,6 +164,17 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
     };
     let status_map: std::collections::HashMap<String, &status::PluginStatus> =
         statuses.iter().map(|s| (s.name.clone(), s)).collect();
+    let migrated: std::collections::HashSet<String> =
+        sqlx::query_scalar("SELECT DISTINCT plugin FROM plugin_migration")
+            .fetch_all(state.db())
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "failed to read the plugins' applied migrations");
+                Vec::new()
+            })
+            .into_iter()
+            .collect();
+    let set_up = |s: &status::PluginStatus| s.tap_install_called || migrated.contains(&s.name);
 
     let live_tools = state.plugin_tools().live_names_by_plugin();
     let mut rows: Vec<PluginRow> = Vec::new();
@@ -187,6 +203,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
                 .view(),
             status: status_str,
             is_installed,
+            set_up: status_map.get(name).is_some_and(|s| set_up(s)),
             default_enabled: info.default_enabled,
             raw_sql: info.holds_raw_sql(),
             pending_restart: status_map
@@ -214,6 +231,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
                     .view(),
                 status: status_str.to_string(),
                 is_installed: true,
+                set_up: set_up(ps),
                 default_enabled: true,
                 raw_sql: false,
                 pending_restart: (ps.status == STATUS_ENABLED) != state.is_plugin_enabled(&ps.name),
@@ -305,75 +323,77 @@ async fn toggle_plugin(
         .await;
     }
 
-    let (new_status, action_word) = match action.as_str() {
-        "enable" => (STATUS_ENABLED, "enabled"),
-        "disable" => (STATUS_DISABLED, "disabled"),
+    let action_word = match action.as_str() {
+        "enable" => "enabled",
+        "disable" => "disabled",
+        "uninstall" => "uninstalled",
         _ => return render_plugin_error(&state, &session, "Invalid action.").await,
     };
 
-    // A plugin the operator put in a slot cannot be disabled out from under it.
-    if new_status == STATUS_DISABLED
-        && let Some(refusal) = state.slots().disable_refusal(&plugin_name)
-    {
-        flash::set(
-            &session,
-            flash::Level::Error,
-            crate::i18n::UiMessage::new("{reason}").arg("reason", refusal),
-        )
-        .await;
-        return Redirect::to("/admin/plugins").into_response();
-    }
-
-    // Check dependencies before enabling: every declared dependency must be
-    // enabled in the stored statuses (mirrors the CLI's install-time check).
-    if new_status == STATUS_ENABLED {
-        let discovered = PluginRuntime::discover_plugins(state.plugins_dirs()).await;
-        if let Some((info, _)) = discovered.get(&plugin_name) {
-            let enabled = match status::get_enabled_names(state.db()).await {
-                Ok(names) => names,
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to read enabled plugins");
-                    return render_plugin_error(&state, &session, "Failed to check plugin status.")
-                        .await;
-                }
-            };
-            for dep in &info.dependencies {
-                if !enabled.contains(dep) {
-                    let msg = crate::i18n::UiMessage::new(
-                        "Cannot enable {plugin}: it depends on {dependency}, which is not enabled.",
-                    )
-                    .arg("plugin", plugin_name.clone())
-                    .arg("dependency", dep.clone())
-                    .error();
-                    flash::set(&session, flash::Level::Status, msg).await;
-                    return Redirect::to("/admin/plugins").into_response();
-                }
+    // One path per action (`plugin::lifecycle`): it stores the change and
+    // calls the plugin's tap_enable, tap_disable or tap_uninstall.
+    let done = match action.as_str() {
+        "enable" => lifecycle::enable(&state, &plugin_name).await,
+        "disable" => lifecycle::disable(&state, &plugin_name).await,
+        _ => lifecycle::uninstall(&state, &plugin_name).await,
+    };
+    match done {
+        Ok(outcome) => {
+            if outcome.changed {
+                // A plugin loaded at boot gains or loses its tools at once; a
+                // plugin that was not loaded needs the restart the notice names.
+                state
+                    .plugin_tools()
+                    .set_plugin_live(&plugin_name, action == "enable");
+                admin_form::submitted(&state, &user, &form_state, &posted).await;
+                tracing::info!(
+                    log_type = "plugin",
+                    plugin = %plugin_name,
+                    "plugin {action_word}"
+                );
             }
-        }
-    }
-
-    // Only the stored status changes. The running server keeps the plugins it
-    // started with: every server loads the enabled set once at boot, so a
-    // change made here takes effect on each server when it restarts.
-    match status::set_status(state.db(), &plugin_name, new_status).await {
-        Ok(true) => {
-            // A plugin loaded at boot gains or loses its tools at once; a
-            // plugin that was not loaded needs the restart the notice names.
-            state
-                .plugin_tools()
-                .set_plugin_live(&plugin_name, new_status == STATUS_ENABLED);
-            admin_form::submitted(&state, &user, &form_state, &posted).await;
-            tracing::info!(
-                log_type = "plugin",
-                plugin = %plugin_name,
-                "plugin {action_word}"
-            );
             // Status messages are escaped when they are shown, so this is
             // not escaped here.
             let msg = format!("Plugin '{plugin_name}' {action_word}. {RESTART_NOTICE}");
             flash::set(&session, flash::Level::Status, msg).await;
+            for warning in outcome.warnings {
+                let tap = match action.as_str() {
+                    "enable" => "tap_enable",
+                    "uninstall" => "tap_uninstall",
+                    _ => "tap_disable",
+                };
+                flash::set(
+                    &session,
+                    flash::Level::Warning,
+                    crate::i18n::UiMessage::new("{plugin}'s {tap} failed: {reason}")
+                        .arg("plugin", plugin_name.clone())
+                        .arg("tap", tap)
+                        .arg("reason", warning),
+                )
+                .await;
+            }
         }
-        Ok(false) => {
+        Err(LifecycleError::EnableFailed { reason, .. }) => {
+            flash::set(
+                &session,
+                flash::Level::Error,
+                crate::i18n::UiMessage::new(
+                    "{plugin} was not enabled: its tap_enable failed: {reason}",
+                )
+                .arg("plugin", plugin_name.clone())
+                .arg("reason", reason),
+            )
+            .await;
+        }
+        Err(LifecycleError::Refused(reason)) => {
+            flash::set(
+                &session,
+                flash::Level::Error,
+                crate::i18n::UiMessage::new("{reason}").arg("reason", reason),
+            )
+            .await;
+        }
+        Err(LifecycleError::NotInstalled(_) | LifecycleError::NotFound(_)) => {
             flash::set(
                 &session,
                 flash::Level::Error,
@@ -381,8 +401,8 @@ async fn toggle_plugin(
             )
             .await;
         }
-        Err(e) => {
-            tracing::error!(error = %e, "failed to toggle plugin status");
+        Err(LifecycleError::Other(e)) => {
+            tracing::error!(error = %e, plugin = %plugin_name, "failed to {action} plugin");
             flash::set(
                 &session,
                 flash::Level::Error,
@@ -439,6 +459,10 @@ pub fn router() -> Router<AppState> {
             "/admin/plugins/{name}/settings",
             get(plugin_settings_form).post(plugin_settings_submit),
         )
+        // Uninstall posts with `?confirm`: it asks first (`admin_confirm`).
+        .layer(axum::middleware::from_fn(super::admin_confirm::ask_first))
+        // Not found where the page does not exist (BG102, `admin_nav::At`).
+        .layer(axum::middleware::from_fn(super::admin_nav::only_where_it_exists))
 }
 
 // =============================================================================

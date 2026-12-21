@@ -1286,7 +1286,6 @@ async fn do_register(
         name: username.trim().to_string(),
         password: password.to_string(),
         mail: mail.trim().to_string(),
-        is_admin: false,
         display_name: String::new(),
     };
 
@@ -1309,7 +1308,7 @@ async fn do_register(
         } else {
             String::new()
         };
-        Some((site_name, admin_mail, state.base_url().to_string()))
+        Some((site_name, admin_mail, state.mail_base_url()))
     } else {
         None
     };
@@ -2280,7 +2279,7 @@ async fn profile_update(
                         .unwrap_or_default();
                     let verify_url = format!(
                         "{}/user/verify-email/{}",
-                        state.base_url(),
+                        state.mail_base_url(),
                         crate::services::email::SECRET_MARKER
                     );
                     let body = format!(

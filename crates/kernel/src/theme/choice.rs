@@ -82,17 +82,33 @@ pub struct SiteTheme {
     /// How many promoted items its default front page lists
     /// ([`ThemeSchema::front_page_listing`]).
     pub front_page_listing: i64,
+    /// Whether its default front page lifts the lead item out for a photo
+    /// ([`ThemeSchema::lifts_lead_photo`]).
+    pub lead_photo: bool,
 }
 
 impl SiteTheme {
     /// `theme` with `settings` and their palette in `schema`, linking the
     /// sheet this binary compiles from them, with no stored row behind it.
     pub fn compiled(theme: String, settings: Arc<ThemeSettings>, schema: &ThemeSchema) -> Self {
+        let mut site = Self::unlinked(theme, settings, schema);
+        site.sheet = SheetRef::compiled(&site.settings, site.palette.as_deref(), site.code);
+        site
+    }
+
+    /// As [`Self::compiled`] but with no sheet hash, for a render that links
+    /// a sheet of its own (the theme preview's).
+    pub fn unlinked(theme: String, settings: Arc<ThemeSettings>, schema: &ThemeSchema) -> Self {
         let palette = SheetPalette::new(schema, &settings).map(Arc::new);
         Self {
-            sheet: SheetRef::compiled(&settings, palette.as_deref(), schema.font_code),
+            sheet: SheetRef {
+                sha256: String::new(),
+                settings_rev: 0,
+                needs_store: false,
+            },
             body_class: settings.body_classes(&schema.options).join(" "),
             front_page_listing: schema.front_page_listing(&settings),
+            lead_photo: schema.lifts_lead_photo(&settings),
             theme,
             settings,
             palette,
@@ -103,10 +119,11 @@ impl SiteTheme {
 
 impl Default for SiteTheme {
     fn default() -> Self {
+        let schema = ThemeSchema::default();
         Self::compiled(
             STOCK.to_string(),
-            Arc::new(ThemeSettings::kernel_defaults()),
-            &ThemeSchema::default(),
+            Arc::new(schema.defaults.clone()),
+            &schema,
         )
     }
 }
@@ -388,6 +405,7 @@ pub fn build_map_reusing(
             SiteTheme {
                 body_class: settings.body_classes(&schema.options).join(" "),
                 front_page_listing: schema.front_page_listing(&settings),
+                lead_photo: schema.lifts_lead_photo(&settings),
                 theme,
                 settings,
                 palette,
@@ -580,6 +598,25 @@ pub async fn check_stored_choice(
     check_site_choice(themes, offered.as_deref(), &extra, name).map_err(WriteError::Refused)
 }
 
+/// `value` as the settings of the theme `name` for `tenant`, checked as a save
+/// checks them: the theme offered to the site and installed, and the
+/// settings what [`ThemeSettings::validate`] returns.
+pub async fn check_settings(
+    pool: &sqlx::PgPool,
+    themes: &[ThemeInfo],
+    tenant: Uuid,
+    name: &str,
+    value: &Value,
+) -> Result<(ThemeInfo, ThemeSettings), WriteError> {
+    check_stored_choice(pool, themes, tenant, name).await?;
+    let theme = loaded(themes, name)
+        .cloned()
+        .unwrap_or_else(ThemeInfo::stock);
+    let settings = ThemeSettings::validate(&theme.schema, value)
+        .map_err(|e| WriteError::Refused(e.message))?;
+    Ok((theme, settings))
+}
+
 /// Check, store and apply one theme key for `tenant`, then tell every other
 /// server through the `Themes` generation. Returns the value stored (for
 /// `theme_settings.*`, every option resolved).
@@ -698,12 +735,7 @@ pub async fn write(
         _ => {
             // theme_settings.<machine name>
             let name = key.strip_prefix(SETTINGS_PREFIX).unwrap_or_default();
-            check_stored_choice(pool, &themes, tenant, name).await?;
-            let theme = loaded(&themes, name)
-                .cloned()
-                .unwrap_or_else(ThemeInfo::stock);
-            let settings = ThemeSettings::validate(&theme.schema, &value)
-                .map_err(|e| WriteError::Refused(e.message))?;
+            let (theme, settings) = check_settings(pool, &themes, tenant, name, &value).await?;
             let css = compile(
                 &settings,
                 SheetPalette::new(&theme.schema, &settings).as_ref(),
@@ -1084,7 +1116,8 @@ mod tests {
         let settings = json!({ "v": 1, "values": { "density": "airy" } });
         let compiled = {
             let (s, _) = ThemeSettings::read(&ThemeInfo::stock().schema, &settings);
-            sheet_hash(&compile(&s, None, None))
+            let palette = SheetPalette::new(&themes[0].schema, &s).unwrap();
+            sheet_hash(&compile(&s, Some(&palette), None))
         };
         let with_css = |css: Value| {
             build_map(
@@ -1138,7 +1171,9 @@ mod tests {
         assert_eq!(map.site(a).sheet.sha256, compiled);
         assert!(map.site(a).sheet.needs_store);
         // Nothing saved: the defaults' sheet, nothing to store.
-        let defaults = sheet_hash(&compile(&ThemeSettings::kernel_defaults(), None, None));
+        let schema = &themes[0].schema;
+        let palette = SheetPalette::new(schema, &schema.defaults).unwrap();
+        let defaults = sheet_hash(&compile(&schema.defaults, Some(&palette), None));
         let map = build_map(&themes, &[row(a, DEFAULT_THEME_KEY, json!("stock"))]);
         assert_eq!(map.site(a).sheet.sha256, defaults);
         assert!(!map.site(a).sheet.needs_store);
@@ -1181,7 +1216,7 @@ mod tests {
         let b = Uuid::now_v7();
         assert_eq!(
             map.site(b).settings.scheme,
-            super::super::settings::Scheme::Device,
+            ThemeInfo::stock().schema.defaults.scheme,
             "a site with nothing stored has stock defaults, not the default tenant's"
         );
     }

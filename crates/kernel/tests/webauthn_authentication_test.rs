@@ -159,6 +159,10 @@ async fn user_id_of(app: &TestApp, username: &str) -> uuid::Uuid {
 #[test]
 fn authenticates_with_a_registered_passkey() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_authentication_test:authenticates_with_a_registered_passkey",
+        );
+        TURN.hold().await;
         let app = common::shared_app().await;
         let username = "wa_auth_ok";
         let setup_cookies = app
@@ -223,6 +227,10 @@ fn authenticates_with_a_registered_passkey() {
 #[test]
 fn passkey_login_cycles_the_session_id() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_authentication_test:passkey_login_cycles_the_session_id",
+        );
+        TURN.hold().await;
         // AC-2, the fixation invariant. The session that carried the ceremony
         // must not be the session that comes out authenticated.
         let app = common::shared_app().await;
@@ -289,6 +297,10 @@ fn passkey_login_cycles_the_session_id() {
 #[test]
 fn passkey_login_writes_the_same_principal_as_password_login() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_authentication_test:passkey_login_writes_the_same_principal_as_password_login",
+        );
+        TURN.hold().await;
         // FINDING-A4: a passkey login writes the same SESSION_USER_ID as a
         // password login. One principal, not a second auth-principal type.
         let app = common::shared_app().await;
@@ -327,6 +339,10 @@ fn passkey_login_writes_the_same_principal_as_password_login() {
 #[test]
 fn login_start_is_generic_for_an_unknown_account() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_authentication_test:login_start_is_generic_for_an_unknown_account",
+        );
+        TURN.hold().await;
         // Enumeration posture: an account that does not exist and an account
         // with no passkey must be indistinguishable to the caller.
         let app = common::shared_app().await;
@@ -387,6 +403,10 @@ fn login_start_is_generic_for_an_unknown_account() {
 #[test]
 fn login_finish_without_a_ceremony_is_rejected_and_audited() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_authentication_test:login_finish_without_a_ceremony_is_rejected_and_audited",
+        );
+        TURN.hold().await;
         let app = common::shared_app().await;
         let username = "wa_auth_noceremony";
         let setup_cookies = app
@@ -458,6 +478,9 @@ fn login_finish_without_a_ceremony_is_rejected_and_audited() {
 #[test]
 fn a_replayed_assertion_is_rejected() {
     common::run_test(async {
+        static TURN: common::SiteLock =
+            common::SiteLock::new("webauthn_authentication_test:a_replayed_assertion_is_rejected");
+        TURN.hold().await;
         // The ceremony is consumed at /finish, so the same signed assertion
         // cannot be submitted twice.
         let app = common::shared_app().await;
@@ -521,6 +544,10 @@ fn a_replayed_assertion_is_rejected() {
 #[test]
 fn a_counter_regression_is_rejected_and_flags_without_revoking() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_authentication_test:a_counter_regression_is_rejected_and_flags_without_revoking",
+        );
+        TURN.hold().await;
         // D-37 in full: reject the authentication, FLAG the credential, do NOT
         // auto-revoke, and audit the disposition.
         //
@@ -663,6 +690,10 @@ fn a_counter_regression_is_rejected_and_flags_without_revoking() {
 #[test]
 fn another_accounts_credential_cannot_complete_this_flow() {
     common::run_test(async {
+        static TURN: common::SiteLock = common::SiteLock::new(
+            "webauthn_authentication_test:another_accounts_credential_cannot_complete_this_flow",
+        );
+        TURN.hold().await;
         // The ceremony is bound to the account it was started for. Even a
         // genuinely signed assertion from a different account's authenticator
         // must not authenticate.

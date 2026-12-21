@@ -72,6 +72,11 @@ pub enum GroupError {
     NetworkType(String),
     #[error("group type '{0}' is owned by a site, so the network cannot take its name")]
     SiteType(String),
+    /// A site's new group type named like an item type the site does not own
+    /// (the network's): the words item types give for a taken name
+    /// (`CreateContentTypeError::AlreadyExists`).
+    #[error("A content type with machine name '{0}' already exists.")]
+    ItemTypeTaken(String),
     #[error("user {0} is not a member of the group")]
     NotMember(Uuid),
     #[error("'{0}' is not an individual role of this group type")]
@@ -206,6 +211,20 @@ impl GroupService {
         Ok(types)
     }
 
+    /// The group types the current request's site owns: on a site, its own
+    /// types and never the network's (BG65); elsewhere the network's.
+    pub async fn list_own_types(&self) -> Result<Vec<GroupType>> {
+        let owner = scope_site();
+        let mut types: Vec<GroupType> = load_types(&self.pool)
+            .await?
+            .into_iter()
+            .filter(|(o, _)| *o == owner)
+            .map(|(_, t)| t)
+            .collect();
+        types.sort_by(|a, b| a.machine_name.cmp(&b.machine_name));
+        Ok(types)
+    }
+
     /// The group type named `name`.
     pub async fn get_type(&self, name: &str) -> Result<Option<GroupType>> {
         Ok(self.rules().types().await?.get(name).cloned())
@@ -219,9 +238,16 @@ impl GroupService {
     /// would leave group rules silently).
     ///
     /// Saved on a site's own host, the type is that site's: refused when the
-    /// network has a type of that name. Saved anywhere else, it is a network
-    /// type every site sees: refused when a site owns a type of that name.
+    /// network has a type of that name, and a new one is refused when the
+    /// network has an item type of that name, which the site's type would
+    /// otherwise share (BG65). Its item type is the site's own. Saved
+    /// anywhere else, it is a network type every site sees: refused when a
+    /// site owns a type of that name.
     pub async fn save_type(&self, group_type: &GroupType) -> Result<()> {
+        // Site roles are stored by machine name, whatever the caller named
+        // them by (a plugin or a file from before machine names).
+        let canonical = group_type.with_site_role_machine_names();
+        let group_type = &canonical;
         let owner = scope_site();
         let stored = load_types(&self.pool).await?;
         match owner {
@@ -240,6 +266,13 @@ impl GroupService {
             }
             _ => {}
         }
+        // A site's new type must end up with the site's own item type: checked
+        // once the item type below exists, so a network item type created
+        // meanwhile is caught too.
+        let new_site_type = owner.is_some()
+            && !stored
+                .iter()
+                .any(|(o, t)| *o == owner && t.machine_name == group_type.machine_name);
         // A network type is seen by every site, so it is checked against
         // every site's types: it must not nest with any of them. A site's
         // own type is checked against what that site sees.
@@ -287,6 +320,17 @@ impl GroupService {
                 Err(crate::content::CreateContentTypeError::AlreadyExists { .. }) => {}
                 Err(e) => return Err(anyhow::anyhow!("create the group item type: {e}")),
             }
+        }
+        // On a site, a new type's item type is the site's own or the name is
+        // taken (by the network's item type, which the site's type would
+        // otherwise share). Once the site owns it the network cannot take the
+        // name (`item_type_no_shadow`), so no later write undoes this.
+        if let Some(site) = owner.filter(|_| new_site_type)
+            && crate::models::ItemType::find_own(&self.pool, site, &group_type.machine_name)
+                .await?
+                .is_none()
+        {
+            return Err(GroupError::ItemTypeTaken(group_type.machine_name.clone()).into());
         }
 
         let mut config = serde_json::to_value(group_type).context("serialize group type")?;

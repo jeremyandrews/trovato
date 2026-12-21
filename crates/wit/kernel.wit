@@ -218,7 +218,7 @@ interface user-api {
     /// Whether the current user may do the named thing.
     ///
     /// This is the *effective* permission, the same question the kernel's own
-    /// route guards ask: a site administrator holds every permission, and
+    /// route guards ask: a user holding a role with the every permission setting (`is_admin`) holds every permission, and
     /// everyone else holds what their roles grant. A plugin does not need to,
     /// and should not, add an administrator case of its own.
     ///
@@ -715,8 +715,11 @@ interface group-api {
     /// What a group page needs: the group, its policy, the user's standing and what they may do.
     group-info: func(group-id: string) -> result<string, string>;
     /// Every group type's config, for a user holding the site permission `administer group types`.
+    /// On a site's own host: the site's own types only, for `administer site group types`.
     group-types: func() -> result<string, string>;
     /// Save one group type's config, for a user holding `administer group types`.
+    /// On a site's own host: saved as the site's own, for `administer site group types`;
+    /// a taken name (a network type's, or a network item type's for a new type) is a conflict.
     save-group-type: func(type-json: string) -> result<_, string>;
 }
 
@@ -789,14 +792,34 @@ world plugin {
     // "(dispatch pending)". Their signatures document the intended payload shape.
     // ------------------------------------------------------------------------
 
-    // Lifecycle — `tap-install` is dispatched (state.rs); `tap-enable`,
-    // `tap-disable`, `tap-uninstall` are declared but not yet dispatched
-    // (dispatch pending). Their `() -> result<_, string>` shape is the same
-    // validated lifecycle signature `tap-install` uses, so nothing is guessed.
+    // Lifecycle. Enables, disables and uninstalls (the plugin admin,
+    // `trovato plugin`, `trovato site plugin`, the site screens, a site
+    // policy change, config import, a server's first enable of a plugin
+    // enabled by default) go through `plugin/lifecycle.rs`, which calls
+    // these. A plugin whose files the process cannot see, and a
+    // `trovato plugin disable` that cannot load the plugins, change its
+    // status without calling it, and say so:
+    // - `tap-install` runs once, on a plugin's first enable, after its
+    //   migrations and before `tap-enable`.
+    // - `tap-enable` runs after the plugin's status becomes enabled, once on
+    //   each site it then runs on, with that site's services (in `host` mode
+    //   the network host and every site running it; a per site enable, that
+    //   site alone). An `Err(reason)` leaves the plugin disabled, and the
+    //   reason is shown.
+    // - `tap-disable` runs before the status becomes disabled, on the same
+    //   sites. An `Err(reason)` is logged and shown, and the plugin is
+    //   disabled anyway: a broken plugin can always be turned off.
+    // - `tap-uninstall` runs once, only for a plugin disabled everywhere,
+    //   before the kernel drops the tables its applied migrations created
+    //   and forgets those migrations. An `Err(reason)` is logged and shown,
+    //   and the uninstall completes. The plugin stays installed and
+    //   disabled; its next enable runs its migrations, `tap-install` and
+    //   `tap-enable` again.
+    // None of them is given a user; each runs as a background tap.
     export tap-install: func() -> result<_, string>;
-    export tap-enable: func() -> result<_, string>;        // (dispatch pending)
-    export tap-disable: func() -> result<_, string>;       // (dispatch pending)
-    export tap-uninstall: func() -> result<_, string>;     // (dispatch pending)
+    export tap-enable: func() -> result<_, string>;
+    export tap-disable: func() -> result<_, string>;
+    export tap-uninstall: func() -> result<_, string>;
 
     // Content type registration (returns JSON array of ContentTypeDefinition)
     export tap-item-info: func() -> string;
@@ -834,8 +857,14 @@ world plugin {
     // default (NoOpinion / no implementer => visible).
     export tap-field-access: func(field-access-json: string) -> string;
 
-    // Categories (dispatch pending) — term-json/term-id payloads grounded by the
-    // dispatched `tap-item-*` CRUD family.
+    // Categories. Notifications, called after a category tag's write has
+    // committed, never inside its transaction, from every writer (the
+    // categories admin, `/api/v1/tag`, config import, the workflow stages);
+    // a write that rolled back calls nothing. `term-json` is the tag as
+    // stored, a `TermEventData` {id, category, label, description, slug,
+    // parent_ids, weight, tenant}: insert after a create, update after a
+    // change to its fields or parents. `term-id` is the deleted tag's id, as
+    // a JSON string. An `Err` is logged; the write stands.
     export tap-categories-term-insert: func(term-json: string) -> result<_, string>;
     export tap-categories-term-update: func(term-json: string) -> result<_, string>;
     export tap-categories-term-delete: func(term-id: string) -> result<_, string>;
@@ -1004,6 +1033,18 @@ world plugin {
     // manifest may declare `[slots.min_interval_ms] "geo.geocode" = 1000`, the
     // least time between two calls to the provider on one server.
     export tap-slot-geo-geocode: func(request-json: string) -> string;
+
+    // Provider slot `file.scan` (B321a, mode `all`). Called only on a plugin the
+    // operator chose (`SLOT_FILE_SCAN`), once per file the file service is about
+    // to store, after metadata stripping and the size check and before the write.
+    // The input is `{"v":1,"sha256","size","content_type","filename","bytes"?}`;
+    // `bytes` (base64) is present only for a provider whose manifest declares
+    // `[slots.input] "file.scan" = "bytes"` and only when the file is within
+    // `FILE_SCAN_MAX_BYTES`. The output is `{"result":"clean"}`,
+    // `{"result":"infected","signature":...}` or `{"result":"error","message":...}`.
+    // Any `infected` refuses the file; an error, a trap or unreadable output
+    // follows `FILE_SCAN_ON_ERROR`. A provider must not declare `db` or `mail`.
+    export tap-slot-file-scan: func(request-json: string) -> string;
 
     // Account-recovery extension point (FR-7c). A plugin provides one or more
     // recovery *methods*; the kernel owns the *flow* (account binding, the flow

@@ -509,10 +509,26 @@ row of **Network > Sites** or with
 remove <site> <hostname>` then removes the old address if it should no
 longer answer (the primary itself is never removed).
 
-These stay on `SITE_URL`, the network's address, on every site: password
-reset, account verification and unsubscribe links in mail (accounts are the
-network's), the links in group invitation mail, and the WebAuthn relying
-party. Passkeys therefore work on `SITE_URL`'s own host only: the relying
+Every link Trovato mails to a person who acted on a site opens on that site's
+primary domain (when the owner's own domain is primary, that domain, never the
+network subdomain), and the mail names that site wherever it names one:
+account verification, password reset, an administrator's account mail, the
+unsubscribe link of a plugin's mail, group invitation and join request links,
+and the "my groups" link. The address is read when the mail is sent, from the
+in-memory domain map, so a domain made primary while a mail waits in the
+queue is the one it carries. An account belongs to one site, so the token in
+each link is redeemed on that site's own host, which is the address the link
+carries. A site that is disabled while mail waits is mailed the network's
+address, which refuses its account tokens as it refuses a visitor on the
+site's own host; re-enable the site and request the mail again. A mail sent
+with no site (a network wide job) uses `SITE_URL`; the
+`trovato user reset-password` command sends no mail.
+
+These stay on `SITE_URL`, the network's address, on every site: the WebAuthn
+relying party, and the form action origin kept by `full_html` (a process wide
+filter with no site at hand; on a site an absolute form action to the site's
+own address is dropped rather than kept, which is the safe side). Passkeys
+therefore work on `SITE_URL`'s own host only: the relying
 party's ID is that host and its origin is exactly `SITE_URL`
 (`services/webauthn.rs` `build_webauthn`, which allows no subdomains), so a
 passkey ceremony started on a site's host, a subdomain of `BASE_DOMAIN` or
@@ -542,6 +558,16 @@ plugins offered to sites, and the same pages in admin search. They need
 and on a single site every address answers the not found page and no list
 names them. `trovato site create` does the same from the command line.
 
+A Site's admin shows only the Site's own pages: its content, files, media,
+comments, categories, redirects, content types, gathers, menus, tiles, text
+formats, theme, URL aliases and patterns, search settings, users and roles,
+plugins and mail. The install's pages (plugins, AI, settings, performance,
+languages, stages, webhooks, account recovery, password policy, access
+rules, and the log, status, cron, timer, tool, audit and mail reports) live
+on the main site: on a Site's own host no list names them and their
+addresses answer the not found page, even to an administrator signed in
+there.
+
 ## Roles and membership
 
 An account is the network's and signs in on every site, but what it may do
@@ -559,7 +585,7 @@ that belong to one site. Every site starts with three:
   comment.
 - `moderator`: moderate comments.
 
-Every site also has its own `anonymous user` and `authenticated user` roles,
+Every site also has its own `anonymous` and `authenticated` roles,
 which nobody is assigned: on the site's host a visitor who is not signed in
 holds the first and every signed in account the second, in place of the network's roles of
 those names. They start with what the network's roles grant (a site created
@@ -589,7 +615,7 @@ trovato site role remove jibnotes editor
 time reports 0. `role list` shows each role of the site with the permissions
 it holds, one grant a line (`--json` for a script). `role remove` without a
 permission deletes a role the site added; the roles every site has (`owner`,
-`author`, `moderator`, `anonymous user`, `authenticated user`) are never
+`author`, `moderator`, `anonymous`, `authenticated`) are never
 deleted, only narrowed. `trovato site item list jibnotes` lists the site's
 items a page at a time ([CLI reference](../cli-reference.md)).
 
@@ -600,8 +626,10 @@ owner administers the site's own, below), plugins,
 access rules, stages, themes and templates, the network's account list, or
 an unfiltered text format. Such a permission is refused when given to a site
 role and ignored if a row grants it anyway. The network's administrators
-(`users.is_admin`, and roles assigned network wide with `trovato user
-role-add`) keep everything on every site.
+(accounts holding the `administrator` role or any role assigned network wide
+with `trovato user role-add`) keep their network permissions off a site, and
+hold nothing extra on a site's host: a network role with `is_admin` grants
+nothing there.
 
 `member add` answers the same whether or not an account of that name or
 address exists, and a site's member list shows its own members only. Group
@@ -613,12 +641,15 @@ Every site inherits the network's item types and text formats. A site may
 also own types and formats of its own, which only that site sees and uses:
 
 - The `owner` role holds `administer site item types`, `administer site
-  gathers` and `administer site text formats`. With them the owner uses
-  `/admin/structure/types`, `/admin/gather` and `/admin/config/formats` on
+  gathers`, `administer site text formats` and `administer site group
+  types`. With them the owner uses
+  `/admin/structure/types`, `/admin/gather`, `/admin/config/formats` and,
+  where the `trovato_groups` plugin runs, `/admin/structure/group-types` on
   the site's host to add and edit the site's own definitions. A network
-  type, gather or format shows as not found there and is never edited from a
-  site: it is changed on the main site with `administer site` (formats:
-  `administer text formats`).
+  type, gather, format or group type shows as not found there and is never
+  edited from a site: it is changed on the main site with `administer site`
+  (formats: `administer text formats`, group types: `administer group
+  types`). A group type the site adds gets the site's own item type.
 - Two sites may each own a type of one machine name with different fields.
   A site's type never takes a name the network already uses, and the network
   cannot later create one a site already owns (the install refuses it with a
@@ -630,7 +661,7 @@ also own types and formats of its own, which only that site sees and uses:
   --permission "use <format>"`.
 - Deleting a site deletes its own types, formats and gathers with it. A type
   with items cannot be deleted while they exist, on a site as on a single site.
-- Existing sites' owners get the three permissions when the release migrates.
+- Existing sites' owners get these permissions when the release migrates.
   A single site install is unchanged.
 
 Not yet per site: two sites owning a gather with one machine name, the display

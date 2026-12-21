@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 
-use super::migration;
 use super::runtime::PluginRuntime;
-use super::status;
+use super::{lifecycle, migration, status};
+use crate::state::AppState;
 
 /// Scaffold a new plugin directory under `{workspace_root}/plugins/{name}/`.
 ///
@@ -348,8 +348,11 @@ pub async fn cmd_plugin_list(pool: &PgPool, plugins_dirs: &[PathBuf]) -> Result<
     Ok(())
 }
 
-/// Install a plugin: validate dependencies, run migrations, set status to enabled.
-pub async fn cmd_plugin_install(pool: &PgPool, plugins_dirs: &[PathBuf], name: &str) -> Result<()> {
+/// Install a plugin: validate dependencies, run migrations, then enable it
+/// through [`lifecycle::enable`], which runs `tap_install` and `tap_enable`.
+pub async fn cmd_plugin_install(state: &AppState, name: &str) -> Result<()> {
+    let pool = state.db();
+    let plugins_dirs = state.plugins_dirs();
     let discovered = PluginRuntime::discover_plugins(plugins_dirs).await;
 
     let (info, dir) = discovered.get(name).with_context(|| {
@@ -442,17 +445,17 @@ pub async fn cmd_plugin_install(pool: &PgPool, plugins_dirs: &[PathBuf], name: &
         println!("Plugin '{name}' is already installed.");
     }
 
+    let was_disabled = !already_installed || status::is_disabled(pool, name).await?;
     if !already_installed {
-        // Insert into plugin_status
-        status::install_plugin(pool, name, &info.version).await?;
+        // Stored disabled, then enabled through the one enable path, which
+        // calls tap_install and tap_enable.
+        status::auto_install_new_plugins(pool, &[(name, info.version.as_str(), false)]).await?;
+    }
+    status::set_version(pool, name, &info.version).await?;
+    lifecycle::enable(state, name).await?;
+    if !already_installed {
         println!("Plugin '{}' v{} installed and enabled.", name, info.version);
-        println!("tap_install will fire on next server startup.");
     } else {
-        // Ensure the plugin is enabled (it may have been disabled or auto-inserted
-        // with default_enabled=false). Always update version to match current build.
-        let was_disabled = status::is_disabled(pool, name).await?;
-        status::set_status(pool, name, status::STATUS_ENABLED).await?;
-        status::install_plugin(pool, name, &info.version).await?;
         println!("{}", enable_message(name, &info.version, was_disabled));
     }
     Ok(())
@@ -505,27 +508,19 @@ pub async fn cmd_plugin_migrate(
     Ok(())
 }
 
-/// Enable a plugin (database only).
+/// Enable a plugin through [`lifecycle::enable`], which calls its
+/// `tap_enable` (after `tap_install` on a first enable). A failed
+/// `tap_enable` leaves it disabled and is the command's error.
 ///
-/// CLI commands run in a separate process without access to the server's
-/// in-memory `AppState`. Changes take effect on the next server restart.
-/// For immediate effect, use the admin UI (`/admin/plugins`) instead.
-pub async fn cmd_plugin_enable(pool: &PgPool, plugins_dirs: &[PathBuf], name: &str) -> Result<()> {
-    if !status::is_installed(pool, name).await? {
-        bail!("plugin '{name}' is not installed. Run `trovato plugin install {name}` first.");
-    }
-
-    // Check API version compatibility before enabling.
-    let discovered = PluginRuntime::discover_plugins(plugins_dirs).await;
-    if let Some((info, _dir)) = discovered.get(name) {
-        info.check_api_compatibility()?;
-    }
-
-    let updated = status::set_status(pool, name, status::STATUS_ENABLED).await?;
-    if updated {
+/// The running servers keep the plugins they loaded: the change reaches them
+/// when they restart.
+pub async fn cmd_plugin_enable(state: &AppState, name: &str) -> Result<()> {
+    let outcome = lifecycle::enable(state, name).await?;
+    print_warnings(name, "tap_enable", &outcome.warnings);
+    if outcome.changed {
         println!("Plugin '{name}' enabled.");
         crate::system_log::record_info(
-            pool,
+            state.db(),
             "plugin",
             &format!("plugin enabled from the CLI: {name}"),
             &[("plugin", name)],
@@ -533,34 +528,32 @@ pub async fn cmd_plugin_enable(pool: &PgPool, plugins_dirs: &[PathBuf], name: &s
         .await;
         println!("Note: if the server is running, restart it for CLI changes to take effect.");
     } else {
-        println!("Plugin '{name}' not found.");
+        println!("Plugin '{name}' is already enabled.");
     }
     Ok(())
 }
 
-/// Disable a plugin (database only).
-///
-/// CLI commands run in a separate process without access to the server's
-/// in-memory `AppState`. Changes take effect on the next server restart.
-/// For immediate effect, use the admin UI (`/admin/plugins`) instead.
+/// Disable a plugin through [`lifecycle::disable`], which calls its
+/// `tap_disable` first; a failed tap is printed and the plugin is disabled
+/// anyway.
 pub async fn cmd_plugin_disable(
-    pool: &PgPool,
+    state: &AppState,
     slots: &crate::slots::SlotChoices,
     name: &str,
 ) -> Result<()> {
-    if !status::is_installed(pool, name).await? {
-        bail!("plugin '{name}' is not installed.");
-    }
-    // A plugin the operator put in a slot cannot be disabled out from under it.
-    if let Some(refusal) = slots.disable_refusal(name) {
+    // A plugin the operator put in a slot cannot be disabled out from under
+    // it: `slots` is the operator's setting as this command read it.
+    if status::is_installed(state.db(), name).await?
+        && let Some(refusal) = slots.disable_refusal(name)
+    {
         bail!("{refusal}");
     }
-
-    let updated = status::set_status(pool, name, status::STATUS_DISABLED).await?;
-    if updated {
+    let outcome = lifecycle::disable(state, name).await?;
+    print_warnings(name, "tap_disable", &outcome.warnings);
+    if outcome.changed {
         println!("Plugin '{name}' disabled.");
         crate::system_log::record_info(
-            pool,
+            state.db(),
             "plugin",
             &format!("plugin disabled from the CLI: {name}"),
             &[("plugin", name)],
@@ -568,9 +561,73 @@ pub async fn cmd_plugin_disable(
         .await;
         println!("Note: if the server is running, restart it for CLI changes to take effect.");
     } else {
-        println!("Plugin '{name}' not found.");
+        println!("Plugin '{name}' is already disabled.");
     }
     Ok(())
+}
+
+/// Disable `name` when the plugins could not be loaded (`why`): the status
+/// is stored disabled without calling its tap_disable, so a plugin that stops
+/// the plugins loading can still be turned off. Refused for a plugin filling
+/// a slot, as [`cmd_plugin_disable`] is.
+pub async fn cmd_plugin_disable_unloaded(
+    pool: &PgPool,
+    slots: &crate::slots::SlotChoices,
+    name: &str,
+    why: &anyhow::Error,
+) -> Result<()> {
+    if !status::is_installed(pool, name).await? {
+        bail!("plugin '{name}' is not installed.");
+    }
+    if let Some(refusal) = slots.disable_refusal(name) {
+        bail!("{refusal}");
+    }
+    eprintln!("Warning: {name}'s tap_disable was not called: {why:#}");
+    if status::set_status(pool, name, status::STATUS_DISABLED).await? {
+        println!("Plugin '{name}' disabled.");
+        crate::system_log::record_info(
+            pool,
+            "plugin",
+            &format!("plugin disabled from the CLI without its tap_disable: {name}"),
+            &[("plugin", name)],
+        )
+        .await;
+    }
+    Ok(())
+}
+
+/// Uninstall a disabled plugin through [`lifecycle::uninstall`]: its
+/// `tap_uninstall` runs, then the tables its migrations created are dropped
+/// and its migrations forgotten; it stays installed and disabled. Refused
+/// while it is enabled.
+pub async fn cmd_plugin_uninstall(state: &AppState, name: &str) -> Result<()> {
+    let outcome = lifecycle::uninstall(state, name).await?;
+    print_warnings(name, "tap_uninstall", &outcome.warnings);
+    if !outcome.changed {
+        println!(
+            "Plugin '{name}' has nothing to uninstall: it has not been enabled since it was installed."
+        );
+        return Ok(());
+    }
+    println!(
+        "Plugin '{name}' uninstalled: its tables are dropped and it stays installed, disabled. \
+         Enabling it sets it up afresh."
+    );
+    crate::system_log::record_info(
+        state.db(),
+        "plugin",
+        &format!("plugin uninstalled from the CLI: {name}"),
+        &[("plugin", name)],
+    )
+    .await;
+    Ok(())
+}
+
+/// Print each failed lifecycle tap beside a completed action.
+fn print_warnings(name: &str, tap: &str, warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("Warning: {name}'s {tap} failed: {warning}");
+    }
 }
 
 /// Render a plugin search path for an error message.

@@ -148,8 +148,20 @@ impl CategoryService {
 
     /// Delete a category.
     pub async fn delete_category(&self, id: &str) -> Result<bool> {
+        // Its tags go with it: each is announced deleted.
+        let tags: Vec<Uuid> = if super::term_taps::delete_wanted() {
+            sqlx::query_scalar("SELECT id FROM category_tag WHERE category_id = $1")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            Vec::new()
+        };
         let deleted = Category::delete(&self.pool, id).await?;
         if deleted {
+            for tag in tags {
+                super::term_taps::deleted(tag).await;
+            }
             if crate::tenant_scope::tenant().is_some() {
                 self.category_cache.invalidate_all();
                 self.tag_cache.invalidate_all();
@@ -239,6 +251,7 @@ impl CategoryService {
         let category_id = input.category_id.clone();
         let tag = Tag::create(&self.pool, input).await?;
         self.invalidate_cache(&category_id);
+        super::term_taps::inserted(&self.pool, &tag).await;
         self.audit(
             "create",
             "tag",
@@ -251,6 +264,45 @@ impl CategoryService {
 
     /// Update a tag.
     pub async fn update_tag(&self, id: Uuid, input: UpdateTag) -> Result<Option<Tag>> {
+        let tag = self.write_tag(id, input).await?;
+        if let Some(ref t) = tag {
+            super::term_taps::updated(&self.pool, t).await;
+        }
+        Ok(tag)
+    }
+
+    /// Update a tag and, with `parent_ids`, set its parents too, as one
+    /// change: `tap_categories_term_update` runs once, after both writes.
+    /// Parents are left as they are for a tag this request may not
+    /// re-parent ([`Self::set_parents`]).
+    pub async fn update_tag_with_parents(
+        &self,
+        id: Uuid,
+        input: UpdateTag,
+        parent_ids: Option<&[Uuid]>,
+    ) -> Result<Option<Tag>> {
+        let Some(tag) = self.write_tag(id, input).await? else {
+            return Ok(None);
+        };
+        if let Some(parent_ids) = parent_ids {
+            if Self::reparentable_here(Some(&tag)) {
+                if let Err(e) = Tag::set_parents(&self.pool, id, parent_ids).await {
+                    // The fields were stored: that change is announced, and
+                    // the failed re-parent reported.
+                    super::term_taps::updated(&self.pool, &tag).await;
+                    return Err(e);
+                }
+                self.invalidate_cache(&tag.category_id);
+            } else {
+                tracing::warn!(%id, "tag parents not set: not this site's tag");
+            }
+        }
+        super::term_taps::updated(&self.pool, &tag).await;
+        Ok(Some(tag))
+    }
+
+    /// [`Self::update_tag`] without its tap.
+    async fn write_tag(&self, id: Uuid, input: UpdateTag) -> Result<Option<Tag>> {
         // Get current tag to know which category cache to invalidate
         let current = Tag::find_by_id(&self.pool, id).await?;
         let tag = Tag::update(&self.pool, id, input).await?;
@@ -275,7 +327,22 @@ impl CategoryService {
     pub async fn delete_tag(&self, id: Uuid) -> Result<bool> {
         // Get tag to know which category cache to invalidate
         let tag = Tag::find_by_id(&self.pool, id).await?;
+        // Its children lose it as a parent: each is announced changed.
+        let children: Vec<Uuid> = if super::term_taps::update_wanted() {
+            sqlx::query_scalar("SELECT tag_id FROM category_tag_hierarchy WHERE parent_id = $1")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            Vec::new()
+        };
         let deleted = Tag::delete(&self.pool, id).await?;
+        if deleted {
+            super::term_taps::deleted(id).await;
+            for child in children {
+                super::term_taps::updated_id(&self.pool, child).await;
+            }
+        }
 
         if let Some(t) = tag {
             self.invalidate_cache(&t.category_id);
@@ -349,6 +416,7 @@ impl CategoryService {
         if let Some(t) = tag {
             self.invalidate_cache(&t.category_id);
         }
+        super::term_taps::updated_id(&self.pool, id).await;
 
         Ok(true)
     }
@@ -375,6 +443,7 @@ impl CategoryService {
         if let Some(t) = tag {
             self.invalidate_cache(&t.category_id);
         }
+        super::term_taps::updated_id(&self.pool, id).await;
 
         Ok(())
     }
@@ -390,6 +459,7 @@ impl CategoryService {
         if let Some(t) = tag {
             self.invalidate_cache(&t.category_id);
         }
+        super::term_taps::updated_id(&self.pool, id).await;
 
         Ok(())
     }

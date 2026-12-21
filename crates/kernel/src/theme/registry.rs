@@ -73,6 +73,9 @@ pub struct ThemeInfo {
     pub font_budget_reason: String,
     /// What its settings are checked against, its base's combined in.
     pub schema: super::settings::ThemeSchema,
+    /// The regions tiles can be placed in: its base's, then its own
+    /// (`[[regions]]`); the standard set for the stock theme.
+    pub regions: Vec<super::regions::Region>,
     /// The theme directories its templates and static files are looked up
     /// in, the furthest base first and this theme last; empty for stock.
     #[serde(skip)]
@@ -102,6 +105,7 @@ impl ThemeInfo {
             extra_only: false,
             font_budget_reason: String::new(),
             schema: super::settings::ThemeSchema::default(),
+            regions: super::regions::standard(),
             chain: Vec::new(),
         }
     }
@@ -187,12 +191,21 @@ struct Manifest {
     font_code: Option<super::settings::FontId>,
     #[serde(default)]
     titles_per_page: Option<u32>,
+    /// `lead_photo = true`: the theme's front page draws the lead item's
+    /// photo itself (`front_hero`), so the list leaves that item out.
+    #[serde(default)]
+    lead_photo: Option<bool>,
+    #[serde(default)]
+    signature: Option<super::settings::Signature>,
     #[serde(default)]
     options: super::settings::ManifestOptions,
     #[serde(default)]
     defaults: super::settings::SettingsInput,
     #[serde(default)]
     palettes: Vec<super::palette::ManifestPalette>,
+    /// `[[regions]]`: regions this theme adds to its base's.
+    #[serde(default)]
+    regions: Vec<super::regions::ManifestRegion>,
     /// `[breakpoints]`, `[gap_scale]` and `color_tokens` (B478b).
     #[serde(flatten)]
     tokens: super::tokens::ManifestTokens,
@@ -214,6 +227,8 @@ impl Manifest {
             font_budget_reason: self.font_budget_reason.clone(),
             font_code: self.font_code,
             titles_per_page: self.titles_per_page,
+            signature: self.signature,
+            lead_photo: self.lead_photo,
             tokens: self.tokens.clone(),
         })
     }
@@ -309,6 +324,7 @@ pub fn discover_with_refusals(
                 extra_only: manifest.extra_only,
                 font_budget_reason: manifest.font_budget_reason.clone(),
                 schema: super::settings::ThemeSchema::default(),
+                regions: super::regions::standard(),
                 chain: Vec::new(),
             };
             found.retain(|(t, _)| t.machine_name != machine_name);
@@ -385,8 +401,13 @@ fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(The
         let result = (|| {
             check_chain(index, found, by_name)?;
             let base = info.base.as_str();
-            let (base_schema, base_chain, base_is_stock) = if base == STOCK {
-                (super::settings::ThemeSchema::default(), Vec::new(), true)
+            let (base_schema, base_chain, base_is_stock, base_regions) = if base == STOCK {
+                (
+                    super::settings::ThemeSchema::default(),
+                    Vec::new(),
+                    true,
+                    super::regions::standard(),
+                )
             } else {
                 if !is_machine_name(base) {
                     return Err(format!("its base {base:?} is not a theme machine name"));
@@ -396,13 +417,20 @@ fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(The
                 };
                 let parent = resolve(base_index, found, by_name, done)
                     .map_err(|_| format!("its base {base} is refused"))?;
-                (parent.schema.clone(), parent.chain_dirs(), false)
+                (
+                    parent.schema.clone(),
+                    parent.chain_dirs(),
+                    false,
+                    parent.regions.clone(),
+                )
             };
             let schema = manifest.settings()?.apply(&base_schema, base_is_stock)?;
+            let regions = super::regions::combine(&base_regions, &manifest.regions)?;
             let mut chain = base_chain;
             chain.extend(info.dir.clone());
             Ok(ThemeInfo {
                 schema,
+                regions,
                 chain,
                 ..info.clone()
             })
@@ -587,7 +615,13 @@ post_list = "cards"
         let plain = themes.iter().find(|t| t.machine_name == "plain").unwrap();
         assert_eq!(plain.base, STOCK);
         assert!(!plain.extra_only);
-        assert_eq!(plain.schema, ThemeSchema::default(), "the stock schema");
+        // Stock's schema without its palette: the kernel's defaults.
+        let expected = ThemeSchema {
+            palettes: Vec::new(),
+            defaults: ThemeSettings::kernel_defaults(),
+            ..ThemeSchema::default()
+        };
+        assert_eq!(plain.schema, expected);
         assert_eq!(plain.chain, vec![root.join("plain")]);
         std::fs::remove_dir_all(&root).ok();
     }
@@ -811,13 +845,14 @@ post_list = "cards"
         assert!(!is_safe_relative("a/../../b"));
     }
 
-    /// Every theme under `themes/` loads: discovery refuses a palette that
+    /// Every theme under `themes/` loads (Rivista with its palettes, its lead
+    /// signature and its faces): discovery refuses a palette that
     /// breaks a part (d) rule, so none refused means every palette passes.
     /// Each font it offers fits its budget as the body face, and each
     /// screenshot it names is there.
     #[test]
     fn the_shipped_themes_load_whole() {
-        use crate::theme::settings::{FontId, font_kb};
+        use crate::theme::settings::{FontId, Signature, font_kb};
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes");
         let (themes, refused) = discover_with_refusals(&[root]);
         assert!(refused.is_empty(), "{refused:?}");
@@ -839,6 +874,25 @@ post_list = "cards"
             0,
             "Foglio loads no web font by default"
         );
+
+        let rivista = themes
+            .iter()
+            .find(|t| t.machine_name == "rivista")
+            .expect("themes/rivista");
+        let palettes: Vec<&str> = rivista
+            .schema
+            .palettes
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(palettes, ["edicola", "notturno", "primavera"]);
+        assert_eq!(rivista.schema.signature, Some(Signature::Lead));
+        let d = &rivista.schema.defaults;
+        assert_eq!(
+            (d.font_heading, d.font_body),
+            (FontId::Newsreader, FontId::PublicSans)
+        );
+        assert!(font_kb(d.font_heading, d.font_body, None) <= rivista.schema.font_budget_kb);
 
         for theme in &themes[1..] {
             let schema = &theme.schema;

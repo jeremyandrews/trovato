@@ -750,7 +750,7 @@ fn a_background_status_save_publishes_from_approved_and_is_refused_from_draft() 
 // ---------------------------------------------------------------------------
 
 async fn body_string(response: axum::response::Response) -> String {
-    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+    let bytes = axum::body::to_bytes(response.into_body(), common::GRID_BODY_CAP)
         .await
         .expect("read body");
     String::from_utf8_lossy(&bytes).to_string()

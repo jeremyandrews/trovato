@@ -35,8 +35,8 @@ use common::{TestApp, extract_cookies, run_test, shared_app};
 // the same state in another file is the same lock.
 // ---------------------------------------------------------------------------
 
-/// Tests that disable registration take a write lock; tests that
-/// enable registration take a read lock so they can run concurrently.
+/// Every test that sets the registration mode holds this alone, in any process
+/// on the database (`registration_mode_test` and others take the same name).
 static REGISTRATION_LOCK: common::SiteLock = common::SiteLock::new("user_registration");
 
 /// Set the registration mode for the running test, which holds
@@ -401,9 +401,7 @@ fn admin_content_types_list_returns_html() {
         let app = shared_app().await;
 
         // Login first
-        let cookies = app
-            .create_and_login_admin("admin_test_1", "password123", "admin1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_test_1", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -439,9 +437,7 @@ fn admin_add_content_type_form_returns_html() {
         let app = shared_app().await;
 
         // Login first
-        let cookies = app
-            .create_and_login_admin("admin_test_2", "password123", "admin2@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_test_2", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -477,9 +473,7 @@ fn admin_manage_fields_returns_html() {
         let app = shared_app().await;
 
         // Login first
-        let cookies = app
-            .create_and_login_admin("admin_test_3", "password123", "admin3@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_test_3", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -514,9 +508,7 @@ fn admin_nonexistent_content_type_returns_404() {
         let app = shared_app().await;
 
         // Login first
-        let cookies = app
-            .create_and_login_admin("admin_test_4", "password123", "admin4@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_test_4", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -548,9 +540,7 @@ fn e2e_create_content_type() {
         app.cleanup_content_type_on_exit(&machine_name);
 
         // Login first
-        let login_cookies = app
-            .create_and_login_admin("admin_e2e_1", "password123", "e2e1@test.com")
-            .await;
+        let login_cookies = common::owned_login(app, "admin_e2e_1", true).await.1;
 
         // Get the add form to extract CSRF token
         let form_response = app
@@ -642,9 +632,7 @@ fn e2e_add_field_to_content_type() {
         app.cleanup_content_type_on_exit(&type_name);
 
         // Login first
-        let login_cookies = app
-            .create_and_login_admin("admin_e2e_2", "password123", "e2e2@test.com")
-            .await;
+        let login_cookies = common::owned_login(app, "admin_e2e_2", true).await.1;
 
         // First create a test content type via the UI to ensure the registry is updated
         // Get the add form first
@@ -825,9 +813,7 @@ fn e2e_search_html_page_works() {
         let app = shared_app().await;
 
         // Login first (search requires session for user context)
-        let cookies = app
-            .create_and_login_admin("search_test", "password123", "search@test.com")
-            .await;
+        let cookies = common::owned_login(app, "search_test", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -962,9 +948,7 @@ fn e2e_cron_status_reports_plugin_queue_and_mail_outbox_counts() {
         // A cron run in between would claim and dead-letter jobs of its own.
         CRON_RUN_LOCK.hold().await;
         let app = shared_app().await;
-        let cookies = app
-            .create_and_login_admin("admin_cron_status", "password123", "cron_status@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_cron_status", true).await.1;
 
         async fn status_body(app: &TestApp, cookies: &str) -> Value {
             let response = app
@@ -1131,9 +1115,7 @@ fn e2e_file_upload_with_auth() {
         let app = shared_app().await;
 
         // Login first
-        let cookies = app
-            .create_and_login_admin("upload_test", "password123", "upload@test.com")
-            .await;
+        let cookies = common::owned_login(app, "upload_test", true).await.1;
 
         // Fetch CSRF token
         let (cookies, csrf_token) = fetch_csrf_token(app, &cookies, "/admin").await;
@@ -1192,9 +1174,7 @@ fn e2e_file_get_info() {
         let app = shared_app().await;
 
         // Login and upload a file first
-        let cookies = app
-            .create_and_login_admin("file_info_test", "password123", "fileinfo@test.com")
-            .await;
+        let cookies = common::owned_login(app, "file_info_test", true).await.1;
 
         // Fetch CSRF token
         let (cookies, csrf_token) = fetch_csrf_token(app, &cookies, "/admin").await;
@@ -1268,9 +1248,7 @@ fn e2e_file_invalid_mime_type_rejected() {
         let app = shared_app().await;
 
         // Login first
-        let cookies = app
-            .create_and_login_admin("mime_test", "password123", "mime@test.com")
-            .await;
+        let cookies = common::owned_login(app, "mime_test", true).await.1;
 
         // Fetch CSRF token
         let (cookies, csrf_token) = fetch_csrf_token(app, &cookies, "/admin").await;
@@ -1442,14 +1420,26 @@ fn e2e_admin_list_users() {
     run_test(async {
         let app = shared_app().await;
 
-        // Login first
+        // Login first, as an account of this run's own, found by name so
+        // accounts other runs left behind cannot push it off the first page.
+        let name = common::username("admin_users_1");
+        let pool = app.db.clone();
+        let owned = name.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE name = $1")
+                .bind(owned)
+                .execute(&pool)
+                .await;
+        });
         let cookies = app
-            .create_and_login_admin("admin_users_1", "password123", "users1@test.com")
+            .create_and_login_admin(&name, "password123", &format!("{name}@test.com"))
             .await;
 
         let response = app
             .request_with_cookies(
-                Request::get("/admin/people").body(Body::empty()).unwrap(),
+                Request::get(format!("/admin/people?q={name}"))
+                    .body(Body::empty())
+                    .unwrap(),
                 &cookies,
             )
             .await;
@@ -1470,7 +1460,7 @@ fn e2e_admin_list_users() {
             "Response should show users list"
         );
         assert!(
-            body.contains("admin_users_1"),
+            body.contains(&name),
             "Response should list the logged in user"
         );
     });
@@ -1481,9 +1471,7 @@ fn e2e_admin_add_user_form() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("admin_users_2", "password123", "users2@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_users_2", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -1522,9 +1510,7 @@ fn e2e_admin_create_user() {
         let new_username = format!("newuser_{}", &unique_id[..16]);
         let new_email = format!("{new_username}@test.com");
 
-        let cookies = app
-            .create_and_login_admin("admin_users_3", "password123", "users3@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_users_3", true).await.1;
 
         // Get the form to extract CSRF token
         let form_response = app
@@ -1602,9 +1588,7 @@ fn e2e_admin_edit_user() {
         .await
         .unwrap();
 
-        let cookies = app
-            .create_and_login_admin("admin_users_4", "password123", "users4@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_users_4", true).await.1;
 
         // Get the edit form
         let form_response = app
@@ -1683,9 +1667,7 @@ fn e2e_admin_delete_user() {
         .await
         .unwrap();
 
-        let cookies = app
-            .create_and_login_admin("admin_users_5", "password123", "users5@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_users_5", true).await.1;
 
         // The delete form, from the confirmation the list links to.
         let (cookies, html) =
@@ -1796,9 +1778,7 @@ fn e2e_admin_list_roles() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("admin_roles_1", "password123", "roles1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_roles_1", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -1849,9 +1829,7 @@ fn e2e_admin_create_role() {
             });
         }
 
-        let cookies = app
-            .create_and_login_admin("admin_roles_2", "password123", "roles2@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_roles_2", true).await.1;
 
         // Get form
         let form_response = app
@@ -1916,9 +1894,7 @@ fn e2e_admin_delete_role() {
         // Create role to delete
         let role_id = common::create_test_role(app, &role_name).await;
 
-        let cookies = app
-            .create_and_login_admin("admin_roles_3", "password123", "roles3@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_roles_3", true).await.1;
 
         // The delete form, from the confirmation the roles list links to.
         let (cookies, html) = fetch_page(
@@ -1962,9 +1938,7 @@ fn e2e_admin_cannot_delete_builtin_roles() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("admin_roles_4", "password123", "roles4@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_roles_4", true).await.1;
 
         // Try to delete anonymous role (UUID 1)
         let anonymous_role_id = uuid::Uuid::from_u128(1);
@@ -2017,9 +1991,7 @@ fn e2e_admin_permissions_matrix() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("admin_roles_5", "password123", "roles5@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_roles_5", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -2061,9 +2033,7 @@ fn e2e_admin_list_content() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("admin_content_1", "password123", "content1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_content_1", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -2095,9 +2065,7 @@ fn e2e_admin_select_content_type() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("admin_content_2", "password123", "content2@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_content_2", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -2134,9 +2102,7 @@ fn e2e_admin_create_content() {
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
         let title = format!("Test Content {}", &unique_id[..16]);
 
-        let cookies = app
-            .create_and_login_admin("admin_content_3", "password123", "content3@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_content_3", true).await.1;
 
         // Get form for page content type
         let form_response = app
@@ -2233,9 +2199,7 @@ fn e2e_admin_edit_content() {
     .await
     .expect("Failed to create test content");
 
-        let cookies = app
-            .create_and_login_admin("admin_content_4", "password123", "content4@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_content_4", true).await.1;
 
         // Get edit form
         let form_response = app
@@ -2317,9 +2281,7 @@ fn e2e_admin_delete_content() {
     .await
     .expect("Failed to create test content");
 
-        let cookies = app
-            .create_and_login_admin("admin_content_5", "password123", "content5@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_content_5", true).await.1;
 
         // The delete form, from the item's delete page.
         let confirm = app
@@ -2369,9 +2331,7 @@ fn e2e_admin_content_filter_by_type() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("admin_content_6", "password123", "content6@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_content_6", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -2406,9 +2366,7 @@ fn e2e_admin_list_categories() {
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_categories").await;
 
-        let cookies = app
-            .create_and_login_admin("admin_cat_1", "password123", "cat1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_cat_1", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -2448,9 +2406,7 @@ fn e2e_admin_create_category() {
         let cat_id = format!("cat_{}", &unique_id[..16]);
         let cat_label = format!("Test Category {}", &unique_id[..16]);
 
-        let cookies = app
-            .create_and_login_admin("admin_cat_2", "password123", "cat2@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_cat_2", true).await.1;
 
         // Get form
         let form_response = app
@@ -2528,9 +2484,7 @@ fn e2e_admin_delete_category() {
         .await
         .expect("Failed to create test category");
 
-        let cookies = app
-            .create_and_login_admin("admin_cat_3", "password123", "cat3@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_cat_3", true).await.1;
 
         // The list links to the confirmation page, whose form deletes.
         let delete = format!("/admin/structure/categories/{cat_id}/delete");
@@ -2601,9 +2555,7 @@ fn e2e_admin_list_tags() {
         .await
         .expect("Failed to create test category");
 
-        let cookies = app
-            .create_and_login_admin("admin_cat_4", "password123", "cat4@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_cat_4", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -2652,9 +2604,7 @@ fn e2e_admin_create_tag() {
     .await
     .expect("Failed to create test category");
 
-        let cookies = app
-            .create_and_login_admin("admin_cat_5", "password123", "cat5@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_cat_5", true).await.1;
 
         // Get form
         let form_response = app
@@ -2750,9 +2700,7 @@ fn e2e_admin_delete_tag() {
             .await
             .expect("Failed to create tag hierarchy");
 
-        let cookies = app
-            .create_and_login_admin("admin_cat_6", "password123", "cat6@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_cat_6", true).await.1;
 
         // The list links to the confirmation page, whose form deletes.
         let delete = format!("/admin/structure/tags/{tag_id}/delete");
@@ -2864,9 +2812,7 @@ fn b83c_the_category_and_tag_forms_go_through_the_pipeline() {
                 .execute(&db)
                 .await;
         });
-        let cookies = app
-            .create_and_login_admin("admin_cat_b83c", "password123", "catb83c@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_cat_b83c", true).await.1;
 
         // The category form.
         let add = "/admin/structure/categories/add";
@@ -3021,9 +2967,7 @@ fn e2e_admin_list_files() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("admin_files_1", "password123", "files1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_files_1", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -3077,9 +3021,7 @@ fn e2e_admin_file_details() {
     .await
     .expect("Failed to create test file");
 
-        let cookies = app
-            .create_and_login_admin("admin_files_2", "password123", "files2@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_files_2", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -3130,9 +3072,7 @@ fn e2e_admin_delete_file() {
     .await
     .expect("Failed to create test file");
 
-        let cookies = app
-            .create_and_login_admin("admin_files_3", "password123", "files3@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_files_3", true).await.1;
 
         // The list links each file to its delete confirmation page, whose
         // form does the deleting.
@@ -3179,9 +3119,7 @@ fn e2e_admin_files_filter_by_status() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("admin_files_4", "password123", "files4@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_files_4", true).await.1;
 
         // Filter for temporary files
         let response = app
@@ -3229,9 +3167,7 @@ fn e2e_admin_search_config_page() {
         SEARCH_CONFIG_LOCK.hold().await;
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("admin_search_1", "password123", "search1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_search_1", true).await.1;
 
         // Access search config for the 'page' content type
         let response = app
@@ -3294,9 +3230,7 @@ fn e2e_admin_add_search_config() {
             .delete_field(type_name, field_name)
             .await;
 
-        let cookies = app
-            .create_and_login_admin("admin_search_2", "password123", "search2@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_search_2", true).await.1;
 
         // STEP 1: First add a field to the content type via the admin UI
         // This updates both the database AND the in-memory cache
@@ -3440,9 +3374,7 @@ fn e2e_admin_remove_search_config() {
     .await
     .expect("Failed to create search config");
 
-        let cookies = app
-            .create_and_login_admin("admin_search_3", "password123", "search3@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_search_3", true).await.1;
 
         // The confirmation page carries the form that removes the weight.
         let path = format!("/admin/structure/types/{type_name}/search/{field_name}/delete");
@@ -3497,9 +3429,7 @@ fn e2e_admin_reindex_content_type() {
         SEARCH_CONFIG_LOCK.hold().await;
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("admin_search_4", "password123", "search4@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_search_4", true).await.1;
 
         // The search settings page carries the reindex form.
         let page = app
@@ -3677,9 +3607,7 @@ async fn create_batch_authed(
 fn e2e_batch_create_operation() {
     run_test(async {
         let app = shared_app().await;
-        let cookies = app
-            .create_and_login_admin("batch_create", "password123", "batch_create@test.com")
-            .await;
+        let cookies = common::owned_login(app, "batch_create", true).await.1;
 
         let (cookies, csrf) = fetch_csrf_token(app, &cookies, "/").await;
         let response = app
@@ -3749,9 +3677,7 @@ fn e2e_batch_create_anonymous_rejected() {
 fn e2e_batch_create_missing_csrf_rejected() {
     run_test(async {
         let app = shared_app().await;
-        let cookies = app
-            .create_and_login_admin("batch_nocsrf", "password123", "batch_nocsrf@test.com")
-            .await;
+        let cookies = common::owned_login(app, "batch_nocsrf", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -3777,9 +3703,7 @@ fn e2e_batch_create_missing_csrf_rejected() {
 fn e2e_batch_get_operation() {
     run_test(async {
         let app = shared_app().await;
-        let cookies = app
-            .create_and_login_admin("batch_get", "password123", "batch_get@test.com")
-            .await;
+        let cookies = common::owned_login(app, "batch_get", true).await.1;
 
         let (cookies, batch_id) = create_batch_authed(app, &cookies, "publish").await;
 
@@ -3812,16 +3736,12 @@ fn e2e_batch_get_operation() {
 fn e2e_batch_ownership_isolation() {
     run_test(async {
         let app = shared_app().await;
-        let owner_cookies = app
-            .create_and_login_admin("batch_owner", "password123", "batch_owner@test.com")
-            .await;
+        let owner_cookies = common::owned_login(app, "batch_owner", true).await.1;
         // Owner is admin so create succeeds; the *other* user is a plain user
         // so admin-bypass does not mask the ownership check.
         let (owner_cookies, batch_id) = create_batch_authed(app, &owner_cookies, "publish").await;
 
-        let other_cookies = app
-            .create_and_login_user("batch_other", "password123", "batch_other@test.com")
-            .await;
+        let other_cookies = common::owned_login(app, "batch_other", false).await.1;
 
         // The other user cannot read the owner's batch.
         let response = app
@@ -3859,9 +3779,7 @@ fn e2e_batch_ownership_isolation() {
 fn e2e_batch_get_nonexistent_returns_404() {
     run_test(async {
         let app = shared_app().await;
-        let cookies = app
-            .create_and_login_admin("batch_get404", "password123", "batch_get404@test.com")
-            .await;
+        let cookies = common::owned_login(app, "batch_get404", true).await.1;
 
         let fake_id = uuid::Uuid::now_v7();
         let response = app
@@ -3881,13 +3799,11 @@ fn e2e_batch_get_nonexistent_returns_404() {
 fn e2e_batch_cancel_operation() {
     run_test(async {
         let app = shared_app().await;
-        let cookies = app
-            .create_and_login_admin("batch_cancel", "password123", "batch_cancel@test.com")
-            .await;
+        let (account, cookies) = common::owned_login(app, "batch_cancel", true).await;
 
         // A batch still waiting to run: one that ran in the request is past
         // cancelling.
-        let owner = common::user_id_of(app, "batch_cancel").await;
+        let owner = common::user_id_of(app, &account).await;
         let pending = app
             .state
             .batch()
@@ -3925,9 +3841,7 @@ fn e2e_batch_cancel_operation() {
 fn e2e_batch_delete_operation() {
     run_test(async {
         let app = shared_app().await;
-        let cookies = app
-            .create_and_login_admin("batch_delete", "password123", "batch_delete@test.com")
-            .await;
+        let cookies = common::owned_login(app, "batch_delete", true).await.1;
 
         let (cookies, batch_id) = create_batch_authed(app, &cookies, "publish").await;
 
@@ -3965,9 +3879,7 @@ fn e2e_batch_delete_operation() {
 fn e2e_batch_delete_nonexistent_returns_404() {
     run_test(async {
         let app = shared_app().await;
-        let cookies = app
-            .create_and_login_admin("batch_del404", "password123", "batch_del404@test.com")
-            .await;
+        let cookies = common::owned_login(app, "batch_del404", true).await.1;
 
         let (cookies, csrf) = fetch_csrf_token(app, &cookies, "/").await;
         let fake_id = uuid::Uuid::now_v7();
@@ -4042,9 +3954,7 @@ fn e2e_api_category_create_missing_csrf_rejected() {
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_categories").await;
 
-        let cookies = app
-            .create_and_login_admin("cat_nocsrf", "password123", "cat_nocsrf@test.com")
-            .await;
+        let cookies = common::owned_login(app, "cat_nocsrf", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -4077,9 +3987,7 @@ fn e2e_api_category_create_and_delete_authorized() {
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_categories").await;
 
-        let cookies = app
-            .create_and_login_admin("cat_authed", "password123", "cat_authed@test.com")
-            .await;
+        let cookies = common::owned_login(app, "cat_authed", true).await.1;
 
         let unique = uuid::Uuid::now_v7().simple().to_string();
         let cat_id = format!("api_cat_{}", &unique[..12]);
@@ -4654,13 +4562,12 @@ fn e2e_api_comment_validation() {
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_comments").await;
 
-        let cookies = app
-            .create_and_login_user("comment_val_user", "password123", "commentval@test.com")
-            .await;
+        let (account, cookies) = common::owned_login(app, "comment_val_user", false).await;
 
         // Get user ID for author
         let user_id: uuid::Uuid =
-            sqlx::query_scalar("SELECT id FROM users WHERE name = 'comment_val_user' LIMIT 1")
+            sqlx::query_scalar("SELECT id FROM users WHERE name = $1 LIMIT 1")
+                .bind(&account)
                 .fetch_one(&app.db)
                 .await
                 .expect("User should exist");
@@ -4776,9 +4683,7 @@ fn e2e_admin_list_comments() {
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_comments").await;
 
-        let cookies = app
-            .create_and_login_admin("comment_admin", "password123", "commentadmin@test.com")
-            .await;
+        let cookies = common::owned_login(app, "comment_admin", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -4801,13 +4706,12 @@ fn e2e_admin_comment_moderation() {
         let app = shared_app().await;
         app.ensure_plugin_enabled("trovato_comments").await;
 
-        let cookies = app
-            .create_and_login_admin("comment_mod", "password123", "commentmod@test.com")
-            .await;
+        let (account, cookies) = common::owned_login(app, "comment_mod", true).await;
 
         // Get user ID
         let user_id: uuid::Uuid =
-            sqlx::query_scalar("SELECT id FROM users WHERE name = 'comment_mod' LIMIT 1")
+            sqlx::query_scalar("SELECT id FROM users WHERE name = $1 LIMIT 1")
+                .bind(&account)
                 .fetch_one(&app.db)
                 .await
                 .expect("User should exist");
@@ -5135,9 +5039,7 @@ fn e2e_admin_plugin_list_requires_admin() {
         let app = shared_app().await;
 
         // Non-admin user should get 403
-        let cookies = app
-            .create_and_login_user("plugin_user_1", "password123", "pluguser1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "plugin_user_1", false).await.1;
 
         let response = app
             .request_with_cookies(
@@ -5159,9 +5061,37 @@ fn e2e_admin_plugin_list_shows_plugins() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("plugin_admin_1", "password123", "plugadmin1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "plugin_admin_1", true).await.1;
+
+        // A plugin of the test's own: the shared app discovers none on disk
+        // (`./plugins` from `crates/kernel/`), so every row on the page is a
+        // `plugin_status` row, and counting on another test's rows failed
+        // whenever none was there. Disabled, so nothing tries to load it.
+        let name = format!(
+            "test_list_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        common::defer_cleanup({
+            let pool = app.db.clone();
+            let name = name.clone();
+            move || async move {
+                sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                    .bind(&name)
+                    .execute(&pool)
+                    .await
+                    .expect("remove the test's plugin_status row");
+            }
+        });
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO plugin_status (name, status, version, installed_at, updated_at) \
+             VALUES ($1, 0, '1.0.0', $2, $2)",
+        )
+        .bind(&name)
+        .bind(now)
+        .execute(&app.db)
+        .await
+        .unwrap();
 
         let response = app
             .request_with_cookies(
@@ -5174,14 +5104,11 @@ fn e2e_admin_plugin_list_shows_plugins() {
 
         let body = response_text(response).await;
         assert!(body.contains("Plugins"), "Page should have Plugins heading");
-        // The plugin list page shows discovered plugins. In test environments,
-        // only plugins with a .wasm file on disk are fully loaded. Check for
-        // any plugin in the list rather than a specific one.
         // Each row's name is a `code` element that its row actions are
         // named by (B246), so it carries the row's id.
         assert!(
-            body.contains(r#"<code id="row-"#) && body.contains("</code>"),
-            "Plugin list should show at least one plugin"
+            body.contains(&format!(r#"<code id="row-{name}">{name}</code>"#)),
+            "Plugin list should show the installed plugin {name}"
         );
     });
 }
@@ -5194,9 +5121,7 @@ fn e2e_admin_plugin_toggle() {
         // Ensure the redirects plugin is installed so the toggle form appears
         app.ensure_plugin_enabled("trovato_redirects").await;
 
-        let cookies = app
-            .create_and_login_admin("plugin_admin_2", "password123", "plugadmin2@test.com")
-            .await;
+        let cookies = common::owned_login(app, "plugin_admin_2", true).await.1;
 
         // Load the plugin list page to get a CSRF token
         let response = app
@@ -5289,9 +5214,7 @@ fn e2e_toggle_gated_plugin_waits_for_restart() {
         // Ensure categories is installed in DB and enabled in-memory
         app.ensure_plugin_enabled("trovato_categories").await;
 
-        let cookies = app
-            .create_and_login_admin("gate_toggle_admin", "password123", "gatetoggle@test.com")
-            .await;
+        let cookies = common::owned_login(app, "gate_toggle_admin", true).await.1;
         let cookies = &cookies;
 
         let stored_status = || async {
@@ -6162,49 +6085,105 @@ fn profile_update_changes_display_name() {
 // Pathauto Tests (Story 28.3)
 // =============================================================================
 
+/// A pathauto test's own item type, named `prefix` and a random suffix, with
+/// `pattern` configured for it in `pathauto_patterns`, and the id the test's
+/// item will have. Returns the type, the item id and the suffix.
+///
+/// When the test ends, pass or fail, the item, its aliases and the type are
+/// removed by name and id and `pathauto_patterns` is put back as it was. A
+/// failed read of the setting fails here rather than passing for "absent", and
+/// a cleanup step that fails fails the test rather than leaving the pattern
+/// behind.
+async fn pathauto_fixture(
+    app: &TestApp,
+    prefix: &str,
+    pattern: &str,
+) -> (String, uuid::Uuid, String) {
+    // Random bits, not a UUIDv7 prefix: those are the timestamp's high bits
+    // and repeat for a minute.
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+    let type_name = format!("{prefix}_{suffix}");
+    let item_id = uuid::Uuid::now_v7();
+    let saved_patterns: Option<Value> =
+        trovato_kernel::models::SiteConfig::get(&app.db, "pathauto_patterns")
+            .await
+            .expect("read pathauto_patterns");
+
+    common::defer_cleanup({
+        let pool = app.db.clone();
+        let type_name = type_name.clone();
+        move || async move {
+            let mut failed = Vec::new();
+            if let Err(e) = sqlx::query("DELETE FROM url_alias WHERE source = $1")
+                .bind(format!("/item/{item_id}"))
+                .execute(&pool)
+                .await
+            {
+                failed.push(format!("url_alias: {e}"));
+            }
+            if let Err(e) = sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(item_id)
+                .execute(&pool)
+                .await
+            {
+                failed.push(format!("item: {e}"));
+            }
+            if let Err(e) = sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(&type_name)
+                .execute(&pool)
+                .await
+            {
+                failed.push(format!("item_type: {e}"));
+            }
+            let restored = match saved_patterns {
+                Some(v) => {
+                    trovato_kernel::models::SiteConfig::set(&pool, "pathauto_patterns", v).await
+                }
+                None => trovato_kernel::models::SiteConfig::delete(&pool, "pathauto_patterns")
+                    .await
+                    .map(|_| ()),
+            };
+            if let Err(e) = restored {
+                failed.push(format!("pathauto_patterns: {e}"));
+            }
+            assert!(failed.is_empty(), "pathauto cleanup failed: {failed:?}");
+        }
+    });
+
+    sqlx::query(
+        "INSERT INTO item_type (type, label, description, plugin, settings)
+         VALUES ($1, 'Pathauto Test', 'For testing', 'test', '{}'::jsonb)",
+    )
+    .bind(&type_name)
+    .execute(&app.db)
+    .await
+    .expect("create the content type");
+
+    // Merge into whatever patterns the site has.
+    let mut patterns = trovato_kernel::models::SiteConfig::get(&app.db, "pathauto_patterns")
+        .await
+        .expect("read pathauto_patterns")
+        .unwrap_or_else(|| json!({}));
+    patterns[&type_name] = json!(pattern);
+    trovato_kernel::models::SiteConfig::set(&app.db, "pathauto_patterns", patterns)
+        .await
+        .expect("set pathauto_patterns");
+
+    (type_name, item_id, suffix)
+}
+
 #[test]
 fn pathauto_generates_alias_on_item_create() {
     run_test(async {
         PATHAUTO_LOCK.hold().await;
         let app = shared_app().await;
-        let unique_id = uuid::Uuid::now_v7().simple().to_string();
-        let type_name = format!("pa_{}", &unique_id[..8]);
-
-        // Save existing patterns so we can restore them after the test
-        let saved_patterns: Option<Value> =
-            trovato_kernel::models::SiteConfig::get(&app.db, "pathauto_patterns")
-                .await
-                .ok()
-                .flatten();
-
-        // Create content type
-        sqlx::query(
-            "INSERT INTO item_type (type, label, description, plugin, settings)
-         VALUES ($1, 'Pathauto Test', 'For testing', 'test', '{}'::jsonb)
-         ON CONFLICT (type) DO NOTHING",
-        )
-        .bind(&type_name)
-        .execute(&app.db)
-        .await
-        .expect("Failed to create content type");
-
-        // Configure pathauto pattern for this content type
-        let mut patterns = saved_patterns.clone().unwrap_or_else(|| json!({}));
-        patterns[&type_name] = json!("test/[title]");
-        trovato_kernel::models::SiteConfig::set(&app.db, "pathauto_patterns", patterns)
-            .await
-            .unwrap();
-
-        // Clean up stale aliases from prior test runs
-        sqlx::query("DELETE FROM url_alias WHERE alias LIKE '/test/my-test-article%'")
-            .execute(&app.db)
-            .await
-            .ok();
+        let (type_name, item_id, suffix) = pathauto_fixture(app, "pa", "test/[title]").await;
 
         // Create an item directly in DB and trigger pathauto
-        let item_id = uuid::Uuid::now_v7();
         let now = Utc::now().timestamp();
-        let title = "My Test Article";
+        // A title of its own: a fixed one gave every copy the same alias, and a
+        // leftover alias made the next one "-1".
+        let title = format!("My Test Article {suffix}");
 
         sqlx::query(
         "INSERT INTO item (id, type, title, status, author_id, created, changed, promote, sticky, fields)
@@ -6232,7 +6211,11 @@ fn pathauto_generates_alias_on_item_create() {
 
         assert!(result.is_some(), "Should generate an alias");
         let alias = result.unwrap();
-        assert_eq!(alias, "/test/my-test-article", "Alias should match pattern");
+        assert_eq!(
+            alias,
+            format!("/test/my-test-article-{suffix}"),
+            "Alias should match pattern"
+        );
 
         // Verify alias exists in DB
         let exists = sqlx::query_as::<_, (i64,)>(
@@ -6245,35 +6228,6 @@ fn pathauto_generates_alias_on_item_create() {
         .unwrap();
 
         assert_eq!(exists.0, 1, "Alias should be stored in database");
-
-        // Cleanup
-        sqlx::query("DELETE FROM url_alias WHERE source = $1")
-            .bind(format!("/item/{item_id}"))
-            .execute(&app.db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM item WHERE id = $1")
-            .bind(item_id)
-            .execute(&app.db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM item_type WHERE type = $1")
-            .bind(&type_name)
-            .execute(&app.db)
-            .await
-            .ok();
-
-        // Restore original pathauto patterns
-        match saved_patterns {
-            Some(v) => trovato_kernel::models::SiteConfig::set(&app.db, "pathauto_patterns", v)
-                .await
-                .ok(),
-            None => sqlx::query("DELETE FROM site_config WHERE key = 'pathauto_patterns'")
-                .execute(&app.db)
-                .await
-                .ok()
-                .map(|_| ()),
-        };
     });
 }
 
@@ -6282,36 +6236,9 @@ fn pathauto_skips_when_alias_exists() {
     run_test(async {
         PATHAUTO_LOCK.hold().await;
         let app = shared_app().await;
-        let unique_id = uuid::Uuid::now_v7().simple().to_string();
-        let type_name = format!("pa2_{}", &unique_id[..8]);
-
-        // Save existing patterns so we can restore them after the test
-        let saved_patterns: Option<Value> =
-            trovato_kernel::models::SiteConfig::get(&app.db, "pathauto_patterns")
-                .await
-                .ok()
-                .flatten();
-
-        // Create content type
-        sqlx::query(
-            "INSERT INTO item_type (type, label, description, plugin, settings)
-         VALUES ($1, 'Pathauto Skip Test', 'For testing', 'test', '{}'::jsonb)
-         ON CONFLICT (type) DO NOTHING",
-        )
-        .bind(&type_name)
-        .execute(&app.db)
-        .await
-        .unwrap();
-
-        // Configure pattern (merge into existing)
-        let mut patterns = saved_patterns.clone().unwrap_or_else(|| json!({}));
-        patterns[&type_name] = json!("skip/[title]");
-        trovato_kernel::models::SiteConfig::set(&app.db, "pathauto_patterns", patterns)
-            .await
-            .unwrap();
+        let (type_name, item_id, _) = pathauto_fixture(app, "pa2", "skip/[title]").await;
 
         // Create item
-        let item_id = uuid::Uuid::now_v7();
         let now = Utc::now().timestamp();
         sqlx::query(
         "INSERT INTO item (id, type, title, status, author_id, created, changed, promote, sticky, fields)
@@ -6351,35 +6278,6 @@ fn pathauto_skips_when_alias_exists() {
             result.is_none(),
             "Should not overwrite existing manual alias"
         );
-
-        // Cleanup
-        sqlx::query("DELETE FROM url_alias WHERE source = $1")
-            .bind(format!("/item/{item_id}"))
-            .execute(&app.db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM item WHERE id = $1")
-            .bind(item_id)
-            .execute(&app.db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM item_type WHERE type = $1")
-            .bind(&type_name)
-            .execute(&app.db)
-            .await
-            .ok();
-
-        // Restore original pathauto patterns
-        match saved_patterns {
-            Some(v) => trovato_kernel::models::SiteConfig::set(&app.db, "pathauto_patterns", v)
-                .await
-                .ok(),
-            None => sqlx::query("DELETE FROM site_config WHERE key = 'pathauto_patterns'")
-                .execute(&app.db)
-                .await
-                .ok()
-                .map(|_| ()),
-        };
     });
 }
 
@@ -6532,9 +6430,7 @@ fn admin_types_list_shows_conference_and_page() {
         let app = shared_app().await;
         app.ensure_conference_type().await;
 
-        let cookies = app
-            .create_and_login_admin("types_list_admin", "password123", "typeslist@test.com")
-            .await;
+        let cookies = common::owned_login(app, "types_list_admin", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -6566,9 +6462,7 @@ fn admin_content_add_lists_conference_type() {
         let app = shared_app().await;
         app.ensure_conference_type().await;
 
-        let cookies = app
-            .create_and_login_admin("add_list_admin", "password123", "addlist@test.com")
-            .await;
+        let cookies = common::owned_login(app, "add_list_admin", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -6766,9 +6660,7 @@ fn e2e_conference_form_renders_date_pickers() {
         let app = shared_app().await;
         app.ensure_conference_type().await;
 
-        let cookies = app
-            .create_and_login_admin("conf_form_admin", "password123", "confform@test.com")
-            .await;
+        let cookies = common::owned_login(app, "conf_form_admin", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -6844,9 +6736,7 @@ fn e2e_conference_create_and_verify() {
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
         let title = format!("Test Conf {}", &unique_id[..12]);
 
-        let cookies = app
-            .create_and_login_admin("conf_create_admin", "password123", "confcreate@test.com")
-            .await;
+        let cookies = common::owned_login(app, "conf_create_admin", true).await.1;
 
         // Get form to extract CSRF token
         let form_response = app
@@ -6973,9 +6863,7 @@ fn e2e_conference_unchecked_boolean_absent_from_json() {
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
         let title = format!("Bool Test {}", &unique_id[..12]);
 
-        let cookies = app
-            .create_and_login_admin("bool_test_admin", "password123", "booltest@test.com")
-            .await;
+        let cookies = common::owned_login(app, "bool_test_admin", true).await.1;
 
         let form_response = app
             .request_with_cookies(
@@ -7060,9 +6948,7 @@ fn e2e_conference_required_field_validation() {
         let app = shared_app().await;
         app.ensure_conference_type().await;
 
-        let cookies = app
-            .create_and_login_admin("conf_val_admin", "password123", "confval@test.com")
-            .await;
+        let cookies = common::owned_login(app, "conf_val_admin", true).await.1;
 
         // Get form to extract CSRF token
         let form_response = app
@@ -7136,9 +7022,7 @@ fn e2e_conference_csrf_rejection() {
         let app = shared_app().await;
         app.ensure_conference_type().await;
 
-        let cookies = app
-            .create_and_login_admin("conf_csrf_admin", "password123", "confcsrf@test.com")
-            .await;
+        let cookies = common::owned_login(app, "conf_csrf_admin", true).await.1;
 
         // Submit with a bogus CSRF token (no form fetch)
         let form_data = "_token=bogus_invalid_token&_form_build_id=fake&title=CSRF+Test&field_start_date=2026-01-01&field_end_date=2026-01-02&status=1";
@@ -7185,9 +7069,7 @@ fn e2e_conference_create_shows_flash_message() {
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
         let title = format!("Flash Test {}", &unique_id[..12]);
 
-        let cookies = app
-            .create_and_login_admin("flash_test_admin", "password123", "flashtest@test.com")
-            .await;
+        let cookies = common::owned_login(app, "flash_test_admin", true).await.1;
 
         // Get form to extract CSRF token
         let form_response = app
@@ -7299,9 +7181,7 @@ fn e2e_conference_update_shows_flash_message() {
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
         let title = format!("Update Flash {}", &unique_id[..12]);
 
-        let cookies = app
-            .create_and_login_admin("upd_flash_admin", "password123", "updflash@test.com")
-            .await;
+        let cookies = common::owned_login(app, "upd_flash_admin", true).await.1;
 
         // Create a conference first
         let form_response = app
@@ -7452,9 +7332,7 @@ fn e2e_conference_delete_shows_flash_message() {
         let unique_id = uuid::Uuid::now_v7().simple().to_string();
         let title = format!("Delete Flash {}", &unique_id[..12]);
 
-        let cookies = app
-            .create_and_login_admin("del_flash_admin", "password123", "delflash@test.com")
-            .await;
+        let cookies = common::owned_login(app, "del_flash_admin", true).await.1;
 
         // Create a conference first
         let form_response = app
@@ -7595,7 +7473,7 @@ fn e2e_search_filters_by_stage_live() {
         let live_stage_id = trovato_kernel::models::stage::LIVE_STAGE_ID;
 
         // Create a non-live stage for test isolation
-        let suffix = &uuid::Uuid::now_v7().simple().to_string()[..8];
+        let suffix = &uuid::Uuid::now_v7().simple().to_string()[24..];
         let nonlive_stage_id = uuid::Uuid::now_v7();
         let now = Utc::now().timestamp();
         sqlx::query(
@@ -7703,7 +7581,7 @@ fn e2e_search_includes_active_stage() {
         let search_term = format!("stageact_{}", &unique_id[..12]);
 
         // Create a non-live stage
-        let suffix = &uuid::Uuid::now_v7().simple().to_string()[..8];
+        let suffix = &uuid::Uuid::now_v7().simple().to_string()[24..];
         let nonlive_stage_id = uuid::Uuid::now_v7();
         let now = Utc::now().timestamp();
         sqlx::query(
@@ -7922,9 +7800,7 @@ fn e2e_admin_ai_budgets_page_loads() {
         AI_BUDGET_LOCK.hold().await;
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("admin_budget_1", "password123!", "budget1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_budget_1", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -7985,9 +7861,7 @@ fn e2e_admin_ai_budgets_save_config() {
         let app = shared_app().await;
         defer_ai_config_cleanup(app, None);
 
-        let cookies = app
-            .create_and_login_admin("admin_budget_2", "password123!", "budget2@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_budget_2", true).await.1;
 
         // Load the page to get CSRF token
         let response = app
@@ -8045,12 +7919,10 @@ fn e2e_admin_ai_budgets_user_page_loads() {
         AI_BUDGET_LOCK.hold().await;
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("admin_budget_3", "password123!", "budget3@test.com")
-            .await;
+        let (account, cookies) = common::owned_login(app, "admin_budget_3", true).await;
 
         // Find the admin user's UUID
-        let user = trovato_kernel::models::User::find_by_name(&app.db, "admin_budget_3")
+        let user = trovato_kernel::models::User::find_by_name(&app.db, &account)
             .await
             .unwrap()
             .expect("Admin user should exist");
@@ -8085,9 +7957,7 @@ fn e2e_admin_ai_budgets_user_invalid_id() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("admin_budget_4", "password123!", "budget4@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_budget_4", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -8210,9 +8080,7 @@ fn e2e_ai_budget_sidebar_link() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("admin_budget_5", "password123!", "budget5@test.com")
-            .await;
+        let cookies = common::owned_login(app, "admin_budget_5", true).await.1;
 
         // Load any admin page and check for sidebar link
         let response = app
@@ -8682,12 +8550,10 @@ fn e2e_ai_permission_configure_ai_grants_provider_access() {
             .expect("add permission");
 
         // Create non-admin user and assign the role
-        let cookies = app
-            .create_and_login_user("ai_perm_cfg_1", "password123", "aicfg1@test.com")
-            .await;
+        let (account, cookies) = common::owned_login(app, "ai_perm_cfg_1", false).await;
         let user_id: uuid::Uuid =
             sqlx::query_scalar("SELECT id FROM users WHERE LOWER(name) = LOWER($1)")
-                .bind("ai_perm_cfg_1")
+                .bind(&account)
                 .fetch_one(&app.db)
                 .await
                 .expect("find user");
@@ -8747,9 +8613,7 @@ fn e2e_ai_permission_no_configure_ai_gets_403() {
         let app = shared_app().await;
 
         // Create a non-admin user with NO special roles
-        let cookies = app
-            .create_and_login_user("ai_perm_noai_1", "password123", "ainoai1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "ai_perm_noai_1", false).await.1;
 
         // Invalidate cache
         app.state.permissions().invalidate_all();
@@ -8796,12 +8660,10 @@ fn e2e_ai_permission_view_usage_grants_budget_access() {
             .expect("add permission");
 
         // Create non-admin user and assign the role
-        let cookies = app
-            .create_and_login_user("ai_perm_view_1", "password123", "aiview1@test.com")
-            .await;
+        let (account, cookies) = common::owned_login(app, "ai_perm_view_1", false).await;
         let user_id: uuid::Uuid =
             sqlx::query_scalar("SELECT id FROM users WHERE LOWER(name) = LOWER($1)")
-                .bind("ai_perm_view_1")
+                .bind(&account)
                 .fetch_one(&app.db)
                 .await
                 .expect("find user");
@@ -8881,9 +8743,7 @@ fn e2e_ai_permission_admin_implicitly_has_all() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("ai_perm_admin_1", "password123", "aiadmin1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "ai_perm_admin_1", true).await.1;
 
         // Admin should access provider page
         let response = app
@@ -8942,12 +8802,10 @@ fn e2e_ai_permission_view_usage_cannot_post_budget_config() {
             .expect("add permission");
 
         // Create non-admin user and assign the role
-        let cookies = app
-            .create_and_login_user("ai_perm_viewpost_1", "password123", "aiviewpost1@test.com")
-            .await;
+        let (account, cookies) = common::owned_login(app, "ai_perm_viewpost_1", false).await;
         let user_id: uuid::Uuid =
             sqlx::query_scalar("SELECT id FROM users WHERE LOWER(name) = LOWER($1)")
-                .bind("ai_perm_viewpost_1")
+                .bind(&account)
                 .fetch_one(&app.db)
                 .await
                 .expect("find user");
@@ -9038,9 +8896,7 @@ fn e2e_ai_chat_missing_permission_returns_403() {
         let app = shared_app().await;
 
         // Create a regular user (no special permissions)
-        let cookies = app
-            .create_and_login_user("chat_noperm_1", "password12345", "chatnoperm1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "chat_noperm_1", false).await.1;
 
         // Fetch a CSRF token from a page
         let (cookies, csrf_token) = fetch_csrf_token(app, &cookies, "/user/login").await;
@@ -9074,9 +8930,7 @@ fn e2e_ai_chat_admin_gets_sse_or_502() {
         AI_CHAT_LOCK.hold().await;
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("chat_admin_1", "password12345", "chatadmin1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "chat_admin_1", true).await.1;
 
         // Fetch a CSRF token
         let (cookies, csrf_token) = fetch_csrf_token(app, &cookies, "/admin").await;
@@ -9122,9 +8976,7 @@ fn e2e_ai_chat_empty_message_returns_400() {
     run_test(async {
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("chat_empty_1", "password12345", "chatempty1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "chat_empty_1", true).await.1;
 
         let (cookies, csrf_token) = fetch_csrf_token(app, &cookies, "/admin").await;
 
@@ -9153,9 +9005,7 @@ fn e2e_ai_chat_admin_config_page() {
         AI_CHAT_LOCK.hold().await;
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("chat_cfg_1", "password12345", "chatcfg1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "chat_cfg_1", true).await.1;
 
         let response = app
             .request_with_cookies(
@@ -9190,9 +9040,7 @@ fn e2e_ai_chat_admin_save_config() {
         AI_CHAT_LOCK.hold().await;
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("chat_save_1", "password12345", "chatsave1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "chat_save_1", true).await.1;
 
         // Fetch CSRF token from the chat config page
         let (cookies, html) = fetch_page(app, &cookies, "/admin/system/ai-chat").await;
@@ -9247,9 +9095,7 @@ fn e2e_ai_chat_admin_blank_temperature_saves_unset() {
         AI_CHAT_LOCK.hold().await;
         let app = shared_app().await;
 
-        let cookies = app
-            .create_and_login_admin("chat_blank_t", "password12345", "chatblankt@test.com")
-            .await;
+        let cookies = common::owned_login(app, "chat_blank_t", true).await.1;
         let (cookies, html) = fetch_page(app, &cookies, "/admin/system/ai-chat").await;
 
         let form_body = format!(
@@ -9307,9 +9153,7 @@ fn e2e_ai_chat_rate_limit_returns_429() {
         config.rate_limit_per_hour = 1;
         app.state.ai_chat().save_config(&config).await.unwrap();
 
-        let cookies = app
-            .create_and_login_admin("chat_rate_1", "password12345", "chatrate1@test.com")
-            .await;
+        let cookies = common::owned_login(app, "chat_rate_1", true).await.1;
 
         let (cookies, csrf_token) = fetch_csrf_token(app, &cookies, "/admin").await;
 
@@ -9401,9 +9245,7 @@ fn b83c_the_ai_provider_forms_are_pipeline_forms() {
     run_test(async {
         AI_CHAT_LOCK.hold().await;
         let app = shared_app().await;
-        let cookies = app
-            .create_and_login_admin("b83c_ai_prov", "password123!", "b83c_ai_prov@test.com")
-            .await;
+        let cookies = common::owned_login(app, "b83c_ai_prov", true).await.1;
         let label = "B83c probe provider";
         let forget = move |app: &'static TestApp| async move {
             for p in app.state.ai_providers().list_providers().await.unwrap() {
@@ -9546,9 +9388,7 @@ fn b83c_the_ai_budget_forms_are_pipeline_forms() {
         AI_BUDGET_LOCK.hold().await;
         let app = shared_app().await;
         defer_ai_config_cleanup(app, None);
-        let cookies = app
-            .create_and_login_admin("b83c_ai_budget", "password123!", "b83c_ai_budget@test.com")
-            .await;
+        let (account, cookies) = common::owned_login(app, "b83c_ai_budget", true).await;
         let path = "/admin/system/ai-budgets";
         let form_id = "ai_budget_config_form";
 
@@ -9581,7 +9421,7 @@ fn b83c_the_ai_budget_forms_are_pipeline_forms() {
         assert!(form.contains("Invalid budget period."), "{form}");
 
         // A person's overrides.
-        let user = trovato_kernel::models::User::find_by_name(&app.db, "b83c_ai_budget")
+        let user = trovato_kernel::models::User::find_by_name(&app.db, &account)
             .await
             .unwrap()
             .expect("the admin exists");
@@ -9603,9 +9443,7 @@ fn b83c_the_ai_chat_form_is_a_pipeline_form() {
     run_test(async {
         AI_CHAT_LOCK.hold().await;
         let app = shared_app().await;
-        let cookies = app
-            .create_and_login_admin("b83c_ai_chat", "password123!", "b83c_ai_chat@test.com")
-            .await;
+        let cookies = common::owned_login(app, "b83c_ai_chat", true).await.1;
         let path = "/admin/system/ai-chat";
         let form_id = "ai_chat_config_form";
 

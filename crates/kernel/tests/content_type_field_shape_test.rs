@@ -137,7 +137,17 @@ fn plugin_registration_writes_the_canonical_settings_shape() {
             .get("fields")
             .and_then(|v| v.as_array())
             .expect("the object must carry a 'fields' array");
-        assert_eq!(fields.len(), 2, "site declares field_body and field_tags");
+        // The type may carry fields another plugin or an earlier target added to the
+        // shared `blog` row (the block editor adds `field_content`); the two the
+        // blog plugin declares are what this reads.
+        let names: Vec<&str> = fields
+            .iter()
+            .filter_map(|f| f.get("field_name").and_then(|n| n.as_str()))
+            .collect();
+        assert!(
+            names.contains(&"field_body") && names.contains(&"field_tags"),
+            "site declares field_body and field_tags: {names:?}"
+        );
     });
 }
 
@@ -193,13 +203,7 @@ fn the_admin_add_form_renders_the_declared_fields() {
             .expect("reload content types");
         app.ensure_plugin_enabled(PLUGIN).await;
 
-        let cookies = app
-            .create_and_login_admin(
-                "ctshapeform",
-                "correct-horse-battery-staple",
-                "ctshapeform@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "ctshapeform", true).await.1;
 
         let page = app
             .request_with_cookies(
@@ -242,13 +246,7 @@ fn a_save_missing_a_required_field_is_refused() {
             .expect("reload content types");
         app.ensure_plugin_enabled(PLUGIN).await;
 
-        let cookies = app
-            .create_and_login_admin(
-                "ctshapereq",
-                "correct-horse-battery-staple",
-                "ctshapereq@test.local",
-            )
-            .await;
+        let cookies = common::owned_login(app, "ctshapereq", true).await.1;
 
         // This binary shares a database with every other test target, and with
         // its own earlier runs. Clear the row this case asserts the absence of.
@@ -318,7 +316,12 @@ fn a_save_missing_a_required_field_is_refused() {
 fn the_migration_repairs_a_legacy_array_shaped_row() {
     run_test(async {
         let app = shared_app().await;
-        const SCRATCH: &str = "ct_shape_legacy";
+        // A name of this run's own: the other copy seeds and deletes its row too.
+        let scratch = format!(
+            "ct_legacy_{}",
+            &uuid::Uuid::now_v7().simple().to_string()[20..]
+        );
+        let scratch_name = scratch.as_str();
 
         let migration = std::fs::read_to_string(
             common::project_root()
@@ -341,7 +344,7 @@ fn the_migration_repairs_a_legacy_array_shaped_row() {
              VALUES ($1, 'Legacy Shape', '', true, 'Title', 'test', $2) \
              ON CONFLICT (type) DO UPDATE SET settings = EXCLUDED.settings",
         )
-        .bind(SCRATCH)
+        .bind(scratch_name)
         .bind(&legacy)
         .execute(&app.db)
         .await
@@ -354,13 +357,13 @@ fn the_migration_repairs_a_legacy_array_shaped_row() {
 
         let settings: serde_json::Value =
             sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
-                .bind(SCRATCH)
+                .bind(scratch_name)
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
 
         sqlx::query("DELETE FROM item_type WHERE type = $1")
-            .bind(SCRATCH)
+            .bind(scratch_name)
             .execute(&app.db)
             .await
             .unwrap();

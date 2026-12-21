@@ -166,3 +166,12 @@ count per group do not: `plugins/test_site_queries` does all of them with no
 
 The design, and why `raw_sql` stays one flag rather than a read and a write
 grant, is [plugin-query-surface.md](design/plugin-query-surface.md) (D-60).
+
+## Inbound provider events
+
+The kernel receives signed provider events at `POST /_in/{endpoint}`, stores each
+once and queues a job (queue `inbound`, payload `{"event": <id>}`) to the
+endpoint's owning plugin on the routed tenant
+([design](design/inbound-events.md)). The plugin calls to read an event and
+maintain its routes arrive with B484b; nothing in a manifest enables the
+intake yet.

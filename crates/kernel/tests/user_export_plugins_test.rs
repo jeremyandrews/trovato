@@ -27,12 +27,23 @@ fn plugins() -> Vec<&'static str> {
 }
 
 /// The plugin status rows are site wide: one test restoring them while another
-/// exports would disable a plugin under it. Each test holds this until its
+/// exports would disable a plugin under it, in this process or in the other
+/// copy of this binary on the same database (the flake gate's second lane,
+/// which a process-local mutex never saw: its restore removed the fixture's
+/// row and the export came back without it). Each test holds this until its
 /// cleanups ran.
-static PLUGIN_STATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static PLUGIN_STATE: common::SiteLock = common::SiteLock::new("plugin:test_user_export");
+
+/// `trovato_record_ref`'s status row is also switched on and off by the
+/// record targets (`admin_record_view_test`, `record_gather_projection_test`,
+/// `record_gather_fixture_test`) under this name, and CI's shard bundle runs
+/// targets side by side on one database: held from this test's install to its
+/// restore, so neither side changes the row under the other.
+static RECORD_REF_STATUS: common::SiteLock = common::SiteLock::new("plugin:trovato_record_ref");
 
 async fn app() -> TestApp {
-    common::hold_until_cleanup(PLUGIN_STATE.lock().await);
+    PLUGIN_STATE.hold().await;
+    RECORD_REF_STATUS.hold().await;
     trovato_test_utils::env::load_dotenv();
     common::ensure_database_migrated(&trovato_test_utils::env::database_url()).await;
     let pool = sqlx::PgPool::connect(&trovato_test_utils::env::database_url())
@@ -407,8 +418,12 @@ fn large_sets_are_complete_and_a_failed_read_is_named() {
             .execute(&app.db)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO editing_lock (entity_type, entity_id, user_id, expires_at) SELECT 'item', 'n' || n, $1, 4102444800 FROM generate_series(1, 501) n")
+        // Lock ids of its own: the lock table's key is the entity alone, so the
+        // other copy of this test, seeding at the same moment, must not share them.
+        let lock_prefix = format!("{}-", common::owned_name("explarge"));
+        sqlx::query("INSERT INTO editing_lock (entity_type, entity_id, user_id, expires_at) SELECT 'item', $2 || n, $1, 4102444800 FROM generate_series(1, 501) n")
             .bind(me)
+            .bind(&lock_prefix)
             .execute(&app.db)
             .await
             .unwrap();

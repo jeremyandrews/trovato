@@ -134,7 +134,7 @@ type; the type's item type must exist first. The user and the article come
 from earlier lines (or are stored already):
 
 ```json
-{"type":"grouptype","machine_name":"club","label":"Club","visibility":"private","join_policy":"invite","max_members":50,"content_types":[{"item_type":"article","cardinality":1}],"roles":[{"name":"member","label":"Member","scope":"insider","site_roles":["authenticated user"],"permissions":["view group","view content"]},{"name":"organizer","label":"Organizer","scope":"individual","admin":true}]}
+{"type":"grouptype","machine_name":"club","label":"Club","visibility":"private","join_policy":"invite","max_members":50,"content_types":[{"item_type":"article","cardinality":1}],"roles":[{"name":"member","label":"Member","scope":"insider","site_roles":["authenticated"],"permissions":["view group","view content"]},{"name":"organizer","label":"Organizer","scope":"individual","admin":true}]}
 {"type":"item","id":"0192f0a0-0000-7000-8000-000000000601","item_type":"club","title":"Chess club","author_id":"0192f0a0-0000-7000-8000-000000000001","created":"2018-09-01T08:00:00Z","changed":"2018-09-01T08:00:00Z"}
 {"type":"membership","id":"0192f0a0-0000-7000-8000-000000000611","group_id":"0192f0a0-0000-7000-8000-000000000601","user_id":"0192f0a0-0000-7000-8000-000000000001","roles":["organizer"],"created":"2018-09-01T08:00:00Z"}
 {"type":"membership","id":"0192f0a0-0000-7000-8000-000000000612","group_id":"0192f0a0-0000-7000-8000-000000000601","user_id":"0192f0a0-0000-7000-8000-000000000002","state":"pending","created":"2019-02-10T12:00:00Z"}

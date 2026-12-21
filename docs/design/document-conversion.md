@@ -77,7 +77,8 @@ database, Redis, configuration or logging are set up.
 ## Dependencies
 
 All pure Rust, permissively licensed and maintained: `zip` (deflate through
-`zlib-rs`, the feature set the kernel already uses), `quick-xml`, `html5ever`,
+flate2 on its default backend, `miniz_oxide`, the one the search index needs to
+gzip as the pinned Pagefind CLI does; see `zip` in the workspace `Cargo.toml`), `quick-xml`, `html5ever`,
 `lopdf` (PDF objects, last released 2026, MIT) and `png` (re-encoding PDF image samples; already in the lock file) and `serde` (for the report).
 
 ## The kernel service (B297c)

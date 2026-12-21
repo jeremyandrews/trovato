@@ -1,0 +1,53 @@
+# The farm stay's gallery (`trovato generate --demo themes`, site `venue`):
+# the photos of its posts that are not on the front page.
+query_id: venue_gallery
+label: Gallery
+description: The farm through the year.
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: status
+    operator: equals
+    value: 1
+  - exposed: false
+    exposed_label: null
+    field: promote
+    operator: equals
+    value: 0
+  - exposed: false
+    exposed_label: null
+    field: fields.field_image
+    operator: is_not_null
+    value: null
+  includes: {}
+  item_type: demo_post
+  relationships: []
+  sorts:
+  - direction: asc
+    field: created
+    nulls: null
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: null
+  footer: null
+  format: list
+  header: null
+  items_per_page: 12
+  pager:
+    enabled: false
+    show_count: false
+    style: full
+  spread:
+    name: gallery
+    settings:
+      show_captions: false
+  # With nothing to list, the tile leaves no heading and no More link.
+  wrapper:
+    hide_empty: true
+  row:
+    lens: card
+plugin: core

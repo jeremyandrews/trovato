@@ -210,6 +210,7 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
+          set -o pipefail
           ref="${REGISTRY}/${IMAGE_NAME}:${VERSION}"
           docker buildx imagetools inspect "$ref" | tee /tmp/inspect.txt
           missing=""

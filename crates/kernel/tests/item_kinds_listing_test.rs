@@ -5,8 +5,9 @@
 //! items only unless it asks for another kind.
 //!
 //! Each test seeds one type of every kind (`content`, `comment`, `tag`,
-//! `form`, `profile`) through `ItemType`, each with a published, promoted item
-//! and an unpublished one, and runs a listing over them. Titles carry the
+//! `form`, `profile`, and `media` since BG15 part 2a) through `ItemType`,
+//! each with a published, promoted item and an unpublished one, and runs a
+//! listing over them. Titles carry the
 //! test's own stamp, so another file's items never decide an assertion.
 
 mod common;
@@ -30,7 +31,7 @@ use trovato_kernel::routes::feed::build_feed_router;
 use trovato_kernel::tap::{RequestServices, RequestState, UserContext};
 use uuid::Uuid;
 
-const KINDS: [&str; 5] = ["content", "comment", "tag", "form", "profile"];
+const KINDS: [&str; 6] = ["content", "comment", "tag", "form", "profile", "media"];
 
 fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
@@ -133,6 +134,19 @@ async fn insert_item(
     id
 }
 
+/// The settings of the seeded type of `kind`: no fields, moderated; a media
+/// type also names its source and the source field it needs (BG15 part 2a).
+fn settings_of(kind: &str) -> Value {
+    if kind == "media" {
+        return json!({
+            "fields": [{ "field_name": "file", "field_type": "File", "label": "File" }],
+            "media": { "source": "file", "source_field": "file" },
+            "moderation": true
+        });
+    }
+    json!({ "fields": [], "moderation": true })
+}
+
 async fn seed(app: &TestApp) -> Seed {
     let stamp = Uuid::now_v7().simple().to_string()[12..].to_string();
     let mut types = Vec::new();
@@ -147,6 +161,7 @@ async fn seed(app: &TestApp) -> Seed {
     );
     for kind in KINDS {
         let name = format!("k5a_{kind}_{}", &stamp[stamp.len() - 12..]);
+        let settings = settings_of(kind);
         ItemType::create(
             &app.db,
             CreateItemType {
@@ -156,7 +171,7 @@ async fn seed(app: &TestApp) -> Seed {
                 has_title: Some(true),
                 title_label: Some("Title".to_string()),
                 plugin: "core".to_string(),
-                settings: Some(json!({ "fields": [], "moderation": true })),
+                settings: Some(settings.clone()),
                 kind: kind.to_string(),
             },
         )
@@ -164,12 +179,7 @@ async fn seed(app: &TestApp) -> Seed {
         .expect("create a type of this kind");
         app.state
             .content_types()
-            .replace(
-                &name,
-                &name,
-                None,
-                json!({ "fields": [], "moderation": true }),
-            )
+            .replace(&name, &name, None, settings)
             .await
             .ok();
         types.push((kind, name));
@@ -316,9 +326,16 @@ async fn admin_cookies(app: &TestApp) -> String {
         .await
 }
 
+/// The `item_kind` registry, one for the network: the test that registers a
+/// kind as a row, under the fixed code 900 its assertion names, holds it
+/// alone; every other test here, whose gathers resolve kinds against it,
+/// holds it shared, so neither copy of this target meets the other's row.
+static KIND_REGISTRY: common::SiteLock = common::SiteLock::new("item_kind_registry");
+
 #[test]
 fn a_gather_without_kinds_lists_content_only() {
     run_test(async {
+        KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         let query = gather_over_stamp(&seed, &format!("k5a_default_{}", seed.stamp), None);
@@ -333,6 +350,7 @@ fn a_gather_without_kinds_lists_content_only() {
 #[test]
 fn a_gather_of_kind_form_lists_the_form_item_only() {
     run_test(async {
+        KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         let query = gather_over_stamp(
@@ -355,6 +373,7 @@ fn a_gather_of_kind_form_lists_the_form_item_only() {
 #[test]
 fn a_gather_naming_an_unknown_kind_is_refused() {
     run_test(async {
+        KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         let query = gather_over_stamp(
@@ -388,6 +407,7 @@ fn a_gather_naming_an_unknown_kind_is_refused() {
 #[test]
 fn a_feed_of_a_default_gather_lists_content_only() {
     run_test(async {
+        KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         let query = gather_over_stamp(&seed, &format!("k5a_feed_{}", seed.stamp), None);
@@ -430,6 +450,7 @@ fn a_feed_of_a_default_gather_lists_content_only() {
 #[test]
 fn the_rest_listings_return_content_only() {
     run_test(async {
+        KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         let cookies = admin_cookies(app).await;
@@ -460,6 +481,7 @@ fn the_rest_listings_return_content_only() {
 #[test]
 fn the_mcp_item_list_tool_returns_content_only() {
     run_test(async {
+        KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         let name = common::username("k5a_tool");
@@ -497,6 +519,7 @@ fn the_mcp_item_list_tool_returns_content_only() {
 #[test]
 fn the_model_listings_return_content_only_and_their_counts_match() {
     run_test(async {
+        KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         let pool = &app.db;
@@ -634,6 +657,7 @@ const QUERY_ITEMS_PROBE: &str = r#"
 #[test]
 fn the_plugin_query_items_function_returns_content_only() {
     run_test(async {
+        KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         let items = Arc::clone(app.state.items());
@@ -714,6 +738,7 @@ async fn make_type(app: &TestApp, prefix: &str, seed: &Seed, kind: &str) -> Stri
 #[test]
 fn the_database_sets_the_kind_whatever_the_writer_sent() {
     run_test(async {
+        KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         let codes = [
@@ -722,6 +747,7 @@ fn the_database_sets_the_kind_whatever_the_writer_sent() {
             ("tag", 2),
             ("form", 3),
             ("profile", 4),
+            ("media", 5),
         ];
         for (kind, code) in codes {
             let id = Uuid::now_v7();
@@ -756,6 +782,7 @@ fn the_database_sets_the_kind_whatever_the_writer_sent() {
 #[test]
 fn a_trovato_import_and_a_config_import_cannot_store_a_form_as_content() {
     run_test(async {
+        KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         let writer = {
@@ -840,6 +867,7 @@ fn a_trovato_import_and_a_config_import_cannot_store_a_form_as_content() {
 #[test]
 fn an_items_type_cannot_change_to_a_type_of_another_kind() {
     run_test(async {
+        KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         let other = make_type(app, "k5a_content2", &seed, "content").await;
@@ -906,6 +934,7 @@ fn an_items_type_cannot_change_to_a_type_of_another_kind() {
 #[test]
 fn a_types_kind_is_fixed_once_it_has_items() {
     run_test(async {
+        KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         let empty = make_type(app, "k5a_empty", &seed, "content").await;
@@ -968,6 +997,7 @@ fn a_types_kind_is_fixed_once_it_has_items() {
 #[test]
 fn a_types_kind_survives_config_and_a_plugin_cannot_redeclare_a_non_content_type() {
     run_test(async {
+        KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         let form = seed.type_of("form");
@@ -1034,6 +1064,7 @@ fn a_types_kind_survives_config_and_a_plugin_cannot_redeclare_a_non_content_type
 #[test]
 fn the_registry_forgets_the_kind_of_a_deleted_type() {
     run_test(async {
+        KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         let name = make_type(app, "k5a_gone", &seed, "form").await;
@@ -1056,6 +1087,7 @@ fn the_registry_forgets_the_kind_of_a_deleted_type() {
 #[test]
 fn the_search_vector_is_empty_for_form_tag_and_profile_items() {
     run_test(async {
+        KIND_REGISTRY.hold_shared().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         for kind in KINDS {
@@ -1086,6 +1118,7 @@ fn the_search_vector_is_empty_for_form_tag_and_profile_items() {
 #[test]
 fn a_kind_registered_as_one_row_works_with_no_code_change() {
     run_test(async {
+        KIND_REGISTRY.hold().await;
         let app = shared_app().await;
         let seed = seed(app).await;
         // A kind no code names, code 900 so it cannot meet a real one.

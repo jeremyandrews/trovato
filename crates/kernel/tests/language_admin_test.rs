@@ -205,6 +205,9 @@ fn a_language_added_in_the_admin_is_served_at_once() {
     });
 }
 
+/// Turn with `language_prefix_default`: every app snapshots it as it is built.
+static PREFIX_DEFAULT: common::SiteLock = common::SiteLock::new("language_prefix_default");
+
 /// **The finding (K-language-prefix).** `/en/...` (the default language's own
 /// prefix) was a 404. With the setting off it is a permanent redirect to the
 /// same address without the prefix; with it on, it is served, and the setting
@@ -213,6 +216,13 @@ fn a_language_added_in_the_admin_is_served_at_once() {
 fn the_default_language_prefix_redirects_or_serves() {
     run_test(async {
         let app = shared_app().await;
+        PREFIX_DEFAULT.hold().await;
+        // The app snapshots the setting when it loads languages: the other copy may have
+        // turned it on since this one last did.
+        app.state
+            .reload_languages()
+            .await
+            .expect("reload languages");
         let cookies = admin_cookies(app, "b161prefix").await;
         let db = app.db.clone();
         let state = app.state.clone();

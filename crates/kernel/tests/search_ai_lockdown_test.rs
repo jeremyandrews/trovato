@@ -110,7 +110,7 @@ async fn ready(app: &'static TestApp) -> Arc<Stub> {
         serde_json::json!({
             "period": "monthly",
             "action_on_limit": "deny",
-            "defaults": {PROVIDER: {"anonymous user": 0}},
+            "defaults": {PROVIDER: {"anonymous": 0}},
         }),
     )
     .await
@@ -491,7 +491,7 @@ fn summarize_resolves_a_result_url_through_its_alias() {
             serde_json::json!({
                 "period": "monthly",
                 "action_on_limit": "deny",
-                "defaults": {PROVIDER: {"anonymous user": 0}},
+                "defaults": {PROVIDER: {"anonymous": 0}},
             }),
         )
         .await
@@ -595,7 +595,7 @@ fn followup_accepts_roles_regardless_of_case() {
             serde_json::json!({
                 "period": "monthly",
                 "action_on_limit": "deny",
-                "defaults": {PROVIDER: {"anonymous user": 0}},
+                "defaults": {PROVIDER: {"anonymous": 0}},
             }),
         )
         .await
@@ -846,7 +846,7 @@ async fn unlimited_anonymous(app: &TestApp) {
         serde_json::json!({
             "period": "monthly",
             "action_on_limit": "deny",
-            "defaults": {PROVIDER: {"anonymous user": 0}},
+            "defaults": {PROVIDER: {"anonymous": 0}},
         }),
     )
     .await

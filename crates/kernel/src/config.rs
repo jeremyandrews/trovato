@@ -637,6 +637,10 @@ pub struct Config {
     /// Which providers fill each slot (`SLOT_MAIL_TRANSPORT`, `SLOT_MAIL_TRANSPORT_BULK`).
     /// Every slot on its built in provider unless the operator says otherwise.
     pub slots: crate::slots::SlotChoices,
+    /// What the `file.scan` slot does with a scanner error and an oversize
+    /// file, and the most bytes a scanner is handed (`FILE_SCAN_ON_ERROR`,
+    /// `FILE_SCAN_OVERSIZE`, `FILE_SCAN_MAX_BYTES`; strict by default).
+    pub file_scan: crate::services::file_scan::FileScanConfig,
 
     /// Days a found geocoding answer is cached (`GEOCODE_CACHE_DAYS`, default 30;
     /// at least 1). A `not_found` answer is cached for one day regardless.
@@ -1202,6 +1206,10 @@ impl Config {
         let slots = crate::slots::SlotChoices::from_settings(|k| get(k))
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
+        // A value that is not one of the words, or a byte limit the plugins
+        // cannot carry, is a hard error naming the setting and the most it may be.
+        let file_scan = crate::services::file_scan::FileScanConfig::from_settings(|k| get(k))?;
+
         let geocode_cache_days = parse_or(get, "GEOCODE_CACHE_DAYS", 30u32).clamp(1, 3650);
 
         let site_url = get("SITE_URL").unwrap_or_else(|| format!("http://localhost:{port}"));
@@ -1436,6 +1444,7 @@ impl Config {
             smtp_encryption,
             smtp_from_email,
             slots,
+            file_scan,
             geocode_cache_days,
             site_url,
             site_url_aliases,

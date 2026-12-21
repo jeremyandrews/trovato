@@ -310,7 +310,8 @@ fn cloning_by_the_form_and_by_the_tool_makes_the_same_draft() {
     run_test(async {
         let app = shared_app().await;
         let (user, cookies, token) = admin(app).await;
-        let source = seed_page(app, user, &unique("B419h clone"), 1).await;
+        let title = unique("B419h clone");
+        let source = seed_page(app, user, &title, 1).await;
 
         let (status, html) = get(app, &cookies, &format!("/admin/content/{source}/clone")).await;
         assert_eq!(status, StatusCode::OK);
@@ -329,7 +330,7 @@ fn cloning_by_the_form_and_by_the_tool_makes_the_same_draft() {
         let clones: Vec<(Uuid, i16)> = sqlx::query_as(
             "SELECT id, status FROM item WHERE type = 'page' AND title LIKE $1 AND id <> $2 ORDER BY created",
         )
-        .bind("%B419h clone%")
+        .bind(format!("%{title}%"))
         .bind(source)
         .fetch_all(&app.db)
         .await

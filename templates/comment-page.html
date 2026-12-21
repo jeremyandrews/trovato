@@ -5,7 +5,7 @@
    Rendered by routes::comment; `mode` says which. A theme overrides all three
    with one comment-page.html. #}
 
-{% block content %}
+{% block page_body %}
 <div class="comment-page comment-page--{{ mode }}">
     <h1>{{ page_title }}</h1>
     <p class="comment-page__item"><a href="{{ item_path }}">{{ t(s="On {title}", title=item_title) }}</a></p>

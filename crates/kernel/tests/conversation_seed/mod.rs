@@ -141,8 +141,8 @@ impl Seed {
             pool,
             "users",
             format!(
-                "INSERT INTO users (id, name, pass, mail, status, is_admin) \
-                 SELECT {id}, '{prefix}' || n, 'x', '{prefix}' || n || '@example.invalid', 1, false \
+                "INSERT INTO users (id, name, pass, mail, status) \
+                 SELECT {id}, '{prefix}' || n, 'x', '{prefix}' || n || '@example.invalid', 1 \
                  FROM generate_series(1, {users}) AS n",
                 id = expr(USER_ID, "n"),
                 prefix = self.prefix,
@@ -224,6 +224,16 @@ impl Seed {
             .await
             .unwrap();
         tx.commit().await.unwrap();
+        // Statistics that include those rows, before anything reads them
+        // row by row. Every membership and grouped message below fires
+        // group_relationship_same_site, whose lookup of the item is planned
+        // once for the whole INSERT. Autovacuum has not analyzed the new rows
+        // yet, so that plan came from the last ANALYZE before the seed, which
+        // saw a handful of items from earlier tests; on it the lookup could
+        // read every item of the site through idx_item_tenant_id for each
+        // row, 25 to 30 minutes in all (B575af,
+        // docs/design/ci-flakes-2026-12/b575af-cause.md).
+        run(pool, "ANALYZE item", "ANALYZE item".to_owned()).await;
 
         // Memberships, grouped content and the counts.
         run(

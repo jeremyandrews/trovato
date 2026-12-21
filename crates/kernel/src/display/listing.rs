@@ -147,6 +147,27 @@ pub struct Options<'a> {
     /// without full content reads the summary alone, so the content after
     /// it is never formatted. `None` draws every entry.
     pub first_entries: Option<usize>,
+    /// Each row's first category label, the place a log row shows when
+    /// the item has no `field_place` ([`super::log::Log`]).
+    pub categories: Option<&'a HashMap<Uuid, String>>,
+    /// More files to resolve in the rows' one file lookup, returned in
+    /// [`Listing::files`]: the front page's lead photo.
+    pub also_files: &'a [Uuid],
+    /// The first rows drawn through a lens and image rule of their own (a
+    /// front page's lead stories), planned in the same batch as the rest.
+    /// `None` draws every row through `lens`.
+    pub lead: Option<Lead<'a>>,
+}
+
+/// The first rows of a listing drawn their own way ([`Options::lead`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Lead<'a> {
+    /// How many of the first rows.
+    pub rows: usize,
+    /// Their lens.
+    pub lens: &'a str,
+    /// Their list image rule, as [`Options::image`].
+    pub image: Option<bool>,
 }
 
 impl<'a> Options<'a> {
@@ -161,12 +182,15 @@ impl<'a> Options<'a> {
             templates: true,
             image: None,
             first_entries: None,
+            categories: None,
+            also_files: &[],
+            lead: None,
         }
     }
 }
 
 /// The looks that draw an image.
-const IMAGE_LOOKS: &[&str] = &[
+pub(super) const IMAGE_LOOKS: &[&str] = &[
     "image",
     "image_background",
     "image_url",
@@ -224,6 +248,8 @@ pub struct Drawn {
     /// The row through its lens template; empty when templates were not
     /// asked for or none resolved.
     pub html: String,
+    /// Its log cells; empty when no templates were asked for.
+    pub log: super::log::Log,
 }
 
 /// Every row drawn, in order, and the behaviours they need.
@@ -233,6 +259,8 @@ pub struct Listing {
     pub rows: Vec<Drawn>,
     /// The kernel behaviours the rows' looks need, for the page head.
     pub behaviours: BTreeSet<Behaviour>,
+    /// Those of [`Options::also_files`] the viewer may be served.
+    pub files: HashMap<Uuid, Value>,
 }
 
 impl Listing {
@@ -329,12 +357,15 @@ pub async fn render(
     mut rows: Vec<Row>,
     options: Options<'_>,
 ) -> Listing {
-    if rows.is_empty() {
+    if rows.is_empty() && options.also_files.is_empty() {
         return Listing::default();
     }
-    // Each type's definitions and lens, once.
+    // Each type's definitions and lens, once; and the lead rows' lens, for a
+    // type a lead row has.
     let mut by_type: HashMap<String, (Vec<FieldDefinition>, ResolvedLens, Option<String>)> =
         HashMap::new();
+    let mut lead_by_type: HashMap<String, ResolvedLens> = HashMap::new();
+    let lead_rows = options.lead.map_or(0, |lead| lead.rows);
     for item_type in rows
         .iter()
         .map(|r| r.item_type.clone())
@@ -349,6 +380,20 @@ pub async fn render(
         );
         if let Some(first) = options.first_entries {
             resolved.config.fields.truncate(first);
+        }
+        if let Some(lead) = options.lead
+            && rows[..lead_rows.min(rows.len())]
+                .iter()
+                .any(|r| r.item_type == item_type)
+        {
+            lead_by_type.insert(
+                item_type.clone(),
+                with_image_rule(
+                    store::resolve(&item_type, lead.lens, &definitions),
+                    lead.image,
+                    &definitions,
+                ),
+            );
         }
         let label = state
             .content_types()
@@ -367,14 +412,18 @@ pub async fn render(
         image_styles: state.image_styles().is_some(),
         ..Support::default()
     };
-    let mut file_ids: Vec<Uuid> = Vec::new();
+    let mut file_ids: Vec<Uuid> = options.also_files.to_vec();
     let mut term_ids: Vec<Uuid> = Vec::new();
     let mut trail = false;
     let mut link_sources: Vec<String> = Vec::new();
     let mut wanted = Vec::new();
-    for row in &rows {
+    for (index, row) in rows.iter().enumerate() {
         let Some((definitions, resolved, _)) = by_type.get(&row.item_type) else {
             continue;
+        };
+        let resolved = match lead_by_type.get(&row.item_type) {
+            Some(lead) if index < lead_rows => lead,
+            _ => resolved,
         };
         support
             .files
@@ -456,10 +505,21 @@ pub async fn render(
     };
     let theme = state.theme();
     let tera = theme.tera();
-    let mut listing = Listing::default();
-    for row in rows {
+    let mut listing = Listing {
+        files: options
+            .also_files
+            .iter()
+            .filter_map(|id| Some((*id, support.files.get(id)?.clone())))
+            .collect(),
+        ..Listing::default()
+    };
+    for (index, row) in rows.into_iter().enumerate() {
         let Some((definitions, resolved, type_label)) = by_type.get(&row.item_type) else {
             continue;
+        };
+        let resolved = match lead_by_type.get(&row.item_type) {
+            Some(lead) if index < lead_rows => lead,
+            _ => resolved,
         };
         let mut meta = row.meta;
         if meta.type_label.is_none() {
@@ -485,12 +545,23 @@ pub async fn render(
         };
         let mut tree = plan::plan_display(&input);
         draw::draw(&mut tree, theme);
+        // Only a row template reads the log; a caller drawing none (a feed)
+        // skips its formatting.
+        let log = if options.templates {
+            let category = item
+                .id
+                .and_then(|id| options.categories?.get(&id))
+                .map(String::as_str);
+            super::log::Log::of(&item.fields, item.meta.created, category)
+        } else {
+            super::log::Log::default()
+        };
         for tag in &tree.cache_tags {
             crate::edge_cache::tags::record_tag(tag);
         }
         listing.behaviours.extend(tree.behaviours.iter().copied());
         let html = if options.templates {
-            render_row(tera, &tree, &item)
+            render_row(tera, &tree, &item, &log)
         } else {
             String::new()
         };
@@ -498,6 +569,7 @@ pub async fn render(
             id: item.id,
             tree,
             html,
+            log,
         });
     }
     listing
@@ -528,7 +600,12 @@ pub fn lens_template_suggestions(lens: &str, item_type: &str, id: Option<Uuid>) 
 /// One row through the first of its lens templates that the theme has.
 /// Resolved against the theme's templates directly: a listing does not
 /// spend a suggestion cache lookup per row.
-pub(super) fn render_row(tera: &tera::Tera, tree: &DisplayTree, item: &ItemData) -> String {
+pub(super) fn render_row(
+    tera: &tera::Tera,
+    tree: &DisplayTree,
+    item: &ItemData,
+    log: &super::log::Log,
+) -> String {
     let suggestions = lens_template_suggestions(&tree.lens.lens, &item.item_type, item.id);
     let Some(template) = suggestions
         .iter()
@@ -548,6 +625,7 @@ pub(super) fn render_row(tera: &tera::Tera, tree: &DisplayTree, item: &ItemData)
             "url": tree.lens.url,
         }),
     );
+    context.insert("log", log);
     match tera.render(template, &context) {
         Ok(html) => html,
         Err(e) => {

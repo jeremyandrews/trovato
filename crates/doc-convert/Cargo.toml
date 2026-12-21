@@ -13,7 +13,11 @@ workspace = true
 [dependencies]
 quick-xml = "0.42"
 html5ever = "0.40"
-zip = { version = "9.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Deflate on flate2's default backend; see `zip` in the workspace Cargo.toml.
+zip = { workspace = true }
+# zip takes flate2 without a backend; this selects the default one,
+# miniz_oxide, when this crate builds alone.
+flate2 = "1"
 serde = { workspace = true }
 lopdf = "0.48.0"
 png = "0.18.1"

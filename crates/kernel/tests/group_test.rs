@@ -32,8 +32,8 @@ use trovato_kernel::models::{CreateItem, Item, ItemType};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
-const AUTH: &str = "authenticated user";
-const ANON: &str = "anonymous user";
+const AUTH: &str = "authenticated";
+const ANON: &str = "anonymous";
 
 fn role(name: &str, scope: RoleScope, site_roles: &[&str], perms: &[&str]) -> GroupRole {
     GroupRole {
@@ -284,6 +284,7 @@ fn private_type(n: &Names) -> GroupType {
 #[test]
 fn private_group_is_invisible_to_outsiders_on_item_pages_and_in_gather() {
     run_test(async {
+        COUNTED.hold_shared().await;
         let app = shared_app().await;
         let n = names("priv");
         let users = setup(app, &n).await;
@@ -380,6 +381,7 @@ fn private_group_is_invisible_to_outsiders_on_item_pages_and_in_gather() {
 #[test]
 fn bypass_group_access_sees_private_content() {
     run_test(async {
+        COUNTED.hold_shared().await;
         let app = shared_app().await;
         let n = names("byp");
         let users = setup(app, &n).await;
@@ -419,6 +421,7 @@ fn bypass_group_access_sees_private_content() {
 #[test]
 fn max_members_refuses_the_member_past_the_limit() {
     run_test(async {
+        COUNTED.hold_shared().await;
         let app = shared_app().await;
         let n = names("max");
         let users = setup(app, &n).await;
@@ -482,6 +485,7 @@ fn max_members_refuses_the_member_past_the_limit() {
 #[test]
 fn adding_and_removing_content_never_resaves_the_item() {
     run_test(async {
+        COUNTED.hold_shared().await;
         let app = shared_app().await;
         let n = names("save");
         let _users = setup(app, &n).await;
@@ -586,6 +590,12 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for QueryCounter {
     }
 }
 
+/// Held alone by the test that counts a gather's statements, and shared by
+/// every other test here: a group type or item the other copy of this target
+/// saves between the warm gather and the counted one moves a cache generation,
+/// and the counted one reloads what it moved.
+static COUNTED: common::SiteLock = common::SiteLock::new("group_test_counts");
+
 async fn gather_queries(
     app: &common::TestApp,
     viewer: &UserContext,
@@ -611,6 +621,7 @@ async fn gather_queries(
 #[test]
 fn fifty_grouped_items_cost_the_same_queries_as_fifty_ungrouped() {
     run_test(async {
+        COUNTED.hold().await;
         let app = shared_app().await;
         let n = names("qc");
         let _users = setup(app, &n).await;
@@ -702,6 +713,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ScanRows {
 #[test]
 fn gather_never_fetches_a_grouped_row_the_viewer_may_not_see() {
     run_test(async {
+        COUNTED.hold_shared().await;
         use tracing::instrument::WithSubscriber;
         use tracing_subscriber::layer::SubscriberExt;
 
@@ -755,6 +767,7 @@ fn gather_never_fetches_a_grouped_row_the_viewer_may_not_see() {
 #[test]
 fn an_anonymous_visitor_a_group_grants_drafts_sees_them_in_gather_too() {
     run_test(async {
+        COUNTED.hold_shared().await;
         let app = shared_app().await;
         let n = names("anon");
         let _users = setup(app, &n).await;
@@ -839,6 +852,7 @@ fn with_editor(n: &Names) -> GroupType {
 #[test]
 fn a_group_whose_creator_membership_fails_is_not_created() {
     run_test(async {
+        COUNTED.hold_shared().await;
         let app = shared_app().await;
         let n = names("atom");
         let users = setup(app, &n).await;
@@ -875,6 +889,7 @@ fn a_group_whose_creator_membership_fails_is_not_created() {
 #[test]
 fn a_creator_role_stored_twice_is_assigned_once() {
     run_test(async {
+        COUNTED.hold_shared().await;
         let app = shared_app().await;
         let n = names("dup");
         let users = setup(app, &n).await;
@@ -905,6 +920,7 @@ fn a_creator_role_stored_twice_is_assigned_once() {
 #[test]
 fn counts_follow_every_change_and_a_deleted_pending_user_moves_last_activity() {
     run_test(async {
+        COUNTED.hold_shared().await;
         let app = shared_app().await;
         let n = names("stat");
         let users = setup(app, &n).await;
@@ -975,6 +991,7 @@ fn counts_follow_every_change_and_a_deleted_pending_user_moves_last_activity() {
 #[test]
 fn a_content_type_dropped_while_an_item_is_being_added_refuses_the_item() {
     run_test(async {
+        COUNTED.hold_shared().await;
         let app = shared_app().await;
         let n = names("race");
         let _users = setup(app, &n).await;
@@ -1029,6 +1046,7 @@ fn a_content_type_dropped_while_an_item_is_being_added_refuses_the_item() {
 #[test]
 fn a_member_who_is_not_a_user_is_refused() {
     run_test(async {
+        COUNTED.hold_shared().await;
         let app = shared_app().await;
         let n = names("ghost");
         let users = setup(app, &n).await;
@@ -1078,6 +1096,7 @@ fn a_member_who_is_not_a_user_is_refused() {
 #[test]
 fn a_full_group_refuses_an_unknown_user_as_unknown() {
     run_test(async {
+        COUNTED.hold_shared().await;
         let app = shared_app().await;
         let n = names("ghostfull");
         let users = setup(app, &n).await;
@@ -1112,6 +1131,7 @@ fn a_full_group_refuses_an_unknown_user_as_unknown() {
 #[test]
 fn a_membership_left_for_a_missing_user_is_never_confirmed_or_promoted() {
     run_test(async {
+        COUNTED.hold_shared().await;
         let app = shared_app().await;
         let n = names("ghostold");
         let users = setup(app, &n).await;

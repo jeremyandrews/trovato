@@ -30,7 +30,7 @@ use trovato_kernel::models::ItemType;
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
-const AUTH: &str = "authenticated user";
+const AUTH: &str = "authenticated";
 
 struct Fixture {
     app: &'static TestApp,

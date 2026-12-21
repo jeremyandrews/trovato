@@ -104,13 +104,7 @@ async fn import_refuses_an_unknown_ranked_provider() {
 fn editor_refuses_an_unknown_ranked_provider() {
     run_test(async {
         let app = shared_app().await;
-        let cookies = app
-            .create_and_login_admin(
-                "ranked_editor",
-                "test-password-123",
-                "ranked_editor@example.com",
-            )
-            .await;
+        let cookies = common::owned_login(app, "ranked_editor", true).await.1;
         let id = "ranked.editor_unknown";
         let bucket = "ranked-editor";
         let new_page = app

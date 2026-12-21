@@ -152,6 +152,7 @@ fn restore_registration_on_exit(
 }
 
 async fn set_registration(app: &TestApp, mode: RegistrationMode) {
+    common::USER_REGISTRATION.hold().await;
     let mut saved = Vec::new();
     for key in ["user_registration", "allow_user_registration"] {
         saved.push((key, SiteConfig::get(&app.db, key).await.ok().flatten()));

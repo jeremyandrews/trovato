@@ -41,6 +41,20 @@ pub struct DirectConfigStorage {
     field_kinds: Arc<std::sync::OnceLock<crate::content::field_kinds::FieldKinds>>,
     /// Whether the install resolves sites by host ([`ConfigStorage::host_mode`]).
     host_mode: bool,
+    /// The plugins a `plugin_status` entry is enabled or disabled through,
+    /// calling their lifecycle taps (`plugin::lifecycle`), and whose tag taps
+    /// a tag write calls: loaded on the import's first tag or plugin status.
+    /// Without it the status row is written as it is.
+    lifecycle: Option<Arc<Lifecycle>>,
+}
+
+/// The plugins loaded from `config` when an import first needs their taps,
+/// loaded again after the import changes a plugin's status (so a tag written
+/// afterwards reaches the plugins enabled now). A load that failed is kept as
+/// its reason: what needs the plugins then fails, naming it.
+struct Lifecycle {
+    config: crate::config::Config,
+    state: tokio::sync::Mutex<Option<Result<crate::state::AppState, String>>>,
 }
 
 impl DirectConfigStorage {
@@ -52,7 +66,76 @@ impl DirectConfigStorage {
             plugins: None,
             field_kinds: Arc::new(std::sync::OnceLock::new()),
             host_mode: false,
+            lifecycle: None,
         }
+    }
+
+    /// The same storage, loading the plugins of `config` when an import first
+    /// needs their taps: a `plugin_status` entry that changes a plugin's
+    /// status switches it through [`crate::plugin::lifecycle`], so its
+    /// `tap_enable` or `tap_disable` runs as on every other path, and a tag or
+    /// stage write calls the category tag taps of the enabled plugins that
+    /// implement them. An import that needs neither loads nothing.
+    pub fn with_lifecycle(mut self, config: crate::config::Config) -> Self {
+        self.lifecycle = Some(Arc::new(Lifecycle {
+            config,
+            state: tokio::sync::Mutex::new(None),
+        }));
+        self
+    }
+
+    /// The loaded plugins, loading them on the first call: `None` for a
+    /// storage without [`Self::with_lifecycle`], an error naming why they
+    /// could not be loaded.
+    async fn lifecycle_state(&self) -> Result<Option<crate::state::AppState>> {
+        let Some(lifecycle) = self.lifecycle.as_ref() else {
+            return Ok(None);
+        };
+        let mut held = lifecycle.state.lock().await;
+        if held.is_none() {
+            *held = Some(
+                crate::state::AppState::for_inspection(&lifecycle.config)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+            );
+        }
+        match held.as_ref() {
+            Some(Ok(state)) => Ok(Some(state.clone())),
+            Some(Err(why)) => Err(anyhow::anyhow!(
+                "the plugins could not be loaded to call their taps: {why}"
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Forget the loaded plugins after a status change: the next write that
+    /// needs them loads the plugins enabled now.
+    async fn forget_lifecycle_state(&self) {
+        if let Some(lifecycle) = self.lifecycle.as_ref() {
+            *lifecycle.state.lock().await = None;
+        }
+    }
+
+    /// Whether an enabled plugin on disk declares a category tag tap.
+    async fn tag_taps_declared(&self) -> Result<bool> {
+        let Some(plugins) = self.plugins.as_ref() else {
+            return Ok(false);
+        };
+        const TAPS: [&str; 3] = [
+            "tap_categories_term_insert",
+            "tap_categories_term_update",
+            "tap_categories_term_delete",
+        ];
+        Ok(crate::plugin::status::get_enabled_names(&self.pool)
+            .await?
+            .iter()
+            .filter_map(|name| plugins.info(name))
+            .any(|info| {
+                info.taps
+                    .implements
+                    .iter()
+                    .any(|t| TAPS.contains(&t.as_str()))
+            }))
     }
 
     /// The same storage, for an install that resolves sites by host (`host`
@@ -99,6 +182,37 @@ impl DirectConfigStorage {
             .and_then(|p| p.info(&entry.name))
             .map(|info| info.version.clone())
             .unwrap_or_default();
+        let on_disk = self
+            .plugins
+            .as_ref()
+            .is_some_and(|p| p.info(&entry.name).is_some());
+        if self.lifecycle.is_some() && on_disk {
+            use crate::plugin::{lifecycle, status};
+            if !status::is_installed(&self.pool, &entry.name).await? {
+                status::auto_install_new_plugins(&self.pool, &[(&entry.name, &version, false)])
+                    .await?;
+            }
+            let enabled = !status::is_disabled(&self.pool, &entry.name).await?;
+            if enabled != entry.enabled {
+                let state = self
+                    .lifecycle_state()
+                    .await?
+                    .context("the plugins are not loaded")?;
+                let (outcome, tap) = if entry.enabled {
+                    (lifecycle::enable(&state, &entry.name).await?, "tap_enable")
+                } else {
+                    (
+                        lifecycle::disable(&state, &entry.name).await?,
+                        "tap_disable",
+                    )
+                };
+                for warning in outcome.warnings {
+                    tracing::warn!(plugin = %entry.name, tap, %warning, "a plugin's lifecycle tap failed in a config import");
+                }
+                self.forget_lifecycle_state().await;
+                return Ok(());
+            }
+        }
         plugin_config::save_status(&self.pool, entry, &version).await
     }
 
@@ -578,7 +692,11 @@ impl DirectConfigStorage {
 
     async fn delete_tag(&self, id: &str) -> Result<bool> {
         let uuid = parse_tag_id(id)?;
-        Tag::delete(&self.pool, uuid).await
+        let deleted = Tag::delete(&self.pool, uuid).await?;
+        if deleted {
+            crate::gather::term_taps::deleted(uuid).await;
+        }
+        Ok(deleted)
     }
 
     async fn list_tags(&self, filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
@@ -1277,6 +1395,27 @@ impl DirectConfigStorage {
                 );
             }
         }
+        // A media item's source writes its metadata (and refuses a file of a
+        // type it does not take, or a local address for a remote media), as
+        // every other write of one does. The upsert keeps a stored item's type.
+        let media = crate::content::media::type_settings(
+            &mut tx,
+            stored
+                .as_ref()
+                .map_or(item.item_type.as_str(), |(t, _)| t.as_str()),
+        )
+        .await?;
+        let mut fields = item.fields.clone();
+        if let Some(media) = &media {
+            crate::content::media::fill_metadata(
+                &mut tx,
+                self.files.as_ref().map(|files| files.storage().as_ref()),
+                media,
+                &mut fields,
+                stored.as_ref().map(|(_, f)| f),
+            )
+            .await?;
+        }
         let saved = sqlx::query(
             r#"
             INSERT INTO item (id, type, title, author_id, status, fields, created, changed,
@@ -1301,7 +1440,7 @@ impl DirectConfigStorage {
         .bind(&item.title)
         .bind(author) // the `system` account: config import has no acting user
         .bind(item.status)
-        .bind(&item.fields)
+        .bind(&fields)
         .bind(now)
         .bind(changed)
         .bind(i16::from(item.promote))
@@ -1321,11 +1460,11 @@ impl DirectConfigStorage {
         .context("failed to save item")?;
         held_elsewhere(saved, "item", &item.id.to_string())?;
 
-        crate::content::file_refs::sync_item_file_references_for(
+        let refs = crate::content::file_refs::sync_item_file_references_for(
             &mut tx,
             item.id,
             &item.item_type,
-            &item.fields,
+            &fields,
         )
         .await?;
         // The upsert keeps a stored item's type; a value another item of it
@@ -1333,6 +1472,20 @@ impl DirectConfigStorage {
         let item_type = stored
             .as_ref()
             .map_or(item.item_type.as_str(), |(t, _)| t.as_str());
+        // Every file a `File` value attaches gets a media item that owns it
+        // (BG15 part 2a), before the row's side effects index that usage.
+        crate::content::media::adopt_files(
+            &mut tx,
+            crate::content::item_write::ItemRow {
+                id: item.id,
+                item_type,
+                fields: &fields,
+            },
+            &refs.ids,
+            self.files.as_ref().map(|files| files.storage().as_ref()),
+            media.as_ref(),
+        )
+        .await?;
         crate::content::item_write::apply_row_effects(
             &mut tx,
             stored
@@ -1345,7 +1498,7 @@ impl DirectConfigStorage {
             Some(crate::content::item_write::ItemRow {
                 id: item.id,
                 item_type,
-                fields: &item.fields,
+                fields: &fields,
             }),
             crate::content::item_write::WriteStage::Row,
         )
@@ -1423,7 +1576,7 @@ impl DirectConfigStorage {
     async fn load_role(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
         let row = sqlx::query_as::<_, crate::models::Role>(
-            "SELECT id, name, created FROM roles WHERE id = $1 AND tenant_id IS NULL",
+            "SELECT id, machine_name, name, created, is_admin FROM roles WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(uuid)
         .fetch_optional(&self.pool)
@@ -1432,83 +1585,178 @@ impl DirectConfigStorage {
         Ok(row.map(ConfigEntity::Role))
     }
 
-    /// Save a role. A role of the same name under another id (one a plugin
-    /// migration seeded with a random id, say) becomes this one: its grants
-    /// and members move to this id and the old row goes, so an exported role
-    /// arrives under the id its file names.
+    /// Save a role. A role's machine name is its identity and never changes:
+    /// the file for a stored id must carry the machine name the row has (a
+    /// file from before machine names has none, and takes the stored one),
+    /// and only its label and creation time are written. A role of the same
+    /// machine name under another id (one a plugin migration seeded with a
+    /// random id, say) becomes this one: its grants and members move to this
+    /// id and the old row goes, so an exported role arrives under the id its
+    /// file names.
     async fn save_role(&self, role: &crate::models::Role) -> Result<()> {
+        use crate::models::role::{is_valid_machine_name, machine_name_from_label};
         let mut tx = self.pool.begin().await?;
+        // A role import must not leave the site with no active administrator:
+        // the role that gave them every permission may come back without it.
+        let guard = crate::models::role::AdminGuard::begin(&mut tx).await?;
         // A site's own role is the site's, never a config entity: an import
-        // naming its id is refused before anything is written, or the rekey
-        // below would move a network role's grants onto the site's role.
-        let site: Option<Option<Uuid>> =
-            sqlx::query_scalar("SELECT tenant_id FROM roles WHERE id = $1 FOR UPDATE")
+        // naming its id is refused before anything is written, or the move
+        // below would put a network role's grants on the site's role.
+        let stored: Option<(Option<Uuid>, Option<String>)> =
+            sqlx::query_as("SELECT tenant_id, machine_name FROM roles WHERE id = $1 FOR UPDATE")
                 .bind(role.id)
                 .fetch_optional(&mut *tx)
                 .await
                 .context("failed to look up the role by id")?;
-        if let Some(Some(_)) = site {
+        if let Some((Some(_), _)) = stored {
             anyhow::bail!(
                 "role {} is a site's own role and is not imported as a network role",
                 role.id
             );
         }
-        let old: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM roles WHERE name = $1 AND id <> $2 AND tenant_id IS NULL",
+        if role.is_admin
+            && (role.id == crate::models::role::well_known::ANONYMOUS_ROLE_ID
+                || role.id == crate::models::role::well_known::AUTHENTICATED_ROLE_ID)
+        {
+            anyhow::bail!(
+                "role {} is a built-in role, which nobody is assigned, and cannot have the every permission setting",
+                role.id
+            );
+        }
+        let stored_machine = stored.and_then(|(_, machine)| machine);
+        let file_names_machine = !role.machine_name.is_empty();
+        let machine_name = if !role.machine_name.is_empty() {
+            role.machine_name.clone()
+        } else if let Some(machine) = &stored_machine {
+            machine.clone()
+        } else {
+            machine_name_from_label(&role.name)
+        };
+        anyhow::ensure!(
+            is_valid_machine_name(&machine_name),
+            "role {}: {machine_name:?} is not a machine name (lowercase letters, digits and underscores)",
+            role.id
+        );
+        if let Some(stored_machine) = &stored_machine {
+            anyhow::ensure!(
+                *stored_machine == machine_name,
+                "role {} has the machine name {stored_machine:?} and a role's machine name \
+                 cannot be changed (the file says {machine_name:?})",
+                role.id
+            );
+        }
+        // The two built in roles keep their fixed ids: the permission service
+        // loads their grants by id, so another id under their machine name
+        // would orphan every implicit grant.
+        if machine_name == crate::models::role::well_known::ANONYMOUS_MACHINE_NAME
+            || machine_name == crate::models::role::well_known::AUTHENTICATED_MACHINE_NAME
+        {
+            let canonical =
+                if machine_name == crate::models::role::well_known::ANONYMOUS_MACHINE_NAME {
+                    crate::models::role::well_known::ANONYMOUS_ROLE_ID
+                } else {
+                    crate::models::role::well_known::AUTHENTICATED_ROLE_ID
+                };
+            anyhow::ensure!(
+                role.id == canonical,
+                "role {}: {machine_name:?} is a built in role and keeps the id {canonical}",
+                role.id
+            );
+        }
+        // The label is unique among network roles.
+        let label_taken: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM roles WHERE name = $1 AND id <> $2 AND machine_name <> $3 \
+             AND tenant_id IS NULL",
         )
         .bind(&role.name)
+        .bind(role.id)
+        .bind(&machine_name)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to look up the role by label")?;
+        anyhow::ensure!(
+            label_taken.is_none(),
+            "role {}: the label {:?} belongs to another role",
+            role.id,
+            role.name
+        );
+        let old: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, name FROM roles WHERE machine_name = $1 AND id <> $2 \
+             AND tenant_id IS NULL FOR UPDATE",
+        )
+        .bind(&machine_name)
         .bind(role.id)
         .fetch_optional(&mut *tx)
         .await
-        .context("failed to look up the role by name")?;
-        if let Some(old) = old {
+        .context("failed to look up the role by machine name")?;
+        let mut moved: (Vec<String>, Vec<Uuid>) = (Vec::new(), Vec::new());
+        if let Some((old, old_label)) = old {
+            // A file from before machine names derives its machine name from
+            // the label; two labels can derive the same one, and the second
+            // is a different role, not the first under a new id.
+            anyhow::ensure!(
+                file_names_machine || old_label == role.name,
+                "role {}: the machine name {machine_name:?} derived from {:?} is already the \
+                 role {old_label:?}; name it in the file",
+                role.id,
+                role.name
+            );
+            // The old row is locked above, so an assignment or a grant cannot
+            // commit between this read and the delete. Read what it holds,
+            // then free its names for the row being saved.
+            moved.0 =
+                sqlx::query_scalar("SELECT permission FROM role_permissions WHERE role_id = $1")
+                    .bind(old)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            moved.1 = sqlx::query_scalar("SELECT user_id FROM user_roles WHERE role_id = $1")
+                .bind(old)
+                .fetch_all(&mut *tx)
+                .await?;
             // The move is the same role arriving under its file's id, so the
-            // guard that keeps the `system` role's name and row lets this
-            // transaction rename and remove the old row
-            // (`20261231003202_service_account_protection.sql`).
+            // guard that keeps the `system` role's row lets this transaction
+            // remove the old row (`20261231003202_service_account_protection.sql`).
             sqlx::query("SELECT set_config('trovato.role_rekey', 'on', true)")
                 .execute(&mut *tx)
                 .await?;
-            // Free the name for the row being saved.
-            sqlx::query("UPDATE roles SET name = '__rekey_' || id::text WHERE id = $1")
-                .bind(old)
-                .execute(&mut *tx)
-                .await?;
-        }
-        sqlx::query(
-            "INSERT INTO roles (id, name, created) VALUES ($1, $2, $3) \
-             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created \
-             WHERE roles.tenant_id IS NULL",
-        )
-        .bind(role.id)
-        .bind(&role.name)
-        .bind(role.created)
-        .execute(&mut *tx)
-        .await
-        .context("failed to save role")?;
-        if let Some(old) = old {
-            for table in ["role_permissions", "user_roles"] {
-                let key = if table == "role_permissions" {
-                    "permission"
-                } else {
-                    "user_id"
-                };
-                let sql = format!(
-                    "INSERT INTO {table} (role_id, {key}) SELECT $1, {key} FROM {table} \
-                     WHERE role_id = $2 ON CONFLICT DO NOTHING"
-                );
-                sqlx::query(sqlx::AssertSqlSafe(sql))
-                    .bind(role.id)
-                    .bind(old)
-                    .execute(&mut *tx)
-                    .await
-                    .with_context(|| format!("failed to move {table} to the imported role"))?;
-            }
             sqlx::query("DELETE FROM roles WHERE id = $1")
                 .bind(old)
                 .execute(&mut *tx)
                 .await?;
         }
+        sqlx::query(
+            "INSERT INTO roles (id, machine_name, name, created, is_admin) VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created, \
+             is_admin = EXCLUDED.is_admin \
+             WHERE roles.tenant_id IS NULL",
+        )
+        .bind(role.id)
+        .bind(&machine_name)
+        .bind(&role.name)
+        .bind(role.created)
+        .bind(role.is_admin)
+        .execute(&mut *tx)
+        .await
+        .context("failed to save role")?;
+        sqlx::query(
+            "INSERT INTO role_permissions (role_id, permission) \
+             SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(role.id)
+        .bind(&moved.0)
+        .execute(&mut *tx)
+        .await
+        .context("failed to move the grants to the imported role")?;
+        sqlx::query(
+            "INSERT INTO user_roles (user_id, role_id) \
+             SELECT unnest($1::uuid[]), $2 ON CONFLICT DO NOTHING",
+        )
+        .bind(&moved.1)
+        .bind(role.id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to move the members to the imported role")?;
+        guard.finish(&mut tx, "importing this role").await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1516,17 +1764,21 @@ impl DirectConfigStorage {
     async fn delete_role(&self, id: &str) -> Result<bool> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
         // A site's own role is the site's, never a config entity.
+        let mut tx = self.pool.begin().await?;
+        let guard = crate::models::role::AdminGuard::begin(&mut tx).await?;
         let r = sqlx::query("DELETE FROM roles WHERE id = $1 AND tenant_id IS NULL")
             .bind(uuid)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .context("failed to delete role")?;
+        guard.finish(&mut tx, "deleting this role").await?;
+        tx.commit().await?;
         Ok(r.rows_affected() > 0)
     }
 
     async fn list_roles(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
         let rows: Vec<crate::models::Role> = sqlx::query_as(
-            "SELECT id, name, created FROM roles WHERE tenant_id IS NULL ORDER BY name",
+            "SELECT id, machine_name, name, created, is_admin FROM roles WHERE tenant_id IS NULL ORDER BY name",
         )
         .fetch_all(&self.pool)
         .await
@@ -1646,6 +1898,11 @@ impl DirectConfigStorage {
         .execute(&self.pool)
         .await
         .context("failed to set the stage's timestamps")?;
+        // A stage that was there is a tag changed (a new one was announced
+        // by its create).
+        if existing_tag_category.is_some() {
+            crate::gather::term_taps::updated_id(&self.pool, stage.id).await;
+        }
 
         Ok(())
     }
@@ -2003,6 +2260,13 @@ impl ConfigStorage for DirectConfigStorage {
 
     fn host_mode(&self) -> bool {
         self.host_mode
+    }
+
+    async fn prepare_taps(&self) -> Result<()> {
+        if self.lifecycle.is_some() && self.tag_taps_declared().await? {
+            self.lifecycle_state().await?;
+        }
+        Ok(())
     }
 
     fn upload_ceiling(&self) -> u64 {

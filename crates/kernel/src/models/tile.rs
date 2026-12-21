@@ -156,6 +156,24 @@ impl Tile {
         Ok(tiles)
     }
 
+    /// List every active tile of a stage in one statement, ordered by weight
+    /// then label: the page groups them by region (`TileService::render_regions`).
+    pub async fn list_active(pool: &PgPool, stage_id: Uuid) -> Result<Vec<Self>> {
+        let tiles = sqlx::query_as::<_, Tile>(AssertSqlSafe(scoped(
+            r#"
+            SELECT * FROM tile
+            WHERE stage_id = $1 AND status = 1 /*TENANT*/
+            ORDER BY weight ASC, label ASC
+            "#,
+        )))
+        .bind(stage_id)
+        .fetch_all(pool)
+        .await
+        .context("failed to list active tiles")?;
+
+        Ok(tiles)
+    }
+
     /// Update a tile.
     ///
     /// Uses COALESCE in a single query to apply partial updates atomically,
@@ -233,12 +251,12 @@ impl Tile {
     /// Visibility rules in JSON:
     /// - `{ "paths": ["/admin/*", "/user/*"] }` — show only on matching paths
     /// - `{ "paths_exclude": ["/admin/*"] }` — hide on matching paths
-    /// - `{ "roles": ["authenticated user", "administrator"] }` — show only to users with one of these roles
+    /// - `{ "roles": ["authenticated", "administrator"] }` — show only to users with one of these roles
     /// - `{ "audience": "anonymous" }` — show only to signed-out visitors (the
     ///   login tile's case); `{ "audience": "authenticated" }` — show only to
     ///   signed-in users. Decided from the viewer's actual signed-in state,
     ///   not from `user_roles` — every viewer, signed in or not, carries the
-    ///   `anonymous user` role there, so a role rule alone cannot mean
+    ///   `anonymous` role there, so a role rule alone cannot mean
     ///   "anonymous only".
     /// - `{ "item_types": ["article", "recipe"] }` — show only on a page
     ///   showing an item of one of these types (B186). A page showing no item
@@ -484,11 +502,8 @@ mod tests {
     #[test]
     fn role_visibility_filter() {
         let tile = make_tile(serde_json::json!({ "roles": ["administrator"] }));
-        let admin_roles = vec![
-            "authenticated user".to_string(),
-            "administrator".to_string(),
-        ];
-        let user_roles = vec!["authenticated user".to_string()];
+        let admin_roles = vec!["authenticated".to_string(), "administrator".to_string()];
+        let user_roles = vec!["authenticated".to_string()];
         assert!(tile.is_visible("/", &admin_roles, true, None));
         assert!(!tile.is_visible("/", &user_roles, true, None));
         assert!(!tile.is_visible("/", &[], false, None));
@@ -497,10 +512,10 @@ mod tests {
     #[test]
     fn role_and_path_combined() {
         let tile = make_tile(serde_json::json!({
-            "roles": ["authenticated user"],
+            "roles": ["authenticated"],
             "paths": ["/dashboard*"]
         }));
-        let roles = vec!["authenticated user".to_string()];
+        let roles = vec!["authenticated".to_string()];
         assert!(tile.is_visible("/dashboard", &roles, true, None));
         assert!(!tile.is_visible("/about", &roles, true, None));
         assert!(!tile.is_visible("/dashboard", &[], false, None));
@@ -510,24 +525,24 @@ mod tests {
     fn audience_anonymous_shows_only_to_signed_out_visitors() {
         let tile = make_tile(serde_json::json!({ "audience": "anonymous" }));
         assert!(tile.is_visible("/", &[], false, None));
-        assert!(!tile.is_visible("/", &["anonymous user".to_string()], true, None));
+        assert!(!tile.is_visible("/", &["anonymous".to_string()], true, None));
     }
 
     #[test]
     fn audience_authenticated_shows_only_to_signed_in_users() {
         let tile = make_tile(serde_json::json!({ "audience": "authenticated" }));
         assert!(!tile.is_visible("/", &[], false, None));
-        assert!(tile.is_visible("/", &["authenticated user".to_string()], true, None));
+        assert!(tile.is_visible("/", &["authenticated".to_string()], true, None));
     }
 
     #[test]
     fn audience_ignores_the_anonymous_user_role_every_viewer_carries() {
-        // Every viewer, signed in or not, can carry "anonymous user" in
+        // Every viewer, signed in or not, can carry "anonymous" in
         // `user_roles` (see routes::helpers::inject_site_context). `audience`
         // is decided from the `authenticated` flag, not that list, so a
         // signed-in viewer who still carries the role is still excluded.
         let tile = make_tile(serde_json::json!({ "audience": "anonymous" }));
-        assert!(!tile.is_visible("/", &["anonymous user".to_string()], true, None));
+        assert!(!tile.is_visible("/", &["anonymous".to_string()], true, None));
     }
 
     #[test]

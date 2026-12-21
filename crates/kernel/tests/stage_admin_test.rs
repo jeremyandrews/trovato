@@ -436,10 +436,15 @@ fn an_invalid_or_duplicate_machine_name_is_refused() {
 // Guard rails
 // =============================================================================
 
+/// Which stage is the default is network-wide: the tests that move or read it
+/// take turns, across processes.
+static DEFAULT_STAGE: common::SiteLock = common::SiteLock::new("default_stage");
+
 /// Exactly one stage is the default: making a new one default clears the old.
 #[test]
 fn making_a_stage_default_clears_the_previous_default() {
     run_test(async {
+        DEFAULT_STAGE.hold().await;
         let app = shared_app().await;
         let cookies = admin_session(app).await;
 
@@ -503,6 +508,7 @@ fn making_a_stage_default_clears_the_previous_default() {
 #[test]
 fn clearing_the_only_default_is_refused() {
     run_test(async {
+        DEFAULT_STAGE.hold().await;
         let app = shared_app().await;
         let cookies = admin_session(app).await;
 

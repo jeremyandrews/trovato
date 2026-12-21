@@ -14,7 +14,8 @@
         <caption id="roles-caption">{{ t(s="Roles and their members") }}</caption>
         <thead>
             <tr>
-                <th scope="col">{{ t(s="Role name") }}</th>
+                <th scope="col">{{ t(s="Label") }}</th>
+                <th scope="col">{{ t(s="Machine name") }}</th>
                 <th scope="col">{{ t(s="Permissions") }}</th>
                 <th scope="col">{{ t(s="Members") }}</th>
                 <th scope="col">{{ t(s="Operations") }}</th>
@@ -25,10 +26,14 @@
             <tr>
                 <th scope="row">
                     <a id="row-{{ role.id }}" href="/admin/people/roles/{{ role.id }}/edit">{{ role.name }}</a>
+                    {% if role.is_admin %}
+                    <span class="badge">{{ t(s="Administrator role") }}</span>
+                    {% endif %}
                     {% if role.built_in %}
                     <span class="badge">{{ t(s="Built-in") }}</span>
                     {% endif %}
                 </th>
+                <td><code>{{ role.machine_name }}</code></td>
                 <td><a href="/admin/people/permissions">{{ role.permissions }}</a></td>
                 <td>{{ role.members }}</td>
                 <td class="operations">

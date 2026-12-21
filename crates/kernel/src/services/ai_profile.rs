@@ -307,6 +307,23 @@ impl AiProfile {
         }
     }
 
+    /// The key of the profile surface `surface` resolves from, for the
+    /// usage log: `chatbot`, the scope's own `assistant:<scope>` when the
+    /// profile has a layer for it, else `assistant`.
+    pub fn surface_key(&self, surface: Surface, scope: Option<&str>) -> String {
+        match (surface, scope) {
+            (Surface::Chatbot, _) => SURFACE_CHATBOT.to_string(),
+            (Surface::Assistant, Some(scope))
+                if self
+                    .surfaces
+                    .contains_key(&format!("{SURFACE_ASSISTANT}:{scope}")) =>
+            {
+                format!("{SURFACE_ASSISTANT}:{scope}")
+            }
+            (Surface::Assistant, _) => SURFACE_ASSISTANT.to_string(),
+        }
+    }
+
     /// The language a reply must be written in for this request, if the
     /// profile has a rule.
     fn reply_language<'a>(&'a self, language: &ReplyLanguage<'a>) -> Option<&'a str> {

@@ -62,6 +62,11 @@ tokio::task_local! {
     static RENDER_SCOPE: RenderScope;
 }
 
+tokio::task_local! {
+    /// Set by [`in_preview`].
+    static PREVIEW: Arc<(uuid::Uuid, super::choice::SiteTheme)>;
+}
+
 /// Run `f`, a request for `path`, with the theme chosen for that path: the
 /// admin theme for `/admin`, the site's theme otherwise. The site is the
 /// request's hosted tenancy scope (`crate::tenant_scope`), or the default
@@ -87,6 +92,30 @@ pub async fn scope_request_for<F: std::future::Future>(
 /// The render scope `f` runs in, when one is current.
 pub fn current_render_scope() -> Option<RenderScope> {
     RENDER_SCOPE.try_with(|scope| *scope).ok()
+}
+
+/// Run `f`, the preview page's render, drawing `tenant` with `site`, an
+/// owner's unsaved theme and settings (themes part (l)), in place of the
+/// map's entry, and linking the preview stylesheet in place of the hashed one.
+pub async fn in_preview<F: std::future::Future>(
+    tenant: uuid::Uuid,
+    site: super::choice::SiteTheme,
+    f: F,
+) -> F::Output {
+    PREVIEW.scope(Arc::new((tenant, site)), f).await
+}
+
+/// `f` of the entry a front end render draws `tenant` with: the preview's
+/// inside [`in_preview`] for its site, the map's otherwise.
+fn with_site<R>(
+    map: &super::choice::ThemeMap,
+    tenant: uuid::Uuid,
+    f: impl FnOnce(&super::choice::SiteTheme) -> R,
+) -> R {
+    match PREVIEW.try_with(Arc::clone) {
+        Ok(preview) if preview.0 == tenant => f(&preview.1),
+        _ => f(map.site(tenant)),
+    }
 }
 
 /// The current render scope's site, as a front end (not `/admin`) scope:
@@ -781,9 +810,13 @@ fn read_map(shared: &SharedMap) -> Arc<super::choice::ThemeMap> {
 type ChainTable = Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>;
 
 /// The URL of a site's compiled sheet, `/_theme/{sha256}.css` (themes
-/// part (c)), from its entry in the theme map.
-fn site_sheet_url(entry: &super::choice::SiteTheme) -> String {
-    format!("/_theme/{}.css", entry.sheet.sha256)
+/// part (c)), from its entry in the theme map; the preview's own inside
+/// [`in_preview`] for its site, decided as [`with_site`] decides.
+fn site_sheet_url(map: &super::choice::ThemeMap, tenant: uuid::Uuid) -> String {
+    match PREVIEW.try_with(|preview| preview.0 == tenant) {
+        Ok(true) => crate::routes::theme_sheet::PREVIEW_SHEET.to_string(),
+        _ => format!("/_theme/{}.css", map.site(tenant).sheet.sha256),
+    }
 }
 
 /// The stylesheets a page drawn in a render scope links before its page
@@ -838,7 +871,7 @@ fn site_stylesheets(
     let theme = match scope {
         None => super::registry::STOCK.to_string(),
         Some(scope) if scope.admin => map.admin.clone(),
-        Some(scope) => map.site(scope.tenant).theme.clone(),
+        Some(scope) => with_site(&map, scope.tenant, |site| site.theme.clone()),
     };
     let chain = match chains.read() {
         Ok(table) => table.get(&theme).cloned(),
@@ -854,16 +887,21 @@ fn site_stylesheets(
             Vec::new(),
         ),
     };
-    let entry = scope
-        .filter(|scope| !scope.admin)
-        .map(|scope| map.site(scope.tenant));
-    let site = entry.map(site_sheet_url);
-    let scheme = entry
-        .filter(|entry| entry.palette.is_some())
-        .map(|entry| entry.settings.scheme.as_str());
-    let font_preload = entry
-        .filter(|entry| entry.theme != super::registry::STOCK)
-        .and_then(|entry| super::webfont::preload_url(entry.settings.font_body));
+    let (site, scheme, font_preload) = match scope.filter(|scope| !scope.admin) {
+        None => (None, None, None),
+        Some(scope) => with_site(&map, scope.tenant, |entry| {
+            (
+                Some(site_sheet_url(&map, scope.tenant)),
+                entry
+                    .palette
+                    .is_some()
+                    .then(|| entry.settings.scheme.as_str()),
+                (entry.theme != super::registry::STOCK)
+                    .then(|| super::webfont::preload_url(entry.settings.font_body))
+                    .flatten(),
+            )
+        }),
+    };
     SiteSheets {
         base: format!("/static/css/base.css?v={version}"),
         theme_css,
@@ -1174,10 +1212,10 @@ impl ThemeEngine {
     fn register_site_stylesheet(tera: &mut Tera, map: SharedMap) {
         fn site_value(
             map: &SharedMap,
-            value: fn(&super::choice::SiteTheme) -> String,
+            value: fn(&super::choice::ThemeMap, uuid::Uuid) -> String,
         ) -> tera::Result<tera::Value> {
             Ok(tera::Value::String(match current_render_scope() {
-                Some(scope) if !scope.admin => value(read_map(map).site(scope.tenant)),
+                Some(scope) if !scope.admin => value(&read_map(map), scope.tenant),
                 _ => String::new(),
             }))
         }
@@ -1191,7 +1229,9 @@ impl ThemeEngine {
         tera.register_function(
             "theme_body_classes",
             move |_: &std::collections::HashMap<String, tera::Value>| {
-                site_value(&map, |entry| entry.body_class.clone())
+                site_value(&map, |map, tenant| {
+                    with_site(map, tenant, |entry| entry.body_class.clone())
+                })
             },
         );
     }
@@ -1615,8 +1655,24 @@ impl ThemeEngine {
         match current_render_scope() {
             None => super::registry::STOCK.to_string(),
             Some(scope) if scope.admin => self.map().admin.clone(),
-            Some(scope) => self.map().site(scope.tenant).theme.clone(),
+            Some(scope) => with_site(&self.map(), scope.tenant, |site| site.theme.clone()),
         }
+    }
+
+    /// The regions of the theme `tenant`'s public pages render with: what a
+    /// tile may be placed in, and what the page draws. The standard set when
+    /// the theme is not loaded.
+    pub fn front_regions(&self, tenant: uuid::Uuid) -> Vec<super::regions::Region> {
+        let name = with_site(&self.map(), tenant, |site| site.theme.clone());
+        self.regions_of(&name)
+    }
+
+    /// The regions of the theme named `machine_name`; the standard set for
+    /// the stock theme and for a name not loaded.
+    pub fn regions_of(&self, machine_name: &str) -> Vec<super::regions::Region> {
+        self.loaded(machine_name)
+            .map(|info| info.regions.clone())
+            .unwrap_or_else(super::regions::standard)
     }
 
     /// The settings this request renders with: the site's for its theme,
@@ -1629,7 +1685,7 @@ impl ThemeEngine {
                 let admin = self.map().admin.clone();
                 self.theme_defaults(&admin)
             }
-            Some(scope) => self.map().site(scope.tenant).settings.clone(),
+            Some(scope) => with_site(&self.map(), scope.tenant, |site| site.settings.clone()),
         }
     }
 
@@ -1638,8 +1694,25 @@ impl ThemeEngine {
     /// from the map, with no query; the kernel's ten outside a site.
     pub fn current_front_page_listing(&self) -> i64 {
         match current_render_scope() {
-            Some(scope) if !scope.admin => self.map().site(scope.tenant).front_page_listing,
+            Some(scope) if !scope.admin => {
+                with_site(&self.map(), scope.tenant, |site| site.front_page_listing)
+            }
             _ => super::settings::DEFAULT_FRONT_PAGE_LISTING,
+        }
+    }
+
+    /// The front page signature of the theme this request renders with.
+    pub fn current_signature(&self) -> Option<super::settings::Signature> {
+        let name = self.current_theme_name();
+        self.loaded(&name).and_then(|info| info.schema.signature)
+    }
+
+    /// Whether the default front page lifts its lead item out of the list
+    /// for this request's theme to draw as a photo; never outside a site.
+    pub fn current_lead_photo(&self) -> bool {
+        match current_render_scope() {
+            Some(scope) if !scope.admin => self.map().site(scope.tenant).lead_photo,
+            _ => false,
         }
     }
 
@@ -4167,7 +4240,7 @@ mod tests {
         let stock = read("theme.css");
         for rule in [
             ".page-layout { display: flex;",
-            ".page-layout__main { flex: 1;",
+            ".page-layout__main { flex: 1 1 20rem;",
             ".page-layout__sidebar { width: var(--sidebar-width);",
             ".site-nav.site-nav--closed { display: none; }",
             ".field-field_body .field__label, .field-field_content .field__label { display: none; }",

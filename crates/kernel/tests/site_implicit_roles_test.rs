@@ -41,8 +41,8 @@ const BASE_DOMAIN: &str = "bg52b-implicit-roles.invalid";
 const ITEM_TYPE: &str = "bg52b_implicit_roles";
 const PASSWORD: &str = "test-password-123";
 /// The site roles every visitor and every signed in account holds on a site.
-const ANONYMOUS: &str = "anonymous user";
-const AUTHENTICATED: &str = "authenticated user";
+const ANONYMOUS: &str = "anonymous";
+const AUTHENTICATED: &str = "authenticated";
 /// The catalogue plugin that serves routes (`test_plugin_api`, renamed so no
 /// other suite shares its name, its policy or its per site rows).
 const ROUTES_PLUGIN: &str = "bg52b_routes";
@@ -396,7 +396,7 @@ fn refused(status: StatusCode) -> bool {
 /// site has no such role.
 async fn site_role_grants(app: &TestApp, tenant: Uuid, name: &str) -> Option<BTreeSet<String>> {
     let id: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND local_name = $2")
+        sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND machine_name = $2")
             .bind(tenant)
             .bind(name)
             .fetch_optional(&app.db)
@@ -420,7 +420,7 @@ async fn site_role_grants_in(
     let rows: Vec<Option<String>> = sqlx::query_scalar(
         "SELECT rp.permission FROM roles r \
          LEFT JOIN role_permissions rp ON rp.role_id = r.id \
-         WHERE r.tenant_id = $1 AND r.local_name = $2",
+         WHERE r.tenant_id = $1 AND r.machine_name = $2",
     )
     .bind(tenant)
     .bind(name)
@@ -547,7 +547,7 @@ fn the_migration_seeds_existing_sites_and_keeps_what_their_roles_held() {
             .expect("create an existing site")
             .id;
             delete_site_later(app, tenant);
-            sqlx::query("DELETE FROM roles WHERE tenant_id = $1 AND local_name = ANY($2)")
+            sqlx::query("DELETE FROM roles WHERE tenant_id = $1 AND machine_name = ANY($2)")
                 .bind(tenant)
                 .bind([ANONYMOUS, AUTHENTICATED])
                 .execute(&app.db)
@@ -683,7 +683,7 @@ fn a_network_role_holding_an_implicit_roles_name_stops_the_site() {
         let taken = Uuid::now_v7();
         sqlx::query("INSERT INTO roles (id, name) VALUES ($1, $2)")
             .bind(taken)
-            .bind(format!("{AUTHENTICATED}@{tenant}"))
+            .bind(format!("authenticated user@{tenant}"))
             .execute(&app.db)
             .await
             .expect("a network role of the name");
@@ -1309,7 +1309,7 @@ fn a_site_role_holds_the_derived_permissions_of_a_content_type() {
         let (_host, _tenant, machine) = seed_site(app, "b597-derived", owner.id).await;
         let derived = trovato_kernel::content::type_permissions::names_for_type("b597_news");
         let names: Vec<&str> = derived.iter().map(String::as_str).collect();
-        let role = site_roles::add_role(&app.db, &machine, "b597 editors", &names)
+        let role = site_roles::add_role(&app.db, &machine, "b597_editors", &names)
             .await
             .expect("a site role holds the derived permissions");
         let held = Role::get_permissions(&app.db, role)
@@ -1319,7 +1319,7 @@ fn a_site_role_holds_the_derived_permissions_of_a_content_type() {
             assert!(held.contains(name), "the site role lacks {name}");
         }
         assert!(
-            site_roles::add_role(&app.db, &machine, "b597 editors", &["use ai"])
+            site_roles::add_role(&app.db, &machine, "b597_editors", &["use ai"])
                 .await
                 .is_err(),
             "a network only permission was granted to a site role"

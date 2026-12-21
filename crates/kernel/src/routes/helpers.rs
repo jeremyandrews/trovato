@@ -62,7 +62,7 @@ pub async fn session_user(state: &AppState, session: &Session) -> Option<User> {
 /// The token middleware leaves the grant it resolved for this request in the
 /// request's ephemeral session; a cookie session never holds one. A user acting
 /// through a grant without `full` is not an administrator here, so the
-/// handlers that read `user.is_admin` refuse them too, and
+/// handlers that ask `PermissionService::is_administrator` refuse them too, and
 /// [`user_context_for`] intersects their permissions with it. `None` when the
 /// stored grant cannot be read: refused, never widened.
 async fn attach_credential_grant(session: &Session, user: &mut User) -> Option<()> {
@@ -71,10 +71,6 @@ async fn attach_credential_grant(session: &Session, user: &mut User) -> Option<(
         .await
         .ok()?;
     if let Some(grant) = grant {
-        user.underlying_admin = user.is_admin;
-        if !grant.is_full() {
-            user.is_admin = false;
-        }
         user.credential_grant = Some(grant);
     }
     Some(())
@@ -167,7 +163,7 @@ pub async fn require_login(state: &AppState, session: &Session) -> Result<User, 
 /// exists and is active but is not an admin.
 pub async fn require_admin(state: &AppState, session: &Session) -> Result<User, Response> {
     let user = require_login(state, session).await?;
-    if user.is_admin {
+    if state.permissions().is_administrator(&user).await {
         Ok(user)
     } else {
         Err(html_forbidden())
@@ -269,8 +265,9 @@ pub fn refusal_for(viewer: &UserContext, reason: impl Into<String>) -> crate::er
 
 /// Inject site-wide context variables into a Tera context.
 ///
-/// Adds: `site_name`, `site_slogan`, `menus`, `user_authenticated`, `user_name`
+/// Adds: `site_name`, `site_slogan`, `venue` (when the site sets one), `menus`, `user_authenticated`, `user_name`
 /// (signed-in only), `current_path`,
+/// `regions` (region name to its tiles' HTML), `region_list`, and the older
 /// `header_tiles`, `navigation_tiles`, `sidebar_tiles`, `footer_tiles`
 ///
 /// `active_language` and `text_direction` are a *fallback*, not a value: they
@@ -405,6 +402,13 @@ pub async fn inject_site_context_for(
         &state.languages().prefix(&active_language),
     );
 
+    // A venue theme's details (`theme::venue`), from the settings read above.
+    if let Some(venue) = all_config.get("venue").and_then(|value| {
+        crate::theme::venue::Venue::read(value, &active_language, &state.default_language())
+    }) {
+        context.insert("venue", &venue);
+    }
+
     // The address as asked for, kept beside `current_path` rather than instead
     // of it. A route that knows the original sets it before calling this; the
     // fallback is `current_path`, which is right for every route that is never
@@ -506,12 +510,15 @@ pub async fn inject_site_context_for(
         context.insert("stage_preview", &banner);
     }
 
-    let mut user_roles = vec!["anonymous user".to_string()];
-    if viewer.authenticated {
-        user_roles.push("authenticated user".to_string());
-    }
-    if viewer.is_admin() {
-        user_roles.push("administrator".to_string());
+    // The viewer's real role machine names: `administrator` is a role like
+    // any other.
+    let mut user_roles = viewer.roles().to_vec();
+    if user_roles.is_empty() {
+        user_roles.push(crate::models::role::well_known::ANONYMOUS_MACHINE_NAME.to_string());
+        if viewer.authenticated {
+            user_roles
+                .push(crate::models::role::well_known::AUTHENTICATED_MACHINE_NAME.to_string());
+        }
     }
     // Whether to show the "Admin" link, so it asks the question `/admin` itself
     // asks — `require_permission(.., "access administration pages")` — rather
@@ -633,19 +640,40 @@ pub async fn inject_site_context_for(
         assets: &tile_assets,
         visitor_chat,
     };
-    for region in &["header", "navigation", "sidebar", "footer"] {
-        let region_html = state
-            .tiles()
-            .render_region(region, LIVE_STAGE_ID, path, &tile_render)
-            .await
-            .unwrap_or_default();
-        context.insert(format!("{region}_tiles"), &region_html);
+    // One statement loads every tile of the page; the theme's regions decide
+    // which are drawn. `regions` maps a region's machine name to its HTML,
+    // leaving out a region with nothing to show; `region_list` is the
+    // theme's regions in order, for a template that wants their labels.
+    let tenant = crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
+    let theme_regions = state.theme().front_regions(tenant);
+    let rendered = state
+        .tiles()
+        .render_regions(&theme_regions, LIVE_STAGE_ID, path, &tile_render)
+        .await
+        .unwrap_or_default();
+    // The four variables themes read before regions were declared. They go
+    // in the release after this one (UPGRADING.md); `regions` replaces them.
+    for legacy in ["header", "navigation", "sidebar", "footer"] {
+        context.insert(
+            format!("{legacy}_tiles"),
+            rendered.get(legacy).map_or("", String::as_str),
+        );
     }
+    context.insert("regions", &rendered);
+    context.insert("region_list", &theme_regions);
+    let extra: Vec<&crate::theme::regions::Region> = theme_regions
+        .iter()
+        .filter(|r| {
+            !crate::theme::regions::STANDARD
+                .iter()
+                .any(|(name, _, _)| *name == r.name)
+        })
+        .collect();
+    context.insert("extra_regions", &extra);
     // The stylesheets and modules the tiles' spreads need, beside the
     // page's own.
     let (stylesheets, scripts) = tile_assets.take();
     merge_page_assets(context, &stylesheets, &scripts);
-    // Keep sidebar_tiles for backwards compatibility (page.html uses it)
     context.insert("current_path", &path);
 
     // The status messages waiting for this session (`routes::flash`), shown
@@ -1200,7 +1228,7 @@ pub async fn require_admin_json(
     session: &Session,
 ) -> Result<User, crate::error::AppError> {
     let user = require_login_json(state, session).await?;
-    if user.is_admin {
+    if state.permissions().is_administrator(&user).await {
         Ok(user)
     } else {
         Err(crate::error::AppError::forbidden("Admin access required"))
@@ -1246,12 +1274,16 @@ pub async fn user_context_for(state: &AppState, user: &User) -> UserContext {
         .as_ref()
         .map(|access| access.roles.to_vec())
         .unwrap_or_default();
+    let is_admin = access.as_ref().is_ok_and(|access| access.is_admin);
+    let site_admin = access.as_ref().is_ok_and(|access| access.site_admin);
     let permissions = permissions_or_deny_all(
         access.map(|access| access.permissions),
         state.metrics(),
         user.id,
     );
-    let context = crate::permissions::context_from_permissions(user, permissions).with_roles(roles);
+    let context = crate::permissions::context_from_permissions(user, permissions, is_admin)
+        .with_site_admin(site_admin)
+        .with_roles(roles);
     // What a token may do is the user's permissions intersected with its grant;
     // a person at a browser has no grant and is the user as they are.
     crate::auth_scope::effective_rights(context, user.credential_grant.as_ref())
@@ -1404,6 +1436,14 @@ fn write_stage_of(
     }
 }
 
+/// The `403` page for a write the last administrator guard stopped
+/// ([`crate::models::role::AdminGuard`]), carrying its reason; `None` for any
+/// other error, which the caller reports as it always did.
+pub fn last_administrator_refusal(error: &anyhow::Error) -> Option<Response> {
+    error
+        .downcast_ref::<crate::models::role::LastAdministrator>()
+        .map(|refusal| render_forbidden(&refusal.to_string()))
+}
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod write_stage_tests {
@@ -1607,7 +1647,8 @@ fn route_page_title(state: &AppState, viewer: &UserContext, path: &str) -> Optio
     let is_page = menu.handler_type == "page"
         && menu.method.eq_ignore_ascii_case("GET")
         && !crate::menu::has_route_parameter(&menu.path);
-    let may_open = menu.permission.is_empty() || viewer.can(&menu.permission);
+    let may_open =
+        menu.permission.is_empty() || crate::models::role::holds_here(viewer, &menu.permission);
     (is_page && may_open && !menu.title.is_empty()).then(|| menu.title.clone())
 }
 

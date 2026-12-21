@@ -28,6 +28,10 @@ use trovato_kernel::tap::{TapDispatcher, TapRegistry};
 use uuid::Uuid;
 
 const FIXTURE: &str = "test_queue_worker";
+
+/// The fixture's target key and its queue rows are network-wide: one copy at a
+/// time, under the name every file that uses the fixture takes.
+static QUEUE_FIXTURE: common::SiteLock = common::SiteLock::new("plugin_test_queue_worker");
 const TARGET_KEY: &str = "plugin.test_queue_worker.mail_user_target";
 
 static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
@@ -76,7 +80,7 @@ fn redis_client() -> redis::Client {
 #[test]
 fn tap_cron_mails_a_member() {
     let sink = SINK.get_or_init(|| RT.block_on(SmtpSink::start()));
-    RT.block_on(async {
+    RT.block_on(QUEUE_FIXTURE.hold_while(async {
         let pool = fresh_pool().await;
         let user = Uuid::now_v7();
         let name = format!("bl94cron_{}", user.simple());
@@ -157,5 +161,5 @@ fn tap_cron_mails_a_member() {
         assert_eq!(delivered.len(), 1, "tap_cron must mail the member once");
         assert!(delivered[0].data.contains("Subject: cron member mail"));
         assert!(delivered[0].data.contains("/user/mail/unsubscribe/"));
-    });
+    }));
 }

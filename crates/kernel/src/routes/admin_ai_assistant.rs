@@ -27,9 +27,11 @@ use crate::models::User;
 use crate::services::ai_assistant::{
     AssistantConfig, AssistantScopeConfig, DEFAULT_CORE_PROMPT, risk_name,
 };
+use crate::services::ai_profile::{AiProfile, ReplyLanguage, Surface};
 use crate::services::ai_provider::AiOperationType;
 use crate::state::AppState;
 
+use super::admin_ai_profile as profile_ui;
 use super::admin_form;
 use super::admin_nav::AdminText;
 use super::helpers::{
@@ -120,10 +122,53 @@ fn number(title: &str, value: impl ToString, min: &str, max: &str) -> FormElemen
         .attribute("max", max)
 }
 
+/// The effective prompt panel of one scope: the exact system message a
+/// conversation in it would send for the sample conversation, from the
+/// form's configuration and profile.
+fn scope_panel(
+    state: &AppState,
+    text: &AdminText,
+    config: &AssistantConfig,
+    profile: &AiProfile,
+    registered: &crate::assistant::RegisteredScope,
+    open: bool,
+) -> String {
+    let scope = &registered.scope.name;
+    let site_default = state.default_language();
+    let guidance = profile.render(
+        Surface::Assistant,
+        Some(scope),
+        &ReplyLanguage {
+            request: &site_default,
+            site_default: &site_default,
+        },
+    );
+    let message = crate::services::ai_assistant::system_message(
+        config,
+        config.scope_prompt(registered),
+        guidance.as_deref(),
+        &profile_ui::sample_conversation(&registered.plugin, scope),
+    );
+    profile_ui::prompt_panel(
+        text,
+        &format!("{}:{scope}", crate::services::ai_profile::SURFACE_ASSISTANT),
+        "The message this scope sends",
+        &message,
+        open,
+    )
+}
+
 /// The scopes half of the page (`admin/ai-assistant-scopes.html`) for
 /// `config`, in the page's language. `None` (logged) when the template fails
 /// to render.
-fn scopes_html(state: &AppState, text: &AdminText, config: &AssistantConfig) -> Option<String> {
+fn scopes_html(
+    state: &AppState,
+    text: &AdminText,
+    config: &AssistantConfig,
+    profile: &AiProfile,
+    errors: &[ValidationError],
+    open: bool,
+) -> Option<String> {
     let scopes: Vec<serde_json::Value> = state
         .assistant_scopes()
         .scopes()
@@ -156,6 +201,8 @@ fn scopes_html(state: &AppState, text: &AdminText, config: &AssistantConfig) -> 
                 "stock_prompt": registered.scope.prompt,
                 "enabled": config.scope_enabled(&registered.scope.name),
                 "prompt_override": override_prompt,
+                "profile_fields": profile_ui::scope_group(profile, &name),
+                "effective_prompt": scope_panel(state, text, config, profile, registered, open),
                 "tools": registered
                     .scope
                     .tools
@@ -193,6 +240,7 @@ fn scopes_html(state: &AppState, text: &AdminText, config: &AssistantConfig) -> 
     let mut context = tera::Context::new();
     context.insert("scopes", &scopes);
     context.insert("rejections", &rejections);
+    context.insert("errors", errors);
     text.scope(|| {
         state
             .theme()
@@ -210,6 +258,7 @@ async fn assistant_form(
     state: &AppState,
     text: &AdminText,
     config: &AssistantConfig,
+    profile: &AiProfile,
     temperature: String,
     scopes: String,
 ) -> crate::form::Form {
@@ -382,7 +431,8 @@ async fn assistant_form(
                 .description(
                     "This is what tells the model it must propose rather than act. Change the \
                      wording freely; changing the intent will let a model claim it made changes \
-                     it did not make.",
+                     it did not make. The site guidance below can add to these rules but can \
+                     never override them.",
                 )
                 .default_value(config.core_prompt.clone()),
         )
@@ -401,14 +451,33 @@ async fn assistant_form(
         .element("model_settings", model)
         .element("limits", limits)
         .element("core", core)
-        .element("scopes", FormElement::markup(scopes).weight(4))
+        .element(
+            "assistant_surface",
+            profile_ui::surface_fieldset(
+                text,
+                "Assistant persona and answers",
+                "Who the Assistant is and how its answers are shaped, in every scope. Brand \
+                 voice, reply language and boundaries are set on the AI chat page. Every field \
+                 is optional.",
+                &profile_ui::SurfaceNames::flat(crate::services::ai_profile::SURFACE_ASSISTANT),
+                &profile
+                    .surfaces
+                    .get(crate::services::ai_profile::SURFACE_ASSISTANT)
+                    .cloned()
+                    .unwrap_or_default(),
+                "Not set uses the Assistant's default: no, because the Assistant speaks to \
+                 staff.",
+            )
+            .weight(4),
+        )
+        .element("scopes", FormElement::markup(scopes).weight(5))
         .element(
             "effect",
             super::admin_ai_chat::effect(
                 text,
                 "which model the assistant calls and how far one conversation may go, for every \
                  conversation started or continued after you save. Each change the assistant \
-                 wants still waits as a proposal for someone to apply.",
+                 wants still waits as a proposal for someone to apply. Preview shows each scope's message without saving it.",
             )
             .weight(9),
         )
@@ -416,8 +485,10 @@ async fn assistant_form(
             "op",
             FormElement::submit("Save configuration")
                 .suffix(format!(
-                    r#"<button type="submit" name="reset_core_prompt" value="1" class="button button--secondary">{}</button>"#,
-                    text.html("Reset core prompt", &[])
+                    r#"<button type="submit" name="{preview}" value="1" class="button button--secondary">{}</button> <button type="submit" name="reset_core_prompt" value="1" class="button button--secondary">{}</button>"#,
+                    text.html("Preview", &[]),
+                    text.html("Reset core prompt", &[]),
+                    preview = profile_ui::PREVIEW,
                 ))
                 .weight(10),
         )
@@ -434,15 +505,17 @@ async fn render_page(
     session: &Session,
     user: &User,
     config: &AssistantConfig,
+    profile: &AiProfile,
     temperature: String,
     errors: &[ValidationError],
+    open: bool,
 ) -> Response {
     let viewer = user_context_for(state, user).await;
     let text = AdminText::for_page(state, &viewer, PATH).await;
-    let Some(scopes) = scopes_html(state, &text, config) else {
+    let Some(scopes) = scopes_html(state, &text, config, profile, errors, open) else {
         return render_server_error("The form could not be displayed.");
     };
-    let form = assistant_form(state, &text, config, temperature, scopes).await;
+    let form = assistant_form(state, &text, config, profile, temperature, scopes).await;
     let form_html = match admin_form::render(state, session, user, form, errors).await {
         Ok(html) => html,
         Err(response) => return response,
@@ -473,7 +546,24 @@ async fn assistant_config_page(State(state): State<AppState>, session: Session) 
         .temperature
         .map(|t| t.to_string())
         .unwrap_or_default();
-    render_page(&state, &session, &user, &config, temperature, &[]).await
+    let profile = match state.ai_profile().load().await {
+        Ok(profile) => profile,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load the AI profile");
+            return render_server_error("Failed to load the AI profile.");
+        }
+    };
+    render_page(
+        &state,
+        &session,
+        &user,
+        &config,
+        &profile,
+        temperature,
+        &[],
+        false,
+    )
+    .await
 }
 
 /// POST the page.
@@ -536,6 +626,7 @@ async fn save_assistant_config(
     }
 
     let resetting = submitted.present("reset_core_prompt");
+    let previewing = submitted.present(profile_ui::PREVIEW);
     let core_prompt = if resetting {
         DEFAULT_CORE_PROMPT.to_string()
     } else {
@@ -544,7 +635,7 @@ async fn save_assistant_config(
     let provider_id = submitted.text("provider_id").trim().to_string();
     let model = submitted.text("model").trim().to_string();
 
-    let config = AssistantConfig {
+    let mut config = AssistantConfig {
         enabled: submitted.present("enabled"),
         provider_id: (!provider_id.is_empty()).then_some(provider_id),
         model: (!model.is_empty()).then_some(model),
@@ -571,6 +662,32 @@ async fn save_assistant_config(
         core_prompt,
         scopes,
     };
+    // What a save keeps, so Preview shows the message the saved form will send.
+    config.clamp();
+
+    let scope_names: Vec<String> = state
+        .assistant_scopes()
+        .scopes()
+        .map(|registered| registered.scope.name.clone())
+        .collect();
+    let mut profile = match state.ai_profile().load().await {
+        Ok(profile) => profile,
+        Err(e) => {
+            // Saving over a profile that could not be read would erase it.
+            tracing::error!(error = %e, "failed to read the AI profile");
+            return render_server_error("Failed to read the AI profile.");
+        }
+    };
+    profile_ui::read_assistant_profile(&posted, &mut profile, &scope_names);
+    let viewer = user_context_for(&state, &user).await;
+    let text = AdminText::for_page(&state, &viewer, PATH).await;
+    errors.extend(profile_ui::check(
+        false,
+        &state,
+        &text,
+        &profile,
+        &scope_names,
+    ));
 
     let form_state = match admin_form::check(
         &state,
@@ -585,14 +702,44 @@ async fn save_assistant_config(
         Ok(form_state) => form_state,
         Err(Ok(errors)) => {
             let temperature = submitted.text("temperature").to_string();
-            return render_page(&state, &session, &user, &config, temperature, &errors).await;
+            return render_page(
+                &state,
+                &session,
+                &user,
+                &config,
+                &profile,
+                temperature,
+                &errors,
+                previewing,
+            )
+            .await;
         }
         Err(Err(response)) => return response,
     };
 
+    if previewing {
+        // The unsaved form, as the page would show it, with its panels open.
+        let temperature = submitted.text("temperature").to_string();
+        return render_page(
+            &state,
+            &session,
+            &user,
+            &config,
+            &profile,
+            temperature,
+            &[],
+            true,
+        )
+        .await;
+    }
+
     if let Err(e) = state.ai_assistant().save_config(&config).await {
         tracing::error!(error = %e, "failed to save the assistant configuration");
         return render_server_error("Failed to save the assistant configuration.");
+    }
+    if let Err(e) = state.ai_profile().save(&profile).await {
+        tracing::error!(error = %e, "failed to save the AI profile");
+        return render_server_error("Failed to save the AI profile.");
     }
     admin_form::submitted(&state, &user, &form_state, &posted).await;
 

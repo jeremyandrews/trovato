@@ -467,6 +467,152 @@ fn test_a_changed_shared_helper_selects_the_files_that_name_it() {
 }
 
 #[test]
+fn the_full_selection_is_what_a_change_to_every_fixture_line_selects() {
+    let r = Repo::new();
+    // A change to every line of the shared fixture, by the ordinary diff.
+    let p = r.root.join("crates/kernel-test-common/src/lib.rs");
+    let text = std::fs::read_to_string(&p).unwrap();
+    let every: String = text.lines().map(|l| format!("{l} \n")).collect();
+    std::fs::write(&p, every).unwrap();
+    let changed = r.picks();
+    std::fs::write(&p, text).unwrap();
+    // The full selection on the unchanged tree.
+    assert_eq!(r.picks(), set([]));
+    let all: BTreeSet<_> = select_all(&r.root)
+        .map_err(|f| f.message)
+        .unwrap()
+        .0
+        .iter()
+        .map(Pick::key)
+        .collect();
+    assert_eq!(all, changed);
+    assert_eq!(
+        all,
+        set([
+            k("it", KERNEL, "beta_test", "*"),
+            k("unit", "trovato-kernel-test-common", "", "*"),
+            k("unit", "trovato-kernel-test-common", "", "restores"),
+        ])
+    );
+}
+
+#[test]
+fn the_full_selection_holds_what_any_fixture_change_selects() {
+    let r = Repo::new();
+    r.edit(
+        "crates/kernel-test-common/src/lib.rs",
+        "    1\n",
+        "    1 + 0\n",
+    );
+    let changed = r.picks();
+    assert!(!changed.is_empty());
+    let all: BTreeSet<_> = select_all(&r.root)
+        .map_err(|f| f.message)
+        .unwrap()
+        .0
+        .iter()
+        .map(Pick::key)
+        .collect();
+    assert!(
+        all.is_superset(&changed),
+        "{all:?} lacks some of {changed:?}"
+    );
+}
+
+#[test]
+fn the_full_selection_reaches_every_shared_fixture_directory() {
+    let r = Repo::new();
+    // Committed: a package's tests/common/ helper, the test-utils crate, and
+    // a target using each.
+    r.write(
+        "crates/kernel/tests/common/mod.rs",
+        "pub fn from_common() -> u32 {\n    1\n}\n",
+    );
+    r.write(
+        "crates/kernel/tests/delta_test.rs",
+        "mod common;\n#[test]\nfn d() {\n    assert_eq!(common::from_common(), 1);\n}\n",
+    );
+    r.write(
+        "Cargo.toml",
+        &WORKSPACE.replace(
+            "\"crates/kernel-test-common\"]",
+            "\"crates/kernel-test-common\", \"crates/test-utils\"]",
+        ),
+    );
+    r.write(
+        "crates/test-utils/Cargo.toml",
+        "[package]\nname = \"trovato-test-utils\"\n",
+    );
+    r.write(
+        "crates/test-utils/src/lib.rs",
+        "pub fn from_utils() -> u32 {\n    2\n}\n",
+    );
+    r.write(
+        "crates/kernel/tests/epsilon_test.rs",
+        "#[test]\nfn e() {\n    assert_eq!(trovato_test_utils::from_utils(), 2);\n}\n",
+    );
+    sh(&r.root, &["git", "add", "-A"]);
+    sh(
+        &r.root,
+        &[
+            "git",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "more fixture",
+        ],
+    );
+    // Untracked: a new shared helper file with a unit test of its own.
+    r.write(
+        "crates/kernel-test-common/src/extra.rs",
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn extra_unit() {}\n}\n",
+    );
+    let changed = r.picks();
+    assert!(
+        changed.contains(&k(
+            "unit",
+            "trovato-kernel-test-common",
+            "extra",
+            "extra_unit"
+        )),
+        "{changed:?}"
+    );
+    let all: BTreeSet<_> = select_all(&r.root)
+        .map_err(|f| f.message)
+        .unwrap()
+        .0
+        .iter()
+        .map(Pick::key)
+        .collect();
+    assert!(
+        all.is_superset(&changed),
+        "{all:?} lacks some of {changed:?}"
+    );
+    for want in [
+        k("it", KERNEL, "beta_test", "*"),
+        k("it", KERNEL, "delta_test", "*"),
+        k("it", KERNEL, "epsilon_test", "*"),
+    ] {
+        assert!(all.contains(&want), "{want:?} not in {all:?}");
+    }
+}
+
+#[test]
+fn the_default_selection_of_an_empty_diff_is_empty() {
+    let a = parse_args(&[]);
+    assert!(matches!(&a, Parsed::Run(args) if !args.all), "{a:?}");
+    let r = Repo::new();
+    assert!(r.select().is_empty());
+}
+
+#[test]
 fn test_a_helper_nobody_names_selects_nothing() {
     let r = Repo::new();
     r.edit("crates/kernel-test-common/src/lib.rs", "    2\n", "    3\n");
@@ -1234,6 +1380,7 @@ fn the_arguments_parse_as_argparse_did() {
         a(&["--base", "origin/x", "--prebuilt=m.txt", "--select-only"]),
         Parsed::Run(Args {
             base: "origin/x".into(),
+            all: false,
             select_only: true,
             prebuilt: Some("m.txt".into())
         })
@@ -1242,9 +1389,22 @@ fn the_arguments_parse_as_argparse_did() {
         a(&["--sel", "--b=y"]),
         Parsed::Run(Args {
             base: "y".into(),
+            all: false,
             select_only: true,
             prebuilt: None
         })
+    );
+    assert_eq!(
+        a(&["--all", "--select-only"]),
+        Parsed::Run(Args {
+            base: "origin/main".into(),
+            all: true,
+            select_only: true,
+            prebuilt: None
+        })
+    );
+    assert!(
+        matches!(a(&["--all=x"]), Parsed::Error(m) if m.contains("argument --all: ignored explicit argument 'x'"))
     );
     assert!(matches!(a(&["--base"]), Parsed::Error(_)));
     assert!(matches!(a(&["--nope"]), Parsed::Error(_)));

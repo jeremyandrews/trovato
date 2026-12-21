@@ -1701,6 +1701,25 @@ pub struct GatherResult {
     /// and the link counts on from where it stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<String>,
+
+    /// Set when the gather paged by cursor (a tag page, BG11 part 7): the
+    /// `page_at` values of its "previous" and "next" links. Such a page has
+    /// no page number and no total: `total` is only the rows shown, a lower
+    /// bound, and no pager lists pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<CursorLinks>,
+}
+
+/// The links of a page read by cursor ([`GatherResult::cursor`]): the
+/// `page_at` value of each, when there is one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorLinks {
+    /// The page before this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<String>,
+    /// The page after this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 impl GatherResult {
@@ -1724,6 +1743,7 @@ impl GatherResult {
             total_is_lower_bound: false,
             page_at: std::collections::BTreeMap::new(),
             retry_at: None,
+            cursor: None,
         }
     }
 
@@ -1746,6 +1766,21 @@ impl GatherResult {
         self.has_next = next.is_some();
         self.retry_at = retry_at.filter(|_| next == Some(self.page));
         self
+    }
+
+    /// A page read by cursor (BG11 part 7): `items` are the page, with links
+    /// to the pages either side; no page number and no total. `total` is the
+    /// rows shown, marked a lower bound.
+    #[must_use]
+    pub fn by_cursor(items: Vec<serde_json::Value>, per_page: u32, links: CursorLinks) -> Self {
+        let shown = items.len() as u64;
+        let mut result = Self::new(items, shown, 1, per_page);
+        result.total_pages = 1;
+        result.total_is_lower_bound = true;
+        result.has_prev = links.prev.is_some();
+        result.has_next = links.next.is_some();
+        result.cursor = Some(links);
+        result
     }
 
     /// Set the access-capped signal (Story 3.4 / D-26), consuming and returning
@@ -1771,6 +1806,7 @@ impl GatherResult {
             total_is_lower_bound: false,
             page_at: std::collections::BTreeMap::new(),
             retry_at: None,
+            cursor: None,
         }
     }
 }

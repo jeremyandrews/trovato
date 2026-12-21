@@ -402,7 +402,7 @@ EOF
     echo "inside the shard budget."
     return
   fi
-  local msg="this shard spent ${total} s normalized in its integration passes, over shard $2's ${limit} s budget in .config/ci-budgets.txt (the table above says where). Make the targets at the top faster; or, if the other shards have room, refresh their weights in .config/ci-test-weights.txt (docs/testing-ci.md, Remeasuring) so the partition moves targets off this one; or raise the budget with a reason by writing \`shard$2 <seconds>\` in .config/ci-budgets.txt, with the job's timeout-minutes"
+  local msg="this shard spent ${total} s normalized in its integration passes, over shard $2's ${limit} s budget in .config/ci-budgets.txt (the table above says where). Make the targets at the top faster; or, if the other shards have room, check the main weights refresh pull request (docs/testing-ci.md, Remeasuring) so the partition moves targets off this one; or raise the budget with a reason by writing \`shard$2 <seconds>\` in .config/ci-budgets.txt, with the job's timeout-minutes"
   if ! cache_hit "$d"; then
     echo "::warning::$msg. Not failed: this shard restored no exact cache, so its build is not comparable."
     return
@@ -440,8 +440,7 @@ cmd_drift() {
     {
       m = $1; k = $2
       if (!(k in w)) {
-        if (m > 2 * dflt)
-          printf "%s measured %.1f s (twice its faster pass, calibrated) and is not in .config/ci-test-weights.txt, so it is scheduled at @default (%s), over twice that. Add the line: %s %.1f\n", k, m, dflt, k, m
+        printf "::notice::%s measured %.1f s (calibrated), scheduled at @default (%s) until the main refresh.\n", k, m, dflt > "/dev/stderr"
         next
       }
       x = w[k]
@@ -449,18 +448,18 @@ cmd_drift() {
       # partition cannot place a few seconds better.
       if (m - x <= dflt && x - m <= dflt) next
       if (m > f * x || x > f * m)
-        printf "%s measured %.1f s (twice its faster pass, calibrated), against its weight of %s in .config/ci-test-weights.txt, more than %s times off. Change its line to: %s %.1f%s\n", k, m, x, f, k, m, sc[k]
+        printf "%s measured %.1f s (twice its faster pass, calibrated), against its weight of %s in .config/ci-test-weights.txt, more than %s times off. Investigate the timing change or check the main refresh pull request. Main refresh candidate: %s %.1f%s\n", k, m, x, f, k, m, sc[k]
     }' "$TMP/targets")
   if [ -n "$out" ]; then
     FAILED=0
     while IFS= read -r line; do gate_fail "$line"; done <<EOF
 $out
 EOF
-    echo "The partition schedules targets by these weights: update them in the same pull request (docs/testing-ci.md, Remeasuring)."
+    echo "The partition schedules targets by these weights: check the main refresh (docs/testing-ci.md, Remeasuring)."
     [ "$FAILED" -eq 0 ] || exit 1
     return
   fi
-  echo "every target is within ${factor} times its weight in .config/ci-test-weights.txt."
+  echo "every listed target is within ${factor} times its weight in .config/ci-test-weights.txt."
 }
 
 cmd_suite() {
@@ -565,6 +564,11 @@ trap 'rm -rf "$TMP"' EXIT
 FAILED=0
 sub=$1; shift
 case "$sub" in
+  samples)
+    for shard in "$@"; do
+      measure "$(dir "$shard")" > /dev/null
+      awk '{ printf "%s %.9f\n", $1, $2 / $4 }' "$TMP/measure"
+    done ;;
   target) cmd_target "$@" ;;
   shard) cmd_shard "$@" ;;
   drift) cmd_drift "$@" ;;
@@ -572,5 +576,5 @@ case "$sub" in
   summary) cmd_summary "$@" ;;
   calibration) cmd_calibration "$@" ;;
   fit) cmd_fit "$@" ;;
-  *) echo "unknown gate: $sub (target, shard, drift, suite, summary, calibration or fit)" >&2; exit 2 ;;
+  *) echo "unknown gate: $sub (target, shard, drift, suite, summary, calibration, samples or fit)" >&2; exit 2 ;;
 esac

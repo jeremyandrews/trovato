@@ -113,6 +113,9 @@ pub struct PagerInput {
     pub more_url: Option<String>,
     /// How many rows `show_more` shows first.
     pub show_more_count: u32,
+    /// The page was read by cursor (a tag page, BG11 part 7): "previous" and
+    /// "next" only, and no total, so no summary.
+    pub by_cursor: bool,
 }
 
 /// Everything [`plan_spread`] reads.
@@ -639,7 +642,7 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
         },
         PagerKind::Full | PagerKind::Mini => PagerNode {
             kind: pager_kind.as_str().to_string(),
-            links: if input.pager.total_pages > 1 {
+            links: if input.pager.total_pages > 1 || input.pager.by_cursor {
                 input.pager.links.clone()
             } else {
                 Value::Null
@@ -681,7 +684,7 @@ pub fn plan_spread(input: SpreadInput<'_>) -> SpreadTree {
             }
         }
     };
-    let summary = (input.wrapper.summary && !empty).then(|| {
+    let summary = (input.wrapper.summary && !empty && !input.pager.by_cursor).then(|| {
         let from = u64::from(input.pager.page.max(1) - 1) * u64::from(input.pager.per_page) + 1;
         Summary {
             from,
@@ -924,6 +927,7 @@ mod tests {
                 links: serde_json::json!({ "next_url": "/x?page=3" }),
                 more_url: Some("/x".into()),
                 show_more_count: 3,
+                by_cursor: false,
             },
             heading_level: 1,
             extra_classes: Vec::new(),

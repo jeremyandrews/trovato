@@ -1795,14 +1795,18 @@ unsafe extern "C" {
 }
 
 /// Every group type's config as a JSON array, for a user holding `administer
-/// group types` (B298c).
+/// group types` (B298c). On a site's own host, the site's own types only, for
+/// a user holding `administer site group types`.
 #[cfg(target_arch = "wasm32")]
 pub fn group_types() -> Result<String, i32> {
     group_out(|o, m| unsafe { __group_types(o, m) })
 }
 
 /// Save one group type's config, for a user holding `administer group types`
-/// (B298c).
+/// (B298c). On a site's own host it is saved as the site's own, for a user
+/// holding `administer site group types`; a name a network type, or for a new
+/// type a network item type, already uses is refused with
+/// [`host_errors::ERR_GROUP_CONFLICT`](crate::host_errors::ERR_GROUP_CONFLICT).
 #[cfg(target_arch = "wasm32")]
 pub fn save_group_type(type_json: &str) -> Result<(), i32> {
     let r = unsafe { __save_group_type(type_json.as_ptr() as i32, type_json.len() as i32) };

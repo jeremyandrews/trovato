@@ -11,6 +11,10 @@
 
 mod common;
 
+/// The site-wide AI rows (`ai_providers`, `ai_defaults`, `ai_switch`), under the name
+/// every file that writes them takes.
+static AI_SETTINGS: common::SiteLock = common::SiteLock::new("ai_settings");
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, run_test};
@@ -35,6 +39,9 @@ async fn body_string(response: axum::response::Response) -> String {
 #[test]
 fn with_the_environment_off_the_page_shows_the_operator_message_and_refuses_changes() {
     run_test(async {
+        // The AI providers, defaults and switch are site-wide rows: one turn at them,
+        // in this process and the other copy.
+        AI_SETTINGS.hold().await;
         let app = app().await;
         let name = common::username("aisw_operator");
         app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
