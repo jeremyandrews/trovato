@@ -4599,7 +4599,13 @@ fn e2e_api_comment_validation() {
         app.state.permissions().invalidate_all();
 
         // Ensure content type exists
-        let type_name = format!("commentval_{}", &uuid::Uuid::now_v7().to_string()[..8]);
+        // Random hex, not a v7 UUID's leading digits: those are its timestamp
+        // and stay the same for a minute, so two processes running this test
+        // at once shared one type and each one's cleanup removed the other's.
+        let type_name = format!(
+            "commentval_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..16]
+        );
         app.cleanup_content_type_on_exit(&type_name);
         sqlx::query(
             "INSERT INTO item_type (type, label, description, plugin, settings)
@@ -4717,7 +4723,13 @@ fn e2e_admin_comment_moderation() {
                 .expect("User should exist");
 
         // Create content type and item
-        let type_name = format!("commentmod_{}", &uuid::Uuid::now_v7().to_string()[..8]);
+        // Random hex, not a v7 UUID's leading digits: those are its timestamp
+        // and stay the same for a minute, so two processes running this test
+        // at once shared one type and each one's cleanup removed the other's.
+        let type_name = format!(
+            "commentmod_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..16]
+        );
         app.cleanup_content_type_on_exit(&type_name);
         sqlx::query(
             "INSERT INTO item_type (type, label, description, plugin, settings)
