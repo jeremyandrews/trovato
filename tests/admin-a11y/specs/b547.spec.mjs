@@ -56,8 +56,12 @@ async function setStickyBar(browser, info, on) {
   expect(response.status()).toBe(200);
   const box = page.locator('#customise-sticky-bar');
   if ((await box.isChecked()) !== on) await box.setChecked(on);
-  await page.locator('form.customise button[name="op"]').first().click();
-  await page.waitForLoadState('networkidle');
+  // The save answers with a redirect to the screen saying so; wait for it,
+  // or the next visit races the post.
+  await Promise.all([
+    page.waitForURL(/said=saved/),
+    page.locator('form.customise button[name="op"]').first().click(),
+  ]);
   await page.goto('/admin/appearance/customise?theme=stock');
   await expect(page.locator('#customise-sticky-bar')).toBeChecked({ checked: on });
   await context.close();
