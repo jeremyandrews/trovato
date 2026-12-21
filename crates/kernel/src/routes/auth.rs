@@ -1286,7 +1286,6 @@ async fn do_register(
         name: username.trim().to_string(),
         password: password.to_string(),
         mail: mail.trim().to_string(),
-        is_admin: false,
         display_name: String::new(),
     };
 

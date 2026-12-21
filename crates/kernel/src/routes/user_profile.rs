@@ -84,7 +84,7 @@ async fn profile_by_name(
 #[allow(clippy::result_large_err)]
 fn may_read_profiles(viewer: &UserContext, target: Option<uuid::Uuid>) -> Result<(), Response> {
     if target.is_some_and(|t| viewer.is_author(t))
-        || viewer.is_admin()
+        || viewer.is_network_admin()
         || viewer.has_permission(ACCESS_USER_PROFILES)
         || viewer.has_permission("administer users")
     {

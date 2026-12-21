@@ -64,15 +64,15 @@ Each section documents one deliberate design choice: what Trovato does, why, and
 
 ---
 
-## 6. An `is_admin` Boolean
+## 6. An `is_admin` Role Property
 
-**Trovato approach:** Any user can be marked as admin via the `is_admin` boolean column. There is no magic user ID. Admin status is explicit, visible, and survives any ID scheme (including UUIDv7).
+**Trovato approach:** A role carries an `is_admin` property and a user holding any such role has every permission. The installer and the upgrade create the `administrator` role with it. There is no flag on the account and no magic user ID. The site always keeps an active user holding such a role.
 
 **Why:** An explicit boolean is self-documenting and queryable. Admin status does not depend on which ID a user happened to get, and no user ID is special.
 
 **Benefits:** Multiple admins without special casing, no magic numbers, survives UUID migration, visible in admin UI.
 
-**Decision Log ref:** "`is_admin` boolean replaces User 1 magic" -- explicit, self-documenting. Reversal cost: Low.
+**Decision Log ref:** "`is_admin` boolean replaces User 1 magic", then moved from the account to the role (BG94) so per role settings apply to administrators. Reversal cost: Low.
 
 ---
 

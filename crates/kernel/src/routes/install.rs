@@ -52,14 +52,20 @@ async fn check_installed(state: &AppState) -> bool {
     SiteConfig::is_installed(state.db()).await.unwrap_or(false)
 }
 
-/// Count admin users (excluding anonymous).
+/// Whether `user` holds a role with the every permission setting.
+async fn holds_administrator_role(state: &AppState, user: &crate::models::User) -> bool {
+    state
+        .permissions()
+        .user_access(user)
+        .await
+        .is_ok_and(|access| access.is_admin)
+}
+
+/// Count users holding such a role (excluding anonymous).
 async fn count_admin_users(state: &AppState) -> i64 {
-    sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM users WHERE is_admin = true AND id != '00000000-0000-0000-0000-000000000000'"
-    )
-    .fetch_one(state.db())
-    .await
-    .unwrap_or(0)
+    crate::services::install::admin_count(state.db())
+        .await
+        .unwrap_or(0)
 }
 
 /// Render installer template.
@@ -395,7 +401,7 @@ async fn install_admin_submit(
 async fn installing_admin(state: &AppState, session: &Session) -> Option<Uuid> {
     let id: Uuid = session.get(SESSION_INSTALL_ADMIN).await.ok().flatten()?;
     match state.users().find_by_id(id).await {
-        Ok(Some(user)) if user.is_admin => Some(id),
+        Ok(Some(user)) if holds_administrator_role(state, &user).await => Some(id),
         _ => None,
     }
 }
@@ -566,7 +572,7 @@ async fn install_site_submit(
             return render_site_form(&state, &session, Some(&posted), &errors).await;
         }
         let admin = match state.users().find_by_name(name).await {
-            Ok(Some(user)) if user.is_admin => Some(user),
+            Ok(Some(user)) if holds_administrator_role(&state, &user).await => Some(user),
             _ => None,
         };
         // Verified against a dummy hash when there is no such administrator,

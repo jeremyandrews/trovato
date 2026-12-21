@@ -175,7 +175,7 @@ The 40-55 week range gets you a working system that proves the architecture. It 
 | Inter-plugin `invoke_plugin` | Edge-case escape hatch. Most communication via taps + shared DB. | Low — remove the host function if unused. |
 | UUIDv7 for all entity IDs | Eliminates enumeration attacks, enables safe stage merging, follows Sitter precedent. Time-sortable (unlike v4) preserves B-tree index locality. | High — changes every table schema and struct. |
 | Stage as staging replacement | Single instance serves both staging and production. Edit in stages, preview safely, publish atomically. Eliminates staging environment overhead. | High — stage_id column on items, stage_deletion table, stage-scoped cache/queries. |
-| `is_admin` boolean | An explicit admin flag rather than a magic user id. Survives UUID migration, is self-documenting. | Low. Single column change. |
+| `roles.is_admin` boolean | Administrator is an ordinary role with an every permission property, (BG94), rather than a flag on the account or a magic user id. Every per role screen and setting then applies to administrators too. | Low. One column and a role. |
 
 ### Decisions Evaluated and Rejected
 

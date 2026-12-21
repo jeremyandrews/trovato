@@ -62,7 +62,7 @@ pub async fn session_user(state: &AppState, session: &Session) -> Option<User> {
 /// The token middleware leaves the grant it resolved for this request in the
 /// request's ephemeral session; a cookie session never holds one. A user acting
 /// through a grant without `full` is not an administrator here, so the
-/// handlers that read `user.is_admin` refuse them too, and
+/// handlers that ask `PermissionService::is_administrator` refuse them too, and
 /// [`user_context_for`] intersects their permissions with it. `None` when the
 /// stored grant cannot be read: refused, never widened.
 async fn attach_credential_grant(session: &Session, user: &mut User) -> Option<()> {
@@ -71,10 +71,6 @@ async fn attach_credential_grant(session: &Session, user: &mut User) -> Option<(
         .await
         .ok()?;
     if let Some(grant) = grant {
-        user.underlying_admin = user.is_admin;
-        if !grant.is_full() {
-            user.is_admin = false;
-        }
         user.credential_grant = Some(grant);
     }
     Some(())
@@ -167,7 +163,7 @@ pub async fn require_login(state: &AppState, session: &Session) -> Result<User, 
 /// exists and is active but is not an admin.
 pub async fn require_admin(state: &AppState, session: &Session) -> Result<User, Response> {
     let user = require_login(state, session).await?;
-    if user.is_admin {
+    if state.permissions().is_administrator(&user).await {
         Ok(user)
     } else {
         Err(html_forbidden())
@@ -514,12 +510,15 @@ pub async fn inject_site_context_for(
         context.insert("stage_preview", &banner);
     }
 
-    let mut user_roles = vec![crate::models::role::well_known::ANONYMOUS_MACHINE_NAME.to_string()];
-    if viewer.authenticated {
-        user_roles.push(crate::models::role::well_known::AUTHENTICATED_MACHINE_NAME.to_string());
-    }
-    if viewer.is_admin() {
-        user_roles.push("administrator".to_string());
+    // The viewer's real role machine names: `administrator` is a role like
+    // any other.
+    let mut user_roles = viewer.roles().to_vec();
+    if user_roles.is_empty() {
+        user_roles.push(crate::models::role::well_known::ANONYMOUS_MACHINE_NAME.to_string());
+        if viewer.authenticated {
+            user_roles
+                .push(crate::models::role::well_known::AUTHENTICATED_MACHINE_NAME.to_string());
+        }
     }
     // Whether to show the "Admin" link, so it asks the question `/admin` itself
     // asks — `require_permission(.., "access administration pages")` — rather
@@ -1229,7 +1228,7 @@ pub async fn require_admin_json(
     session: &Session,
 ) -> Result<User, crate::error::AppError> {
     let user = require_login_json(state, session).await?;
-    if user.is_admin {
+    if state.permissions().is_administrator(&user).await {
         Ok(user)
     } else {
         Err(crate::error::AppError::forbidden("Admin access required"))
@@ -1275,12 +1274,16 @@ pub async fn user_context_for(state: &AppState, user: &User) -> UserContext {
         .as_ref()
         .map(|access| access.roles.to_vec())
         .unwrap_or_default();
+    let is_admin = access.as_ref().is_ok_and(|access| access.is_admin);
+    let site_admin = access.as_ref().is_ok_and(|access| access.site_admin);
     let permissions = permissions_or_deny_all(
         access.map(|access| access.permissions),
         state.metrics(),
         user.id,
     );
-    let context = crate::permissions::context_from_permissions(user, permissions).with_roles(roles);
+    let context = crate::permissions::context_from_permissions(user, permissions, is_admin)
+        .with_site_admin(site_admin)
+        .with_roles(roles);
     // What a token may do is the user's permissions intersected with its grant;
     // a person at a browser has no grant and is the user as they are.
     crate::auth_scope::effective_rights(context, user.credential_grant.as_ref())
@@ -1433,6 +1436,14 @@ fn write_stage_of(
     }
 }
 
+/// The `403` page for a write the last administrator guard stopped
+/// ([`crate::models::role::AdminGuard`]), carrying its reason; `None` for any
+/// other error, which the caller reports as it always did.
+pub fn last_administrator_refusal(error: &anyhow::Error) -> Option<Response> {
+    error
+        .downcast_ref::<crate::models::role::LastAdministrator>()
+        .map(|refusal| render_forbidden(&refusal.to_string()))
+}
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod write_stage_tests {

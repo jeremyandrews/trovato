@@ -38,7 +38,7 @@ use super::webfont::{self, SYSTEM_MONO, SYSTEM_SANS, SYSTEM_SERIF};
 /// compiled output for the same settings changes, so a recompile may replace
 /// a hash an older compiler stored, and an older binary never replaces a
 /// newer one's (`choice::store_recompiled`).
-pub const COMPILER: u32 = 4;
+pub const COMPILER: u32 = 5;
 
 /// The number of rules a sheet with a palette holds: `:root` and three
 /// scheme blocks, whichever scheme the owner chose. A sheet without one is
@@ -1426,20 +1426,13 @@ mod tests {
     /// Every code token reads at 4.5:1 on every ground code may sit on: for
     /// every palette with every accent an owner might enter, in both modes,
     /// on every surface, with the values the sheet must set set by it; and
-    /// stock's fixed values on the page and card greys and the darkest point
-    /// of `theme.css`'s background mesh (stock has one mode), with and
-    /// without `theme.css` over `base.css`.
+    /// the component defaults with and without the stock stylesheet.
     #[test]
     fn every_code_token_reaches_4_5_to_1_on_its_ground() {
         let base = css_root("base.css");
         let mut stock = base.clone();
         stock.extend(css_root("theme.css"));
-        // The mesh is `theme.css`'s, so only the stock case has it. Code in
-        // stock sits on the body's fixed mesh (`pre` has no background), and
-        // the darkest point is the first gradient's centre, where it is 8%
-        // over the third's 0.43% (`--gray-50` then sRGB 236.06, 237.42,
-        // 250.49), the same at any viewport since both gradients are circles
-        // in the box's own proportions; each channel is rounded down here.
+        // Keep the former mesh minimum as a regression bound for the fallback colours.
         let greys = ["var(--gray-50)", "var(--gray-100)"].map(String::from);
         let stock_grounds = ["var(--gray-50)", "var(--gray-100)", "#ecedfa"].map(String::from);
         let surfaces = SURFACES.map(|name| format!("var(--{name})"));
@@ -1484,7 +1477,7 @@ mod tests {
         }
     }
 
-    /// A theme without palettes, stock included, compiles exactly the part
+    /// A theme without palettes compiles exactly the part
     /// (c) sheet: one rule and no colour, whatever scheme or accent is
     /// stored.
     #[test]
@@ -1706,6 +1699,88 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stock_palette_passes_in_both_modes() {
+        let schema = ThemeSchema::default();
+        let palette = schema.palette(&schema.defaults).unwrap();
+        assert_eq!(palette.id, "stock");
+        palette.check().unwrap();
+    }
+
+    /// Stock drew only light colours, so a stock site that chose nothing
+    /// stays light on a dark device; a reader who picks dark gets dark.
+    #[test]
+    fn stock_without_settings_stays_light_on_a_dark_device() {
+        let schema = ThemeSchema::default();
+        let palette = SheetPalette::new(&schema, &schema.defaults).unwrap();
+        let css = compile(&schema.defaults, Some(&palette), None);
+        for (chosen, want) in [(None, Mode::Light), (Some("dark"), Mode::Dark)] {
+            let props = resolve(&css, chosen, Mode::Dark);
+            let page = palette.palette.tokens(want).page.css();
+            assert_eq!(props["--page"], page, "{chosen:?}");
+        }
+    }
+
+    /// Every CSS named colour, which a value may not hold.
+    const NAMED_COLOURS: &str = "aliceblue antiquewhite aqua aquamarine azure beige bisque \
+        black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse chocolate \
+        coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray \
+        darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred \
+        darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise \
+        darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite \
+        forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey \
+        honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen \
+        lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen \
+        lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray \
+        lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon \
+        mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue \
+        mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose \
+        moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid \
+        palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink \
+        plum powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon \
+        sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey snow \
+        springgreen steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke \
+        yellow yellowgreen";
+
+    /// The first literal colour in a declaration of `css` whose property
+    /// `keep` refuses: a hex, a colour function or a named colour.
+    fn literal_colour(css: &str, keep: impl Fn(&str) -> bool) -> Option<String> {
+        let comments = regex::Regex::new(r"(?s)/\*.*?\*/").unwrap();
+        let declaration = regex::Regex::new(r"[;{]\s*([-a-zA-Z]+)\s*:\s*([^;{}]+)").unwrap();
+        let literal = regex::Regex::new(&format!(
+            r"(?i)#[0-9a-f]{{3,8}}\b|(?:^|[^-\w])(?:(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(|(?:{})(?:$|[^-\w]))",
+            NAMED_COLOURS.split_whitespace().collect::<Vec<_>>().join("|")
+        ))
+        .unwrap();
+        let css = comments.replace_all(css, "");
+        declaration
+            .captures_iter(&css)
+            .filter(|c| keep(&c[1]))
+            .find(|c| literal.is_match(&c[2]))
+            .map(|c| c[0].to_string())
+    }
+
+    /// Stock's stylesheet holds no literal colour, and its compiled sheet
+    /// none outside the token declarations.
+    #[test]
+    fn stock_styles_use_tokens_for_every_colour() {
+        let css = include_str!("../../../../static/css/theme.css");
+        assert_eq!(literal_colour(css, |_| true), None);
+        let schema = ThemeSchema::default();
+        let palette = SheetPalette::new(&schema, &schema.defaults).unwrap();
+        let sheet = compile(&schema.defaults, Some(&palette), None);
+        let not_token = |property: &str| !property.starts_with("--");
+        assert_eq!(literal_colour(&sheet, not_token), None);
+        for planted in [
+            "color: rebeccapurple",
+            "background: oklch(0.5 0.1 30)",
+            "fill: #abc",
+        ] {
+            let css = format!("{sheet}\n.x {{ {planted}; }}");
+            assert!(literal_colour(&css, not_token).is_some(), "{planted}");
+        }
+    }
+
     /// An owner's own colours replace the chosen palette's tokens in both
     /// modes; the sheet holds the derived numbers and none of the owner's
     /// strings. Unset, the theme's palette compiles as before.
@@ -1717,31 +1792,32 @@ mod tests {
             accent: "#b5451b".into(),
         };
         let derived = crate::theme::derive::derive(&own).unwrap().palette;
-        let schema = rich();
-        let unset = schema.defaults.clone();
-        assert_eq!(
-            SheetPalette::new(&schema, &unset)
-                .map(|p| p.palette)
-                .as_ref(),
-            schema.palette(&unset)
-        );
-        let settings = ThemeSettings {
-            custom_palette: Some(own.clone()),
-            ..unset
-        };
-        let palette = SheetPalette::new(&schema, &settings).unwrap();
-        assert_eq!(palette.palette, derived);
-        let css = compile(&settings, Some(&palette), None);
-        check_sheet(&css, RULE_COUNT);
-        for mode in Mode::ALL {
-            let props = resolve(&css, Some(mode.as_str()), mode);
-            let tokens = derived.tokens(mode);
-            assert_eq!(props["--page"], tokens.page.css(), "{}", mode.as_str());
-            assert_eq!(props["--text"], tokens.text.css(), "{}", mode.as_str());
-            assert_eq!(props["--accent"], tokens.accent.css(), "{}", mode.as_str());
-        }
-        for hex in [&own.page, &own.text, &own.accent] {
-            assert!(!css.contains(hex.as_str()), "{hex} reached the sheet");
+        for schema in [rich(), ThemeSchema::default()] {
+            let unset = schema.defaults.clone();
+            assert_eq!(
+                SheetPalette::new(&schema, &unset)
+                    .map(|p| p.palette)
+                    .as_ref(),
+                schema.palette(&unset)
+            );
+            let settings = ThemeSettings {
+                custom_palette: Some(own.clone()),
+                ..unset
+            };
+            let palette = SheetPalette::new(&schema, &settings).unwrap();
+            assert_eq!(palette.palette, derived);
+            let css = compile(&settings, Some(&palette), None);
+            check_sheet(&css, RULE_COUNT);
+            for mode in Mode::ALL {
+                let props = resolve(&css, Some(mode.as_str()), mode);
+                let tokens = derived.tokens(mode);
+                assert_eq!(props["--page"], tokens.page.css(), "{}", mode.as_str());
+                assert_eq!(props["--text"], tokens.text.css(), "{}", mode.as_str());
+                assert_eq!(props["--accent"], tokens.accent.css(), "{}", mode.as_str());
+            }
+            for hex in [&own.page, &own.text, &own.accent] {
+                assert!(!css.contains(hex.as_str()), "{hex} reached the sheet");
+            }
         }
     }
 
@@ -1934,6 +2010,11 @@ mod tests {
             )
     }
 
+    /// The kernel default schema and `rich()`, built once for the whole
+    /// property rather than on each of its 4096 cases.
+    static PROPERTY_SCHEMAS: std::sync::LazyLock<[ThemeSchema; 2]> =
+        std::sync::LazyLock::new(|| [ThemeSchema::default(), rich()]);
+
     proptest! {
         #![proptest_config(ProptestConfig { cases: 4096, ..ProptestConfig::default() })]
 
@@ -1944,16 +2025,16 @@ mod tests {
         /// returned, read back from storage as a render would.
         #[test]
         fn css_injection_is_refused_or_compiles_from_typed_values_only(raw in settings_input()) {
-            for schema in [ThemeSchema::default(), rich()] {
-                let Ok(settings) = ThemeSettings::validate(&schema, &raw) else {
+            for schema in PROPERTY_SCHEMAS.iter() {
+                let Ok(settings) = ThemeSettings::validate(schema, &raw) else {
                     continue;
                 };
-                let palette = SheetPalette::new(&schema, &settings);
+                let palette = SheetPalette::new(schema, &settings);
                 let css = compile(&settings, palette.as_ref(), None);
                 check_sheet(&css, if palette.is_some() { RULE_COUNT } else { 1 });
-                let (read, issues) = ThemeSettings::read(&schema, &settings.to_stored());
+                let (read, issues) = ThemeSettings::read(schema, &settings.to_stored());
                 prop_assert!(issues.is_empty(), "{issues:?}");
-                prop_assert_eq!(&css, &compile(&read, SheetPalette::new(&schema, &read).as_ref(), None));
+                prop_assert_eq!(&css, &compile(&read, SheetPalette::new(schema, &read).as_ref(), None));
                 // A sheet made from the kernel defaults with only the
                 // compiled fields copied over is the same sheet: nothing
                 // else of the input reaches it.
@@ -1969,8 +2050,11 @@ mod tests {
                     custom_palette: settings.custom_palette.clone(),
                     ..ThemeSettings::kernel_defaults()
                 };
-                let typed_palette = SheetPalette::new(&schema, &typed_only);
-                prop_assert_eq!(&css, &compile(&typed_only, typed_palette.as_ref(), None));
+                // `SheetPalette::new` reads only `palette`, `accent` and
+                // `custom_palette`, which `typed_only` clones from
+                // `settings`: its palette is the one derived above
+                // (`the_palette_ignores_every_uncompiled_setting`).
+                prop_assert_eq!(&css, &compile(&typed_only, palette.as_ref(), None));
                 let nested = raw.as_object().unwrap().values().flat_map(|value| match value {
                     Value::Object(inner) => inner.values().collect(),
                     other => vec![other],
@@ -2021,6 +2105,80 @@ mod tests {
             compiled_values > 100,
             "only {compiled_values} of 2000 validate with a compiled value of their own"
         );
+    }
+
+    /// The palette a sheet compiles with depends on no setting the sheet
+    /// leaves out: each value of each uncompiled setting, and all of them
+    /// set at once, derive the palette the compiled settings alone derive.
+    /// The injection property relies on this when it compiles its typed-only
+    /// sheet with the palette of the validated settings.
+    #[test]
+    fn the_palette_ignores_every_uncompiled_setting() {
+        let own = CustomPalette {
+            page: "#fff8e7".into(),
+            text: "#2b2118".into(),
+            accent: "#b5451b".into(),
+        };
+        // Each value of each uncompiled setting alone, then the last value
+        // of every one together.
+        let uncompiled = |compiled: &ThemeSettings| {
+            let base = || compiled.clone();
+            let mut out = Vec::new();
+            out.extend(Sidebar::ALL.iter().map(|v| ThemeSettings {
+                sidebar: Some(*v),
+                ..base()
+            }));
+            out.extend(HeaderStyle::ALL.iter().map(|v| ThemeSettings {
+                header_style: Some(*v),
+                ..base()
+            }));
+            out.extend(PostList::ALL.iter().map(|v| ThemeSettings {
+                post_list: Some(*v),
+                ..base()
+            }));
+            out.extend(FeaturedImages::ALL.iter().map(|v| ThemeSettings {
+                featured_images: Some(*v),
+                ..base()
+            }));
+            out.push(ThemeSettings {
+                sidebar: Sidebar::ALL.last().copied(),
+                header_style: HeaderStyle::ALL.last().copied(),
+                post_list: PostList::ALL.last().copied(),
+                featured_images: FeaturedImages::ALL.last().copied(),
+                ..base()
+            });
+            out
+        };
+        for schema in [ThemeSchema::default(), rich()] {
+            for palette in [None, Some("bonaccia"), Some("burrasca")] {
+                for accent in [None, Some("#aa3300")] {
+                    for custom_palette in [None, Some(own.clone())] {
+                        let compiled = ThemeSettings {
+                            palette: palette.map(String::from),
+                            accent: accent.map(String::from),
+                            custom_palette,
+                            ..ThemeSettings::kernel_defaults()
+                        };
+                        let expected = compile(
+                            &compiled,
+                            SheetPalette::new(&schema, &compiled).as_ref(),
+                            None,
+                        );
+                        for settings in uncompiled(&compiled) {
+                            assert_eq!(
+                                compile(
+                                    &compiled,
+                                    SheetPalette::new(&schema, &settings).as_ref(),
+                                    None
+                                ),
+                                expected,
+                                "{settings:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn fonts(heading: FontId, body: FontId) -> ThemeSettings {

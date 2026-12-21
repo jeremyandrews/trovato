@@ -32,9 +32,11 @@ use trovato_kernel::tools::surface_allowlist::ROUTES_ALLOWED;
 // new pending entries beside the redirect admin forms they are modelled on.
 // 148: the theme customise save and "Use this theme" are two more screen writes beside
 // `admin_appearance::appearance_submit`.
-// 154: B478h adds the six image style and image set admin writes (add, edit and delete of
+// 149: B531 adds `admin_field_access::save`, the Field access screen save on a content type,
+// beside the other `admin_content_type` screen writes that are pending.
+// 155: B478h adds the six image style and image set admin writes (add, edit and delete of
 // each), new pending entries beside the redirect admin forms they are modelled on.
-const PENDING_MAX: usize = 154;
+const PENDING_MAX: usize = 155;
 
 /// The domain order the prompts that follow take (also written in
 /// `docs/design/tools-coverage.md`).

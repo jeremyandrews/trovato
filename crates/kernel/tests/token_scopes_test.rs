@@ -611,8 +611,6 @@ fn an_administrators_narrow_token_keeps_the_permissions_its_scope_grants() {
         let (status, _) = send(app, "GET", "/api/v1/tools", &raw, None).await;
         assert_eq!(status, StatusCode::OK);
         let mut record = app.state.users().find_by_id(user).await.unwrap().unwrap();
-        record.underlying_admin = record.is_admin;
-        record.is_admin = false;
         record.credential_grant = Some(TokenGrant::new(&[Scope::ContentWrite]));
         let permissions = app.state.permissions();
         assert!(

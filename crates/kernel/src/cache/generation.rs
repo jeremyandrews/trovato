@@ -363,6 +363,18 @@ pub async fn current(redis: &redis::Client, kind: CacheKind) -> Option<i64> {
     conn.hget(GENERATION_KEY, kind.as_str()).await.ok()
 }
 
+/// [`Generations::settled`] for this process's bumps ([`init`]) and the
+/// watchers on the same Redis: wait until this server has acted on every bump
+/// it sent before the call, or `within` passes (`false`). `true` at once in a
+/// process that never called [`init`]. For tests.
+#[doc(hidden)]
+pub async fn settled(within: Duration) -> bool {
+    match GLOBAL.get() {
+        Some(generations) => generations.settled(within).await,
+        None => true,
+    }
+}
+
 /// The stream next to the counters hash `key`.
 fn stream_key(key: &str) -> String {
     format!("{key}{STREAM_SUFFIX}")
@@ -557,6 +569,25 @@ pub struct Generations {
     owed_scoped: Mutex<HashSet<(CacheKind, Uuid)>>,
     /// What [`Self::take_baseline`] read, for the first watcher to start from.
     baseline: Mutex<Option<Snapshot>>,
+    /// How many bumps this process has started sending to the hash, ever.
+    started: std::sync::atomic::AtomicU64,
+    /// How many of them are still on their way to Redis.
+    in_flight: tokio::sync::watch::Sender<usize>,
+    /// The most bumps [`Self::settled`] has seen every watcher act on.
+    settled_through: std::sync::atomic::AtomicU64,
+    /// One counter per watcher of this hash: the polls it has finished.
+    polls: Mutex<Vec<tokio::sync::watch::Receiver<u64>>>,
+}
+
+/// One bump on its way to Redis, counted in [`Generations::in_flight`] until
+/// it is dropped: when the send finished, failed (and is owed), or its task
+/// was dropped with the runtime.
+struct InFlight(Arc<Generations>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.in_flight.send_modify(|n| *n = n.saturating_sub(1));
+    }
 }
 
 /// Which Redis process answered, in which role. `run_id` changes when Redis
@@ -621,6 +652,10 @@ impl Generations {
             owed: Mutex::new(HashSet::new()),
             owed_scoped: Mutex::new(HashSet::new()),
             baseline: Mutex::new(None),
+            started: std::sync::atomic::AtomicU64::new(0),
+            in_flight: tokio::sync::watch::Sender::new(0),
+            settled_through: std::sync::atomic::AtomicU64::new(0),
+            polls: Mutex::new(Vec::new()),
         })
     }
 
@@ -650,7 +685,12 @@ impl Generations {
         let this = Arc::clone(self);
         let kinds = kinds.to_vec();
         let scoped = scoped.to_vec();
+        self.started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.in_flight.send_modify(|n| *n += 1);
+        let sending = InFlight(Arc::clone(self));
         handle.spawn(async move {
+            let _sending = sending;
             if let Err(e) = increment(&this.redis, &this.key, &kinds, &scoped).await {
                 this.owe(&kinds);
                 this.owe_scoped(&scoped);
@@ -688,6 +728,43 @@ impl Generations {
 
     fn owe_scoped(&self, scoped: &[(CacheKind, Uuid)]) {
         self.owed_scoped_set().extend(scoped.iter().copied());
+    }
+
+    /// Wait until every watcher of this hash has acted on every bump this
+    /// process sent to it before the call; `false` when that took longer
+    /// than `within`. For tests that count what a request does with warm
+    /// caches: a clear that lands between warming them and the request makes
+    /// the request read again.
+    ///
+    /// Event driven, not a guess at how long a send and a poll take: it
+    /// waits for the bumps on their way to Redis, then for two more polls of
+    /// each watcher, the second of which read the hash after every one of
+    /// them was there (a bump owed meanwhile is sent in such a poll's own
+    /// transaction). Returns at once when nothing was sent since the last
+    /// call that returned `true`.
+    #[doc(hidden)]
+    pub async fn settled(&self, within: Duration) -> bool {
+        use std::sync::atomic::Ordering;
+        let target = self.started.load(Ordering::SeqCst);
+        if target <= self.settled_through.load(Ordering::SeqCst) {
+            return true;
+        }
+        let wait = async {
+            let mut in_flight = self.in_flight.subscribe();
+            // The sender lives as long as `self`, so this only ends at zero.
+            let _ = in_flight.wait_for(|n| *n == 0).await;
+            let watchers: Vec<_> = self.polls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for mut polls in watchers {
+                let from = *polls.borrow_and_update();
+                // A watcher that has stopped has nothing left to clear.
+                let _ = polls.wait_for(|done| *done >= from + 2).await;
+            }
+        };
+        if tokio::time::timeout(within, wait).await.is_err() {
+            return false;
+        }
+        self.settled_through.fetch_max(target, Ordering::SeqCst);
+        true
     }
 
     /// [`take_baseline`] for this hash, kept for the next
@@ -754,6 +831,11 @@ impl Generations {
         O: ClearOutcome,
     {
         let this = Arc::clone(self);
+        let (polled, polls) = tokio::sync::watch::channel(0_u64);
+        self.polls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(polls);
         tokio::spawn(async move {
             let mut seen: Option<Snapshot> = baseline;
             // Invalidations whose clear reported failure: tried again on every poll.
@@ -921,6 +1003,7 @@ impl Generations {
                 }
                 again = current.more;
                 seen = Some(current);
+                polled.send_modify(|done| *done += 1);
             }
         });
     }

@@ -3961,8 +3961,8 @@ async fn plain_user(app: &TestApp) -> trovato_kernel::models::User {
     let id = Uuid::now_v7();
     let name = format!("bg4f_{}", &id.simple().to_string()[16..]);
     sqlx::query(
-        "INSERT INTO users (id, name, pass, mail, status, is_admin) \
-         VALUES ($1, $2, 'not a hash', $3, 1, false)",
+        "INSERT INTO users (id, name, pass, mail, status) \
+         VALUES ($1, $2, 'not a hash', $3, 1)",
     )
     .bind(id)
     .bind(&name)
@@ -10831,6 +10831,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/structure/types/{type}/fields/add"),
     ("GET", "/admin/structure/types/{type}/fields/body/delete"),
     ("GET", "/admin/structure/types/{type}/fields/body/edit"),
+    ("GET", "/admin/structure/types/{type}/access"),
     ("GET", "/admin/structure/types/{type}/search"),
     ("POST", "/admin/structure/types/{type}/search/add"),
     ("POST", "/admin/structure/types/{type}/search/reindex"),
@@ -11070,6 +11071,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
         "POST",
         "/admin/structure/types/{type}/fields/bg4j_missing/edit",
     ),
+    ("POST", "/admin/structure/types/{type}/access"),
     ("POST", "/admin/structure/types/{type}/search"),
     (
         "POST",
