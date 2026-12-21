@@ -222,13 +222,14 @@ jobs:
       # appended to Build tests'. One the run cannot give (expired, or its job
       # ended without it) is no error: the wait says so, and the gate builds
       # those binaries itself (`note: ... so the gate builds`). For the same
-      # reason a failure of this step, or its timeout, does not fail the job.
-      # The limit catches a hang: the slowest of the three, the Cluster job,
-      # has 40 minutes.
+      # reason a failure of this step does not fail the job. No limit of its
+      # own: each wait ends when the job it waits for ends, and that job has
+      # its limit; a step limit would count the time that job spent queued
+      # for a runner (a backed-up queue held the Cluster job 28 minutes) and
+      # turn a slow run into a rebuild. The job's 360 minutes catch a hang.
       - name: Fetch the other prebuilt tests the selection needs
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' && steps.select.outputs.prebuilt != '' }}
         continue-on-error: true
-        timeout-minutes: 50
         env:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ steps.wait.outputs.run_id }}
