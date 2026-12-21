@@ -2010,6 +2010,11 @@ mod tests {
             )
     }
 
+    /// The kernel default schema and `rich()`, built once for the whole
+    /// property rather than on each of its 4096 cases.
+    static PROPERTY_SCHEMAS: std::sync::LazyLock<[ThemeSchema; 2]> =
+        std::sync::LazyLock::new(|| [ThemeSchema::default(), rich()]);
+
     proptest! {
         #![proptest_config(ProptestConfig { cases: 4096, ..ProptestConfig::default() })]
 
@@ -2020,16 +2025,16 @@ mod tests {
         /// returned, read back from storage as a render would.
         #[test]
         fn css_injection_is_refused_or_compiles_from_typed_values_only(raw in settings_input()) {
-            for schema in [ThemeSchema::default(), rich()] {
-                let Ok(settings) = ThemeSettings::validate(&schema, &raw) else {
+            for schema in PROPERTY_SCHEMAS.iter() {
+                let Ok(settings) = ThemeSettings::validate(schema, &raw) else {
                     continue;
                 };
-                let palette = SheetPalette::new(&schema, &settings);
+                let palette = SheetPalette::new(schema, &settings);
                 let css = compile(&settings, palette.as_ref(), None);
                 check_sheet(&css, if palette.is_some() { RULE_COUNT } else { 1 });
-                let (read, issues) = ThemeSettings::read(&schema, &settings.to_stored());
+                let (read, issues) = ThemeSettings::read(schema, &settings.to_stored());
                 prop_assert!(issues.is_empty(), "{issues:?}");
-                prop_assert_eq!(&css, &compile(&read, SheetPalette::new(&schema, &read).as_ref(), None));
+                prop_assert_eq!(&css, &compile(&read, SheetPalette::new(schema, &read).as_ref(), None));
                 // A sheet made from the kernel defaults with only the
                 // compiled fields copied over is the same sheet: nothing
                 // else of the input reaches it.
@@ -2045,8 +2050,11 @@ mod tests {
                     custom_palette: settings.custom_palette.clone(),
                     ..ThemeSettings::kernel_defaults()
                 };
-                let typed_palette = SheetPalette::new(&schema, &typed_only);
-                prop_assert_eq!(&css, &compile(&typed_only, typed_palette.as_ref(), None));
+                // `SheetPalette::new` reads only `palette`, `accent` and
+                // `custom_palette`, which `typed_only` clones from
+                // `settings`: its palette is the one derived above
+                // (`the_palette_ignores_every_uncompiled_setting`).
+                prop_assert_eq!(&css, &compile(&typed_only, palette.as_ref(), None));
                 let nested = raw.as_object().unwrap().values().flat_map(|value| match value {
                     Value::Object(inner) => inner.values().collect(),
                     other => vec![other],
@@ -2097,6 +2105,80 @@ mod tests {
             compiled_values > 100,
             "only {compiled_values} of 2000 validate with a compiled value of their own"
         );
+    }
+
+    /// The palette a sheet compiles with depends on no setting the sheet
+    /// leaves out: each value of each uncompiled setting, and all of them
+    /// set at once, derive the palette the compiled settings alone derive.
+    /// The injection property relies on this when it compiles its typed-only
+    /// sheet with the palette of the validated settings.
+    #[test]
+    fn the_palette_ignores_every_uncompiled_setting() {
+        let own = CustomPalette {
+            page: "#fff8e7".into(),
+            text: "#2b2118".into(),
+            accent: "#b5451b".into(),
+        };
+        // Each value of each uncompiled setting alone, then the last value
+        // of every one together.
+        let uncompiled = |compiled: &ThemeSettings| {
+            let base = || compiled.clone();
+            let mut out = Vec::new();
+            out.extend(Sidebar::ALL.iter().map(|v| ThemeSettings {
+                sidebar: Some(*v),
+                ..base()
+            }));
+            out.extend(HeaderStyle::ALL.iter().map(|v| ThemeSettings {
+                header_style: Some(*v),
+                ..base()
+            }));
+            out.extend(PostList::ALL.iter().map(|v| ThemeSettings {
+                post_list: Some(*v),
+                ..base()
+            }));
+            out.extend(FeaturedImages::ALL.iter().map(|v| ThemeSettings {
+                featured_images: Some(*v),
+                ..base()
+            }));
+            out.push(ThemeSettings {
+                sidebar: Sidebar::ALL.last().copied(),
+                header_style: HeaderStyle::ALL.last().copied(),
+                post_list: PostList::ALL.last().copied(),
+                featured_images: FeaturedImages::ALL.last().copied(),
+                ..base()
+            });
+            out
+        };
+        for schema in [ThemeSchema::default(), rich()] {
+            for palette in [None, Some("bonaccia"), Some("burrasca")] {
+                for accent in [None, Some("#aa3300")] {
+                    for custom_palette in [None, Some(own.clone())] {
+                        let compiled = ThemeSettings {
+                            palette: palette.map(String::from),
+                            accent: accent.map(String::from),
+                            custom_palette,
+                            ..ThemeSettings::kernel_defaults()
+                        };
+                        let expected = compile(
+                            &compiled,
+                            SheetPalette::new(&schema, &compiled).as_ref(),
+                            None,
+                        );
+                        for settings in uncompiled(&compiled) {
+                            assert_eq!(
+                                compile(
+                                    &compiled,
+                                    SheetPalette::new(&schema, &settings).as_ref(),
+                                    None
+                                ),
+                                expected,
+                                "{settings:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn fonts(heading: FontId, body: FontId) -> ThemeSettings {

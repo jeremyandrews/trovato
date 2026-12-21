@@ -1,0 +1,1 @@
+The theme CSS injection property test builds its two schemas once rather than on each of its 4096 cases and reuses the palette its typed-only sheet shares with the validated one, so it runs in about half the time and leaves the slow test list.
