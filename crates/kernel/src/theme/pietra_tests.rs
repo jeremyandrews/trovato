@@ -164,7 +164,7 @@ fn the_reply_form_is_labelled_reply_to_the_writer() {
         }),
         |tera| {
             tera.add_raw_template("page.html", "{% block page_body %}{% endblock page_body %}")
-                .unwrap()
+                .unwrap();
         },
     );
     assert!(
