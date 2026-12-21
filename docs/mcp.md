@@ -116,12 +116,13 @@ The client starts that command as its STDIO server.
   or the AI switch has `external_agents` off, which answers with the switch's
   message.
 
-Turn the endpoint off and on with the `mcp_enabled` row of the `site_config`
-table (a JSON boolean; the change takes effect on every server at once):
+To turn the endpoint off, save this as `variable.mcp_enabled.yml` in an
+empty directory and run `trovato config import <dir>` on that directory.
+To turn it back on, change `false` to `true` and import again.
 
-```sql
-INSERT INTO site_config (key, value) VALUES ('mcp_enabled', 'false')
-ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value;
+```yaml
+key: mcp_enabled
+value: false
 ```
 
 OAuth sign in for clients that cannot hold a token is not part of this release.
