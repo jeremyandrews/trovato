@@ -41,16 +41,25 @@ name: Flake gate
 # else as many as fit, at least one), then a seeded sample of the tests
 # selected only through a changed helper or fixture at 20 runs, then the
 # rest of those at 5 while the budget lasts. What is left does not run on
-# the pull request; the daily run below runs it. The gate prints the seed,
+# the pull request; the daily run below runs it within seven days. The gate prints the seed,
 # the estimate, the budget and how it was derived, and each group. It is a
 # selection budget, not a timeout: `timeout-minutes` still only catches a
 # hang. Before it, a pull request that touched a shared helper ran for hours
 # (2 h 13 min on PR 715).
 #
-# THE DAILY RUN (B575am). At 00:37 UTC, the quietest hour of CI runs, the
-# full selection (`select=all`) runs on `main` with no budget, from the
-# binaries of the push CI run of `main`'s head, so what a pull request's
-# budget left out is run within a day. When it fails, the Flake issues job
+# THE DAILY RUN (B575am). At 00:37 UTC, the quietest hour of CI runs, a
+# slice of the full selection runs on `main` (`select=daily`, `flake-gate
+# --daily`), from the binaries of the push CI run of `main`'s head. The full
+# selection at 20 runs is about 25 hours (run 50774764288: 65 to 75 minutes
+# a run), more than a hosted job's six, so it is cut into seven slices of at
+# most four hours of estimated test time (DAILY_DAYS and DAILY_BUDGET in
+# crates/ci-tools; more slices only if one would pass four hours, with a
+# warning), in a fixed order, and each day runs the next: the day number
+# (days since 1970-01-01, UTC) picks it and seeds the shuffles, and the log
+# prints the date, the seed, every slice's estimate and today's tests, so
+# any day repeats (`select=daily`, `day=YYYY-MM-DD`). Every test runs 20
+# times once a week, and what a pull request's budget left out is run
+# within seven days. When it fails, the Flake issues job
 # opens an issue labelled `flake` for each failing test (its target, lane,
 # seed, the command that reproduces it and a link to the run), or comments
 # on the open `flake` issue that already names the test
@@ -60,7 +69,7 @@ name: Flake gate
 on:
   pull_request:
     branches: [main]
-  # The daily full run on `main` (THE DAILY RUN above).
+  # The daily run on `main`, a slice of the full selection (THE DAILY RUN above).
   schedule:
     - cron: "37 0 * * *"
   # By hand, on any branch: the gate against `main` for that branch's head,
@@ -73,10 +82,15 @@ on:
   workflow_dispatch:
     inputs:
       select:
-        description: "changed: the tests the branch adds or changes; all: what a change to the whole shared test fixture selects"
+        description: "changed: the tests the branch adds or changes; all: what a change to the whole shared test fixture selects; daily: the daily run's slice"
         type: choice
-        options: [changed, all]
+        options: [changed, all, daily]
         default: changed
+      # select=daily: the slice of this date instead of today's.
+      day:
+        description: "select=daily: the date whose slice runs, YYYY-MM-DD (empty: today, UTC)"
+        type: string
+        default: ""
       # A dispatched run has no time budget unless this sets one: `auto`
       # derives it as a pull request's gate does, a number is the seconds.
       budget:
@@ -117,9 +131,10 @@ jobs:
     # 50 minutes (the Test job's 40, and 10 for the run to appear); the gate
     # takes about a minute for a pull request with a few new tests (B575n: 62
     # s for five), and on a pull request no longer than the slowest Test
-    # shard (THE TIME BUDGET). The daily and a dispatched full run (a sample
-    # of 40 tests 20 times and every other test 5 times) take hours; the
-    # limit is the longest a hosted job may run.
+    # shard (THE TIME BUDGET). The daily run plans at most four hours of
+    # tests. A dispatched full run (`select=all`: a sample of 40 tests 20
+    # times and every other test 5 times) takes longer than this limit, the
+    # longest a hosted job may run, and is for a look at its first runs.
     timeout-minutes: 360
     services:
       postgres:
@@ -187,17 +202,17 @@ jobs:
       # From here on, `!cancelled()`: a lint finding does not hide what the
       # gate finds, and the job fails if either does.
       # SELECT is `changed` on a pull request whatever was dispatched before,
-      # and `all` on the daily run.
+      # and `daily` on the daily run.
       - name: Select the tests this change adds or changes
         id: select
         if: ${{ !cancelled() }}
         env:
           BASE: ${{ github.base_ref && format('origin/{0}', github.base_ref) || 'origin/main' }}
-          SELECT: ${{ github.event_name == 'schedule' && 'all' || (github.event_name == 'workflow_dispatch' && inputs.select || 'changed') }}
+          SELECT: ${{ github.event_name == 'schedule' && 'daily' || (github.event_name == 'workflow_dispatch' && inputs.select || 'changed') }}
         run: |
           echo "base=$BASE" >> "$GITHUB_OUTPUT"
           echo "select=$SELECT" >> "$GITHUB_OUTPUT"
-          if [ "$SELECT" = all ]; then
+          if [ "$SELECT" = all ] || [ "$SELECT" = daily ]; then
             ./scripts/flake-gate.sh --select-only --all
           else
             ./scripts/flake-gate.sh --select-only --base "$BASE"
@@ -325,11 +340,13 @@ jobs:
           # when its `budget` input sets one; the daily run never.
           TIME_BUDGET: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.budget != '') }}
           BUDGET_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.budget || '' }}
+          FLAKE_GATE_DAY: ${{ github.event_name == 'workflow_dispatch' && inputs.day || '' }}
         run: |
           start=$(date +%s)
           set -o pipefail
           how=(--base "$BASE")
           if [ "$SELECT" = all ]; then how=(--all); fi
+          if [ "$SELECT" = daily ]; then how=(--daily); fi
           if [ "$TIME_BUDGET" = true ]; then how+=(--time-budget); fi
           if [ -n "$BUDGET_INPUT" ] && [ "$BUDGET_INPUT" != auto ]; then export FLAKE_GATE_BUDGET="$BUDGET_INPUT"; fi
           ./scripts/flake-gate.sh "${how[@]}" --prebuilt target/ci-prebuilt/manifest.txt 2>&1 | tee "$RUNNER_TEMP/gate.log"

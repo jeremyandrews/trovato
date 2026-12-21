@@ -56,11 +56,17 @@
 //! `select=all`): whatever the diff, the selection a change to every line of
 //! the shared test fixture gets ([`select::select_all`], by the rules above:
 //! every test file that uses a shared helper, and the helper crates' own unit
-//! tests), so the gate's state on `main` can be checked: by hand, and every
-//! day by the workflow's scheduled run, which opens or comments on a `flake`
-//! issue for each test it finds failing ([`issues`], the
-//! `flake-gate-issues` binary). The sample, the run counts and the seeds are
-//! those of any selection.
+//! tests), so the gate's state on `main` can be checked by hand. The sample,
+//! the run counts and the seeds are those of any selection.
+//!
+//! Daily (`--daily`, the workflow's scheduled run): the full selection, cut
+//! into [`DAILY_DAYS`] slices of at most [`DAILY_BUDGET`] (four hours) of
+//! estimated test time ([`plan::plan_daily`]; more slices, with a warning,
+//! only when one would pass it), and today's slice at [`RUNS`] runs: the day
+//! number (days since 1970-01-01 of `FLAKE_GATE_DAY`, else today in UTC)
+//! picks it and is the base seed, both printed. A failure opens or comments
+//! on a `flake` issue for each failing test ([`issues`], the
+//! `flake-gate-issues` binary).
 //!
 //! More than [`SAMPLE_CAP`] selected tests: a seeded sample of
 //! [`SAMPLE_CAP`] runs [`RUNS`] times and the rest [`REDUCED_RUNS`] (5)
@@ -86,7 +92,7 @@
 //! a changed helper or fixture, in an order drawn from the base seed
 //! ([`pyrandom::PyRandom`]), up to [`SAMPLE_CAP`] that fit at [`RUNS`];
 //! (c) the rest of them in that order, each that fits at [`REDUCED_RUNS`];
-//! the rest do not run, and the daily full run covers them. The seed, the
+//! the rest do not run, and the daily run covers them. The seed, the
 //! estimate, the budget and how it was derived, and every group are
 //! printed. There is no switch that skips a test or lowers [`RUNS`] or
 //! [`REDUCED_RUNS`].
@@ -122,7 +128,9 @@ mod tests;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub use plan::{Budget, Costs, Plan, load_costs, plan_runs};
+pub use plan::{
+    Budget, Costs, DailyPlan, Plan, Planner, date_of, day_number, load_costs, plan_daily, plan_runs,
+};
 pub use run::{
     Binary, Logs, Prebuilt, Unit, cargo_artifacts, cargo_build, list_tests, load_manifest,
     load_weights, manifest_lines, plan_units, run_gate,
@@ -142,6 +150,16 @@ pub const SAMPLE_CAP: usize = 40;
 /// B619a's weights) less two minutes of the gate's setup.
 /// `FLAKE_GATE_BUDGET=<seconds>` overrides it, and the derived budget.
 pub const BUDGET_FALLBACK: f64 = 600.0;
+/// The daily run's test time, seconds (four hours), planned with the same
+/// estimate; `FLAKE_GATE_BUDGET` overrides it. The full selection at
+/// [`RUNS`] was about 25 hours (20 runs of 65 to 75 minutes, run
+/// 50774764288), which no hosted job's six hours can hold.
+pub const DAILY_BUDGET: f64 = 4.0 * 3600.0;
+/// The days a full pass of the daily run takes: the full selection cut into
+/// this many slices, one a day (25 hours over seven is about 3.6 a day,
+/// inside [`DAILY_BUDGET`]); more only when a slice would pass the budget,
+/// with a warning.
+pub const DAILY_DAYS: usize = 7;
 /// Seconds, the sum of a target's two CI passes (.config/ci-test-weights.txt):
 /// a target at most this heavy runs whole beside its selected tests in every
 /// run; a heavier one runs only its selected tests, so twenty runs of it stay
@@ -295,6 +313,10 @@ pub struct Args {
     /// Fit the plan to a time budget ([`plan::plan_runs`]): what a pull
     /// request's gate does.
     pub time_budget: bool,
+    /// `--daily`: the full selection's slice for today (`FLAKE_GATE_DAY`,
+    /// `YYYY-MM-DD`, else today in UTC), every test of it at [`RUNS`], within
+    /// [`DAILY_BUDGET`]: the scheduled run.
+    pub daily: bool,
     /// `--test TARGET NAME`: that test alone, whatever the diff, the one run
     /// allowed outside CI (reproducing a failure CI's gate reported).
     pub test: Option<(String, String)>,
@@ -303,9 +325,9 @@ pub struct Args {
     pub manifest_from: Option<String>,
 }
 
-const USAGE: &str = "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT] [--time-budget] [--test TARGET NAME] [--manifest-from CARGO_JSON]";
+const USAGE: &str = "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT] [--time-budget] [--daily] [--test TARGET NAME] [--manifest-from CARGO_JSON]";
 
-const HELP: &str = "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT] [--time-budget] [--test TARGET NAME] [--manifest-from CARGO_JSON]
+const HELP: &str = "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT] [--time-budget] [--daily] [--test TARGET NAME] [--manifest-from CARGO_JSON]
 
 The flake gate (docs/testing-ci.md, \"The flake gate\").
 
@@ -321,6 +343,9 @@ options:
                        seconds, else the slowest Test shard's planned load
                        (FLAKE_GATE_SHARDS shards) less the setup since
                        FLAKE_GATE_SETUP_SINCE, else the fallback
+  --daily              the scheduled run: today's slice (FLAKE_GATE_DAY) of the
+                       full selection, every test 20 times, within four hours
+                       of estimated test time
   --test TARGET NAME   that test alone, at the full run count: the one use
                        outside CI, reproducing a failure CI's gate reported
                        (TARGET: the integration target, or the package of a
@@ -399,9 +424,10 @@ pub enum Parsed {
 /// Parses the arguments as `argparse` did: `--opt value`, `--opt=value`, and
 /// any unambiguous prefix of an option.
 pub fn parse_args(argv: &[String]) -> Parsed {
-    const LONG: [&str; 8] = [
+    const LONG: [&str; 9] = [
         "--base",
         "--all",
+        "--daily",
         "--select-only",
         "--prebuilt",
         "--time-budget",
@@ -458,13 +484,17 @@ pub fn parse_args(argv: &[String]) -> Parsed {
                 }
                 return Parsed::Help;
             }
-            "--select-only" | "--all" | "--time-budget" => {
+            "--select-only" | "--all" | "--time-budget" | "--daily" => {
                 if let Some(v) = inline {
                     return err(format!("argument {opt}: ignored explicit argument '{v}'"));
                 }
                 match opt {
                     "--all" => args.all = true,
                     "--time-budget" => args.time_budget = true,
+                    "--daily" => {
+                        args.daily = true;
+                        args.all = true;
+                    }
                     _ => args.select_only = true,
                 }
             }
@@ -647,7 +677,30 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
         }
     }
     let seed_env = std::env::var("FLAKE_GATE_SEED").unwrap_or_default();
-    let seed: u64 = if seed_env.is_empty() {
+    let day = if args.daily {
+        let given = std::env::var("FLAKE_GATE_DAY").unwrap_or_default();
+        if given.trim().is_empty() {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() / 86_400)
+        } else if let Some(d) = day_number(&given) {
+            d
+        } else {
+            writeln!(
+                out,
+                "::error::flake gate: FLAKE_GATE_DAY must be a date, YYYY-MM-DD, not {}",
+                crate::pystr::repr(&given)
+            )?;
+            return Ok(2);
+        }
+    } else {
+        0
+    };
+    let seed: u64 = if seed_env.is_empty() && args.daily {
+        // The day is the seed of the slice, and of the shuffles, so any
+        // day's run repeats from its date alone.
+        day
+    } else if seed_env.is_empty() {
         use rand::Rng;
         rand::rngs::OsRng.gen_range(1..(1u64 << 31))
     } else {
@@ -691,6 +744,9 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
     let mut rerun = vec!["./scripts/flake-gate.sh".to_string()];
     if let Some((target, name)) = &args.test {
         rerun.extend(["--test".into(), target.clone(), name.clone()]);
+    } else if args.daily {
+        rerun.insert(0, format!("FLAKE_GATE_DAY={}", date_of(day)));
+        rerun.push("--daily".into());
     } else if args.all {
         rerun.push("--all".into());
     } else {
@@ -714,11 +770,39 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
     } else {
         None
     };
-    let rerun = if args.time_budget {
+    let rerun = if args.time_budget || args.daily {
         // `FLAKE_GATE_BUDGET=n` stays an assignment, not a quoted word.
         format!("{} {}", rerun[0], crate::pystr::shlex_join(&rerun[1..]))
     } else {
         crate::pystr::shlex_join(&rerun)
+    };
+    let costs = load_costs(&root);
+    let planner = if args.daily {
+        let budget = match std::env::var("FLAKE_GATE_BUDGET")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
+            None => DAILY_BUDGET,
+            Some(v) => match v.trim().parse::<f64>() {
+                Ok(s) if s.is_finite() && s > 0.0 => s,
+                _ => {
+                    writeln!(
+                        out,
+                        "::error::flake gate: FLAKE_GATE_BUDGET must be seconds, a number, not {}",
+                        crate::pystr::repr(&v)
+                    )?;
+                    return Ok(2);
+                }
+            },
+        };
+        Planner::Daily {
+            costs,
+            day,
+            days: DAILY_DAYS,
+            budget,
+        }
+    } else {
+        Planner::Rules(costs, budget.as_ref())
     };
     run_gate(
         &mut units,
@@ -726,8 +810,7 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
         threads,
         &rerun,
         &Logs::from_env(),
-        &load_costs(&root),
-        budget.as_ref(),
+        &planner,
         out,
     )
 }

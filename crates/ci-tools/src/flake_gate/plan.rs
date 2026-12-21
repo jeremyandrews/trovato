@@ -75,6 +75,25 @@ pub struct Budget {
     pub how: String,
 }
 
+/// How the gate plans its runs.
+#[derive(Clone, Debug)]
+pub enum Planner<'a> {
+    /// Today's rules, fitted to the budget when there is one
+    /// ([`plan_runs`]).
+    Rules(Costs, Option<&'a Budget>),
+    /// The daily run: today's slice of the full selection ([`plan_daily`]).
+    Daily {
+        /// The weights file's costs.
+        costs: Costs,
+        /// The day number, the seed that picks the slice.
+        day: u64,
+        /// The fewest slices, so days of a full pass.
+        days: usize,
+        /// A day's test time, seconds.
+        budget: f64,
+    },
+}
+
 /// One selected test: its unit's index and its name.
 type Test = (usize, String);
 
@@ -391,7 +410,7 @@ fn print_plan(
     list(out, &plan.reduced)?;
     writeln!(
         out,
-        "not run on this pull request ({}; the daily full run on main runs them):",
+        "not run on this pull request ({}; the daily run on main runs each test within seven days):",
         plan.left.len()
     )?;
     list(out, &plan.left)?;
@@ -416,4 +435,189 @@ fn print_plan(
         plan.reduced.len(),
         plan.left.len()
     ))
+}
+
+/// The daily run's plan, for the tests that check it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DailyPlan {
+    /// The full selection's estimate with every test at [`RUNS`], seconds.
+    pub estimate: f64,
+    /// How many slices, so how many days a full pass takes.
+    pub days: usize,
+    /// Today's slice, `day % days`.
+    pub slice: usize,
+    /// Each slice's planned test time, seconds.
+    pub slice_seconds: Vec<f64>,
+    /// Today's tests, `(unit label, test)`, each at [`RUNS`].
+    pub tests: Vec<(String, String)>,
+}
+
+/// The days since 1970-01-01 of a `YYYY-MM-DD` date (the proleptic
+/// Gregorian calendar), or `None` when it is not one.
+pub fn day_number(date: &str) -> Option<u64> {
+    let mut it = date.trim().splitn(3, '-');
+    let y: i64 = it.next()?.parse().ok()?;
+    let m: i64 = it.next()?.parse().ok()?;
+    let d: i64 = it.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || y < 1970 {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    u64::try_from(era * 146_097 + doe - 719_468).ok()
+}
+
+/// The `YYYY-MM-DD` of a day number, as [`day_number`] counts.
+pub fn date_of(day: u64) -> String {
+    // Howard Hinnant's civil_from_days.
+    let z = day as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// The daily run's plan: the full selection, every test at [`RUNS`], cut
+/// into `days` slices (at least `min_days`, more only when a slice would
+/// pass `budget`), and today's slice, `day % days`, written to the units'
+/// `runs` (every other test 0); prints it.
+///
+/// A slice is a run of consecutive items in a fixed order (unit label, then
+/// test name), each item a whole unit when its target runs whole beside its
+/// selected tests (its neighbours run every run anyway), else one test; the
+/// cuts fall where the items' cumulative estimate crosses each `1 / days` of
+/// the total, so slices are about equal and a test added to the suite moves
+/// only the cut next to it. Over `days` consecutive days every test runs
+/// [`RUNS`] times once; the day number (days since 1970-01-01, UTC) is the
+/// seed that picks the slice and is printed, so any day's slice repeats.
+pub fn plan_daily(
+    units: &mut [Unit],
+    day: u64,
+    min_days: usize,
+    budget: f64,
+    costs: &Costs,
+    out: &mut dyn Write,
+) -> std::io::Result<DailyPlan> {
+    let (plan, today) = make_daily(units, day, min_days, budget, *costs);
+    for u in units.iter_mut() {
+        u.runs.clear();
+    }
+    for (ui, name) in &today {
+        units[*ui].runs.insert(name.clone(), RUNS);
+    }
+    writeln!(
+        out,
+        "flake gate: daily run of {} (day seed {day}): the full selection, {} tests at {RUNS} runs each, is estimated at {:.0} s; cut into {} slices of at most {budget:.0} s, so a full pass takes {} days",
+        date_of(day),
+        units.iter().map(|u| u.selected.len()).sum::<usize>(),
+        plan.estimate,
+        plan.days,
+        plan.days
+    )?;
+    for (i, s) in plan.slice_seconds.iter().enumerate() {
+        let mark = if i == plan.slice { "  <- today" } else { "" };
+        writeln!(out, "  slice {}/{}: {s:.0} s{mark}", i + 1, plan.days)?;
+    }
+    if plan.days > min_days {
+        writeln!(
+            out,
+            "::warning::flake gate: the full selection no longer fits {min_days} days of {budget:.0} s; a full pass takes {} days",
+            plan.days
+        )?;
+    }
+    let today_s = plan.slice_seconds.get(plan.slice).copied().unwrap_or(0.0);
+    if today_s > budget + 1e-6 {
+        writeln!(
+            out,
+            "::warning::flake gate: today's slice is estimated at {today_s:.0} s, over the {budget:.0} s budget: one item of it is larger than a day's budget"
+        )?;
+    }
+    writeln!(
+        out,
+        "flake gate: today's slice {} of {} (day seed {day} mod {}), {} test(s) at {RUNS} runs, estimated {today_s:.0} s of the {budget:.0} s budget:",
+        plan.slice + 1,
+        plan.days,
+        plan.days,
+        plan.tests.len()
+    )?;
+    for (lab, n) in &plan.tests {
+        writeln!(out, "  {lab}: {n}")?;
+    }
+    Ok(plan)
+}
+
+fn make_daily(
+    units: &[Unit],
+    day: u64,
+    min_days: usize,
+    budget: f64,
+    costs: Costs,
+) -> (DailyPlan, Vec<Test>) {
+    // The items, in a fixed order.
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_by(|a, b| units[*a].label.cmp(&units[*b].label));
+    let mut items: Vec<Vec<Test>> = Vec::new();
+    for ui in order {
+        let u = &units[ui];
+        let mut names = u.selected.clone();
+        names.sort();
+        if u.neighbours.is_empty() {
+            items.extend(names.into_iter().map(|n| vec![(ui, n)]));
+        } else {
+            items.push(names.into_iter().map(|n| (ui, n)).collect());
+        }
+    }
+    let cost_of = |tests: &[Test]| {
+        let mut t = Tally::new(units, costs);
+        for x in tests {
+            t.set(x, RUNS);
+        }
+        t.total
+    };
+    let costs_each: Vec<f64> = items.iter().map(|i| cost_of(i)).collect();
+    let all: Vec<Test> = items.iter().flatten().cloned().collect();
+    let estimate = cost_of(&all);
+    let total: f64 = costs_each.iter().sum();
+    let most = items.len().max(1);
+    let mut days = min_days
+        .max(1)
+        .max((estimate / budget.max(1.0)).ceil() as usize)
+        .min(most);
+    loop {
+        let per = (total / days as f64).max(f64::MIN_POSITIVE);
+        let mut slices: Vec<Vec<Test>> = vec![Vec::new(); days];
+        let mut cum = 0.0;
+        for (item, c) in items.iter().zip(&costs_each) {
+            let at = (((cum + c / 2.0) / per) as usize).min(days - 1);
+            slices[at].extend(item.iter().cloned());
+            cum += c;
+        }
+        let seconds: Vec<f64> = slices.iter().map(|s| cost_of(s)).collect();
+        if seconds.iter().all(|s| *s <= budget + 1e-6) || days >= most {
+            let slice = (day % days as u64) as usize;
+            let today = slices[slice].clone();
+            let plan = DailyPlan {
+                estimate,
+                days,
+                slice,
+                slice_seconds: seconds,
+                tests: today
+                    .iter()
+                    .map(|t| (units[t.0].label.clone(), t.1.clone()))
+                    .collect(),
+            };
+            return (plan, today);
+        }
+        days += 1;
+    }
 }

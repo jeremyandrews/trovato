@@ -726,7 +726,7 @@ in this order, never past the budget:
 3. the rest of them, in the same order, each that still fits at 5 runs.
 
 Anything left does not run on the pull request; the daily run (below) runs
-it. The gate prints the base seed, the estimate at the rules above, the
+it within seven days. The gate prints the base seed, the estimate at the rules above, the
 budget and how it was derived, and each group's tests, so
 `FLAKE_GATE_SEED=<seed> FLAKE_GATE_BUDGET=<budget> ./scripts/flake-gate.sh
 --time-budget` repeats the plan. The budget chooses what runs; it is not a
@@ -734,23 +734,40 @@ timeout, and the job's `timeout-minutes` only catches a hang.
 
 #### The daily run, and checking `main` by hand
 
-Every day at 00:37 UTC (the hour with the fewest CI runs) the workflow runs
-the full selection on `main`: it ignores the diff and selects what a change
-to every line of the shared fixture would (`./scripts/flake-gate.sh --all`
-locally), with the same sample of 40, run counts and seeds and no time
-budget, from the prebuilt binaries of `main`'s push CI run of its head; it
-takes hours. When it fails, its *Flake issues* job (the only job of the
-workflow that may write issues) opens an issue labelled `flake` for each
-failing test, naming the test, its target, the lane, the seed, the command
-that reproduces it and the run, or comments on the open `flake` issue that
-already names that test; a run that fails before any test does gets one
-issue saying so. It never pushes or changes code, and a run that passes
-opens and closes nothing. Close the issue with the fix.
+Every day at 00:37 UTC (the hour with the fewest CI runs) the workflow runs a
+slice of the full selection on `main` (`select=daily`, `flake-gate --daily`),
+from the prebuilt binaries of `main`'s push CI run of its head. The full
+selection is what a change to every line of the shared fixture would select
+(`--all`). At 20 runs it is about 25 hours of tests (run 50774764288: 65 to
+75 minutes a run), more than a hosted job's six, so the gate cuts it into
+seven slices (`DAILY_DAYS`) of at most four hours of estimated test time
+each (`DAILY_BUDGET`, the same estimate as a pull request's budget). If a
+slice would pass four hours there are more slices, with a warning. The
+slices follow a fixed order (target, then test; a target that runs whole
+beside its tests stays in one slice), cut where the running estimate crosses
+each seventh, so adding a test moves only the cut next to it. The day
+number (days since 1970-01-01, UTC) picks the slice (day mod slices) and
+seeds the shuffles, and the log prints the date, that seed, each slice's
+estimate, how many days a full pass takes and today's tests. Every test of
+the slice runs 20 times, so every test runs 20 times once in seven days,
+including what a pull request's budget left out. To repeat a day:
+`gh workflow run flake-gate.yml --ref main -f select=daily -f
+day=YYYY-MM-DD`.
 
-To run the same by hand: `gh workflow run flake-gate.yml --ref main -f
-select=all`. A dispatched run has no time budget unless `-f budget=auto` (as
-a pull request) or `-f budget=<seconds>` sets one, and opens issues only
-with `-f issues=true`. A pull request's gate ignores these inputs.
+When it fails, its *Flake issues* job (the only job of the workflow that may
+write issues) opens an issue labelled `flake` for each failing test, naming
+the test, its target, the lane, the seed, the command that reproduces it and
+the run. If an open `flake` issue already names that test, it comments there
+instead. A run that fails before any test does gets one issue saying so. It
+never pushes or changes code, and a run that passes opens and closes
+nothing. Close the issue with the fix.
+
+By hand, `gh workflow run flake-gate.yml --ref main -f select=all` runs the
+whole full selection with no budget (a sample of 40 at 20 runs, the rest at
+5), which takes longer than the job's six hours and is for its first runs. A
+dispatched run has no time budget unless `-f budget=auto` (as a pull request)
+or `-f budget=<seconds>` sets one, and opens issues only with `-f
+issues=true`. A pull request's gate ignores these inputs.
 
 ## The budgets
 

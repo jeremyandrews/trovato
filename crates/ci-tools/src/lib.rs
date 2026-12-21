@@ -12,7 +12,7 @@
 //!   ([`no_new_python`]).
 //! * `flake-gate`: the tests a change adds or changes run 20 times in two
 //!   shuffled lanes before it merges ([`flake_gate`]).
-//! * `flake-gate-issues`: the daily full flake gate run on `main` opens or
+//! * `flake-gate-issues`: the daily flake gate run on `main` opens or
 //!   comments on a `flake` issue for each test it finds failing
 //!   ([`flake_gate::issues`]).
 //! * `flake-lint`: no test skips where CI would report it green

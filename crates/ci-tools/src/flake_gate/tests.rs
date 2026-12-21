@@ -989,8 +989,7 @@ impl Fake {
             4,
             rerun,
             logs,
-            &Costs::default(),
-            None,
+            &Planner::Rules(Costs::default(), None),
             &mut out,
         )
         .map_err(|f| f.message)
@@ -1231,8 +1230,7 @@ impl Plan {
             4,
             "./scripts/flake-gate.sh",
             &self.logs(),
-            &Costs::default(),
-            None,
+            &Planner::Rules(Costs::default(), None),
             &mut out,
         )
         .map_err(|f| f.message)
@@ -1396,6 +1394,7 @@ fn the_arguments_parse_as_argparse_did() {
             prebuilt: Some("m.txt".into()),
             manifest_from: None,
             time_budget: false,
+            daily: false,
             test: None,
         })
     );
@@ -1408,6 +1407,7 @@ fn the_arguments_parse_as_argparse_did() {
             prebuilt: None,
             manifest_from: None,
             time_budget: false,
+            daily: false,
             test: None,
         })
     );
@@ -1420,6 +1420,7 @@ fn the_arguments_parse_as_argparse_did() {
             prebuilt: None,
             manifest_from: None,
             time_budget: false,
+            daily: false,
             test: None,
         })
     );
@@ -2154,8 +2155,7 @@ fn flake_budget_the_gate_runs_each_test_as_often_as_planned() {
             4,
             "./scripts/flake-gate.sh",
             &f2.logs(),
-            &Costs::default(),
-            Some(&b),
+            &Planner::Rules(Costs::default(), Some(&b)),
             &mut out,
         )
         .map_err(|f| f.message)
@@ -2416,4 +2416,132 @@ fn flake_local_a_named_test_resolves_to_its_target_or_package() {
         )
     );
     assert!(named_test_pick(&root, "no_such_target_test", "f").is_err());
+}
+
+// ── The daily run (B575am) ──────────────────────────────────────────────────
+
+#[test]
+fn flake_daily_dates_count_days_since_1970() {
+    assert_eq!(day_number("1970-01-01"), Some(0));
+    assert_eq!(day_number("2026-12-21"), Some(20_808));
+    assert_eq!(day_number("2000-03-01"), Some(11_017));
+    assert_eq!(day_number("2026-13-01"), None);
+    assert_eq!(day_number("yesterday"), None);
+    for d in [0, 11_016, 11_017, 20_808, 20_809, 40_000] {
+        assert_eq!(day_number(&date_of(d)), Some(d), "{d}");
+    }
+    assert_eq!(date_of(20_808), "2026-12-21");
+}
+
+/// A suite for the daily run: 30 light targets of 8 s (whole each run) and
+/// 40 tests of one heavy target, 2 s each a run.
+fn daily_units() -> Vec<Unit> {
+    let mut units: Vec<Unit> = (0..30)
+        .map(|i| {
+            plan_unit(
+                &format!("pkg light_{i:02}_test"),
+                &["a", "b"],
+                &[],
+                &["c"],
+                Some(8.0),
+                3,
+            )
+        })
+        .collect();
+    let heavy: Vec<String> = (0..40).map(|i| format!("h{i:02}")).collect();
+    let refs: Vec<&str> = heavy.iter().map(String::as_str).collect();
+    units.push(plan_unit(
+        "pkg heavy_test",
+        &refs,
+        &[],
+        &[],
+        Some(200.0),
+        100,
+    ));
+    units
+}
+
+fn daily(day: u64, budget: f64) -> (Vec<Unit>, super::plan::DailyPlan, String) {
+    let mut units = daily_units();
+    let mut out = Vec::new();
+    let plan = plan_daily(
+        &mut units,
+        day,
+        DAILY_DAYS,
+        budget,
+        &Costs::default(),
+        &mut out,
+    )
+    .unwrap();
+    (units, plan, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn flake_daily_slices_cover_every_test_once_over_the_stated_days_within_budget() {
+    // 30 x 8 s + 40 x 2 s a run, 20 runs: 6400 s; a day of 1000 s.
+    let budget = 1000.0;
+    let mut seen: std::collections::BTreeMap<(String, String), usize> = Default::default();
+    let (_, first, _) = daily(0, budget);
+    assert!((first.estimate - 6400.0).abs() < 1e-6, "{first:?}");
+    assert!(first.days >= DAILY_DAYS);
+    for day in 0..first.days as u64 {
+        let (units, plan, out) = daily(1000 + day, budget);
+        assert_eq!(plan.days, first.days, "a fixed number of days");
+        assert!(
+            out.contains(&format!("a full pass takes {} days", plan.days)),
+            "{out}"
+        );
+        assert!(out.contains(&format!("day seed {}", 1000 + day)), "{out}");
+        let planned = planned_seconds(&units, &Costs::default());
+        assert!(planned <= budget + 1e-6, "day {day}: {planned} s: {out}");
+        assert!((planned - plan.slice_seconds[plan.slice]).abs() < 1e-6);
+        for u in &units {
+            for (n, r) in &u.runs {
+                if *r > 0 {
+                    assert_eq!(*r, RUNS, "every test of the slice at RUNS");
+                    *seen.entry((u.label.clone(), n.clone())).or_default() += 1;
+                }
+            }
+        }
+    }
+    let every: usize = daily_units().iter().map(|u| u.selected.len()).sum();
+    assert_eq!(seen.len(), every, "every test once over the pass");
+    assert!(seen.values().all(|n| *n == 1), "and only once");
+}
+
+#[test]
+fn flake_daily_the_same_day_gives_the_same_slice_and_more_days_when_needed() {
+    let (a, pa, oa) = daily(20_808, 1000.0);
+    let (b, pb, ob) = daily(20_808, 1000.0);
+    assert_eq!(runs_of(&a), runs_of(&b));
+    assert_eq!(pa, pb);
+    assert_eq!(oa, ob);
+    assert!(oa.contains("daily run of 2026-12-21"), "{oa}");
+    let (_, next, _) = daily(20_809, 1000.0);
+    assert_eq!(
+        next.slice,
+        (pa.slice + 1) % pa.days,
+        "the next day, the next slice"
+    );
+    // A budget the suite outgrows at seven days: more days, said.
+    let (units, plan, out) = daily(3, 600.0);
+    assert!(plan.days > DAILY_DAYS, "{out}");
+    assert!(out.contains("no longer fits 7 days"), "{out}");
+    assert!(
+        planned_seconds(&units, &Costs::default()) <= 600.0 + 1e-6,
+        "{out}"
+    );
+}
+
+#[test]
+fn flake_daily_is_a_flag_of_the_full_selection() {
+    let argv: Vec<String> = ["--daily", "--prebuilt", "m.txt"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let Parsed::Run(a) = parse_args(&argv) else {
+        panic!("--daily parses");
+    };
+    assert!(a.daily && a.all, "{a:?}");
+    assert!(refused_outside_ci(&a, false), "the daily run is CI's");
 }

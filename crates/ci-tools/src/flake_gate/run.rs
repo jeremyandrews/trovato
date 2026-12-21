@@ -11,7 +11,7 @@ use std::time::Instant;
 use regex::Regex;
 
 use super::lex::read_text;
-use super::plan::{Budget, Costs, plan_runs};
+use super::plan::{Planner, plan_daily, plan_runs};
 use super::select::{Pick, workspace_packages};
 use super::{Fail, NEIGHBOUR_MAX_WEIGHT, RUNS};
 use crate::pystr::{re, shlex_join, shlex_quote, splitlines};
@@ -804,7 +804,8 @@ struct Failure {
     ran: usize,
 }
 
-/// Plans the runs ([`plan_runs`]: today's sample, or within `budget`), then
+/// Plans the runs ([`plan_runs`]: today's sample, or within a budget; or
+/// [`plan_daily`]: the daily run's slice), then
 /// runs each test as often as planned, at most [`RUNS`] times, in two lanes;
 /// 0 when every process passed. The first unit whose lanes fail ends the
 /// gate once both have exited: no further unit or run starts, and it returns
@@ -817,11 +818,26 @@ pub fn run_gate(
     threads: usize,
     rerun: &str,
     logs: &Logs,
-    costs: &Costs,
-    budget: Option<&Budget>,
+    planner: &Planner<'_>,
     out: &mut dyn Write,
 ) -> Result<i32, Fail> {
-    let (_, summary) = plan_runs(units, seed, costs, budget, out)?;
+    let summary = match planner {
+        Planner::Rules(costs, budget) => plan_runs(units, seed, costs, *budget, out)?.1,
+        Planner::Daily {
+            costs,
+            day,
+            days,
+            budget,
+        } => {
+            let p = plan_daily(units, *day, *days, *budget, costs, out)?;
+            format!(
+                "today's slice {} of {}, {} test(s) {RUNS} of {RUNS} runs",
+                p.slice + 1,
+                p.days,
+                p.tests.len()
+            )
+        }
+    };
     let total: usize = units.iter().map(|u| u.selected.len()).sum();
     let last_run = units
         .iter()
