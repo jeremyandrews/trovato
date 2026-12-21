@@ -1,8 +1,19 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-//! The admin coverage guard (B419h): every state changing handler outside
-//! `/api/` performs its change through `tools::invoke`, or is on the reviewed
-//! allowlist (`trovato_kernel::tools::surface_allowlist::ROUTES_ALLOWED`), or
-//! is on the `pending` list, which may only shrink.
+//! The admin coverage guard (B419h, B624a): every state changing handler
+//! outside `/api/` performs its change through `tools::invoke`, or is on the
+//! reviewed allowlist (`trovato_kernel::tools::surface_allowlist::ROUTES_ALLOWED`),
+//! or is one of the handlers that predate the rule, each a line of
+//! `tests/tools_coverage_pending.txt`.
+//!
+//! **Adding an admin write?** Put it on the invoker before you write the
+//! handler: declare a tool for just that action and call it from the handler
+//! through `routes::web_tool::run`. The recipe is "Adding an admin write" in
+//! `docs/design/tools-coverage.md`; `admin_field_access::save` and its tool
+//! `field_access_set` (`tools/content_type_ops.rs`) are the worked example. The
+//! pending list never gains a line: a handler that is not on it fails here, and
+//! `ci-check-pending-list` (crates/ci-tools) fails a change that adds a line.
+//! A converted or removed handler's line goes: the guard fails until it is
+//! deleted, and `UPDATE_TOOLS_COVERAGE=1` deletes it (it never adds one).
 //!
 //! The axum router cannot be asked for its routes, so the guard reads the
 //! source: every `.route(path, post(handler))` (and the `/user` account route
@@ -21,20 +32,13 @@ use std::path::PathBuf;
 use trovato_kernel::tools::registry;
 use trovato_kernel::tools::surface_allowlist::ROUTES_ALLOWED;
 
-/// The number of state changing handlers still on `pending`. It only goes
-/// down: when a domain moves onto the invoker, lower it to the count the test
-/// prints.
-// 139: main added `admin_site_plugins::turn_on` and `turn_off` (plugins domain) after the
-// item domain moved; they are two new pending entries, not growth from items.
-// 140: B358 adds `plugin_admin::plugin_settings_submit`, the plugin settings screen save, beside
-// `plugin_admin::toggle_plugin` on the same screen family; one new pending entry.
-// 146: B93b adds the six webhook admin writes (add, edit, delete, rotate, test event, redeliver),
-// new pending entries beside the redirect admin forms they are modelled on.
-// 148: the theme customise save and "Use this theme" are two more screen writes beside
-// `admin_appearance::appearance_submit`.
-// 149: B531 adds `admin_field_access::save`, the Field access screen save on a content type,
-// beside the other `admin_content_type` screen writes that are pending.
-const PENDING_MAX: usize = 149;
+/// The handlers that predate the rule and are not on the invoker yet, one
+/// `METHOD path file::handler` line each, sorted by path and method. The file
+/// only loses lines: see the module docs.
+const PENDING_LIST: &str = "tests/tools_coverage_pending.txt";
+
+/// Where an agent adding an admin write reads how to put it on the invoker.
+const RECIPE: &str = "docs/design/tools-coverage.md, section \"Adding an admin write\"";
 
 /// The domain order the prompts that follow take (also written in
 /// `docs/design/tools-coverage.md`).
@@ -635,6 +639,63 @@ fn pending_by_domain(entries: &[Entry]) -> BTreeMap<&'static str, usize> {
     by
 }
 
+/// The pending list's line for a handler.
+fn pending_line(e: &Entry) -> String {
+    format!(
+        "{} {} {}::{}",
+        e.method,
+        e.path,
+        e.file.trim_end_matches(".rs"),
+        e.handler
+    )
+}
+
+fn pending_list_path() -> PathBuf {
+    manifest().join(PENDING_LIST)
+}
+
+/// The list's file: its comment header (lines that start with `#`, and blank
+/// lines), and its handler lines in file order.
+fn read_pending_list() -> (Vec<String>, Vec<String>) {
+    let path = pending_list_path();
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{} cannot be read: {e}", path.display()));
+    let (mut header, mut lines) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        if lines.is_empty() && (line.starts_with('#') || line.trim().is_empty()) {
+            header.push(line.to_string());
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    (header, lines)
+}
+
+/// The order the list is kept in: by path, then method, then handler.
+fn list_order(line: &str) -> (String, String, String) {
+    let mut parts = line.splitn(2, ' ');
+    let method = parts.next().unwrap_or("").to_string();
+    let rest = parts.next().unwrap_or("");
+    let (path, handler) = rest.rsplit_once(' ').unwrap_or((rest, ""));
+    (path.to_string(), method, handler.to_string())
+}
+
+/// What the guard says about a state changing handler that is neither on the
+/// invoker, nor allowlisted, nor on the list. No number and no way round it:
+/// the one way out is the recipe.
+fn not_on_the_invoker_message(lines: &[String]) -> String {
+    format!(
+        "these state changing handlers do not go through tools::invoke:\n  {}\n\
+         Put each on the invoker: declare a tool for just that action and call it from the \
+         handler through routes::web_tool::run, as admin_field_access::save calls \
+         field_access_set. The recipe is in {RECIPE}. The pending list ({PENDING_LIST}) is \
+         the handlers from before the rule; it never gains lines. A handler that changes no \
+         site data at all (signing in, session plumbing) takes a reviewed entry in \
+         tools/surface_allowlist.rs::ROUTES_ALLOWED instead.",
+        lines.join("\n  ")
+    )
+}
+
 #[test]
 fn every_state_changing_handler_is_on_the_invoker_allowed_or_pending() {
     let entries = entries();
@@ -651,9 +712,10 @@ fn every_state_changing_handler_is_on_the_invoker_allowed_or_pending() {
         .iter()
         .filter(|e| e.status == Status::Covered)
         .count();
-    let pending: Vec<&Entry> = entries
+    let pending: BTreeSet<String> = entries
         .iter()
         .filter(|e| e.status == Status::Pending)
+        .map(pending_line)
         .collect();
     println!(
         "handlers: {}, covered: {covered}, allowlisted: {}, pending: {}",
@@ -664,18 +726,62 @@ fn every_state_changing_handler_is_on_the_invoker_allowed_or_pending() {
     for (domain, n) in pending_by_domain(&entries) {
         println!("  pending in {domain}: {n}");
     }
+
+    let (header, listed) = read_pending_list();
+    let listed_set: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
+
+    // A state changing handler that is not on the list: it must go on the invoker.
+    let unlisted: Vec<String> = pending
+        .iter()
+        .filter(|line| !listed_set.contains(line.as_str()))
+        .cloned()
+        .collect();
     assert!(
-        pending.len() <= PENDING_MAX,
-        "pending grew to {} (the checked in count is {PENDING_MAX}): a state changing handler \
-         must go through tools::invoke, or take a reviewed entry in \
-         tools/surface_allowlist.rs::ROUTES_ALLOWED",
-        pending.len()
+        unlisted.is_empty(),
+        "{}",
+        not_on_the_invoker_message(&unlisted)
     );
+
+    // A line whose handler is covered now, allowlisted, renamed or gone: it goes.
+    let stale: Vec<&String> = listed
+        .iter()
+        .filter(|line| !pending.contains(line.as_str()))
+        .collect();
+    if !stale.is_empty() && std::env::var_os("UPDATE_TOOLS_COVERAGE").is_some() {
+        // The one rewrite there is: lines go, none comes.
+        let kept: Vec<&String> = listed
+            .iter()
+            .filter(|line| pending.contains(line.as_str()))
+            .collect();
+        let mut text = String::new();
+        for line in header.iter().chain(kept) {
+            text.push_str(line);
+            text.push('\n');
+        }
+        std::fs::write(pending_list_path(), text).unwrap();
+        return;
+    }
+    assert!(
+        stale.is_empty(),
+        "{PENDING_LIST} names handlers that are no longer pending (on the invoker now, \
+         allowlisted, renamed or removed): delete these lines, or run \
+         UPDATE_TOOLS_COVERAGE=1 cargo test -p trovato-kernel --test tools_coverage_test, \
+         which deletes them:\n  {}",
+        stale
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n  ")
+    );
+
+    // One line per handler, in one order, so two changes that each delete a
+    // line touch only that line.
+    let mut sorted = listed.clone();
+    sorted.sort_by_key(|l| list_order(l));
+    sorted.dedup();
     assert_eq!(
-        pending.len(),
-        PENDING_MAX,
-        "pending shrank: lower PENDING_MAX to {}",
-        pending.len()
+        listed, sorted,
+        "{PENDING_LIST} must hold each line once, sorted by path, then method"
     );
 }
 
