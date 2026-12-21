@@ -188,6 +188,23 @@ fn cases() -> Vec<Case> {
         case("text_plain", text(), json!("Fish & <chips>")).html(&["Fish &amp; &lt;chips&gt;"]),
         case("text_formatted", FieldType::TextLong, long(body))
             .html(&["<strong>dawn</strong>", "Second paragraph."]),
+        // A table scrolls inside its own box, which a keyboard can focus
+        // and a screen reader names by the caption.
+        case(
+            "text_formatted",
+            FieldType::TextLong,
+            long("<table><caption>Tides at <em>\"Gorgona\"</em></caption><tr><td>1</td></tr></table>"),
+        )
+        .html(&[
+            "<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Tides at &quot;Gorgona&quot;\"><table><caption>",
+            "</table></div>",
+        ]),
+        case(
+            "text_formatted",
+            FieldType::TextLong,
+            long("<table><tr><td>1</td></tr></table>"),
+        )
+        .html(&["<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Table\"><table>"]),
         case("text_trimmed", text(), json!("one two three four five"))
             .settings(json!({ "length": 2, "unit": "words", "ellipsis": "…" }))
             .plan(&["one two…"])
