@@ -1311,7 +1311,7 @@ impl ItemService {
                 None => {
                     let view = self.stage_view().await?;
                     let from = view.default_stage();
-                    if from != LIVE_STAGE_ID && !self.may_move(&view, from, LIVE_STAGE_ID, user) {
+                    if from != LIVE_STAGE_ID && !Self::may_move(&view, from, LIVE_STAGE_ID, user) {
                         warn!(user_id = %user.id, "create refused: no transition to Live for a media item");
                         anyhow::bail!("access denied");
                     }
