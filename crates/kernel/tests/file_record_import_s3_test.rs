@@ -100,8 +100,8 @@ fn migration_tool(f: &Fixture) -> std::sync::Arc<dyn FileStorage> {
 async fn create_user(app: &TestApp) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO users (id, name, pass, mail, status, is_admin) \
-         VALUES ($1, $2, 'x', $3, 1, false)",
+        "INSERT INTO users (id, name, pass, mail, status) \
+         VALUES ($1, $2, 'x', $3, 1)",
     )
     .bind(id)
     .bind(format!("s3importer{}", id.simple()))

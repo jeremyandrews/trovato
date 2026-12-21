@@ -353,7 +353,7 @@ async fn network_list(
 /// Whether `user` may see `tenant`'s mail as its owner: the permission, and
 /// an active membership of the site. An administrator may see every site's.
 async fn owns_site(state: &AppState, user: &User, tenant: Uuid) -> anyhow::Result<bool> {
-    if user.is_admin {
+    if state.permissions().is_administrator(user).await {
         return Ok(true);
     }
     Ok(sqlx::query_scalar(

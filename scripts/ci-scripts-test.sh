@@ -2387,7 +2387,7 @@ while [ $# -gt 0 ]; do
   if [ "$1" = --jq ]; then filter=$2; shift 2; else shift; fi
 done
 case "$path" in
-  (*/artifacts\?name=prebuilt-tests) kind=artifacts ;;
+  (*/artifacts\?name=*) kind=artifacts ;;
   (*/attempts/*/jobs*) kind=jobs ;;
   (*/workflows/ci.yml/runs*) kind=runs ;;
   (*) kind=run ;;
@@ -2542,6 +2542,65 @@ echo "$READY" > "$WAIT_DIR/artifacts"
 expect "wait: --sha with two events finds the second's run" 0 wait_prebuilt --sha abc123 push,workflow_dispatch
 if [ "$(calls runs)" = 2 ] && [ "$(calls sleep)" = 0 ]; then pass "wait: asking both on the first poll"; else fail "wait: asking both on the first poll ($(calls runs) runs calls, $(calls sleep) sleeps)"; fi
 has "wait: and writes that run's id" "$WAIT_DIR/output" "run_id=77"
+
+# --or-build: the Flake gate's wait for the binaries other jobs built. An
+# artifact it cannot have is the gate's cue to build them, never an error.
+UNITS_READY='{"total_count":1,"artifacts":[{"id":6,"name":"prebuilt-unit-tests","expired":false,"created_at":"2026-12-14T16:16:45Z","updated_at":"2026-12-14T16:16:51Z","expires_at":"2099-12-15T16:16:51Z"}]}'
+UNITS_PAST='{"total_count":1,"artifacts":[{"id":6,"name":"prebuilt-unit-tests","expired":true,"created_at":"2020-12-14T16:16:45Z","updated_at":"2020-12-14T16:16:51Z","expires_at":"2020-12-15T16:16:51Z"}]}'
+UNITS_RUNNING='{"jobs":[{"name":"Build tests","conclusion":"success"},{"name":"Unit tests","conclusion":null}]}'
+UNITS_FAILED='{"jobs":[{"name":"Build tests","conclusion":"success"},{"name":"Unit tests","conclusion":"failure"}]}'
+or_build() { wait_prebuilt --artifact prebuilt-unit-tests --job "Unit tests" --or-build 7 ""; }
+
+wait_scenario or-build-ready
+echo "$UNITS_RUNNING" > "$WAIT_DIR/jobs"
+echo "$NONE" > "$WAIT_DIR/artifacts.1"
+echo "$UNITS_READY" > "$WAIT_DIR/artifacts"
+expect "wait --or-build: the named artifact once listed ends the wait" 0 or_build
+has "wait --or-build: it writes found=1" "$WAIT_DIR/output" "found=1"
+says "wait --or-build: and names the job it waited for" "s for Unit tests"
+
+wait_scenario or-build-other-name
+echo "$UNITS_RUNNING" > "$WAIT_DIR/jobs"
+echo "$READY" > "$WAIT_DIR/artifacts.1"
+echo "$UNITS_READY" > "$WAIT_DIR/artifacts"
+expect "wait --or-build: another artifact listed is not the one waited for" 0 or_build
+if [ "$(calls artifacts)" = 2 ]; then pass "wait --or-build: found on the second poll"; else fail "wait --or-build: found on the second poll ($(calls artifacts))"; fi
+
+wait_scenario or-build-failed-job
+echo "$UNITS_FAILED" > "$WAIT_DIR/jobs"
+echo "$UNITS_READY" > "$WAIT_DIR/artifacts.4"
+expect "wait --or-build: a job that failed after its upload still hands it over" 0 or_build
+has "wait --or-build: found" "$WAIT_DIR/output" "found=1"
+
+wait_scenario or-build-never
+echo "$UNITS_FAILED" > "$WAIT_DIR/jobs"
+expect "wait --or-build: the job ended and no artifact three polls on is no error" 0 or_build
+has "wait --or-build: it writes found=0" "$WAIT_DIR/output" "found=0"
+says "wait --or-build: and says the gate builds them" "::notice::no prebuilt-unit-tests from run 7 (Unit tests ended failure without it), so the flake gate builds those test binaries itself"
+if [ "$(calls artifacts)" = 6 ]; then pass "wait --or-build: after the third poll past the job's end"; else fail "wait --or-build: after the third poll past the job's end ($(calls artifacts))"; fi
+
+wait_scenario or-build-expired
+echo "$UNITS_PAST" > "$WAIT_DIR/artifacts"
+expect "wait --or-build: an expired artifact is no error" 0 or_build
+says "wait --or-build: and says it expired" "::notice::no prebuilt-unit-tests from run 7 (it has expired: it is kept a day)"
+has "wait --or-build: found=0" "$WAIT_DIR/output" "found=0"
+
+wait_scenario or-build-absent
+expect "wait --or-build: a run without the job is no error" 0 or_build
+says "wait --or-build: and says the run has no such job" "(run 7 has no job Unit tests)"
+
+wait_scenario or-build-timeout
+echo "$UNITS_RUNNING" > "$WAIT_DIR/jobs"
+TERM_AT=5
+expect "wait --or-build: the step's timeout is the gate's cue to build, not an error" 0 or_build
+TERM_AT=
+says "wait --or-build: saying what it last saw" "the wait reached the step's timeout; the last listing read none and Unit tests was not finished"
+has "wait --or-build: found=0" "$WAIT_DIR/output" "found=0"
+
+wait_scenario latest-attempt
+echo "$READY" > "$WAIT_DIR/artifacts.4"
+expect "wait: an empty ATTEMPT asks for the run's latest" 0 wait_prebuilt 7 ""
+if [ "$(calls run)" -ge 1 ]; then pass "wait: asking the run for it"; else fail "wait: asking the run for it"; fi
 
 # ── security-audit-issue.sh ──────────────────────────────────────────────────
 

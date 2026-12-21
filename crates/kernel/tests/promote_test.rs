@@ -140,14 +140,12 @@ async fn flags(app: &TestApp, id: Uuid) -> (i16, i16) {
 async fn bulk(app: &TestApp, cookies: &str, ip: &str, action: &str, id: Uuid) -> StatusCode {
     let (_, page) = get(app, cookies, "/admin/content", ip).await;
     // The list's bulk form; a viewer offered no bulk action has none, and
-    // the page's token with no build id is refused before the form is read.
+    // then the page carries no form token either: no token and no build id,
+    // which the permission check refuses before the form is read.
     let fields = if common::form_in(&page, "content_bulk_form").is_some() {
         common::form_fields(&page, "content_bulk_form")
     } else {
-        format!(
-            "_token={}&_form_build_id=",
-            urlencoding::encode(&token_in(&page))
-        )
+        "_token=&_form_build_id=".to_string()
     };
     let body = format!("{fields}&action={action}&ids%5B%5D={id}");
     post_form(app, cookies, "/admin/content/bulk", body, ip).await
@@ -222,6 +220,10 @@ fn a_new_item_takes_its_types_promote_and_sticky_defaults() {
         // The type's defaults are rewritten on its form: one copy at a time.
         PROMOTED_TYPE.hold().await;
         let app = shared_app().await;
+        // The type is one row every copy of this test sets and puts back: in
+        // two processes on one database, one copy's put-back could land
+        // between the other's save and its add form.
+        common::hold_across_processes(&app.db, PROMOTED).await;
         ensure_type(app, PROMOTED).await;
         let name = common::username("b158promadm");
         let cookies = app

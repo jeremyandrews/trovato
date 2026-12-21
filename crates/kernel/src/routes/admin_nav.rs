@@ -192,7 +192,7 @@ pub enum Gate {
     /// Whoever may create some content type: `create content`, or one
     /// `create {type} content`, as the "Add content" chooser asks.
     CreatesContent,
-    /// The site administrator (`users.is_admin`), as `require_admin` asks.
+    /// The site administrator (a holder of a role with `is_admin`), as `require_admin` asks.
     Administrator,
 }
 

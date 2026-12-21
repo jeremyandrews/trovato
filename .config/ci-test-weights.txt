@@ -81,6 +81,8 @@ trovato-kernel::admin_time_test 4.3
 trovato-kernel::admin_timers_test 4.9
 trovato-kernel::admin_translation_test 4.5
 trovato-kernel::admin_webhook_test 9.8
+trovato-kernel::administrator_role_migration_test 9.2
+trovato-kernel::administrator_role_test 12.2
 trovato-kernel::agent_guide_test 0.9
 trovato-kernel::ai_assistant_test 18.3
 trovato-kernel::ai_background_principal_test 0.6
@@ -313,7 +315,7 @@ trovato-kernel::pagefind_fragment_test 4.0
 trovato-kernel::password_policy_test 9.5
 trovato-kernel::password_reset_pages_test 3.8 0.7
 trovato-kernel::password_reset_test 4.0
-trovato-kernel::performance_test 153.6 0.1
+trovato-kernel::performance_test 42.2 0.1
 trovato-kernel::permission_grid_save_test 16.3
 trovato-kernel::permission_route_walk_test 178.3
 trovato-kernel::plugin_access_input_test 7.1

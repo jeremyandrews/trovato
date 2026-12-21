@@ -48,15 +48,34 @@ pub const PASSWORD: &str = "perf-site-password-0";
 /// claimed by [`claim_redis_db`]. `cache_test` has 12.
 const REDIS_DBS: [u32; 3] = [13, 14, 15];
 
+/// The advisory locks a process holds while it uses Redis database `db` and
+/// may empty it: this target's own, and the one `tenant_isolation_test`'s
+/// scale measurements hold around emptying theirs (14 and 15, see its
+/// `scale_redis_db_for`). Holding both, a performance site and a measurement
+/// never share a database, whichever target the other process runs.
+fn redis_db_locks(db: u32) -> [String; 2] {
+    [
+        format!("performance_site_redis_db_{db}"),
+        format!("tenant_isolation_test:scale redis {db}"),
+    ]
+}
+
+/// How long [`claim_redis_db`] waits for a database to come free: every one
+/// held means the other processes are running performance sites or scale
+/// measurements, each of which ends.
+const CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 /// The connection that holds this process's claim on its Redis database, for
 /// as long as the process runs: the claim is a PostgreSQL advisory lock, which
 /// the server drops when the connection goes with the process.
 static REDIS_CLAIM: tokio::sync::Mutex<Option<sqlx::PgConnection>> =
     tokio::sync::Mutex::const_new(None);
 
-/// Take the first of [`REDIS_DBS`] no other process running now has: a copy of
-/// this target in the other lane would otherwise flush the sessions and cache
-/// generation of this one.
+/// Take the first of [`REDIS_DBS`] no other process running now has, with
+/// every lock of [`redis_db_locks`]: a copy of this target in the other lane,
+/// or a scale measurement of `tenant_isolation_test` beside it, would
+/// otherwise flush the sessions and cache generations of this one, and every
+/// warm cache with them. Waits while all are held.
 async fn claim_redis_db() -> u32 {
     use sqlx::Connection;
 
@@ -64,19 +83,60 @@ async fn claim_redis_db() -> u32 {
     let mut conn = sqlx::PgConnection::connect(&url)
         .await
         .expect("connect to claim a performance Redis database");
-    for db in REDIS_DBS {
-        let claimed: bool =
-            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
-                .bind(format!("performance_site_redis_db_{db}"))
-                .fetch_one(&mut conn)
-                .await
-                .expect("claim a performance Redis database");
-        if claimed {
-            *REDIS_CLAIM.lock().await = Some(conn);
-            return db;
+    let deadline = std::time::Instant::now() + CLAIM_WAIT;
+    loop {
+        for db in REDIS_DBS {
+            let mut held = Vec::new();
+            for lock in redis_db_locks(db) {
+                let claimed: bool =
+                    sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
+                        .bind(&lock)
+                        .fetch_one(&mut conn)
+                        .await
+                        .expect("claim a performance Redis database");
+                if !claimed {
+                    break;
+                }
+                held.push(lock);
+            }
+            if held.len() == redis_db_locks(db).len() {
+                *REDIS_CLAIM.lock().await = Some(conn);
+                return db;
+            }
+            for lock in held {
+                sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+                    .bind(&lock)
+                    .execute(&mut conn)
+                    .await
+                    .expect("let go of a partly claimed Redis database");
+            }
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "every performance Redis database ({REDIS_DBS:?}) was in use by another process \
+             for {CLAIM_WAIT:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    panic!("every performance Redis database ({REDIS_DBS:?}) is in use by another process");
+}
+
+/// How long [`settle`] waits for the site's cache generation watcher before
+/// it fails the test: a bound for a watcher that has stopped, not a guess at
+/// how long a poll takes.
+const SETTLE_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Wait until the site has acted on every cache generation bump this process
+/// sent so far ([`trovato_kernel::cache::generation::settled`]): a write's
+/// bump clears the caches it names on the watcher's next poll, and a clear
+/// that landed between a warm visit's warm-up and its measured request would
+/// make that request read again. Event driven, so a slow runner waits longer
+/// rather than measuring early, and at once when nothing was written.
+async fn settle() {
+    assert!(
+        trovato_kernel::cache::generation::settled(SETTLE_WITHIN).await,
+        "the performance site's cache generation watcher did not act on this \
+         process's bumps within {SETTLE_WITHIN:?}"
+    );
 }
 
 /// The expectations directory.
@@ -404,7 +464,7 @@ impl PerfSite {
                 .await;
             let _ = to_bytes(response.into_body(), usize::MAX).await;
         }
-        super::settle_cache_generations().await;
+        settle().await;
 
         Self {
             app,
@@ -453,7 +513,7 @@ impl PerfSite {
     /// not land inside another test's measured request. Its session is kept
     /// by every cold start from now on, as the shared visitors' are.
     pub async fn member(&self, prefix: &str, password: &str) -> (uuid::Uuid, String, String) {
-        let _turn = self.one_at_a_time.lock().await;
+        let _turn = self.turn().await;
         let name = format!("{prefix}_{}", uuid::Uuid::now_v7().simple());
         self.app
             .create_test_user(&name, password, &format!("{name}@perf.example.test"))
@@ -479,7 +539,7 @@ impl PerfSite {
                     .filter_map(|kv| kv.trim().split_once('='))
                     .map(|(_, v)| v.to_string()),
             );
-        super::settle_cache_generations().await;
+        settle().await;
         (id, name, cookies)
     }
 
@@ -557,7 +617,7 @@ impl PerfSite {
         path: &str,
         json: serde_json::Value,
     ) -> Visit {
-        let _turn = self.one_at_a_time.lock().await;
+        let _turn = self.turn().await;
         // From a known cache state, as a cold visit is: tests run in parallel,
         // so whatever ran just before must not decide what this request finds
         // cached. The token page then warms the same caches every time.
@@ -569,7 +629,7 @@ impl PerfSite {
             .and_then(|start| html[start + marker.len()..].split('"').next())
             .unwrap_or_default()
             .to_string();
-        super::settle_cache_generations().await;
+        settle().await;
 
         let mut request = Request::post(path)
             .header("content-type", "application/json")
@@ -593,10 +653,10 @@ impl PerfSite {
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
         // The write bumps cache generations (a registration bumps the user
-        // cache), and the watcher acts on a bump up to 250 ms later: let it
+        // cache), and the watcher acts on a bump on its next poll: let it
         // land now, inside this turn, and not inside the next test's warm
         // visit, between its warm-up and its measured request.
-        super::settle_cache_generations().await;
+        settle().await;
         Visit {
             status,
             counts: Counts::of(&snapshot),
@@ -630,12 +690,10 @@ impl PerfSite {
         cold: bool,
         post: impl FnOnce(&str) -> Request<Body>,
     ) -> Written {
-        let _turn = self.one_at_a_time.lock().await;
+        let _turn = self.turn().await;
         if cold {
-            // Whatever ran before (a sign in, another test's write) may have
-            // bumped a cache generation: let that land now, before the page
-            // warms the caches, and not after.
-            super::settle_cache_generations().await;
+            // Whatever ran before (a sign in, another test's write) has
+            // landed: the turn is given settled.
             self.make_cold().await;
         }
         let mut get = Request::get(page);
@@ -667,7 +725,7 @@ impl PerfSite {
                 .insert("cookie", cookies.parse().expect("cookie header"));
         }
         if cold {
-            super::settle_cache_generations().await;
+            settle().await;
         }
 
         let started = std::time::Instant::now();
@@ -686,7 +744,7 @@ impl PerfSite {
         let elapsed = started.elapsed();
         // As in `submit`: the write's own cache generation bumps land inside
         // this turn, not inside the next test's measured request.
-        super::settle_cache_generations().await;
+        settle().await;
 
         Written {
             visit: Visit {
@@ -719,9 +777,21 @@ impl PerfSite {
         path: &str,
         extra_query: bool,
     ) -> Visit {
-        let _turn = self.one_at_a_time.lock().await;
+        let _turn = self.turn().await;
         self.visit_in_turn(page, visitor, caches, path, extra_query)
             .await
+    }
+
+    /// This test's turn on the site: no other test of the process visits,
+    /// submits or writes until the guard drops. Every write's cache
+    /// generation bumps, whoever made them and whether or not they held the
+    /// turn, have been acted on before it is given: a holder before may have
+    /// let go with its bumps on the way (a test holding the site
+    /// [`Self::alone`] lets go by dropping the guard, which cannot wait).
+    async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        let turn = self.one_at_a_time.lock().await;
+        settle().await;
+        turn
     }
 
     /// The site to one test alone until the guard drops: no other test
@@ -732,7 +802,7 @@ impl PerfSite {
     pub async fn alone(&self) -> Alone<'_> {
         Alone {
             site: self,
-            _turn: self.one_at_a_time.lock().await,
+            _turn: self.turn().await,
         }
     }
 
@@ -748,13 +818,19 @@ impl PerfSite {
         match caches {
             Caches::Cold => self.make_cold().await,
             Caches::Warm => {
+                // Warmed from empty, so every cache the page reads was loaded
+                // by the request just before: a cache kept for a time (the
+                // view counter's setting, 60 s) and loaded by an earlier test
+                // would otherwise expire between the two on a slow or busy
+                // machine and count its statement again.
+                self.make_cold().await;
                 self.request(visitor, path, false).await;
             }
         }
         // Writes made by the request before (a login, a view count) bump
-        // cache generations, and the watcher acts on a bump up to 250 ms
-        // later: let it, so it never lands inside the measured request.
-        super::settle_cache_generations().await;
+        // cache generations, and the watcher acts on a bump on its next
+        // poll: let it, so it never lands inside the measured request.
+        settle().await;
         let (status, snapshot, body) = self.request(visitor, path, extra_query).await;
         let key = format!("{page}.{}.{}", visitor.key(), caches.key());
         // The member's visits are signed in and the anonymous ones are not,
@@ -788,6 +864,26 @@ impl Alone<'_> {
             .visit_in_turn(page, visitor, caches, path, false)
             .await
     }
+}
+
+/// Run `cleanup` when the current test ends, holding the shared site
+/// [`PerfSite::alone`], and settle its writes before letting go: a cleanup
+/// runs after the test's body, outside its turn, and a write there would
+/// otherwise bump a cache generation inside another test's measured visit.
+/// For a cleanup that writes what a page reads through a cache (a site
+/// setting, a gather); one that only deletes rows of its own needs none.
+pub fn defer_cleanup_alone<F, Fut>(cleanup: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    super::defer_cleanup(move || async move {
+        let site = shared_site();
+        let alone = site.alone().await;
+        cleanup().await;
+        settle().await;
+        drop(alone);
+    });
 }
 
 /// The site every performance test in a binary shares.
