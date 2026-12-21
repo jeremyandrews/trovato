@@ -188,28 +188,38 @@ of its file name and applies pending ones in that order. Two files with one
 number fail every startup with a primary key error, which shows up as dozens of
 unrelated looking test failures. Versions used to be picked as the last one plus
 one, so two branches open at once picked the same one. The helper's version is
-the UTC time to the second (`date -u +%Y%m%d%H%M%S`) when that sorts after every
-existing version; while the newest version is dated in the future (`main` holds
-some dated 2026-12-31), it is the newest plus a random 1 to 3600 seconds. Either
-way it sorts after everything already there.
+the later of the UTC time to the second (`date -u +%Y%m%d%H%M%S`) and the newest
+existing version (`main` holds some dated 2026-12-31), plus a random 1 to 3600
+seconds. It sorts after everything already there, and two branches end up with
+one version only when they start from the same second, or the same newest
+version, and draw the same offset: 1 in 3600. The checks below catch that rare
+case.
 
-Two checks hold the rule:
+Three checks hold the rule:
 
 - `migration_versions_are_unique` (a unit test in
   `crates/kernel/src/migration_rule.rs`, so `cargo test --all --lib` runs it,
   without a database) fails when two files share a version, and names both.
+- `scripts/migration-version-check.sh --duplicates` does the same as the first
+  step of CI's Unit tests, Test and Coverage jobs, which run the kernel's test
+  suite against a database, so a shared version fails there with that message
+  instead of as the primary key error in every test.
 - `scripts/migration-version-check.sh`, in CI's Version Step job, fails a pull
-  request whose new migration does not sort after every migration on the `main`
-  it merges into, or that renames or removes one already there. That keeps the
+  request with a shared version, or whose new migration does not sort after
+  every migration on the `main` it merges into, or that renames or removes one already there. That keeps the
   order a fresh install applies them in equal to the order an upgraded database
   did.
 
-When either fails, after a rebase or a merge of `main`, renumber the migration
+When one fails, after a rebase or a merge of `main`, renumber the migrations
 your branch added, never one already on `main` (an installed database records
-its version):
+its version). Name the stale file and every migration of your branch that sorts
+after it; the helper gives them fresh versions in their present order, so one
+that alters a table still runs after the one that creates it, and it refuses to
+move an earlier file past a later one left behind. It needs `origin/main`, to
+tell your files from `main`'s, and the check's message gives the full command:
 
 ```sh
-./scripts/new-migration.sh --renumber crates/kernel/migrations/<your file>.sql
+./scripts/new-migration.sh --renumber crates/kernel/migrations/<your file>.sql [<your later file>.sql ...]
 ```
 
 The migration itself must still leave the previous release working; see

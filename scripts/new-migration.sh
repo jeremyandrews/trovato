@@ -1,36 +1,42 @@
 #!/usr/bin/env bash
 #
-# Write a new, empty kernel migration with a version no other branch picks, or
-# give a migration your branch added a fresh version.
+# Write a new, empty kernel migration with a version no other branch is likely
+# to pick, or give migrations your branch added fresh versions.
 #
-#   scripts/new-migration.sh <name>                 # crates/kernel/migrations/<version>_<name>.sql
-#   scripts/new-migration.sh --renumber <file>      # move your branch's migration to a fresh version
+#   scripts/new-migration.sh <name>                     # crates/kernel/migrations/<version>_<name>.sql
+#   scripts/new-migration.sh --renumber <file>...       # move your branch's migrations to fresh versions
 #
 # THE RULE (B623). sqlx records each kernel migration under the 14 digit number
 # before the first `_` of its file name and applies them in that order; two
 # files with one number fail every startup with a primary key error. Versions
 # used to be chosen by hand as the last one plus one, so two branches open at
 # once each took the same "next" number and the second to land broke every job.
-# The version is now:
+# The version is now the later of the current UTC time to the second
+# (`date -u +%Y%m%d%H%M%S`) and the newest existing version, plus a random 1 to
+# 3600 seconds, carried as a time (so 20261231003601 plus 90 s is
+# 20261231003731).
 #
-#   * the current UTC time to the second, `date -u +%Y%m%d%H%M%S`, when that
-#     sorts after every existing version;
-#   * otherwise, because `main` already holds versions dated in the future, the
-#     newest existing version plus a random 1 to 3600 seconds, carried as a
-#     time (so 20261231003601 plus 90 s is 20261231003731).
-#
-# Either way it sorts after every version in the tree, which keeps sqlx's order
-# on a fresh install equal to the order an upgraded database applied them in.
-# Two branches collide only when created in the same second, or, while the
-# newest version is still in the future, with chance 1 in 3600; the duplicate
-# version test (`migration_versions_are_unique`, crates/kernel/src/migration_rule.rs)
-# catches that in the pull request, before any database test runs.
+# It sorts after every version in the tree, which keeps sqlx's order on a fresh
+# install equal to the order an upgraded database applied them in. No scheme
+# without a shared counter makes two independent branches distinct by
+# construction; this one needs them to start from the same second (or the same
+# newest version, while that is dated in the future) and draw the same offset,
+# 1 in 3600. The window is an hour, not a day, because while `main`'s newest
+# version is in the future each landed migration moves it on by half the window
+# on average, and the real clock has to catch up. The rare collision left is
+# caught in the pull request, before any database test runs, by
+# `scripts/migration-version-check.sh --duplicates` and the unit test
+# `migration_versions_are_unique` (crates/kernel/src/migration_rule.rs).
 #
 # --renumber is how a branch fixes a collision or a version that no longer sorts
-# after `main` (scripts/migration-version-check.sh): it renames that file to a
-# fresh version (with `git mv` when tracked). It refuses a file already on
-# origin/main, since an installed database records those versions; renumber
-# only what your own branch added.
+# after `main` (scripts/migration-version-check.sh): it renames each file, in
+# their present order, to a fresh version (with `git mv` when tracked), so the
+# branch's migrations keep their order relative to each other. It refuses a file
+# already on origin/main, since an installed database records those versions,
+# and refuses when another migration of this branch sorts after the first file
+# named but is not named itself, since moving only the earlier one would run it
+# after the later. It needs origin/main to tell the branch's files from
+# `main`'s; fetch it first.
 #
 # For tests: MIGRATIONS_DIR (default crates/kernel/migrations), and
 # NEW_MIGRATION_NOW and NEW_MIGRATION_OFFSET to fix the clock and the random
@@ -49,7 +55,7 @@ die() {
 }
 
 usage() {
-    sed -n '3,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+    sed -n '3,7p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
@@ -110,25 +116,100 @@ newest_version() {
     echo "$newest"
 }
 
+# The version of a migration file name, or nothing when it has none.
+version_of() {
+    local base="${1##*/}" v
+    v="${base%%_*}"
+    case "$v" in
+        [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) echo "$v" ;;
+    esac
+}
+
 next_version() {
-    local now newest offset version
+    local now newest offset start version
     now="${NEW_MIGRATION_NOW:-$(date -u +%Y%m%d%H%M%S)}"
-    printf '%s\n' "$now" | grep -Eq '^[0-9]{14}$' || die "the clock gave '$now', not 14 digits"
+    [[ "$now" =~ ^[0-9]{14}$ ]] || die "the clock gave '$now', not 14 digits"
     newest="$(newest_version)"
-    if [ $((10#$now)) -gt "$newest" ]; then
-        version="$now"
-    else
-        offset="${NEW_MIGRATION_OFFSET:-$((RANDOM % 3600 + 1))}"
-        version="$(from_seconds $(($(to_seconds "$newest") + offset)))"
+    start="$(to_seconds "$now")"
+    if [ "$newest" -gt 0 ] && [ "$(to_seconds "$(printf '%014d' "$newest")")" -gt "$start" ]; then
+        start="$(to_seconds "$(printf '%014d' "$newest")")"
     fi
+    # Two draws of $RANDOM (0 to 32767 each), so the offset is close to uniform.
+    offset="${NEW_MIGRATION_OFFSET:-$(((RANDOM * 32768 + RANDOM) % 3600 + 1))}"
+    [[ "$offset" =~ ^[0-9]+$ ]] || die "the offset '$offset' is not a number"
+    version="$(from_seconds $((start + offset)))"
     [ $((10#$version)) -gt "$newest" ] ||
         die "computed $version, which does not sort after the newest version $newest"
     echo "$version"
 }
 
+# [[ =~ ]] anchors ^ and $ to the whole argument, so a name with a newline
+# in it fails here rather than reaching the file.
 check_name() {
-    printf '%s\n' "$1" | grep -Eq '^[a-z0-9]+(_[a-z0-9]+)*$' ||
+    [[ "$1" =~ ^[a-z0-9]+(_[a-z0-9]+)*$ ]] ||
         die "'$1' is not a name: lower case letters, digits and single underscores"
+}
+
+# Whether a path relative to the repository is on origin/main.
+on_main() {
+    git -C "$root" cat-file -e "origin/main:$1" 2> /dev/null
+}
+
+renumber() {
+    local file file_dir abs_dir rel v first_v="" first_file="" sorted f fv base rest version target missing=""
+    git -C "$root" rev-parse --verify --quiet origin/main > /dev/null ||
+        die "no origin/main to tell this branch's migrations from main's; run git fetch origin main"
+    abs_dir="$(cd "$dir" && pwd)"
+    for file in "$@"; do
+        [ -f "$file" ] || die "no file $file"
+        file_dir="$(cd "$(dirname "$file")" && pwd)"
+        [ "$file_dir" = "$abs_dir" ] || die "$file is not in $dir"
+        base="${file##*/}"
+        v="$(version_of "$base")"
+        [ -n "$v" ] && [ "${base#*_}" != "$base" ] || die "$base has no <version>_<name>.sql form"
+        rel="${abs_dir#"$root"/}/$base"
+        if on_main "$rel"; then
+            die "$rel is on origin/main; an installed database records its version, so it is never renumbered. Renumber the migration your branch added instead."
+        fi
+        if [ -z "$first_v" ] || [ $((10#$v)) -lt $((10#$first_v)) ]; then
+            first_v="$v"
+            first_file="$base"
+        fi
+    done
+    # The file names, sorted by version then name: the order sqlx applies them in.
+    sorted="$(for file in "$@"; do printf '%s\n' "${file##*/}"; done | sort -u)"
+    # Every other migration of this branch at or after the earliest named one
+    # has to move too, or it would now run before a migration it came after.
+    for f in "$abs_dir"/*.sql; do
+        [ -e "$f" ] || continue
+        base="${f##*/}"
+        fv="$(version_of "$base")"
+        [ -n "$fv" ] || continue
+        [ $((10#$fv)) -ge $((10#$first_v)) ] || continue
+        printf '%s\n' "$sorted" | grep -Fqx -- "$base" && continue
+        on_main "${abs_dir#"$root"/}/$base" && continue
+        missing="$missing $base"
+    done
+    if [ -n "$missing" ]; then
+        local all
+        all="$(printf '%s\n' "$sorted" $missing | sort -u | sed "s|^|${abs_dir#"$root"/}/|" | tr '\n' ' ')"
+        die "this branch's${missing} sorts after $first_file and is not being renumbered, so it would run first; renumber them together, in order: scripts/new-migration.sh --renumber ${all% }"
+    fi
+    while IFS= read -r base; do
+        [ -n "$base" ] || continue
+        rest="${base#*_}"
+        version="$(next_version)"
+        rel="${abs_dir#"$root"/}"
+        target="$abs_dir/${version}_$rest"
+        [ ! -e "$target" ] || die "$target already exists"
+        if git -C "$root" ls-files --error-unmatch "$rel/$base" > /dev/null 2>&1; then
+            git -C "$root" mv "$rel/$base" "$rel/${version}_$rest"
+        else
+            mv "$abs_dir/$base" "$target"
+        fi
+        echo "${target#"$root"/}"
+        # Each later file takes its version after this one's, so the order holds.
+    done <<< "$sorted"
 }
 
 [ $# -ge 1 ] || usage
@@ -137,27 +218,9 @@ check_name() {
 case "$1" in
     -h | --help) usage ;;
     --renumber)
-        [ $# -eq 2 ] || usage
-        file="$2"
-        [ -f "$file" ] || die "no file $file"
-        file_dir="$(cd "$(dirname "$file")" && pwd)"
-        [ "$file_dir" = "$(cd "$dir" && pwd)" ] || die "$file is not in $dir"
-        base="${file##*/}"
-        rest="${base#*_}"
-        [ "$rest" != "$base" ] || die "$base has no <version>_<name>.sql form"
-        rel="${file_dir#"$root"/}/$base"
-        if git -C "$root" rev-parse --verify --quiet origin/main > /dev/null &&
-            git -C "$root" cat-file -e "origin/main:$rel" 2> /dev/null; then
-            die "$rel is on origin/main; an installed database records its version, so it is never renumbered. Renumber the migration your branch added instead."
-        fi
-        version="$(next_version)"
-        target="$file_dir/${version}_$rest"
-        if git -C "$root" ls-files --error-unmatch "$rel" > /dev/null 2>&1; then
-            git -C "$root" mv "$rel" "${file_dir#"$root"/}/${version}_$rest"
-        else
-            mv "$file" "$target"
-        fi
-        echo "${target#"$root"/}"
+        [ $# -ge 2 ] || usage
+        shift
+        renumber "$@"
         ;;
     -*) usage ;;
     *)
