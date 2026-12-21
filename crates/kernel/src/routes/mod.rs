@@ -70,6 +70,7 @@ pub mod flash;
 pub mod front;
 pub mod gather;
 pub mod gather_admin;
+pub mod gather_export;
 pub mod gather_routes;
 pub mod health;
 pub mod helpers;
