@@ -3748,7 +3748,7 @@ its linked title only. `filtered_html` dropped `<caption>`.
   header style and the other two lists at 1440),
   `docs/images/bg27ga/cronaca-regions.png` (a labelled tile in every
   standard region, light and dark, at 1440 and 390) and
-  `docs/images/bg27ga/themes.png` (Foglio and Cronaca front pages side by
+  `docs/images/bg27ga/foglio-vs-cronaca.png` (Foglio and Cronaca front pages side by
   side, light and dark).
 
 ## Part (i), first half: what this run built
