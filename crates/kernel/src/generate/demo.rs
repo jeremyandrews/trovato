@@ -288,31 +288,42 @@ pub async fn seed(
         .map(|p| (p.name.as_str(), p.display_name.as_str(), false));
     for (name, display_name, admin) in people.chain([("demo_admin", "Demo administrator", true)]) {
         sqlx::query(
-            "INSERT INTO users (id, name, display_name, pass, mail, is_admin, status, created, \
-             pass_changed) VALUES ($1, $2, $3, $4, $2 || '@example.invalid', $5, 1, to_timestamp(1672531200), NOW())",
+            "INSERT INTO users (id, name, display_name, pass, mail, status, created, \
+             pass_changed) VALUES ($1, $2, $3, $4, $2 || '@example.invalid', 1, to_timestamp(1672531200), NOW())",
         )
         .bind(id(&format!("user:{name}")))
         .bind(name)
         .bind(display_name)
         .bind(&hash)
-        .bind(admin)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("writing the account {name}"))?;
+        if admin {
+            sqlx::query(
+                "INSERT INTO user_roles (user_id, role_id) \
+                 SELECT $1, id FROM roles WHERE is_admin AND tenant_id IS NULL AND name = 'administrator'",
+            )
+            .bind(id(&format!("user:{name}")))
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("giving {name} the administrator role"))?;
+        }
     }
     let created = crate::services::user::account_created_event(Uuid::nil(), None, "generate", true);
     // The database was empty, so these are exactly the accounts written above.
     crate::audit::record_for_each_account(
         &mut tx,
         &created,
-        "SELECT id FROM users WHERE NOT is_admin \
+        "SELECT id FROM users WHERE id NOT IN (SELECT ur.user_id FROM user_roles ur \
+         JOIN roles r ON r.id = ur.role_id WHERE r.is_admin) \
          AND id <> '00000000-0000-0000-0000-000000000000' ORDER BY 1",
     )
     .await?;
     crate::audit::record_for_each_account(
         &mut tx,
         &created.detail("admin", true),
-        "SELECT id FROM users WHERE is_admin",
+        "SELECT ur.user_id FROM user_roles ur JOIN roles r ON r.id = ur.role_id \
+         WHERE r.is_admin ORDER BY 1",
     )
     .await?;
     for (code, label) in [("it", "Italiano"), ("el", "Ελληνικά")] {

@@ -754,6 +754,8 @@ scheduled theme changes, settings import and export (BL candidates later).
 
 ### Colour and contrast (part (d))
 
+Stock uses palette tokens for its chrome. The header tints the header surface and the footer reverses page and text.
+
 - Each palette is designed in **OKLCH** for light and dark and defines these
   tokens per mode: `--page`, `--surface` (cards), `--surface-quote`,
   `--surface-code`, `--surface-header`, `--text`, `--text-muted`,
@@ -868,16 +870,8 @@ scheduled theme changes, settings import and export (BL candidates later).
     `--text-muted` sits on), with the least share of `--text` that reaches
     4.5:1 against every surface in both modes, declared once.
   - `--code-punctuation` is `--text` (`--gray-900`).
-
-  They are derived when the sheet compiles, never written in `theme.toml`.
-  The stock theme, which has one mode, gives `--code-l`, `--code-c`,
-  `--code-comment` and `--code-keyword` fixed values in `base.css`: its
-  `--primary` is `theme.css`'s #6366f1, which reads 4.27:1 on its greys, so
-  the keyword is its own indigo. They are held to 4.5:1 on the page and
-  card greys of `base.css` alone and of `base.css` under `theme.css`, and
-  on the darkest point of `theme.css`'s background mesh (#ecedfa, where
-  its first gradient's centre lies over the faint third, at any viewport;
-  stock's `pre` has no background, so code sits on the mesh). A test
+  Stock uses these same values in both modes. Without a site sheet,
+  administration pages use the component sheet defaults. A test
   holds every role of every palette, in both modes and with every
   accent of the colour vision test, to 4.5:1 on every surface, and asserts
   the sheet itself sets the values a palette must set. Tokens differ by hue
@@ -898,11 +892,10 @@ derived accent exactly as on a theme palette (the customise screen stores
 stored is the input; the palette is derived wherever it is needed
 (`theme/derive.rs`, pure functions), like the adjusted accent.
 
-A theme without palettes (stock) refuses them, as it refuses `palette`:
-its own CSS draws fixed colours (a frosted white header, a dark footer, the
-hero gradients) that no palette's tokens are checked against, so the
-derived `--gray-400` came out at about 2.4:1 on stock's footer. A theme's
-`[defaults]` may not set `custom_palette` either: a theme offers palettes
+Stock accepts the same three colours as Foglio. A theme based directly on
+stock that declares no palettes refuses them, as it refuses `palette`: its
+own CSS draws fixed colours that no palette's tokens are checked against.
+A theme's `[defaults]` cannot set `custom_palette`. A theme offers palettes
 by name, and own colours are the owner's.
 
 **Derivation.** In OKLCH, from the light page `P`, text `T` and accent `A`:
@@ -1368,7 +1361,7 @@ while BG27kb is still in progress; (n5) is the only part that waits on it.
   kernel schema does not have.
 - A child theme is no longer needed for brand colours on a theme with
   palettes: any site using it sets its own (`custom_palette`, "An owner's
-  own palette"); stock takes none. A child is still for
+  own palette"). A child is still for
   what settings cannot say: template overrides (a wordmark that is
   markup), its own CSS, options narrowed and defaults changed, and named
   palettes it offers to every site that uses it.
@@ -3474,7 +3467,7 @@ is not on `main` yet. syntect's default syntaxes have no TOML, so a fenced
 
 **Facts rechecked on `origin/main` at `eb290c31` (2026-12-16).** As the
 sections above describe them, with these differences from the task: the
-only shipped theme is Foglio (`bianco`, `seppia`, `inchiostro`), stock has
+only shipped theme is Foglio (`bianco`, `seppia`, `inchiostro`), stock originally had
 no palettes; the site role allowlist is by key
 (`SITE_ROLE_KEY_PREFIXES` = `theme_settings.`), not by option, so a site
 role already writes every option in its settings and nothing was added for
@@ -3498,10 +3491,7 @@ on for every theme with palettes.
   colours`, which no theme palette may hold, as its space is not allowed in
   one.
 - **Compiling:** `SheetPalette::new` takes the derived palette when the
-  settings hold one that derives, else the chosen theme palette. Stock
-  refuses own colours: compiled light only, as first built here, they left
-  its dark footer's text at about 2.4:1, and in dark mode
-  its frosted white header carried light text.
+  settings hold one that derives, else the chosen theme palette. Stock now uses the same path.
   `build_map_reusing` keys its shared palettes by theme, palette, accent
   and own colours, and keeps a site's derived palette across rebuilds while
   they are unchanged. `SheetPalette` also holds the code colours'
@@ -3649,7 +3639,7 @@ after the pairs.
   `--hero-fill`, a fixed dark fill the compiler keeps in both modes for the
   hero lens, so they stay dark on every palette and on own colours (the
   tiles inside them take the owner's surfaces). `harbour` links stock's
-  sheet and so keeps stock's dark footer gradient. Neither is a palette
+  sheet; stock's footer now reads its palette (below). The fill is not a palette
   colour.
 
 ## Part (i), first half: what this run built
@@ -4331,3 +4321,63 @@ a menu of that name.
   heading ids, the Italian page), `tests/theme_default_tiles_test.rs`, a
   `docs` row in `tenant_isolation_test.rs`'s menus and tiles test, and unit
   tests in `content/headings.rs` and `menu/docs.rs`.
+
+## Stock palette aware: what this run built
+
+Stock offers one palette, `stock`. The kernel derives it once from the
+original slate page, dark heading ink and indigo link colour. It checks
+the result under the same rules as an owner's colours. The footer uses
+the text colour as its background and the page colour for its text, so
+it keeps the body contrast ratio in either mode. The header mixes its
+surface with transparency.
+
+In light mode the palette keeps stock's white cards and header over the
+slate page; the derivation would step them darker. The sign in band
+reverses the same pair as the footer. Links in running text are
+underlined, so colour is not their only signal, and a submit button's
+label reads `--on-primary` in both modes. Stock's defaults keep the light
+scheme, since stock had no dark mode; an owner or a reader may choose dark,
+and the reader's scheme control now shows under stock's footer as it does
+under any theme with a palette.
+
+What moved with no own colours, light mode, each value as the browser
+draws it, with the alias table (`COMPONENT_ALIASES` in `compile.rs`) entry
+it now reads and the rule that sets it:
+
+| Stock name | Before | After | Reads | Rule |
+|---|---|---|---|---|
+| `--primary`, `-dark`, `-darker` | `#6366f1`, `#4f46e5`, `#4338ca` | `#514fd8` | `--accent` | 4.5:1 on every surface |
+| `--primary-light` | `#e0e7ff` | `#e1e6fc` | accent 15% into surface | focus ring tint |
+| `--primary-50` (nav hover fill) | `#eef2ff` | `#f8fafc` | `--page` | accent text keeps 4.5:1 on its fill |
+| `--gray-100` | `#f1f5f9` | `#ffffff` | `--surface` | surface step |
+| `--gray-200`, `--gray-300` (borders) | `#e2e8f0`, `#cbd5e1` | `#8c929d` | `--border` | 3:1 for an edge |
+| `--gray-400` | `#94a3b8` | `#424a5b` | `--text-faint` | 4.5:1 for text |
+| `--gray-500`, `--gray-600` | `#64748b`, `#475569` | `#363e4f` | `--text-muted` | 4.5:1 for text |
+| `--gray-700`, `--gray-800` (body) | `#334155`, `#1e293b` | `#0f172a` | `--text` | 7:1 for body text |
+| `--success`, `--warning`, `--danger` | `#10b981`, `#f59e0b`, `#ef4444` | `#06320c`, `#734c00`, `#a12628` | `--ok`, `--warn`, `--error` | 4.5:1 for state text |
+| amber `--accent`, `-dark`, `-light` | `#f59e0b`, `#d97706`, `#fef3c7` | `#514fd8`, `#734c00`, `#f1ece6` | accent, warn, warn notice | as above |
+| `--teal-dark`, `--teal-light` | `#0d9488`, `#ccfbf1` | `#06320c`, `#e4e9e4` | ok, ok notice | as above |
+| `--rose`, `--rose-light` | `#f43f5e`, `#ffe4e6` | `#a12628`, `#f8eae8` | error, error notice | as above |
+
+Unchanged: `--gray-50` (`#f8fafc`, the page), `--gray-900` (`#0f172a`, the
+text), white cards and header.
+
+Gradients, each now one token: the brand name, current link and primary
+button (`#6366f1` to `#a78bfa`) take the accent; the hero and dark home
+panel (`#0f172a` to `#312e81`) take `--text`; the home cards take accent,
+warn, ok and error; the messages take their notice fill. The footer
+(`#0f172a` to `#020617`) takes `--text`: no token lies beyond the text
+colour, and `color-mix()` only blends between two. The body mesh
+(`rgba(99,102,241,.08)` and two fainter washes over the page) is gone: it
+tints the ground under every body text by an amount no palette rule
+checks, which at the 4.5:1 floor for muted text an owner's colours may
+reach, and a background image leaves axe unable to decide any text on it.
+Text on the hero and home panels that was white at 50 to 80% opacity is
+the solid page colour. The contact sheet is
+`docs/images/bg87c/stock.png`: main, then the branch with no own colours,
+then the four owner sets (with the device's scheme), light and dark at
+1440 and 390.
+
+A theme based directly on stock supplies its own palette list because
+it replaces the stock stylesheet. Its children still inherit that list.
+Compiler revision 5 refreshes cached site sheets.

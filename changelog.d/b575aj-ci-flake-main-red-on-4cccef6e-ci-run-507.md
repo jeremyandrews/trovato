@@ -1,0 +1,1 @@
+`gather_batch_test` went over its 150 s CI target budget because every test took the file's serial lock before seeding its own rows and building its apps, so the tests waiting on it were charged for that work; the lock now covers only the export work, the fixture app no longer builds the shared app first, and the test accounts are removed when their tests end.

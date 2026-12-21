@@ -571,7 +571,9 @@ them. It prints the selection, then runs it:
   file's module), at `--test-threads` of the
   machine's cores, in a shuffled order: libtest's `--shuffle-seed`, one per
   lane and run, from one base seed it prints.
-- One failure fails the gate, which stops after that run and prints the test,
+- One failure fails the gate, which stops as soon as both lanes of the unit
+  (the binary and target) that failed have exited, starting no further unit
+  or run, and prints the test,
   whether it was selected or beside the selection, the run, the lane, the
   seed, the whole command that reproduces it and the output; every process's
   output stays in a directory of its own, which it names (in CI, the job's
@@ -596,10 +598,29 @@ request CI's Markdown filter skips still reports it. It runs the flake lint
 and the gate's own tests (`cargo test -p trovato-ci-tools flake_`), selects,
 and stops there in a few minutes, the toolchain and `crates/ci-tools` built,
 when nothing is selected; otherwise it waits for the CI
-run of the same commit and runs from its Build tests' prebuilt binaries, as a
-Test shard does (`scripts/ci-wait-prebuilt.sh`), with the Test job's services and
-switches (pgvector, the Pagefind CLI, MinIO), and builds only a selected unit
-test. Locally, `./scripts/pre-commit-check.sh --full` runs it last; it builds
+run of the same commit and runs from the binaries that run built, with the
+Test job's services and switches (pgvector, the Pagefind CLI, MinIO),
+compiling no test:
+
+- Build tests' integration targets (`prebuilt-tests`), as a Test shard does
+  (`scripts/ci-wait-prebuilt.sh`);
+- and only when the selection needs them, each from the job that already
+  builds it, as an artifact of its own uploaded before that job runs its
+  tests: the root workspace's unit tests from Unit tests
+  (`prebuilt-unit-tests`), `cluster_test` from Cluster
+  (`prebuilt-cluster-test`), the Pagefind harness from Pagefind Harness
+  (`prebuilt-pagefind-harness`). Each job writes its manifest lines from
+  cargo's own messages (`flake-gate --manifest-from`: `unit <package>
+  <executable>` for a unit test binary, `test ...` as Build tests writes for
+  a target), and the gate appends them to Build tests' manifest. None of them
+  is in Build tests, which every Test shard waits on.
+
+One of those three the run cannot give (expired after its day, or its job
+ended without it) is not an error: the wait prints a notice, the gate prints
+`note: the prebuilt manifest has no ...  so the gate builds ...` and builds
+those binaries itself with `cargo test --no-run`, as it built every one of
+them before (10 to 21 minutes a run, runs 50740777214 and 50700361186), so a
+re-run after the artifacts expired still works. Locally, `./scripts/pre-commit-check.sh --full` runs it last; it builds
 what it selected and needs Postgres and Redis (`DATABASE_URL`, `REDIS_URL`)
 when it selected an integration test. `--select-only` prints the selection
 alone. The proof that it catches each cause is

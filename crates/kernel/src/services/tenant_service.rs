@@ -193,14 +193,14 @@ pub async fn create_site_with_new_owner(
 }
 
 /// Move the free network account `source` to the site `tenant`: whether it
-/// was free. Free is a default tenant account with no administrator flag, no
+/// was free. Free is a default tenant account with no administrator role, no
 /// network role and no row of the network's it authored or owns; the
 /// seeded network membership goes with the move.
 async fn adopt_account(tx: &mut sqlx::PgConnection, source: Uuid, tenant: Uuid) -> Result<bool> {
     use crate::models::tenant::DEFAULT_TENANT_ID;
     let moved = sqlx::query(
         "UPDATE users SET tenant_id = $2 \
-         WHERE id = $1 AND tenant_id = $3 AND NOT is_admin AND service_kind IS NULL \
+         WHERE id = $1 AND tenant_id = $3 AND service_kind IS NULL \
            AND NOT EXISTS (SELECT 1 FROM user_roles WHERE user_id = $1) \
            AND NOT EXISTS (SELECT 1 FROM item WHERE author_id = $1) \
            AND NOT EXISTS (SELECT 1 FROM item_revision WHERE author_id = $1) \
@@ -382,8 +382,8 @@ async fn create_site_inner(
     };
     if !adopted {
         sqlx::query(
-            "INSERT INTO users (id, name, pass, mail, is_admin, display_name, tenant_id) \
-             VALUES ($1, $2, '', $3, FALSE, $4, $5)",
+            "INSERT INTO users (id, name, pass, mail, display_name, tenant_id) \
+             VALUES ($1, $2, '', $3, $4, $5)",
         )
         .bind(owner_user_id)
         .bind(&owner_name)

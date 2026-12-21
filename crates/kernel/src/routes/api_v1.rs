@@ -103,6 +103,7 @@ pub fn kernel_api_for(upload_body_limit: usize) -> ApiRoutes {
         .merge(super::api_stage::api())
         .merge(super::gather::api())
         .merge(super::batch::api())
+        .merge(super::gather_export::api())
         .merge(super::api_token::api())
         .merge(super::api_tools::api())
         .merge(super::api_ai_assist::api())

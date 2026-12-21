@@ -6,7 +6,7 @@
 //! `administer text formats`; every form goes through `FormService`.
 //!
 //! Which roles may use a format is the `use <format>` permission on each role,
-//! the same grant the permission grid shows. A non-superuser may grant or
+//! the same grant the permission grid shows. A non-administrator may grant or
 //! revoke it only when they hold it themselves, as on the grid.
 
 use super::flash;
@@ -98,13 +98,12 @@ async fn role_grants(
     Ok(grants)
 }
 
-/// Whether `user` may change who holds `permission`: a superuser always, and
-/// anyone else only for a permission they hold themselves.
+/// Whether `user` may change who holds `permission`: an administrator always (`can` is true for
+/// one), and anyone else only for a permission they hold themselves.
 async fn may_grant(state: &AppState, user: &User, permission: &str) -> bool {
-    user.is_admin
-        || super::helpers::user_context_for(state, user)
-            .await
-            .can(permission)
+    super::helpers::user_context_for(state, user)
+        .await
+        .can(permission)
 }
 
 // =============================================================================

@@ -4,7 +4,9 @@
 # once per release), scripts/changelog-check.sh (a change carries a fragment,
 # and a release fold is recognised as one), scripts/provenance-check.sh (a
 # provenance comment names a release that has shipped or is next) and
-# scripts/image-version.sh (the version Docker Publish tags an image with). Each
+# scripts/image-version.sh (the version Docker Publish tags an image with), and
+# scripts/new-migration.sh and scripts/migration-version-check.sh (a kernel
+# migration version is unique and sorts after the base's). Each
 # case builds a throwaway git repository holding a copy of the scripts, a
 # Cargo.toml, a CHANGELOG.md and a changelog.d/, so it needs no network, no
 # database and no build; it runs in a second or two.
@@ -309,6 +311,202 @@ commit_all "the first change after the release raises the version"
 image "Cargo.toml raised to 0.107.0: a prerelease of 0.107.0" refs/heads/main 0.107.0-nightly.3 false
 git_q checkout -q -b other v0.106.0
 image "a tag not reachable from HEAD is not counted from" refs/heads/other 0.106.1-nightly.0 false
+
+# ── new-migration.sh and migration-version-check.sh (B623) ───────────────────
+
+# A repository whose `main` holds three kernel migrations, the newest dated in
+# the future, and a branch `work` cut from it. Leaves the shell on `work`.
+migration_fixture() {
+    local dir="$WORK/$1"
+    rm -rf "$dir"
+    mkdir -p "$dir/scripts" "$dir/crates/kernel/migrations"
+    cd "$dir"
+    cp "$ROOT/scripts/new-migration.sh" "$ROOT/scripts/migration-version-check.sh" scripts/
+    git_q init -q -b main
+    for f in 20260101000000_a 20261201199001_b 20261231003601_c; do
+        echo "-- $f" > "crates/kernel/migrations/$f.sql"
+    done
+    git_q add -A
+    git_q commit -q -m "main"
+    git_q checkout -q -b work
+}
+
+# new_migration <name> <now> <offset>: run the helper with a fixed clock.
+new_migration() {
+    NEW_MIGRATION_NOW=$2 NEW_MIGRATION_OFFSET=$3 scripts/new-migration.sh "$1"
+}
+
+# names <name> <expected file list>: the migrations directory holds exactly these.
+names() {
+    local got
+    got="$(cd crates/kernel/migrations && ls | tr '\n' ' ')"
+    if [ "$got" = "$2 " ]; then pass "$1"; else
+        fail "$1"
+        echo "     wanted: $2"
+        echo "     got:    $got"
+    fi
+}
+
+migration_fixture helper
+new_migration later 20270102030405 7 > /dev/null
+names "helper: the UTC time plus the random offset when now sorts after every version" \
+    "20260101000000_a.sql 20261201199001_b.sql 20261231003601_c.sql 20270102030412_later.sql"
+migration_fixture helper-future
+new_migration soon 20261220120000 90 > /dev/null
+names "helper: the newest plus a random offset, carried as a time, when now sorts before it" \
+    "20260101000000_a.sql 20261201199001_b.sql 20261231003601_c.sql 20261231003731_soon.sql"
+migration_fixture helper-carry
+rm crates/kernel/migrations/20261231003601_c.sql
+new_migration carry 20261120120000 3600 > /dev/null
+names "helper: an out of range field in the newest carries (minute 90 is 20:30)" \
+    "20260101000000_a.sql 20261201199001_b.sql 20261201213001_carry.sql"
+expect "helper: refuses a name that is not lower case words" 1 \
+    new_migration Bad-Name 20270102030405 1
+expect "helper: refuses an offset that would not sort after the newest" 1 \
+    new_migration zero 20261120120000 0
+
+migration_fixture check-pass
+new_migration mine 20261220120000 90 > /dev/null
+git_q add -A
+git_q commit -q -m "a migration from the helper"
+expect "check: a branch migration after main's newest passes" 0 scripts/migration-version-check.sh main
+
+migration_fixture check-stale
+new_migration mine 20261220120000 90 > /dev/null
+git_q add -A
+git_q commit -q -m "mine"
+git_q checkout -q main
+NEW_MIGRATION_NOW=20261220120000 NEW_MIGRATION_OFFSET=600 scripts/new-migration.sh theirs > /dev/null
+git_q add -A
+git_q commit -q -m "another branch landed a later one"
+git_q checkout -q work
+git_q merge -q --no-edit main
+expect "check: a branch migration below one that landed on main meanwhile fails" 1 \
+    scripts/migration-version-check.sh main
+grep -q "scripts/new-migration.sh --renumber crates/kernel/migrations/20261231003731_mine.sql" "$WORK/out" &&
+    pass "check: the failure names the branch's file and how to renumber it" ||
+    fail "check: the failure names the branch's file and how to renumber it"
+git_q update-ref refs/remotes/origin/main main
+expect "helper: --renumber refuses a migration already on origin/main" 1 \
+    scripts/new-migration.sh --renumber crates/kernel/migrations/20261231004601_theirs.sql
+NEW_MIGRATION_NOW=20261220120000 NEW_MIGRATION_OFFSET=5 \
+    scripts/new-migration.sh --renumber crates/kernel/migrations/20261231003731_mine.sql > /dev/null
+git_q commit -q -m "renumbered"
+names "helper: --renumber moves the branch's own file after the newest" \
+    "20260101000000_a.sql 20261201199001_b.sql 20261231003601_c.sql 20261231004601_theirs.sql 20261231004606_mine.sql"
+expect "check: the renumbered branch passes" 0 scripts/migration-version-check.sh main
+
+migration_fixture check-rename
+git_q mv crates/kernel/migrations/20261231003601_c.sql crates/kernel/migrations/20261231009999_c.sql
+git_q commit -q -m "renumber one on main"
+expect "check: renaming a migration already on main fails" 1 scripts/migration-version-check.sh main
+
+migration_fixture check-malformed
+echo "-- x" > crates/kernel/migrations/2027_short.sql
+git_q add -A
+git_q commit -q -m "a hand-made name"
+expect "check: a new file without a 14 digit version fails" 1 scripts/migration-version-check.sh main
+
+# Two independent checkouts, one base, one clock second: the random offset, not
+# the clock, separates them. Twenty draws from 3600 are all equal with chance
+# 3600^-19, so this does not flake; a helper that used the clock alone gives
+# one version twenty times.
+migration_fixture helper-same-second
+versions=""
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    rm -rf "$WORK/same-second-$i"
+    cp -R crates/kernel/migrations "$WORK/same-second-$i"
+    out="$(MIGRATIONS_DIR="$WORK/same-second-$i" NEW_MIGRATION_NOW=20270102030405 scripts/new-migration.sh mine)"
+    versions="$versions ${out##*/}"
+done
+distinct="$(printf '%s\n' $versions | sort -u | wc -l | tr -d ' ')"
+if [ "$distinct" -gt 1 ]; then
+    pass "helper: checkouts made in the same second from one base draw different versions"
+else
+    fail "helper: checkouts made in the same second from one base draw different versions"
+    echo "     got:$versions"
+fi
+migration_fixture helper-future-same-second
+versions=""
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    rm -rf "$WORK/future-$i"
+    cp -R crates/kernel/migrations "$WORK/future-$i"
+    out="$(MIGRATIONS_DIR="$WORK/future-$i" NEW_MIGRATION_NOW=20261220120000 scripts/new-migration.sh mine)"
+    versions="$versions ${out##*/}"
+done
+distinct="$(printf '%s\n' $versions | sort -u | wc -l | tr -d ' ')"
+if [ "$distinct" -gt 1 ]; then
+    pass "helper: checkouts from one base whose newest is in the future draw different versions"
+else
+    fail "helper: checkouts from one base whose newest is in the future draw different versions"
+    echo "     got:$versions"
+fi
+
+migration_fixture helper-multiline
+expect "helper: refuses a name with a second line" 1 \
+    new_migration "$(printf 'ok_name\nSELECT 1;')" 20270102030405 1
+names "helper: a refused name writes no file" \
+    "20260101000000_a.sql 20261201199001_b.sql 20261231003601_c.sql"
+
+migration_fixture helper-no-origin
+new_migration mine 20261220120000 90 > /dev/null
+expect "helper: --renumber refuses without origin/main to tell the branch's files from main's" 1 \
+    scripts/new-migration.sh --renumber crates/kernel/migrations/20261231003731_mine.sql
+expect "helper: --renumber without origin/main refuses even a file on main" 1 \
+    scripts/new-migration.sh --renumber crates/kernel/migrations/20261231003601_c.sql
+names "helper: a refused --renumber moves nothing" \
+    "20260101000000_a.sql 20261201199001_b.sql 20261231003601_c.sql 20261231003731_mine.sql"
+
+# A branch creates a table at A and alters it at B; `main` lands one between.
+migration_fixture renumber-order
+new_migration create_t 20261220120000 100 > /dev/null
+new_migration alter_t 20261220120000 300 > /dev/null
+git_q add -A
+git_q commit -q -m "create then alter"
+git_q checkout -q main
+new_migration between 20261220120000 200 > /dev/null
+git_q add -A
+git_q commit -q -m "main landed one between"
+git_q update-ref refs/remotes/origin/main main
+git_q checkout -q work
+git_q merge -q --no-edit main
+expect "check: a branch's earlier migration below one main landed fails" 1 \
+    scripts/migration-version-check.sh main
+grep -q "scripts/new-migration.sh --renumber crates/kernel/migrations/20261231003741_create_t.sql crates/kernel/migrations/20261231004241_alter_t.sql" "$WORK/out" &&
+    pass "check: it says to renumber the later branch migration with it, in order" ||
+    fail "check: it says to renumber the later branch migration with it, in order"
+expect "helper: --renumber refuses to move the earlier file past the later one" 1 \
+    scripts/new-migration.sh --renumber crates/kernel/migrations/20261231003741_create_t.sql
+grep -q "20261231004241_alter_t.sql" "$WORK/out" &&
+    pass "helper: the refusal names the file to renumber with it" ||
+    fail "helper: the refusal names the file to renumber with it"
+NEW_MIGRATION_NOW=20261220120000 NEW_MIGRATION_OFFSET=5 scripts/new-migration.sh --renumber \
+    crates/kernel/migrations/20261231004241_alter_t.sql crates/kernel/migrations/20261231003741_create_t.sql > /dev/null
+git_q commit -q -m "renumbered both"
+names "helper: --renumber of both keeps create before alter" \
+    "20260101000000_a.sql 20261201199001_b.sql 20261231003601_c.sql 20261231003921_between.sql 20261231004246_create_t.sql 20261231004251_alter_t.sql"
+expect "check: the renumbered branch passes" 0 scripts/migration-version-check.sh main
+
+# git quotes a path holding a double quote unless asked for -z; a quoted one
+# would end in `"` and slip past a check for `.sql`.
+migration_fixture check-quoted
+echo "-- x" > 'crates/kernel/migrations/20260102000000_odd".sql'
+git_q add -A
+git_q commit -q -m "a stale migration with a quote in its name"
+expect "check: a new file with an unusual name fails" 1 scripts/migration-version-check.sh main
+
+migration_fixture check-duplicate
+new_migration mine 20261220120000 90 > /dev/null
+cp crates/kernel/migrations/20261231003731_mine.sql crates/kernel/migrations/20261231003731_also.sql
+git_q add -A
+git_q commit -q -m "two branch migrations with one version"
+expect "check: two files sharing a version fail" 1 scripts/migration-version-check.sh main
+expect "check --duplicates: two files sharing a version fail" 1 scripts/migration-version-check.sh --duplicates
+grep -q "crates/kernel/migrations/20261231003731_also.sql and crates/kernel/migrations/20261231003731_mine.sql" "$WORK/out" &&
+    pass "check --duplicates: the failure names both files" ||
+    fail "check --duplicates: the failure names both files"
+git_q rm -q crates/kernel/migrations/20261231003731_also.sql
+expect "check --duplicates: one file per version passes" 0 scripts/migration-version-check.sh --duplicates
 
 echo
 if [ "$FAILS" -eq 0 ]; then

@@ -141,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 122 tables: 85 site, 19 both, 18 operator (item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
+**Counts.** 123 tables: 85 site, 20 both, 18 operator (item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -170,6 +170,7 @@ so 29 are open.
 | `config_stage_association` | site | `stage_id` | via stage | V12 | no `tenant_id` |
 | `config_translation` | site | none | `tenant_id` | V18 | plugin `trovato_config_translation` |
 | `data_export_job` | both | `tenant_id` (nullable) | not exported | - | expired before a move; archives under `data-export/` |
+| `gather_export_job` | both | `tenant_id` (nullable) | not exported | - | background gather exports; expire 24 hours after they finish, parts under `data-export/gather/` |
 | `doc_ingest_mapping` | site | none | `tenant_id` | V26 | plugin `trovato_doc_ingest`; keyed by item type |
 | `doc_ingest_status` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_doc_ingest` |
 | `editing_lock` | site | `tenant_id` (trigger) | not exported | - | plugin `trovato_content_locking`; transient |
@@ -443,7 +444,8 @@ within each group by what breaks a move.
   keeps replaying its own erasures on a restored backup. Part S26.
 - **V4. Network assignments applied on every site. Closed by BG56:**
   `models/role.rs` `Role::get_user_permissions` still reads `user_roles` with
-  no site filter, and `permissions.rs` still honours `users.is_admin`, but
+  no site filter, and `permissions.rs` honours a network role's `is_admin`
+  only off a site (BG94; it was `users.is_admin` before), but
   since BG56 only default tenant accounts hold either (triggers on
   `user_roles`), and they do not sign in on a site's host. Part S1 (BG56);
   S2 asserts it on a site host.
@@ -1209,7 +1211,7 @@ would reuse.
 
 ## What S3 built
 
-`crates/kernel/src/tenant_scope/inventory.rs` holds the `### Tables` table as code: `TABLES` names every table a kernel or in tree plugin migration creates with its kind (`Site`, `Both`, `Operator`, `Fixture`), its export key, its violation and which hand kept list it is in, and `EXPORT_ORDER` lists the 104 site and both tables parents first. Counts: 85 site, 19 both, 18 operator, 9 fixture. One correction: `item_embed_state` was missing here (the design counted 82 site). `item.current_revision_id` and `item_revision.item_id` reference each other, so the order writes `item` first and `DEFERRED_REFERENCES` names that one edge.
+`crates/kernel/src/tenant_scope/inventory.rs` holds the `### Tables` table as code: `TABLES` names every table a kernel or in tree plugin migration creates with its kind (`Site`, `Both`, `Operator`, `Fixture`), its export key, its violation and which hand kept list it is in, and `EXPORT_ORDER` lists the 105 site and both tables parents first. Counts: 85 site, 20 both, 18 operator, 9 fixture. One correction: `item_embed_state` was missing here (the design counted 82 site). `item.current_revision_id` and `item_revision.item_id` reference each other, so the order writes `item` first and `DEFERRED_REFERENCES` names that one edge.
 
 The guard is a unit test that scans every `CREATE TABLE` in `crates/kernel/migrations/` and `plugins/*/migrations/` (minus tables a later migration drops, renames followed). It needs no database, so it covers `item_embeddings` and the plugins whose migrations a scratch `trovato migrate` does not run. It fails naming each table the registry lacks or names without a migration. `PER_SITE_TABLES`, `SITE_TAGGED_TABLES`, `PLUGIN_SITE_TABLES`, `KERNEL_WRITTEN_TABLES` and `NETWORK_ONLY_TABLES` stay constants (the callers use them as slices); a test checks each against the registry flags, so none can drift. Deriving them is left for the part that makes a table per site and changes its list.
 
@@ -1875,7 +1877,7 @@ become unique per site too. The amendments below are the history of parts 2,
 belongs to one tenant" below). One thing below still changes: on a site's
 host a user's effective roles are the site's own only, their assignments on
 the site plus the site's `authenticated user` (or, signed out, its
-`anonymous user`). Since BG56 no network assignment and no `users.is_admin`
+`anonymous user`). Since BG56 no network assignment and no network role with `is_admin`
 reaches a site host, because only network accounts hold them and they do not
 sign in there; the network's implicit roles still add the network only
 grants they hold (`use ai`) on every site (V5). Part S2 ends that: a network
@@ -1900,8 +1902,8 @@ with roles and assignments optionally scoped to a site:
   sites may each have a `jeremy`, and they are two accounts. Every id stays a
   UUID and a site's accounts point only at rows of that site, so a site can
   move to another install with its accounts. The network's administrators
-  (`users.is_admin`, roles assigned network wide in `user_roles`) are default
-  tenant accounts: they administer sites from the main site and the CLI,
+  (the `administrator` role and other roles assigned network wide in `user_roles`) are default
+  tenant accounts: they administer sites from the network host and the CLI,
   and do not sign in on a site's host. A site's people hold its roles through
   `user_tenant_role`. Triggers keep it so: a network role is assigned to a
   default tenant account only, a membership or site role to an account of that
@@ -1952,7 +1954,7 @@ with roles and assignments optionally scoped to a site:
   without touching any other site. A network only permission cannot be held
   by a site role, so the network's two roles still grant those (`use ai`) on
   every site; only what a site role may hold moves. An account's own network
-  roles still apply on every site, and `is_admin` is unchanged. The site's
+  roles still apply on every site, and a network role's `is_admin` grants nothing on a site's host (BG94). The site's
   `authenticated user` role is read in the statement that reads the
   account's assignments on the site, and its `anonymous user` role in the
   one statement that read the network's for the anonymous visitor, so a load

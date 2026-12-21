@@ -37,6 +37,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use uuid::Uuid;
 
+mod export;
+pub use export::{ExportPlan, ExportRefusal, ExportWindow};
+
 /// Maximum nesting depth for Gather relationship includes.
 ///
 /// Prevents unbounded JOIN chains from plugins writing deep relationship
@@ -1844,6 +1847,41 @@ impl GatherService {
             Some(rc) => Self::check_term_category_filter(&resolved_definition, rc)?,
             None => None,
         };
+        // A viewer who may not see a field must not steer a listing by it: an
+        // exposed filter or a sort on that field would show its values in
+        // which rows match and in what order (B531).
+        if record_ctx.is_none()
+            && !plain_rows
+            && let (Some(items), Some(item_type)) = (
+                self.item_access.get(),
+                resolved_definition.item_type.clone(),
+            )
+        {
+            let named = |field: &str| field.strip_prefix("fields.").map(str::to_string);
+            let asked: Vec<String> = resolved_definition
+                .filters
+                .iter()
+                .filter(|f| f.exposed)
+                .filter_map(|f| named(&f.field))
+                .chain(
+                    resolved_definition
+                        .sorts
+                        .iter()
+                        .filter_map(|s| named(&s.field)),
+                )
+                .collect();
+            if !asked.is_empty() {
+                let decisions = items
+                    .field_access_decisions(&viewer, &item_type, &asked, "view")
+                    .await;
+                let denied =
+                    |field: &str| named(field).is_some_and(|n| decisions.get(&n) == Some(&false));
+                resolved_definition
+                    .filters
+                    .retain(|f| !(f.exposed && denied(&f.field)));
+                resolved_definition.sorts.retain(|s| !denied(&s.field));
+            }
+        }
         // An owned vocabulary's terms are not for a viewer who may not read it
         // (B189): no rows and no total, the same answer as a missing one.
         if let Some(category) = &term_category
@@ -1918,75 +1956,18 @@ impl GatherService {
             ..final_definition
         };
 
-        // Each field read through its kind's reader, the expression its index
-        // covers (B207). A record gather's fields are its own columns.
-        let (field_kinds, tag_fields) = if record_ctx.is_none() && builder_def.base_table == "item"
-        {
-            self.load_content_type(builder_def.item_type.as_deref())
-                .await;
-            self.field_reading(builder_def.item_type.as_deref())
-        } else {
-            (HashMap::new(), HashSet::new())
-        };
-        let (served, type_gin) = match (&record_ctx, builder_def.item_type.as_deref()) {
-            (None, Some(t)) if builder_def.base_table == "item" => self.served(t),
-            _ => (HashSet::new(), false),
-        };
-
-        // Group rules (B298a) inside the query, from the same rule source the
-        // post fetch `check_access` pass reads. `None` when no group type
-        // governs the queried item types: the SQL is then what it was.
-        let group_predicate = match self.item_access.get() {
-            Some(items)
-                if record_ctx.is_none() && !plain_rows && builder_def.base_table == "item" =>
-            {
-                let queried = builder_def.item_type.clone().map(|t| vec![t]);
-                let predicate = items
-                    .group_rules()
-                    .predicate_expr("view", &viewer, queried.as_deref())
-                    .await?;
-                // A network wide gather on the network host lists every
-                // site's rows, but the rules it reads are the network's
-                // types alone: a row a site's own group type governs is left
-                // out, failing closed (hosted tenancy part 7).
-                let crosses_sites = builder_def.network_wide
-                    && crate::tenant_scope::current().is_some_and(|scope| scope.network_host);
-                if crosses_sites && !crate::group::skips_group_facts(&viewer) {
-                    Some(crate::group::GroupPredicate::outside_site_types(predicate))
-                } else {
-                    predicate
-                }
-            }
-            _ => None,
-        };
-
         // Build and execute queries (per_page clamped to the maximum above)
         let per_page = requested.min(max_page);
-        // In `host` mode every gather over a per site table lists the
-        // request's site only, unless it is network wide and this request is
-        // on the network host: a definition that says nothing fails closed.
-        // A `category_term` gather reads `category_tag`, a per site table,
-        // so its terms are the request's site's too. (The network's workflow
-        // stages, which the category API also shows a site, are not listed
-        // on a site: failing closed.)
-        let tenant_filter = crate::tenant_scope::current().filter(|scope| {
-            let kernel_table = record_ctx
-                .as_ref()
-                .is_none_or(|rc| rc.name == CATEGORY_TERM_RECORD_TYPE)
-                && crate::tenant_scope::is_per_site_table(&builder_def.base_table);
-            // A plugin table declared per site, a record type's included, is
-            // the request's site's on a site's own host (BG54a).
-            let declared = !scope.network_host
-                && crate::tenant_scope::is_declared_site_table(
-                    &builder_def.base_table.to_ascii_lowercase(),
-                );
-            (kernel_table || declared) && !(builder_def.network_wide && scope.network_host)
-        });
-        // Joins onto a per site table are the request's site's whatever the
-        // base table is: a shared base row (a redirect, a record) must not
-        // lead to another site's tag or item.
-        let join_filter = crate::tenant_scope::current()
-            .filter(|scope| !(builder_def.network_wide && scope.network_host));
+        let (builder, tag_fields) = self
+            .query_builder(
+                builder_def,
+                record_ctx.as_ref(),
+                plain_rows,
+                &viewer,
+                stage_ids,
+                context,
+            )
+            .await?;
         // A tag page reads `item_tag_index` by cursor (BG11 part 7): no
         // count, no page number. Only from its first page or a cursor: a
         // numbered page past the first (an old link), and a page offset past
@@ -2002,30 +1983,12 @@ impl GatherService {
             && display.layout.offset == 0
             && from_cursor
         {
-            super::tag_cursor::plan(&builder_def, stage_ids, |name| tag_fields.contains(name))
+            super::tag_cursor::plan(builder.definition(), stage_ids, |name| {
+                tag_fields.contains(name)
+            })
         } else {
             None
         };
-        let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
-        if let Some(scope) = tenant_filter {
-            builder = builder.with_tenant(scope.tenant);
-        } else if let Some(scope) = join_filter {
-            builder = builder.with_join_tenant(scope.tenant);
-        }
-        let builder = builder
-            .with_group_predicate(group_predicate)
-            .with_extensions(self.extensions.clone())
-            .with_language(context.language.clone())
-            .with_viewer(context.viewer.clone())
-            .with_record_published(record_ctx.as_ref().and_then(|c| c.published_column.clone()))
-            .with_field_kinds(field_kinds)
-            .with_served(served, type_gin)
-            .with_access_fields(
-                self.item_access
-                    .get()
-                    .map(|items| items.access_field_declarations())
-                    .unwrap_or_default(),
-            );
 
         // Execute count and main queries with a statement timeout for safety.
         // Use a transaction so SET LOCAL applies correctly and resets on commit/rollback.
@@ -2566,6 +2529,108 @@ impl GatherService {
         Ok(definition)
     }
 
+    /// The query builder for `builder_def`, with everything a read of it as
+    /// `viewer` needs: the field kinds and indexes, the group rules and the
+    /// site's walls. A page reads through it and so does a background export.
+    async fn query_builder(
+        &self,
+        builder_def: QueryDefinition,
+        record_ctx: Option<&RecordContext>,
+        plain_rows: bool,
+        viewer: &UserContext,
+        stage_ids: &[Uuid],
+        context: &QueryContext,
+    ) -> Result<(GatherQueryBuilder, HashSet<String>)> {
+        // Each field read through its kind's reader, the expression its index
+        // covers (B207). A record gather's fields are its own columns.
+        // The tag fields come back with the builder, for a tag page's cursor
+        // plan (BG11 part 7).
+        let (field_kinds, tag_fields) = if record_ctx.is_none() && builder_def.base_table == "item"
+        {
+            self.load_content_type(builder_def.item_type.as_deref())
+                .await;
+            self.field_reading(builder_def.item_type.as_deref())
+        } else {
+            (HashMap::new(), HashSet::new())
+        };
+        let (served, type_gin) = match (record_ctx, builder_def.item_type.as_deref()) {
+            (None, Some(t)) if builder_def.base_table == "item" => self.served(t),
+            _ => (HashSet::new(), false),
+        };
+
+        // Group rules (B298a) inside the query, from the same rule source the
+        // post fetch `check_access` pass reads. `None` when no group type
+        // governs the queried item types: the SQL is then what it was.
+        let group_predicate = match self.item_access.get() {
+            Some(items)
+                if record_ctx.is_none() && !plain_rows && builder_def.base_table == "item" =>
+            {
+                let queried = builder_def.item_type.clone().map(|t| vec![t]);
+                let predicate = items
+                    .group_rules()
+                    .predicate_expr("view", viewer, queried.as_deref())
+                    .await?;
+                // A network wide gather on the network host lists every
+                // site's rows, but the rules it reads are the network's
+                // types alone: a row a site's own group type governs is left
+                // out, failing closed (hosted tenancy part 7).
+                let crosses_sites = builder_def.network_wide
+                    && crate::tenant_scope::current().is_some_and(|scope| scope.network_host);
+                if crosses_sites && !crate::group::skips_group_facts(viewer) {
+                    Some(crate::group::GroupPredicate::outside_site_types(predicate))
+                } else {
+                    predicate
+                }
+            }
+            _ => None,
+        };
+
+        // In `host` mode every gather over a per site table lists the
+        // request's site only, unless it is network wide and this request is
+        // on the network host: a definition that says nothing fails closed.
+        // A `category_term` gather reads `category_tag`, a per site table,
+        // so its terms are the request's site's too. (The network's workflow
+        // stages, which the category API also shows a site, are not listed
+        // on a site: failing closed.)
+        let tenant_filter = crate::tenant_scope::current().filter(|scope| {
+            let kernel_table = record_ctx.is_none_or(|rc| rc.name == CATEGORY_TERM_RECORD_TYPE)
+                && crate::tenant_scope::is_per_site_table(&builder_def.base_table);
+            // A plugin table declared per site, a record type's included, is
+            // the request's site's on a site's own host (BG54a).
+            let declared = !scope.network_host
+                && crate::tenant_scope::is_declared_site_table(
+                    &builder_def.base_table.to_ascii_lowercase(),
+                );
+            (kernel_table || declared) && !(builder_def.network_wide && scope.network_host)
+        });
+        // Joins onto a per site table are the request's site's whatever the
+        // base table is: a shared base row (a redirect, a record) must not
+        // lead to another site's tag or item.
+        let join_filter = crate::tenant_scope::current()
+            .filter(|scope| !(builder_def.network_wide && scope.network_host));
+        let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
+        if let Some(scope) = tenant_filter {
+            builder = builder.with_tenant(scope.tenant);
+        } else if let Some(scope) = join_filter {
+            builder = builder.with_join_tenant(scope.tenant);
+        }
+        let builder = builder
+            .with_group_predicate(group_predicate)
+            .with_extensions(self.extensions.clone())
+            .with_language(context.language.clone())
+            .with_viewer(context.viewer.clone())
+            .with_record_published(record_ctx.and_then(|c| c.published_column.clone()))
+            .with_field_kinds(field_kinds)
+            .with_served(served, type_gin)
+            .with_access_fields(
+                self.item_access
+                    .get()
+                    .map(|items| items.access_field_declarations())
+                    .unwrap_or_default(),
+            );
+        Ok((builder, tag_fields))
+    }
+
     /// Item-access enforcement with the D-26 over-fetch/geometric-backfill loop.
     ///
     /// Fetches candidate rows in rank order starting at the page's raw offset and
@@ -3042,26 +3107,13 @@ impl GatherService {
             // (deny). The authoritative check_access catches plugin denies,
             // the authenticated role tier the SQL predicate omits, and group
             // rules again, as defence in depth.
-            let groups = if group_aware {
-                Some(items.group_prefetch(tx, &batch_items, "view", viewer).await)
-            } else {
-                None
-            };
+            let access =
+                access::ViewAccess::prepare(items, viewer, tx, &batch_items, group_aware).await;
             for (row, item) in batch.into_iter().zip(&batch_items) {
                 if planner.page_full() {
                     break;
                 }
-                let allowed = match (item, &groups) {
-                    (Some(item), Some(groups)) => items
-                        .check_access_prefetched(item, "view", viewer, groups)
-                        .await
-                        .unwrap_or(false),
-                    (Some(item), None) => items
-                        .check_access(item, "view", viewer)
-                        .await
-                        .unwrap_or(false),
-                    (None, _) => false,
-                };
+                let allowed = access.allows(item.as_ref()).await;
                 let kept = planner.offer(item.as_ref().map_or(Uuid::nil(), |i| i.id), allowed);
                 if kept && let Some(item) = item {
                     visible.push(row);

@@ -263,13 +263,18 @@ async fn list_content(
 
     let content_types = state.content_types().list_all().await;
 
-    // The targets the bulk move offers. Every stage: whether a user may move an
-    // item there is decided per item when the action runs.
-    let stages = match state.items().stage_view().await {
-        Ok(view) => view.stages().to_vec(),
+    // Every stage, for the Stage column, and the targets the bulk move offers:
+    // the stages the viewer may move some item to, by the rule that decides
+    // each move (`ItemService::stages_movable_to`). Each selected item's move
+    // is still decided when the action runs.
+    let (stages, move_targets) = match state.items().stage_view().await {
+        Ok(view) => (
+            view.stages().to_vec(),
+            crate::content::ItemService::stages_movable_to(&view, &viewer),
+        ),
         Err(e) => {
             tracing::warn!(error = %e, "stage list for the bulk move failed");
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
     };
 
@@ -313,16 +318,20 @@ async fn list_content(
     // The bulk select's options, from the registry: only the actions the
     // viewer may take, the same question the bulk handler asks again. The labels
     // are English sources the form templates translate. A move is offered
-    // only when there is a stage to move to.
+    // only when there is a stage the viewer may move something to, and the
+    // target select only with an action that needs it.
+    let mut offers_move = false;
     let bulk_options: Vec<(String, String)> = state
         .batch_executor()
         .registry()
         .offered(&viewer)
-        .filter(|action| !action.needs_stage() || !stages.is_empty())
+        .filter(|action| !action.needs_stage() || !move_targets.is_empty())
+        .inspect(|action| offers_move |= action.needs_stage())
         .map(|action| (action.name.clone(), action.label.clone()))
         .collect();
-    let stage_options: Vec<(String, &str)> = stages
+    let stage_options: Vec<(String, &str)> = move_targets
         .iter()
+        .filter(|_| offers_move)
         .map(|s| (s.id.to_string(), s.label.as_str()))
         .collect();
     // The bulk form, when the list has rows and the viewer may take an action.
@@ -1782,7 +1791,7 @@ async fn show_batch(
 
     let id = uuid::Uuid::parse_str(id?).ok()?;
     let operation = state.batch().get(id).await.ok().flatten()?;
-    if operation.owner_id != viewer.id && !viewer.is_admin() {
+    if operation.owner_id != viewer.id && !viewer.is_network_admin() {
         return None;
     }
     let progress = &operation.progress;
