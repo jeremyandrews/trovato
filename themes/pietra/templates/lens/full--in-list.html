@@ -1,0 +1,17 @@
+{% import "macros/pietra.html" as pietra -%}
+<article class="lens lens--full lens--full-in-list lens--full--{{ item.type }} story">{#
+  A whole story in a `full` list: its lead photo (`field_image`) above the
+  title, the byline under the title, the rest of the story, then the way to
+  its comments. A story without `field_image` has no photo slot; images in
+  its body stay where the author put them.
+#}
+{%- for region in display.lens.regions %}{% for part in region.items %}{% if part.kind == "field" and part.field.field == "field_image" %}
+<div class="story__photo">{{ part.field.html | safe }}</div>{# SAFE: the image look's output, drawn and escaped by the display plan #}
+{%- endif %}{% endfor %}{% endfor %}
+<h2 class="lens__title"><a href="{{ item.url }}">{{ item.title }}</a></h2>
+{{ pietra::byline(author=author | default(value=false), created=item.created | default(value=false)) }}
+<div class="story__body">
+{%- for region in display.lens.regions %}{% for part in region.items %}{% if part.kind == "group" %}{{ part.group.html | safe }}{% elif part.field.field != "field_image" %}{{ part.field.html | safe }}{% endif %}{% endfor %}{% endfor -%}
+</div>{# SAFE: part.group.html and part.field.html are the display plan's drawn markup #}
+<p class="story__comments"><a href="{{ item.url }}#comments">{{ t(s="Comments") }}<span class="visually-hidden">: {{ item.title }}</span></a></p>
+</article>

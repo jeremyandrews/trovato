@@ -1,0 +1,26 @@
+{% extends "page.html" %}
+
+{# The kernel's comment pages, with the reply form labelled by whom it
+   answers: "Reply to <name>" when the comment has a named author. #}
+
+{% block page_body %}
+<div class="comment-page comment-page--{{ mode }}">
+    <h1 id="comment-page-title">{% if mode == "reply" and comment.author_name %}{{ t(s="Reply to {name}", name=comment.author_name) }}{% else %}{{ page_title }}{% endif %}</h1>
+    <p class="comment-page__item"><a href="{{ item_path }}">{{ t(s="On {title}", title=item_title) }}</a></p>
+
+    {% if comment %}{% set shown = comment %}{% set shown_class = "" %}{% set shown_heading = 2 %}
+    {% include "elements/comment-single.html" %}
+    {% endif %}
+
+    {% if preview %}{% set shown = preview %}{% set shown_class = "comment--preview" %}{% set shown_heading = 3 %}
+    <section class="comment-preview" aria-labelledby="comment-preview-heading">
+        <h2 id="comment-preview-heading">{{ t(s="Preview comment") }}</h2>
+        {% include "elements/comment-single.html" %}
+    </section>
+    {% endif %}
+
+    <section class="comment-page__form" aria-labelledby="comment-page-title">
+    {{ comment_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
+    </section>
+</div>
+{% endblock %}

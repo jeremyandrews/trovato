@@ -1,0 +1,18 @@
+{% import "macros/pietra.html" as pietra -%}
+<article class="item item--{{ item.type }}">{#
+  A story on its own page: the lead photo (`field_image`) above the title,
+  the byline under it, then the story. Without `field_image` there is no
+  photo slot. Otherwise as the kernel's `lens/full.html`.
+#}
+{%- for region in display.lens.regions %}{% for part in region.items %}{% if part.kind == "field" and part.field.field == "field_image" %}
+<div class="story__photo">{{ part.field.html | safe }}</div>{# SAFE: the image look's output, drawn and escaped by the display plan #}
+{%- endif %}{% endfor %}{% endfor %}
+    <header class="item__header">
+        {% if not display.page_heading %}<h1 class="item__title">{{ item.title }}</h1>{% endif %}
+        {{ pietra::byline(author=author | default(value=false), created=item.created | default(value=false)) }}
+    </header>
+    <div class="item__content">
+{%- for region in display.lens.regions %}{% for part in region.items %}{% if part.kind == "group" %}{{ part.group.html | safe }}{% elif part.field.field != "field_image" %}{{ part.field.html | safe }}{% endif %}{% endfor %}{% endfor -%}
+{{ plugin_output | safe }}
+    </div>{# SAFE: part.group.html and part.field.html are the display plan's drawn markup; plugin_output is cleaned by display::plugin_output::sanitize #}
+</article>

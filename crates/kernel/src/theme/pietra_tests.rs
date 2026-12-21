@@ -133,7 +133,8 @@ fn each_comment_carries_its_writers_initials() {
         "pietra",
         "elements/comments.html",
         json!({
-            "total": 1, "item_id": "i1", "can_reply": false,
+            "total": 1, "item_id": "i1", "can_reply": false, "comment_outcome": "", "can_comment": false,
+            "comments_open": true, "user_logged_in": true, "comment_page": 1, "comment_pages": 1, "current_path": "/item/i1",
             "comments": [{ "id": "c1", "depth": 0, "author_name": "Nonna Rosa", "created": 1_764_000_000,
                            "body_html": "<p>Brava.</p>", "replies_follow": false, "lists_closed": 0 }],
         }),

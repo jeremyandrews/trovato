@@ -623,8 +623,10 @@ pub(super) fn render_row(
             "type": item.item_type,
             "title": item.title,
             "url": tree.lens.url,
+            "created": item.meta.created,
         }),
     );
+    context.insert("author", &item.meta.author);
     context.insert("log", log);
     match tera.render(template, &context) {
         Ok(html) => html,
