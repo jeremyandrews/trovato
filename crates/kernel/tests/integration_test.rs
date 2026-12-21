@@ -4572,34 +4572,21 @@ fn e2e_api_comment_validation() {
                 .await
                 .expect("User should exist");
 
-        // Grant comment permissions via role
-        let val_role_id: uuid::Uuid = sqlx::query_scalar(
-            "INSERT INTO roles (id, name) VALUES ($1, $2) \
-             ON CONFLICT (name) DO UPDATE SET name = $2 RETURNING id",
-        )
-        .bind(uuid::Uuid::now_v7())
-        .bind("comment_val_test_role")
-        .fetch_one(&app.db)
-        .await
-        .expect("create role");
-        sqlx::query("INSERT INTO role_permissions (role_id, permission) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-            .bind(val_role_id)
-            .bind("post comments")
-            .execute(&app.db)
-            .await
-            .expect("add permission");
-        sqlx::query(
-            "INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-        )
-        .bind(user_id)
-        .bind(val_role_id)
-        .execute(&app.db)
-        .await
-        .expect("assign role");
+        // Grant comment permissions through a role of this test's own, removed
+        // when it ends. A fixed role name was shared by every copy of this
+        // test, and one copy's cleanup deleted the role while another was
+        // between its upsert (which returned the same id) and the assignment.
+        common::grant_via_role(app, user_id, &["post comments"]).await;
         app.state.permissions().invalidate_all();
 
         // Ensure content type exists
-        let type_name = format!("commentval_{}", &uuid::Uuid::now_v7().to_string()[..8]);
+        // Random hex, not a v7 UUID's leading digits: those are its timestamp
+        // and stay the same for a minute, so two processes running this test
+        // at once shared one type and each one's cleanup removed the other's.
+        let type_name = format!(
+            "commentval_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..16]
+        );
         app.cleanup_content_type_on_exit(&type_name);
         sqlx::query(
             "INSERT INTO item_type (type, label, description, plugin, settings)
@@ -4654,22 +4641,6 @@ fn e2e_api_comment_validation() {
             .execute(&app.db)
             .await
             .ok();
-        sqlx::query("DELETE FROM user_roles WHERE user_id = $1 AND role_id = $2")
-            .bind(user_id)
-            .bind(val_role_id)
-            .execute(&app.db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM role_permissions WHERE role_id = $1")
-            .bind(val_role_id)
-            .execute(&app.db)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM roles WHERE id = $1")
-            .bind(val_role_id)
-            .execute(&app.db)
-            .await
-            .ok();
     });
 }
 
@@ -4717,7 +4688,13 @@ fn e2e_admin_comment_moderation() {
                 .expect("User should exist");
 
         // Create content type and item
-        let type_name = format!("commentmod_{}", &uuid::Uuid::now_v7().to_string()[..8]);
+        // Random hex, not a v7 UUID's leading digits: those are its timestamp
+        // and stay the same for a minute, so two processes running this test
+        // at once shared one type and each one's cleanup removed the other's.
+        let type_name = format!(
+            "commentmod_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..16]
+        );
         app.cleanup_content_type_on_exit(&type_name);
         sqlx::query(
             "INSERT INTO item_type (type, label, description, plugin, settings)

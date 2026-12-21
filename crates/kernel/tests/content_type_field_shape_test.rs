@@ -42,6 +42,10 @@ use trovato_kernel::tap::{TapDispatcher, TapRegistry};
 const PLUGIN: &str = "trovato_blog";
 const TYPE: &str = "blog";
 
+/// Serializes the runs of the normalization migration this file makes, so two
+/// copies of the test never run its two statements over each other's rows.
+const MIGRATION_RUN_LOCK: i64 = 0x_F405_0000_0343;
+
 static DISPATCHER: OnceLock<Arc<TapDispatcher>> = OnceLock::new();
 
 /// Every test here but the legacy-row one reads or rewrites the one shared
@@ -339,6 +343,20 @@ fn the_migration_repairs_a_legacy_array_shaped_row() {
             "personal_data": false,
         }]);
 
+        // Seed, migrate and read in one transaction, under a lock the other
+        // copy of this test takes too. The migration is two statements over
+        // every row: run at the same time, one copy's first `UPDATE` began
+        // before the other's seeded row committed and so missed it, and its
+        // second `UPDATE` then saw the committed array and blanked it to `{}`.
+        // Inside a transaction the seeded row is this copy's alone until
+        // the migration has lifted it.
+        let mut tx = app.db.begin().await.expect("begin the migration run");
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(MIGRATION_RUN_LOCK)
+            .execute(&mut *tx)
+            .await
+            .expect("take the migration run lock");
+
         sqlx::query(
             "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
              VALUES ($1, 'Legacy Shape', '', true, 'Title', 'test', $2) \
@@ -346,27 +364,28 @@ fn the_migration_repairs_a_legacy_array_shaped_row() {
         )
         .bind(scratch_name)
         .bind(&legacy)
-        .execute(&app.db)
+        .execute(&mut *tx)
         .await
         .expect("seed a row in the legacy array shape");
 
         sqlx::raw_sql(sqlx::AssertSqlSafe(migration))
-            .execute(&app.db)
+            .execute(&mut *tx)
             .await
             .expect("apply the normalization migration");
 
         let settings: serde_json::Value =
             sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
                 .bind(scratch_name)
-                .fetch_one(&app.db)
+                .fetch_one(&mut *tx)
                 .await
                 .unwrap();
 
         sqlx::query("DELETE FROM item_type WHERE type = $1")
             .bind(scratch_name)
-            .execute(&app.db)
+            .execute(&mut *tx)
             .await
             .unwrap();
+        tx.commit().await.expect("commit the migration run");
 
         assert_eq!(
             settings,

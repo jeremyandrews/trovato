@@ -2,8 +2,9 @@
   Test fixture for `comment_site_template_test`: a site's own comment thread
   in the shape sites wrote before the comment form moved onto the form
   pipeline (B83). It prints `csrf_token` into a hidden `_csrf` input and posts
-  form encoded, as the jibnotes port's `site/templates/elements/comments.html`
-  does. Both names are deprecated aliases kept for one release.
+  form encoded. Both names were deprecated aliases from 0.106.0 and are
+  removed in 0.108.0, so this template now fails to render for a viewer who
+  may post, and a `_csrf` post is refused.
 #}
 <section class="site-comments" id="comments">
     <h2>Site comments ({{ total }})</h2>
