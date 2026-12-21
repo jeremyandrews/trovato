@@ -9,8 +9,12 @@ use super::settings::{Density, FeaturedImages, HeaderStyle, PostList, font_kb};
 use super::shipped_tests::{render, render_with, shipped};
 
 /// The lens templates a story is drawn through: in a `full` list, and on
-/// its own page.
-const STORY_TEMPLATES: [&str; 2] = ["lens/full--in-list.html", "lens/full.html"];
+/// its own page (a blog post's has a template of its own in the kernel).
+const STORY_TEMPLATES: [&str; 3] = [
+    "lens/full--in-list.html",
+    "lens/full.html",
+    "lens/full--blog.html",
+];
 
 const PHOTO: &str =
     "<figure class=\"look-image\"><img src=\"/files/a.jpg\" alt=\"A farmhouse at dawn\"></figure>";

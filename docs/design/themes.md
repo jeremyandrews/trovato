@@ -3841,6 +3841,118 @@ with `0e99f5e5` (BG87b): a preview carries own colours too, as Save does.
   with the signed out session's own cookie. `theme_sheet_test` no longer expects
   `/_theme/preview.css` to be 404.
 
+## Part (h), first half: what this run built
+
+**Facts rechecked on `origin/main` at `f72830d7` (2026-12-21).** As the
+sections above describe them, with these differences from the task. Bolina
+(part (h), second half) landed first, and the `Theme accessibility` job now
+finds its shards from `themes/*/theme.toml`, so Pietra's shard needed no
+workflow edit. BG101's regions are on `main` and BG100's menus are not, so
+Pietra styles the twelve standard regions and leaves menus as they are. A
+list row's template had no author or date, so the `full` list drew no
+byline at all; the kernel keeps no picture of an account (the demo's
+`users.data.avatar` is a file id no page reads); and the front page's rows
+carry no comment count.
+
+- **Bylines for every theme's rows.** `listing::render_row` gives a row
+  template `author` (the name and, for a viewer who may see profiles, the
+  page) and `item.created`, both already on the row: the front page loads
+  its authors in one lookup for the whole list, so no statement is added.
+  A theme that does not read them draws exactly what it drew.
+- **A comment avatar hook.** The kernel's `elements/comments.html`
+  includes `elements/comment-avatar.html` with `ignore missing` at the
+  start of each comment; the kernel ships none, and the include trims its
+  whitespace, so stock and every other theme render byte for byte as
+  before.
+- **Pietra,** `themes/pietra/`: `theme.toml`, `static/css/pietra.css` and
+  six templates. `macros/pietra.html` holds the avatar (the writer's
+  initials, first and last word, on `--surface-quote` in a 2.5rem circle,
+  hidden from assistive technology, which reads the name beside it) and the
+  byline (avatar, the name in the body face's semibold, linked when the
+  viewer may see profiles, the date in muted text with a `datetime`).
+  `lens/full--in-list.html` is a story in the `full` list and
+  `lens/full.html` the story on its page (`lens/full--blog.html` includes
+  it, since the kernel's own `full--blog.html` would otherwise win for a
+  `blog` post): the `field_image` field drawn first as the lead photo, then
+  the title, the byline and every other part of the lens. A story without
+  `field_image` has no photo slot, and an image in its body stays where the
+  author put it, so no image shows twice. A list story ends with a link to
+  its comments, named with the story's title for a screen reader; it shows
+  no count, which would be one more statement per front page.
+  `elements/comment-avatar.html` puts the avatar beside each comment, and
+  `comment-page.html` is the kernel's comment pages with the reply page's
+  heading "Reply to <name>" and the form in a `section` labelled by it.
+- **The front page** keeps the kernel's `full` list: the newest story whole
+  first, older ones whole below, paged as the front page pages. The
+  `centered` header names the site, so the front page's own `h1` is kept for
+  assistive technology but not shown. `photo` draws as `centered` until part
+  (j) uploads a header image.
+- **The lead photo** keeps its own ratio and is never cropped: it is fitted
+  (`object-fit: contain`) inside a box the width of the text and 3:2, at
+  most 70vh tall. The kernel stores no image size, so a box the photo's own
+  shape could not be drawn before the file arrives, and the job's layout
+  shift limit (0.01) would fail; a landscape photograph fills the box.
+- **Comments as a conversation.** Each comment is a grid: the avatar at
+  the inline start, the name, date and words beside it. Above 30rem a
+  comment to depth 2 is a `--surface` card holding its replies, indented
+  by the avatar's width and set off by a hairline, so a reply sits inside
+  the card it answers; a depth 3 comment is a card of its own inside its
+  parent's, and every deeper reply a sibling card under it at the same
+  indent with the kernel's "In reply to <name>" above its body, which
+  Pietra shows at every width. At 30rem and below no card holds another:
+  each comment is its own card, indented 1rem a level up to depth 3. This
+  is the kernel's nested list with CSS (`:has()` on the depth classes), so
+  a screen reader still hears each reply's level; replies at depths 1 to 3
+  on a phone carry no "In reply to" line, as the kernel writes it from
+  depth 4.
+- **No sidebar option.** Tiles placed in `sidebar` or `sidebar_second`
+  come after the story as soft cards, the first region then the second; a
+  page with none has nothing there. Every other region is a card or a quiet
+  centred band on the palette's surfaces, in both modes.
+- **`figure.pair`**, two photographs side by side above 40rem and one over
+  the other below, each 3:2, the caption under both.
+- **Fonts.** Fraunces headings (roman, 29 KB) over Source Serif 4 roman and
+  italic (77 and 60 KB): 166 KB. `font_budget_kb = 190`, so an owner may
+  also set Atkinson Hyperlegible Next headings over Source Serif 4 (186 KB),
+  which the token sweep checks. Fraunces ships one weight, so the comment
+  heading, which holds the date, is in the body face.
+- **Palettes.** Travertino, Cotto and Oliveto carry the design's key values
+  (Travertino's own light surface included) and every other token derived
+  by the rules under "The seven themes"; `--warn` and `--error` at the
+  lightness giving 5:1 on `--surface-code`, at chroma 0.107 and 0.16.
+  Moved, because a part (d) rule refused the value:
+
+  | Palette, mode | Token | By the rule | Shipped | Why |
+  |---|---|---|---|---|
+  | Travertino, Cotto, Oliveto light | `text-muted`, `text-faint` | L 0.502, 0.499, 0.500 | L 0.492, 0.489, 0.490 | 4.45, 4.47, 4.45:1 on the secondary button fill |
+  | Travertino, Cotto, Oliveto dark | `text-muted`, `text-faint` | L 0.668, 0.661, 0.661 | L 0.673, 0.666, 0.666 | 4.46, 4.48, 4.47:1 on the same fill |
+  | every light set | `ok` | about `oklch(0.495 0.11 145)` | `oklch(0.34 0.105 145)` | as Bolina: under 0.08 from `error` in protanopia |
+  | Cotto light | `ok` | `oklch(0.34 0.105 145)` | `oklch(0.33 0.103 145)` | still 0.079 from `error` in protanopia; chroma to the gamut |
+  | every dark set | `ok` | about `oklch(0.645 0.12 145)` | `oklch(0.78 0.12 145)` | as Bolina: under 0.08 from `error` in deuteranopia |
+  | every light set | `diff-add`, `diff-del` | 0.03 apart | 0.09 apart | as Foglio: 0.03 apart leaves `diff-del` out of gamut |
+  | every dark set | `diff-add`, `diff-del` | 0.03 apart | 0.12 apart | as Foglio: 0.012 apart in protanopia |
+
+- **The job.** The `pietra` shard runs every check of the job on the
+  family journal (front page, search, login, register) and the shared
+  thread and code pages, in the three palettes, light and dark, at 390 and
+  1440; the structural sweep covers `post_list`, `header_style` and
+  `featured_images`. `conversation.spec.mjs`, in the `pietra` shard only,
+  checks the six deep thread: a reply to depth 3 inside its parent's card
+  at 1440, every card a sibling at 390, no card past the screen's edge at
+  either width, and "In reply to" shown from depth 4.
+- **Tests.** `theme/pietra_tests.rs` (Pietra loads with its options,
+  palettes and font budget; the byline draws the avatar, the writer and the
+  date in every story template; a story without `field_image` has no lead
+  photo and no image twice; each comment carries its writer's initials; the
+  reply page is labelled "Reply to <name>"), with the theme rendering
+  shared with Bolina's tests in `theme/shipped_tests.rs`, and
+  `display/catalogue_tests.rs` (a row template reads `author` and
+  `item.created`).
+- **Not built here:** the header image (part (j)); a picture for an
+  account; the comment count on a list story; "In reply to" on a phone
+  above depth 4; Pietra's styling of the six standard menus, which BG100
+  adds to every theme when it lands.
+
 ## Part (h), second half: what this run built
 
 **Facts rechecked on `origin/main` at `98e7c2e3` (2026-12-19).** As the
