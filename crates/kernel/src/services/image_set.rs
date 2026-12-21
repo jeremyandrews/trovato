@@ -810,9 +810,13 @@ mod tests {
             "{}",
             p.srcset
         );
-        // The fallback (800) is below every width: the smallest is drawn.
+        // The fallback (800) is drawn though the set lists no 800: the route
+        // makes a set's fallback width as it makes its listed ones.
+        assert!(p.src.contains("/hero_800_jpeg."), "{}", p.src);
+        assert_eq!((p.width, p.height), (Some(800), Some(400)));
+        // A fallback wider than the original: the widest made below it.
+        let p = picture(&hero, &jpeg(Some(1000), Some(500)), "100vw");
         assert!(p.src.contains("/hero_960_jpeg."), "{}", p.src);
-        assert_eq!((p.width, p.height), (Some(960), Some(480)));
         // A tiny original still gets the smallest width.
         let p = picture(&hero, &jpeg(Some(100), Some(50)), "100vw");
         assert_eq!(p.srcset.matches(", ").count(), 0, "{}", p.srcset);
@@ -822,6 +826,51 @@ mod tests {
         assert_eq!((p.width, p.height), (None, None));
     }
 
+
+    /// A fallback width the set does not list is still the `<img>`'s `src`
+    /// (the width shown where `srcset` is not read).
+    #[test]
+    fn an_unlisted_fallback_width_is_the_src() {
+        let s = set(
+            "content",
+            &[400, 1200],
+            &["original"],
+            "original",
+            "scale",
+        );
+        assert!(s.serves_width(800), "the route makes it");
+        let p = picture(&s, &jpeg(Some(2000), Some(1000)), "100vw");
+        assert!(p.src.contains("/content_800_jpeg."), "{}", p.src);
+        assert_eq!((p.width, p.height), (Some(800), Some(400)));
+        assert!(!p.srcset.contains(" 800w"), "{}", p.srcset);
+    }
+
+    /// A tall original scaled to a width would pass the height limit, which
+    /// the scale effect keeps by drawing it narrower: no `w` descriptor says
+    /// a width the derivative does not have.
+    #[test]
+    fn a_tall_original_gets_no_width_the_height_limit_narrows() {
+        let s = set(
+            "content",
+            &[400, 1600],
+            &["original"],
+            "original",
+            "scale",
+        );
+        // 1600 wide would be 6400 high: left out; 400 is 1600 high.
+        let p = picture(&s, &jpeg(Some(2000), Some(8000)), "100vw");
+        assert!(p.srcset.ends_with(" 400w"), "{}", p.srcset);
+        assert!(!p.srcset.contains(" 1600w"), "{}", p.srcset);
+        // The fallback, 800 wide, is 3200 high: drawn at its own size.
+        assert!(p.src.contains("/content_800_jpeg."), "{}", p.src);
+        assert_eq!((p.width, p.height), (Some(800), Some(3200)));
+        // Every width too tall: the smallest, described at the width the
+        // effect makes (100 x 8000 fits 4096 high at 51 wide).
+        let s = set("content", &[400], &["original"], "original", "scale");
+        let p = picture(&s, &jpeg(Some(100), Some(8000)), "100vw");
+        assert!(p.srcset.ends_with(" 51w"), "{}", p.srcset);
+        assert_eq!(p.width, Some(51));
+    }
     #[test]
     fn original_is_the_originals_format() {
         let s = set(
@@ -953,7 +1002,20 @@ mod tests {
         let mut bad = set("W400", &[0], &["gif"], "7:5", "stretch");
         bad.label = " ".to_string();
         bad.fallback_width = 0;
-        assert_eq!(bad.validate().len(), 7, "{:?}", bad.validate());
+        let fields: Vec<&str> = bad.validate().into_iter().map(|(field, _)| field).collect();
+        // Each refusal names its form field, whatever its wording.
+        assert_eq!(
+            fields,
+            ["name", "label", "widths", "formats", "fallback_width", "ratio", "fit"],
+            "{:?}",
+            bad.validate()
+        );
+        let mut tall = set("tall", &[3000], &["original"], "2:3", "crop");
+        tall.fallback_width = 400;
+        assert_eq!(
+            tall.validate().into_iter().map(|(f, _)| f).collect::<Vec<_>>(),
+            ["widths"]
+        );
         assert!(!is_set_name("w400"));
         assert!(is_set_name("wide"));
         assert!(is_set_name("w4k_hero"));

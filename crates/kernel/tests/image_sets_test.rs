@@ -784,10 +784,22 @@ fn a_set_is_managed_and_previewed_in_the_admin() {
             page.contains("<picture><source type=\"image/avif\""),
             "{page}"
         );
-        assert!(
-            page.contains("width=\"20\" height=\"20\""),
-            "a 1:1 crop: {page}"
-        );
+        // A 1:1 crop is as high as it is wide, whichever image the account
+        // may see is the newest (another test's upload can be).
+        let img = page
+            .split("<picture>")
+            .nth(1)
+            .and_then(|p| p.split("<img").nth(1))
+            .and_then(|i| i.split('>').next())
+            .expect("the picture's <img>");
+        let attr = |name: &str| {
+            img.split(&format!(" {name}=\""))
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .map(str::to_string)
+        };
+        assert!(attr("width").is_some(), "{img}");
+        assert_eq!(attr("width"), attr("height"), "a 1:1 crop: {img}");
         assert!(
             page.contains("&lt;picture&gt;"),
             "the markup is shown as text"
@@ -834,5 +846,386 @@ fn a_set_is_managed_and_previewed_in_the_admin() {
             StatusCode::SEE_OTHER
         );
         assert!(image_style::image_set(&name).is_none());
+    });
+}
+
+/// An address handed to the filter as text is read as the file store path
+/// it names: an escaped one (`My%20Photo.jpg`) is decoded once, so every
+/// derivative it emits reaches the original; an address outside the file
+/// store is drawn as it is, never rewritten under `/files/styles/`.
+#[test]
+fn the_filter_reads_a_file_address_as_its_path() {
+    run_test(async {
+        let app = ready();
+        let jpg = original(
+            app,
+            "My Photo.jpg",
+            &picture_bytes(12, 9, image::ImageFormat::Jpeg),
+        )
+        .await;
+        let set = unique("b478h_fset");
+        store_set(app, &set, &[4, 6], &["webp", "original"]).await;
+        let args = |pairs: &[(&str, &str)]| -> std::collections::HashMap<String, serde_json::Value> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+                .collect()
+        };
+        let url = format!("/files/{}", image_style::encode_path(&jpg));
+        assert!(url.contains("My%20Photo.jpg"), "{url}");
+        let html = image_set::responsive_image(
+            &serde_json::json!(url),
+            &args(&[("alt", "A"), ("set", &set)]),
+        );
+        assert!(!html.contains("%2520"), "escaped once: {html}");
+        let found = addresses(&html);
+        assert!(found.len() >= 4, "{html}");
+        for (address, kind) in found {
+            let resp = get(app, &address).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{address}");
+            let want = kind.unwrap_or_else(|| "image/jpeg".to_string());
+            assert_eq!(header_of(&resp, header::CONTENT_TYPE), want, "{address}");
+        }
+
+        let elsewhere = image_set::responsive_image(
+            &serde_json::json!("/static/b478h-photo.jpg"),
+            &args(&[("alt", "A"), ("set", &set)]),
+        );
+        assert!(
+            elsewhere.starts_with("<img src=\"&#x2F;static&#x2F;b478h-photo.jpg\""),
+            "{elsewhere}"
+        );
+        assert!(!elsewhere.contains("styles"), "{elsewhere}");
+    });
+}
+
+/// A tall original: each `w` descriptor the picture gives is the width of
+/// the derivative its address serves, though the height limit (4096) keeps
+/// the derivative narrower than the set's width.
+#[test]
+fn every_width_descriptor_is_the_width_served() {
+    run_test(async {
+        let app = ready();
+        let png = original(
+            app,
+            "tall.png",
+            &picture_bytes(200, 2000, image::ImageFormat::Png),
+        )
+        .await;
+        let name = unique("b478h_tall");
+        store_set(app, &name, &[1000], &["png"]).await;
+        let set = image_set::resolve(Some(&name));
+        assert_eq!(set.name, name);
+        let file = image_set::PictureFile {
+            path: &png,
+            mime: "image/png",
+            width: Some(200),
+            height: Some(2000),
+        };
+        let picture = image_set::picture(&set, &file, "100vw");
+        for candidate in picture.srcset.split(", ") {
+            let (address, descriptor) = candidate.rsplit_once(' ').unwrap();
+            let described: u32 = descriptor.trim_end_matches('w').parse().unwrap();
+            let resp = get(app, address).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{address}");
+            let made = image::load_from_memory(&bytes(resp).await).unwrap();
+            assert_eq!(made.width(), described, "{candidate}");
+            assert!(made.height() <= 4096);
+            // The `<img>`'s size has the shape of what is served.
+            let (w, h) = (picture.width.unwrap(), picture.height.unwrap());
+            let skew = (f64::from(h) / f64::from(w))
+                / (f64::from(made.height()) / f64::from(made.width()));
+            assert!((0.98..1.02).contains(&skew), "{w}x{h} against {made:?}");
+        }
+    });
+}
+
+/// New bytes stored under a managed file's id (a config import replacing
+/// an image) are what its derivative shows next, at the same address.
+#[test]
+fn a_replaced_original_serves_its_new_derivative() {
+    use trovato_kernel::file::{FileStatus, MetadataChoice, StoreFile};
+    run_test(async {
+        let app = ready();
+        let (owner, cookies) = account(app, ADMIN).await;
+        let up = app
+            .state
+            .files()
+            .upload(
+                owner,
+                "b478h-replaced.png",
+                "image/png",
+                &picture_bytes(40, 40, image::ImageFormat::Png),
+            )
+            .await
+            .expect("upload");
+        let path = up.uri.strip_prefix("local://").unwrap().to_string();
+        {
+            let path = path.clone();
+            common::defer_cleanup(move || async move {
+                let storage = app.state.files().storage();
+                for dir in storage.stored_styles().await.unwrap_or_default() {
+                    let _ = storage
+                        .delete(&image_style::derivative_uri(&dir, &path))
+                        .await;
+                }
+            });
+        }
+        let url = image_style::derivative_url("w8", &path).unwrap();
+        let resp = get_as(app, &url, &cookies).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{url}");
+        let made = image::load_from_memory(&bytes(resp).await).unwrap();
+        assert_eq!((made.width(), made.height()), (8, 8));
+
+        let stored = app
+            .state
+            .files()
+            .store(StoreFile {
+                id: up.id,
+                owner_id: owner,
+                filename: "b478h-replaced.png",
+                mime_type: "image/png",
+                data: &picture_bytes(40, 20, image::ImageFormat::Png),
+                status: FileStatus::Temporary,
+                alt_text: None,
+                tenant_id: None,
+                metadata: MetadataChoice::SiteDefault,
+            })
+            .await
+            .expect("replace the bytes");
+        assert_eq!(stored.uri, up.uri, "the same file, at the same place");
+
+        let resp = get_as(app, &url, &cookies).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{url}");
+        let made = image::load_from_memory(&bytes(resp).await).unwrap();
+        assert_eq!(
+            (made.width(), made.height()),
+            (8, 4),
+            "made again from the new bytes"
+        );
+    });
+}
+
+/// A style with more effects than the form's first four slots (an imported
+/// one) is edited with every effect it has: a label change keeps the chain.
+#[test]
+fn an_admin_edit_keeps_a_long_effect_chain() {
+    run_test(async {
+        let app = ready();
+        let (_, cookies) = account(app, ADMIN).await;
+        let name = unique("b478h_long");
+        store_style(
+            app,
+            &name,
+            serde_json::json!([
+                { "type": "scale", "width": 30 },
+                { "type": "crop", "width": 20, "height": 20 },
+                { "type": "desaturate" },
+                { "type": "scale", "width": 10 },
+                { "type": "resize", "width": 8, "height": 6, "output_format": "png" },
+            ]),
+        )
+        .await;
+        let before = image_style::stored_style(&name)
+            .unwrap()
+            .parsed_effects()
+            .unwrap();
+        assert_eq!(before.len(), 5);
+
+        let edit = format!("/admin/config/image-styles/{name}/edit");
+        let page = text(get_as(app, &edit, &cookies).await).await;
+        assert!(
+            page.contains("name=\"effect_5_type\""),
+            "the fifth effect has its slot"
+        );
+        let mut fields: Vec<(String, String)> = vec![
+            ("label".into(), "Relabelled".into()),
+            ("output_format".into(), "png".into()),
+            ("op".into(), "Save style".into()),
+        ];
+        for (n, effect) in before.iter().enumerate() {
+            let n = n + 1;
+            let size = |v: Option<u32>| v.map(|v| v.to_string()).unwrap_or_default();
+            fields.push((format!("effect_{n}_type"), effect.effect_type.clone()));
+            fields.push((format!("effect_{n}_width"), size(effect.width)));
+            fields.push((format!("effect_{n}_height"), size(effect.height)));
+        }
+        let pairs: Vec<(&str, &str)> = fields
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let body = submission(&page, "image_style_form", &pairs);
+        let resp = post_as(app, &edit, body, &cookies).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let after = image_style::stored_style(&name).unwrap();
+        assert_eq!(after.label, "Relabelled");
+        assert_eq!(after.parsed_effects().unwrap(), before, "every effect kept");
+    });
+}
+
+/// The page's first image is the first one a row shows: a first row with no
+/// image passes it to the next. In a grid the second card's image is eager
+/// and fetched first; in a gallery the second row's thumbnail is, drawn
+/// through the `thumbnail` set with the cell's `sizes`. Every other image is
+/// lazy.
+#[test]
+fn the_first_image_shown_is_eager_past_a_row_without_one() {
+    run_test(async {
+        let app = ready();
+        let admin = trovato_kernel::tap::UserContext::administrator(
+            Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let item_type = unique("b478h_photo");
+        app.cleanup_content_type_on_exit(&item_type);
+        let fields = vec![trovato_sdk::types::FieldDefinition::new(
+            "field_image",
+            trovato_sdk::types::FieldType::File,
+        )];
+        app.state
+            .content_types()
+            .replace(
+                &item_type,
+                "Priority probe",
+                None,
+                serde_json::json!({ "fields": serde_json::to_value(fields).unwrap() }),
+            )
+            .await
+            .unwrap();
+        for n in 1..=3 {
+            let image = if n == 1 {
+                None
+            } else {
+                let up = app
+                    .state
+                    .files()
+                    .upload(
+                        Uuid::nil(),
+                        &format!("b478h-priority-{n}.png"),
+                        "image/png",
+                        &picture_bytes(64, 48, image::ImageFormat::Png),
+                    )
+                    .await
+                    .unwrap();
+                let (store, id) = (app.state.files().clone(), up.id);
+                common::defer_cleanup(move || async move {
+                    let _ = store.delete(id).await;
+                });
+                Some(up.id.to_string())
+            };
+            let id = app
+                .state
+                .items()
+                .create(
+                    trovato_kernel::models::CreateItem {
+                        item_type: item_type.clone(),
+                        title: format!("Probe {n}"),
+                        author_id: Uuid::nil(),
+                        status: Some(1),
+                        promote: Some(0),
+                        sticky: Some(0),
+                        fields: Some(match image {
+                            Some(file) => serde_json::json!({ "field_image": file }),
+                            None => serde_json::json!({}),
+                        }),
+                        stage_id: Some(trovato_kernel::models::stage::LIVE_STAGE_ID),
+                        language: Some("en".to_string()),
+                        log: None,
+                    },
+                    &admin,
+                )
+                .await
+                .unwrap()
+                .id;
+            let items = std::sync::Arc::clone(app.state.items());
+            let admin = admin.clone();
+            common::defer_cleanup(move || async move {
+                let _ = items.delete(id, &admin).await;
+            });
+        }
+
+        for (spread, cell) in [
+            (
+                serde_json::json!({
+                    "spread": { "name": "grid", "settings": { "columns": { "base": 1, "md": 3 } } },
+                    "row": { "lens": "card" },
+                }),
+                "class=\"spread-grid__cell\"",
+            ),
+            (
+                serde_json::json!({
+                    "spread": { "name": "gallery", "settings": { "image_field": "field_image" } },
+                    "row": { "lens": "card" },
+                }),
+                "class=\"spread-gallery__cell",
+            ),
+        ] {
+            let query_id = unique("b478h_priority");
+            let query = trovato_kernel::gather::GatherQuery {
+                query_id: query_id.clone(),
+                label: "Priority probe".to_string(),
+                description: None,
+                definition: trovato_kernel::gather::QueryDefinition {
+                    base_table: "item".to_string(),
+                    item_type: Some(item_type.clone()),
+                    sorts: vec![trovato_kernel::gather::QuerySort {
+                        table_alias: None,
+                        field: "title".to_string(),
+                        direction: trovato_kernel::gather::SortDirection::Asc,
+                        nulls: None,
+                    }],
+                    ..Default::default()
+                },
+                display: trovato_kernel::gather::QueryDisplay {
+                    format: trovato_kernel::gather::DisplayFormat::List,
+                    items_per_page: Some(10),
+                    layout: serde_json::from_value(spread).unwrap(),
+                    ..Default::default()
+                },
+                plugin: "core".to_string(),
+                created: 0,
+                changed: 0,
+            };
+            {
+                let gather = std::sync::Arc::clone(app.state.gather());
+                let id = query_id.clone();
+                common::defer_cleanup(move || async move {
+                    let _ = gather.delete_query(&id).await;
+                });
+            }
+            app.state.gather().register_query(query).await.unwrap();
+            let resp = get(app, &format!("/gather/{query_id}")).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let html = text(resp).await.replace("&#x2F;", "/");
+            let cells: Vec<&str> = html.split(cell).skip(1).collect();
+            assert_eq!(cells.len(), 3, "{html}");
+            assert_eq!(
+                html.matches("loading=\"eager\" fetchpriority=\"high\"").count(),
+                1,
+                "one image fetched first: {html}"
+            );
+            assert!(!cells[0].contains("<img"), "{}", cells[0]);
+            assert!(
+                cells[1].contains("loading=\"eager\" fetchpriority=\"high\""),
+                "{}",
+                cells[1]
+            );
+            assert!(
+                cells[2].contains("loading=\"lazy\" decoding=\"async\""),
+                "{}",
+                cells[2]
+            );
+            for image in &cells[1..] {
+                assert!(image.contains("<picture>"), "{image}");
+                assert!(image.contains(" sizes=\""), "{image}");
+            }
+            if cell.contains("gallery") {
+                assert!(
+                    cells[1].contains("/files/styles/thumbnail_160_"),
+                    "the thumbnail set: {}",
+                    cells[1]
+                );
+            }
+        }
     });
 }
