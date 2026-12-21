@@ -626,8 +626,10 @@ owner administers the site's own, below), plugins,
 access rules, stages, themes and templates, the network's account list, or
 an unfiltered text format. Such a permission is refused when given to a site
 role and ignored if a row grants it anyway. The network's administrators
-(`users.is_admin`, and roles assigned network wide with `trovato user
-role-add`) keep everything on every site.
+(accounts holding the `administrator` role or any role assigned network wide
+with `trovato user role-add`) keep their network permissions off a site, and
+hold nothing extra on a site's host: a network role with `is_admin` grants
+nothing there.
 
 `member add` answers the same whether or not an account of that name or
 address exists, and a site's member list shows its own members only. Group

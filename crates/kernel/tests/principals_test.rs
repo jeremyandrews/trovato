@@ -548,8 +548,8 @@ fn the_migration_refuses_a_system_role_a_person_holds() {
             .id;
         let person = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO users (id, name, pass, mail, is_admin, status, tenant_id) \
-             VALUES ($1, 'bg95 person', '', 'bg95@example.com', FALSE, 1, $2)",
+            "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
+             VALUES ($1, 'bg95 person', '', 'bg95@example.com', 1, $2)",
         )
         .bind(person)
         .bind(tenant)
@@ -619,8 +619,8 @@ fn a_service_account_takes_the_first_free_name() {
             "deleted user (service)",
         ] {
             sqlx::query(
-                "INSERT INTO users (id, name, pass, mail, is_admin, status, tenant_id) \
-                 VALUES ($1, $2, '', '', FALSE, 1, $3)",
+                "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
+                 VALUES ($1, $2, '', '', 1, $3)",
             )
             .bind(Uuid::now_v7())
             .bind(name)

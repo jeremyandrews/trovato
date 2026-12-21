@@ -370,13 +370,43 @@ impl ThemeSchema {
 }
 
 impl Default for ThemeSchema {
-    /// The stock theme's: no structural options, no palettes, the kernel's
-    /// defaults.
+    /// # Panics
+    /// Panics if the built-in colours fail validation, which the stock palette test checks.
     fn default() -> Self {
+        static STOCK: std::sync::LazyLock<Palette> = std::sync::LazyLock::new(|| {
+            const ACCENT: &str = "#6366f1";
+            // Only these constants reach this initializer.
+            #[allow(clippy::expect_used)]
+            let mut palette = super::derive::derive(&CustomPalette {
+                page: "#f8fafc".into(),
+                text: "#0f172a".into(),
+                accent: ACCENT.into(),
+            })
+            .expect("stock colours must pass the palette rules")
+            .palette;
+            // Stock's cards and header have always been white on the page,
+            // where derived surfaces step darker; the accent is adjusted to them again.
+            let white = super::colour::Oklch {
+                l: 1.0,
+                c: 0.0,
+                h: 0.0,
+            };
+            palette.light.surface = white;
+            palette.light.surface_header = white;
+            palette.light.accent = super::accent::adjust(&palette, Some(ACCENT)).light.accent;
+            palette.id = "stock".into();
+            palette.name = "Stock".into();
+            palette
+        });
         Self {
             options: ThemeOptions::default(),
-            palettes: Vec::new(),
-            defaults: ThemeSettings::kernel_defaults(),
+            palettes: vec![STOCK.clone()],
+            defaults: ThemeSettings {
+                palette: Some(STOCK.id.clone()),
+                // Stock was light only, so a site that chose nothing stays light.
+                scheme: Scheme::Light,
+                ..ThemeSettings::kernel_defaults()
+            },
             font_budget_kb: DEFAULT_FONT_BUDGET_KB,
             font_code: None,
             titles_per_page: None,
@@ -641,8 +671,8 @@ fn check_custom_palette(
     if value.as_str() == Some("") {
         return Ok(None);
     }
-    // Such a theme (stock) draws fixed colours of its own, a white header
-    // and a dark footer, which no palette's tokens are checked against.
+    // Such a theme, based directly on stock and declaring none, draws fixed
+    // colours of its own, which no palette's tokens are checked against.
     if schema.palettes.is_empty() {
         return Err(SettingsError::field(
             "custom_palette",
@@ -1099,7 +1129,12 @@ impl ManifestSettings {
                 FeaturedImages::as_str,
             )?,
         };
-        let mut palettes = base.palettes.clone();
+        // A root theme supplies its own stylesheet and colour choices.
+        let mut palettes = if base_is_stock {
+            Vec::new()
+        } else {
+            base.palettes.clone()
+        };
         for palette in &self.palettes {
             if palettes.iter().any(|p| p.id == palette.id) {
                 return Err(format!(
@@ -1118,7 +1153,13 @@ impl ManifestSettings {
 
         // The inherited defaults, each moved into the narrowed lists: the
         // first value offered when the base's default is no longer offered.
-        let inherited = &base.defaults;
+        // A root theme starts from the kernel's, not stock's palette and scheme.
+        let kernel = ThemeSettings::kernel_defaults();
+        let inherited = if base_is_stock {
+            &kernel
+        } else {
+            &base.defaults
+        };
         fn first_or_keep<T: Copy + PartialEq>(current: Option<T>, list: &[T]) -> Option<T> {
             match current {
                 Some(v) if list.contains(&v) => Some(v),
@@ -1694,9 +1735,16 @@ mod tests {
             (off.custom_palette, off.palette.as_deref()),
             (None, Some("burrasca"))
         );
+        let stock =
+            ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": own }))
+                .unwrap();
+        assert_eq!(stock.custom_palette.as_ref(), Some(&want));
         // Not a theme without palettes, whose own CSS draws fixed colours.
-        let e = ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": own }))
-            .unwrap_err();
+        let fixed = ThemeSchema {
+            palettes: Vec::new(),
+            ..ThemeSchema::default()
+        };
+        let e = ThemeSettings::validate(&fixed, &json!({ "custom_palette": own })).unwrap_err();
         assert_eq!(e.field.as_deref(), Some("custom_palette"));
         assert!(
             ThemeSettings::validate(&ThemeSchema::default(), &json!({ "custom_palette": "" }))

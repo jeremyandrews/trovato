@@ -956,7 +956,6 @@ fn a_new_accounts_pass_changed_is_the_databases_now() {
                 name: name.clone(),
                 password: "a-password-long-enough".to_string(),
                 mail: format!("{name}@test.local"),
-                is_admin: false,
                 display_name: String::new(),
             },
         )
