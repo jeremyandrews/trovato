@@ -10823,6 +10823,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/structure/types/{type}/fields/add"),
     ("GET", "/admin/structure/types/{type}/fields/body/delete"),
     ("GET", "/admin/structure/types/{type}/fields/body/edit"),
+    ("GET", "/admin/structure/types/{type}/access"),
     ("GET", "/admin/structure/types/{type}/search"),
     ("POST", "/admin/structure/types/{type}/search/add"),
     ("POST", "/admin/structure/types/{type}/search/reindex"),
@@ -11056,6 +11057,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
         "POST",
         "/admin/structure/types/{type}/fields/bg4j_missing/edit",
     ),
+    ("POST", "/admin/structure/types/{type}/access"),
     ("POST", "/admin/structure/types/{type}/search"),
     (
         "POST",
