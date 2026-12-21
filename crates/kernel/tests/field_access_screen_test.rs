@@ -98,10 +98,14 @@ impl Screen {
     }
 
     async fn page(&self, app: &TestApp) -> String {
+        self.page_as(app, &self.admin).await
+    }
+
+    async fn page_as(&self, app: &TestApp, cookies: &str) -> String {
         let response = app
             .request_with_cookies(
                 Request::get(&self.path).body(Body::empty()).unwrap(),
-                &self.admin,
+                cookies,
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -113,7 +117,17 @@ impl Screen {
 
     /// Save with exactly `ticked` boxes ticked.
     async fn save(&self, app: &TestApp, ticked: &[String]) -> (StatusCode, String) {
-        let html = self.page(app).await;
+        self.save_as(app, &self.admin, ticked).await
+    }
+
+    /// Save as the holder of `cookies` with exactly `ticked` boxes ticked.
+    async fn save_as(
+        &self,
+        app: &TestApp,
+        cookies: &str,
+        ticked: &[String],
+    ) -> (StatusCode, String) {
+        let html = self.page_as(app, cookies).await;
         let mut body = format!(
             "_token={}&_form_build_id={}",
             urlencoding::encode(&common::input_value_in(&html, "_token").unwrap()),
@@ -128,7 +142,7 @@ impl Screen {
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(body))
                     .unwrap(),
-                &self.admin,
+                cookies,
             )
             .await;
         let status = response.status();
@@ -385,5 +399,82 @@ fn the_tool_and_the_screen_store_the_same_rules() {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
         assert!(by_tool.access_of(app, "note").await.is_null());
+        assert!(!by_tool.granted(app, "view", "note").await);
+        assert!(!by_tool.granted(app, "edit", "note").await);
+        assert!(!by_tool.access_of(app, "budget").await.is_null());
+        assert!(by_tool.granted(app, "view", "budget").await);
+        assert!(by_tool.granted(app, "edit", "budget").await);
+    });
+}
+
+#[test]
+fn opening_a_limited_field_needs_the_access_a_grant_needs() {
+    run_test(async {
+        let app = app();
+        let s = Screen::new(app).await;
+        // Note seen and changed by the crew only; budget open.
+        let stored = vec![
+            s.role("note", "view"),
+            s.role("note", "edit"),
+            Screen::any("budget", "view"),
+            Screen::any("budget", "edit"),
+        ];
+        let (status, body) = s.save(app, &stored).await;
+        assert!(status.is_redirection(), "{status}: {body}");
+
+        // An editor who runs the site but may not see or change note.
+        let sfx = Uuid::now_v7().simple().to_string();
+        let editors = Role::create(&app.db, &format!("editors{}", &sfx[sfx.len() - 10..]))
+            .await
+            .unwrap();
+        common::track_test_role(&app.db, editors.id);
+        for permission in ["administer site", "access administration pages"] {
+            Role::add_permission(&app.db, editors.id, permission)
+                .await
+                .unwrap();
+        }
+        let name = common::username("b531editor");
+        let db = app.db.clone();
+        let n = name.clone();
+        defer_cleanup(move || async move {
+            sqlx::query(
+                "DELETE FROM tool_invocation WHERE user_id IN (SELECT id FROM users WHERE name = $1)",
+            )
+            .bind(&n)
+            .execute(&db)
+            .await
+            .ok();
+            sqlx::query("DELETE FROM users WHERE name = $1")
+                .bind(&n)
+                .execute(&db)
+                .await
+                .ok();
+        });
+        let editor = app
+            .create_and_login_user(&name, "test-password-123", &format!("{name}@example.com"))
+            .await;
+        let editor_id = common::user_id_of(app, &name).await;
+        Role::assign_to_user(&app.db, editor_id, editors.id)
+            .await
+            .unwrap();
+
+        // Opening note would show it to everyone who sees the item: refused.
+        let opened = vec![
+            Screen::any("note", "view"),
+            Screen::any("note", "edit"),
+            Screen::any("budget", "view"),
+            Screen::any("budget", "edit"),
+        ];
+        let (status, body) = s.save_as(app, &editor, &opened).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.contains("you do not have that"), "{body}");
+        assert!(!s.access_of(app, "note").await.is_null());
+        assert!(s.granted(app, "view", "note").await);
+        assert!(s.granted(app, "edit", "note").await);
+
+        // Leaving note as it is stored is no grant, and saves.
+        let (status, body) = s.save_as(app, &editor, &stored).await;
+        assert!(status.is_redirection(), "{status}: {body}");
+        assert!(!s.access_of(app, "note").await.is_null());
     });
 }

@@ -406,12 +406,93 @@ fn defined_functions(source: &str) -> BTreeSet<String> {
     names
 }
 
-/// `body` without its whole line comments.
+/// `body` without its comments: `//` to the end of the line, and `/* */`
+/// (nested) with its line breaks kept, wherever they start outside a string or
+/// character literal. Literals stay whole, so a quoted tool name still counts.
 fn code_lines(body: &str) -> String {
-    body.lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let chars: Vec<char> = body.chars().collect();
+    let at = |i: usize| chars.get(i).copied();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0;
+    while let Some(c) = at(i) {
+        match (c, at(i + 1)) {
+            ('/', Some('/')) => {
+                while at(i).is_some_and(|c| c != '\n') {
+                    i += 1;
+                }
+            }
+            ('/', Some('*')) => {
+                let mut depth = 0usize;
+                while let Some(c) = at(i) {
+                    if c == '/' && at(i + 1) == Some('*') {
+                        depth += 1;
+                        i += 2;
+                    } else if c == '*' && at(i + 1) == Some('/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        if c == '\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            ('"', _) => {
+                // A raw string `r#"…"#` ends at a quote and as many hashes as
+                // opened it; any other string at an unescaped quote.
+                let hashes = out.chars().rev().take_while(|c| *c == '#').count();
+                let raw = out.chars().rev().nth(hashes) == Some('r');
+                out.push('"');
+                i += 1;
+                while let Some(c) = at(i) {
+                    out.push(c);
+                    i += 1;
+                    if !raw && c == '\\' {
+                        if let Some(escaped) = at(i) {
+                            out.push(escaped);
+                            i += 1;
+                        }
+                    } else if c == '"' && (!raw || (0..hashes).all(|k| at(i + k) == Some('#'))) {
+                        break;
+                    }
+                }
+            }
+            ('\'', next) => {
+                // A character literal (`'"'`, `'\''`), or a lifetime, which
+                // has no closing quote.
+                let end = if next == Some('\\') {
+                    (i + 3..chars.len()).find(|&j| at(j) == Some('\''))
+                } else if at(i + 2) == Some('\'') {
+                    Some(i + 2)
+                } else {
+                    None
+                };
+                let end = end.unwrap_or(i);
+                out.extend(&chars[i..=end]);
+                i = end + 1;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Whether `text` names the tool `tool` through its name constant, the tool's
+/// name in capitals (`FIELD_ACCESS_SET` for `field_access_set`), as a whole
+/// word.
+fn names_constant(text: &str, tool: &str) -> bool {
+    let constant = tool.to_uppercase();
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    text.match_indices(&constant).any(|(at, _)| {
+        !word(text[..at].chars().next_back()) && !word(text[at + constant.len()..].chars().next())
+    })
 }
 
 /// A handler's own text and that of every function of its file it reaches.
@@ -571,7 +652,7 @@ fn entries() -> Vec<Entry> {
             };
         let mut tools: Vec<String> = tool_names
             .iter()
-            .filter(|t| text.contains(&format!("\"{t}\"")))
+            .filter(|t| text.contains(&format!("\"{t}\"")) || names_constant(&text, t))
             .cloned()
             .collect();
         tools.sort();
@@ -925,4 +1006,43 @@ fn a_comment_naming_the_invoker_does_not_cover_a_handler() {
         "{save}"
     );
     assert!(reachable(source, "moved").contains("web_tool::"));
+}
+
+#[test]
+fn a_tool_is_named_by_its_string_or_its_constant() {
+    assert!(names_constant(
+        "run(&s, id, FIELD_ACCESS_SET, input)",
+        "field_access_set"
+    ));
+    assert!(!names_constant(
+        "run(&s, id, FIELD_ACCESS_SETS, input)",
+        "field_access_set"
+    ));
+    assert!(!names_constant(
+        "run(&s, id, MY_FIELD_ACCESS_SET, i)",
+        "field_access_set"
+    ));
+}
+
+#[test]
+fn an_inline_or_block_comment_naming_the_invoker_does_not_cover_a_handler() {
+    let source = "async fn inline() {\n    write(); // TODO: web_tool::run\n}\n\n\
+                  async fn block() {\n    /* tools::invoke later, /* nested */ web_tool:: */\n    \
+                  write();\n}\n\n\
+                  async fn literals() {\n    let url = \"https://x/\"; let q = '\"'; let e = '\\'';\n    \
+                  let r = r#\"a \" // b\"#; let l: &'static str = \"\";\n    \
+                  super::web_tool::run(&state, id, \"t\", input).await; // done\n}\n";
+    for handler in ["inline", "block"] {
+        let text = reachable(source, handler);
+        assert!(text.contains("write();"), "{text}");
+        assert!(
+            !text.contains("web_tool::") && !text.contains("tools::invoke"),
+            "{text}"
+        );
+    }
+    let text = reachable(source, "literals");
+    assert!(text.contains("super::web_tool::run"), "{text}");
+    assert!(text.contains("\"t\""), "{text}");
+    assert!(text.contains("\"https://x/\""), "{text}");
+    assert!(!text.contains("// done"), "{text}");
 }

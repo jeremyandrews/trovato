@@ -155,8 +155,10 @@ writes, `admin_customise::customise_submit` and `use_theme`, and
    is not on the invoker fails"; neither was true once the number moved. Fixed:
    the guard is the list, and what this file says is what the guard checks.
 3. **No path existed for one new write in a domain that had not moved.** The
-   only tools were the items domain's, this file presented the move as "one
-   prompt each" per domain, and nothing said how small a single tool is. The
+   only admin handlers on the invoker were the items domain's (the other
+   tools, such as `search_query`, `content_type_list`, the category and stage
+   tools, were not written for one admin form's write), this file presented
+   the move as "one prompt each" per domain, and nothing said how small a single tool is. The
    run that made #662 (B93b) answered its reviewer that "moving them onto the
    tool invoker is a separate domain job" (its run report; the pull request
    carries no review comments). Fixed: [Adding an admin write](#adding-an-admin-write),
@@ -224,7 +226,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | items | POST | `/item/{id}/revert/{rev_id}` | `item::revert_revision` | `item_revert` |
 | items | POST | `/item/{id}/revisions/{rev_id}/delete` | `item::delete_revision` | `item_revision_delete` |
 | content types and fields | POST | `/admin/structure/types/add` | `admin_content_type::add_content_type_submit` | pending |
-| content types and fields | POST | `/admin/structure/types/{type}/access` | `admin_field_access::save` | (invoker) |
+| content types and fields | POST | `/admin/structure/types/{type}/access` | `admin_field_access::save` | `field_access_set` |
 | content types and fields | POST | `/admin/structure/types/{type}/edit` | `admin_content_type::edit_content_type_submit` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/fields/add` | `admin_content_type::add_field` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/fields/{field}/delete` | `admin_content_type::delete_field_submit` | pending |

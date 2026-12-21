@@ -169,7 +169,8 @@ impl AccessProblem {
 /// A role may not change a limited field it may not see, nor may anyone change
 /// a field only some roles see. Someone who is not the network's administrator
 /// may give only the access they hold themselves, so a row they cannot grant
-/// is refused, not saved with the roles ignored; a row left as it is stored is
+/// is refused, not saved with the roles ignored. Opening a limited row is
+/// such a grant, to everyone who sees the item; a row left as it is stored is
 /// not theirs to answer for.
 pub fn access_problems(
     type_name: &str,
@@ -214,10 +215,14 @@ pub fn access_problems(
                     continue;
                 };
                 let permission = field_limits::permission(op, type_name, &field.field_name);
-                if rule.anyone
-                    || editor.can(&permission)
-                    || (!was.anyone && was.roles == rule.roles)
-                {
+                // Opening a limited row gives the access to everyone who
+                // sees the item, so it needs the permission as a grant does.
+                let unchanged = if rule.anyone {
+                    was.anyone
+                } else {
+                    !was.anyone && was.roles == rule.roles
+                };
+                if unchanged || editor.can(&permission) {
                     continue;
                 }
                 problems.push(AccessProblem::NotHeld {
@@ -298,7 +303,10 @@ struct FieldAccessSetOutput {
     /// Every field of the type with its limits.
     fields: Vec<FieldLimitOut>,
     /// False when the limits were saved but the search index could not be
-    /// rebuilt for them; calling again with the same input retries.
+    /// rebuilt for them. Calling again retries while a field of the type is
+    /// still limited to see; a failed rebuild after the last such limit was
+    /// lifted is not retried, and the index keeps leaving the opened fields
+    /// out (it hides more than it should, never shows more).
     reindexed: bool,
 }
 
@@ -478,7 +486,9 @@ fn field_access_set() -> Tool {
 
             // The search vector leaves out a field limited to see. A type with
             // any such field is rebuilt on every save, so a rebuild that failed
-            // once is repaired by saving again.
+            // once is repaired by saving again. Once no field is limited to see,
+            // nothing marks a rebuild that failed: the index then leaves out
+            // more than it should, never less.
             let touches_view = limits.iter().any(|(_, l)| l.view)
                 || fields
                     .iter()

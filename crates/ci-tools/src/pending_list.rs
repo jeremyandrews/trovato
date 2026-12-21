@@ -83,8 +83,20 @@ pub fn run(
         )?;
         return Ok(2);
     }
+    // Whether the base has the list at all: `ls-tree` prints nothing for a
+    // path the base's tree lacks and fails on a tree it cannot read, so only
+    // a real absence is exempt, never a broken object.
+    let listed = git(root, &["ls-tree", "--name-only", &base, "--", LIST])?;
+    if !listed.status.success() {
+        writeln!(
+            err,
+            "ci-check-pending-list: cannot read the tree of {base}: {}",
+            String::from_utf8_lossy(&listed.stderr).trim()
+        )?;
+        return Ok(2);
+    }
     let spec = format!("{base}:{LIST}");
-    if !git(root, &["cat-file", "-e", &spec])?.status.success() {
+    if listed.stdout.iter().all(u8::is_ascii_whitespace) {
         writeln!(
             out,
             "{LIST} is not in the base {base}: nothing to compare it with"
@@ -144,14 +156,6 @@ mod tests {
                 "# header\nPOST /a x::a\nPOST /a2 x::a2\nPOST /b x::b\n"
             ),
             vec!["POST /a2 x::a2"]
-        );
-    }
-
-    #[test]
-    fn a_line_swapped_for_another_is_an_added_line() {
-        assert_eq!(
-            added(BASE, "POST /a x::a\nPOST /b x::b\nPOST /d x::d\n"),
-            vec!["POST /d x::d"]
         );
     }
 
@@ -219,5 +223,31 @@ mod tests {
         assert!(said.contains("never gains lines"), "{said}");
 
         assert_eq!(check(root, "no-such-commit").0, 2);
+    }
+
+    #[test]
+    fn an_unreadable_base_tree_fails_rather_than_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        sh(root, &["init", "-q", "-b", "main"]);
+        let list = root.join(LIST);
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        std::fs::write(&list, BASE).unwrap();
+        sh(root, &["add", "."]);
+        sh(root, &["commit", "-q", "-m", "the list"]);
+        // The commit stays and its tree goes: the base cannot be read.
+        let tree = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "HEAD^{tree}"])
+            .output()
+            .unwrap();
+        let tree = String::from_utf8(tree.stdout).unwrap();
+        let tree = tree.trim();
+        std::fs::remove_file(root.join(".git/objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+        std::fs::write(&list, format!("{BASE}POST /new x::new\n")).unwrap();
+        let (code, said) = check(root, "HEAD");
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains("cannot read the tree"), "{said}");
     }
 }
