@@ -582,7 +582,9 @@ pub fn plan_units(
                         "{pkg} {t}::{n} is #[ignore]: CI does not run it, nor does the gate"
                     ));
                 } else {
-                    direct.insert(n.clone());
+                    if p.is_direct() {
+                        direct.insert(n.clone());
+                    }
                     sel.insert(n);
                 }
             }
@@ -661,7 +663,7 @@ pub fn plan_units(
                             ));
                             continue;
                         }
-                        if p.test != "*" {
+                        if p.is_direct() {
                             direct.entry(b.exe.clone()).or_default().insert(n.clone());
                         }
                         per_bin.entry(b.exe.clone()).or_default().insert(n);
@@ -881,6 +883,13 @@ pub fn run_gate(
     } else {
         None
     };
+    // In each run the units with a test the change adds or changes go first,
+    // so a failure of a test selected only through a helper, which ends the
+    // gate, cannot keep those from running.
+    let order: Vec<usize> = (0..units.len())
+        .filter(|&i| !units[i].direct.is_empty())
+        .chain((0..units.len()).filter(|&i| units[i].direct.is_empty()))
+        .collect();
     let started = Instant::now();
     for run in 1..=last_run {
         let t0 = Instant::now();
@@ -890,7 +899,8 @@ pub fn run_gate(
         let mut failures: Vec<Failure> = Vec::new();
         let mut nprocs = 0;
         let mut stopped_at: Option<usize> = None;
-        for (ui, u) in units.iter().enumerate() {
+        for &ui in &order {
+            let u = &units[ui];
             let names = u.names_for(run);
             if names.is_empty() {
                 continue;
@@ -991,7 +1001,7 @@ pub fn run_gate(
             writeln!(
                 out,
                 "flake gate: stopped at unit {} of {} ({}) in run {run}; no further unit or run starts",
-                ui + 1,
+                order.iter().position(|&i| i == ui).unwrap_or(ui) + 1,
                 units.len(),
                 units[ui].label
             )?;
@@ -1043,15 +1053,21 @@ pub fn run_gate(
                         shlex_quote(t)
                     )?;
                 }
-                writeln!(
-                    out,
-                    "---- output of run {run}, lane {}: {} ----",
-                    f.lane, u.label
-                )?;
+                // The count lets a reader of this output (flake-gate-issues)
+                // skip the process's lines exactly, whatever they print.
                 let text = read_text(&f.log).unwrap_or_default();
                 let lines = splitlines(&text);
                 let from = lines.len().saturating_sub(300);
-                writeln!(out, "{}", lines[from..].join("\n"))?;
+                writeln!(
+                    out,
+                    "---- output of run {run}, lane {}: {} ({} lines) ----",
+                    f.lane,
+                    u.label,
+                    lines.len() - from
+                )?;
+                for l in &lines[from..] {
+                    writeln!(out, "{l}")?;
+                }
                 writeln!(out, "---- end ----")?;
             }
             writeln!(

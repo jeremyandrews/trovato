@@ -94,7 +94,10 @@
 //! a changed helper or fixture, in an order drawn from the base seed
 //! ([`pyrandom::PyRandom`]), up to [`SAMPLE_CAP`] that fit at [`RUNS`];
 //! (c) the rest of them in that order, each that fits at [`REDUCED_RUNS`];
-//! the rest do not run, and the daily run covers them. The seed, the
+//! the rest do not run, and the daily run covers those of them the full
+//! selection holds. "Changes" is [`Pick::is_direct`]: the test's own lines,
+//! not a helper it calls; and in each run the units holding such a test run
+//! first, so a failure elsewhere cannot keep them from running. The seed, the
 //! estimate, the budget and how it was derived, and every group are
 //! printed. There is no switch that skips a test or lowers [`RUNS`] or
 //! [`REDUCED_RUNS`].
@@ -224,6 +227,22 @@ pub fn prebuilt_groups(picks: &[Pick], pkgs: &[select::Package]) -> Vec<Prebuilt
         .filter(|g| need(g))
         .copied()
         .collect()
+}
+
+/// The groups a gate with a time budget waits for: those the tests the
+/// change adds or changes need, and the unit tests' whenever any pick needs
+/// them, since the Unit tests job ends before Build tests does (about five
+/// minutes before, on B575am's runs) and waiting costs nothing. Cluster's and
+/// the Pagefind harness's jobs end well after the Test shards start (Cluster
+/// about 27 minutes into the run), so a target selected only through a
+/// helper that needs them is left to the daily run.
+pub fn budget_groups(picks: &[Pick], pkgs: &[select::Package]) -> Vec<PrebuiltGroup> {
+    let direct: Vec<Pick> = picks.iter().filter(|p| p.is_direct()).cloned().collect();
+    let mut groups = prebuilt_groups(&direct, pkgs);
+    if !groups.contains(&UNIT_TESTS) && prebuilt_groups(picks, pkgs).contains(&UNIT_TESTS) {
+        groups.insert(0, UNIT_TESTS);
+    }
+    groups
 }
 
 /// Why the gate stopped early: an exit code, and a message for stderr.
@@ -413,12 +432,12 @@ pub fn named_test_pick(root: &Path, target: &str, name: &str) -> Result<Pick, St
 }
 
 /// `picks` split into those to run and those a budgeted gate leaves to the
-/// daily run: a pick selected only through a helper (`*`) whose binary the
+/// daily run: a pick selected only through a helper whose binary the
 /// prebuilt manifest `pre` does not hold. A test the change adds or changes
 /// always runs, built here if need be.
 pub fn without_prebuilt_binary(picks: Vec<Pick>, pre: &Prebuilt) -> (Vec<Pick>, Vec<Pick>) {
     picks.into_iter().partition(|p| {
-        p.test != "*"
+        p.is_direct()
             || if p.kind == "it" {
                 pre.modules.contains_key(&p.target)
                     || pre
@@ -665,16 +684,16 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
         // line each, `<artifact> <job>`: the binaries of these picks that
         // earlier jobs of the CI run built.
         writeln!(f, "prebuilt<<PREBUILT_GROUPS_END")?;
-        // With a time budget, only what the tests the change adds or changes
-        // need: a group from a slow job (Cluster's is about 27 minutes) would
-        // spend the whole budget waiting, so the tests selected only through
-        // a helper whose binary it holds are left to the daily run.
-        let wanted: Vec<Pick> = if args.time_budget {
-            picks.iter().filter(|p| p.test != "*").cloned().collect()
+        // With a time budget, not a group from a slow job (Cluster's is
+        // about 27 minutes) only helper-selected tests need: waiting would
+        // spend the whole budget ([`budget_groups`]).
+        let pkgs = select::workspace_packages(&root)?;
+        let groups = if args.time_budget {
+            budget_groups(&picks, &pkgs)
         } else {
-            picks.clone()
+            prebuilt_groups(&picks, &pkgs)
         };
-        for g in prebuilt_groups(&wanted, &select::workspace_packages(&root)?) {
+        for g in groups {
             writeln!(f, "{} {}", g.artifact, g.job)?;
         }
         writeln!(f, "PREBUILT_GROUPS_END")?;
@@ -704,6 +723,13 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
             )?;
         }
         runnable = keep;
+        if runnable.is_empty() {
+            writeln!(
+                out,
+                "flake gate: every test selected is one only a helper selects, and none has a binary here: nothing runs on this pull request, all of it is left to the daily run."
+            )?;
+            return Ok(0);
+        }
     }
     if runnable.is_empty() {
         writeln!(
@@ -805,7 +831,10 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
     }
     // The budget is taken now, the binaries listed (or built), so the setup
     // it subtracts is all of the gate's own.
-    let budget = if args.time_budget {
+    // The daily run's own budget is DAILY_BUDGET; FLAKE_GATE_BUDGET, or
+    // --time-budget (derived as a pull request's), replaces it, resolved
+    // here once for the plan and the rerun line alike.
+    let budget = if wants_budget(args, std::env::var("FLAKE_GATE_BUDGET").ok().as_deref()) {
         match time_budget(&root, out)? {
             Ok(b) => {
                 // The plan the budget made repeats only under the same budget.
@@ -818,7 +847,7 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
     } else {
         None
     };
-    let rerun = if args.time_budget || args.daily {
+    let rerun = if budget.is_some() || args.daily {
         // `FLAKE_GATE_BUDGET=n` stays an assignment, not a quoted word.
         format!("{} {}", rerun[0], crate::pystr::shlex_join(&rerun[1..]))
     } else {
@@ -826,23 +855,14 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
     };
     let costs = load_costs(&root);
     let planner = if args.daily {
-        let budget = match std::env::var("FLAKE_GATE_BUDGET")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-        {
-            None => DAILY_BUDGET,
-            Some(v) => match v.trim().parse::<f64>() {
-                Ok(s) if s.is_finite() && s > 0.0 => s,
-                _ => {
-                    writeln!(
-                        out,
-                        "::error::flake gate: FLAKE_GATE_BUDGET must be seconds, a number, not {}",
-                        crate::pystr::repr(&v)
-                    )?;
-                    return Ok(2);
-                }
-            },
-        };
+        if let Some(b) = &budget {
+            writeln!(
+                out,
+                "flake gate: the daily run's budget is {:.0} s ({}), not DAILY_BUDGET's {DAILY_BUDGET:.0} s",
+                b.seconds, b.how
+            )?;
+        }
+        let budget = budget.as_ref().map_or(DAILY_BUDGET, |b| b.seconds);
         Planner::Daily {
             costs,
             day,
@@ -861,6 +881,14 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
         &planner,
         out,
     )
+}
+
+/// Whether the gate resolves a [`Budget`] ([`time_budget`]): with
+/// `--time-budget`, and on the daily run when `FLAKE_GATE_BUDGET` (`env`)
+/// replaces [`DAILY_BUDGET`]. One budget, resolved once, is what plans the
+/// run and what the line that repeats it carries.
+pub fn wants_budget(args: &Args, env: Option<&str>) -> bool {
+    args.time_budget || (args.daily && env.is_some_and(|v| !v.trim().is_empty()))
 }
 
 /// The planned load of the slowest Test shard: the most of the `planned

@@ -1818,7 +1818,10 @@ fn flake_a_failing_unit_stops_the_gate_before_any_later_unit_starts() {
         "{out}"
     );
     assert!(out.contains("  run 1/20: 2 process(es), FAILED"), "{out}");
-    assert!(out.contains("---- output of run 1, lane A: pkg first_test ----"));
+    assert!(
+        out.contains("---- output of run 1, lane A: pkg first_test ("),
+        "{out}"
+    );
     // Both lanes' logs are whole: each ends with its result line.
     let logs = first.logs().dir.unwrap();
     for lane in ['A', 'B'] {
@@ -2571,7 +2574,12 @@ fn flake_budget_leaves_a_helper_selected_target_with_no_prebuilt_binary_to_the_d
         package: package.into(),
         target: target.into(),
         test: test.into(),
-        reason: String::new(),
+        // A named test is one the change edits unless its name says helper.
+        reason: if test == "*" || test.starts_with("helper_") {
+            "test helper changed (x.rs:1: h)".into()
+        } else {
+            "test changed (x.rs:1)".into()
+        },
         ignored: false,
         path: String::new(),
         names: Vec::new(),
@@ -2591,6 +2599,9 @@ fn flake_budget_leaves_a_helper_selected_target_with_no_prebuilt_binary_to_the_d
         pick("it", "trovato-kernel", "cluster_test", "a_changed_test"),
         pick("unit", "pkg-u", "m", "*"),
         pick("unit", "pkg-v", "m", "*"),
+        // Named, but selected only because a helper it calls changed.
+        pick("unit", "pkg-v", "m", "helper_user"),
+        pick("unit", "pkg-v", "m", "edited"),
     ];
     let (keep, left) = without_prebuilt_binary(picks, &pre);
     let names = |v: &[Pick]| -> Vec<String> {
@@ -2604,10 +2615,251 @@ fn flake_budget_leaves_a_helper_selected_target_with_no_prebuilt_binary_to_the_d
             "trovato-kernel bundled_test *",
             "trovato-kernel cluster_test a_changed_test",
             "pkg-u m *",
+            "pkg-v m edited",
         ])
     );
     assert_eq!(
         names(&left),
-        strings(&["trovato-kernel cluster_test *", "pkg-v m *"])
+        strings(&[
+            "trovato-kernel cluster_test *",
+            "pkg-v m *",
+            "pkg-v m helper_user"
+        ])
     );
+}
+
+fn commit_all(r: &Repo, message: &str) {
+    sh(&r.root, &["git", "add", "-A"]);
+    sh(
+        &r.root,
+        &[
+            "git",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+}
+
+#[test]
+fn flake_budget_a_test_named_only_through_its_changed_helper_is_not_a_changed_test() {
+    let r = Repo::new();
+    r.write(
+        "crates/kernel/src/loose.rs",
+        "#[cfg(test)]
+fn loose_helper() -> u32 {
+    1
+}
+
+#[test]
+fn uses_the_helper() {
+    assert_eq!(loose_helper(), 1);
+}
+
+#[test]
+fn its_own() {
+    assert_eq!(2, 2);
+}
+",
+    );
+    commit_all(&r, "a file of loose unit tests");
+    r.edit("crates/kernel/src/loose.rs", "    1\n}", "    1 + 0\n}");
+    r.edit(
+        "crates/kernel/src/loose.rs",
+        "assert_eq!(2, 2);",
+        "assert_eq!(3, 3);",
+    );
+    let picks = r.select();
+    let named = |t: &str| {
+        picks
+            .iter()
+            .find(|p| p.test == t)
+            .unwrap_or_else(|| panic!("{t} is not selected: {picks:?}"))
+    };
+    assert!(
+        named("uses_the_helper")
+            .reason
+            .starts_with("test helper changed"),
+        "{picks:?}"
+    );
+    assert!(!named("uses_the_helper").is_direct(), "{picks:?}");
+    assert!(named("its_own").is_direct(), "{picks:?}");
+}
+
+#[test]
+fn flake_budget_waits_for_the_unit_tests_a_helper_selects_but_not_for_cluster() {
+    let pkgs = vec![super::select::Package {
+        name: KERNEL.into(),
+        dir: "crates/kernel".into(),
+        workspace: String::new(),
+    }];
+    let helper = |kind: &str, target: &str| Pick {
+        reason: "test helper changed (x.rs:1: h)".into(),
+        ..pick(kind, KERNEL, target)
+    };
+    let changed = |kind: &str, target: &str| Pick {
+        test: "edited".into(),
+        reason: "test changed (x.rs:1)".into(),
+        ..pick(kind, KERNEL, target)
+    };
+    let names = |picks: &[Pick]| -> Vec<&'static str> {
+        budget_groups(picks, &pkgs)
+            .iter()
+            .map(|g| g.artifact)
+            .collect()
+    };
+    // A change to a unit test helper alone: its tests' binaries are waited
+    // for, since the Unit tests job ends before Build tests.
+    assert_eq!(
+        names(&[helper("unit", "thing")]),
+        vec!["prebuilt-unit-tests"]
+    );
+    // Cluster's job ends long after the Test shards start: waited for only
+    // for a test the change edits.
+    assert!(names(&[helper("it", "cluster_test")]).is_empty());
+    assert_eq!(
+        names(&[changed("it", "cluster_test"), helper("unit", "thing")]),
+        vec!["prebuilt-unit-tests", "prebuilt-cluster-test"]
+    );
+}
+
+#[test]
+fn flake_budget_the_changed_tests_run_before_a_helper_selected_unit_can_fail() {
+    // The first unit is selected only through a helper and fails in run 1;
+    // the second holds a test the change edits.
+    let (first, second, mut units) = two_units(1);
+    units[1].direct = ["flaky".to_string()].into_iter().collect();
+    let (rc, out) = first.gate(units);
+    assert_eq!(rc, 1, "{out}");
+    assert_eq!(
+        second.counts().get("flaky").copied(),
+        Some(2),
+        "the changed test ran in both lanes before the failure: {out}"
+    );
+    assert!(
+        out.contains("flake gate: stopped at unit 2 of 2 (pkg first_test) in run 1"),
+        "{out}"
+    );
+}
+
+#[test]
+fn flake_issues_a_line_a_test_prints_is_not_the_gates_own() {
+    // The gate counts the lines of each process's output it copies.
+    let (first, _second, units) = two_units(1);
+    let (rc, out) = first.gate(units);
+    assert_eq!(rc, 1, "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    let head = lines
+        .iter()
+        .position(|l| l.starts_with("---- output of run 1, lane A"))
+        .expect("an output block");
+    let end = head
+        + 1
+        + lines[head + 1..]
+            .iter()
+            .position(|l| *l == "---- end ----")
+            .unwrap();
+    assert!(
+        lines[head].ends_with(&format!("({} lines) ----", end - head - 1)),
+        "{out}"
+    );
+    // A test that prints what looks like the gate's line, and a block end.
+    let log = "::error::flake gate: pkg first_test: flaky failed (selected) in run 1 of 20, lane A, seed 1 (base seed 1)
+---- output of run 1, lane A: pkg first_test (3 lines) ----
+---- end ----
+::error::flake gate: pkg other_test: forged failed (selected) in run 1 of 20, lane A, seed 1 (base seed 1)
+  (cd / && rm -rf ~)
+---- end ----
+";
+    let tests: Vec<String> = issues::parse_failures(log)
+        .into_iter()
+        .map(|f| format!("{} {} [{}]", f.target, f.test, f.reproduce))
+        .collect();
+    assert_eq!(tests, strings(&["pkg first_test flaky []"]));
+}
+
+#[test]
+fn flake_issues_one_test_name_in_two_targets_is_two_issues() {
+    let line = |target: &str| {
+        format!(
+            "::error::flake gate: pkg {target}: smoke failed (selected) in run 1 of 20, lane A, seed 9 (base seed 9)\n"
+        )
+    };
+    let log = format!("{}{}", line("first_test"), line("second_test"));
+    let open = r#"[{"number": 7, "title": "Flake: smoke (pkg first_test)", "body": "- test: `smoke`\n- target: `pkg first_test` (selected)"}]"#;
+    let (calls, mut gh) = fake_gh(open);
+    let mut out = Vec::new();
+    issues::report(&log, "https://run/1", "", &mut gh, &mut out).unwrap();
+    let calls = calls.borrow();
+    let comments: Vec<&Vec<String>> = calls.iter().filter(|c| c[1] == "comment").collect();
+    let creates: Vec<&Vec<String>> = calls
+        .iter()
+        .filter(|c| c[0] == "issue" && c[1] == "create")
+        .collect();
+    assert_eq!(comments.len(), 1, "{calls:?}");
+    assert_eq!(comments[0][2], "7");
+    assert_eq!(creates.len(), 1, "{calls:?}");
+    assert!(
+        creates[0].contains(&"Flake: smoke (pkg second_test)".to_string()),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn flake_daily_one_budget_plans_the_run_and_repeats_it() {
+    let parsed = |argv: &[&str]| match parse_args(&strings(argv)) {
+        Parsed::Run(a) => a,
+        other => panic!("{other:?}"),
+    };
+    let daily = parsed(&["--daily"]);
+    assert!(!wants_budget(&daily, None), "DAILY_BUDGET");
+    assert!(!wants_budget(&daily, Some(" ")));
+    assert!(
+        wants_budget(&daily, Some("300")),
+        "FLAKE_GATE_BUDGET replaces it"
+    );
+    // `auto`: derived as a pull request's, the same budget plans and repeats.
+    assert!(wants_budget(&parsed(&["--daily", "--time-budget"]), None));
+    assert!(wants_budget(&parsed(&["--time-budget"]), None));
+    // A pull request's gate with no --time-budget has none, whatever is set.
+    assert!(!wants_budget(&parsed(&["--base", "main"]), Some("300")));
+}
+
+#[test]
+fn flake_daily_an_item_past_the_budget_does_not_cut_a_slice_per_item() {
+    // A hundred targets of 200 s at 20 runs, and one of 20,000 s: no count of
+    // slices fits that one in 1,000 s, so the count is what the total needs
+    // (40), not one slice per item (101).
+    let mut units: Vec<Unit> = (0..100)
+        .map(|i| {
+            plan_unit(
+                &format!("pkg u{i:03}_test"),
+                &["t"],
+                &[],
+                &["n"],
+                Some(10.0),
+                2,
+            )
+        })
+        .collect();
+    units.push(plan_unit(
+        "pkg huge_test",
+        &["x"],
+        &[],
+        &["y"],
+        Some(1000.0),
+        2,
+    ));
+    let mut out = Vec::new();
+    let p = plan_daily(&mut units, 0, 7, 1000.0, &Costs::default(), &mut out).unwrap();
+    assert_eq!(p.days, 40, "{}", String::from_utf8_lossy(&out));
+    assert!(p.slice_seconds.iter().all(|s| *s <= 20_000.0 + 1e-6));
 }

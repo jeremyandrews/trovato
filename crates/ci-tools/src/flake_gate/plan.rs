@@ -118,8 +118,10 @@ type Test = (usize, String);
 struct Tally<'a> {
     units: &'a [Unit],
     costs: Costs,
-    /// `counts[u][k]`: the selected tests of unit `u` that run in run `k + 1`.
-    counts: Vec<[usize; RUNS]>,
+    /// `counts[u][k]`: the selected tests of unit `u` that run in run `k + 1`,
+    /// for the units with any: a tally of one item (the daily run costs
+    /// thousands one at a time) is as cheap as the item.
+    counts: BTreeMap<usize, [usize; RUNS]>,
     runs: BTreeMap<Test, usize>,
     total: f64,
 }
@@ -129,7 +131,7 @@ impl<'a> Tally<'a> {
         Tally {
             units,
             costs,
-            counts: vec![[0; RUNS]; units.len()],
+            counts: BTreeMap::new(),
             runs: BTreeMap::new(),
             total: 0.0,
         }
@@ -152,9 +154,10 @@ impl<'a> Tally<'a> {
     /// What giving `t` `runs` runs adds (more than it has now).
     fn added_cost(&self, t: &Test, runs: usize) -> f64 {
         let have = self.runs.get(t).copied().unwrap_or(0);
+        let counts = self.counts.get(&t.0).copied().unwrap_or([0; RUNS]);
         (have..runs.min(RUNS))
             .map(|k| {
-                let n = self.counts[t.0][k];
+                let n = counts[k];
                 self.run_cost(t.0, n + 1) - self.run_cost(t.0, n)
             })
             .sum()
@@ -163,8 +166,9 @@ impl<'a> Tally<'a> {
     fn set(&mut self, t: &Test, runs: usize) {
         let add = self.added_cost(t, runs);
         let have = self.runs.get(t).copied().unwrap_or(0);
-        for k in have..runs.min(RUNS) {
-            self.counts[t.0][k] += 1;
+        let counts = self.counts.entry(t.0).or_insert([0; RUNS]);
+        for c in counts.iter_mut().take(runs.min(RUNS)).skip(have) {
+            *c += 1;
         }
         self.total += add;
         self.runs.insert(t.clone(), runs.min(RUNS).max(have));
@@ -607,6 +611,10 @@ fn make_daily(
     let estimate = cost_of(&all);
     let total: f64 = costs_each.iter().sum();
     let most = items.len().max(1);
+    // An item larger than a day's budget fits no slice whatever the count:
+    // a slice may hold that much (and says so) rather than the count
+    // growing to one item a slice.
+    let cap = costs_each.iter().copied().fold(budget, f64::max);
     let mut days = min_days
         .max(1)
         .max((estimate / budget.max(1.0)).ceil() as usize)
@@ -621,7 +629,7 @@ fn make_daily(
             cum += c;
         }
         let seconds: Vec<f64> = slices.iter().map(|s| cost_of(s)).collect();
-        if seconds.iter().all(|s| *s <= budget + 1e-6) || days >= most {
+        if seconds.iter().all(|s| *s <= cap + 1e-6) || days >= most {
             let slice = (day % days as u64) as usize;
             let today = slices[slice].clone();
             let plan = DailyPlan {

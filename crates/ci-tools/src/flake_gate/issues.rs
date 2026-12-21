@@ -29,6 +29,11 @@ pub const LABEL: &str = "flake";
 /// What an issue of a run that names no failing test is keyed by.
 pub const NO_TEST: &str = "the daily flake gate run failed before any test failed";
 
+/// The head of a failing process's output in the gate's log, with the count
+/// of its lines that follow.
+static OUTPUT_HEAD: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^---- output of run \d+, lane [AB]: .* \((\d+) lines\) ----$"));
+
 static ERROR_LINE: LazyLock<Regex> = LazyLock::new(|| {
     re(
         r"^::error::flake gate: (.+?): (.+) failed \((selected|beside the selection)\) in run (\d+) of (\d+), lane ([AB]), seed (\d+) \(base seed (\d+)\)$",
@@ -61,22 +66,37 @@ pub struct Flake {
     pub local: String,
 }
 
-/// Every failing test in the gate's output `log`, in order.
+/// Every failing test in the gate's output `log`, in order. The output of
+/// the failing processes the gate copies into it is skipped by its stated
+/// line count: what a test prints is never read as the gate's own line.
 pub fn parse_failures(log: &str) -> Vec<Flake> {
     let lines: Vec<&str> = log.lines().collect();
     let mut out = Vec::new();
+    let mut skip_to = 0;
     for (i, line) in lines.iter().enumerate() {
+        if i < skip_to {
+            continue;
+        }
+        if let Some(n) = OUTPUT_HEAD
+            .captures(line.trim_end())
+            .and_then(|m| m.get(1)?.as_str().parse::<usize>().ok())
+        {
+            skip_to = i + 1 + n;
+            continue;
+        }
         let Some(m) = ERROR_LINE.captures(line.trim_end()) else {
             continue;
         };
         let g = |k: usize| m.get(k).map_or("", |x| x.as_str()).to_string();
         let target = g(1);
-        // The next lines: `reproduce ...:`, `  (cd ...)`, `  or the whole gate: ...`.
+        // The next lines: `reproduce ...:`, `  (cd ...)`, `  or the whole
+        // gate: ...`, before the process's output starts.
         let after = |prefix: &str| {
             lines
                 .iter()
                 .skip(i + 1)
                 .take(4)
+                .take_while(|l| !l.starts_with("---- output of"))
                 .find_map(|l| l.strip_prefix(prefix))
                 .map(str::to_string)
                 .unwrap_or_default()
@@ -135,25 +155,32 @@ pub struct Issue {
     pub body: String,
 }
 
-/// The title of a new issue for `test`: its target without the unit test
-/// binary's hash, which changes with every build.
-pub fn title_for(f: &Flake) -> String {
-    let target = match f.target.split_once(" unit tests (") {
+/// The failing test's target without the unit test binary's hash, which
+/// changes with every build: `<package> <target>` or `<package> unit tests`.
+pub fn target_of(f: &Flake) -> String {
+    match f.target.split_once(" unit tests (") {
         Some((pkg, _)) => format!("{pkg} unit tests"),
         None => f.target.clone(),
-    };
-    format!("Flake: {} ({target})", f.test)
+    }
 }
 
-/// The issue that already names `test`, by its title or a `test:` line of
-/// its body (the exact name in backticks, so `a::b` does not match
-/// `a::b_more`).
-pub fn find_open<'a>(issues: &'a [Issue], test: &str) -> Option<&'a Issue> {
-    let quoted = format!("`{test}`");
-    issues.iter().find(|i| {
-        i.title.starts_with(&format!("Flake: {test} ("))
-            || i.title == format!("Flake: {test}")
-            || i.body.contains(&quoted)
+/// The title of a new issue for `test`, which names its target too: two
+/// targets may have tests of one name.
+pub fn title_for(f: &Flake) -> String {
+    format!("Flake: {} ({})", f.test, target_of(f))
+}
+
+/// The open issue of this test of this target: by its title, or by the
+/// `test:` and `target:` lines of a body this tool wrote (the exact names in
+/// backticks, so `a::b` does not match `a::b_more`).
+pub fn find_open<'a>(issues: &'a [Issue], f: &Flake) -> Option<&'a Issue> {
+    let title = title_for(f);
+    let test = format!("- test: `{}`", f.test);
+    let target = format!("- target: `{}`", target_of(f));
+    issues.iter().find(|i| i.title == title).or_else(|| {
+        issues
+            .iter()
+            .find(|i| i.body.contains(&test) && i.body.contains(&target))
     })
 }
 
@@ -171,8 +198,15 @@ pub fn body_for(f: &Flake, run_url: &str, sha: &str, again: bool) -> String {
         format!("- commit: {sha}\n")
     };
     let mut b = format!(
-        "{head}\n\n- test: `{}`\n- target: `{}` ({})\n- run {}, lane {}, seed {} (base seed {})\n- the run: {run_url}\n{commit}",
-        f.test, f.target, f.kind, f.run, f.lane, f.seed, f.base_seed
+        "{head}\n\n- test: `{}`\n- target: `{}` ({})\n- binary: `{}`\n- run {}, lane {}, seed {} (base seed {})\n- the run: {run_url}\n{commit}",
+        f.test,
+        target_of(f),
+        f.kind,
+        f.target,
+        f.run,
+        f.lane,
+        f.seed,
+        f.base_seed
     );
     if !f.reproduce.is_empty() {
         b.push_str(&format!(
@@ -267,32 +301,32 @@ pub fn report(
         "--description",
         "A test the daily flake gate run found failing",
     ]));
-    let mut issues = open_issues(gh)?;
-    let mut items: Vec<(String, String, String)> = Vec::new();
+    let issues = open_issues(gh)?;
+    // One item per test of a target (both lanes, or several runs, may report
+    // it), or one for a run that names no failing test.
+    let mut items: Vec<Option<&Flake>> = Vec::new();
     if flakes.is_empty() {
-        items.push((
-            NO_TEST.to_string(),
-            format!("Flake gate: {NO_TEST}"),
-            no_test_body(run_url, sha),
-        ));
+        items.push(None);
     }
     let mut seen = std::collections::BTreeSet::new();
     for f in &flakes {
-        if !seen.insert(f.test.clone()) {
-            continue;
+        if seen.insert((target_of(f), f.test.clone())) {
+            items.push(Some(f));
         }
-        items.push((f.test.clone(), title_for(f), String::new()));
     }
-    for (test, title, no_test) in items {
-        let flake = flakes.iter().find(|f| f.test == test);
-        let open = issues
-            .iter()
-            .find(|i| i.title == title)
-            .or_else(|| find_open(&issues, &test));
+    for flake in items {
+        let (test, title) = match flake {
+            Some(f) => (f.test.clone(), title_for(f)),
+            None => (NO_TEST.to_string(), format!("Flake gate: {NO_TEST}")),
+        };
+        let open = match flake {
+            Some(f) => find_open(&issues, f),
+            None => issues.iter().find(|i| i.title == title),
+        };
         if let Some(i) = open {
             let body = match flake {
                 Some(f) => body_for(f, run_url, sha, true),
-                None => no_test,
+                None => no_test_body(run_url, sha),
             };
             gh(&[
                 "issue".into(),
@@ -305,7 +339,7 @@ pub fn report(
         } else {
             let body = match flake {
                 Some(f) => body_for(f, run_url, sha, false),
-                None => no_test,
+                None => no_test_body(run_url, sha),
             };
             let url = gh(&[
                 "issue".into(),
@@ -313,22 +347,11 @@ pub fn report(
                 "--label".into(),
                 LABEL.into(),
                 "--title".into(),
-                title.clone(),
+                title,
                 "--body".into(),
-                body.clone(),
+                body,
             ])?;
             w(out, format!("opened {} for {test}", url.trim()))?;
-            // A later failure of the same test in this run comments on it.
-            issues.push(Issue {
-                number: url
-                    .trim()
-                    .rsplit('/')
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(0),
-                title,
-                body,
-            });
         }
     }
     Ok(())

@@ -81,7 +81,8 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   (`tempfile::tempdir()`), asserts no wall clock time, depends on no order or
   other test's data, and fails in CI rather than skips when a service it needs
   is missing. The flake gate runs every test a pull request adds or changes 20
-  times (5 for those past a sample of 40), two processes at once, shuffled,
+  times (5 for those past a sample of 40; fewer, at least once, when that
+  would outlast the slowest Test shard), two processes at once, shuffled,
   before it can merge
   ([docs/testing-ci.md](docs/testing-ci.md#tests-that-never-flake)).
 - A kernel migration is created with `./scripts/new-migration.sh <name>`, never
