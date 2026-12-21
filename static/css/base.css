@@ -1603,6 +1603,12 @@ pre .tok-comment { color: var(--code-comment); }
     object-fit: cover;
 }
 
+/* A card clips what lies outside it, so its image link's focus ring is
+   drawn inside the image. */
+.lens--card .look-image a:focus-visible {
+    outline-offset: -0.25rem;
+}
+
 .lens--compact {
     padding: 0.25rem 0;
 }

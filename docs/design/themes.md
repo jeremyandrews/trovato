@@ -3738,6 +3738,13 @@ its linked title only. `filtered_html` dropped `<caption>`.
   theme with the `most_discussed` signature: the aside sits at the inline
   end beside the list at 1440, at the inline start with the sidebar left,
   after the list at 390, and is gone with the sidebar off.
+- **What the structural focus check found elsewhere.** With `post_list`
+  `cards`, a card's image link drew its focus ring outside the image, where
+  the card (`overflow: hidden` in `base.css`) clipped all of it but one
+  edge; `base.css` now draws that ring inside the image, in every theme.
+  Bolina's latest entry photo link was an inline box around a block image,
+  so its ring went round empty line boxes and showed nothing; it is a block
+  now. Neither changes a page at rest.
 - **Tests:** `tests/most_discussed_test.rs` (this site's five most
   discussed posts of the week, most first, on either side; none older than
   a week, none without comments, none of another site's; none with the
