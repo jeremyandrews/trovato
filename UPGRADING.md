@@ -7,6 +7,39 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## A site's own comment template must print `comment_form`
+
+**Who this affects:** a site whose theme or `TEMPLATES_DIR` overrides
+`elements/comments.html` with a template that prints `csrf_token` anywhere,
+or a site form of any kind that posts a comment with its token in `_csrf`.
+Either is enough; the two changes below are independent. A site using the
+stock comment template needs nothing.
+
+**What changed:** the two deprecated aliases kept since 0.106.0 (the
+v0.106.0 note below promised their removal in 0.107.0, and the v0.107.0 note
+deferred it) are gone:
+
+- The comment thread's context no longer carries `csrf_token`. A template
+  that prints it fails to render for every viewer who may post: someone
+  holding `administer site` sees a notice in the thread's place and the site
+  log names the template, everyone else sees the page without the thread.
+  The page level `csrf_token` that headers and the logout form use is
+  unchanged.
+- The comment submit route (`POST /api/v1/item/{id}/comments`) no longer
+  reads `_csrf`. A form post whose token is only in `_csrf` is refused as a
+  post with no token is, and nothing is written.
+
+**What to do:** replace a hand written comment form with
+`{{ comment_form | safe }}` (it is in the context only when `can_comment`),
+which carries the pipeline's `_token` and `_form_build_id` and reaches
+plugins' `tap_form_alter`, and take every other `csrf_token` out of
+`elements/comments.html`.
+
+**How to find out:** `grep -n "csrf_token" <your templates>/elements/comments.html`
+finds a comment template that still prints the token, and
+`grep -rn "_csrf" <your templates>` finds a form that still posts it. Change
+both before upgrading.
+
 ## Administrator is an ordinary role, not a flag on the account
 
 **Who this affects:** every install. This migration is named `incompatible`:
