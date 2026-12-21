@@ -18,7 +18,6 @@
 //! query and the derivative route reads no table.
 
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::sync::{Arc, LazyLock, RwLock};
 
 use anyhow::{Context, Result};
@@ -615,65 +614,32 @@ impl ImageStyleService {
     }
 }
 
-/// Write `img` as `format`. JPEG has no alpha channel, so a picture with one
-/// is flattened to RGB first; the others keep it.
+/// Write `img` as `format` (`trovato_image_pipeline::encode`, optimized even
+/// in a debug build). JPEG has no alpha channel, so a picture with one is
+/// flattened to RGB first; the others keep it.
 fn encode(img: &DynamicImage, format: Format) -> Result<Vec<u8>> {
-    let mut buf = Cursor::new(Vec::new());
-    match format {
-        Format::Jpeg => {
-            let rgb = DynamicImage::ImageRgb8(img.to_rgb8());
-            rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
-                &mut buf,
-                JPEG_QUALITY,
-            ))
-        }
-        Format::Avif => {
-            let pixels = if img.color().has_alpha() {
-                DynamicImage::ImageRgba8(img.to_rgba8())
-            } else {
-                DynamicImage::ImageRgb8(img.to_rgb8())
-            };
-            pixels.write_with_encoder(image::codecs::avif::AvifEncoder::new_with_speed_quality(
-                &mut buf,
-                AVIF_SPEED,
-                AVIF_QUALITY,
-            ))
-        }
-        Format::Webp => {
-            let pixels = if img.color().has_alpha() {
-                DynamicImage::ImageRgba8(img.to_rgba8())
-            } else {
-                DynamicImage::ImageRgb8(img.to_rgb8())
-            };
-            pixels.write_to(&mut buf, image::ImageFormat::WebP)
-        }
-        Format::Png => img.write_to(&mut buf, image::ImageFormat::Png),
-    }
-    .context("failed to encode derivative")?;
-    Ok(buf.into_inner())
+    use trovato_image_pipeline::Encoding;
+    trovato_image_pipeline::encode(
+        img,
+        match format {
+            Format::Jpeg => Encoding::Jpeg {
+                quality: JPEG_QUALITY,
+            },
+            Format::Avif => Encoding::Avif {
+                speed: AVIF_SPEED,
+                quality: AVIF_QUALITY,
+            },
+            Format::Webp => Encoding::Webp,
+            Format::Png => Encoding::Png,
+        },
+    )
 }
 
 /// The upright size of the image in `bytes`, read from its header (and its
 /// EXIF orientation: a portrait phone photo stored sideways is reported
 /// portrait, as its derivatives are drawn). `None` when it cannot be read.
 pub fn upright_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    use image::ImageDecoder;
-    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_decoder()
-        .ok()?;
-    let (w, h) = decoder.dimensions();
-    let turned = matches!(
-        decoder.orientation().ok(),
-        Some(
-            image::metadata::Orientation::Rotate90
-                | image::metadata::Orientation::Rotate270
-                | image::metadata::Orientation::Rotate90FlipH
-                | image::metadata::Orientation::Rotate270FlipH
-        )
-    );
-    Some(if turned { (h, w) } else { (w, h) })
+    trovato_image_pipeline::upright_dimensions(bytes)
 }
 
 /// Decode `bytes` and turn the picture upright by its EXIF orientation, so a
@@ -682,27 +648,7 @@ pub fn upright_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 /// orientation tag to apply twice, and none of the original's EXIF, XMP or
 /// IPTC either.
 fn load_upright(bytes: &[u8]) -> Result<DynamicImage> {
-    use image::ImageDecoder;
-    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .context("failed to read image")?
-        .into_decoder()
-        .context("failed to load image")?;
-    // `load_from_memory` applies the default limits, and reserves the decoded
-    // buffer against them before decoding; `into_decoder` does neither.
-    let mut limits = image::Limits::default();
-    decoder
-        .set_limits(limits.clone())
-        .context("image too large")?;
-    limits
-        .reserve(decoder.total_bytes())
-        .context("image too large")?;
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = DynamicImage::from_decoder(decoder).context("failed to load image")?;
-    img.apply_orientation(orientation);
-    Ok(img)
+    trovato_image_pipeline::load_upright(bytes)
 }
 
 /// Clamp a dimension to MAX_DIMENSION.
@@ -712,6 +658,7 @@ fn clamp_dim(v: u32) -> u32 {
 
 /// Apply a single effect to an image.
 fn apply_effect(img: DynamicImage, effect: &ImageEffect) -> DynamicImage {
+    use trovato_image_pipeline as pixels;
     match effect.effect_type.as_str() {
         "scale" => {
             let w = clamp_dim(effect.width.unwrap_or(img.width()));
@@ -720,19 +667,19 @@ fn apply_effect(img: DynamicImage, effect: &ImageEffect) -> DynamicImage {
                 let ratio = w as f64 / img.width().max(1) as f64;
                 (img.height() as f64 * ratio) as u32
             }));
-            img.resize(w, h.max(1), image::imageops::FilterType::Lanczos3)
+            pixels::scale(&img, w, h.max(1))
         }
         "crop" => {
             let w = clamp_dim(effect.width.unwrap_or(img.width()));
             let h = clamp_dim(effect.height.unwrap_or(img.height()));
-            img.resize_to_fill(w, h, image::imageops::FilterType::Lanczos3)
+            pixels::fill(&img, w, h)
         }
         "resize" => {
             let w = clamp_dim(effect.width.unwrap_or(img.width()));
             let h = clamp_dim(effect.height.unwrap_or(img.height()));
-            img.resize_exact(w, h, image::imageops::FilterType::Lanczos3)
+            pixels::stretch(&img, w, h)
         }
-        "desaturate" => img.grayscale(),
+        "desaturate" => pixels::desaturate(&img),
         _ => {
             debug!(effect = %effect.effect_type, "unknown image effect, skipping");
             img
@@ -751,6 +698,7 @@ impl std::fmt::Debug for ImageStyleService {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     fn effect(kind: &str, width: Option<u32>, format: Option<&str>) -> ImageEffect {
         ImageEffect {
