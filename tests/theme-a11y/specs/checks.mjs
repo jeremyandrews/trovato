@@ -53,7 +53,8 @@ export async function axeViolations(page, view) {
 }
 
 // WCAG 1.4.10: the page never scrolls sideways, and no box sits past either
-// edge, except inside a `pre` or `table` that scrolls on its own.
+// edge, except inside a `pre`, a `table` or a table's scroll box
+// (`.table-scroll`, display::format::scroll_tables) that scrolls on its own.
 export async function reflows(page) {
   const { scroll, client, outside } = await page.evaluate(() => {
     const html = document.documentElement;
@@ -65,7 +66,7 @@ export async function reflows(page) {
         // The skip link, kept off screen on purpose until focused; the
         // structure check sees it come into view.
         if (el.closest('a[href="#main-content"]')) return false;
-        const container = el.parentElement?.closest('pre, table');
+        const container = el.parentElement?.closest('pre, table, .table-scroll');
         if (container && (scrolls(container) || scrolls(container.parentElement))) return false;
         return box.left < -0.5 || box.right > html.clientWidth + 0.5;
       })

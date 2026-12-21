@@ -43,8 +43,9 @@ for (const width of [390, 1440]) {
 
 if (theme === 'cronaca') {
   test('table header stays in view, row headings scroll', async ({ page }) => {
-    // A short window holds the box under its table's height.
-    await page.setViewportSize({ width: 1440, height: 300 });
+    // A window short enough that the box (70vh) must scroll its table past
+    // the caption for the header row to reach the box's top.
+    await page.setViewportSize({ width: 1440, height: 150 });
     await open(page, post, '.table-scroll');
     const moved = await page.evaluate(async () => {
       const box = document.querySelector('.table-scroll');
