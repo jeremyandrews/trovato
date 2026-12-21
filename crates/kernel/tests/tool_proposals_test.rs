@@ -686,6 +686,19 @@ fn deciding_an_expired_proposal_expires_only_that_one() {
         let input = || json!({"content_type": "page", "title": format!("late-{}", Uuid::now_v7().simple()), "fields": {}});
         let mine = mcp_proposal(app, a.admin, "item_create", input()).await;
         let other = mcp_proposal(app, a.admin, "item_create", input()).await;
+        // Once `other` is overdue, any cron run on the database (another test
+        // binary's, at the same time) may sweep it with `proposals::expire`,
+        // which is not what this test is about. The sweep takes its rows
+        // `FOR UPDATE SKIP LOCKED`, so a `FOR KEY SHARE` lock held until the
+        // end keeps it off `other`. An update that writes no key column, as
+        // expiring does, still goes through that lock, so an expiry of the one
+        // proposal that reached `other` too would still change it and fail below.
+        let mut shield = app.db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM tool_proposal WHERE id = $1::uuid FOR KEY SHARE")
+            .bind(&other)
+            .fetch_one(&mut *shield)
+            .await
+            .unwrap();
         sqlx::query("UPDATE tool_proposal SET expires = 1 WHERE id IN ($1::uuid, $2::uuid)")
             .bind(&mine)
             .bind(&other)
@@ -703,6 +716,7 @@ fn deciding_an_expired_proposal_expires_only_that_one() {
             "proposed",
             "a request expires the proposal it was about, not the site's"
         );
+        shield.rollback().await.unwrap();
     });
 }
 
