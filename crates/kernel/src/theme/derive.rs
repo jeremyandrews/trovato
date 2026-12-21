@@ -351,7 +351,18 @@ mod tests {
         ];
         for (page, text, accent, outcome) in cases {
             let at = format!("{page} {text} {accent}");
-            match (derive(&own(page, text, accent)), outcome) {
+            let input = own(page, text, accent);
+            let stock = crate::theme::settings::ThemeSchema::default();
+            let saved = crate::theme::settings::ThemeSettings::validate(
+                &stock,
+                &serde_json::json!({"custom_palette": input}),
+            );
+            let result = derive(&input);
+            assert_eq!(saved.is_ok(), result.is_ok(), "{at}: {saved:?}");
+            if let Ok(saved) = saved {
+                assert_eq!(saved.custom_palette.as_ref(), Some(&input));
+            }
+            match (result, outcome) {
                 (Ok(derived), Given) => {
                     assert!(derived.moved.is_empty(), "{at}: {:?}", derived.moved);
                     assert_eq!(hex(derived.palette.light.page), page, "{at}");

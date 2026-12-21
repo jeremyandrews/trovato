@@ -16,7 +16,8 @@
 //! The scripted providers `test_file_scan` (asks for bytes) and
 //! `test_file_scan_hash` (asks for the hash) answer as their `verdict` plugin
 //! variable says and record what they were handed in `last`. The variables are
-//! site wide, so every test here takes the one turn.
+//! site wide, so every test here takes the one turn, across every process on
+//! the database.
 //!
 //! Needs PostgreSQL, Redis and the plugins built by `scripts/ci-build-plugins.sh`.
 
@@ -26,7 +27,7 @@ use std::path::Path;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use common::{TestApp, defer_cleanup, run_test, shared_app};
+use common::{SiteLock, TestApp, defer_cleanup, run_test, shared_app};
 use serde_json::{Value, json};
 use trovato_kernel::config_storage::yaml::import_config;
 use trovato_kernel::import::{ImportOptions, import_with};
@@ -41,9 +42,11 @@ const BYTES: &str = "test_file_scan";
 const HASH: &str = "test_file_scan_hash";
 const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
 
-/// The scripted variables and the providers' `plugin_status` rows are site
-/// wide, so tests take turns with every process on the database.
-static TURN: common::SiteLock = common::SiteLock::new("file_scan_providers");
+/// The scripted providers' variables and `plugin_status` rows are site wide,
+/// so tests take turns: in this process and in the other copy of this binary
+/// on the same database (the flake gate's second lane), which a process-local
+/// mutex never saw.
+static TURN: SiteLock = SiteLock::new("plugin:test_file_scan");
 
 async fn take_turn() {
     TURN.hold().await;
@@ -129,19 +132,17 @@ async fn site(setting: &'static str, scan: FileScanConfig) -> TestApp {
             SlotChoices::from_settings(|k| (k == "SLOT_FILE_SCAN").then(|| setting.to_string()))
                 .unwrap();
         c.file_scan = scan;
-        // Each app here is kept alive for the rest of the run: a small pool keeps
-        // the many apps this file builds within the database connection limit.
         c.database_max_connections = 4;
     })
     .await;
-    // Its connections go when the test ends, so the apps of a whole run (and
-    // of the other process beside it) never add up past the server's
-    // connection limit. Registered before the test's own cleanups, which may
-    // use this pool, so it runs after them. Idle connections close at once; a
-    // background task still holding one is not waited for past the bound.
-    let db = app.db.clone();
+    // `AppState` keeps background tasks that hold the pool, so a dropped app's
+    // connections stay open for the life of the process. Kept open, one app
+    // per test here (13) plus the shared app's 25, in each of two copies of
+    // this binary, is more than the server's 100 connections, and the next
+    // test's seed pool timed out connecting. Close the pool when the test ends.
+    let pool = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), db.close()).await;
+        pool.close().await;
     });
     app
 }

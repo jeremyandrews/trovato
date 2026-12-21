@@ -5,13 +5,13 @@ table is the whole list; it is what `crates/kernel/src/routes/` actually checks,
 not a summary of intent.
 
 Before this table existed, all but a handful of these routes called
-`require_admin`, which gates on the `users.is_admin` column. That column is not
-a permission: it cannot be granted to a role, it cannot be named in a
-`role.*.yml` config file, and it does not appear in the permission grid. The
-practical consequence was that a role holding a plugin's own permissions still
-could not use the admin UI to exercise them: a role granted `administer argus`
-could not open `/admin/content/add/argus_feed`, because that screen asked
-whether you were a superuser rather than whether you could create that content.
+`require_admin`, which gates on holding a role with the every permission setting
+(`is_admin`, the administrator role). That is not a permission: it does not
+appear in the permission grid. The practical consequence was that a role holding
+a plugin's own permissions still could not use the admin UI to exercise them: a
+role granted `administer argus` could not open `/admin/content/add/argus_feed`,
+because that screen asked whether you were an administrator rather than whether
+you could create that content.
 
 ## How the checks behave
 
@@ -20,8 +20,9 @@ helper every row below goes through. It:
 
 - redirects to `/user/login` when there is no valid session, or the user is
   blocked;
-- returns the user unconditionally when `users.is_admin` is set, so **the
-  superuser bypass is preserved on every route in this table**;
+- returns the user unconditionally when they hold a role with `is_admin` set
+  (the `administrator` role is one), so **the administrator bypass is preserved
+  on every route in this table**;
 - otherwise returns the user if any of their roles grants the named permission,
   and 403 if not.
 
@@ -33,8 +34,8 @@ and `refusal_for` gives the same 401-or-403 answer for a handler that already
 holds the viewer. That is the one refusal rule: no route decides it for itself.
 
 So for a user without the permission, every route below is exactly as strict as
-it was when it called `require_admin`, and for a superuser nothing changed at
-all. The only behaviour that is new is the middle case: a non-superuser role
+it was when it called `require_admin`, and for an administrator nothing changed at
+all. The only behaviour that is new is the middle case: a non-administrator role
 that holds the permission now gets in.
 
 ## Content
@@ -55,14 +56,14 @@ routes check, so the two ways into the same operation agree.
 `/admin/content/add/{type}` builds its permission from the type in the path,
 which is the convention `/item/add/{type}` already used, and is what makes a
 plugin's content types reachable from the admin UI by a role rather than only by
-a superuser. `/admin/content/bulk` is gated on the action it was asked to
+an administrator. `/admin/content/bulk` is gated on the action it was asked to
 perform, so a role that may publish cannot obtain a delete by routing it through
 the bulk endpoint.
 
 `/admin/content/{id}/clone` names its permission from the source item's type,
 the same `clone {type} content` string the permission grid lists for every
 content type (provider "Content types"), held implicitly by `administer
-content` and by a superuser. Holding the permission is not enough on its own:
+content` and by an administrator. Holding the permission is not enough on its own:
 the route also checks the signed-in user's ordinary `view` access to the
 source item, the same check `ItemService::check_access` applies anywhere else,
 so a role that may clone cannot use it to read an item it could not otherwise
@@ -185,9 +186,9 @@ implicitly, like every permission here.
 
 | Route | Method | Permission |
 |---|---|---|
-| `/admin/people` and all add, edit and delete routes | GET, POST | `administer users`; a non-superuser may edit, reset, block or delete only an account whose permissions they all hold, and never a superuser's |
-| `/admin/people/roles` and all add, edit and delete routes | GET, POST | `administer users`; a non-superuser may delete only a role whose permissions they all hold |
-| `/admin/people/permissions` | GET, POST | `administer users`; a non-superuser may grant or revoke only a permission they hold |
+| `/admin/people` and all add, edit and delete routes | GET, POST | `administer users`; a non-administrator may edit, reset, block or delete only an account whose permissions they all hold, and never an administrator's |
+| `/admin/people/roles` and all add, edit and delete routes | GET, POST | `administer users`; a non-administrator may delete only a role whose permissions they all hold |
+| `/admin/people/permissions` | GET, POST | `administer users`; a non-administrator may grant or revoke only a permission they hold |
 | `/admin/users/{id}/sessions` and its revoke route | GET, POST | `administer users` |
 | `/admin/recovery` | GET, POST | `administer users` |
 | `/admin/people/rules`, its check box, and its add, edit and delete routes | GET, POST | `administer access rules` |
@@ -218,10 +219,10 @@ user administrator could assign themselves a role holding permissions well
 beyond their own — `administer site` and the structure screens, say — by way of
 the screen they were given to manage usernames. (Since BL-33 that is an
 escalation of permissions rather than a promotion to site administrator:
-`administer site` is an ordinary permission and the superuser column is not
-grantable here at all.) A non-superuser may therefore only grant or revoke a role whose
+`administer site` is an ordinary permission and a role with the every permission
+setting is given by an administrator only.) A non-administrator may therefore only grant or revoke a role whose
 permissions they already hold themselves: they can hand out what they have and
-no more. A superuser is unrestricted. Roles the actor may not touch are left
+no more. An administrator is unrestricted. Roles the actor may not touch are left
 exactly as they were on the target rather than silently dropped.
 
 The CLI has the same two operations without the guard, because it is not
@@ -232,23 +233,36 @@ seen by a running server until its permission cache expires, which the commands
 say; that is the same limitation `config import` has always had, for the same
 reason.
 
-**The superuser flag itself is not delegated.** The user add and edit forms
-carry an `is_admin` checkbox. `administer users` is a grantable permission and
-the superuser flag is what grants it, so honouring that checkbox for a
-non-superuser would turn `administer users` into a self-escalation to superuser,
-and would equally let a delegated user administrator revoke the real superusers
-and lock them out. The check is therefore on the field rather than the route:
-only a superuser may set or clear `is_admin`, and for anyone else the stored
-value is preserved whatever the form submitted.
+**Administrator is a role, and it is not delegated.** There is no administrator
+flag on an account. An account is an administrator by holding a role with the
+"Administrator role: has every permission" setting (`is_admin`), which the
+role form carries and the migration and the installer set on the role they create,
+named `administrator`. `administer users` is a grantable permission, so a delegated
+user administrator who could give such a role, or tick that setting, could
+escalate to administrator, or revoke the real administrators and lock them out.
+Only an administrator may therefore tick or untick the setting, give such a
+role to anyone or take it away; for anyone else the stored value is preserved
+whatever the form submitted.
 
-**One rule covers every screen here: a non-superuser acts only within the
+**The site always keeps an administrator.** A change that would leave no active
+user holding a role with the setting is refused with its reason: removing the
+role from the last such user, blocking or deleting that user, deleting the last
+such role, unticking the setting on it. The check runs in the service layer, so
+the screens, `trovato user role-remove`, `config import` and `trovato import`
+all meet it. The way back, with shell access only, is
+`trovato user grant-role <username> <role>` (the same command as `role-add`)
+with a role that has the every permission setting, `administrator` unless that
+name was already taken by an ordinary role (see `UPGRADING.md`); no account or
+id is special.
+
+**One rule covers every screen here: a non-administrator acts only within the
 permissions they hold.** The role checkboxes above were the first place it was
 applied, and it applies to the rest of `/admin/people` the same way. A holder of
-`administer users` who is not a superuser:
+`administer users` who is not an administrator:
 
 - may edit, reset the password of, block or delete an account only when every
-  permission that account holds is one they hold too. A superuser's account is
-  never within reach, since a superuser's authority is not a set of permissions.
+  permission that account holds is one they hold too. A administrator's account is
+  never within reach, since an administrator's authority is not a set of permissions.
   The edit form is refused with a 403 rather than shown, and so is the submit,
   before anything about the account changes, roles and password included.
 - may delete a role only when every permission it carries is one they hold,
@@ -257,9 +271,9 @@ applied, and it applies to the rest of `/admin/people` the same way. A holder of
   Any other box is left exactly as it was on every role, and the save still
   redirects back to the grid.
 
-A superuser is unrestricted, with one exception: **the last active superuser
+An administrator is unrestricted, with one exception: **the last active administrator
 cannot be demoted, blocked or deleted** from these screens. A site with no active
-superuser cannot be administered back into having one. Self service account
+administrator cannot be administered back into having one. Self service account
 deletion has had the same guard; the edit and delete routes here now share it.
 
 The grid also ignores, for everyone, any permission name it did not render. A
@@ -276,7 +290,7 @@ can only have been typed into the request, and nothing checks it.
 terms` and `delete category terms`. The tag routes could be split across those
 three, and deliberately are not: they are declared by a plugin, so on a site
 where that plugin is disabled they could not be granted to anyone, and the
-screens would become superuser-only again through the back door.
+screens would become administrator-only again through the back door.
 `administer categories` is in `KERNEL_PERMISSIONS`, so it is always grantable.
 
 ### Owned vocabularies
@@ -287,7 +301,7 @@ See "Owned vocabularies" in `docs/plugin-development.md`.
 
 | Route | Method | Who |
 |---|---|---|
-| `<owner route>`, `/{vocabulary}`, `/{vocabulary}/add`, `/{vocabulary}/terms/{term}/edit` and `/delete` | GET, POST | a signed-in user the plugin's `tap_vocabulary_owner_access` grants for that owner, or a holder of the permission the plugin declares for the owner type, or a superuser |
+| `<owner route>`, `/{vocabulary}`, `/{vocabulary}/add`, `/{vocabulary}/terms/{term}/edit` and `/delete` | GET, POST | a signed-in user the plugin's `tap_vocabulary_owner_access` grants for that owner, or a holder of the permission the plugin declares for the owner type, or an administrator |
 
 An anonymous user is sent to sign in, and a user who is refused gets 403. A
 vocabulary or term of another owner is a 404 under this owner's route. Owned
@@ -301,13 +315,13 @@ or in a shipped plugin, so they take `administer site`, which is the declared
 catch-all. No parallel name was invented for them.
 
 This is still a real change: `administer site` is a grantable permission that a
-role can hold and a `role.*.yml` file can name, where `users.is_admin` is
-neither.
+role can hold and a `role.*.yml` file can name, so a role no longer needs the
+administrator property to open these screens.
 
 | Route | Method | Permission |
 |---|---|---|
 | `/system/ajax` | POST | `administer site` (until B71 Part 4; see below) |
-| `/admin/structure/types` and all its field and search routes | GET, POST | `administer site` |
+| `/admin/structure/types` and all its field, search and field access routes | GET, POST | `administer site` |
 | `/admin/structure/records` and its listing routes | GET | `administer site` |
 | `/admin/structure/menus` and all its link routes | GET, POST | `administer site` |
 | `/admin/structure/stages` and all its routes | GET, POST | `administer site` |
@@ -337,6 +351,23 @@ While the `trovato_redirects` plugin is enabled, a row on the 404 log's report
 offers a "Create redirect" link to whoever also holds `administer redirects`;
 the link is just a prefilled `/admin/config/redirects/add`, so it checks
 nothing of its own.
+
+## Who can see each field
+
+Each content type has a Field access tab (`/admin/structure/types/{type}/access`, `administer site`). It lists every field of the type twice, once for who may see it and once for who may change it.
+
+A field operation is either open or limited:
+
+- **Open** is the default: anyone who can see the item can see the field, and anyone who can change the item can change it. Tick "Anyone who can see the item" to leave a row open. A ticked "Anyone" wins over any role ticked in the same row.
+- **Limited** means only the roles ticked in that row, and administrators, who always can. Untick "Anyone" and tick the roles. A row with no role ticked is for administrators alone.
+
+A role that may change a field must also be able to see it, so a save that ticks "change" for a role without "see" is refused with an error on that row. Changing a field cannot be left open to anyone while seeing it is limited, for the same reason. An editor who is not an administrator can choose roles only for the access they hold themselves; other rows are refused.
+
+A limit is stored with the field, so it travels with the content type when the site's configuration is exported. Who passes it is a permission on each role, `view field <type> <field>` or `edit field <type> <field>`. Those permissions appear on the permission grid under "Field access", only for fields that are limited, and a role's grants export with the role. Deleting a field, or a content type, takes its permissions from every role.
+
+A limited field is withheld from everyone without the grant on every path that reads it (the item page, the edit form, the JSON API, the MCP tools, Gather listings, feeds, site search and the search index), and a save that changes it is refused. A field limited to see is left out of the search index, so no word in it finds the item. Any plugin that answers `tap_field_access` still votes on every field and deny wins.
+
+Rules by role inside a group are not on this screen yet.
 
 ## Redirects
 
@@ -371,7 +402,7 @@ holds it implicitly.
 Who may use a format is the `use <format>` permission, as it always was for
 `filtered_html` and `full_html`; a format the site adds gets its own, and the
 permission grid lists it. The format's edit form ticks roles for that
-permission. A non-superuser may change it only for a format whose permission
+permission. A non-administrator may change it only for a format whose permission
 they hold themselves, the grid's rule; otherwise the role boxes are shown
 disabled and the save leaves the grants as they were. `plain_text` needs no
 permission. The three built-in formats cannot be deleted and their filter
@@ -421,7 +452,7 @@ for every visitor allowed to search: the published Live items `anonymous user`
 could view when each was last indexed. Taking `access content` from that role
 empties the index only after `trovato search rebuild` and the next cron run.
 
-## Superuser only
+## Administrator only
 
 Two routes keep `require_admin` and are not delegable by permission, because
 they change who holds privilege rather than exercising it. Enabling a plugin
@@ -434,7 +465,7 @@ grant.
 | `/admin/plugins` | GET | `require_admin` |
 | `/admin/plugins/toggle` | POST | `require_admin` |
 
-Site installation is also superuser-territory, but it runs before any user
+Site installation is also administrator-territory, but it runs before any user
 exists and is gated by the installer rather than by a route check, so it does
 not appear here.
 

@@ -1115,16 +1115,18 @@ impl TestApp {
                 .unwrap();
 
         if exists {
-            // Another process (the other lane of the flake gate, a second
-            // shard) may have inserted the type after this app loaded its
-            // types: put it in this app's cache too, or a page that lists the
-            // cached types (the dashboard's create links) leaves it out.
-            drop(tx);
-            self.state
-                .content_types()
-                .get_or_load("conference")
-                .await
-                .expect("load the conference type into the type cache");
+            tx.commit().await.expect("commit conference type seed");
+            // Another process on this database (the flake gate's other lane)
+            // may have seeded the row after this app loaded its types: that
+            // process cached it, this app has not, and its pages would list
+            // no conference type.
+            if !self.state.content_types().exists("conference") {
+                self.state
+                    .content_types()
+                    .reload_from_db()
+                    .await
+                    .expect("load the conference type another process seeded");
+            }
             return;
         }
 
@@ -1334,21 +1336,58 @@ impl TestApp {
 
         let id = Uuid::now_v7();
 
-        sqlx::query(
-            r#"
-            INSERT INTO users (id, name, pass, mail, status, is_admin)
-            VALUES ($1, $2, $3, $4, 1, $5)
-            ON CONFLICT (tenant_id, (LOWER(name))) DO UPDATE SET pass = $3, is_admin = $5
+        // An administrator is an account holding a role with the every
+        // permission setting, nothing else: the network's `administrator` role
+        // the migration creates. One statement writes the account and its
+        // administrator role together, so another process removing an account
+        // of the same name cannot land between the two.
+        //
+        // The conflict target is the name, so a second process inserting the
+        // same account at the same moment can still hit the unique index on the
+        // mail address (checked only after the name), or lose the account to
+        // that process's cleanup before its role row lands. Either error means
+        // the other statement has finished, so the same statement run again
+        // takes the name conflict path or inserts afresh.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let written = sqlx::query(
+                r#"
+            WITH account AS (
+                INSERT INTO users (id, name, pass, mail, status)
+                VALUES ($1, $2, $3, $4, 1)
+                ON CONFLICT (tenant_id, (LOWER(name))) DO UPDATE SET pass = $3
+                RETURNING id
+            ),
+            granted AS (
+                INSERT INTO user_roles (user_id, role_id)
+                SELECT account.id, roles.id FROM account, roles
+                WHERE $5 AND roles.name = 'administrator' AND roles.is_admin
+                  AND roles.tenant_id IS NULL
+                ON CONFLICT DO NOTHING
+            ),
+            revoked AS (
+                DELETE FROM user_roles
+                WHERE NOT $5 AND user_id IN (SELECT id FROM account)
+                  AND role_id IN (SELECT id FROM roles WHERE is_admin)
+            )
+            SELECT 1
             "#,
-        )
-        .bind(id)
-        .bind(username)
-        .bind(&password_hash)
-        .bind(email)
-        .bind(is_admin)
-        .execute(&self.db)
-        .await
-        .expect("Failed to create test user");
+            )
+            .bind(id)
+            .bind(username)
+            .bind(&password_hash)
+            .bind(email)
+            .bind(is_admin)
+            .execute(&self.db)
+            .await;
+            match written {
+                Ok(_) => break,
+                Err(sqlx::Error::Database(e))
+                    if attempt < 5 && matches!(e.code().as_deref(), Some("23505" | "23503")) => {}
+                Err(e) => panic!("Failed to create test user: {e:?}"),
+            }
+        }
     }
 }
 

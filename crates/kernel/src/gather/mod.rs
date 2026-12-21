@@ -35,8 +35,8 @@ pub use extension::{
 };
 #[allow(unused_imports)]
 pub use gather_service::{
-    FeedPathRefusal, GatherConfig, GatherService, MAX_ITEMS_PER_PAGE, PluginScope,
-    VocabularyViewCheck,
+    ExportPlan, ExportRefusal, ExportWindow, FeedPathRefusal, GatherConfig, GatherService,
+    MAX_ITEMS_PER_PAGE, PluginScope, VocabularyViewCheck,
 };
 #[allow(unused_imports)]
 pub use handlers::{HierarchicalInFilterHandler, JsonbArrayContainsFilterHandler};

@@ -403,6 +403,9 @@ pub fn implicit_grant_holds_on_site(from_network: bool, tenant: Uuid, permission
 pub struct SiteAssignments {
     /// The machine names of the site's own roles the user holds there.
     pub roles: Vec<String>,
+    /// Whether one of the roles assigned there has `is_admin`: the user then
+    /// holds every permission on this site, and on no other.
+    pub is_admin: bool,
     /// What the roles grant on the site, never a network only permission.
     pub permissions: Vec<String>,
 }
@@ -526,6 +529,14 @@ pub struct Role {
     /// may omit it the way it may for every other config entity.
     #[serde(default = "Utc::now")]
     pub created: DateTime<Utc>,
+    /// Whether holding this role grants every permission, as Drupal's role
+    /// property of the same name does. The one way a user holds every
+    /// permission: no account is special by a flag or an id. A network role
+    /// with it grants nothing on a site's host; a site's own role with it
+    /// grants everything on that site only.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub is_admin: bool,
     /// The site a site's own role belongs to (hosted tenancy part 8), `None`
     /// for a network role. Never part of a config file: a site's role is the
     /// site's, not configuration.
@@ -543,7 +554,7 @@ impl Role {
         id: Uuid,
     ) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
-            "SELECT id, machine_name, name, created FROM roles WHERE id = $1 AND tenant_id IS NULL",
+            "SELECT id, machine_name, name, created, is_admin FROM roles WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(id)
         .fetch_optional(pool)
@@ -559,7 +570,7 @@ impl Role {
         machine_name: &str,
     ) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
-            "SELECT id, machine_name, name, created FROM roles \
+            "SELECT id, machine_name, name, created, is_admin FROM roles \
              WHERE machine_name = $1 AND tenant_id IS NULL",
         )
         .bind(machine_name)
@@ -575,7 +586,7 @@ impl Role {
     /// role is referred to.
     pub async fn find_by_name(pool: &PgPool, name: &str) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
-            "SELECT id, machine_name, name, created FROM roles WHERE name = $1 AND tenant_id IS NULL",
+            "SELECT id, machine_name, name, created, is_admin FROM roles WHERE name = $1 AND tenant_id IS NULL",
         )
         .bind(name)
         .fetch_optional(pool)
@@ -615,6 +626,23 @@ impl Role {
                 .context("failed to create role")?;
 
         Ok(role)
+    }
+
+    /// Set whether a role grants every permission. The caller holds the last
+    /// administrator guard ([`AdminGuard`]) around it.
+    pub async fn set_is_admin<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        id: Uuid,
+        is_admin: bool,
+    ) -> Result<Option<Self>> {
+        sqlx::query_as::<_, Role>(
+            "UPDATE roles SET is_admin = $1 WHERE id = $2 AND tenant_id IS NULL RETURNING *",
+        )
+        .bind(is_admin)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to set the administrator property of a role")
     }
 
     /// Create a role with the machine name given, which must be well formed
@@ -838,6 +866,41 @@ impl Role {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Remove from every role the field permissions of `item_type`: of one
+    /// `field`, or of all its fields when `None` (B531). Returns how many
+    /// grants went.
+    pub async fn revoke_field_permissions<'e, E: sqlx::PgExecutor<'e>>(
+        conn: E,
+        item_type: &str,
+        field: Option<&str>,
+    ) -> Result<u64> {
+        let result = match field {
+            Some(field) => {
+                let names = ["view", "edit"]
+                    .map(|op| crate::content::field_limits::permission(op, item_type, field));
+                sqlx::query("DELETE FROM role_permissions WHERE permission = ANY($1)")
+                    .bind(names.to_vec())
+                    .execute(conn)
+                    .await
+            }
+            None => {
+                // `starts_with`, not LIKE: a machine name holds `_`.
+                let prefixes = ["view", "edit"]
+                    .map(|op| crate::content::field_limits::permission(op, item_type, ""));
+                sqlx::query(
+                    "DELETE FROM role_permissions WHERE starts_with(permission, $1) \
+                     OR starts_with(permission, $2)",
+                )
+                .bind(&prefixes[0])
+                .bind(&prefixes[1])
+                .execute(conn)
+                .await
+            }
+        }
+        .context("failed to revoke field permissions")?;
+        Ok(result.rows_affected())
+    }
+
     /// Get all roles for a user.
     pub async fn get_user_roles<'e, E: sqlx::PgExecutor<'e>>(
         pool: E,
@@ -921,9 +984,9 @@ impl Role {
         user_id: Uuid,
         tenant: Uuid,
     ) -> Result<SiteAssignments> {
-        let rows = sqlx::query_as::<_, (String, Option<String>)>(
+        let rows = sqlx::query_as::<_, (String, bool, Option<String>)>(
             r#"
-            SELECT r.machine_name, rp.permission
+            SELECT r.machine_name, r.is_admin, rp.permission
             FROM user_tenant_role utr
             JOIN user_tenant ut
               ON ut.user_id = utr.user_id AND ut.tenant_id = utr.tenant_id AND ut.is_active
@@ -931,7 +994,7 @@ impl Role {
             LEFT JOIN role_permissions rp ON rp.role_id = r.id
             WHERE utr.user_id = $1 AND utr.tenant_id = $2
             UNION ALL
-            SELECT r.machine_name, rp.permission
+            SELECT r.machine_name, false, rp.permission
             FROM roles r
             LEFT JOIN role_permissions rp ON rp.role_id = r.id
             WHERE r.tenant_id = $2 AND r.machine_name = $3
@@ -946,8 +1009,10 @@ impl Role {
 
         let mut roles = std::collections::BTreeSet::new();
         let mut permissions = std::collections::BTreeSet::new();
-        for (role, permission) in rows {
+        let mut is_admin = false;
+        for (role, role_is_admin, permission) in rows {
             roles.insert(role);
+            is_admin |= role_is_admin;
             if let Some(permission) = permission
                 && (!is_network_only(&permission) || is_site_format_permission(tenant, &permission))
             {
@@ -956,6 +1021,7 @@ impl Role {
         }
         Ok(SiteAssignments {
             roles: roles.into_iter().collect(),
+            is_admin,
             permissions: permissions.into_iter().collect(),
         })
     }
@@ -1007,6 +1073,107 @@ impl Role {
         .context("failed to get user permissions")?;
 
         Ok(permissions)
+    }
+}
+
+/// The name of the role the installer and the migration create with
+/// [`Role::is_admin`] set, as its machine name. Nothing reads the name for a
+/// decision: the property decides. It exists so the installer, the command line and a
+/// person can find the role.
+pub const ADMINISTRATOR_ROLE_NAME: &str = "administrator";
+
+/// The refusal for a change that would leave no active user holding a role
+/// with [`Role::is_admin`]. Carries the reason for the person who asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastAdministrator {
+    /// What was being done, for the message: "removing the role from this
+    /// user", "blocking this user", and so on.
+    pub action: &'static str,
+}
+
+impl std::fmt::Display for LastAdministrator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Refused: {} would leave no active user holding an administrator role \
+             (a role with the every permission setting). Give such a role to \
+             another active user first.",
+            self.action
+        )
+    }
+}
+
+impl std::error::Error for LastAdministrator {}
+
+/// The last administrator guard, held across one change in its transaction.
+///
+/// [`AdminGuard::begin`] takes a transaction scoped advisory lock (so two
+/// concurrent removals cannot each see the other's administrator) and counts
+/// the active users holding a network role with `is_admin`. After the change
+/// has been made on the same connection, [`AdminGuard::finish`] counts again
+/// and refuses when the site had an administrator and now has none. A site
+/// that had none to begin with (a fresh install) is never refused, so this
+/// only ever stops a change from taking the last one away.
+#[derive(Debug)]
+pub struct AdminGuard {
+    before: i64,
+}
+
+/// Active users holding a network role with `is_admin`, the one count the
+/// guard and the user model share.
+pub(crate) const ACTIVE_ADMIN_COUNT: &str = "SELECT COUNT(DISTINCT u.id) FROM users u \
+     JOIN user_roles ur ON ur.user_id = u.id \
+     JOIN roles r ON r.id = ur.role_id \
+     WHERE r.is_admin AND r.tenant_id IS NULL AND u.status = 1 \
+       AND u.id <> '00000000-0000-0000-0000-000000000000'";
+
+impl AdminGuard {
+    /// Lock and count, on the transaction that will make the change.
+    pub async fn begin(conn: &mut sqlx::PgConnection) -> Result<Self> {
+        sqlx::query("SELECT pg_advisory_xact_lock(9401)")
+            .execute(&mut *conn)
+            .await
+            .context("failed to lock the administrator guard")?;
+        let before = sqlx::query_scalar::<_, i64>(ACTIVE_ADMIN_COUNT)
+            .fetch_one(&mut *conn)
+            .await
+            .context("failed to count the administrators")?;
+        Ok(Self { before })
+    }
+
+    /// Count again after the change; refuse with `action` when it took the
+    /// last administrator away. The caller rolls its transaction back on `Err`
+    /// and may downcast the error to [`LastAdministrator`].
+    pub async fn finish(self, conn: &mut sqlx::PgConnection, action: &'static str) -> Result<()> {
+        if self.before == 0 {
+            return Ok(());
+        }
+        let after = sqlx::query_scalar::<_, i64>(ACTIVE_ADMIN_COUNT)
+            .fetch_one(&mut *conn)
+            .await
+            .context("failed to count the administrators")?;
+        if after == 0 {
+            return Err(LastAdministrator { action }.into());
+        }
+        Ok(())
+    }
+}
+
+/// Whether a holder of a role with `is_admin` holds `permission` on the
+/// request's host: everything off a site; on a site's host everything but
+/// what no site role may hold ([`is_network_only`]), so a site's own
+/// administrator role never reaches the network's definitions, accounts or
+/// install. A network role with `is_admin` is not a holder on a site's host
+/// at all (`PermissionService` leaves it out there).
+pub fn administrator_holds(permission: &str) -> bool {
+    match crate::tenant_scope::current()
+        .filter(|scope| {
+            !scope.network_host && scope.tenant != crate::models::tenant::DEFAULT_TENANT_ID
+        })
+        .map(|scope| scope.tenant)
+    {
+        None => true,
+        Some(site) => !is_network_only(permission) || is_site_format_permission(site, permission),
     }
 }
 

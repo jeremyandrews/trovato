@@ -101,6 +101,11 @@ pub struct GatherQueryBuilder {
 }
 
 impl GatherQueryBuilder {
+    /// The definition this builder reads.
+    pub(crate) fn definition(&self) -> &QueryDefinition {
+        &self.definition
+    }
+
     /// Create a new query builder targeting a single stage.
     pub fn new(definition: QueryDefinition, stage_id: Uuid) -> Self {
         Self {
@@ -262,6 +267,33 @@ impl GatherQueryBuilder {
             sql = self.apply_translation_coalesce(sql);
         }
 
+        sql
+    }
+
+    /// A keyset window of the base table's rows: those whose id is greater than
+    /// `after`, in id order, at most `limit` of them. Never an `OFFSET`.
+    ///
+    /// Cut from the same SELECT as [`Self::build_window`] (projection, joins,
+    /// filters, tenant, access predicate, stage), so it reads the same rows; the
+    /// definition's own sorts are not used, the order is the base table's id.
+    /// A background export reads a gather in these windows, each starting where
+    /// the last id of the one before ended, so a read costs the same at the
+    /// millionth row as at the first.
+    pub fn build_keyset_window(&self, after: Option<Uuid>, limit: u64) -> String {
+        let id = (Alias::new(&self.definition.base_table), Alias::new("id"));
+        let mut query = self.build_select();
+        if let Some(after) = after {
+            query.and_where(Expr::col(id.clone()).gt(after));
+        }
+        query.order_by(id, Order::Asc);
+        query.limit(limit);
+
+        let mut sql = query.to_string(PostgresQueryBuilder);
+        // The same post-processing a page gets: the translation and pending
+        // revision overlays.
+        if (self.language.is_some() || self.pending_stage().is_some()) && self.is_item_table() {
+            sql = self.apply_translation_coalesce(sql);
+        }
         sql
     }
 
@@ -2747,6 +2779,57 @@ mod tests {
         assert!(cte.contains("WITH RECURSIVE"));
         assert!(cte.contains("tag_descendants"));
         assert!(cte.contains("category_tag_hierarchy"));
+    }
+
+    #[test]
+    fn a_keyset_window_has_the_cursor_and_the_order_and_no_offset() {
+        let def = QueryDefinition {
+            base_table: "item".to_string(),
+            // A display sort is not the keyset's order.
+            sorts: vec![QuerySort {
+                table_alias: None,
+                field: "title".to_string(),
+                direction: crate::gather::types::SortDirection::Desc,
+                nulls: None,
+            }],
+            ..Default::default()
+        };
+        let builder = GatherQueryBuilder::new(def, LIVE_STAGE_ID);
+        let after = Uuid::now_v7();
+
+        let first = builder.build_keyset_window(None, 1000);
+        assert!(!first.to_uppercase().contains("OFFSET"), "{first}");
+        assert!(first.contains("LIMIT 1000"), "{first}");
+        assert!(first.contains("ORDER BY \"item\".\"id\" ASC"), "{first}");
+        assert!(!first.contains("\"item\".\"id\" >"), "{first}");
+        assert!(!first.contains("title"), "the display sort leaked: {first}");
+
+        let next = builder.build_keyset_window(Some(after), 1000);
+        assert!(!next.to_uppercase().contains("OFFSET"), "{next}");
+        assert!(
+            next.contains(&format!("\"item\".\"id\" > '{after}'")),
+            "{next}"
+        );
+        assert!(next.contains("ORDER BY \"item\".\"id\" ASC"), "{next}");
+    }
+
+    #[test]
+    fn a_keyset_window_keeps_the_tenant_and_the_translation_overlay() {
+        let tenant = Uuid::now_v7();
+        let def = QueryDefinition {
+            base_table: "item".to_string(),
+            ..Default::default()
+        };
+        let sql = GatherQueryBuilder::new(def, LIVE_STAGE_ID)
+            .with_tenant(tenant)
+            .with_language(Some("fr".to_string()))
+            .build_keyset_window(None, 10);
+        assert!(
+            sql.contains(&format!("\"item\".\"tenant_id\" = '{tenant}'")),
+            "{sql}"
+        );
+        assert!(sql.contains("item_translation"), "{sql}");
+        assert!(!sql.to_uppercase().contains("OFFSET"), "{sql}");
     }
 
     #[test]

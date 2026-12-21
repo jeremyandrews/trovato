@@ -99,7 +99,7 @@ pub struct ViewerFacts {
     pub id: Uuid,
     /// Signed in.
     pub authenticated: bool,
-    /// The site administrator (the `users.is_admin` column).
+    /// The site administrator (a user holding a role with `is_admin`).
     pub admin: bool,
     /// The kernel's background principal, the `system` service account (cron and
     /// the queue worker). It bypasses nothing: it holds its role's grants, and it

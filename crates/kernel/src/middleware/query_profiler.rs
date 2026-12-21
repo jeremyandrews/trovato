@@ -136,10 +136,12 @@ async fn shows_detail(state: &AppState, profile: &RequestProfile) -> bool {
         ServerTimingDetail::All => true,
         ServerTimingDetail::Off => false,
         ServerTimingDetail::Admin => match profile.user_id() {
-            Some(id) => matches!(
-                state.users().find_by_id(id).await,
-                Ok(Some(user)) if user.is_admin && user.is_active()
-            ),
+            Some(id) => match state.users().find_by_id(id).await {
+                Ok(Some(user)) if user.is_active() => {
+                    state.permissions().is_administrator(&user).await
+                }
+                _ => false,
+            },
             None => false,
         },
     }
