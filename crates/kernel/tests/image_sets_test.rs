@@ -632,7 +632,19 @@ fn an_admin_write_needs_its_token_and_its_permission() {
 fn a_style_edited_in_the_admin_serves_its_new_version() {
     run_test(async {
         let app = ready();
-        let (_, cookies) = account(app, ADMIN).await;
+        let (owner, cookies) = account(app, ADMIN).await;
+        // The image the live preview draws: one this account uploaded, removed
+        // with the account.
+        app.state
+            .files()
+            .upload(
+                owner,
+                "b478h-style-sample.png",
+                "image/png",
+                &picture_bytes(40, 20, image::ImageFormat::Png),
+            )
+            .await
+            .expect("upload the sample");
         let jpg = original(
             app,
             "admin.jpg",

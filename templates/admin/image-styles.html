@@ -25,14 +25,14 @@
         <tbody>
             {% for style in styles %}
             <tr>
-                <th scope="row" id="style-{{ style.name }}">{{ style.label }}</th>
+                <th scope="row" id="row-style-{{ style.name }}">{{ style.label }}</th>
                 <td><code>{{ style.name }}</code></td>
                 <td>{% for effect in style.effects %}{{ effect }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
                 <td>{% if style.format %}{{ style.format }}{% else %}{{ t(s="The original's") }}{% endif %}</td>
                 <td><code>{{ style.version }}</code></td>
                 <td class="operations">
-                    {{ list::row_action(href="/admin/config/image-styles/" ~ style.name ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-style-" ~ style.name, row_id="style-" ~ style.name) }}
-                    {{ list::delete_link(href="/admin/config/image-styles/" ~ style.name ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-style-" ~ style.name, row_id="style-" ~ style.name) }}
+                    {{ list::row_action(href="/admin/config/image-styles/" ~ style.name ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-style-" ~ style.name, row_id="row-style-" ~ style.name) }}
+                    {{ list::delete_link(href="/admin/config/image-styles/" ~ style.name ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-style-" ~ style.name, row_id="row-style-" ~ style.name) }}
                 </td>
             </tr>
             {% endfor %}
@@ -64,15 +64,15 @@
         <tbody>
             {% for set in sets %}
             <tr>
-                <th scope="row" id="set-{{ set.name }}">{{ set.label }}</th>
+                <th scope="row" id="row-set-{{ set.name }}">{{ set.label }}</th>
                 <td><code>{{ set.name }}</code></td>
                 <td>{{ set.widths }}</td>
                 <td>{{ set.formats }}</td>
                 <td>{% if set.ratio == "original" %}{{ t(s="The original's") }}{% else %}{{ set.ratio }}{% endif %}</td>
                 <td>{% if set.fit == "crop" %}{{ t(s="Crop") }}{% else %}{{ t(s="Scale") }}{% endif %}</td>
                 <td class="operations">
-                    {{ list::row_action(href="/admin/config/image-styles/sets/" ~ set.name ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-set-" ~ set.name, row_id="set-" ~ set.name) }}
-                    {{ list::delete_link(href="/admin/config/image-styles/sets/" ~ set.name ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-set-" ~ set.name, row_id="set-" ~ set.name) }}
+                    {{ list::row_action(href="/admin/config/image-styles/sets/" ~ set.name ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-set-" ~ set.name, row_id="row-set-" ~ set.name) }}
+                    {{ list::delete_link(href="/admin/config/image-styles/sets/" ~ set.name ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-set-" ~ set.name, row_id="row-set-" ~ set.name) }}
                 </td>
             </tr>
             {% endfor %}

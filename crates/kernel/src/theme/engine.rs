@@ -3313,7 +3313,13 @@ mod tests {
         );
         assert!(!result.contains("\" onerror"), "{result}");
         assert!(!result.contains("\" onload"), "{result}");
-        assert!(result.contains("a&quot;b.jpg"), "{result}");
+        // The quote in the path is percent encoded in every address (B478h),
+        // so it never reaches the attribute at all.
+        assert!(result.contains("a%22b.jpg"), "{result}");
+        assert!(
+            !result.contains("a\"b") && !result.contains("a&quot;b"),
+            "{result}"
+        );
     }
 
     #[test]

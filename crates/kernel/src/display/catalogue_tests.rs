@@ -527,8 +527,6 @@ fn run(case: &Case, theme: &ThemeEngine) -> (String, String) {
     let support = support();
     let context = Context {
         now: 1_894_708_800,
-        image_sizes: None,
-        eager_first_image: false,
         ..Context::default()
     };
     let mut tree = plan::plan_display(&DisplayInput {
