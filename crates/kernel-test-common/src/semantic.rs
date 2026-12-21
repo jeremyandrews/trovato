@@ -81,6 +81,15 @@ static APP: std::sync::OnceLock<super::TestApp> = std::sync::OnceLock::new();
 static PREVIOUS_ROW: std::sync::OnceLock<Option<(i16, String, i64, i64)>> =
     std::sync::OnceLock::new();
 
+/// The plugin's `plugin_status` row, held across processes. Two processes of
+/// one binary on one database (the flake gate's two lanes) each install the
+/// plugin, build an app from the enabled plugins and put the row back after
+/// every test: a restore in one process landing between the other's install
+/// and its app loading the plugins left that app without the provider.
+/// Reading and installing the row and building the app take one turn of this
+/// lock, and every restore takes another.
+static PLUGIN_ROW: super::SiteLock = super::SiteLock::new("plugin_status:trovato_semantic");
+
 /// Put the plugin's `plugin_status` row back as [`app`] found it (removed when
 /// there was none), so the shared database does not keep the plugin enabled.
 /// [`app`] registers this with `defer_cleanup` for the calling test.
@@ -88,6 +97,11 @@ pub async fn restore_plugin_row(db: &PgPool) {
     let Some(previous) = PREVIOUS_ROW.get() else {
         return;
     };
+    PLUGIN_ROW.hold_while(restore_row(db, previous)).await;
+}
+
+/// [`restore_plugin_row`] on a turn of [`PLUGIN_ROW`].
+async fn restore_row(db: &PgPool, previous: &Option<(i16, String, i64, i64)>) {
     let result = match previous {
         None => {
             sqlx::query("DELETE FROM plugin_status WHERE name = $1")
@@ -134,6 +148,12 @@ pub fn app() -> &'static super::TestApp {
 }
 
 async fn build_app() -> super::TestApp {
+    PLUGIN_ROW.hold_while(install_and_build()).await
+}
+
+/// Read and install the plugin's row and build the app, on one turn of
+/// [`PLUGIN_ROW`].
+async fn install_and_build() -> super::TestApp {
     trovato_test_utils::env::load_dotenv();
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     super::ensure_database_migrated(&database_url).await;

@@ -818,6 +818,12 @@ impl PerfSite {
         match caches {
             Caches::Cold => self.make_cold().await,
             Caches::Warm => {
+                // Warmed from empty, so every cache the page reads was loaded
+                // by the request just before: a cache kept for a time (the
+                // view counter's setting, 60 s) and loaded by an earlier test
+                // would otherwise expire between the two on a slow or busy
+                // machine and count its statement again.
+                self.make_cold().await;
                 self.request(visitor, path, false).await;
             }
         }

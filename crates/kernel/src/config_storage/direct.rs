@@ -1576,7 +1576,7 @@ impl DirectConfigStorage {
     async fn load_role(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
         let row = sqlx::query_as::<_, crate::models::Role>(
-            "SELECT id, machine_name, name, created FROM roles WHERE id = $1 AND tenant_id IS NULL",
+            "SELECT id, machine_name, name, created, is_admin FROM roles WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(uuid)
         .fetch_optional(&self.pool)
@@ -1596,6 +1596,9 @@ impl DirectConfigStorage {
     async fn save_role(&self, role: &crate::models::Role) -> Result<()> {
         use crate::models::role::{is_valid_machine_name, machine_name_from_label};
         let mut tx = self.pool.begin().await?;
+        // A role import must not leave the site with no active administrator:
+        // the role that gave them every permission may come back without it.
+        let guard = crate::models::role::AdminGuard::begin(&mut tx).await?;
         // A site's own role is the site's, never a config entity: an import
         // naming its id is refused before anything is written, or the move
         // below would put a network role's grants on the site's role.
@@ -1608,6 +1611,15 @@ impl DirectConfigStorage {
         if let Some((Some(_), _)) = stored {
             anyhow::bail!(
                 "role {} is a site's own role and is not imported as a network role",
+                role.id
+            );
+        }
+        if role.is_admin
+            && (role.id == crate::models::role::well_known::ANONYMOUS_ROLE_ID
+                || role.id == crate::models::role::well_known::AUTHENTICATED_ROLE_ID)
+        {
+            anyhow::bail!(
+                "role {} is a built-in role, which nobody is assigned, and cannot have the every permission setting",
                 role.id
             );
         }
@@ -1713,14 +1725,16 @@ impl DirectConfigStorage {
                 .await?;
         }
         sqlx::query(
-            "INSERT INTO roles (id, machine_name, name, created) VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created \
+            "INSERT INTO roles (id, machine_name, name, created, is_admin) VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, created = EXCLUDED.created, \
+             is_admin = EXCLUDED.is_admin \
              WHERE roles.tenant_id IS NULL",
         )
         .bind(role.id)
         .bind(&machine_name)
         .bind(&role.name)
         .bind(role.created)
+        .bind(role.is_admin)
         .execute(&mut *tx)
         .await
         .context("failed to save role")?;
@@ -1742,6 +1756,7 @@ impl DirectConfigStorage {
         .execute(&mut *tx)
         .await
         .context("failed to move the members to the imported role")?;
+        guard.finish(&mut tx, "importing this role").await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1749,17 +1764,21 @@ impl DirectConfigStorage {
     async fn delete_role(&self, id: &str) -> Result<bool> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
         // A site's own role is the site's, never a config entity.
+        let mut tx = self.pool.begin().await?;
+        let guard = crate::models::role::AdminGuard::begin(&mut tx).await?;
         let r = sqlx::query("DELETE FROM roles WHERE id = $1 AND tenant_id IS NULL")
             .bind(uuid)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .context("failed to delete role")?;
+        guard.finish(&mut tx, "deleting this role").await?;
+        tx.commit().await?;
         Ok(r.rows_affected() > 0)
     }
 
     async fn list_roles(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
         let rows: Vec<crate::models::Role> = sqlx::query_as(
-            "SELECT id, machine_name, name, created FROM roles WHERE tenant_id IS NULL ORDER BY name",
+            "SELECT id, machine_name, name, created, is_admin FROM roles WHERE tenant_id IS NULL ORDER BY name",
         )
         .fetch_all(&self.pool)
         .await

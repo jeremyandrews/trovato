@@ -794,7 +794,9 @@ fn generate_records_every_account_it_creates() {
         let options = common::perf::site_options();
 
         let accounts: Vec<(uuid::Uuid, String, bool)> = sqlx::query_as(
-            "SELECT id, name, is_admin FROM users WHERE name LIKE 'gen\\_%' ORDER BY name",
+            "SELECT id, name, EXISTS (SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id \
+             WHERE ur.user_id = users.id AND r.is_admin) FROM users \
+             WHERE name LIKE 'gen\\_%' ORDER BY name",
         )
         .fetch_all(db)
         .await

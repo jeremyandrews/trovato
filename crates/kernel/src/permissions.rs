@@ -38,6 +38,15 @@ pub struct UserAccess {
     /// name roles (the per-user rate limit) read, so a site role named like a
     /// network role is never mistaken for it there.
     pub network_roles: Arc<Vec<String>>,
+    /// Whether the user holds a role with `is_admin`, and so every
+    /// permission. Outside a site that is a network role; on a site's host
+    /// only a role of that site counts, never a network role (hosted tenancy
+    /// V5). Cached with the rest, so it costs no query of its own.
+    pub is_admin: bool,
+    /// Whether `is_admin` came from one of the site's own roles, on a site's
+    /// host: then the user holds everything a site role may hold there and no
+    /// network only permission ([`crate::models::role::administrator_holds`]).
+    pub site_admin: bool,
 }
 
 /// Permission service with TTL-based cached lookups.
@@ -91,9 +100,14 @@ impl PermissionService {
         // only what it needs. A token reads the roles fresh, so
         // a role removed in another process takes effect on the very next
         // call.
-        let principal = principal_of_user(user);
+        let access = if user.credential_grant.is_some() {
+            self.user_access_fresh(user).await?
+        } else {
+            self.user_access(user).await?
+        };
+        let principal = principal_of_user(user, access.is_admin);
         if principal.is_admin() {
-            return Ok(true);
+            return Ok(!access.site_admin || crate::models::role::administrator_holds(permission));
         }
         if !principal.in_scope(permission) {
             return Ok(false);
@@ -102,12 +116,33 @@ impl PermissionService {
             // An administrator through a narrower token holds the scope.
             return Ok(true);
         }
-        let access = if user.credential_grant.is_some() {
-            self.user_access_fresh(user).await?
-        } else {
-            self.user_access(user).await?
-        };
         Ok(principal.allows(|p| access.permissions.contains(p), permission))
+    }
+
+    /// Whether `user` holds a role with `is_admin` and so every permission
+    /// here, from the cached access. The one answer to "is this an
+    /// administrator" for the handlers that gate on it.
+    ///
+    /// A request that came in by an API token without `full` is not an
+    /// administrator here (the token narrows the rights, B419c). Fails
+    /// closed: an access that cannot be loaded is `false`.
+    pub async fn is_administrator(&self, user: &User) -> bool {
+        if user.is_service() {
+            return false;
+        }
+        if let Some(grant) = &user.credential_grant
+            && !grant.is_full()
+        {
+            return false;
+        }
+        let access = if user.credential_grant.is_some() {
+            self.user_access_fresh(user).await
+        } else {
+            self.user_access(user).await
+        };
+        // A site's own administrator role is not the network's: the gates that
+        // ask this (`require_admin`) guard the install, not one site.
+        access.map(|a| a.is_admin && !a.site_admin).unwrap_or(false)
     }
 
     /// All permissions for a user, served from the TTL cache when it is warm.
@@ -175,20 +210,43 @@ impl PermissionService {
         let key = (crate::tenant_scope::tenant(), account);
         let on_site = self.site_assignments(account).await?;
         let mut permissions = self.load_permissions(account).await?;
+        let mut network_admin = false;
         let network_roles = if let Some(user_id) = account {
-            let mut names: Vec<String> = Role::get_user_roles(&self.inner.pool, user_id)
-                .await?
-                .into_iter()
-                .map(|role| role.machine_name)
-                .collect();
+            let held = Role::get_user_roles(&self.inner.pool, user_id).await?;
+            network_admin = held.iter().any(|role| role.is_admin);
+            let mut names: Vec<String> = held.into_iter().map(|role| role.machine_name).collect();
             names.push(well_known::AUTHENTICATED_MACHINE_NAME.to_string());
             names
         } else {
             vec![well_known::ANONYMOUS_MACHINE_NAME.to_string()]
         };
+        // A network role with `is_admin` holds everything outside a site and
+        // nothing on a site's host; a site's own role with it holds
+        // everything on that site only.
+        // A network role held by an account that itself belongs to the site holds
+        // on that site as the account flag did; a network account visiting
+        // grants nothing. Live data cannot reach this (a site's account cannot
+        // be given a network role, `user_roles_network_account`); it is the state
+        // a test makes by moving an administrator onto a site. Read only for a
+        // holder of such a role on a site, so no other load pays for it.
+        let home_account = match (Self::site(), account) {
+            (Some(site), Some(user_id)) if network_admin => {
+                sqlx::query_scalar::<_, bool>("SELECT tenant_id = $2 FROM users WHERE id = $1")
+                    .bind(user_id)
+                    .bind(site)
+                    .fetch_optional(&self.inner.pool)
+                    .await?
+                    .unwrap_or(false)
+            }
+            _ => false,
+        };
+        let mut is_admin = (Self::site().is_none() || home_account) && network_admin;
+        let mut site_admin = false;
         let network_roles = Arc::new(network_roles);
         let roles = match on_site {
             Some(on_site) => {
+                is_admin |= on_site.is_admin;
+                site_admin = on_site.is_admin;
                 permissions.extend(on_site.permissions);
                 let mut names = network_roles.to_vec();
                 for role in on_site.roles {
@@ -204,6 +262,8 @@ impl PermissionService {
             permissions,
             roles,
             network_roles,
+            is_admin,
+            site_admin,
         };
         self.inner.user_cache.insert(key, access.clone());
         Ok(access)
@@ -310,7 +370,7 @@ impl PermissionService {
     /// - The permissions are the user's own, loaded from their roles, and
     ///   nothing else: an administrator's set is not replaced or padded, so a
     ///   plugin asking what this user's roles grant gets the truth.
-    /// - An administrator carries the `users.is_admin` column on the context
+    /// - An administrator carries the role property on the context
     ///   itself, through
     ///   [`UserContext::administrator`](crate::tap::UserContext::administrator).
     ///   [`UserContext::can`](crate::tap::UserContext::can) is what reads it.
@@ -327,13 +387,21 @@ impl PermissionService {
     /// cache: for a credential whose rights must be current on every call.
     pub async fn user_context_fresh(&self, user: &User) -> Result<crate::tap::UserContext> {
         let access = self.user_access_fresh(user).await?;
-        Ok(context_from_permissions(user, access.permissions).with_roles(access.roles.to_vec()))
+        Ok(
+            context_from_permissions(user, access.permissions, access.is_admin)
+                .with_site_admin(access.site_admin)
+                .with_roles(access.roles.to_vec()),
+        )
     }
 
     /// A user's permissions as the cache holds them.
     pub async fn user_context(&self, user: &User) -> Result<crate::tap::UserContext> {
         let access = self.user_access(user).await?;
-        Ok(context_from_permissions(user, access.permissions).with_roles(access.roles.to_vec()))
+        Ok(
+            context_from_permissions(user, access.permissions, access.is_admin)
+                .with_site_admin(access.site_admin)
+                .with_roles(access.roles.to_vec()),
+        )
     }
 
     /// The names of the network wide roles a user holds: every role assigned
@@ -401,9 +469,9 @@ impl PermissionService {
 ///
 /// The roles are left out: the permission service loads the union of them
 /// (and the site's), and hands that set to the decision.
-pub fn principal_of_user(user: &User) -> crate::permission_model::Principal {
+pub fn principal_of_user(user: &User, is_admin: bool) -> crate::permission_model::Principal {
     use crate::permission_model::{Kind, Principal};
-    let kind = if user.is_admin || user.underlying_admin {
+    let kind = if is_admin {
         Kind::Admin {
             roles: Default::default(),
         }
@@ -430,6 +498,7 @@ pub fn principal_of_user(user: &User) -> crate::permission_model::Principal {
 pub fn context_from_permissions(
     user: &User,
     permissions: HashSet<String>,
+    is_admin: bool,
 ) -> crate::tap::UserContext {
     use crate::tap::UserContext;
 
@@ -438,7 +507,7 @@ pub fn context_from_permissions(
     // travels as itself, so `has_permission` keeps answering what the roles
     // grant while `can()` answers what the user may do.
     let permissions: Vec<String> = permissions.into_iter().collect();
-    let ctx = if user.is_admin || user.underlying_admin {
+    let ctx = if is_admin {
         UserContext::administrator(user.id, permissions)
     } else {
         UserContext::authenticated(user.id, permissions)
@@ -456,14 +525,13 @@ pub fn context_from_permissions(
 mod tests {
     use super::*;
 
-    fn user(id: Uuid, is_admin: bool) -> User {
+    fn user(id: Uuid) -> User {
         User {
             id,
             name: "u".to_string(),
             pass: String::new(),
             mail: "u@example.com".to_string(),
             display_name: String::new(),
-            is_admin,
             created: chrono::Utc::now(),
             access: None,
             login: None,
@@ -476,7 +544,6 @@ mod tests {
             consent_version: None,
             data_retention_days: None,
             credential_grant: None,
-            underlying_admin: false,
             service_kind: None,
             pass_changed: None,
             tenant_id: crate::models::tenant::DEFAULT_TENANT_ID,
@@ -490,8 +557,9 @@ mod tests {
     #[test]
     fn context_carries_the_users_own_permissions() {
         let ctx = context_from_permissions(
-            &user(Uuid::now_v7(), false),
+            &user(Uuid::now_v7()),
             perms(&["access content", "post comments"]),
+            false,
         );
 
         assert!(ctx.authenticated);
@@ -502,13 +570,26 @@ mod tests {
 
     #[test]
     fn admin_context_carries_the_column_and_its_real_permissions() {
-        let ctx = context_from_permissions(&user(Uuid::now_v7(), true), perms(&["moderate feeds"]));
+        let ctx = context_from_permissions(&user(Uuid::now_v7()), perms(&["moderate feeds"]), true);
 
-        // The column is what `is_admin()` reads. The permission set is the
+        // The role property is what `is_admin()` reads. The permission set is the
         // administrator's own roles, untouched.
         assert!(ctx.is_admin());
         assert!(ctx.has_permission("moderate feeds"));
         assert!(ctx.can("anything at all"));
+    }
+
+    #[test]
+    fn a_site_administrator_is_not_the_network_administrator() {
+        // The bypasses keyed on `is_network_admin()` reach across tenants (another
+        // site's batch, a profile the network restricts), so a site's own
+        // administrator role does not open them.
+        let ctx =
+            context_from_permissions(&user(Uuid::now_v7()), perms(&[]), true).with_site_admin(true);
+
+        assert!(ctx.is_admin());
+        assert!(!ctx.is_network_admin());
+        assert!(ctx.can("access content"));
     }
 
     #[test]
@@ -517,7 +598,7 @@ mod tests {
         // it passed every bypass keyed on the column. It is now an ordinary
         // permission.
         let ctx =
-            context_from_permissions(&user(Uuid::now_v7(), false), perms(&["administer site"]));
+            context_from_permissions(&user(Uuid::now_v7()), perms(&["administer site"]), false);
 
         assert!(!ctx.is_admin());
         assert!(ctx.has_permission("administer site"));
@@ -530,7 +611,7 @@ mod tests {
         // onto a column administrator's set, and `current-user-has-permission`
         // answered from that set literally, so a plugin's own check saw the
         // marker and nothing the administrator's roles really granted.
-        let ctx = context_from_permissions(&user(Uuid::now_v7(), true), perms(&["moderate feeds"]));
+        let ctx = context_from_permissions(&user(Uuid::now_v7()), perms(&["moderate feeds"]), true);
 
         assert!(!ctx.has_permission("administer site"));
         assert_eq!(ctx.permissions, vec!["moderate feeds".to_string()]);
@@ -552,7 +633,7 @@ mod tests {
     #[test]
     fn an_administrator_whose_role_grants_the_permission_keeps_it_once() {
         let ctx =
-            context_from_permissions(&user(Uuid::now_v7(), true), perms(&["administer site"]));
+            context_from_permissions(&user(Uuid::now_v7()), perms(&["administer site"]), true);
 
         assert!(ctx.is_admin());
         assert_eq!(

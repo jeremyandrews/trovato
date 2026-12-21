@@ -6,7 +6,7 @@ Issues identified during implementation that are out of scope for the current ph
 
 ### Initial Admin User Setup
 
-**Issue:** The design specifies that `is_admin` is "set during initial installation" (Design-Web-Layer.md, line 321) but does not specify the mechanism for creating the first admin user.
+**Issue:** The design specifies that `is_admin` is "set during initial installation" (Design-Web-Layer.md, line 321) but does not specify the mechanism for creating the first admin user (since BG94 an administrator is a user holding a role with `is_admin`, and `is_admin` is no longer a column of `users`).
 
 **Current State:** The users migration creates only the anonymous user. No admin user exists by default.
 
@@ -24,15 +24,17 @@ Issues identified during implementation that are out of scope for the current ph
 
 **Workaround (Development Only):** Insert admin user directly via SQL with a password you generate:
 ```sql
-INSERT INTO users (id, name, pass, mail, is_admin, status)
+INSERT INTO users (id, name, pass, mail, status)
 VALUES (
     gen_random_uuid(),
     'admin',
     '$argon2id$v=19$m=19456,t=2,p=1$...',  -- YOUR hashed password
     'admin@example.com',
-    TRUE,
     1
 );
+-- then give the account the role with the every permission property:
+INSERT INTO user_roles (user_id, role_id)
+SELECT u.id, r.id FROM users u, roles r WHERE u.name = 'admin' AND r.name = 'administrator';
 ```
 
 **Phase:** Resolved — web installer implemented in Phase 1.
