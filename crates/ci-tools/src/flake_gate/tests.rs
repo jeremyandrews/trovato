@@ -983,9 +983,18 @@ impl Fake {
         logs: &Logs,
     ) -> (i32, String) {
         let mut out = Vec::new();
-        let rc = run_gate(&mut units, seed, 4, rerun, logs, &mut out)
-            .map_err(|f| f.message)
-            .unwrap();
+        let rc = run_gate(
+            &mut units,
+            seed,
+            4,
+            rerun,
+            logs,
+            &Costs::default(),
+            None,
+            &mut out,
+        )
+        .map_err(|f| f.message)
+        .unwrap();
         (rc, String::from_utf8(out).unwrap())
     }
 
@@ -1222,6 +1231,8 @@ impl Plan {
             4,
             "./scripts/flake-gate.sh",
             &self.logs(),
+            &Costs::default(),
+            None,
             &mut out,
         )
         .map_err(|f| f.message)
@@ -1384,6 +1395,7 @@ fn the_arguments_parse_as_argparse_did() {
             select_only: true,
             prebuilt: Some("m.txt".into()),
             manifest_from: None,
+            time_budget: false,
         })
     );
     assert_eq!(
@@ -1394,6 +1406,7 @@ fn the_arguments_parse_as_argparse_did() {
             select_only: true,
             prebuilt: None,
             manifest_from: None,
+            time_budget: false,
         })
     );
     assert_eq!(
@@ -1404,6 +1417,7 @@ fn the_arguments_parse_as_argparse_did() {
             select_only: true,
             prebuilt: None,
             manifest_from: None,
+            time_budget: false,
         })
     );
     assert!(
@@ -1823,4 +1837,497 @@ fn flake_a_failure_in_a_later_run_stops_that_run_at_its_unit() {
     );
     assert!(out.contains("in run 3 of 20, lane A"), "{out}");
     assert!(!out.contains("run 4/20"), "{out}");
+}
+
+// ── The time budget (B575am) ────────────────────────────────────────────────
+
+/// A unit for the planner alone (its binary never runs): `direct` of the
+/// `selected` are the tests the change adds or changes.
+fn plan_unit(
+    label: &str,
+    selected: &[&str],
+    direct: &[&str],
+    neighbours: &[&str],
+    weight: Option<f64>,
+    listed: usize,
+) -> Unit {
+    let mut u = Unit::new(
+        label,
+        Binary {
+            exe: "/nonexistent".into(),
+            cwd: "/".into(),
+            prefix: String::new(),
+        },
+        strings(selected),
+        strings(neighbours),
+    );
+    u.direct = direct.iter().map(|s| s.to_string()).collect();
+    u.weight = weight;
+    u.listed = listed;
+    u
+}
+
+/// The planned test time recomputed from the units' runs alone, by the
+/// stated rule: per run, a unit running `n` selected tests and its
+/// neighbours costs `@per_target` plus its weight (or `@default`) times
+/// `(n + neighbours) / listed`.
+fn planned_seconds(units: &[Unit], costs: &Costs) -> f64 {
+    let mut total = 0.0;
+    for u in units {
+        for run in 1..=RUNS {
+            let n = u.runs.values().filter(|r| **r >= run).count();
+            if n == 0 {
+                continue;
+            }
+            let running = n + u.neighbours.len();
+            let listed = u.listed.max(running).max(1);
+            total += costs.per_target
+                + u.weight.unwrap_or(costs.default_weight) * running as f64 / listed as f64;
+        }
+    }
+    total
+}
+
+fn plan_of(units: &mut [Unit], seed: u64, budget: Option<f64>) -> (super::plan::Plan, String) {
+    let b = budget.map(|s| Budget {
+        seconds: s,
+        how: "a test".into(),
+    });
+    let mut out = Vec::new();
+    let (plan, _) = plan_runs(units, seed, &Costs::default(), b.as_ref(), &mut out).unwrap();
+    (plan, String::from_utf8(out).unwrap())
+}
+
+fn runs_of(units: &[Unit]) -> Vec<(String, String, usize)> {
+    units
+        .iter()
+        .flat_map(|u| {
+            u.selected.iter().map(|n| {
+                (
+                    u.label.clone(),
+                    n.clone(),
+                    u.runs.get(n).copied().unwrap_or(0),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Two targets: a light one (whole every run, 5 s) with a changed test and
+/// a helper-selected one, and a heavy one (100 s over 50 tests, run alone)
+/// with one changed test and 59 selected through a helper.
+fn budget_units() -> Vec<Unit> {
+    let heavy: Vec<String> = (0..59).map(|i| format!("h{i:02}")).collect();
+    let mut sel: Vec<&str> = heavy.iter().map(String::as_str).collect();
+    sel.push("changed_heavy");
+    vec![
+        plan_unit(
+            "pkg light_test",
+            &["changed_light", "helper_light"],
+            &["changed_light"],
+            &["other"],
+            Some(5.0),
+            3,
+        ),
+        plan_unit(
+            "pkg heavy_test",
+            &sel,
+            &["changed_heavy"],
+            &[],
+            Some(100.0),
+            100,
+        ),
+    ]
+}
+
+#[test]
+fn flake_budget_a_selection_within_it_runs_as_without_one() {
+    for make in [
+        || {
+            vec![plan_unit(
+                "pkg t",
+                &["a", "b"],
+                &["a"],
+                &["c"],
+                Some(4.0),
+                3,
+            )]
+        },
+        budget_units as fn() -> Vec<Unit>,
+    ] {
+        let mut free = make();
+        let (free_plan, _) = plan_of(&mut free, 11, None);
+        let mut within = make();
+        let (plan, out) = plan_of(&mut within, 11, Some(free_plan.estimate + 1.0));
+        assert!(!plan.budgeted, "{out}");
+        assert_eq!(runs_of(&within), runs_of(&free));
+        assert!(out.contains("within the budget"), "{out}");
+        assert!((plan.planned - planned_seconds(&within, &Costs::default())).abs() < 1e-6);
+    }
+    // Without a budget, today's rules: a selection past the cap is sampled.
+    let mut units = budget_units();
+    let (plan, out) = plan_of(&mut units, 11, None);
+    assert!(!plan.budgeted);
+    assert_eq!(plan.sample.len(), SAMPLE_CAP, "{out}");
+    let full = runs_of(&units).iter().filter(|r| r.2 == RUNS).count();
+    let reduced = runs_of(&units)
+        .iter()
+        .filter(|r| r.2 == REDUCED_RUNS)
+        .count();
+    assert_eq!((full, reduced), (SAMPLE_CAP, 62 - SAMPLE_CAP));
+    assert!(out.contains("no time budget"), "{out}");
+}
+
+#[test]
+fn flake_budget_over_it_runs_the_changed_tests_first_and_never_past_it() {
+    let costs = Costs::default();
+    for budget in [10.0, 150.0, 200.0, 400.0, 900.0] {
+        let mut units = budget_units();
+        let (plan, out) = plan_of(&mut units, 5, Some(budget));
+        assert!(plan.budgeted, "{budget}: {out}");
+        let planned = planned_seconds(&units, &costs);
+        assert!(
+            planned <= budget + 1e-6,
+            "{budget}: planned {planned}: {out}"
+        );
+        assert!((plan.planned - planned).abs() < 1e-6);
+        let runs = runs_of(&units);
+        let direct: Vec<usize> = runs
+            .iter()
+            .filter(|r| r.1.starts_with("changed_"))
+            .map(|r| r.2)
+            .collect();
+        assert_eq!(direct.len(), 2);
+        assert!(
+            direct.iter().all(|r| *r == plan.direct_runs && *r >= 1),
+            "{direct:?}"
+        );
+        // The changed tests get every run that fits before any other test
+        // gets one: one run more of them would not fit.
+        if plan.direct_runs < RUNS {
+            assert!(
+                runs.iter()
+                    .filter(|r| !r.1.starts_with("changed_"))
+                    .all(|r| r.2 == 0 || plan.direct_runs == RUNS),
+                "{budget}: {out}"
+            );
+            let mut more = budget_units();
+            for u in &mut more {
+                let d = u.direct.clone();
+                for n in d {
+                    u.runs.insert(n, plan.direct_runs + 1);
+                }
+            }
+            assert!(planned_seconds(&more, &costs) > budget, "{budget}: {out}");
+        }
+        // The rest: the sample at RUNS, then REDUCED_RUNS, else not run; a
+        // test left out would not have fitted at REDUCED_RUNS.
+        for r in runs.iter().filter(|r| !r.1.starts_with("changed_")) {
+            assert!([0, REDUCED_RUNS, RUNS].contains(&r.2), "{r:?}");
+        }
+        assert!(plan.sample.len() <= SAMPLE_CAP);
+        for (lab, name) in &plan.left {
+            let mut probe = units.clone();
+            let u = probe.iter_mut().find(|u| &u.label == lab).unwrap();
+            u.runs.insert(name.clone(), REDUCED_RUNS);
+            assert!(
+                planned_seconds(&probe, &costs) > budget + 1e-6,
+                "{budget}: {name} was left out but fits: {out}"
+            );
+        }
+        assert_eq!(
+            plan.direct.len() + plan.sample.len() + plan.reduced.len() + plan.left.len(),
+            62
+        );
+        for group in [
+            "(a) the 2 test(s)",
+            "(b) a seeded sample",
+            "(c) ",
+            "not run on this pull request",
+        ] {
+            assert!(out.contains(group), "{group}: {out}");
+        }
+        assert!(
+            out.contains(&format!("of the {budget:.0} s budget")),
+            "{out}"
+        );
+    }
+    // The changed tests cost 86.7 s at RUNS (the light target's two of three
+    // tests, 5 s a run; one heavy test, 1 s a run): all twenty runs fit 150 s.
+    let mut units = budget_units();
+    let (plan, out) = plan_of(&mut units, 5, Some(150.0));
+    assert_eq!(plan.direct_runs, RUNS, "{out}");
+    assert!(!plan.sample.is_empty(), "{out}");
+}
+
+#[test]
+fn flake_budget_the_changed_tests_run_once_even_past_it() {
+    let mut units = budget_units();
+    let (plan, out) = plan_of(&mut units, 5, Some(1.0));
+    assert_eq!(plan.direct_runs, 1, "{out}");
+    assert_eq!(units[0].runs.get("changed_light"), Some(&1));
+    assert_eq!(units[1].runs.get("changed_heavy"), Some(&1));
+    assert!(plan.sample.is_empty() && plan.reduced.is_empty(), "{out}");
+    assert_eq!(plan.left.len(), 60, "{out}");
+    assert!(
+        out.contains("::warning::flake gate: one run of the tests the change adds or changes"),
+        "{out}"
+    );
+}
+
+#[test]
+fn flake_budget_the_same_seed_gives_the_same_plan() {
+    let plan_for = |seed: u64| {
+        let mut units = budget_units();
+        let (plan, out) = plan_of(&mut units, seed, Some(400.0));
+        (runs_of(&units), plan, out)
+    };
+    let (a, pa, oa) = plan_for(77);
+    let (b, pb, ob) = plan_for(77);
+    assert_eq!(a, b);
+    assert_eq!(pa, pb);
+    assert_eq!(oa, ob);
+    assert!(oa.contains("base seed 77"), "{oa}");
+    let (c, _, _) = plan_for(78);
+    assert_ne!(a, c, "another seed draws another sample");
+}
+
+#[test]
+fn flake_budget_a_target_with_no_weight_costs_the_stated_default() {
+    // One test of a one-test target, 20 runs: the weight, or @default.
+    let mut weighed = vec![plan_unit("pkg t", &["a"], &["a"], &[], Some(3.0), 1)];
+    assert_eq!(plan_of(&mut weighed, 1, None).0.estimate, 3.0 * RUNS as f64);
+    let mut unweighed = vec![plan_unit("pkg t", &["a"], &["a"], &[], None, 1)];
+    assert_eq!(
+        plan_of(&mut unweighed, 1, None).0.estimate,
+        super::plan::DEFAULT_WEIGHT * RUNS as f64
+    );
+    // The weights file's @default and @per_target, when it has them.
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join(".config")).unwrap();
+    std::fs::write(
+        d.path().join(".config/ci-test-weights.txt"),
+        "# x\n@default 7 # a comment\n@per_target 0.5\n@shard1 0\npkg::t 3.0\n",
+    )
+    .unwrap();
+    let costs = load_costs(d.path());
+    assert_eq!(
+        costs,
+        Costs {
+            default_weight: 7.0,
+            per_target: 0.5
+        }
+    );
+    let mut out = Vec::new();
+    let (plan, _) = plan_runs(&mut unweighed, 1, &costs, None, &mut out).unwrap();
+    assert_eq!(plan.estimate, (7.0 + 0.5) * RUNS as f64);
+    // No file: the constant and no per target cost.
+    assert_eq!(load_costs(&d.path().join("none")), Costs::default());
+}
+
+#[test]
+fn flake_budget_the_gate_runs_each_test_as_often_as_planned() {
+    let f = Fake::new();
+    let mut u = f.unit(&["changed", "h1", "h2", "h3"], &[]);
+    u.direct = ["changed".to_string()].into_iter().collect();
+    u.weight = Some(4.0);
+    u.listed = 4;
+    // A test of this target is 1 s a run: the changed test 20 s, then one
+    // more at 20 runs (40 s); within 44 s nothing else fits, within 45 s one
+    // more at 5 runs, within 60 s a third at 20.
+    for (budget, want_full, want_reduced) in [(44.0, 2, 0), (45.0, 2, 1), (60.0, 3, 0)] {
+        let f2 = Fake::new();
+        let mut u2 = u.clone();
+        u2.binary = f2.binary();
+        let mut units = vec![u2];
+        let b = Budget {
+            seconds: budget,
+            how: "a test".into(),
+        };
+        let mut out = Vec::new();
+        let rc = run_gate(
+            &mut units,
+            9,
+            4,
+            "./scripts/flake-gate.sh",
+            &f2.logs(),
+            &Costs::default(),
+            Some(&b),
+            &mut out,
+        )
+        .map_err(|f| f.message)
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(rc, 0, "{out}");
+        let c = f2.counts();
+        assert_eq!(c["changed"], 2 * RUNS, "{out}");
+        let full = c.values().filter(|n| **n == 2 * RUNS).count();
+        let reduced = c.values().filter(|n| **n == 2 * REDUCED_RUNS).count();
+        assert_eq!((full, reduced), (want_full, want_reduced), "{out}");
+        assert_eq!(
+            c.len(),
+            want_full + want_reduced,
+            "a test left out never ran: {out}"
+        );
+        assert!(out.contains("flake gate: time budget"), "{out}");
+        assert!(out.contains("every planned run passed"), "{out}");
+    }
+    drop(f);
+}
+
+#[test]
+fn flake_budget_reads_the_slowest_planned_shard() {
+    let text = "Discovered 400 integration test targets across the workspace.\n  planned load, shard 1: 699 s\n  planned load, shard 2: 701 s\n  planned load, shard 3: 698 s\n";
+    assert_eq!(shard_plan_max(text), Some(701.0));
+    assert_eq!(shard_plan_max("nothing\n"), None);
+}
+
+#[test]
+fn flake_budget_the_shard_script_plans_this_checkout() {
+    // The real script on this checkout, as the workflow's gate runs it.
+    // The package directory as the test runner gives it when it runs (a
+    // prebuilt binary may run elsewhere than it was built), else as built.
+    let dir = std::env::var("CARGO_MANIFEST_DIR")
+        .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string());
+    let root = Path::new(&dir).join("../..");
+    let six = slowest_shard_plan(&root, 6).unwrap();
+    let one = slowest_shard_plan(&root, 1).unwrap();
+    assert!(six > 0.0 && one >= six * 5.0, "one shard {one}, six {six}");
+}
+
+// ── The daily run's issues (B575am) ─────────────────────────────────────────
+
+#[test]
+fn flake_issues_parse_the_gates_own_failure_output() {
+    let (first, _second, units) = two_units(2);
+    let (rc, out) = first.gate(units);
+    assert_eq!(rc, 1, "{out}");
+    let flakes = issues::parse_failures(&out);
+    assert_eq!(flakes.len(), 1, "{out}");
+    let f = &flakes[0];
+    assert_eq!(f.test, "flaky");
+    assert_eq!(f.target, "pkg first_test");
+    assert_eq!(f.kind, "selected");
+    assert_eq!(f.run, "2 of 20");
+    assert_eq!(f.lane, "A");
+    assert_eq!(f.seed, "1002");
+    assert_eq!(f.base_seed, "1000");
+    assert!(f.reproduce.starts_with("(cd "), "{f:?}");
+    assert!(f.reproduce.contains("--shuffle-seed=1002"), "{f:?}");
+    assert_eq!(f.whole_gate, "FLAKE_GATE_SEED=1000 ./scripts/flake-gate.sh");
+    let process = "::error::flake gate: pkg x_test: (the process: exit 101, 0 of 2 tests reported) failed (selected) in run 1 of 20, lane B, seed 5 (base seed 5)\n";
+    let p = issues::parse_failures(process);
+    assert_eq!(p[0].test, "(the process of pkg x_test)");
+    let two = "::error::flake gate: pkg y_test: a::one, a::two failed (beside the selection) in run 3 of 20, lane A, seed 9 (base seed 5)\n";
+    let t: Vec<String> = issues::parse_failures(two)
+        .into_iter()
+        .map(|f| f.test)
+        .collect();
+    assert_eq!(t, strings(&["a::one", "a::two"]));
+}
+
+/// Every call a fake `gh` saw.
+type GhCalls = std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>>;
+
+/// A fake `gh`: open issues as given, every call recorded.
+fn fake_gh(open: &str) -> (GhCalls, impl FnMut(&[String]) -> Result<String, String>) {
+    let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let c = calls.clone();
+    let open = open.to_string();
+    let gh = move |args: &[String]| {
+        c.borrow_mut().push(args.to_vec());
+        match (args[0].as_str(), args[1].as_str()) {
+            ("issue", "list") => Ok(open.clone()),
+            ("issue", "create") => Ok("https://github.com/o/r/issues/41\n".into()),
+            _ => Ok(String::new()),
+        }
+    };
+    (calls, gh)
+}
+
+#[test]
+fn flake_issues_open_one_per_test_or_comment_on_the_open_one() {
+    let log = "::error::flake gate: pkg y_test: a::one, a::two failed (selected) in run 3 of 20, lane A, seed 9 (base seed 5)\nreproduce, as the gate ran it (the other lane ran at the same time):\n  (cd /w && RUSTC_BOOTSTRAP=1 /b --exact a::one a::two --shuffle-seed=9)\n  or the whole gate: FLAKE_GATE_SEED=5 ./scripts/flake-gate.sh --all\n";
+    let open = r#"[{"number": 7, "title": "Flake: a::two (pkg y_test)", "body": "- test: `a::two`"},
+                   {"number": 8, "title": "Flake: a::one_more (pkg y_test)", "body": "- test: `a::one_more`"}]"#;
+    let (calls, mut gh) = fake_gh(open);
+    let mut out = Vec::new();
+    issues::report(log, "https://run/1", "abc123", &mut gh, &mut out).unwrap();
+    let calls = calls.borrow();
+    let creates: Vec<&Vec<String>> = calls
+        .iter()
+        .filter(|c| c[1] == "create" && c[0] == "issue")
+        .collect();
+    let comments: Vec<&Vec<String>> = calls.iter().filter(|c| c[1] == "comment").collect();
+    assert_eq!(creates.len(), 1, "{calls:?}");
+    let create = creates[0];
+    assert!(
+        create
+            .windows(2)
+            .any(|w| w[0] == "--label" && w[1] == "flake")
+    );
+    assert!(
+        create.contains(&"Flake: a::one (pkg y_test)".to_string()),
+        "{create:?}"
+    );
+    let body = create.last().unwrap();
+    for want in [
+        "`a::one`",
+        "`pkg y_test`",
+        "lane A, seed 9 (base seed 5)",
+        "https://run/1",
+        "abc123",
+        "(cd /w && RUSTC_BOOTSTRAP=1 /b --exact a::one a::two --shuffle-seed=9)",
+        "FLAKE_GATE_SEED=5 ./scripts/flake-gate.sh --all",
+    ] {
+        assert!(body.contains(want), "{want}: {body}");
+    }
+    assert_eq!(comments.len(), 1, "{calls:?}");
+    assert_eq!(
+        comments[0][2], "7",
+        "a::two's open issue, not a::one_more's"
+    );
+    assert!(comments[0].last().unwrap().contains("Failed again"));
+    let printed = String::from_utf8(out).unwrap();
+    assert!(
+        printed.contains("opened https://github.com/o/r/issues/41 for a::one"),
+        "{printed}"
+    );
+    assert!(printed.contains("commented on #7 for a::two"), "{printed}");
+    // Nothing closes an issue.
+    assert!(!calls.iter().any(|c| c.iter().any(|a| a == "close")));
+}
+
+#[test]
+fn flake_issues_a_run_with_no_failing_test_gets_one_issue() {
+    let (calls, mut gh) = fake_gh("[]");
+    let mut out = Vec::new();
+    issues::report(
+        "::error::the wait timed out\n",
+        "https://run/2",
+        "",
+        &mut gh,
+        &mut out,
+    )
+    .unwrap();
+    let calls = calls.borrow();
+    let creates: Vec<&Vec<String>> = calls
+        .iter()
+        .filter(|c| c[0] == "issue" && c[1] == "create")
+        .collect();
+    assert_eq!(creates.len(), 1);
+    assert!(creates[0].contains(&format!("Flake gate: {}", issues::NO_TEST)));
+    // The next day's comments on it.
+    let open = format!(
+        r#"[{{"number": 3, "title": "Flake gate: {}", "body": "x"}}]"#,
+        issues::NO_TEST
+    );
+    let (calls, mut gh) = fake_gh(&open);
+    issues::report("", "https://run/3", "", &mut gh, &mut Vec::new()).unwrap();
+    let calls = calls.borrow();
+    assert!(
+        calls.iter().any(|c| c[1] == "comment" && c[2] == "3"),
+        "{calls:?}"
+    );
+    assert!(!calls.iter().any(|c| c[0] == "issue" && c[1] == "create"));
 }

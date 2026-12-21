@@ -4,6 +4,7 @@
 //! ```text
 //! ./scripts/flake-gate.sh [--base REF] [--select-only] [--prebuilt MANIFEST]
 //! ./scripts/flake-gate.sh --all [--select-only] [--prebuilt MANIFEST]
+//! ./scripts/flake-gate.sh --time-budget ...            # fit to a time budget (a pull request)
 //! FLAKE_GATE_SEED=<base seed> ./scripts/flake-gate.sh   # repeat a run's orders
 //! ./scripts/flake-gate.sh --manifest-from CARGO_JSON    # manifest lines (CI)
 //! ```
@@ -55,15 +56,40 @@
 //! `select=all`): whatever the diff, the selection a change to every line of
 //! the shared test fixture gets ([`select::select_all`], by the rules above:
 //! every test file that uses a shared helper, and the helper crates' own unit
-//! tests), so the gate's state on `main` can be checked by hand. The sample,
-//! the run counts and the seeds are those of any selection.
+//! tests), so the gate's state on `main` can be checked: by hand, and every
+//! day by the workflow's scheduled run, which opens or comments on a `flake`
+//! issue for each test it finds failing ([`issues`], the
+//! `flake-gate-issues` binary). The sample, the run counts and the seeds are
+//! those of any selection.
 //!
 //! More than [`SAMPLE_CAP`] selected tests: a seeded sample of
 //! [`SAMPLE_CAP`] runs [`RUNS`] times and the rest [`REDUCED_RUNS`] (5)
-//! times; both lists are printed. No test the selection names runs fewer
-//! than [`REDUCED_RUNS`] times, and a selected test that the binary does not
-//! list fails the gate rather than running zero times. There is no switch
-//! that skips a test or lowers the counts.
+//! times; both lists are printed. With no time budget no test the selection
+//! names runs fewer than [`REDUCED_RUNS`] times, and a selected test that
+//! the binary does not list fails the gate rather than running zero times.
+//!
+//! Time budget (`--time-budget`, a pull request's gate): before the runs, the
+//! selection's test time is estimated from .config/ci-test-weights.txt
+//! ([`plan`]: a target's seconds are its two CI passes, which is one run of
+//! two lanes; a process running `n` of the target's tests is charged that
+//! share, plus `@per_target`; a target with no weight, a unit test binary
+//! among them, is charged `@default`, 10 s). The budget is
+//! `FLAKE_GATE_BUDGET` seconds when set; else the planned load of the
+//! slowest of `FLAKE_GATE_SHARDS` Test shards (`scripts/ci-test-shard.sh`'s
+//! own partition, what that shard is expected to take on this commit) less
+//! the seconds since `FLAKE_GATE_SETUP_SINCE` (when the CI run's tests were
+//! ready); else [`BUDGET_FALLBACK`]. Within it, the plan is the one above.
+//! Over it, in this order and never past it: (a) every test the change adds
+//! or changes, [`RUNS`] times if all fit, else as many runs as fit and at
+//! least one (the one plan that may pass the budget, with a warning, when a
+//! single run of them does not fit); (b) of the tests selected only through
+//! a changed helper or fixture, in an order drawn from the base seed
+//! ([`pyrandom::PyRandom`]), up to [`SAMPLE_CAP`] that fit at [`RUNS`];
+//! (c) the rest of them in that order, each that fits at [`REDUCED_RUNS`];
+//! the rest do not run, and the daily full run covers them. The seed, the
+//! estimate, the budget and how it was derived, and every group are
+//! printed. There is no switch that skips a test or lowers [`RUNS`] or
+//! [`REDUCED_RUNS`].
 //!
 //! Binaries: with --prebuilt (CI), the manifest `scripts/ci-test-shard.sh`
 //! PREBUILD wrote, with the lines of the jobs that build the rest appended
@@ -83,7 +109,9 @@
 //! `re` and the `regex` crate differ (a lookbehind, the empty alternation, a
 //! word character outside ASCII) the code says how it keeps Python's answer.
 
+pub mod issues;
 pub mod lex;
+pub mod plan;
 pub mod pyrandom;
 pub mod run;
 pub mod select;
@@ -92,8 +120,9 @@ pub mod select;
 mod tests;
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+pub use plan::{Budget, Costs, Plan, load_costs, plan_runs};
 pub use run::{
     Binary, Logs, Prebuilt, Unit, cargo_artifacts, cargo_build, list_tests, load_manifest,
     load_weights, manifest_lines, plan_units, run_gate,
@@ -106,6 +135,13 @@ pub const RUNS: usize = 20;
 pub const REDUCED_RUNS: usize = 5;
 /// Past this many selected tests, a sample of this many runs [`RUNS`] times.
 pub const SAMPLE_CAP: usize = 40;
+/// The gate's time budget, seconds of test time in the weights' measure,
+/// when `--budget` is given and the slowest Test shard's planned load cannot
+/// be derived (no `FLAKE_GATE_SHARDS`, or `scripts/ci-test-shard.sh` did not
+/// print its plan): about what the busiest of six shards plans (699 s on
+/// B619a's weights) less two minutes of the gate's setup.
+/// `FLAKE_GATE_BUDGET=<seconds>` overrides it, and the derived budget.
+pub const BUDGET_FALLBACK: f64 = 600.0;
 /// Seconds, the sum of a target's two CI passes (.config/ci-test-weights.txt):
 /// a target at most this heavy runs whole beside its selected tests in every
 /// run; a heavier one runs only its selected tests, so twenty runs of it stay
@@ -256,14 +292,17 @@ pub struct Args {
     pub select_only: bool,
     /// Run from the binaries this PREBUILD manifest names.
     pub prebuilt: Option<String>,
+    /// Fit the plan to a time budget ([`plan::plan_runs`]): what a pull
+    /// request's gate does.
+    pub time_budget: bool,
     /// Print the manifest lines of the test binaries in this file of cargo's
     /// JSON messages, and stop.
     pub manifest_from: Option<String>,
 }
 
-const USAGE: &str = "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT] [--manifest-from CARGO_JSON]";
+const USAGE: &str = "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT] [--time-budget] [--manifest-from CARGO_JSON]";
 
-const HELP: &str = "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT] [--manifest-from CARGO_JSON]
+const HELP: &str = "usage: flake-gate.sh [-h] [--base BASE] [--all] [--select-only] [--prebuilt PREBUILT] [--time-budget] [--manifest-from CARGO_JSON]
 
 The flake gate (docs/testing-ci.md, \"The flake gate\").
 
@@ -275,6 +314,10 @@ options:
                        selects, whatever the diff
   --select-only        print the selection and stop
   --prebuilt PREBUILT  run from the binaries this PREBUILD manifest names
+  --time-budget        fit the plan to a time budget: FLAKE_GATE_BUDGET
+                       seconds, else the slowest Test shard's planned load
+                       (FLAKE_GATE_SHARDS shards) less the setup since
+                       FLAKE_GATE_SETUP_SINCE, else the fallback
   --manifest-from CARGO_JSON
                        print the prebuilt manifest lines of the test binaries
                        in this file of `cargo test --no-run
@@ -295,11 +338,12 @@ pub enum Parsed {
 /// Parses the arguments as `argparse` did: `--opt value`, `--opt=value`, and
 /// any unambiguous prefix of an option.
 pub fn parse_args(argv: &[String]) -> Parsed {
-    const LONG: [&str; 6] = [
+    const LONG: [&str; 7] = [
         "--base",
         "--all",
         "--select-only",
         "--prebuilt",
+        "--time-budget",
         "--manifest-from",
         "--help",
     ];
@@ -352,14 +396,14 @@ pub fn parse_args(argv: &[String]) -> Parsed {
                 }
                 return Parsed::Help;
             }
-            "--select-only" | "--all" => {
+            "--select-only" | "--all" | "--time-budget" => {
                 if let Some(v) = inline {
                     return err(format!("argument {opt}: ignored explicit argument '{v}'"));
                 }
-                if opt == "--all" {
-                    args.all = true;
-                } else {
-                    args.select_only = true;
+                match opt {
+                    "--all" => args.all = true,
+                    "--time-budget" => args.time_budget = true,
+                    _ => args.select_only = true,
                 }
             }
             _ => {
@@ -551,14 +595,130 @@ fn gate(args: &Args, out: &mut dyn Write) -> Result<i32, Fail> {
     if let Some(p) = &args.prebuilt {
         rerun.extend(["--prebuilt".into(), p.clone()]);
     }
+    // The budget is taken now, the binaries listed (or built), so the setup
+    // it subtracts is all of the gate's own.
+    let budget = if args.time_budget {
+        match time_budget(&root, out)? {
+            Ok(b) => {
+                // The plan the budget made repeats only under the same budget.
+                rerun.insert(0, format!("FLAKE_GATE_BUDGET={:.0}", b.seconds));
+                rerun.push("--time-budget".into());
+                Some(b)
+            }
+            Err(code) => return Ok(code),
+        }
+    } else {
+        None
+    };
+    let rerun = if args.time_budget {
+        // `FLAKE_GATE_BUDGET=n` stays an assignment, not a quoted word.
+        format!("{} {}", rerun[0], crate::pystr::shlex_join(&rerun[1..]))
+    } else {
+        crate::pystr::shlex_join(&rerun)
+    };
     run_gate(
         &mut units,
         seed,
         threads,
-        &crate::pystr::shlex_join(&rerun),
+        &rerun,
         &Logs::from_env(),
+        &load_costs(&root),
+        budget.as_ref(),
         out,
     )
+}
+
+/// The planned load of the slowest Test shard: the most of the `planned
+/// load, shard N: S s` lines `scripts/ci-test-shard.sh` prints for
+/// `shards` shards, the partition every Test shard of the commit computes
+/// from .config/ci-test-weights.txt.
+pub fn slowest_shard_plan(root: &Path, shards: usize) -> Result<f64, String> {
+    let plan_file = tempfile::NamedTempFile::new().map_err(|e| format!("a plan file: {e}"))?;
+    let o = std::process::Command::new(root.join("scripts").join("ci-test-shard.sh"))
+        .current_dir(root)
+        .env("SHARD", "1")
+        .env("TOTAL_SHARDS", shards.to_string())
+        .env("PLAN_FILE", plan_file.path())
+        .env_remove("PREBUILD")
+        .env_remove("PREBUILT")
+        .env_remove("ONLY")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("scripts/ci-test-shard.sh: {e}"))?;
+    if !o.status.success() {
+        return Err(format!(
+            "scripts/ci-test-shard.sh exited {}: {}",
+            o.status,
+            String::from_utf8_lossy(&o.stdout).trim()
+        ));
+    }
+    shard_plan_max(&String::from_utf8_lossy(&o.stdout))
+        .ok_or_else(|| "scripts/ci-test-shard.sh printed no planned load".to_string())
+}
+
+/// The most of the `  planned load, shard N: S s` lines in `text`.
+pub fn shard_plan_max(text: &str) -> Option<f64> {
+    text.lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("planned load, shard ")?;
+            let (_, s) = rest.split_once(": ")?;
+            s.strip_suffix(" s")?.trim().parse::<f64>().ok()
+        })
+        .reduce(f64::max)
+}
+
+/// Where the budget comes from, in this order: `FLAKE_GATE_BUDGET`
+/// (seconds); the slowest of `FLAKE_GATE_SHARDS` Test shards' planned load
+/// less the seconds since `FLAKE_GATE_SETUP_SINCE` (a Unix time: when the CI
+/// run's tests were ready, which the Test shards wait for too); else
+/// [`BUDGET_FALLBACK`]. `Err` is the exit code of a bad variable.
+fn time_budget(root: &Path, out: &mut dyn Write) -> Result<Result<Budget, i32>, Fail> {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    if let Some(v) = var("FLAKE_GATE_BUDGET") {
+        return Ok(match v.trim().parse::<f64>() {
+            Ok(s) if s.is_finite() && s >= 0.0 => Ok(Budget {
+                seconds: s,
+                how: "FLAKE_GATE_BUDGET".into(),
+            }),
+            _ => {
+                writeln!(
+                    out,
+                    "::error::flake gate: FLAKE_GATE_BUDGET must be seconds, a number, not {}",
+                    crate::pystr::repr(&v)
+                )?;
+                Err(2)
+            }
+        });
+    }
+    let fallback = |why: String| Budget {
+        seconds: BUDGET_FALLBACK,
+        how: format!("the fallback BUDGET_FALLBACK: {why}"),
+    };
+    let Some(shards) = var("FLAKE_GATE_SHARDS") else {
+        return Ok(Ok(fallback("FLAKE_GATE_SHARDS is not set".into())));
+    };
+    let Some(shards) = shards.trim().parse::<usize>().ok().filter(|n| *n > 0) else {
+        return Ok(Ok(fallback(format!(
+            "FLAKE_GATE_SHARDS is not a shard count: {}",
+            crate::pystr::repr(&shards)
+        ))));
+    };
+    let load = match slowest_shard_plan(root, shards) {
+        Ok(l) => l,
+        Err(e) => return Ok(Ok(fallback(e))),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let setup = var("FLAKE_GATE_SETUP_SINCE")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(0, |t| now.saturating_sub(t));
+    Ok(Ok(Budget {
+        seconds: (load - setup as f64).max(0.0),
+        how: format!(
+            "the slowest of {shards} Test shards plans {load:.0} s (scripts/ci-test-shard.sh's partition of .config/ci-test-weights.txt), less {setup} s of the gate's setup since the CI run's tests were ready"
+        ),
+    }))
 }
 
 /// The machine's online logical CPUs, as Python's `os.cpu_count()` counts
