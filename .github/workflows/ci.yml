@@ -1797,8 +1797,45 @@ jobs:
             ${{ runner.temp }}/trovato.log
           retention-days: 7
 
+  # Every directory under themes/ with a theme.toml, as a JSON array, so a
+  # new theme gets its own Theme accessibility shard without an edit here.
+  # The demo site each is checked on is its manifest's `demo_site`, which
+  # the manifest test resolves for every theme before any shard starts.
+  theme-a11y-themes:
+    name: Theme accessibility themes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      themes: ${{ steps.list.outputs.themes }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # The manifests and their reader only, not the themes' assets.
+          sparse-checkout: |
+            themes/*/theme.toml
+            tests/theme-a11y/specs/manifest.mjs
+            tests/theme-a11y/scripts/manifest.test.mjs
+          sparse-checkout-cone-mode: false
+      - name: List the themes
+        id: list
+        run: |
+          names=()
+          for f in themes/*/theme.toml; do
+            [ -f "$f" ] || continue
+            dir=${f%/theme.toml}
+            names+=("${dir#themes/}")
+          done
+          [ ${#names[@]} -gt 0 ] || { echo "::error::no themes/*/theme.toml found"; exit 1; }
+          themes=$(printf '%s\n' "${names[@]}" | jq -Rsc 'split("\n") | map(select(length > 0)) | sort')
+          echo "themes: $themes"
+          echo "themes=$themes" >> "$GITHUB_OUTPUT"
+      - name: Resolve each theme's demo site
+        run: node --test tests/theme-a11y/scripts/manifest.test.mjs
+
   theme-a11y:
     name: Theme accessibility (${{ matrix.theme }})
+    needs: theme-a11y-themes
     runs-on: ubuntu-latest
     # The CI mirror's images are packages of this repository (B620).
     permissions:
@@ -1809,8 +1846,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One shard per shipped theme; each theme part adds its own.
-        theme: [foglio, locanda, rivista]
+        # One shard per theme under themes/, found by theme-a11y-themes.
+        theme: ${{ fromJSON(needs.theme-a11y-themes.outputs.themes) }}
     services:
       postgres:
         image: ghcr.io/jeremyandrews/ci-mirror/postgres:16

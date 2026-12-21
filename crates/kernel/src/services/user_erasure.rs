@@ -42,6 +42,11 @@ pub const REGISTRY: &[Entry] = &[
         reason: "Queue archive parts for storage erasure before the account removes its jobs.",
     },
     Entry {
+        column: "gather_export_job.owner_id",
+        action: Action::Nullify,
+        reason: "The foreign key clears the owner when the account goes; the sweep deletes the parts of an export nobody can download.",
+    },
+    Entry {
         column: "category.owner_id",
         action: Action::Keep,
         reason: "A vocabulary owner is identified inside the owning plugin's namespace.",

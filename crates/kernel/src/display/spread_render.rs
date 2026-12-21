@@ -187,12 +187,15 @@ async fn lens_rows(
     let mut lens = lens.to_string();
     let mut image = None;
     let mut level = row_level;
+    let mut categories = std::collections::HashMap::new();
     if theme_shape {
         let settings = state.theme().current_settings();
         let shape = super::post_list::Shape::of(settings.post_list, settings.featured_images);
         lens = shape.lens().to_string();
         image = Some(shape.image);
-        let groups = super::post_list::shape_groups(state, page.viewer, shape, &rows).await;
+        let groups;
+        (groups, categories) =
+            super::post_list::shape_groups(state, page.viewer, shape, &rows).await;
         if groups.iter().any(|g| g.label.is_some()) {
             level = crate::settings_schema::resolve_heading_level(2, row_level);
             shape_out.0 = Some(groups.into_iter().map(|g| (g.label, g.rows)).collect());
@@ -224,6 +227,7 @@ async fn lens_rows(
         let mut options = Options::new(lens, page.language, page.stage_ids);
         options.heading_level = level;
         options.image = image;
+        options.categories = Some(&categories);
         let drawn = listing::render(state, page.viewer, rows, options).await;
         behaviours.extend(drawn.behaviours.iter().copied());
         planned.extend(drawn.rows.into_iter().map(|row| PlannedRow {

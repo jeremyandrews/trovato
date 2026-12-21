@@ -468,6 +468,7 @@ extra_only = false                              # true: offered only through a s
 font_budget_kb = 120                            # at most 250, with a reason when over 120
 font_budget_reason = ""
 # titles_per_page = 30                         # a `titles` front page lists this many, 1 to 50; 10 when left out
+demo_site = "sailing"                           # the demo site the signature is drawn for; see below
 
 [options]
 sidebar = ["none", "right"]
@@ -495,6 +496,20 @@ name = "Bonaccia"          # shown with a plain description to the owner
 A manifest that names an option value outside the kernel enum, more than
 three structural values, or a default outside its own list is refused with a
 warning at discovery, the same way a manifest that does not parse is today.
+
+`demo_site` names the site of `trovato generate --demo themes` (`sailing`,
+`family`, `kernel`, `photos`, `magazine` or `venue`) whose front page the
+theme's signature is drawn for, which its gallery screenshots and the
+`Theme accessibility` job use. A child takes its base's unless it names its
+own. The kernel ignores the key, as it ignores every top level key it does
+not read; `generate::demo`'s unit test refuses a theme under `themes/` that
+names no site the generator writes, directly or through its base, and
+`tests/theme-a11y/scripts/manifest.test.mjs` checks that the job's own reader
+(`specs/manifest.mjs`) resolves one for each. The job runs one shard for
+every directory under `themes/` with a `theme.toml`, so a new theme needs no
+edit to a shared test or workflow file (BG106g). The farm stay's own checks
+(`venue.spec.mjs`) read Locanda's markup, so they run for Locanda or a child
+of it drawn for `venue`.
 
 **Storage.** Per site, in `site_config` under BG4c's `(tenant_id, key)`:
 
@@ -3261,13 +3276,14 @@ export DATABASE_URL=postgres://…/theme_check TENANT_RESOLUTION_METHOD=host \
 tests/theme-a11y/scripts/seed-site.sh
 target/debug/trovato serve &          # PORT 3000, or set THEME_A11Y_PORT
 cd tests/theme-a11y && npm ci && npx playwright install chromium
-THEME_SITE=family npm test            # the demo site the theme is drawn for
+npm test                              # THEME_SITE=family overrides demo_site
 node scripts/summary.mjs              # the axe and performance tables
 ```
 
-`THEME_SITE` names the demo site whose front page, search and account pages
-are checked (`sailing`, `family`, `kernel`, `photos` or `magazine`); a theme
-the job already knows needs none. The theme is found as the kernel finds it,
+The demo site whose front page, search and account pages are checked is the
+theme's `demo_site` (`sailing`, `family`, `kernel`, `photos`, `magazine` or
+`venue`), or its base's; `THEME_SITE` overrides it, and a theme with neither
+stops the run naming the key to add. The theme is found as the kernel finds it,
 in each `THEMES_DIR` entry with a later one winning, and its palettes, fonts,
 defaults and font budget are read from its `theme.toml` and, for what a
 child leaves out, its base's. `THEME_PALETTES` (`bianco,seppia`) narrows
@@ -3834,6 +3850,148 @@ with `0e99f5e5` (BG87b): a preview carries own colours too, as Save does.
   index entry is gone ended on its next preview request; logout is checked
   with the signed out session's own cookie. `theme_sheet_test` no longer expects
   `/_theme/preview.css` to be 404.
+
+## Part (h), second half: what this run built
+
+**Facts rechecked on `origin/main` at `98e7c2e3` (2026-12-19).** As the
+sections above describe them, with these differences from the task: Foglio
+was then the only shipped theme, and Locanda and Rivista landed beside
+this work, so Bolina is the fourth shard of the `Theme accessibility` job;
+BG101's regions are on `main` and BG100's menus are not, so Bolina styles
+the twelve standard regions and leaves menus as they are. The demo's
+sailing log had no categories, so it had no trips for a trip index; the
+seed now gives it three.
+
+- **The log cells, for every theme.** `display::log::Log` holds what a log
+  entry shows beside its title: the date (`YYYY-MM-DD`), its weekday and the
+  date as the render's language writes it, the place (`field_place`, else
+  the item's first category the viewer may read), the conditions
+  (`field_conditions`) and a map link. Every list row's template
+  (`listing::render_row`) and the post page get it as `log`; a theme that
+  does not read it draws exactly what it drew. The category is read only
+  for a `log` list with a post that has no place, through the loader
+  `sections` already uses (`post_list::shape_groups`): every uuid such a
+  post's fields hold is a candidate (a category reference, but also a file
+  or a referenced item, since the list has no field definitions to tell
+  them apart), and when there is any, one batched `category_tag` read
+  loads them, its vocabularies' access decided from the category cache.
+  A placeless post holding no uuid costs nothing. So the sailing front
+  page, and every page `performance_test` counts, runs no new statement,
+  and a Bolina `log` list holding a placeless post with any uuid runs that
+  one statement per list. A list that draws no row templates (a feed)
+  formats no log. The post page reads `field_place` only, with no
+  category fallback, since it makes no term load of its own.
+- **The map link** is built by `log::Position`, a private type: `parse`
+  takes `field_position` only as two plain decimals (`-?digits[.digits]`)
+  separated by a comma, latitude within 90 and longitude within 180, and
+  `map_url` writes `https://www.openstreetmap.org/?mlat=<lat>&mlon=<lon>`
+  from the numbers, never the text. Anything else (an exponent, `NaN`, a
+  sign other than minus, a third number, any other character) is no link.
+  It is a plain link: the page asks nothing of another host and the CSP is
+  unchanged.
+- **The newest post, for a signature.** `post_list::render` returns
+  `latest`: the most recently written row (a list puts sticky posts first,
+  whatever their age), with its title, address, log and the first `image`
+  look its row drew that holds exactly one image (an image URL, a gallery
+  or a carousel is none), and no image when `featured_images` is `off`, and the front page puts
+  it in the context. The kernel's `page--front.html` and the `full` lens
+  templates include `elements/latest-entry.html` and `elements/item-log.html`
+  with `ignore missing`: the kernel ships neither, so stock and every other
+  theme render as before, and a theme that ships them draws its signature
+  and its post log line there.
+- **Bolina,** `themes/bolina/`: `theme.toml`, `static/css/bolina.css` and
+  three templates. `lens/summary.html` is the log row: the row's fields as
+  the kernel draws them, then a line of its log cells, each left out when
+  the entry has none (and the line when it has none), with a visually
+  hidden "; " between cells so a screen reader pauses where the visible
+  "·" or the column stands. Being the theme's `summary` template, every
+  summary on a Bolina site carries the log line, but only a `log` list
+  lays it out as a row: a summary in any other listing keeps every field
+  its lens draws, with the line under them, and a log row keeps its title
+  whether its lens draws it as the title or as linked text. On desktop the date
+  is a column of its own (weekday over date, tabular figures), the title
+  above the place and conditions, the 4.5rem square thumbnail at the row's
+  end, one rule between rows; on phones the three cells are one line, then
+  the thumbnail, then the title. A row with no photograph has no
+  thumbnail track, so its title takes the width. The row's own date, author, teaser text and
+  "Read more" give way to the cells. `elements/latest-entry.html` is the
+  latest position strip: a band on `--surface` above the log, whichever
+  list style is chosen, with the newest entry's photo at the inline start
+  (3:2, half the band) beside its place, title, date and conditions on
+  desktop and above them on phones, and no photo slot when the entry has
+  none. The strip repeats the newest entry, which also heads the log, as
+  the design asks. `elements/item-log.html` puts the place, the conditions and the map
+  link under a post's title. A post's words sit at `--measure`; its lead
+  photo and every figure in its body break out to `min(100%, 72rem)` of the
+  main column (a container query, so a sidebar narrows them too), captions
+  under them in muted text at the measure. The header is the site's name
+  and navigation on the page colour over one rule; `photo` draws the same
+  until part (j) uploads a header image. The sidebar option places the
+  `sidebar` region: `right` sets it beside the main column from 48rem, the
+  second sidebar under the first, and `none` (and every phone) puts both
+  after the content at full width; a page with no sidebar tile has no
+  sidebar column. The top bar and hero bands are `--surface-header` with a
+  rule, so they follow the palette in both modes instead of the kernel's
+  fixed dark fill.
+- **The trip index** is a tile in the `sidebar` region. The seed gives the
+  sailing log three trips (Corsica in May, Gorgona in September, the
+  Cyclades in October) and, from a site's `index` label in
+  `assets/demo/themes.toml`, a `custom_html` tile listing its categories,
+  each linked to its first entry and followed by its number of entries.
+  Bolina draws a sidebar list as rows with the count at the end. The tile
+  is content, so the sailing site shows it under every theme.
+- **Fonts.** Atkinson Hyperlegible Next headings (roman, 49 KB) over
+  Literata roman and italic (98 and 99 KB): 246 KB, so `font_budget_kb =
+  250`, the most a theme may declare, with the reason in `theme.toml`.
+- **Palettes.** Bonaccia, Maestrale and Tramonto carry the design's key
+  values and every other token derived by the rules under "The seven
+  themes". Moved, because a part (d) rule refused the value:
+
+  | Palette, mode | Token | By the rule | Shipped | Why |
+  |---|---|---|---|---|
+  | Bonaccia light | `accent` | `oklch(0.5 0.11 230)` (the design's) | `oklch(0.5 0.098 230)` | outside sRGB; chroma reduced to the gamut |
+  | Tramonto light | `accent` | `oklch(0.52 0.12 40)` (the design's) | `oklch(0.51 0.12 40)` | 4.42:1 on `--surface-quote` under deuteranopia |
+  | Bonaccia, Maestrale, Tramonto light | `text-muted`, `text-faint` | L 0.507, 0.511, 0.501 | L 0.497, 0.501, 0.491 | 4.43, 4.40, 4.44:1 on the secondary button fill |
+  | Bonaccia, Tramonto dark | `text-muted`, `text-faint` | L 0.661, 0.668 | L 0.666, 0.673 | 4.47, 4.45:1 on the same fill |
+  | every light set | `ok` | about `oklch(0.495 0.11 145)` | `oklch(0.34 0.105 145)` | under 0.08 from `error` in protanopia (Bonaccia, Maestrale), 4.47:1 on its own fill (Tramonto) |
+  | every dark set | `ok` | about `oklch(0.645 0.12 145)` | `oklch(0.78 0.12 145)` | under 0.08 from `error` in deuteranopia, 4.48:1 on its fill (Tramonto) |
+  | every light set | `diff-add`, `diff-del` | 0.03 apart | 0.09 apart | as Foglio: 0.03 apart leaves `diff-del` out of gamut |
+  | every dark set | `diff-add`, `diff-del` | 0.03 apart | 0.12 apart | as Foglio: 0.012 apart in protanopia |
+
+  Each move was checked by putting the rule's value back alone: every one
+  is refused by discovery, so none is kept without a failing rule.
+
+- **The job.** The `bolina` shard runs every check of the job on the
+  sailing log (front page, search, login, register) and the shared thread
+  and code pages, in the three palettes, light and dark, at 390 and 1440.
+  The structural sweep (Rivista's, above) covers Bolina's `post_list`,
+  `header_style`, `sidebar` and `featured_images` values. A face the
+  font budget refuses beside the theme's other default face (Source Serif
+  4 headings over Literata come to 274 KB) is a pair no owner can save, so
+  the token sweep sweeps it beside the system stack instead. With a fourth
+  theme's checks the shard ran past the job's 30 minutes: 57 settings
+  changes each set the three demo sites one after another, about 15 s a
+  change in CI. `useSettings` now sets the sites at once, which took the
+  shard from 18.3 to 10.3 minutes locally for every theme's checks.
+- **Tests.** `display/log.rs` (each cell read and a missing one left out,
+  the place falling back to the category; the map link from every valid
+  position and from no malformed one, a hair past either limit included),
+  `display/post_list.rs` (the strip's post is the newest, not a sticky one
+  listed first; its photograph is one image drawn by the `image` look),
+  `display/catalogue_tests.rs` (a row
+  template reads `log`), `theme/bolina_tests.rs` (Bolina loads with its
+  options, palettes and font budget; its log row and strip draw their cells
+  and leave out what an entry lacks, the strip's photo first), and the
+  job's `log-rows.spec.mjs`, in the `bolina` shard only (a row without a
+  photograph has no thumbnail track at 390 and 1440; a linked text title
+  stays the row's link; a summary outside the log keeps its fields).
+- **Not built here:** the header image (part (j)); Bolina's styling of the
+  six standard menus, which BG100 adds to every theme when it lands; the
+  first body image as a teaser's or the strip's photograph when a post has
+  no `field_image` (above, "Content fields themes read"). The kernel's list
+  image rule takes a File field only, for every theme, so that fallback
+  changes Foglio's and stock's cards as well and belongs to the change
+  that builds it for all of them.
 
 ## Locanda: a base theme for local venues
 

@@ -228,6 +228,9 @@ struct AppStateInner {
     /// registry of them.
     batch_executor: Arc<crate::batch::BatchExecutor>,
 
+    /// Runs the background exports of stored gathers.
+    gather_export: Arc<crate::batch::GatherExportExecutor>,
+
     /// Stage service for publish operations.
     stage: Arc<StageService>,
 
@@ -1499,6 +1502,7 @@ impl AppState {
         items.set_page_builder_components(page_builder_components.clone());
         items.set_audit_trail(audit_trail.clone());
         items.set_field_kinds(field_kinds.clone());
+        items.set_content_types((*content_types).clone());
         // A media item's source reads an image's dimensions from the store.
         items.set_file_storage(files.storage().clone());
         // The viewers' group grants are cached in the shared tier (B298b).
@@ -1583,6 +1587,15 @@ impl AppState {
             Arc::new(crate::batch::BulkActionRegistry::kernel_actions()),
         ));
         cron.set_batch_executor(batch_executor.clone());
+        // And the background exports of stored gathers, drained beside it.
+        let gather_export = Arc::new(crate::batch::GatherExportExecutor::new(
+            batch.clone(),
+            gather.clone(),
+            permissions.clone(),
+            files.clone(),
+            db.clone(),
+        ));
+        cron.set_gather_export_executor(gather_export.clone());
 
         // Create stage service
         let stage = Arc::new(
@@ -1812,6 +1825,9 @@ impl AppState {
         };
 
         let tenant_domains = Arc::new(crate::middleware::TenantDirectory::default());
+        if let Some(email) = &email {
+            email.set_domains(tenant_domains.clone());
+        }
 
         let comments = OnceLock::new();
         if enabled_set.contains("trovato_comments") {
@@ -1970,6 +1986,7 @@ impl AppState {
                 rate_limiter,
                 batch,
                 batch_executor,
+                gather_export,
                 stage,
                 languages: parking_lot::RwLock::new(language_set),
                 languages_reload: tokio::sync::Mutex::new(()),
@@ -2663,6 +2680,11 @@ impl AppState {
         &self.inner.batch_executor
     }
 
+    /// The executor of background gather exports.
+    pub fn gather_export(&self) -> &Arc<crate::batch::GatherExportExecutor> {
+        &self.inner.gather_export
+    }
+
     /// Get the stage service.
     pub fn stage(&self) -> &Arc<StageService> {
         &self.inner.stage
@@ -2930,6 +2952,17 @@ impl AppState {
             .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID)
             .and_then(|tenant| self.inner.tenant_domains.address_of(tenant));
         crate::tenant_scope::base_url_for(&self.inner.runtime.site_url, address.as_deref())
+    }
+
+    /// What a link in account mail queued by this request starts with: the
+    /// site's own marker ([`services::email::SITE_URL_MARKER`], which the mail
+    /// worker resolves to the site's primary domain when it sends) on a site,
+    /// and exactly [`Self::base_url`] on a single site and the network host.
+    pub fn mail_base_url(&self) -> String {
+        match self.inner.email.as_ref() {
+            Some(email) => email.link_base(),
+            None => self.base_url().into_owned(),
+        }
     }
 
     /// The hostname-to-tenant directory `TenantResolution::Host` reads.

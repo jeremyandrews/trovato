@@ -7,6 +7,8 @@ font_budget_kb = 155
 font_budget_reason = "Newsreader Bold headlines over Public Sans (123 KB) or, as an owner may choose, Atkinson Hyperlegible Next (155 KB), roman and italic"
 # The front page opens with the lead story and the two after it.
 signature = "lead"
+# The demo site the front page signature is drawn for (`trovato generate --demo themes`).
+demo_site = "magazine"
 
 [options]
 fonts = ["newsreader", "public-sans", "atkinson-hyperlegible-next", "system-sans", "system-serif"]

@@ -1,0 +1,20 @@
+{#- The latest position strip: the newest entry's photo at the inline
+    start, then where and when it was written and its title. -#}
+<section class="latest-entry{% if latest.image %} latest-entry--photo{% endif %}" aria-labelledby="latest-entry-label">
+{%- if latest.image %}
+<div class="latest-entry__photo">{{ latest.image | safe }}{# SAFE: the row's image look output, drawn and escaped by the display plan #}</div>
+{%- endif %}
+<div class="latest-entry__text">
+<h2 class="latest-entry__label" id="latest-entry-label">{{ t(s="Latest position") }}</h2>
+{%- if latest.log.place %}
+<p class="latest-entry__place">{{ latest.log.place }}</p>
+{%- endif %}
+<p class="latest-entry__title"><a href="{{ latest.url }}">{{ latest.title }}</a></p>
+{%- if latest.log.day or latest.log.conditions %}
+<p class="latest-entry__when">
+{%- if latest.log.day %}<time datetime="{{ latest.log.date }}">{{ latest.log.weekday }} {{ latest.log.day }}</time>{% endif %}
+{%- if latest.log.conditions %} <span class="latest-entry__conditions">{{ latest.log.conditions }}</span>{% endif -%}
+</p>
+{%- endif %}
+</div>
+</section>

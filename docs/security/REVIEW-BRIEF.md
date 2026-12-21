@@ -47,8 +47,8 @@ review, not as a statement of fact.
 `plugin/db_policy.rs` (table allowlist), `crates/kernel/src/host/*.rs` (the 13
 host interfaces), `crates/wit/` (the WIT world).
 
-**Runtime.** wasmtime is declared once as `wasmtime = "51"`
-(`Cargo.toml`) and resolves to **51.0.1** (`Cargo.lock`). Only the kernel
+**Runtime.** wasmtime is declared once as `wasmtime = "51.0.2"`
+(`Cargo.toml`) and resolves to **51.0.2** (`Cargo.lock`). Only the kernel
 and the phase0 benchmark consume it, both through the workspace pin, both with
 default features. `wasmtime-wasi` is **not** in the dependency graph at all:
 WASI is five hand written stubs that return `ENOSYS`

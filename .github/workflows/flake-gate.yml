@@ -1,4 +1,3 @@
-# Advisory until a full selection passes on main. Remove continue-on-error then.
 name: Flake gate
 
 # THE FLAKE GATE (B575n). Every test a pull request adds or changes, and
@@ -209,7 +208,6 @@ jobs:
 
       - name: Run the flake gate
         id: gate
-        continue-on-error: true
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         env:
           BASE: ${{ steps.select.outputs.base }}
@@ -221,14 +219,16 @@ jobs:
           if [ "$SELECT" = all ]; then how=(--all); fi
           ./scripts/flake-gate.sh "${how[@]}" --prebuilt target/ci-prebuilt/manifest.txt 2>&1 | tee "$RUNNER_TEMP/gate.log"
           echo "the flake gate's own run: $(( $(date +%s) - start )) s"
+      # failure() first: a bare outcome check implies success(), which is
+      # false once the gate step has failed, and would skip these two.
       - name: Summarize gate failures
-        if: steps.gate.outcome == 'failure'
+        if: ${{ failure() && steps.gate.outcome == 'failure' }}
         run: |
           if test -f "$RUNNER_TEMP/gate.log"; then
             awk '/^::error::/ { sub(/^::error::/, ""); print "    " $0 }' "$RUNNER_TEMP/gate.log" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Keep every process's output of a failed gate
-        if: ${{ steps.gate.outcome == 'failure' && steps.select.outputs.selected != '0' }}
+        if: ${{ failure() && steps.gate.outcome == 'failure' && steps.select.outputs.selected != '0' }}
         uses: actions/upload-artifact@v4
         with:
           name: flake-gate-logs

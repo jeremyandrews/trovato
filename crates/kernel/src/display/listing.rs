@@ -147,6 +147,9 @@ pub struct Options<'a> {
     /// without full content reads the summary alone, so the content after
     /// it is never formatted. `None` draws every entry.
     pub first_entries: Option<usize>,
+    /// Each row's first category label, the place a log row shows when
+    /// the item has no `field_place` ([`super::log::Log`]).
+    pub categories: Option<&'a HashMap<Uuid, String>>,
     /// More files to resolve in the rows' one file lookup, returned in
     /// [`Listing::files`]: the front page's lead photo.
     pub also_files: &'a [Uuid],
@@ -179,6 +182,7 @@ impl<'a> Options<'a> {
             templates: true,
             image: None,
             first_entries: None,
+            categories: None,
             also_files: &[],
             lead: None,
         }
@@ -186,7 +190,7 @@ impl<'a> Options<'a> {
 }
 
 /// The looks that draw an image.
-const IMAGE_LOOKS: &[&str] = &[
+pub(super) const IMAGE_LOOKS: &[&str] = &[
     "image",
     "image_background",
     "image_url",
@@ -244,6 +248,8 @@ pub struct Drawn {
     /// The row through its lens template; empty when templates were not
     /// asked for or none resolved.
     pub html: String,
+    /// Its log cells; empty when no templates were asked for.
+    pub log: super::log::Log,
 }
 
 /// Every row drawn, in order, and the behaviours they need.
@@ -539,12 +545,23 @@ pub async fn render(
         };
         let mut tree = plan::plan_display(&input);
         draw::draw(&mut tree, theme);
+        // Only a row template reads the log; a caller drawing none (a feed)
+        // skips its formatting.
+        let log = if options.templates {
+            let category = item
+                .id
+                .and_then(|id| options.categories?.get(&id))
+                .map(String::as_str);
+            super::log::Log::of(&item.fields, item.meta.created, category)
+        } else {
+            super::log::Log::default()
+        };
         for tag in &tree.cache_tags {
             crate::edge_cache::tags::record_tag(tag);
         }
         listing.behaviours.extend(tree.behaviours.iter().copied());
         let html = if options.templates {
-            render_row(tera, &tree, &item)
+            render_row(tera, &tree, &item, &log)
         } else {
             String::new()
         };
@@ -552,6 +569,7 @@ pub async fn render(
             id: item.id,
             tree,
             html,
+            log,
         });
     }
     listing
@@ -582,7 +600,12 @@ pub fn lens_template_suggestions(lens: &str, item_type: &str, id: Option<Uuid>) 
 /// One row through the first of its lens templates that the theme has.
 /// Resolved against the theme's templates directly: a listing does not
 /// spend a suggestion cache lookup per row.
-pub(super) fn render_row(tera: &tera::Tera, tree: &DisplayTree, item: &ItemData) -> String {
+pub(super) fn render_row(
+    tera: &tera::Tera,
+    tree: &DisplayTree,
+    item: &ItemData,
+    log: &super::log::Log,
+) -> String {
     let suggestions = lens_template_suggestions(&tree.lens.lens, &item.item_type, item.id);
     let Some(template) = suggestions
         .iter()
@@ -602,6 +625,7 @@ pub(super) fn render_row(tera: &tera::Tera, tree: &DisplayTree, item: &ItemData)
             "url": tree.lens.url,
         }),
     );
+    context.insert("log", log);
     match tera.render(template, &context) {
         Ok(html) => html,
         Err(e) => {

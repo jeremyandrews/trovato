@@ -810,6 +810,11 @@ async fn view_item(
         }),
     );
     context.insert("plugin_output", &plugin_output);
+    // The log cells, for a theme that lays them out under the title.
+    context.insert(
+        "log",
+        &crate::display::log::Log::of(&item.fields, Some(item.created), None),
+    );
     // The viewer this route already loaded, so the item template can name it
     // and `inject_site_context_for` below does not load it again.
     context.insert("viewer", &crate::theme::Viewer::of(&user));

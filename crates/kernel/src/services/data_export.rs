@@ -533,8 +533,11 @@ impl ArchiveWorker {
         if let Some(mail) = &self.mail
             && !user.mail.trim().is_empty()
         {
-            let address = crate::tenant_scope::tenant().and_then(|id| self.domains.address_of(id));
-            let base = crate::tenant_scope::base_url_for(&self.site_url, address.as_deref());
+            // A site's job gets the marker, filled with its primary domain when the
+            // mail is sent; the network and a single site keep this worker's `SITE_URL`.
+            let base = Some(mail.link_base())
+                .filter(|base| base.contains(crate::services::email::SITE_URL_MARKER))
+                .unwrap_or_else(|| self.site_url.clone());
             let text = format!(
                 "{subject}. {message}\n\nSign in at {}/user/data-export",
                 base.trim_end_matches('/')

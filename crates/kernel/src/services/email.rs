@@ -27,6 +27,12 @@ use crate::services::mail_transport::MailTransport;
 /// it survives HTML escaping and sits safely inside a URL.
 pub const SECRET_MARKER: &str = "__TROVATO_ONE_TIME_SECRET__";
 
+/// Where a site's own address goes in a queued body or unsubscribe URL
+/// (hosted tenancy): the worker replaces every occurrence with the primary
+/// domain of the site the row belongs to, read when it sends. Letters and
+/// underscores only, like [`SECRET_MARKER`].
+pub const SITE_URL_MARKER: &str = "__TROVATO_SITE_BASE_URL__";
+
 /// Longest subject accepted, in bytes.
 pub const MAX_SUBJECT_BYTES: usize = 512;
 
@@ -292,6 +298,24 @@ impl NewMail {
     }
 }
 
+/// The base URL, with no trailing slash, of a link in mail sent for `tenant`:
+/// the site's primary domain read from the in memory directory at this moment,
+/// `SITE_URL` for a single site and a site the directory does not know. A disabled site gets `SITE_URL`.
+pub fn resolve_base(
+    site_url: &str,
+    domains: Option<&crate::middleware::TenantDirectory>,
+    tenant: Option<uuid::Uuid>,
+) -> String {
+    let address = tenant
+        .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID)
+        // A disabled site's host refuses a visitor with no session, so a link
+        // there (an unsubscribe above all) would not open: the network's address
+        // does.
+        .filter(|tenant| !domains.is_some_and(|d| d.is_disabled(*tenant)))
+        .and_then(|tenant| domains?.address_of(tenant));
+    crate::tenant_scope::base_url_for(site_url, address.as_deref()).into_owned()
+}
+
 /// The `Message-ID` message `id` is sent with from `from_email`'s domain,
 /// without angle brackets. See [`EmailService::message_id`].
 pub fn message_id(from_email: &str, id: i64) -> String {
@@ -311,6 +335,9 @@ pub struct EmailService {
     transport: Arc<dyn MailTransport>,
     from_email: String,
     site_url: String,
+    /// The site address directory, set once at start-up, so a link in mail
+    /// names the site it is built for ([`Self::link_base`]).
+    domains: std::sync::OnceLock<Arc<crate::middleware::TenantDirectory>>,
     config: MailConfig,
     wake: Arc<Notify>,
 }
@@ -329,6 +356,7 @@ impl EmailService {
             transport,
             from_email,
             site_url,
+            domains: std::sync::OnceLock::new(),
             config,
             wake: Arc::new(Notify::new()),
         }
@@ -337,6 +365,35 @@ impl EmailService {
     /// The site URL used for links in mail.
     pub fn site_url(&self) -> &str {
         &self.site_url
+    }
+
+    /// Give the service the site address directory, so [`Self::link_base`]
+    /// can name a site. The first call wins.
+    pub fn set_domains(&self, domains: Arc<crate::middleware::TenantDirectory>) {
+        let _ = self.domains.set(domains);
+    }
+
+    /// The site address directory, once set.
+    pub fn domains(&self) -> Option<&Arc<crate::middleware::TenantDirectory>> {
+        self.domains.get()
+    }
+
+    /// What a link in mail queued now starts with: [`SITE_URL_MARKER`] inside
+    /// a site's scope (the worker puts the site's primary domain in its place
+    /// when it sends, so a domain change while the mail waits is honoured),
+    /// and `SITE_URL` exactly as before on a single site, on the network host
+    /// and outside any scope.
+    pub fn link_base(&self) -> String {
+        // Any site, known to the directory yet or not: the worker resolves the
+        // marker at send time and falls back to `SITE_URL` itself.
+        // The default tenant is the network itself: the worker fills no marker
+        // for its rows, so it must never get one.
+        match crate::tenant_scope::job_tenant()
+            .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID)
+        {
+            Some(_) => SITE_URL_MARKER.to_string(),
+            None => self.site_url.trim_end_matches('/').to_string(),
+        }
     }
 
     /// The network's sending address.

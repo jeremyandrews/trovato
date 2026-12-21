@@ -28,7 +28,17 @@ for (const option of options) {
   const label = Object.entries(option).map(([key, value]) => `${key} ${value}`).join(', ');
   test.describe(`sweep, ${label}`, () => {
     test.beforeAll(async () => {
-      await useSettings({ palette: palettes[0], ...option });
+      try {
+        await useSettings({ palette: palettes[0], ...option });
+      } catch (error) {
+        // A face the font budget refuses beside the theme's other default
+        // face is a pair no owner can save: it is swept beside the system
+        // stack instead.
+        const [face] = Object.keys(option);
+        if (!/font budget/.test(error.message) || !(face in defaultFaces)) throw error;
+        const other = face === 'font_heading' ? 'font_body' : 'font_heading';
+        await useSettings({ palette: palettes[0], ...option, [other]: 'system-sans' });
+      }
     });
 
     for (const [name, address, shows] of swept) {

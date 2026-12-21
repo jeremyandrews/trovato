@@ -5,6 +5,6 @@
 #
 # One 40-character commit id, nothing else. Everything above it is commentary.
 #
-# Set 2026-12-14, the first commit to include the lettre and serde_json advisories
-# RUSTSEC-2026-0649, 0650, 0659 and 0665 to 0669.
-4081303592937a8b694ad89284832bd4e6889197
+# Set 2026-12-20 to the head of the advisory database that day, by
+# .github/workflows/advisory-pin-bump.yml or scripts/advisory-pin-set.sh.
+c5d0516f42507460e57f18636b3dccc07e4344cb

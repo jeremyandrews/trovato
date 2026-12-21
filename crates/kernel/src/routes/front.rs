@@ -87,6 +87,10 @@ pub(crate) async fn render_front_page(
 
     let mut context = tera::Context::new();
     context.insert("display_behaviours", &listing.scripts);
+    // The newest post, for a theme that draws a signature from it.
+    if let Some(latest) = &listing.latest {
+        context.insert("latest", latest);
+    }
     if let Some(photo) = lead_photo {
         context.insert("front_hero", &photo);
     }

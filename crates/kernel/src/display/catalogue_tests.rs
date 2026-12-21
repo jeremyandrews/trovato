@@ -900,17 +900,15 @@ fn planning_reads_the_lens_names_only_for_a_lens_setting() {
     assert_eq!(super::store::NAME_READS.with(std::cell::Cell::get), before);
 }
 
-/// A row whose lens template is missing, or fails, is drawn bare: its
-/// fields in the lens's article, never left out of the list.
-#[test]
-fn a_row_without_a_working_template_is_drawn_bare() {
+/// A summary row of an item with `fields`, its `field_summary` drawn.
+fn summary_row(fields: Value) -> (super::tree::DisplayTree, ItemData) {
     let theme = engine();
     let definitions = vec![FieldDefinition::new("field_summary", text()).label("Summary")];
     let item = ItemData {
         id: Some(uuid(ITEM)),
         item_type: "t".into(),
         title: "Visible".into(),
-        fields: json!({ "field_summary": "The summary" }),
+        fields,
         definitions: definitions.clone(),
         meta: ItemMeta::default(),
     };
@@ -927,14 +925,22 @@ fn a_row_without_a_working_template_is_drawn_bare() {
         path: TraversalPath::starting_at(item.id),
     });
     draw::draw(&mut tree, &theme);
+    (tree, item)
+}
 
-    let missing = super::listing::render_row(&tera::Tera::default(), &tree, &item);
+/// A row whose lens template is missing, or fails, is drawn bare: its
+/// fields in the lens's article, never left out of the list.
+#[test]
+fn a_row_without_a_working_template_is_drawn_bare() {
+    let (tree, item) = summary_row(json!({ "field_summary": "The summary" }));
+    let log = super::log::Log::default();
+    let missing = super::listing::render_row(&tera::Tera::default(), &tree, &item, &log);
     let mut failing = tera::Tera::default();
     // Parses, then fails to render: the variable is undefined.
     failing
         .add_raw_template("lens/summary.html", "{{ missing.value }}")
         .unwrap();
-    let failed = super::listing::render_row(&failing, &tree, &item);
+    let failed = super::listing::render_row(&failing, &tree, &item, &log);
     for html in [missing, failed] {
         assert!(
             html.starts_with("<article class=\"lens lens--summary lens--summary--t\">"),
@@ -945,6 +951,20 @@ fn a_row_without_a_working_template_is_drawn_bare() {
             "{html}"
         );
     }
+}
+
+/// Every theme's row template reads the row's log cells as `log`.
+#[test]
+fn a_row_template_reads_its_log() {
+    let (tree, item) = summary_row(json!({}));
+    let log = super::log::Log::of(&json!({ "field_place": "Capraia" }), None, None);
+    let mut tera = tera::Tera::default();
+    tera.add_raw_template("lens/summary.html", "{{ log.place }}")
+        .unwrap();
+    assert_eq!(
+        super::listing::render_row(&tera, &tree, &item, &log),
+        "Capraia"
+    );
 }
 
 /// An image look naming a style draws the style's derivative only when
