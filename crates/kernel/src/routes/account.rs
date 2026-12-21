@@ -153,6 +153,7 @@ mod tests {
 
     #[test]
     fn every_account_route_is_under_user() {
+        let _throwaway = 0; // throwaway: flake gate check, reverted before merge
         for route in account_routes() {
             assert!(
                 route.path == "/user" || route.path.starts_with("/user/"),
