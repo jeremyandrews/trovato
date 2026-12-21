@@ -88,6 +88,43 @@ The navigation also shows account links:
 - **Login** for anonymous visitors
 - any plugin entries registered under `/user`, and the site's `user` menu
 
+## 7. Documentation sites
+
+A project's manual is a menu of pages read in order. Trovato turns any menu
+into a manual with three tiles, so a reader of one of its pages sees where
+they are, what comes next, and what is on the page.
+
+1. Make a menu for the manual, called `docs` or anything else. A menu
+   exists once it has a link, and **Admin > Structure > Menus** lists only
+   menus that have one, so add the first link at
+   `/admin/structure/menus/docs/add`, with your menu's name in place of
+   `docs`; from then on the menu is listed there with an **Add link**
+   action. Add a link to each page in reading order. A link under another
+   link makes a second level. A hidden link is left out.
+2. Under **Admin > Structure > Tiles**, add three tiles of the type **Menu**,
+   each naming that menu, with **Show as** set to:
+   - **Docs tree**: the whole menu as a nested list, the page being read
+     marked and the sections around it open (we suggest the Sidebar);
+   - **On this page**: links to the page's second and third level headings,
+     shown when it has at least three (we suggest the Second sidebar);
+   - **Previous and next links**: the pages before and after this one in the
+     menu's order (we suggest Content bottom).
+
+Each tile shows only on a page its menu links to, by the page's address or
+its `/item/...` path, so every other page looks as it did. The labels
+("Documentation", "On this page", "Previous", "Next") come from the
+interface translations, and on a translated page the menu shows the pages'
+translated titles. Everything works without scripts: the sections of the
+tree are `<details>` a reader opens and closes.
+
+Every second and third level heading of a page gets an `id` from its words
+(`## Getting started` becomes `#getting-started`), so you can also link to a
+section from anywhere. A heading that already has an `id` keeps it.
+
+A theme may place these tiles for you the first time it is chosen as the
+site's theme; moving or removing one is remembered, and switching themes
+never puts it back.
+
 ## Template Customization
 
 The site-wide layout is `templates/page.html`, a content type's item template is `templates/lens/full--{type}.html` (so `full--page.html` and `full--blog.html`), the item page's `full` lens, the blog listing is `templates/gather/query--blog_listing.html`, and the default front page (the promoted listing) uses `templates/page--front.html`; a configured front page uses the layout of the path it is configured as. Templates resolve from most specific to least, so a blog post checks `elements/item--blog--{uuid}.html`, `lens/full--blog--{uuid}.html`, `elements/item--blog.html`, `lens/full--blog.html`, `elements/item.html`, then `lens/full.html`: a theme's `elements/item*` file wins at each level. Override one by creating a more specific file in `templates/`. [Part 3, Step 1: Which file draws what](tutorial/part-03-look-and-feel.md#step-1-which-file-draws-what) covers the full suggestion order and where the kernel looks for templates.
