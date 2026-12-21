@@ -3949,9 +3949,10 @@ carry no comment count.
   palettes and font budget; the byline draws the avatar, the writer and the
   date in every story template; a story without `field_image` has no lead
   photo and no image twice; each comment carries its writer's initials; the
-  reply page is labelled "Reply to <name>"), with the theme rendering
-  shared with Bolina's tests in `theme/shipped_tests.rs`, and
-  `display/catalogue_tests.rs` (a row template reads `author` and
+  reply page is labelled "Reply to <name>"; a story page shows its read
+  count), which builds Pietra's templates once a process and keeps its
+  helpers' names its own so the flake gate selects only the theme tests,
+  and `display/catalogue_tests.rs` (a row template reads `author` and
   `item.created`).
 - **Not built here:** the header image (part (j)); a picture for an
   account; the "Comments (n)" link on a list story; "In reply to" on a phone

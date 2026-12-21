@@ -2,13 +2,39 @@
 //! font budget, and its log row and latest position strip draw each cell an
 //! entry has and leave out the ones it lacks.
 
+use std::path::{Path, PathBuf};
+
 use serde_json::json;
 
+use super::registry::discover_with_refusals;
 use super::settings::{FeaturedImages, HeaderStyle, PostList, Sidebar, font_kb};
-use super::shipped_tests::shipped;
+use super::{ActiveThemes, ThemeEngine, scope_request};
 
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// `template` drawn by Bolina inside a request's render scope (outside one
+/// every render is stock).
 fn render(template: &str, context: serde_json::Value) -> String {
-    super::shipped_tests::render("bolina", template, context)
+    let stock = root().join("templates");
+    let (themes, _) = discover_with_refusals(&[root().join("themes")]);
+    let engine = ThemeEngine::new(std::slice::from_ref(&stock), None, Default::default())
+        .unwrap()
+        .with_themes(themes, std::slice::from_ref(&stock), None);
+    engine.set_active(ActiveThemes {
+        default: "bolina".into(),
+        admin: "stock".into(),
+    });
+    assert_eq!(engine.active().default, "bolina", "Bolina is not refused");
+    let context = tera::Context::from_value(context).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(scope_request("/", async {
+            engine.tera().render(template, &context).unwrap()
+        }))
+        .replace("&#x2F;", "/")
 }
 
 fn log() -> serde_json::Value {
@@ -24,7 +50,12 @@ fn log() -> serde_json::Value {
 
 #[test]
 fn bolina_loads_with_its_options_palettes_and_font_budget() {
-    let bolina = shipped("bolina");
+    let (themes, refused) = discover_with_refusals(&[root().join("themes")]);
+    assert!(refused.is_empty(), "{refused:?}");
+    let bolina = themes
+        .iter()
+        .find(|t| t.machine_name == "bolina")
+        .expect("themes/bolina");
     let schema = &bolina.schema;
     let palettes: Vec<&str> = schema.palettes.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(palettes, ["bonaccia", "maestrale", "tramonto"]);
