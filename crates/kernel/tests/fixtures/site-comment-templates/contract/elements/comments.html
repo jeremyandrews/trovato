@@ -6,10 +6,13 @@
   render, and the test.
 
   Rendered for a signed in viewer who may post, on an item with one comment,
-  so the values that only exist then (`comment_form`, `csrf_token`) and every
+  so the value that only exists then (`comment_form`) and every
   key of a comment are all present. `comment_outcome` and a comment's
   `subject` and `author_url` may be null, so they are tested with `is defined`
   rather than printed.
+
+  `csrf_token`, removed in 0.108.0, is printed as `absent` when it is not in
+  the context, so the test can tell it stayed gone.
 #}
 <div id="contract">
 [total={{ total }}]
@@ -23,7 +26,7 @@
 [comment_page={{ comment_page }}]
 [comment_pages={{ comment_pages }}]
 [comment_form={{ comment_form | safe }}] {# SAFE: kernel form renderer output #}
-[csrf_token={{ csrf_token }}]
+[csrf_token={% if csrf_token is defined %}defined{% else %}absent{% endif %}]
 {% for comment in comments %}
 [comment.id={{ comment.id }}]
 [comment.depth={{ comment.depth }}]

@@ -119,10 +119,8 @@ pub fn render_logout(state: &AppState, mut form: Form, token: String) -> anyhow:
 }
 
 /// `form` through `FormService::build` for `viewer`, without rendering it:
-/// for a caller that needs the built form itself (its token) as well as its
-/// HTML, which [`render_as`] would then draw from
-/// `ThemeEngine::render_form_with_errors`.
-pub(crate) async fn build_for(
+/// the step [`render_in`] and [`render_as`] share.
+async fn build_for(
     state: &AppState,
     session: &Session,
     viewer: &UserContext,
