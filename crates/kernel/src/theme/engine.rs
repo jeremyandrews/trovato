@@ -1478,9 +1478,9 @@ impl ThemeEngine {
         // a bare file store path; any other address is drawn as a plain
         // `<img>`, never rewritten under `/files/styles/`. `set` names an
         // image set (`content` when it names none or one that does not exist);
-        // `widths`, the filter's
-        // older form, draws those widths in the `content` set's formats
-        // through synthesised width styles. `sizes` defaults to `100vw`;
+        // `widths`, the filter's older form, draws those widths in the
+        // `content` set's formats through synthesised width styles. `sizes`
+        // defaults to `100vw`;
         // `loading="eager"` asks for the image first. Without the image
         // styles plugin the original is drawn alone.
         tera.register_filter(

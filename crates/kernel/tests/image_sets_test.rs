@@ -892,7 +892,7 @@ fn the_filter_reads_a_file_address_as_its_path() {
             &args(&[("alt", "A"), ("set", &set)]),
         );
         assert!(
-            elsewhere.starts_with("<img src=\"&#x2F;static&#x2F;b478h-photo.jpg\""),
+            elsewhere.starts_with("<img src=\"/static/b478h-photo.jpg\""),
             "{elsewhere}"
         );
         assert!(!elsewhere.contains("styles"), "{elsewhere}");
