@@ -384,9 +384,28 @@ fn ids_of(body: &str) -> Vec<String> {
         .collect()
 }
 
+/// Remove the account `id` when the test ends. Registered as the account is
+/// made, so it runs after the cleanups of anything made later; the items it
+/// authored go first, since an item keeps its author.
+fn remove_account_on_exit(app: &TestApp, id: Uuid) {
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE author_id = $1")
+            .bind(id)
+            .execute(&db)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await;
+    });
+}
+
 /// A signed in user holding `access content`: id, cookies and client address.
+/// Removed when the test ends.
 async fn requester(app: &TestApp, prefix: &str) -> (Uuid, String, String) {
     let (id, cookies) = common::user_holding(app, prefix, &["access content"]).await;
+    remove_account_on_exit(app, id);
     let name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
         .bind(id)
         .fetch_one(&app.db)
@@ -571,6 +590,7 @@ fn the_requester_downloads_once_and_nobody_else_at_all() {
         let admin_cookies = app
             .create_and_login_admin(&admin_name, PASSWORD, &format!("{admin_name}@example.com"))
             .await;
+        remove_account_on_exit(app, common::user_id_of(app, &admin_name).await);
         let admin_ip = test_ip_for(&admin_name);
 
         let _serial = serial().await;
@@ -645,6 +665,7 @@ fn rows_are_checked_for_item_and_field_access_as_the_requester() {
         let marker = format!("GBX-{}", suffix());
         let (me, cookies, ip) = requester(app, "gbxacc").await;
         let (stranger, _) = common::user_holding(app, "gbxstr", &["access content"]).await;
+        remove_account_on_exit(app, stranger);
         let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
         let mut made = Vec::new();
         for (label, status, author) in [
@@ -778,6 +799,7 @@ fn an_export_never_crosses_sites() {
             .fetch_one(&app.db)
             .await
             .unwrap();
+        remove_account_on_exit(app, owner);
         let (host_a, tenant_a) = seed_site(app, "gbxa", owner).await;
         let (host_b, tenant_b) = seed_site(app, "gbxb", owner).await;
         let author_a = app.account_on(tenant_a, owner).await;
@@ -1011,7 +1033,6 @@ fn install_query_listener() {
 /// run at once), so seeding a test's own rows under it made every other test
 /// wait out the seed.
 async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
-    install_query_listener();
     SERIAL.lock().await
 }
 
@@ -1176,5 +1197,37 @@ fn a_definition_that_would_lose_part_of_itself_is_refused() {
         let _serial = serial().await;
         let (status, _) = request_export(app, None, &cookies, &ip, &query_id).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    });
+}
+
+/// The accounts a test of this file makes are gone when it ends, with the
+/// items they authored: the suite runs twice against one database.
+#[test]
+fn the_accounts_a_test_makes_are_removed_when_it_ends() {
+    let made: Arc<std::sync::Mutex<Option<(Uuid, String)>>> = Arc::default();
+    let record = made.clone();
+    run_test(async move {
+        let app = field_app();
+        let item_type = format!("gbx_acct_{}", suffix());
+        make_type(app, &item_type).await;
+        let (user, _cookies, _ip) = requester(app, "gbxacct").await;
+        seed_items(app, &item_type, 5, user, None).await;
+        *record.lock().unwrap() = Some((user, item_type));
+    });
+    let (user, item_type) = made.lock().unwrap().take().expect("the first part ran");
+    run_test(async move {
+        let app = field_app();
+        let accounts: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE id = $1")
+            .bind(user)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(accounts, 0, "the requester's account outlived its test");
+        let items: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE type = $1")
+            .bind(&item_type)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(items, 0, "the test's items outlived it");
     });
 }
