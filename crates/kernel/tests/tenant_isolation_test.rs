@@ -6345,10 +6345,15 @@ fn a_site_deleted_during_a_flush_never_drops_another_sites_counts() {
         }
         let db = app.db.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM tenant WHERE id = ANY($1)")
-                .bind(vec![kept, doomed])
-                .execute(&db)
-                .await;
+            // One site a statement: a batch delete takes two sites' `system`
+            // roles in its own order, and an item type insert in another
+            // process takes them in another, which deadlocks.
+            for tenant in [kept, doomed] {
+                let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
+                    .bind(tenant)
+                    .execute(&db)
+                    .await;
+            }
         });
         let query = format!("bg4hflush{}", Uuid::now_v7().simple());
         let settings = trovato_kernel::search::SearchSettings::default();
@@ -10818,6 +10823,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/structure/types/{type}/fields/add"),
     ("GET", "/admin/structure/types/{type}/fields/body/delete"),
     ("GET", "/admin/structure/types/{type}/fields/body/edit"),
+    ("GET", "/admin/structure/types/{type}/access"),
     ("GET", "/admin/structure/types/{type}/search"),
     ("POST", "/admin/structure/types/{type}/search/add"),
     ("POST", "/admin/structure/types/{type}/search/reindex"),
@@ -10856,6 +10862,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/api/v1/chat"),
     ("GET", "/api/v1/content-types"),
     ("POST", "/api/v1/gather/query"),
+    ("POST", "/api/v1/gather/{none}/export"),
+    ("GET", "/api/v1/gather-export/{none}/download"),
     ("POST", "/api/v1/lock/break"),
     ("POST", "/api/v1/lock/heartbeat"),
     ("POST", "/api/v1/lock/release"),
@@ -11049,6 +11057,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
         "POST",
         "/admin/structure/types/{type}/fields/bg4j_missing/edit",
     ),
+    ("POST", "/admin/structure/types/{type}/access"),
     ("POST", "/admin/structure/types/{type}/search"),
     (
         "POST",
@@ -12071,9 +12080,18 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
                     "DELETE FROM item_revision WHERE tenant_id = ANY($1)",
                     "DELETE FROM item WHERE tenant_id = ANY($1)",
                     "DELETE FROM site_config WHERE tenant_id = ANY($1)",
-                    "DELETE FROM tenant WHERE id = ANY($1)",
                 ] {
                     let _ = sqlx::query(sql).bind(&ids).execute(&db).await;
+                }
+                // One site a statement, so an item type insert in another
+                // process (which locks every site's `system` role) never
+                // meets this delete holding one site's role and wanting
+                // another's: a batch delete deadlocks with it.
+                for id in &ids {
+                    let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
+                        .bind(id)
+                        .execute(&db)
+                        .await;
                 }
                 trovato_kernel::cache::generation::bump(
                     trovato_kernel::cache::generation::CacheKind::TenantDomains,
@@ -13194,10 +13212,16 @@ fn a_write_on_one_site_leaves_another_sites_cached_item_in_place() {
                     "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE tenant_id = ANY($1) OR title LIKE 'bg62 %')",
                     "DELETE FROM item WHERE tenant_id = ANY($1) OR title LIKE 'bg62 %'",
                     "DELETE FROM users WHERE tenant_id = ANY($1)",
-                    "DELETE FROM tenant WHERE id = ANY($1)",
                 ] {
                     let _ = sqlx::query(sql)
                         .bind(vec![site_a, site_b])
+                        .execute(&db)
+                        .await;
+                }
+                // One site a statement (see the thousand sites measurement).
+                for tenant in [site_a, site_b] {
+                    let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
+                        .bind(tenant)
                         .execute(&db)
                         .await;
                 }
@@ -14901,7 +14925,11 @@ fn an_export_of_a_copy_reimports_unchanged_and_loads_into_a_third_site() {
 fn an_import_with_no_site_keeps_every_id() {
     run_test(async {
         let app = host_app();
-        let _turn = cache_turn_read().await;
+        // Alone: it imports a network item type with a reference field, which
+        // adds a reverse reference read to every item page, and the thousand
+        // sites measurement must not see that change half way. Held until
+        // the cleanup has removed the type again.
+        common::hold_until_cleanup(cache_turn_write().await);
         let set = starter_set(app);
         // The network's own front page is not this test's to change.
         std::fs::remove_file(set.dir.path().join("variable.site_front_page.yml"))

@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { chainOf, demoSiteOf, inheritedIn, list, table, value } from './manifest.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '../../..');
 export const results = join(root, 'tests/theme-a11y/test-results');
@@ -21,31 +22,11 @@ const dirs = (process.env.THEMES_DIR || 'themes')
   .split(delimiter)
   .filter(Boolean)
   .map((dir) => resolve(root, dir));
-function manifestOf(name) {
-  for (const dir of [...dirs].reverse()) {
-    const file = join(dir, name, 'theme.toml');
-    if (existsSync(file)) return readFileSync(file, 'utf8');
-  }
-  throw new Error(`no theme ${name} in ${dirs.join(delimiter)}`);
-}
-// The lines of a `[name]` table, or the top level before any table.
-function table(text, name) {
-  const lines = text.split('\n');
-  const start = name ? lines.indexOf(`[${name}]`) + 1 : 0;
-  if (name && start === 0) return '';
-  const end = lines.findIndex((line, i) => i >= start && line.startsWith('['));
-  return lines.slice(start, end < 0 ? undefined : end).join('\n');
-}
-const value = (text, key) => text.match(new RegExp(`^${key}\\s*=\\s*"?([^"\\n]+?)"?\\s*$`, 'm'))?.[1];
-// An array's entries, which TOML lets run over several lines.
-const list = (text, key) => text.match(new RegExp(`^${key}\\s*=\\s*\\[([^\\]]*)\\]`, 'm'))?.[1];
-// The theme first, then each base it inherits from.
-const chain = [];
-for (let name = theme; name && name !== 'stock'; name = value(table(chain.at(-1), ''), 'base')) {
-  chain.push(manifestOf(name));
-}
-// What the theme says, or the nearest base that says it.
-const inherited = (read) => chain.map(read).find((found) => found !== undefined);
+const themeChain = chainOf(theme, dirs);
+const chain = themeChain.map(({ text }) => text);
+// The theme and each base it inherits from, by name.
+export const lineage = themeChain.map(({ name }) => name);
+const inherited = inheritedIn(themeChain);
 
 // A base's palettes first, then each child's additions.
 export const palettes = process.env.THEME_PALETTES?.split(',') ?? (theme === 'stock' ? ['stock'] : undefined) ??
@@ -85,10 +66,7 @@ const effective = (settings) =>
   JSON.stringify(Object.entries({ ...defaults, ...settings }).sort(([a], [b]) => a.localeCompare(b)));
 export const defaultsLoadFonts = Object.values(defaultFaces).some((font) => !font.startsWith('system-'));
 
-// The site each theme's signature is drawn for (docs/design/themes.md,
-// "Demo content (part (f))").
-const signature = process.env.THEME_SITE || { foglio: 'family', locanda: 'venue', rivista: 'magazine', bolina: 'sailing', stock: 'family' }[theme];
-if (!signature) throw new Error(`no signature site for ${theme}: set THEME_SITE`);
+export const demoSite = demoSiteOf(themeChain);
 
 const port = process.env.THEME_A11Y_PORT || '3000';
 export const url = (site, path = '/') => `http://${site}.demo.test:${port}${path}`;
@@ -102,16 +80,16 @@ export function item(site, title) {
 
 // Each page with a heading it must show, so no check passes on an error page.
 export const pages = [
-  ['front', url(signature), 'h1'],
+  ['front', url(demoSite), 'h1'],
   ['thread', url('family', item('family', 'The roof is on')), 'h1:text("The roof is on")'],
   [
     'code',
     url('kernel', item('kernel', 'Merge window notes: a new reclaim heuristic lands in mm')),
     'pre code',
   ],
-  ['search', url(signature, '/search?q=fig'), 'h1:text("Search")'],
-  ['login', url(signature, '/user/login'), 'input[type=password]'],
-  ['register', url(signature, '/user/register'), 'input[type=password]'],
+  ['search', url(demoSite, '/search?q=fig'), 'h1:text("Search")'],
+  ['login', url(demoSite, '/user/login'), 'input[type=password]'],
+  ['register', url(demoSite, '/user/register'), 'input[type=password]'],
 ];
 const sites = [...new Set(pages.map(([, address]) => new URL(address).hostname))];
 

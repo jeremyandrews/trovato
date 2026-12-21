@@ -5,6 +5,8 @@ screenshot = "screenshot.png"
 screenshot_dark = "screenshot-dark.png"
 font_budget_kb = 250
 font_budget_reason = "Atkinson Hyperlegible Next headings over Literata roman and italic, 246 KB, the faces the theme is drawn in"
+# The demo site the front page signature is drawn for (`trovato generate --demo themes`).
+demo_site = "sailing"
 
 [options]
 sidebar = ["none", "right"]

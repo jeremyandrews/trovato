@@ -20,6 +20,7 @@ pub mod admin_customise;
 pub mod admin_dashboard;
 #[cfg(test)]
 mod admin_design_tests;
+pub mod admin_field_access;
 pub mod admin_form;
 pub mod admin_language;
 pub mod admin_list;
@@ -70,6 +71,7 @@ pub mod flash;
 pub mod front;
 pub mod gather;
 pub mod gather_admin;
+pub mod gather_export;
 pub mod gather_routes;
 pub mod health;
 pub mod helpers;

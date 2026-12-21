@@ -7,6 +7,8 @@ font_budget_kb = 200
 font_budget_reason = "Literata as the body face, roman and italic; the defaults load no web font at all"
 # A titles front page is one short line a post: thirty of them, not ten.
 titles_per_page = 30
+# The demo site the front page signature is drawn for (`trovato generate --demo themes`).
+demo_site = "family"
 
 [options]
 fonts = ["system-serif", "system-sans", "atkinson-hyperlegible-next", "literata", "source-serif-4", "newsreader", "fraunces"]

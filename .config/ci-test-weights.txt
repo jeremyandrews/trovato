@@ -10,18 +10,7 @@
 # .config/ci-budgets.txt. A refresh that rescales them adds a `suite` line
 # there with the total the gate printed for it.
 #
-# Source (B619a, 2026-12-18): each target's median, over the nine green
-# `main` runs 49927087467, 49946823526, 49966217400, 50068125880,
-# 50084811884, 50086483177, 50120040241, 50180857717 and 50195777736
-# (2026-12-16 to 18), of its time over both passes divided by its
-# calibration (`scripts/ci-time-budgets.sh calibration`) against the
-# weights before this refresh, as docs/testing-ci.md, "Remeasuring", says.
-# Dividing by the calibration puts every run on one runner's scale, so a
-# target is not weighted by which of the two kinds of runner (about 30%
-# apart) it happened to land on. The scales (third column) are B575a's,
-# unchanged. Every target those runs measured is listed; a target added
-# since runs at its old weight or @default. The refresh before this one was
-# B488's (2026-12-07, eight runs from 47738472784 to 47890022149).
+# Source is the main runs listed in the refresh pull request.
 
 # What a target not listed here is scheduled at.
 @default 10
@@ -53,478 +42,481 @@
 
 trovato-doc-convert::convert_test 3.0
 trovato-doc-convert::pdf_test 1.4
-trovato-kernel::access_administration_pages_test 4.9
-trovato-kernel::access_agreement_test 39.3
+trovato-kernel::access_administration_pages_test 5.9 0.0
+trovato-kernel::access_agreement_test 42.3
 trovato-kernel::access_decide_test 0.0
-trovato-kernel::access_denied_page_test 4.9
+trovato-kernel::access_denied_page_test 6.1
 trovato-kernel::access_lean_differential_test 0.0
 trovato-kernel::access_properties_test 0.3
 trovato-kernel::access_rules_test 4.7
-trovato-kernel::accessibility_scan_test 5.4
-trovato-kernel::account_created_security_test 5.1
-trovato-kernel::account_deletion_test 8.6
-trovato-kernel::account_functions_test 6.2
-trovato-kernel::account_identity_changed_security_test 4.2
-trovato-kernel::account_tenant_migration_test 1.9
-trovato-kernel::account_tenant_test 8.4
-trovato-kernel::admin_anatomy_test 5.2
-trovato-kernel::admin_comment_preview_test 4.2
-trovato-kernel::admin_config_robots_test 5.0
-trovato-kernel::admin_dashboard_test 4.8
+trovato-kernel::accessibility_scan_test 4.7 0.6
+trovato-kernel::account_created_security_test 5.7
+trovato-kernel::account_deletion_test 10.0 0.6
+trovato-kernel::account_functions_test 6.3
+trovato-kernel::account_identity_changed_security_test 4.1
+trovato-kernel::account_tenant_migration_test 2.4
+trovato-kernel::account_tenant_test 9.4 0.6
+trovato-kernel::admin_anatomy_test 5.0
+trovato-kernel::admin_comment_preview_test 4.1
+trovato-kernel::admin_config_robots_test 4.9
+trovato-kernel::admin_dashboard_test 4.8 0.2
 trovato-kernel::admin_edit_item_decision_test 4.9
-trovato-kernel::admin_forms_test 6.9
-trovato-kernel::admin_i18n_test 13.5
-trovato-kernel::admin_list_filters_test 4.3
-trovato-kernel::admin_lists_people_test 4.9
-trovato-kernel::admin_lists_scan_test 4.1
-trovato-kernel::admin_lists_sort_test 7.1
-trovato-kernel::admin_lists_structure_test 5.0
-trovato-kernel::admin_lists_test 4.6
-trovato-kernel::admin_media_config_test 4.3
-trovato-kernel::admin_permission_gates_test 6.0
+trovato-kernel::admin_forms_test 6.7
+trovato-kernel::admin_i18n_test 12.8
+trovato-kernel::admin_list_filters_test 5.0 0.2
+trovato-kernel::admin_lists_people_test 5.4
+trovato-kernel::admin_lists_scan_test 4.2
+trovato-kernel::admin_lists_sort_test 6.7
+trovato-kernel::admin_lists_structure_test 5.2
+trovato-kernel::admin_lists_test 4.8
+trovato-kernel::admin_media_config_test 4.0
+trovato-kernel::admin_permission_gates_test 5.6
 trovato-kernel::admin_queue_dlq_test 4.0
-trovato-kernel::admin_record_view_test 6.5
-trovato-kernel::admin_reports_test 4.5
-trovato-kernel::admin_search_test 5.0
-trovato-kernel::admin_shell_test 4.7
-trovato-kernel::admin_sidebar_test 4.5
-trovato-kernel::admin_time_test 4.5
-trovato-kernel::admin_timers_test 4.8
-trovato-kernel::admin_translation_test 4.6
-trovato-kernel::admin_webhook_test 9.7
+trovato-kernel::admin_record_view_test 7.0
+trovato-kernel::admin_reports_test 4.3
+trovato-kernel::admin_search_test 4.9
+trovato-kernel::admin_shell_test 4.8 0.7
+trovato-kernel::admin_sidebar_test 4.3
+trovato-kernel::admin_time_test 4.3
+trovato-kernel::admin_timers_test 4.9
+trovato-kernel::admin_translation_test 4.5
+trovato-kernel::admin_webhook_test 9.8
 trovato-kernel::agent_guide_test 0.9
-trovato-kernel::ai_assistant_test 17.3
+trovato-kernel::ai_assistant_test 18.3
 trovato-kernel::ai_background_principal_test 0.6
-trovato-kernel::ai_cost_pricing_test 4.0
-trovato-kernel::ai_provider_test_connection_test 4.2
-trovato-kernel::ai_send_path_test 18.6 0.4
-trovato-kernel::ai_switch_admin_test 8.0
-trovato-kernel::ai_switch_operator_test 2.5
-trovato-kernel::ai_usage_budget_test 6.7
-trovato-kernel::alias_resolution_test 3.9
-trovato-kernel::anonymous_release_test 5.0
-trovato-kernel::anonymous_write_access_test 8.6
-trovato-kernel::api_ai_assist_test 3.9
+trovato-kernel::ai_cost_pricing_test 4.3
+trovato-kernel::ai_provider_test_connection_test 4.5
+trovato-kernel::ai_send_path_test 20.6 0.7
+trovato-kernel::ai_switch_admin_test 7.9
+trovato-kernel::ai_switch_operator_test 2.6
+trovato-kernel::ai_usage_budget_test 6.5
+trovato-kernel::alias_resolution_test 4.1
+trovato-kernel::anonymous_release_test 4.9
+trovato-kernel::anonymous_write_access_test 8.4
+trovato-kernel::api_ai_assist_test 4.2
 trovato-kernel::api_parity_test 4.1
-trovato-kernel::api_token_auth_test 3.9
-trovato-kernel::api_token_page_test 4.3
-trovato-kernel::api_token_security_test 4.2
-trovato-kernel::appearance_test 13.5 0.5
-trovato-kernel::audit_trail_test 8.8
-trovato-kernel::background_item_api_test 30.6
-trovato-kernel::background_fairness_test 23.4
-trovato-kernel::blog_listing_test 4.0
-trovato-kernel::book_page_import_test 36.2
-trovato-kernel::book_tree_test 8.9
+trovato-kernel::api_token_auth_test 4.1
+trovato-kernel::api_token_page_test 4.2
+trovato-kernel::api_token_security_test 4.0
+trovato-kernel::appearance_test 13.6 0.4
+trovato-kernel::audit_trail_test 9.6
+trovato-kernel::background_fairness_test 20.3
+trovato-kernel::background_item_api_test 33.8
+trovato-kernel::blog_listing_test 3.9
+trovato-kernel::book_page_import_test 38.8 0.4
+trovato-kernel::book_tree_test 8.1
 trovato-kernel::breadcrumb_trail_test 5.0
-trovato-kernel::bulk_action_test 21.6
+trovato-kernel::bulk_action_test 21.8
 trovato-kernel::cache_metrics_test 5.5 0.7
-trovato-kernel::cache_test 9.8 0.5
-trovato-kernel::category_reference_import_test 4.3
-trovato-kernel::category_reference_test 3.3
-trovato-kernel::category_term_gather_test 1.8 0.5
+trovato-kernel::cache_test 9.6 0.2
+trovato-kernel::category_reference_import_test 2.3
+trovato-kernel::category_reference_test 3.4
+trovato-kernel::category_term_gather_test 1.7 0.3
 trovato-kernel::category_test 0.0
-trovato-kernel::client_ip_storage_test 9.8
-trovato-kernel::comment_author_pages_test 5.2
-trovato-kernel::comment_frontend_test 5.2
-trovato-kernel::comment_mail_test 5.9
-trovato-kernel::comment_moderation_test 7.1
-trovato-kernel::comment_post_message_test 4.2
-trovato-kernel::comment_site_template_test 7.1
-trovato-kernel::comment_subject_or_body_test 6.2 0.7
-trovato-kernel::comment_subject_test 4.4
-trovato-kernel::comment_thread_settings_test 6.1
-trovato-kernel::comment_trust_ladder_test 6.7
-trovato-kernel::config_admin_coverage_test 7.9
-trovato-kernel::config_import_test 54.6
-trovato-kernel::config_storage_test 4.0
-trovato-kernel::contact_form_test 11.9
-trovato-kernel::content_lock_test 5.3
-trovato-kernel::content_moderation_test 5.2
-trovato-kernel::content_type_reload_race_test 10.4
-trovato-kernel::cron_key_test 5.7
-trovato-kernel::datetime_field_test 6.3
-trovato-kernel::datetime_value_test 0.0
-trovato-kernel::doc_convert_plugin_test 12.5
-trovato-kernel::doc_convert_test 4.1
-trovato-kernel::doc_ingest_test 12.3
-trovato-kernel::domain_move_test 6.8
-trovato-kernel::feed_path_per_site_test 6.8
-trovato-kernel::field_access_group_roles_test 8.6
-trovato-kernel::field_constraints_test 6.7
-trovato-kernel::field_rules_test 7.4
-trovato-kernel::gather_ranked_provider_test 4.9
-trovato-kernel::gather_relationship_bench_test 0.0
-trovato-kernel::gather_relationship_plan_test 8.9
-trovato-kernel::group_conversation_bench_test 0.0
-trovato-kernel::item_aggregate_test 24.0
-trovato-kernel::item_clone_test 4.9
-trovato-kernel::item_edit_post_access_test 4.5
-trovato-kernel::item_kinds_listing_test 8.5
-trovato-kernel::llms_txt_test 3.6
-trovato-kernel::mcp_switch_test 2.6
-trovato-kernel::media_page_test 4.5
-trovato-kernel::moderation_workflows_test 8.5
-trovato-kernel::content_type_duplicate_field_test 4.2
-trovato-kernel::content_type_edit_keeps_fields_test 4.5
-trovato-kernel::content_type_field_shape_test 5.2
+trovato-kernel::client_ip_storage_test 9.5 0.6
+trovato-kernel::comment_author_pages_test 4.9
+trovato-kernel::comment_frontend_test 5.1
+trovato-kernel::comment_mail_test 6.1
+trovato-kernel::comment_moderation_test 7.3
+trovato-kernel::comment_post_message_test 4.5
+trovato-kernel::comment_site_template_test 7.2 0.6
+trovato-kernel::comment_subject_or_body_test 6.4 0.7
+trovato-kernel::comment_subject_test 4.6
+trovato-kernel::comment_thread_settings_test 6.2
+trovato-kernel::comment_trust_ladder_test 6.5
+trovato-kernel::config_admin_coverage_test 8.0
+trovato-kernel::config_import_test 58.0
+trovato-kernel::config_storage_test 4.2
+trovato-kernel::contact_form_test 13.3
+trovato-kernel::content_lock_test 5.2
+trovato-kernel::content_moderation_test 4.9
+trovato-kernel::content_type_duplicate_field_test 4.3
+trovato-kernel::content_type_edit_keeps_fields_test 5.0
+trovato-kernel::content_type_field_shape_test 5.3
+trovato-kernel::content_type_reload_race_test 12.6
 trovato-kernel::cookie_secure_test 6.8
 trovato-kernel::cron_disconnect_test 4.2
-trovato-kernel::cron_scheduler_test 42.4 0.1
+trovato-kernel::cron_key_test 5.8
+trovato-kernel::cron_scheduler_test 42.2 0.1
 trovato-kernel::cron_stuck_task_test 12.4 0.4
 trovato-kernel::cron_test 0.0
-trovato-kernel::default_log_filter_test 12.7 0.3
-trovato-kernel::delegated_admin_access_test 4.8
-trovato-kernel::drupal_extract_test 3.2 0.7
-trovato-kernel::e2e_invocation_test 5.2
+trovato-kernel::datetime_field_test 5.9
+trovato-kernel::datetime_value_test 0.0
+trovato-kernel::default_log_filter_test 13.0 0.3
+trovato-kernel::delegated_admin_access_test 5.1
+trovato-kernel::doc_convert_plugin_test 11.2
+trovato-kernel::doc_convert_test 4.1
+trovato-kernel::doc_ingest_test 12.1
+trovato-kernel::domain_move_test 6.9
+trovato-kernel::drupal_extract_test 3.2
+trovato-kernel::e2e_invocation_test 5.0
 trovato-kernel::edge_cache_lean_differential_test 0.0
-trovato-kernel::edge_cache_test 52.0
-trovato-kernel::edit_form_access_test 5.8
-trovato-kernel::erasure_rows_test 4.5
-trovato-kernel::error_page_test 4.2
-trovato-kernel::error_shape_test 3.7
+trovato-kernel::edge_cache_test 53.6
+trovato-kernel::edit_form_access_test 5.7
+trovato-kernel::erasure_rows_test 4.7
+trovato-kernel::error_page_test 4.0
+trovato-kernel::error_shape_test 3.8
 trovato-kernel::export_stack_test 0.0
-trovato-kernel::external_login_test 3.3
-trovato-kernel::feed_settings_test 4.7
-trovato-kernel::feed_shared_atom_test 5.0
-trovato-kernel::feed_test 9.2 0.6
-trovato-kernel::field_access_plugin_test 4.6
+trovato-kernel::external_login_test 3.4
+trovato-kernel::feed_path_per_site_test 6.5
+trovato-kernel::feed_settings_test 4.5
+trovato-kernel::feed_shared_atom_test 5.2
+trovato-kernel::feed_test 9.1 0.6
+trovato-kernel::field_access_group_roles_test 8.1
+trovato-kernel::field_access_plugin_test 4.5
 trovato-kernel::field_access_rest_test 14.6 0.4
-trovato-kernel::field_access_seam_test 3.9
+trovato-kernel::field_access_seam_test 4.1
 trovato-kernel::field_access_write_test 6.7
+trovato-kernel::field_constraints_test 6.7
 trovato-kernel::field_index_template_test 1.4
-trovato-kernel::field_index_test 108.7
+trovato-kernel::field_index_test 114.5 0.4
 trovato-kernel::field_kinds_check_test 0.0
-trovato-kernel::field_round_trip_test 7.8
-trovato-kernel::file_config_entity_test 4.2
-trovato-kernel::file_field_reference_test 5.4
-trovato-kernel::file_field_render_test 4.7
-trovato-kernel::file_record_import_s3_test 4.5
-trovato-kernel::file_record_import_test 7.8 0.5
-trovato-kernel::file_reference_import_test 2.0
-trovato-kernel::file_reference_migration_test 2.3
-trovato-kernel::file_scan_slot_test 78.8
-trovato-kernel::file_serving_access_test 9.1
+trovato-kernel::field_round_trip_test 7.5
+trovato-kernel::field_rules_test 7.5
+trovato-kernel::file_config_entity_test 4.1
+trovato-kernel::file_field_reference_test 5.5
+trovato-kernel::file_field_render_test 4.5
+trovato-kernel::file_record_import_s3_test 4.4 0.6
+trovato-kernel::file_record_import_test 8.0 0.5
+trovato-kernel::file_reference_import_test 2.3
+trovato-kernel::file_reference_migration_test 2.0
+trovato-kernel::file_scan_slot_test 85.6
+trovato-kernel::file_serving_access_test 9.3 0.7
 trovato-kernel::file_storage_conformance_test 18.3 0.0
-trovato-kernel::file_storage_s3_serving_test 6.9
-trovato-kernel::form_marker_test 8.5
-trovato-kernel::form_pipeline_test 14.4
+trovato-kernel::file_storage_s3_serving_test 6.8
+trovato-kernel::form_marker_test 8.3
+trovato-kernel::form_pipeline_test 21.3
 trovato-kernel::form_safe_save_test 4.9
 trovato-kernel::form_test 0.0
-trovato-kernel::forwarded_proto_hsts_test 4.0
-trovato-kernel::front_end_forms_unchanged_test 12.0
-trovato-kernel::front_end_language_test 5.9
-trovato-kernel::front_page_test 11.4
-trovato-kernel::full_html_trusted_render_test 4.2
-trovato-kernel::generate_demo_test 9.9
-trovato-kernel::gather_access_test 7.2
-trovato-kernel::gather_builder_shapes_test 4.9
+trovato-kernel::forwarded_proto_hsts_test 4.3
+trovato-kernel::front_end_forms_unchanged_test 12.6
+trovato-kernel::front_end_language_test 6.2
+trovato-kernel::front_page_test 12.4
+trovato-kernel::full_html_trusted_render_test 4.1
+trovato-kernel::gather_access_test 7.5
+trovato-kernel::gather_batch_test 51.0
+trovato-kernel::gather_builder_shapes_test 5.0
 trovato-kernel::gather_builder_value_roundtrip_test 5.6
-trovato-kernel::gather_capability_audit_test 4.6
+trovato-kernel::gather_capability_audit_test 4.5
 trovato-kernel::gather_current_item_test 4.3
-trovato-kernel::gather_entity_table_test 4.3
+trovato-kernel::gather_entity_table_test 4.2
 trovato-kernel::gather_language_test 0.0
-trovato-kernel::gather_list_filter_test 4.3
-trovato-kernel::gather_pager_test 4.6
-trovato-kernel::gather_paging_ties_test 6.3
-trovato-kernel::gather_permission_test 5.3
-trovato-kernel::gather_query_reload_race_test 2.3 0.7
-trovato-kernel::gather_relationship_sql_test 4.9
-trovato-kernel::gather_route_alias_test 3.5
-trovato-kernel::gather_row_author_test 6.1
-trovato-kernel::gather_row_files_test 6.2
-trovato-kernel::gather_row_url_test 4.2
-trovato-kernel::gather_semantic_test 8.6
-trovato-kernel::gather_sort_test 4.2
+trovato-kernel::gather_list_filter_test 4.2
+trovato-kernel::gather_pager_test 4.5
+trovato-kernel::gather_paging_ties_test 6.1
+trovato-kernel::gather_permission_test 5.1
+trovato-kernel::gather_query_reload_race_test 2.5 0.7
+trovato-kernel::gather_ranked_provider_test 4.8
+trovato-kernel::gather_relationship_bench_test 0.0
+trovato-kernel::gather_relationship_plan_test 8.8
+trovato-kernel::gather_relationship_sql_test 4.8
+trovato-kernel::gather_route_alias_test 3.6
+trovato-kernel::gather_row_author_test 5.9
+trovato-kernel::gather_row_files_test 6.5
+trovato-kernel::gather_row_url_test 4.1
+trovato-kernel::gather_semantic_test 7.8
+trovato-kernel::gather_sort_test 4.4
 trovato-kernel::gather_stock_sql_test 0.0
 trovato-kernel::gather_table_format_test 4.0
 trovato-kernel::gather_test 0.0
 trovato-kernel::gather_tile_test 9.8 0.7
-trovato-kernel::gather_translation_overlay_test 3.8
-trovato-kernel::gather_wrapped_field_values_test 4.3
-trovato-kernel::geo_slot_test 15.9 0.6
+trovato-kernel::gather_translation_overlay_test 4.0
+trovato-kernel::gather_wrapped_field_values_test 4.4
+trovato-kernel::generate_demo_test 10.6
+trovato-kernel::geo_slot_test 15.5 0.7
 trovato-kernel::group_access_agreement_test 8.8
-trovato-kernel::group_anonymous_floor_test 6.5
-trovato-kernel::group_conversation_plan_test 125.1
-trovato-kernel::group_conversation_test 7.9
-trovato-kernel::group_flows_test 8.9
-trovato-kernel::group_listing_leak_test 5.5
+trovato-kernel::group_anonymous_floor_test 6.4
+trovato-kernel::group_conversation_bench_test 0.0
+trovato-kernel::group_conversation_plan_test 119.5
+trovato-kernel::group_conversation_test 7.8
+trovato-kernel::group_flows_test 9.1
+trovato-kernel::group_listing_leak_test 5.6
 trovato-kernel::group_screenshot_seed 0.0
-trovato-kernel::group_test 8.5
-trovato-kernel::group_ui_test 7.3
-trovato-kernel::i18n_plural_catalogue_test 3.8
-trovato-kernel::image_metadata_test 6.7 0.7
+trovato-kernel::group_test 9.3
+trovato-kernel::group_ui_test 7.4 0.7
+trovato-kernel::i18n_plural_catalogue_test 3.9
+trovato-kernel::image_metadata_test 6.7 0.6
 trovato-kernel::import_change_type_test 8.3 0.5
-trovato-kernel::import_delete_test 16.5 0.3
-trovato-kernel::import_groups_test 16.6 0.3
-trovato-kernel::import_job_test 10.7 0.4
-trovato-kernel::import_long_run_test 5.9 0.7
-trovato-kernel::import_security_events_test 8.1 0.5
-trovato-kernel::import_test 26.2 0.3
-trovato-kernel::integration_test 16.0
+trovato-kernel::import_delete_test 16.6 0.3
+trovato-kernel::import_groups_test 16.5 0.3
+trovato-kernel::import_job_test 10.8 0.5
+trovato-kernel::import_long_run_test 6.0 0.7
+trovato-kernel::import_security_events_test 8.0 0.5
+trovato-kernel::import_test 24.7 0.4
+trovato-kernel::inbound_intake_test 8.9
+trovato-kernel::install_pages_host_test 6.4
+trovato-kernel::integration_test 16.2
 trovato-kernel::interface_text_guard_test 0.5
-trovato-kernel::item_author_test 4.3
-trovato-kernel::item_comment_mode_test 5.0
-trovato-kernel::item_delete_confirm_test 4.5
-trovato-kernel::item_form_identity_test 4.4
-trovato-kernel::item_form_menu_test 5.7
-trovato-kernel::item_form_roundtrip_test 4.9
-trovato-kernel::item_preview_test 4.6
-trovato-kernel::item_reference_access_test 2.7
-trovato-kernel::item_reference_test 18.7
-trovato-kernel::item_render_parity_test 6.0
-trovato-kernel::item_save_landing_test 4.9
-trovato-kernel::item_scalar_field_label_test 4.0
-trovato-kernel::item_test 7.8
-trovato-kernel::item_view_access_test 6.1
+trovato-kernel::item_aggregate_test 22.0
+trovato-kernel::item_author_test 4.5
+trovato-kernel::item_clone_test 5.0
+trovato-kernel::item_comment_mode_test 4.9
+trovato-kernel::item_delete_confirm_test 4.2
+trovato-kernel::item_edit_post_access_test 4.6
+trovato-kernel::item_form_identity_test 4.2
+trovato-kernel::item_form_menu_test 5.3
+trovato-kernel::item_form_roundtrip_test 5.2
+trovato-kernel::item_kinds_listing_test 9.9 0.6
+trovato-kernel::item_preview_test 5.3
+trovato-kernel::item_reference_access_test 2.6
+trovato-kernel::item_reference_test 20.6
+trovato-kernel::item_render_parity_test 5.7
+trovato-kernel::item_save_landing_test 4.8
+trovato-kernel::item_scalar_field_label_test 3.9
+trovato-kernel::item_test 8.1
+trovato-kernel::item_view_access_test 6.4
 trovato-kernel::item_write_paths_test 4.2
-trovato-kernel::language_admin_test 4.0
-trovato-kernel::language_context_test 4.1
-trovato-kernel::language_navigation_test 8.3
+trovato-kernel::language_admin_test 4.2
+trovato-kernel::language_context_test 4.0
+trovato-kernel::language_navigation_test 8.2
 trovato-kernel::language_switcher_tile_test 4.1
-trovato-kernel::lead_stories_test 4.5
-trovato-kernel::lens_config_test 4.4
-trovato-kernel::link_list_telephone_fields_test 4.8
-trovato-kernel::link_list_telephone_import_test 6.2 0.7
-trovato-kernel::listing_settings_test 5.0
-trovato-kernel::login_page_csp_test 3.6
-trovato-kernel::login_page_test 3.7
+trovato-kernel::lead_stories_test 12.9
+trovato-kernel::lens_config_test 4.8
+trovato-kernel::link_list_telephone_fields_test 4.6
+trovato-kernel::link_list_telephone_import_test 6.0
+trovato-kernel::listing_settings_test 4.8
+trovato-kernel::llms_txt_test 4.6 0.7
+trovato-kernel::locanda_test 17.6
+trovato-kernel::login_page_csp_test 3.9
+trovato-kernel::login_page_test 3.9
 trovato-kernel::login_tile_test 4.1
 trovato-kernel::logout_button_style_test 0.0
-trovato-kernel::logout_test 4.4
+trovato-kernel::logout_test 4.1
 trovato-kernel::mail_admin_test 9.6
-trovato-kernel::mail_queue_test 8.2
-trovato-kernel::mail_slot_test 26.9 0.3
-trovato-kernel::message_slot_test 8.1 0.3
+trovato-kernel::mail_queue_test 8.4
+trovato-kernel::mail_slot_test 27.2 0.2
 trovato-kernel::maintenance_mode_test 4.4
-trovato-kernel::media_alt_text_test 4.2
+trovato-kernel::mcp_http_test 17.5
+trovato-kernel::mcp_switch_test 2.7
+trovato-kernel::media_alt_text_test 4.3
+trovato-kernel::media_items_test 10.5
 trovato-kernel::media_listing_access_test 5.8
-trovato-kernel::mcp_http_test 17.8
+trovato-kernel::media_page_test 4.5
 trovato-kernel::menu_admin_test 5.0
 trovato-kernel::menu_route_pattern_test 3.8
-trovato-kernel::menu_tree_test 9.9
-trovato-kernel::metrics_access_test 2.8
+trovato-kernel::menu_tree_test 9.7
+trovato-kernel::message_slot_test 7.0
+trovato-kernel::metrics_access_test 3.1 0.6
+trovato-kernel::moderation_workflows_test 8.8
 trovato-kernel::nav_landmarks_test 4.6
-trovato-kernel::network_sites_admin_test 9.3
+trovato-kernel::network_sites_admin_test 9.6
 trovato-kernel::not_found_log_test 4.1
-trovato-kernel::one_administrator_test 4.1
-trovato-kernel::owned_vocabulary_test 11.2
-trovato-kernel::page_builder_components_test 7.7
-trovato-kernel::page_builder_page_heading_test 4.2
-trovato-kernel::page_builder_save_paths_test 4.0
+trovato-kernel::one_administrator_test 4.0
+trovato-kernel::owned_vocabulary_test 11.1
+trovato-kernel::page_builder_components_test 7.4
+trovato-kernel::page_builder_page_heading_test 4.1
+trovato-kernel::page_builder_save_paths_test 4.1
 trovato-kernel::page_builder_upgrade_test 3.8
-trovato-kernel::page_cache_test 39.8
-trovato-kernel::page_meta_head_test 4.1
-trovato-kernel::pagefind_fragment_test 4.1
-trovato-kernel::password_policy_test 9.4
-trovato-kernel::password_reset_pages_test 3.8
-trovato-kernel::password_reset_test 4.1
-trovato-kernel::permission_route_walk_test 127.6
-trovato-kernel::performance_test 151.2 0.0
-trovato-kernel::permission_grid_save_test 11.9
-trovato-kernel::plugin_access_input_test 7.9
-trovato-kernel::plugin_admin_nav_test 6.1
+trovato-kernel::page_cache_test 43.8
+trovato-kernel::page_meta_head_test 4.2
+trovato-kernel::pagefind_fragment_test 4.0
+trovato-kernel::password_policy_test 9.5
+trovato-kernel::password_reset_pages_test 3.8 0.7
+trovato-kernel::password_reset_test 4.0
+trovato-kernel::performance_test 153.6 0.1
+trovato-kernel::permission_grid_save_test 16.3
+trovato-kernel::permission_route_walk_test 178.3
+trovato-kernel::plugin_access_input_test 7.1
+trovato-kernel::plugin_admin_nav_test 5.9
 trovato-kernel::plugin_api_headers_test 5.7
-trovato-kernel::plugin_api_lazy_csrf_test 6.0
-trovato-kernel::plugin_api_test 6.8
+trovato-kernel::plugin_api_lazy_csrf_test 5.7
+trovato-kernel::plugin_api_test 9.6
 trovato-kernel::plugin_background_mail_test 1.1
-trovato-kernel::plugin_db_batch_test 5.9
-trovato-kernel::plugin_item_listing_access_test 8.2
-trovato-kernel::plugin_lifecycle_taps_test 44.0
-trovato-kernel::plugin_queue_shared_test 0.7
-trovato-kernel::plugin_raw_scope_test 16.8
-trovato-kernel::plugin_route_share_test 14.1
-trovato-kernel::plugin_settings_test 7.1
-trovato-kernel::plugin_site_tables_test 7.7
-trovato-kernel::plugin_crypto_jwt_test 1.7 0.4
-trovato-kernel::plugin_field_kinds_test 24.8 0.4
+trovato-kernel::plugin_crypto_jwt_test 1.6 0.6
+trovato-kernel::plugin_db_batch_test 6.5 0.6
+trovato-kernel::plugin_field_kinds_test 25.0 0.4
 trovato-kernel::plugin_item_api_test 11.9
-trovato-kernel::plugin_mail_rate_limit_test 1.4
-trovato-kernel::plugin_mail_test 10.5
-trovato-kernel::plugin_mail_to_address_test 18.5
-trovato-kernel::plugin_mail_to_user_cron_test 0.6
-trovato-kernel::plugin_mail_to_user_test 14.0
+trovato-kernel::plugin_item_listing_access_test 8.1
+trovato-kernel::plugin_lifecycle_taps_test 36.0
+trovato-kernel::plugin_mail_rate_limit_test 1.3
+trovato-kernel::plugin_mail_test 9.4
+trovato-kernel::plugin_mail_to_address_test 18.8
+trovato-kernel::plugin_mail_to_user_cron_test 0.7
+trovato-kernel::plugin_mail_to_user_test 13.3
 trovato-kernel::plugin_menu_callbacks_test 0.0
+trovato-kernel::plugin_multipart_echo_test 5.9
 trovato-kernel::plugin_permissions_test 4.0
-trovato-kernel::plugin_query_test 4.5
-trovato-kernel::plugin_queue_v2_test 65.2 0.2
+trovato-kernel::plugin_query_test 5.9
+trovato-kernel::plugin_queue_shared_test 0.9
+trovato-kernel::plugin_queue_v2_test 65.9 0.0
+trovato-kernel::plugin_raw_scope_test 16.7
+trovato-kernel::plugin_route_share_test 15.5 0.6
+trovato-kernel::plugin_settings_test 6.9
+trovato-kernel::plugin_site_tables_test 7.6
 trovato-kernel::plugin_surfaces_test 0.2
-trovato-kernel::plugin_test 32.3
+trovato-kernel::plugin_test 32.8
 trovato-kernel::plugin_tools_declarations_test 0.0
-trovato-kernel::plugin_tools_test 12.1
-trovato-kernel::plugin_view_output_test 6.7
-trovato-kernel::plugin_multipart_echo_test 5.7
-trovato-kernel::plugin_view_render_test 1.8
-trovato-kernel::plugin_write_clears_cache_test 4.9
-trovato-kernel::plugin_write_seam_test 7.2
-trovato-kernel::principals_test 12.9
-trovato-kernel::promote_test 4.5
-trovato-kernel::publish_permission_grant_test 3.8
+trovato-kernel::plugin_tools_test 10.9
+trovato-kernel::plugin_view_output_test 6.1
+trovato-kernel::plugin_view_render_test 1.7
+trovato-kernel::plugin_write_clears_cache_test 5.3 0.6
+trovato-kernel::plugin_write_seam_test 6.2
+trovato-kernel::principals_test 12.5
+trovato-kernel::promote_test 4.6
+trovato-kernel::publish_permission_grant_test 3.9
 trovato-kernel::publishing_options_test 4.8
-trovato-kernel::rate_limit_categories_test 3.9
-trovato-kernel::rate_limit_page_bucket_test 5.3
-trovato-kernel::rate_limit_roles_test 4.7
+trovato-kernel::rate_limit_categories_test 3.8
+trovato-kernel::rate_limit_page_bucket_test 4.7
+trovato-kernel::rate_limit_roles_test 4.5
 trovato-kernel::raw_sql_read_gate_test 0.2
-trovato-kernel::record_gather_fixture_test 0.6
-trovato-kernel::record_gather_projection_test 6.7
+trovato-kernel::record_gather_fixture_test 0.7
+trovato-kernel::record_gather_projection_test 6.6
 trovato-kernel::record_reference_bench 0.0
 trovato-kernel::record_reference_test 4.7
-trovato-kernel::recovery_flow_test 5.5
-trovato-kernel::recovery_plugin_flow_test 6.3
-trovato-kernel::recovery_tap_plugin_test 2.8
-trovato-kernel::redirect_account_routes_test 18.5
-trovato-kernel::redirect_plugin_toggle_test 2.3
-trovato-kernel::redirect_query_match_test 6.5
+trovato-kernel::recovery_flow_test 7.1
+trovato-kernel::recovery_plugin_flow_test 6.7
+trovato-kernel::recovery_tap_plugin_test 2.6
+trovato-kernel::redirect_account_routes_test 18.1
+trovato-kernel::redirect_plugin_toggle_test 2.4
+trovato-kernel::redirect_query_match_test 6.3
 trovato-kernel::redirect_query_test 6.0
-trovato-kernel::redirect_under_user_test 16.9
-trovato-kernel::redirect_writes_test 4.4
-trovato-kernel::redis_reuse_test 8.9
+trovato-kernel::redirect_under_user_test 16.7
+trovato-kernel::redirect_writes_test 4.6
+trovato-kernel::redis_reuse_test 9.2
 trovato-kernel::redis_stuck_test 60.0 0.0
-trovato-kernel::referenced_files_test 2.5
+trovato-kernel::referenced_files_test 2.6
 trovato-kernel::referenced_media_render_test 4.7
-trovato-kernel::refusal_rule_test 4.2
-trovato-kernel::registration_mode_test 3.8
-trovato-kernel::request_timing_test 3.7
-trovato-kernel::retention_test 5.3
-trovato-kernel::revision_history_test 5.0
+trovato-kernel::refusal_rule_test 4.4
+trovato-kernel::region_test 6.2
+trovato-kernel::registration_mode_test 4.4
+trovato-kernel::request_timing_test 3.8
+trovato-kernel::retention_test 5.5
+trovato-kernel::revision_history_test 4.9
 trovato-kernel::ritrovo_paired_consumer_test 0.8
-# New in BG96. Measured on CI run 50177209898 (shard 4): 1.4 s a pass, 2.8 s
-# for the two, divided by the runner index 0.714.
-trovato-kernel::role_machine_names_test 3.9
-trovato-kernel::roles_admin_test 4.4
-trovato-kernel::scheduled_publishing_form_test 11.2 0.5
-trovato-kernel::scheduled_publishing_page_test 12.2
-trovato-kernel::scolta_contract_test 7.0
-trovato-kernel::search_access_test 5.1
-trovato-kernel::search_ai_answer_test 5.0
-trovato-kernel::search_ai_lockdown_test 7.1
-trovato-kernel::search_analytics_test 4.0
-trovato-kernel::search_coverage_test 4.6
+trovato-kernel::role_machine_names_config_test 6.8
+trovato-kernel::role_machine_names_migration_test 1.8 0.6
+trovato-kernel::role_machine_names_test 4.1
+trovato-kernel::roles_admin_test 4.5
+trovato-kernel::scheduled_publishing_form_test 17.7 0.3
+trovato-kernel::scheduled_publishing_page_test 11.0
+trovato-kernel::scolta_contract_test 7.1
+trovato-kernel::search_access_test 4.9
+trovato-kernel::search_ai_answer_test 5.1
+trovato-kernel::search_ai_lockdown_test 6.9
+trovato-kernel::search_analytics_test 3.9
+trovato-kernel::search_coverage_test 4.5
 trovato-kernel::search_endpoints_test 4.1
-trovato-kernel::search_engine_choice_test 5.0
+trovato-kernel::search_engine_choice_test 4.8
+trovato-kernel::search_expansion_cache_test 3.9
 trovato-kernel::search_filter_test 7.2
-trovato-kernel::search_expansion_cache_test 3.8
-trovato-kernel::search_index_gates_test 18.2
-trovato-kernel::search_index_writers_test 7.3
+trovato-kernel::search_index_gates_test 18.9
+trovato-kernel::search_index_writers_test 14.3
 trovato-kernel::search_input_test 4.4
-trovato-kernel::search_link_list_test 4.2
+trovato-kernel::search_link_list_test 4.0
 trovato-kernel::search_pager_test 5.0
-trovato-kernel::search_plugin_access_test 6.9
-trovato-kernel::search_query_test 13.0 0.5
-trovato-kernel::search_report_test 4.1
-trovato-kernel::search_result_url_test 4.2
-trovato-kernel::search_sentiment_test 6.2
-trovato-kernel::search_settings_test 5.8
-trovato-kernel::search_snippet_escape_test 4.3
-trovato-kernel::search_switches_test 5.5
+trovato-kernel::search_plugin_access_test 5.8
+trovato-kernel::search_query_test 12.6 0.5
+trovato-kernel::search_report_test 3.9
+trovato-kernel::search_result_url_test 4.0
+trovato-kernel::search_sentiment_test 6.3
+trovato-kernel::search_settings_test 5.6
+trovato-kernel::search_snippet_escape_test 4.1
+trovato-kernel::search_switches_test 5.6
 trovato-kernel::search_test 0.0
 trovato-kernel::security_event_atomicity_test 5.3
-trovato-kernel::semantic_embed_test 13.2
-trovato-kernel::semantic_plugin_test 9.6
-trovato-kernel::server_timing_test 3.2
-trovato-kernel::session_ended_security_test 3.9
-trovato-kernel::session_management_test 5.7
+trovato-kernel::semantic_embed_test 12.5
+trovato-kernel::semantic_plugin_test 9.0
+trovato-kernel::server_timing_test 3.1
+trovato-kernel::session_ended_security_test 4.0
+trovato-kernel::session_management_test 6.2
 trovato-kernel::signup_link_test 4.3
-# Remeasured on CI run 50177209898 (shard 4): 8.8 s a pass, 17.6 s for the
-# two, divided by the runner index 0.714. Its six tests are those of B488 but
-# for role names written as machine names, so the old weight is stale here.
-trovato-kernel::site_cli_verbs_test 24.6
-trovato-kernel::site_group_types_test 14.0
-trovato-kernel::site_implicit_roles_test 9.7
-trovato-kernel::site_limit_events_test 14.7
-trovato-kernel::site_lock_test 0.4
-trovato-kernel::site_noisy_neighbour_test 13.0
+trovato-kernel::site_cli_verbs_test 22.3 0.7
+trovato-kernel::site_group_types_test 17.2
+trovato-kernel::site_implicit_roles_test 9.3 0.6
+trovato-kernel::site_limit_events_test 12.9 0.3
+trovato-kernel::site_lock_test 0.8
+trovato-kernel::site_noisy_neighbour_test 13.3
 trovato-kernel::site_operations_test 6.1 0.7
-trovato-kernel::site_own_config_test 7.5
-trovato-kernel::site_plugin_screen_test 8.9
-trovato-kernel::site_problems_test 3.3
+trovato-kernel::site_own_config_test 8.3 0.4
+trovato-kernel::site_plugin_screen_test 9.4
+trovato-kernel::site_problems_test 3.4
 trovato-kernel::site_queries_test 7.0
-trovato-kernel::site_url_ip_test 3.9
+trovato-kernel::site_url_ip_test 4.1
 trovato-kernel::site_word_guard_test 2.9
 trovato-kernel::sitemap_chunks_test 6.1
-trovato-kernel::sitemap_test 4.1
-trovato-kernel::slots_test 23.2
-trovato-kernel::spread_test 5.5
-trovato-kernel::static_cache_test 3.7
-trovato-kernel::style_src_csp_test 6.7
-trovato-kernel::teaser_lens_test 4.5
-trovato-kernel::tenant_one_domain_test 2.5
-trovato-kernel::text_format_upgrade_test 2.2
-trovato-kernel::text_translate_slot_test 25.5
-trovato-kernel::smtp_config_source_test 6.4
+trovato-kernel::sitemap_test 4.0
+trovato-kernel::slots_test 26.0
+trovato-kernel::smtp_config_source_test 12.9
 trovato-kernel::spam_moderation_test 1.5
+trovato-kernel::spread_test 5.3
 trovato-kernel::sqlx_listener_test 0.1
 trovato-kernel::stage_admin_test 4.8
 trovato-kernel::stage_read_test 4.6
-trovato-kernel::stage_test 4.6
-trovato-kernel::stage_workflow_test 10.2
+trovato-kernel::stage_test 4.8
+trovato-kernel::stage_workflow_test 9.5
+trovato-kernel::static_cache_test 3.8
 trovato-kernel::structure_write_services_test 4.0
+trovato-kernel::style_src_csp_test 6.7
 trovato-kernel::system_log_login_test 3.9
+trovato-kernel::teaser_lens_test 4.4
 trovato-kernel::telemetry_privacy_test 2.6
-trovato-kernel::template_context_test 6.5
-trovato-kernel::tenant_host_resolution_test 3.1
-trovato-kernel::tenant_isolation_test 71.9 0.5
-trovato-kernel::term_autocomplete_test 4.5
-trovato-kernel::text_format_config_test 3.8
-trovato-kernel::text_formats_test 4.6
-trovato-kernel::theme_choice_test 34.9 0.2
-trovato-kernel::theme_gallery_test 30.3 # BG27la (#705) added 14 tests; 30.3 measured in CI run 50545238816
+trovato-kernel::template_context_test 6.2
+trovato-kernel::tenant_host_resolution_test 3.3
+trovato-kernel::tenant_isolation_test 68.5
+trovato-kernel::tenant_one_domain_test 2.8 0.7
+trovato-kernel::term_autocomplete_test 4.4
+trovato-kernel::text_format_config_test 4.3
+trovato-kernel::text_format_upgrade_test 2.5
+trovato-kernel::text_formats_test 4.5
+trovato-kernel::text_translate_slot_test 27.5
+trovato-kernel::theme_choice_test 35.0 0.2
+trovato-kernel::theme_gallery_test 25.2 0.7
 trovato-kernel::theme_sheet_test 27.1 0.3
 trovato-kernel::theme_test 0.0
-trovato-kernel::tile_audience_test 4.8
+trovato-kernel::tile_audience_test 4.7
 trovato-kernel::tile_search_form_test 4.3
 trovato-kernel::timer_bench_test 0.0
-trovato-kernel::timer_plugin_test 24.1 0.5
-trovato-kernel::timer_test 26.2 0.2
+trovato-kernel::timer_plugin_test 25.1 0.3
+trovato-kernel::timer_test 26.1 0.2
 trovato-kernel::tls_connections_test 0.3
 trovato-kernel::token_scopes_test 8.9
-trovato-kernel::tool_proposals_test 5.2
-trovato-kernel::tools_coverage_test 22.4
-trovato-kernel::tools_forms_items_test 5.1
+trovato-kernel::tool_proposals_test 5.1
+trovato-kernel::tools_coverage_test 21.3
+trovato-kernel::tools_forms_items_test 4.9
 trovato-kernel::tools_registry_test 0.4
 trovato-kernel::tools_surface_guard_test 0.7
 trovato-kernel::tools_surfaces_test 4.2
-trovato-kernel::totp_models_test 3.9
+trovato-kernel::totp_models_test 4.0
 trovato-kernel::tracing_off_test 0.0
-trovato-kernel::translation_write_test 4.9
+trovato-kernel::translation_write_test 5.1
 trovato-kernel::trovato_ai_field_rules_test 6.1
-trovato-kernel::tutorial_test 4.7
+trovato-kernel::tutorial_test 6.8
 trovato-kernel::type_own_page_test 4.6
-trovato-kernel::unique_fields_test 9.4
-trovato-kernel::update_banner_test 5.2
-trovato-kernel::update_status_test 10.0
-trovato-kernel::upload_limits_test 12.4
-trovato-kernel::url_alias_test 4.5
-trovato-kernel::user_context_test 4.7
+trovato-kernel::unique_fields_test 8.9 0.6
+trovato-kernel::update_banner_test 5.0
+trovato-kernel::update_status_test 9.4
+trovato-kernel::upload_limits_test 12.5 0.7
+trovato-kernel::url_alias_test 4.9
+trovato-kernel::user_context_test 4.5
 trovato-kernel::user_data_coverage_test 5.3
 trovato-kernel::user_data_export_test 10.2
-trovato-kernel::user_export_plugins_test 43.2
 trovato-kernel::user_directory_by_name_host_test 0.5
 trovato-kernel::user_directory_host_test 0.3
-trovato-kernel::user_directory_test 12.8
-trovato-kernel::user_display_name_test 11.0
+trovato-kernel::user_directory_test 11.7
+trovato-kernel::user_display_name_test 11.2
+trovato-kernel::user_export_plugins_test 36.8
 trovato-kernel::user_role_assignment_test 5.2
-trovato-kernel::user_without_mail_test 11.2
-trovato-kernel::user_write_cache_test 6.1 0.7
+trovato-kernel::user_without_mail_test 12.0
+trovato-kernel::user_write_cache_test 6.2 0.6
 trovato-kernel::version_sync 0.0
 trovato-kernel::viewer_name_test 4.0
-trovato-kernel::votes_test 7.3
-trovato-kernel::webauthn_authentication_test 4.4
-trovato-kernel::webauthn_domain_move_test 7.5
-trovato-kernel::webauthn_management_test 4.6
-trovato-kernel::webauthn_registration_test 4.2
-trovato-kernel::webhooks_delivery_test 8.2
-trovato-kernel::zero_downtime_test 76.3 0.4
+trovato-kernel::votes_test 7.6
+trovato-kernel::webauthn_authentication_test 4.6
+trovato-kernel::webauthn_domain_move_test 7.7
+trovato-kernel::webauthn_management_test 4.9
+trovato-kernel::webauthn_registration_test 4.3
+trovato-kernel::webhooks_delivery_test 8.1
+trovato-kernel::zero_downtime_test 78.9 0.5
 trovato-kernel::zz_file_store_cli_test 11.2 0.0
-trovato-kernel::zz_operator_cli_test 77.2 0.6
+trovato-kernel::zz_operator_cli_test 74.7
 trovato-kernel::zz_stage_editing_test 6.5
-trovato-kernel::zz_stage_review_edges_test 10.6
+trovato-kernel::zz_stage_review_edges_test 11.0
 trovato-kernel::zz_stage_review_test 20.6
 trovato-kernel::zz_stage_revision_test 7.7
-trovato-kernel::zz_stage_screens_seam_test 4.2
-trovato-kernel::zz_stage_screens_test 7.1
-trovato-kernel::zz_stage_undo_test 26.7
-trovato-money::money 0.2
+trovato-kernel::zz_stage_screens_seam_test 4.4
+trovato-kernel::zz_stage_screens_test 6.8
+trovato-kernel::zz_stage_undo_test 26.6
+trovato-money::money 0.1
 trovato-sdk::ai_types_test 0.0
-trovato-search-index::incremental 22.4
-trovato-search-index::name_clash 0.1
+trovato-search-index::incremental 33.6 0.6
+trovato-search-index::name_clash 0.1 0.0

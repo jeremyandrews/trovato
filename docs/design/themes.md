@@ -468,6 +468,7 @@ extra_only = false                              # true: offered only through a s
 font_budget_kb = 120                            # at most 250, with a reason when over 120
 font_budget_reason = ""
 # titles_per_page = 30                         # a `titles` front page lists this many, 1 to 50; 10 when left out
+demo_site = "sailing"                           # the demo site the signature is drawn for; see below
 
 [options]
 sidebar = ["none", "right"]
@@ -495,6 +496,20 @@ name = "Bonaccia"          # shown with a plain description to the owner
 A manifest that names an option value outside the kernel enum, more than
 three structural values, or a default outside its own list is refused with a
 warning at discovery, the same way a manifest that does not parse is today.
+
+`demo_site` names the site of `trovato generate --demo themes` (`sailing`,
+`family`, `kernel`, `photos`, `magazine` or `venue`) whose front page the
+theme's signature is drawn for, which its gallery screenshots and the
+`Theme accessibility` job use. A child takes its base's unless it names its
+own. The kernel ignores the key, as it ignores every top level key it does
+not read; `generate::demo`'s unit test refuses a theme under `themes/` that
+names no site the generator writes, directly or through its base, and
+`tests/theme-a11y/scripts/manifest.test.mjs` checks that the job's own reader
+(`specs/manifest.mjs`) resolves one for each. The job runs one shard for
+every directory under `themes/` with a `theme.toml`, so a new theme needs no
+edit to a shared test or workflow file (BG106g). The farm stay's own checks
+(`venue.spec.mjs`) read Locanda's markup, so they run for Locanda or a child
+of it drawn for `venue`.
 
 **Storage.** Per site, in `site_config` under BG4c's `(tenant_id, key)`:
 
@@ -3254,13 +3269,14 @@ export DATABASE_URL=postgres://…/theme_check TENANT_RESOLUTION_METHOD=host \
 tests/theme-a11y/scripts/seed-site.sh
 target/debug/trovato serve &          # PORT 3000, or set THEME_A11Y_PORT
 cd tests/theme-a11y && npm ci && npx playwright install chromium
-THEME_SITE=family npm test            # the demo site the theme is drawn for
+npm test                              # THEME_SITE=family overrides demo_site
 node scripts/summary.mjs              # the axe and performance tables
 ```
 
-`THEME_SITE` names the demo site whose front page, search and account pages
-are checked (`sailing`, `family`, `kernel`, `photos` or `magazine`); a theme
-the job already knows needs none. The theme is found as the kernel finds it,
+The demo site whose front page, search and account pages are checked is the
+theme's `demo_site` (`sailing`, `family`, `kernel`, `photos`, `magazine` or
+`venue`), or its base's; `THEME_SITE` overrides it, and a theme with neither
+stops the run naming the key to add. The theme is found as the kernel finds it,
 in each `THEMES_DIR` entry with a later one winning, and its palettes, fonts,
 defaults and font budget are read from its `theme.toml` and, for what a
 child leaves out, its base's. `THEME_PALETTES` (`bianco,seppia`) narrows

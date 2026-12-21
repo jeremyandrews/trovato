@@ -1663,6 +1663,7 @@ every kind is an item.
     gather runs in jobs of at most 1,000 rows, the file holds every row once,
     another user cannot download it, and no statement uses `OFFSET`.
     Depends on: nothing.
+    Built: [the batch executor for gathers](gather-batch-executor.md).
 
 16. **Gather CSV output (BG11q).**
     Scope: `DisplayFormat::Csv` (an addition): a header from the gather's
