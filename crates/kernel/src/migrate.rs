@@ -47,7 +47,7 @@ const BACKOFF_CAP: Duration = Duration::from_secs(5);
 ///
 /// A statement that cannot get its lock within `lock_timeout` fails and its
 /// transaction rolls back; the run then waits a random time up to the backoff
-/// (doubling each attempt, capped at [`BACKOFF_CAP`]) and tries again in a
+/// (doubling each attempt, capped at five seconds) and tries again in a
 /// fresh transaction, up to `attempts` tries in all. While it waits for a lock,
 /// a statement queues every later query on its table, so the timeout is the
 /// longest any query can be held up.
@@ -181,7 +181,7 @@ impl MigrationLock {
     }
 
     /// The table held longest by another open transaction, and its last query,
-    /// as ", likely blocked on <table> by <query>"; Postgres does not say which
+    /// as `, likely blocked on <table> by <query>`; Postgres does not say which
     /// statement of a file it cancelled, so this is the likeliest culprit.
     async fn blocker(&mut self) -> Result<String> {
         let row: Option<(String, String)> = sqlx::query_as(
