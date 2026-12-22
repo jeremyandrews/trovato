@@ -1,0 +1,5 @@
+# The name the site's installer is given (trovato-site, docs/DEPLOY.md, step
+# 5). The standalone site stores it when it is installed, so its config
+# directory carries no file for it.
+key: site_name
+value: Trovato

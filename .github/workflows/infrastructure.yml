@@ -1,0 +1,40 @@
+name: Infrastructure
+
+# deploy/aws (BG16): tofu fmt and validate, tflint, trivy config with zero
+# findings, the rendered and the committed EKS manifests through kubeconform,
+# shellcheck, no static AWS key in a workflow, pinned base images. Nothing is
+# planned or applied, and the job has no AWS credentials at all.
+#
+# Called, never triggered by itself, so the tools' versions and checksums are
+# in one place: by ci.yml (the `infrastructure` job) on every full run, and
+# by site-manifests.yml on a change to deploy/aws/sites/, which ci.yml skips
+# when nothing else changed (docs/testing-ci.md, "Site manifest changes").
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Infrastructure checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install OpenTofu and kubeconform
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSLO https://github.com/opentofu/opentofu/releases/download/v1.13.10/tofu_1.13.10_linux_amd64.tar.gz
+          echo "f606b6117ee03177374806d56d580bde7b512aff69f86d2b9f3148dced4ca375  tofu_1.13.10_linux_amd64.tar.gz" | sha256sum -c
+          tar xzf tofu_1.13.10_linux_amd64.tar.gz tofu
+          curl -sSLO https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz
+          echo "95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73  kubeconform-linux-amd64.tar.gz" | sha256sum -c
+          tar xzf kubeconform-linux-amd64.tar.gz kubeconform
+      - name: Check
+        env:
+          TOFU: ${{ runner.temp }}/tofu
+          KUBECONFORM: ${{ runner.temp }}/kubeconform
+          # tflint downloads its AWS ruleset from GitHub releases.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./scripts/ci-infra-check.sh
