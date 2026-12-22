@@ -1,0 +1,10 @@
+# /blog, for the site's own blog listing. On the standalone site the alias
+# comes from the trovato_blog plugin's migration, which writes it for the
+# network's site alone; setup.sh loads the listing as `site.blog_listing`,
+# because the name `blog_listing` is the network's.
+id: '0193b000-0004-7003-8000-000000000001'
+source: /gather/site.blog_listing
+alias: /blog
+language: en
+stage_id: '0193a5a0-0000-7000-8000-000000000001'
+created: 1785542400
