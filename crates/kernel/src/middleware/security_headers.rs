@@ -145,6 +145,21 @@ impl Default for SecurityHeaders {
     }
 }
 
+/// The policy of a document a site stored that could hold a script: nothing
+/// loads and nothing runs, and `sandbox` gives it an origin of its own. An SVG
+/// keeps its inline styles and embedded images.
+static STORED_DOCUMENT_CSP: HeaderValue = HeaderValue::from_static(
+    "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; \
+     frame-ancestors 'none'; sandbox",
+);
+
+/// A response extension: this body is a document a site stored that could hold
+/// a script (a site's own SVG, `routes::static_files`), so it is sent with
+/// [`STORED_DOCUMENT_CSP`] in place of the site's policy. Always enforced, whatever
+/// `CSP_REPORT_ONLY` says.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StoredDocument;
+
 /// A response extension: this response may be framed by pages of its own
 /// origin. Only `routes::theme_sheet`'s preview page inserts it (themes part
 /// (l), "The one frame override"). An extension, not a header, so nothing
@@ -197,13 +212,28 @@ pub async fn inject_security_headers(
 
     let mut response = next.run(request).await;
     let frame = frame_policy(&mut response);
+    let stored = stored_document(&mut response);
     apply(
         response.headers_mut(),
         &state.runtime().security_headers,
         is_https,
         frame,
     );
+    if stored {
+        let headers = response.headers_mut();
+        headers.remove(CSP_REPORT_ONLY);
+        headers.insert(CSP_ENFORCE, STORED_DOCUMENT_CSP.clone());
+    }
     response
+}
+
+/// Whether the response is a [`StoredDocument`], or the 304 that stands for one
+/// (a cache takes the 304's headers). An error page that replaced the body is
+/// not.
+fn stored_document(response: &mut Response) -> bool {
+    let stored = response.extensions_mut().remove::<StoredDocument>();
+    let status = response.status();
+    stored.is_some() && (status.is_success() || status == axum::http::StatusCode::NOT_MODIFIED)
 }
 
 /// The response's [`FramePolicy`], taken out, honoured only on a success:

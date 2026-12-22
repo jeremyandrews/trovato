@@ -18,14 +18,19 @@
 //!   ([`flake_gate::issues`]).
 //! * `flake-lint`: no test skips where CI would report it green
 //!   ([`flake_lint`]).
+//! * `ci-check-cache-env`: the Flake gate's rust-cache step computes the key
+//!   Build tests saves, and every workflow pins one toolchain ([`cache_env`]).
 //! * `ci-check-pending-list`: the tools coverage pending list never gains a
 //!   line ([`pending_list`]).
 //! * `ci-check-site-manifests`: `ci.yml` skips `deploy/aws/sites/` alone, and
 //!   `site-manifests.yml` covers it ([`site_manifests`]).
+//! * `ci-check-self-hosted-actor`: every `runs-on` route to the self hosted
+//!   runner requires `github.actor == 'jeremyandrews'` ([`self_hosted_actor`]).
 //!
 //! Nothing here ships: the crate is not a default member, and no release
 //! build or image builds it.
 
+pub mod cache_env;
 pub mod flake_gate;
 pub mod flake_lint;
 pub mod image_registries;
@@ -33,6 +38,7 @@ pub mod no_new_python;
 pub mod paths;
 pub mod pending_list;
 pub mod pystr;
+pub mod self_hosted_actor;
 pub mod site_manifests;
 
 /// A GitHub Actions error annotation for `message`, escaped as the runner

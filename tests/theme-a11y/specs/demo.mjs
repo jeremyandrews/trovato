@@ -4,7 +4,7 @@ import { test as base, expect } from '@playwright/test';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { get } from 'node:http';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -57,15 +57,6 @@ export const drawsLead = signature === 'lead';
 export const defaultFaces = Object.fromEntries(
   ['font_heading', 'font_body'].map((key) => [key, inherited((text) => value(table(text, 'defaults'), key)) ?? 'system-sans']),
 );
-// Every `[defaults]` value, a child's replacing its base's.
-const defaults = Object.assign(
-  {},
-  ...[...chain].reverse().map((text) =>
-    Object.fromEntries([...table(text, 'defaults').matchAll(/^([a-z_]+)\s*=\s*"([^"]*)"/gm)].map((m) => [m[1], m[2]]))),
-);
-// Settings as the kernel resolves them: a key left out takes its default.
-const effective = (settings) =>
-  JSON.stringify(Object.entries({ ...defaults, ...settings }).sort(([a], [b]) => a.localeCompare(b)));
 export const defaultsLoadFonts = Object.values(defaultFaces).some((font) => !font.startsWith('system-'));
 
 export const demoSite = demoSiteOf(themeChain);
@@ -161,40 +152,34 @@ export async function useSettings(settings) {
   const scratch = mkdtempSync(join(tmpdir(), 'theme-a11y-'));
   const file = join(scratch, 'settings.json');
   writeFileSync(file, JSON.stringify(settings));
-  // The settings last applied, kept in a file so a new worker (Playwright
-  // starts one after a failure) knows them; the seed leaves the defaults.
-  const state = join(results, 'settings.json');
-  const last = existsSync(state) ? readFileSync(state, 'utf8') : JSON.stringify({ palette: palettes[0] });
-  // Two settings that resolve alike (a structural value that is the
-  // default) serve the same sheet and classes: nothing to wait for.
-  const changed = effective(settings) !== effective(JSON.parse(last));
-  const before = new Map();
-  for (const host of sites) before.set(host, await served(host));
-  // Every site at once: each call spends most of its time starting up.
+  // The command parses every template once for each theme it finds, which is
+  // most of its start, so it is given only the theme and its bases. The
+  // server under test has every theme.
+  const themes = join(scratch, 'themes');
+  mkdirSync(themes);
+  for (const { name, dir } of themeChain) cpSync(dir, join(themes, name), { recursive: true });
+  let said;
+  // Every site in one call: it spends most of its time starting up.
   try {
-    await Promise.all(
-      sites.map((host) =>
-        promisify(execFile)(
-          process.env.TROVATO || 'target/debug/trovato',
-          ['theme', 'set', host, theme, '--settings', file],
-          { cwd: root },
-        ),
-      ),
-    );
+    ({ stdout: said } = await promisify(execFile)(
+      process.env.TROVATO || 'target/debug/trovato',
+      ['theme', 'set', sites.join(','), theme, '--settings', file],
+      { cwd: root, env: { ...process.env, THEMES_DIR: themes } },
+    ));
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
-  mkdirSync(results, { recursive: true });
-  writeFileSync(state, JSON.stringify(settings));
   // The server rebuilds its theme map on the generation bump; until every
-  // site serves a new sheet or, for a structural option alone, new `<body>`
-  // classes, a check would test the previous settings.
-  if (!changed) return;
-  for (const host of sites) {
+  // site serves the sheet and the `<body>` classes the command named, a check
+  // would test the previous settings.
+  const named = [...said.matchAll(/^The site at (\S+) now uses .*\n  stylesheet (\S+), body class "([^"]*)"$/gm)];
+  expect(named.map(([, host]) => host), said).toEqual(sites);
+  for (const [, host, sheet, classes] of named) {
+    const expected = `${sheet} ${classes}`;
     const deadline = Date.now() + 10_000;
-    while ((await served(host)) === before.get(host)) {
+    for (let now = await served(host); now !== expected; now = await served(host)) {
       if (Date.now() > deadline) {
-        throw new Error(`${host} still serves ${before.get(host)} 10 s after ${JSON.stringify(settings)}`);
+        throw new Error(`${host} serves ${now}, not ${expected}, 10 s after ${JSON.stringify(settings)}`);
       }
       await new Promise((r) => setTimeout(r, 100));
     }
@@ -212,7 +197,7 @@ async function served(host) {
   });
   const found = html.match(/\/_theme\/[0-9a-f]{64}\.css/)?.[0];
   if (!found) throw new Error(`${host} links no site stylesheet`);
-  return `${found} ${html.match(/<body class="([^"]*)"/)?.[1]}`;
+  return `${found} ${html.match(/<body class="([^"]*)"/)?.[1] ?? ''}`;
 }
 
 // A screenshot kept with the run's results, named for the theme and `name`.
