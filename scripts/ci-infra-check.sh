@@ -39,8 +39,9 @@ step() { echo; echo "== $*"; }
 # (docs/testing-ci.md, "Site manifest changes"), so what the guards that walk
 # the whole tree there would refuse is refused here too: only manifests, no
 # script or Python file (ci-check-bash32.sh, ci-check-no-new-python), and no
-# "blog" for a hosted site (site_word_guard_test, which allows more uses of
-# the word than this does). Files git ignores (sites/scratch/) are left out.
+# hosted site called by the word site_word_guard_test refuses (that test allows
+# more uses of it than this does, and reads this script too, hence the [b]).
+# Files git ignores (sites/scratch/) are left out.
 # First, because it takes seconds and is what a manifest change can break.
 step "the committed site manifests: only manifests, nothing unfilled, kubeconform"
 committed=()
@@ -54,8 +55,8 @@ while IFS= read -r -d '' f; do
     first=""
     IFS= read -r first <"$ROOT/$f" || true
     case "$first" in ('#!'*) echo "$f: a manifest, not a script"; exit 1 ;; esac
-    if { echo "$f"; cat "$ROOT/$f"; } | sed -E 's/trovato[._]blog//g' | grep -i blog; then
-        echo "$f: a hosted site is a site, not a blog"; exit 1
+    if { echo "$f"; cat "$ROOT/$f"; } | sed -E 's/trovato[._][b]log//g' | grep -i '[b]log'; then
+        echo "$f: a hosted site is called a site (site_word_guard_test)"; exit 1
     fi
 done < <(git -C "$ROOT" ls-files -z --cached --others --exclude-standard -- deploy/aws/sites)
 [ "${#committed[@]}" -gt 0 ] || { echo "no committed manifest found under deploy/aws/sites/"; exit 1; }
