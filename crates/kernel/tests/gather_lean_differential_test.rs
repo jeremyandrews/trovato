@@ -132,7 +132,7 @@ fn row_facts(id: u64, visible: bool, admin: bool) -> AccessFacts {
             item_type: "page".to_string(),
             author_id: Uuid::nil(),
             published: visible || id % 2 == 1,
-            kind: if visible || id.is_multiple_of(2) { 0 } else { 2 },
+            kind: if !visible && id % 2 == 1 { 2 } else { 0 },
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),
