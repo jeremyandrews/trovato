@@ -17,6 +17,11 @@ use std::time::Duration;
 /// Mirrors the private `CRON_LOCK_KEY` in `crates/kernel/src/cron/mod.rs`.
 const CRON_LOCK_KEY: &str = "cron:lock";
 
+/// One cron test at a time in every process on the database, as
+/// `cron_scheduler_test` and `cron_stuck_task_test` take it: they delete and
+/// read the same lock key this test does.
+static CRON: common::SiteLock = common::SiteLock::new("cron");
+
 /// Dropping the request must not cancel the run.
 ///
 /// The client disconnects while the run is still going, and the run has to
@@ -26,6 +31,7 @@ const CRON_LOCK_KEY: &str = "cron:lock";
 #[test]
 fn a_disconnected_client_does_not_cancel_the_cron_run() {
     common::run_test(async {
+        CRON.hold().await;
         let app = common::shared_app().await;
         let key = app
             .state
@@ -55,7 +61,14 @@ fn a_disconnected_client_does_not_cancel_the_cron_run() {
         // would be no cancellation to survive. What matters is that the future
         // is dropped *while the run is still going*, which a short timeout
         // guarantees and a long one does not.
-        {
+        //
+        // `cron:lock` is one key for every process on this Redis, and a test in
+        // another binary may run cron at any moment without `CRON`. While it
+        // holds the lock this request answers `skipped` at once, which is not
+        // a run finishing early but a run that never started, so it is tried
+        // again; any other early answer is the failure it always was.
+        let mut attempts = 0;
+        loop {
             let request = Request::builder()
                 .method("POST")
                 .uri(format!("/cron/{key}"))
@@ -63,13 +76,36 @@ fn a_disconnected_client_does_not_cancel_the_cron_run() {
                 .unwrap();
             let mut pending = Box::pin(app.request(request));
             let early = tokio::time::timeout(Duration::from_millis(5), &mut pending).await;
-            assert!(
-                early.is_err(),
+            let Ok(response) = early else {
+                // `pending` drops at the end of this block: the client is gone.
+                break;
+            };
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("the cron response body");
+            let answer: serde_json::Value =
+                serde_json::from_slice(&body).expect("the cron response is JSON");
+            assert_eq!(
+                answer["status"], "skipped",
                 "the run finished before the client disconnected, so this test \
-                 exercised nothing; make the run slower or the timeout shorter"
+                 exercised nothing; make the run slower or the timeout shorter: {answer}"
             );
-            // `pending` drops here: the client is gone.
+            attempts += 1;
+            assert!(
+                attempts < 600,
+                "another process held the cron lock for all of 600 attempts"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+
+        // The lock as this run took it. A cancelled run leaves exactly this
+        // value behind; once the run gives it back, another process's run may
+        // take the key at once, so "released" is "no longer this value".
+        let ours: Option<String> = redis::cmd("GET")
+            .arg(CRON_LOCK_KEY)
+            .query_async(&mut conn)
+            .await
+            .unwrap_or(None);
 
         // A detached run finishes and releases the lock. A cancelled one never
         // reaches `release_lock`, so the key survives on its 300-second TTL.
@@ -81,7 +117,7 @@ fn a_disconnected_client_does_not_cancel_the_cron_run() {
                 .query_async(&mut conn)
                 .await
                 .unwrap_or(None);
-            if held.is_none() {
+            if held.is_none() || held != ours {
                 released = true;
                 break;
             }

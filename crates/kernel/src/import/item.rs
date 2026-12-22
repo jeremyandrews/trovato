@@ -23,7 +23,7 @@ use crate::models::stage::LIVE_STAGE_ID;
 
 const ITEM_COLUMNS: &str = "id, current_revision_id, type, title, author_id, status, created, \
      changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, \
-     comment_mode";
+     comment_mode, kind";
 
 /// Check a comment mode as the item form does: `inherit` (or absent), `open`,
 /// `closed` or `hidden`. `inherit` and absent both normalise to `None`, the

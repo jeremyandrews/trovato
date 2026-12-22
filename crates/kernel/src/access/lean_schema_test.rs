@@ -138,6 +138,7 @@ fn rust_schema() -> Schema {
             item_type: "page".to_string(),
             author_id: Uuid::nil(),
             published: true,
+            kind: 0,
         },
         stage: StageFacts::live(),
         groups: read.clone(),
@@ -209,9 +210,9 @@ fn rust_schema() -> Schema {
         "enum AccessStep".into(),
         names(
             variants!(AccessStep:
-                Bypass, StageMissing, InternalStageAnonymous, GroupUnreadable, GroupAllow,
-                GroupDeny, PublishedFastPath, PluginDeny, PluginGrant, RoleAny, RoleOwn,
-                RoleOwnUnpublished, NoGrant,
+                Bypass, KindDeny, StageMissing, InternalStageAnonymous, GroupUnreadable,
+                GroupAllow, GroupDeny, PublishedFastPath, PluginDeny, PluginGrant, RoleAny,
+                RoleOwn, RoleOwnUnpublished, NoGrant,
             )
             .iter()
             .map(name)
