@@ -2574,8 +2574,14 @@ async fn migrate_behind_a_reader(
 /// The slowest read of `thing` in `window`, taken on a connection of its own
 /// every 20 ms, while a migration waits for a table lock. The window opens
 /// once the `ALTER` is first seen waiting, however slowly the child started.
+/// Postgres times each read's lock wait, so a stalled machine does not count:
+/// a read queued more than 1.5 s behind the migration fails on `lock_timeout`.
 async fn slowest_read(url: &str, window: Duration) -> Duration {
     let mut conn = PgConnection::connect(url).await.unwrap();
+    sqlx::query("SET lock_timeout = '1500ms'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let waiting: i64 = sqlx::query_scalar(
@@ -2599,7 +2605,7 @@ async fn slowest_read(url: &str, window: Duration) -> Duration {
         sqlx::query("SELECT count(*) FROM thing")
             .fetch_one(&mut conn)
             .await
-            .unwrap();
+            .expect("no read waits 1.5 s behind the migration");
         worst = worst.max(started.elapsed());
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -2613,10 +2619,6 @@ async fn a_migration_behind_a_long_read_retries_and_stalls_no_reader() {
     let (db, mut reader, child, _plugins, _work) = migrate_behind_a_reader("b551_retry", &[]).await;
     let worst = slowest_read(&db.url(), Duration::from_secs(5)).await;
     eprintln!("worst read wait behind the migration: {worst:?}");
-    assert!(
-        worst < Duration::from_millis(1500),
-        "a read waited {worst:?}"
-    );
 
     sqlx::query("COMMIT").execute(&mut reader).await.unwrap();
     let out = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
