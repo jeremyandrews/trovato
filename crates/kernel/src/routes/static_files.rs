@@ -256,8 +256,9 @@ async fn serve_site_file(
         let body = if validators.not_modified {
             None
         } else {
-            match state.files().storage().read(&file.uri).await {
-                Ok(content) => Some(Body::from(content)),
+            // Streamed: no size limit applies to an imported file.
+            match state.files().storage().read_stream(&file.uri, None).await {
+                Ok(content) => Some(content),
                 Err(error) if is_not_found(&error) => continue,
                 Err(error) => {
                     warn!(%path, error = %format!("{error:#}"), "failed to read a site's static file");
@@ -265,7 +266,17 @@ async fn serve_site_file(
                 }
             }
         };
-        let mut response = validators.respond("public, max-age=86400", body);
+        let length = body.as_ref().map(|content| content.total);
+        let mut response = validators.respond(
+            "public, max-age=86400",
+            body.map(|content| Body::from_stream(content.stream)),
+        );
+        // A stream does not know its length, and compression decides by it.
+        if let Some(length) = length {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+        }
         response.headers_mut().insert(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),

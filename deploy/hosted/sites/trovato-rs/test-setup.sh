@@ -226,6 +226,20 @@ else
     fail "a second run changes no site, domain, plugin, language or static file"
 fi
 
+mkdir "$WORK/bin"
+cat >"$WORK/bin/git" <<EOF
+#!/bin/bash
+case " \$* " in *" ls-files "*) printf 'static/art/icon.svg\\0'; exit 128 ;; esac
+exec "$(command -v git)" "\$@"
+EOF
+chmod +x "$WORK/bin/git"
+cp -R "$STUB_STATE/static" "$WORK/static-before"
+if ! PATH="$WORK/bin:$PATH" setup && diff -r "$WORK/static-before" "$STUB_STATE/static" >>"$WORK/log"; then
+    pass "a listing of the static files that fails stops the run and removes none"
+else
+    fail "a listing of the static files that fails stops the run and removes none"
+fi
+
 fresh
 printf 'id: it\nlabel: Italiano\ndirection: ltr\nis_default: true\nweight: -5\n' >"$STUB_STATE/languages/language.it.yml"
 printf 'id: en\nlabel: Inglese\ndirection: ltr\nis_default: false\nweight: 7\n' >"$STUB_STATE/languages/language.en.yml"

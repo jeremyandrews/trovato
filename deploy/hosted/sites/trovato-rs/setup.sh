@@ -239,6 +239,9 @@ done
 # The site's static files, those a site can have: its stylesheets, scripts and
 # fonts are its own theme's, and art/inline/ is markup its templates include.
 mkdir "$WORK/static"
+# A command of its own, so a listing that fails stops here: the import removes
+# what the directory does not hold.
+git -C "$SITE" ls-files -z -- static >"$WORK/static-files"
 while IFS= read -r -d '' file; do
     case "$file" in
         static/css/* | static/js/* | static/fonts/* | static/art/inline/*) continue ;;
@@ -247,7 +250,7 @@ while IFS= read -r -d '' file; do
     esac
     mkdir -p "$WORK/$(dirname "$file")"
     cp "$SITE/$file" "$WORK/$file"
-done < <(git -C "$SITE" ls-files -z -- static)
+done <"$WORK/static-files"
 
 tar -C "$WORK" -cf - network retired site static | "${EXEC[@]}" tar -C "$STAGE" -xf -
 if [ -n "$(ls "$WORK/network")" ]; then

@@ -433,7 +433,8 @@ site's nor the network's. The bytes go in the install's file store
 nothing is restarted.
 
 `import` makes the files match the directory: new and changed files are stored,
-unchanged ones left alone, and files the directory does not hold **removed**. It
+unchanged ones left alone, and files the directory does not hold **removed**. A
+file whose stored object was lost is stored again. It
 ends with `Static files of <site>: <n> stored, <n> unchanged, <n> removed.`
 
 - **Every file is checked before any is stored.** One refused file refuses the

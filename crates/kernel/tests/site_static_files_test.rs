@@ -204,33 +204,43 @@ async fn erase_site(f: &Fixture, site: Uuid) {
     sweep(f, &uris).await;
 }
 
-/// Remove the queued objects `uris`.
+/// Remove the queued objects `uris` with the production sweep, on a queue of
+/// this call's own: the database's holds other tests' objects, which are in
+/// stores this fixture does not have.
 async fn sweep(f: &Fixture, uris: &[String]) {
-    // The queue is the database's, and another test process on it may sweep
-    // with a file store of its own: it then takes the entry without having
-    // the object. Such an entry is put back.
-    for _ in 0..50 {
-        f.app.state.files().erase_pending_files().await.unwrap();
-        let mut left = Vec::new();
-        for uri in uris {
-            if f.app.state.files().storage().exists(uri).await.unwrap() {
-                left.push(uri.clone());
-            }
-        }
-        if left.is_empty() {
-            return;
-        }
-        sqlx::query(
-            "INSERT INTO pending_file_erasure (uri) SELECT unnest($1::text[]) \
-             ON CONFLICT (uri) DO NOTHING",
-        )
-        .bind(&left)
+    sqlx::query("DELETE FROM pending_file_erasure WHERE uri = ANY($1)")
+        .bind(uris)
         .execute(&f.app.db)
         .await
         .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // A temporary table hides the real one on its connection, the pool's only.
+    let queue = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TEMPORARY TABLE pending_file_erasure \
+         (LIKE public.pending_file_erasure INCLUDING ALL)",
+    )
+    .execute(&queue)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO pending_file_erasure (uri) SELECT unnest($1::text[])")
+        .bind(uris)
+        .execute(&queue)
+        .await
+        .unwrap();
+    let storage = f.app.state.files().storage().clone();
+    let files = trovato_kernel::file::FileService::new(queue.clone(), storage);
+    let removed = files.erase_pending_files().await.unwrap();
+    queue.close().await;
+    assert_eq!(removed, uris.len() as u64);
+    for uri in uris {
+        assert!(!files.storage().exists(uri).await.unwrap(), "{uri} is left");
     }
-    panic!("the site's stored objects were never removed");
 }
 
 fn write(dir: &Path, path: &str, body: &str) {
@@ -429,6 +439,18 @@ async fn an_import_makes_the_files_match(f: &'static Fixture) {
     assert!(said.contains("0 stored, 3 unchanged, 0 removed"), "{said}");
     assert_eq!(objects(f, site.id).await, first, "nothing is written again");
 
+    // An object the store lost is stored again, though the file is the same.
+    let storage = f.app.state.files().storage();
+    let lost = &first.iter().find(|(p, _)| p == "change.txt").unwrap().1;
+    storage.delete(lost).await.unwrap();
+    let missing = get(f, &site.host, "/static/change.txt", &[]).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    let said = import(f, &site, dir.path()).await;
+    assert!(said.contains("1 stored, 2 unchanged, 0 removed"), "{said}");
+    let repaired = get(f, &site.host, "/static/change.txt", &[]).await;
+    assert_eq!(repaired.body, b"before");
+    assert_eq!(repaired.header("content-length"), "6");
+
     write(dir.path(), "change.txt", "after");
     std::fs::remove_file(dir.path().join("drop.txt")).unwrap();
     let said = import(f, &site, dir.path()).await;
@@ -439,7 +461,6 @@ async fn an_import_makes_the_files_match(f: &'static Fixture) {
     assert_eq!(kept.body, b"keep");
     let dropped = get(f, &site.host, "/static/drop.txt", &[]).await;
     assert_eq!(dropped.status, StatusCode::NOT_FOUND);
-    let storage = f.app.state.files().storage();
     for (path, uri) in &first {
         assert_eq!(
             storage.exists(uri).await.unwrap(),

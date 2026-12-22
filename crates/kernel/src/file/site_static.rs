@@ -12,7 +12,7 @@
 //! a request never reads one version's bytes under another's tag, and a removed
 //! row's object is queued for removal by the table's trigger.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -69,7 +69,7 @@ pub struct SiteStaticFile {
 /// What an [`import`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportReport {
-    /// Files new or changed.
+    /// Files new or changed, or whose stored object was gone.
     pub stored: usize,
     /// Files the site had already, byte for byte.
     pub unchanged: usize,
@@ -257,7 +257,8 @@ fn scan_into(
 }
 
 /// Make `tenant`'s static files those of `dir`: new and changed files are
-/// stored, the rest left alone, and files `dir` does not hold removed. Every
+/// stored, as are files whose object the store has lost, the rest left alone,
+/// and files `dir` does not hold removed. Every
 /// file is checked before any is stored, and the site's rows change in one
 /// transaction, so a failure leaves the site as it was.
 pub async fn import(
@@ -287,12 +288,26 @@ pub async fn import(
         .map(|(path, uri, sha256)| (path.as_str(), (uri.as_str(), sha256.as_str())))
         .collect();
 
+    // A file is unchanged when its bytes are and the store still has them, so an
+    // import repairs a site whose objects were lost.
+    let mut unchanged: HashSet<&str> = HashSet::new();
+    for (path, file) in &source {
+        let Some((uri, sha256)) = held.get(path.as_str()) else {
+            continue;
+        };
+        if *sha256 == file.sha256
+            && storage
+                .exists(uri)
+                .await
+                .with_context(|| format!("failed to look for the stored {path}"))?
+        {
+            unchanged.insert(path);
+        }
+    }
+
     let changed: Vec<(&String, &SourceFile, String)> = source
         .iter()
-        .filter(|(path, file)| {
-            held.get(path.as_str())
-                .is_none_or(|(_, sha256)| *sha256 != file.sha256)
-        })
+        .filter(|(path, _)| !unchanged.contains(path.as_str()))
         .map(|(path, file)| (path, file, new_object_uri(tenant)))
         .collect();
     let dropped: Vec<&str> = held
