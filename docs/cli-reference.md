@@ -49,6 +49,8 @@ account; the content importer keeps each record's own author.
 | `trovato site role remove <machine_name> <role> [--permission <p>]...` | Take permissions from a site role (prints `grants removed: <n>`), or with no `--permission` delete a role the site added. |
 | `trovato site item list <machine_name> [--type <t>] [--status published\|unpublished] [--after <id>] [--limit <n>] [--json]` | List one site's items, read only, by id, a page at a time. |
 | `trovato site disable <machine_name>` / `enable <machine_name>` | Disable a site (503 "not available" to all but its members) or enable it again, live. |
+| `trovato site static import <machine_name> <directory>` | Make a site's own static files, served under `/static/` on its addresses only, match a directory. |
+| `trovato site static list <machine_name>` | List a site's static files: path, size and SHA-256. |
 | `trovato site limits <machine_name> [--requests <n>] [--writes <n>] [--cache-share <percent>] [--clear]` | Show a site's request and write budgets a minute and its cache share, set any (the others kept), or give it the install defaults again, live; `default` is the network, which has only a share. |
 | `trovato site limits --default-cache-share <percent>` | Set the install wide cache share, live. |
 | `trovato site limits --report` | Print every site that met a limit in the last 7 days, busiest in the last 24 hours first. |
@@ -416,6 +418,46 @@ added with ids at or below the last id already printed will only appear
 on a new traversal. `--type` keeps one content type, `--status` one status
 (`published` or `1`, `unpublished` or `0`).
 
+## `trovato site static`
+
+```
+trovato site static import <machine_name> <directory>
+trovato site static list <machine_name>
+```
+
+A site's own static files: what its content links to under `/static/`, where
+`STATIC_DIR` is one tree for the whole install. `<directory>/art/icon.svg` is
+served as `/static/art/icon.svg` on the site's addresses, and on no other
+site's nor the network's. The bytes go in the install's file store
+(`FILE_STORAGE`), under the site's prefix, so every server has them at once and
+nothing is restarted.
+
+`import` makes the files match the directory: new and changed files are stored,
+unchanged ones left alone, and files the directory does not hold **removed**. A
+file whose stored object was lost is stored again. It
+ends with `Static files of <site>: <n> stored, <n> unchanged, <n> removed.`
+
+- **Every file is checked before any is stored.** One refused file refuses the
+  directory, and each refused file is named with the reason.
+- **Accepted types:** `svg`, `png`, `jpg`, `jpeg`, `gif`, `webp`, `avif`, `ico`,
+  `pdf`, `md`, `txt`. HTML, JavaScript, stylesheets and fonts are not a site's to
+  serve.
+- **Refused paths:** under `pagefind/`, `themes/` or `plugins/`, which are the
+  install's; a hidden file (its name starts with `.`); a name with `..`, a
+  backslash or a control character, or that is not UTF-8; and a symbolic link
+  that leaves the directory. A link inside it is followed.
+- **The install's file wins.** A path that `STATIC_DIR` also has is stored and
+  named in the output, and visitors keep getting the install's file. The command
+  looks at its own `STATIC_DIR`, so run it with the server's settings.
+- An SVG is sent with a policy that runs no script when it is opened directly.
+- Files are cached for a day, like every static file, so a replaced file can
+  show its old bytes that long in a browser or a CDN. Give it a new name to
+  show it at once.
+
+`default` names the network itself, or the one site of an install that is not a
+network. `list` prints one file a line by path: path, size in bytes and SHA-256,
+tab separated.
+
 ## `trovato cache clear`
 
 ```
@@ -450,7 +492,7 @@ restart.
 ## `trovato theme set`
 
 ```
-trovato theme set <host> <theme> [--settings <file.json>]
+trovato theme set <host>[,<host>...] <theme> [--settings <file.json>]
 ```
 
 Puts the site that answers at `<host>` on `<theme>`, as a network
@@ -463,7 +505,11 @@ save's own message, stores nothing and exits 1; an unknown host is refused
 too. The settings and the theme are two saves, settings first: should the
 second fail after the first (the theme withdrawn in that instant, a lost
 connection), the site keeps its theme and the settings wait, stored for the
-theme, as an owner's saved settings for a theme not chosen do. It ends with the clear of `themes` that `trovato cache clear` does, so
+theme, as an owner's saved settings for a theme not chosen do. Several hosts,
+separated by commas, are set in turn by one start of the command, which stops
+at the first one refused and names it; the sites before it stay set. Under each
+site it prints the stylesheet and the `<body>` classes its pages now have, to
+check a page against. It ends with the clear of `themes` that `trovato cache clear` does, so
 running servers serve the new sheet without a restart. The theme
 accessibility job (`tests/theme-a11y/`) switches palettes with it.
 

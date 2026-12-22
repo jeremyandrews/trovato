@@ -163,6 +163,20 @@ export async function focusVisible(page) {
   const viewport = page.viewportSize();
   const faults = [];
   let stops = 0;
+  // Two pictures a stop are most of the walk's time, so the page is made
+  // still once for the whole walk and each is one call to the browser,
+  // where `page.screenshot` prepares and restores the page around each.
+  const browser = await page.context().newCDPSession(page);
+  const shot = async ({ x, y, width, height }, [left, top]) => {
+    const { data } = await browser.send('Page.captureScreenshot', {
+      format: 'png',
+      clip: { x: x + left, y: y + top, width, height, scale: 1 },
+      captureBeyondViewport: false,
+      optimizeForSpeed: true,
+    });
+    return Buffer.from(data, 'base64');
+  };
+  await page.evaluate(holdStill);
   for (;;) {
     await page.keyboard.press('Tab');
     const stop = await page.evaluate(focusedStop);
@@ -172,18 +186,61 @@ export async function focusVisible(page) {
     if (stop.covered) faults.push(`${stop.name}: covered by ${stop.covered}`);
     if (stop.target) faults.push(`${stop.name}: target ${stop.target}`);
     const area = around(stop.rects, viewport);
-    const shot = () => page.screenshot({ clip: area, animations: 'disabled', caret: 'hide' });
-    const focused = await shot();
-    await page.evaluate(() => window.focusWalk.at(-1).blur());
-    const plain = await shot();
+    const focused = await shot(area, stop.scroll);
+    const scroll = await page.evaluate(() => {
+      window.focusWalk.at(-1).blur();
+      return window.stillness.settle();
+    });
+    const plain = await shot(area, scroll);
     await page.evaluate(() => window.focusWalk.at(-1).focus({ preventScroll: true }));
     const needed = 2 * stop.rects.reduce((n, r) => n + 2 * (r.width + r.height), 0);
     const changed = changedPixels(focused, plain);
     if (changed < needed) faults.push(`${stop.name}: focus changes ${changed} pixels of ${Math.ceil(needed)}`);
   }
+  await page.evaluate(() => window.stillness.release());
+  await browser.detach();
   expect(stops, 'tab stops').toBeGreaterThan(0);
   faults.push(...(await page.evaluate(unreached)));
   expect(faults, 'focus').toEqual([]);
+}
+
+// Holds the page still until `release`, as Playwright's own screenshots do
+// around each one: no caret, a transition or animation with an end at its
+// end, an endless one off. `settle` ends what the last change started and
+// returns the scroll position, which a picture's clip is counted from.
+function holdStill() {
+  const carets = [...document.querySelectorAll('input, textarea, [contenteditable]')].map((el) => {
+    const was = [el.style.getPropertyValue('caret-color'), el.style.getPropertyPriority('caret-color')];
+    el.style.setProperty('caret-color', 'transparent', 'important');
+    return [el, was];
+  });
+  const endless = new Set();
+  const end = () => {
+    for (const animation of document.getAnimations()) {
+      if (!animation.effect || animation.playbackRate === 0 || endless.has(animation)) continue;
+      if (animation.timeline instanceof ScrollTimeline) continue;
+      if (Number.isFinite(animation.effect.getComputedTiming().endTime)) {
+        animation.finish();
+      } else {
+        animation.cancel();
+        endless.add(animation);
+      }
+    }
+  };
+  const events = ['transitionrun', 'animationstart'];
+  for (const event of events) document.addEventListener(event, end);
+  end();
+  window.stillness = {
+    settle() {
+      end();
+      return [window.scrollX, window.scrollY];
+    },
+    release() {
+      for (const event of events) document.removeEventListener(event, end);
+      for (const [el, [value, priority]] of carets) el.style.setProperty('caret-color', value, priority);
+      for (const animation of endless) animation.play();
+    },
+  };
 }
 
 // The element Tab just reached, or null once Tab has left the page or come
@@ -208,6 +265,7 @@ function focusedStop() {
   return {
     name: name(el),
     rects,
+    scroll: window.stillness.settle(),
     covered: hit && (drawn.contains(hit) || el.contains(hit)) ? null : hit ? name(hit) : 'nothing',
     target: small ? `${target.width.toFixed(1)} by ${target.height.toFixed(1)}` : null,
   };

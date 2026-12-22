@@ -24,6 +24,4 @@ TROVATO="${TROVATO:-target/debug/trovato}"
 "$TROVATO" config import --site venue assets/demo/venue/site
 "$TROVATO" locale import --language it assets/demo/it.po
 "$TROVATO" config import "$(dirname "$0")/../config"
-for site in sailing family kernel photos magazine venue progetto; do
-    "$TROVATO" theme set "$site.demo.test" "$THEME"
-done
+"$TROVATO" theme set "$(printf '%s.demo.test,' sailing family kernel photos magazine venue)progetto.demo.test" "$THEME"

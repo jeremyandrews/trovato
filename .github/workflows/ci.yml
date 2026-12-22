@@ -74,6 +74,12 @@ env:
   # `channel` (see the bump-protocol comment there). dtolnay/rust-toolchain
   # requires an explicit toolchain and does NOT read rust-toolchain.toml, so CI
   # pins the version here; centralizing it in one env var keeps every job in sync.
+  # rust-cache hashes it into every key, so flake-gate.yml repeats it to restore
+  # Build tests' cache. A bump changes every workflow's copy, not only this one:
+  # ci-check-cache-env (crates/ci-tools, run by scripts/ci-scripts-test.sh)
+  # names each that is not that channel. That is written here because
+  # rust-cache hashes rust-toolchain.toml whole, comments included, so a note
+  # there would make every cache cold.
   RUST_TOOLCHAIN: "1.97.0"
   # Incremental artifacts are pure bloat in CI (no edit-rebuild loop) and add to
   # the target/ size that exhausts the runner disk during linking — see the Test
@@ -337,13 +343,21 @@ jobs:
     # for Jeremy's pushes to main, dispatches and same repository pull
     # requests while the repository variable TROVATO_SELF_HOSTED is `on`, or
     # for one dispatch that asks for it (`build_tests_runner`); `ubuntu-latest`
-    # in every other case. Setting the variable to anything but `on` sends
-    # everything back to `ubuntu-latest`. docs/testing-ci.md, "Build tests on
-    # the self hosted runner", says how the job differs there.
+    # in every other case, pushes to main by anyone else included (the advisory
+    # pin bump bot, trovato-pin-bump[bot], merges there daily): the hook refuses
+    # them, so routing them to `ks-amd64` would fail Build tests and every
+    # shard behind it (S25j). Every clause naming `ks-amd64` requires
+    # `github.actor == 'jeremyandrews'`; crates/ci-tools's
+    # ci-check-self-hosted-actor fails CI if one does not. Setting the variable
+    # to anything but `on` sends everything back to `ubuntu-latest` except
+    # a dispatch by Jeremy whose `build_tests_runner` asks for `ks-amd64`.
+    # docs/testing-ci.md, "Build tests on the self hosted runner", says how
+    # the job differs there.
     runs-on: >-
       ${{ (github.repository == 'jeremyandrews/trovato'
            && (   (vars.TROVATO_SELF_HOSTED == 'on'
-                   && (   (github.event_name == 'push' && github.ref == 'refs/heads/main')
+                   && (   (github.event_name == 'push' && github.ref == 'refs/heads/main'
+                           && github.actor == 'jeremyandrews')
                        || (github.event_name == 'workflow_dispatch' && github.actor == 'jeremyandrews')
                        || (github.event_name == 'pull_request'
                            && github.event.pull_request.head.repo.full_name == github.repository
@@ -1994,10 +2008,16 @@ jobs:
             ${{ runner.temp }}/trovato.log
           retention-days: 7
 
+  # The Theme accessibility checks are four jobs (docs/design/themes.md, "The
+  # parts of a theme's checks"): this one finds the themes, the next builds
+  # the kernel once, each theme's checks run in PARTS jobs with a database,
+  # Redis and server each, and the last says whether they all passed and ran
+  # every test between them.
+  #
   # Every directory under themes/ with a theme.toml, as a JSON array, so a
-  # new theme gets its own Theme accessibility shard without an edit here.
-  # The demo site each is checked on is its manifest's `demo_site`, which
-  # the manifest test resolves for every theme before any shard starts.
+  # new theme gets its own jobs without an edit here. The demo site each is
+  # checked on is its manifest's `demo_site`, which the manifest test
+  # resolves for every theme before any part starts.
   theme-a11y-themes:
     name: Theme accessibility themes
     runs-on: ubuntu-latest
@@ -2005,6 +2025,12 @@ jobs:
       contents: read
     outputs:
       themes: ${{ steps.list.outputs.themes }}
+      parts: ${{ steps.list.outputs.parts }}
+      count: ${{ env.PARTS }}
+    env:
+      # The fewest that keep every theme's jobs under 15 minutes on a slow
+      # runner.
+      PARTS: 2
     steps:
       - uses: actions/checkout@v5
         with:
@@ -2012,7 +2038,7 @@ jobs:
           sparse-checkout: |
             themes/*/theme.toml
             tests/theme-a11y/specs/manifest.mjs
-            tests/theme-a11y/scripts/manifest.test.mjs
+            tests/theme-a11y/scripts/
           sparse-checkout-cone-mode: false
       - name: List the themes
         id: list
@@ -2027,24 +2053,70 @@ jobs:
           themes=$(printf '%s\n' "${names[@]}" | jq -Rsc 'split("\n") | map(select(length > 0)) | sort')
           echo "themes: $themes"
           echo "themes=$themes" >> "$GITHUB_OUTPUT"
+          echo "parts=$(jq -nc --argjson n "$PARTS" '[range(1; $n + 1)]')" >> "$GITHUB_OUTPUT"
       - name: Resolve each theme's demo site
         run: node --test tests/theme-a11y/scripts/manifest.test.mjs
+      - name: Test how the parts are dealt and checked
+        run: node --test tests/theme-a11y/scripts/parts.test.mjs
+
+  # The kernel every part runs. Not Build tests' binary: that one is inside
+  # a 1.2 GB archive of test programs, and Build tests skips the nightly run,
+  # which these checks do not.
+  theme-a11y-kernel:
+    name: Theme accessibility kernel
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # The cache the theme jobs kept when each built its own kernel.
+          shared-key: theme-a11y
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the kernel
+        run: cargo build -p trovato-kernel --bin trovato
+      # One file, so the binary keeps its mode, with the commit it was built
+      # from, which each part compares with its own checkout.
+      - name: Pack the kernel
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD > target/debug/trovato.commit
+          tar -C target/debug -cf - trovato trovato.commit | zstd -T0 -3 -q -o "$RUNNER_TEMP/theme-a11y-kernel.tar.zst"
+          ls -lh target/debug/trovato "$RUNNER_TEMP/theme-a11y-kernel.tar.zst"
+      - name: Keep the kernel for the parts
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-theme-kernel
+          path: ${{ runner.temp }}/theme-a11y-kernel.tar.zst
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
 
   theme-a11y:
-    name: Theme accessibility (${{ matrix.theme }})
-    needs: theme-a11y-themes
+    name: Theme accessibility (${{ matrix.theme }}, ${{ matrix.part }}/${{ needs.theme-a11y-themes.outputs.count }})
+    needs: [theme-a11y-themes, theme-a11y-kernel]
     runs-on: ubuntu-latest
     # The CI mirror's images are packages of this repository (B620).
     permissions:
       contents: read
       actions: read
       packages: read
+    # A limit to catch a hang, not a budget: a part takes under 10 minutes.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # One shard per theme under themes/, found by theme-a11y-themes.
+        # The themes under themes/, found by theme-a11y-themes, in parts.
         theme: ${{ fromJSON(needs.theme-a11y-themes.outputs.themes) }}
+        part: ${{ fromJSON(needs.theme-a11y-themes.outputs.parts) }}
     services:
       postgres:
         image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
@@ -2087,17 +2159,25 @@ jobs:
       TROVATO: target/debug/trovato
       # A throwaway site on the runner; not a secret.
       THEME_A11Y_PASSWORD: theme-check-only
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      PART: ${{ matrix.part }}/${{ needs.theme-a11y-themes.outputs.count }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/download-artifact@v4
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build the kernel
-        run: cargo build -p trovato-kernel --bin trovato
+          name: prebuilt-theme-kernel
+          path: ${{ runner.temp }}
+      - name: Unpack the kernel
+        run: |
+          set -euo pipefail
+          mkdir -p target/debug
+          zstd -d -q -c "$RUNNER_TEMP/theme-a11y-kernel.tar.zst" | tar -C target/debug -xf -
+          rm "$RUNNER_TEMP/theme-a11y-kernel.tar.zst"
+          built=$(cat target/debug/trovato.commit)
+          here=$(git rev-parse HEAD)
+          if [ ! -x target/debug/trovato ] || [ "$built" != "$here" ]; then
+            echo "::error::the kernel to check is missing or was built from $built, not $here: re-run all jobs"
+            exit 1
+          fi
       - name: Seed the theme demo
         run: tests/theme-a11y/scripts/seed-site.sh
       - name: Start the site
@@ -2121,7 +2201,7 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Run the browser checks
         working-directory: tests/theme-a11y
-        run: npm test
+        run: node scripts/parts.mjs run "$PART"
       - name: Summarise
         if: always()
         working-directory: tests/theme-a11y
@@ -2130,11 +2210,55 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: theme-a11y-${{ matrix.theme }}
+          name: theme-a11y-${{ matrix.theme }}-${{ matrix.part }}
           path: |
             tests/theme-a11y/test-results/
             ${{ runner.temp }}/trovato.log
           retention-days: 14
+
+  # The one result to look for, or to require: every part of every theme
+  # passed, and between them a theme's parts ran each of its tests once. The
+  # list they are held to is read here afresh, not from the parts.
+  theme-a11y-all:
+    name: Theme accessibility
+    needs: [theme-a11y-themes, theme-a11y-kernel, theme-a11y]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 15
+    steps:
+      - name: Every part passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "themes, kernel, parts: $RESULTS"
+          [ "$RESULTS" = "success success success" ] || { echo "::error::a Theme accessibility job did not pass"; exit 1; }
+      - uses: actions/checkout@v5
+        if: ${{ !cancelled() && needs.theme-a11y-themes.result == 'success' }}
+      - uses: actions/setup-node@v5
+        if: ${{ !cancelled() && needs.theme-a11y-themes.result == 'success' }}
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/theme-a11y/package-lock.json
+      - uses: actions/download-artifact@v4
+        if: ${{ !cancelled() && needs.theme-a11y-themes.result == 'success' }}
+        with:
+          pattern: theme-a11y-*
+          path: ${{ runner.temp }}/parts
+      - name: The parts ran every test once
+        if: ${{ !cancelled() && needs.theme-a11y-themes.result == 'success' }}
+        working-directory: tests/theme-a11y
+        env:
+          THEMES: ${{ needs.theme-a11y-themes.outputs.themes }}
+          PARTS: ${{ needs.theme-a11y-themes.outputs.count }}
+        run: |
+          set -o pipefail
+          npm ci
+          mapfile -t themes < <(jq -r '.[]' <<< "$THEMES")
+          node scripts/parts.mjs verify "$RUNNER_TEMP/parts" "$PARTS" "${themes[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
 
   terminology:
     if: github.event_name != 'schedule'
