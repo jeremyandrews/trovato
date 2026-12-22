@@ -86,7 +86,7 @@ for f in language.en.yml language.it.yml item_type.blog.yml item_type.page.yml \
 done
 printf 'id: a\ncreated: 1\n' >"$SITE/config/url_alias.a.yml"
 printf 'id: b\ncreated: 1\nchanged: 2\n' >"$SITE/config/docs/url_alias.b.yml"
-printf 'query_id: blog_listing\nlabel: Blog\n' >"$SITE/config/gather_query.blog_listing.yml"
+printf 'query_id: blog_listing\nlabel: Blog posts\n' >"$SITE/config/gather_query.blog_listing.yml"
 printf 'id: x\nfields:\n  body: |\n    <p>One</p>\n\n    <p>Two</p>\n  proof: |\n    <section>\n      <a>\n    </section>\n' >"$SITE/config/item.$FRONT.yml"
 printf '{\n  "fields": {\n    "body": "<p>Uno</p>",\n    "proof": "<a href=\\"/it\\">Due</a>"\n  }\n}\n' >"$SITE/config/item_translation.$FRONT.it.yml"
 printf 'fields:\n  field_photo: m\n  body:\n    value: Hi\n' >"$SITE/config/item.$JEREMY.yml"
@@ -151,14 +151,14 @@ else
 fi
 staged="$STUB_STATE/imported/site"
 if grep -q 'network network language.en.yml language.it.yml' "$STUB_STATE/imports" &&
-    grep -q '/site trovato-rs ' "$STUB_STATE/imports" && ! grep -qE '/site trovato-rs .*(item_type.(page|blog)|gather_query.blog_listing)' "$STUB_STATE/imports" &&
+    grep -q '/site trovato-rs ' "$STUB_STATE/imports" && ! grep -qE '/site trovato-rs .*(item_type.page|item_type.blog|gather_query.blog_listing)' "$STUB_STATE/imports" &&
     [ "$(tail -n 1 "$STUB_STATE/imports" | sed 's/^.*\/site\/docs/docs/')" = "docs trovato-rs item.one.yml redirect.one.yml url_alias.b.yml " ] &&
     [ -e "$staged/item_type.docs.yml" ] && [ -e "$staged/item_type.front_page.yml" ] && [ -e "$staged/variable.llms_txt.yml" ]; then
     pass "the languages go to the network, then the config and the docs to the site, without the network's types"
 else
     fail "the languages go to the network, then the config and the docs to the site"; sed 's/^/     /' "$STUB_STATE/imports"
 fi
-if grep -qx 'query_id: site.blog_listing' "$staged/gather_query.site.blog_listing.yml" && grep -qx 'label: Blog' "$staged/gather_query.site.blog_listing.yml" &&
+if grep -qx 'query_id: site.blog_listing' "$staged/gather_query.site.blog_listing.yml" && grep -qx 'label: Blog posts' "$staged/gather_query.site.blog_listing.yml" &&
     grep -qx 'value: Trovato' "$staged/variable.site_name.yml" && grep -qx 'alias: /blog' "$staged"/url_alias.0193b000-0004-7003-*.yml; then
     pass "the blog listing is loaded under the site's name, with its address, and the site has its own name"
 else

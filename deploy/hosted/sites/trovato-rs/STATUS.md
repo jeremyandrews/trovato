@@ -1,8 +1,8 @@
 # trovato.rs on the hosted network: what differs from the standalone site
 
 Checked 2026-12-22 by BG85e on local hosted networks brought up from
-`deploy/hosted/studio/compose.yaml`, with kernel release 0.107.0 and with an
-image built from `main` at `48c0dd2a`, trovato-site at
+`deploy/hosted/studio/compose.yaml`, with kernel release 0.107.0 and with
+`main` at `48c0dd2a` (built here, and as published), trovato-site at
 `ecca4c93c60613f0241b55c2cdd9ff8369df5a50` (the commit `setup.sh` pins) and the
 stock theme. The site was loaded with `deploy/aws/scripts/load-network.sh`,
 once onto a new network and once over the site the previous `setup.sh` left.

@@ -121,8 +121,8 @@ case "$1 $2" in
 "config import") echo "$(basename "$3") ${5:-network}: $(cd "$3" && ls | tr '\n' ' ')" >>"$STATE/imports" ;;
 "config export") mkdir -p "$3" ;;
 "plugin list")
-    for p in blog seo search contact scheduled_publishing redirects comments spam media image_styles; do
-        echo "trovato_$p 0.107.0 enabled yes 0"
+    for p in trovato_blog trovato_seo trovato_search trovato_contact trovato_scheduled_publishing trovato_redirects trovato_comments trovato_spam trovato_media trovato_image_styles; do
+        echo "$p 0.107.0 enabled yes 0"
     done ;;
 "site member") printf 'alice\talice@example.invalid\towner\n' ;;
 site\ *) ;;

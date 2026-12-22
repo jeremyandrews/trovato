@@ -188,15 +188,16 @@ for file in "$WORK"/site/url_alias.*.yml "$WORK"/site/docs/url_alias.*.yml; do
     grep -q "^changed:" "$file" || printf "\nchanged: 1785542400\n" >>"$file"
 done
 
-# A site loaded before trovato-site dropped its plugin holds three gathers
+# A site loaded before trovato-site dropped its plugin holds gathers
 # under the plugin's name. One still claims the news feed's path, which
 # refuses the whole import. No command deletes a gather, so each one the site
 # has is replaced by an empty one with no feed and no address; the site's
 # owner may delete them at /admin/gather.
 run config export "$STAGE/held" --site "$SITE_MACHINE" >/dev/null
-for query in news_listing blog_archive docs_index; do
-    file="gather_query.trovato_site.$query.yml"
-    "${EXEC[@]}" test -e "$STAGE/held/$file" || continue
+held=$("${EXEC[@]}" ls "$STAGE/held" </dev/null)
+for file in $(grep '^gather_query\.trovato_site\.' <<<"$held" || true); do
+    query=${file#gather_query.trovato_site.}
+    query=${query%.yml}
     cat >"$WORK/retired/$file" <<EOF
 query_id: trovato_site.$query
 label: Retired
