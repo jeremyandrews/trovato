@@ -432,7 +432,7 @@ fn print_plan(
     list(out, &plan.reduced)?;
     writeln!(
         out,
-        "not run on this pull request ({}; the daily run on main runs each test within seven days):",
+        "not run on this pull request ({}; the daily run on main runs those of them the full selection holds, a slice a day):",
         plan.left.len()
     )?;
     list(out, &plan.left)?;
