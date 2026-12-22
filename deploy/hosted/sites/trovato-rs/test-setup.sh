@@ -19,7 +19,9 @@ fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); sed 's/^/     /' "$WORK/log"; }
 # plugin/<name> (status), policy/<name>, on/<site>/<plugin>, imports; on_disk
 # lists plugins found but not installed, not_on_disk installed ones whose
 # module is gone; role/<site>/<role> a permission a line; old_roles (kernel
-# 0.107.0) has no `site role list`; held/ what an export of the site writes.
+# 0.107.0) has no `site role list` and no `site static`; held/ what an export of
+# the site writes; languages/ the network's own languages; static/<site>/ a
+# site's static files, and static_writes a line for each one stored.
 cat >"$WORK/trovato" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -42,6 +44,14 @@ case "$1 $2" in
     fi
     mkdir -p "$S/role/$4"; touch "$S/role/$4/$5"
     grep -qx "$7" "$S/role/$4/$5" || echo "$7" >>"$S/role/$4/$5" ;;
+"site static")
+    [ ! -f "$S/old_roles" ] || { echo "error: unrecognized subcommand 'static'" >&2; exit 2; }
+    [ "$3" != --help ] || exit 0
+    [ "$3" = import ] && [ -d "$5" ] || exit 1
+    (cd "$5" && find . -type f | sort) | while read -r f; do
+        cmp -s "$5/$f" "$S/static/$4/$f" || echo "$f" >>"$S/static_writes"
+    done
+    rm -rf "$S/static/$4"; mkdir -p "$S/static"; cp -R "$5" "$S/static/$4" ;;
 "site plugin")
     [ -f "$S/plugin/$5" ] || { echo "Error: plugin \"$5\" is not installed" >&2; exit 1; }
     [ "$(cat "$S/policy/$5" 2>/dev/null || echo required)" != required ] ||
@@ -66,9 +76,11 @@ case "$1 $2" in
 "config import")
     [ -d "$3" ] || { echo "Error: no such directory $3" >&2; exit 1; }
     echo "$3 ${5:-network} $(cd "$3" && ls | tr '\n' ' ')" >>"$S/imports"
-    rm -rf "$S/imported/$(basename "$3")"; mkdir -p "$S/imported"; cp -R "$3" "$S/imported/" ;;
+    rm -rf "$S/imported/$(basename "$3")"; mkdir -p "$S/imported"; cp -R "$3" "$S/imported/"
+    [ -n "${5:-}" ] || cp "$3"/language.*.yml "$S/languages/" ;;
 "config export")
-    mkdir -p "$3"; [ ! -d "$S/held" ] || cp "$S"/held/* "$3/" ;;
+    mkdir -p "$3"
+    if [ -z "${5:-}" ]; then cp "$S"/languages/* "$3/"; elif [ -d "$S/held" ]; then cp "$S"/held/* "$3/"; fi ;;
 *) echo "stub: unexpected $*" >&2; exit 1 ;;
 esac
 SH
@@ -80,7 +92,17 @@ SITE="$WORK/site"
 FRONT=0193b000-0000-7000-8000-000000000001
 JEREMY=0193b000-0003-7000-8000-000000000009
 mkdir -p "$SITE/config/docs"
-for f in language.en.yml language.it.yml item_type.blog.yml item_type.page.yml \
+printf 'id: en\nlabel: English\nis_default: true\nweight: 0\n' >"$SITE/config/language.en.yml"
+printf 'id: it\nlabel: Italiano\nis_default: false\nweight: 10\n' >"$SITE/config/language.it.yml"
+mkdir -p "$SITE/static/art/inline" "$SITE/static/css" "$SITE/static/js" "$SITE/static/fonts" "$SITE/static/docs/raw"
+echo '<svg/>' >"$SITE/static/art/icon.svg"
+echo '# Install' >"$SITE/static/docs/raw/install.md"
+for f in art/inline/hero.svg art/inline/hero.html css/site.css js/x.js fonts/OFL.txt fonts/a.woff2 page.html; do
+    echo x >"$SITE/static/$f"
+done
+echo '*.ignored.txt' >"$SITE/.gitignore"
+echo x >"$SITE/static/local.ignored.txt"
+for f in item_type.blog.yml item_type.page.yml \
     item_type.news.yml item_type.docs.yml item_type.front_page.yml variable.llms_txt.yml docs/item.one.yml docs/redirect.one.yml; do
     echo "id: $f" >"$SITE/config/$f"
 done
@@ -109,6 +131,8 @@ fresh() {
     echo site_choice >"$STUB_STATE/policy/trovato_comments"
     echo disabled >"$STUB_STATE/plugin/trovato_search"
     printf 'trovato_contact\ntrovato_spam\n' >"$STUB_STATE/on_disk"
+    mkdir "$STUB_STATE/languages"
+    printf 'id: en\nlabel: English\ndirection: ltr\nis_default: true\nweight: 0\n' >"$STUB_STATE/languages/language.en.yml"
     mkdir -p "$STUB_STATE/role/trovato-rs"; touch "$STUB_STATE/role/trovato-rs/anonymous" "$STUB_STATE/role/trovato-rs/authenticated"
 }
 
@@ -150,7 +174,7 @@ else
     fail "the site's visitors may use the contact form"
 fi
 staged="$STUB_STATE/imported/site"
-if grep -q 'network network language.en.yml language.it.yml' "$STUB_STATE/imports" &&
+if grep -q 'network network language.it.yml $' "$STUB_STATE/imports" &&
     grep -q '/site trovato-rs ' "$STUB_STATE/imports" && ! grep -qE '/site trovato-rs .*(item_type.page|item_type.blog|gather_query.blog_listing)' "$STUB_STATE/imports" &&
     [ "$(tail -n 1 "$STUB_STATE/imports" | sed 's/^.*\/site\/docs/docs/')" = "docs trovato-rs item.one.yml redirect.one.yml url_alias.b.yml " ] &&
     [ -e "$staged/item_type.docs.yml" ] && [ -e "$staged/item_type.front_page.yml" ] && [ -e "$staged/variable.llms_txt.yml" ]; then
@@ -183,11 +207,55 @@ else
     fail "nothing is retired on a new site, and the checkout is untouched"
 fi
 
+if [ "$(cd "$STUB_STATE/static/trovato-rs" && find . -type f | sort | tr '\n' ' ')" = "./art/icon.svg ./docs/raw/install.md " ] &&
+    grep -qx '# Install' "$STUB_STATE/static/trovato-rs/docs/raw/install.md"; then
+    pass "the site's images and documents are imported, without its styles, scripts, fonts, markup or untracked files"
+else
+    fail "the site's images and documents are imported, and nothing else"
+fi
+if grep -qx 'weight: 1' "$STUB_STATE/languages/language.it.yml" && grep -qx 'is_default: false' "$STUB_STATE/languages/language.it.yml"; then
+    pass "a network without Italian gets it last"
+else
+    fail "a network without Italian gets it last"
+fi
+
 state >"$WORK/before"
 if setup && state | diff "$WORK/before" - >/dev/null; then
-    pass "a second run changes no site, domain or plugin state"
+    pass "a second run changes no site, domain, plugin, language or static file"
 else
-    fail "a second run changes no site, domain or plugin state"
+    fail "a second run changes no site, domain, plugin, language or static file"
+fi
+
+mkdir "$WORK/bin"
+cat >"$WORK/bin/git" <<EOF
+#!/bin/bash
+case " \$* " in *" ls-files "*) printf 'static/art/icon.svg\\0'; exit 128 ;; esac
+exec "$(command -v git)" "\$@"
+EOF
+chmod +x "$WORK/bin/git"
+cp -R "$STUB_STATE/static" "$WORK/static-before"
+if ! PATH="$WORK/bin:$PATH" setup && diff -r "$WORK/static-before" "$STUB_STATE/static" >>"$WORK/log"; then
+    pass "a listing of the static files that fails stops the run and removes none"
+else
+    fail "a listing of the static files that fails stops the run and removes none"
+fi
+
+fresh
+printf 'id: it\nlabel: Italiano\ndirection: ltr\nis_default: true\nweight: -5\n' >"$STUB_STATE/languages/language.it.yml"
+printf 'id: en\nlabel: Inglese\ndirection: ltr\nis_default: false\nweight: 7\n' >"$STUB_STATE/languages/language.en.yml"
+cp -R "$STUB_STATE/languages" "$WORK/languages"
+if setup && diff -r "$WORK/languages" "$STUB_STATE/languages" >>"$WORK/log" && ! grep -q ' network ' "$STUB_STATE/imports"; then
+    pass "a network that has both languages keeps them as they are, in its own order"
+else
+    fail "a network that has both languages keeps them as they are, in its own order"
+fi
+
+fresh
+printf 'id: de\nlabel: Deutsch\ndirection: ltr\nis_default: false\nweight: 40\n' >"$STUB_STATE/languages/language.de.yml"
+if setup && grep -qx 'weight: 41' "$STUB_STATE/languages/language.it.yml" && grep -qx 'weight: 40' "$STUB_STATE/languages/language.de.yml"; then
+    pass "Italian goes after every language the network has"
+else
+    fail "Italian goes after every language the network has"
 fi
 
 fresh
@@ -201,10 +269,16 @@ fi
 
 fresh
 rm "$STUB_STATE"/role/trovato-rs/*; touch "$STUB_STATE/role/trovato-rs/anonymous user" "$STUB_STATE/role/trovato-rs/authenticated user" "$STUB_STATE/old_roles"
-if setup && [ "$(cat "$STUB_STATE/role/trovato-rs/anonymous user")" = "access site-wide contact form" ] && [ ! -e "$STUB_STATE/role/trovato-rs/anonymous" ]; then
+if ! setup && [ "$(cat "$STUB_STATE/role/trovato-rs/anonymous user")" = "access site-wide contact form" ] && [ ! -e "$STUB_STATE/role/trovato-rs/anonymous" ]; then
     pass "kernel 0.107.0's names of the two visitor roles are used where it runs"
 else
     fail "kernel 0.107.0's names of the two visitor roles are used where it runs"
+fi
+if [ "$(tail -n 1 "$WORK/log")" = "setup.sh: done, except for: static files" ] &&
+    grep -q '/site/docs trovato-rs ' "$STUB_STATE/imports" && [ -f "$STUB_STATE/on/trovato-rs/trovato_search" ]; then
+    pass "a kernel without the static file command still loads the rest, and says what is left out"
+else
+    fail "a kernel without the static file command still loads the rest, and says what is left out"
 fi
 
 fresh
@@ -241,12 +315,19 @@ fi
 
 fresh
 echo changed >"$SITE/config/item_type.news.yml"
-if ! setup && grep -q 'with config/ unchanged' "$WORK/log" && [ ! -d "$STUB_STATE/site/trovato-rs" ]; then
+if ! setup && grep -q 'with config/ and static/ unchanged' "$WORK/log" && [ ! -d "$STUB_STATE/site/trovato-rs" ]; then
     pass "a checkout whose config differs from the pinned commit is refused before any change"
 else
     fail "a checkout whose config differs from the pinned commit is refused before any change"
 fi
 git -C "$SITE" checkout -q -- config
+echo changed >"$SITE/static/art/icon.svg"
+if ! setup && grep -q 'with config/ and static/ unchanged' "$WORK/log" && [ ! -d "$STUB_STATE/site/trovato-rs" ]; then
+    pass "a checkout whose static files differ from the pinned commit is refused before any change"
+else
+    fail "a checkout whose static files differ from the pinned commit is refused before any change"
+fi
+git -C "$SITE" checkout -q -- static
 
 if [ "$FAILS" -ne 0 ]; then
     echo "$FAILS failed"

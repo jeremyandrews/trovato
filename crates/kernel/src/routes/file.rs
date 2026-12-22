@@ -226,13 +226,17 @@ pub(crate) async fn served_file_cache_control(
 /// a crash can leave behind and which have no `file_managed` row, so the
 /// access check would otherwise treat them as unmanaged files anyone may fetch;
 /// and an import job's upload, `.trovato-import-*` (`import::job`), a site's
-/// whole content export, private until the job removes it.
+/// whole content export, private until the job removes it. So is a site's own
+/// static file, which has no `file_managed` row either and answers at its
+/// `/static/` address on its own site only ([`crate::file::site_static`]).
 pub(crate) fn is_original_upload_path(path: &str) -> bool {
-    !path.split('/').next().is_some_and(|first| {
-        first.eq_ignore_ascii_case("styles") || first.eq_ignore_ascii_case("data-export")
-    }) && path
-        .split('/')
-        .all(|c| !c.is_empty() && c != "." && !is_working_name(c))
+    !crate::file::site_static::is_object_key(path)
+        && !path.split('/').next().is_some_and(|first| {
+            first.eq_ignore_ascii_case("styles") || first.eq_ignore_ascii_case("data-export")
+        })
+        && path
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && !is_working_name(c))
 }
 
 /// Whether a path with no `file_managed` row may be served as an unmanaged
