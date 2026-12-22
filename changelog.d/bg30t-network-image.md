@@ -1,0 +1,1 @@
+The AWS `network` site runs an image with AgriturismoPuro's current plugins and theme, over the same `0b9fe92c` kernel: photos open in a viewer, a bar stays while a guest scrolls, the floor plan fits a phone, and House rules, Amenities and Privacy have no Comments section.
