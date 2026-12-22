@@ -112,25 +112,32 @@ if FAKE_NO_DEPLOYMENT=1 run network; then bad "a site with no servers"; else gre
 if run network --trovato-rs "$WORK/checkout"; then bad "missing owner argument"; else ok "a missing owner argument is refused"; fi
 
 # 7. The stock site, end to end: the real setup.sh, through the same exec
-# prefix, imports the site's config and then its docs into the site, and names
-# no plugin that is not in the kernel image.
+# prefix, adds the language the network lacks, imports the site's config, its
+# docs and then its static files into the site, and names no plugin that is not
+# in the kernel image.
 cat >"$WORK/server/trovato" <<'SH'
 #!/usr/bin/env bash
 echo "trovato $*" >>"$STATE/calls"
 case "$1 $2" in
 "config import") echo "$(basename "$3") ${5:-network}: $(cd "$3" && ls | tr '\n' ' ')" >>"$STATE/imports" ;;
-"config export") mkdir -p "$3" ;;
+"config export")
+    mkdir -p "$3"
+    [[ -n "${5:-}" ]] || printf 'id: en\nis_default: true\nweight: 0\n' >"$3/language.en.yml" ;;
 "plugin list")
     for p in trovato_blog trovato_seo trovato_search trovato_contact trovato_scheduled_publishing trovato_redirects trovato_comments trovato_spam trovato_media trovato_image_styles; do
         echo "$p 0.107.0 enabled yes 0"
     done ;;
 "site member") printf 'alice\talice@example.invalid\towner\n' ;;
+"site static") [[ "$3" != import ]] || echo "static $4: $(cd "$5" && find . -type f)" >>"$STATE/imports" ;;
 site\ *) ;;
 *) echo "stub trovato: unexpected $*" >&2; exit 1 ;;
 esac
 SH
 stock="$WORK/stock"
-mkdir -p "$stock/config/docs"
+mkdir -p "$stock/config/docs" "$stock/static/art" "$stock/static/css"
+echo '<svg/>' >"$stock/static/art/icon.svg"
+echo 'a {}' >"$stock/static/css/site.css"
+printf 'id: it\nis_default: false\nweight: 10\n' >"$stock/config/language.it.yml"
 for f in language.en item_type.blog item_type.page item_type.docs item_type.news item_type.front_page gather_query.site.front_listing \
     variable.llms_txt variable.site_front_page docs/redirect.a docs/url_alias.a url_alias.a; do
     echo "id: $f" >"$stock/config/$f.yml"
@@ -145,11 +152,12 @@ git -C "$stock" -c user.name=t -c user.email=t@example.invalid commit -qm site
 : >"$STATE/imports"
 if env -u SETUP_SCRIPT TROVATO_SITE_REV="$(git -C "$stock" rev-parse HEAD)" bash "$HERE/load-network.sh" network --trovato-rs "$stock" alice >"$WORK/log" 2>&1 &&
     [[ "$(sed -n 1p "$STATE/imports")" == *"item.0193a5a0"* ]] &&
-    [[ "$(sed -n 2p "$STATE/imports")" == "network network: language.en.yml " ]] &&
+    [[ "$(sed -n 2p "$STATE/imports")" == "network network: language.it.yml " ]] &&
     [[ "$(sed -n 3p "$STATE/imports")" == "site trovato-rs: "*gather_query.site.front_listing.yml*"item_type.docs.yml item_type.front_page.yml item_type.news.yml"*variable.llms_txt.yml* ]] &&
     [[ "$(sed -n 4p "$STATE/imports")" == "docs trovato-rs: redirect.a.yml url_alias.a.yml " ]] &&
+    [[ "$(sed -n 5p "$STATE/imports")" == "static trovato-rs: ./art/icon.svg" ]] &&
     ! grep -q 'plugin install' "$STATE/calls"; then
-    ok "the stock site loads through the pod: the network, its languages, the site's config, then its docs"
+    ok "the stock site loads through the pod: the network, the language it lacks, the site's config, its docs, then its static files"
 else bad "the stock site through the real setup.sh"; cat "$STATE/imports"; fi
 
 echo
