@@ -18,7 +18,8 @@ fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); sed 's/^/     /' "$WORK/log"; }
 # The stand in. State: site/<name>/owner, site/<name>/domains,
 # plugin/<name> (status), policy/<name>, on/<site>/<plugin>, imports; on_disk
 # lists plugins found but not installed, not_on_disk installed ones whose
-# module is gone.
+# module is gone; role/<site>/<role> a permission a line; old_roles (kernel
+# 0.107.0) has no `site role list`; held/ what an export of the site writes.
 cat >"$WORK/trovato" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -30,8 +31,17 @@ case "$1 $2" in
 "site member")
     printf '%s\t%s@example.invalid\towner\n' "$(cat "$S/site/$4/owner")" "$(cat "$S/site/$4/owner")" ;;
 "site domain")
+    if [ "$3" = primary ]; then echo "$5" >"$S/site/$4/primary"; exit 0; fi
     ! grep -qx "$5" "$S/site/$4/domains" || { echo "Error: $5 is already a domain of $4" >&2; exit 1; }
     echo "$5" >>"$S/site/$4/domains" ;;
+"site role")
+    # The built in roles exist; any other name would add a role.
+    if [ "$3" = list ]; then
+        [ ! -f "$S/old_roles" ] || { echo "error: unrecognized subcommand 'list'" >&2; exit 2; }
+        [ -f "$S/role/$4/$5" ]; exit
+    fi
+    mkdir -p "$S/role/$4"; touch "$S/role/$4/$5"
+    grep -qx "$7" "$S/role/$4/$5" || echo "$7" >>"$S/role/$4/$5" ;;
 "site plugin")
     [ -f "$S/plugin/$5" ] || { echo "Error: plugin \"$5\" is not installed" >&2; exit 1; }
     [ "$(cat "$S/policy/$5" 2>/dev/null || echo required)" != required ] ||
@@ -55,61 +65,122 @@ case "$1 $2" in
     echo "$4" >"$S/policy/$3" ;;
 "config import")
     [ -d "$3" ] || { echo "Error: no such directory $3" >&2; exit 1; }
-    echo "$3 ${5:-network} $(cd "$3" && ls | tr '\n' ' ')" >>"$S/imports" ;;
+    echo "$3 ${5:-network} $(cd "$3" && ls | tr '\n' ' ')" >>"$S/imports"
+    rm -rf "$S/imported/$(basename "$3")"; mkdir -p "$S/imported"; cp -R "$3" "$S/imported/" ;;
+"config export")
+    mkdir -p "$3"; [ ! -d "$S/held" ] || cp "$S"/held/* "$3/" ;;
 *) echo "stub: unexpected $*" >&2; exit 1 ;;
 esac
 SH
 chmod +x "$WORK/trovato"
 
-# A trovato-site checkout and the catalogue pinning it.
+# A trovato-site checkout, with the files setup.sh rewrites in the shape
+# trovato-site has them.
 SITE="$WORK/site"
-mkdir -p "$SITE/plugins/trovato_site" "$SITE/config/docs"
-touch "$SITE/plugins/trovato_site/trovato_site.info.toml"
+FRONT=0193b000-0000-7000-8000-000000000001
+JEREMY=0193b000-0003-7000-8000-000000000009
+mkdir -p "$SITE/config/docs"
 for f in language.en.yml language.it.yml item_type.blog.yml item_type.page.yml \
-    gather_query.blog_listing.yml item_type.news.yml docs/item.one.yml; do
+    item_type.news.yml item_type.docs.yml item_type.front_page.yml variable.llms_txt.yml docs/item.one.yml docs/redirect.one.yml; do
     echo "id: $f" >"$SITE/config/$f"
 done
+printf 'id: a\ncreated: 1\n' >"$SITE/config/url_alias.a.yml"
+printf 'id: b\ncreated: 1\nchanged: 2\n' >"$SITE/config/docs/url_alias.b.yml"
+printf 'query_id: blog_listing\nlabel: Blog\n' >"$SITE/config/gather_query.blog_listing.yml"
+printf 'id: x\nfields:\n  body: |\n    <p>One</p>\n\n    <p>Two</p>\n  proof: |\n    <section>\n      <a>\n    </section>\n' >"$SITE/config/item.$FRONT.yml"
+printf '{\n  "fields": {\n    "body": "<p>Uno</p>",\n    "proof": "<a href=\\"/it\\">Due</a>"\n  }\n}\n' >"$SITE/config/item_translation.$FRONT.it.yml"
+printf 'fields:\n  field_photo: m\n  body:\n    value: Hi\n' >"$SITE/config/item.$JEREMY.yml"
 git -C "$SITE" init -q
 git -C "$SITE" add .
 git -C "$SITE" -c user.name=t -c user.email=t@example.invalid commit -qm site
-printf '[[plugin]]\nname = "trovato_site"\ngit = "x"\nrev = "%s"\npackage = "trovato_site"\n' \
-    "$(git -C "$SITE" rev-parse HEAD)" >"$WORK/catalogue.toml"
+REV=$(git -C "$SITE" rev-parse HEAD)
 
-# fresh: an install with an `operator`, the ten in tree plugins enabled
-# (comments site_choice) and trovato_site on disk, not installed.
+# fresh: an install with the ten in tree plugins the site uses as a new network
+# has them: three off (search disabled, contact and spam not installed), the
+# rest enabled (comments site_choice).
 fresh() {
     export STUB_STATE="$WORK/state"
     rm -rf "$STUB_STATE"
     mkdir -p "$STUB_STATE/site/default" "$STUB_STATE/plugin" "$STUB_STATE/policy"
-    for p in trovato_blog trovato_seo trovato_search trovato_contact trovato_scheduled_publishing \
-        trovato_redirects trovato_comments trovato_spam trovato_media trovato_image_styles; do
+    for p in trovato_blog trovato_seo trovato_scheduled_publishing trovato_redirects trovato_comments \
+        trovato_media trovato_image_styles; do
         echo enabled >"$STUB_STATE/plugin/$p"
     done
     echo site_choice >"$STUB_STATE/policy/trovato_comments"
-    echo trovato_site >"$STUB_STATE/on_disk"
+    echo disabled >"$STUB_STATE/plugin/trovato_search"
+    printf 'trovato_contact\ntrovato_spam\n' >"$STUB_STATE/on_disk"
+    mkdir -p "$STUB_STATE/role/trovato-rs"; touch "$STUB_STATE/role/trovato-rs/anonymous" "$STUB_STATE/role/trovato-rs/authenticated"
 }
 
 setup() {
-    CATALOGUE="$WORK/catalogue.toml" TROVATO_BIN="$WORK/trovato" "$SETUP" "$SITE" "${1:-operator}" >"$WORK/log" 2>&1
+    TROVATO_SITE_REV="$REV" TROVATO_BIN="$WORK/trovato" "$SETUP" "$SITE" "${1:-operator}" >"$WORK/log" 2>&1
 }
 
 # state: every file of the stand in's state but the import log, with contents.
-state() { (cd "$STUB_STATE" && find . -type f ! -name imports | sort | while read -r f; do echo "$f: $(cat "$f")"; done); }
+state() { (cd "$STUB_STATE" && find . -type f ! -name imports ! -path './imported/*' | sort | while read -r f; do echo "$f: $(cat "$f")"; done); }
 
 fresh
-if setup && [ "$(cat "$STUB_STATE/policy/trovato_site")" = operator_assigned ] &&
-    [ -f "$STUB_STATE/on/trovato-rs/trovato_site" ] && [ ! -e "$STUB_STATE/on/default/trovato_site" ] &&
-    [ "$(cat "$STUB_STATE/plugin/trovato_site")" = enabled ]; then
-    pass "trovato_site is installed, operator assigned and on trovato-rs alone"
+only_here=1
+setup || only_here=0
+for p in trovato_search trovato_contact trovato_spam; do
+    [ "$(cat "$STUB_STATE/policy/$p")" = operator_assigned ] && [ "$(cat "$STUB_STATE/plugin/$p")" = enabled ] &&
+        [ -f "$STUB_STATE/on/trovato-rs/$p" ] && [ ! -e "$STUB_STATE/on/default/$p" ] || only_here=0
+done
+if [ "$only_here" = 1 ]; then
+    pass "a plugin the network does not run is enabled, operator assigned and on trovato-rs alone"
 else
-    fail "trovato_site is installed, operator assigned and on trovato-rs alone"
+    fail "a plugin the network does not run is enabled, operator assigned and on trovato-rs alone"
 fi
-if grep -q 'network network language.en.yml language.it.yml' "$STUB_STATE/imports" &&
-    grep -q '/site trovato-rs ' "$STUB_STATE/imports" && ! grep '/site trovato-rs ' "$STUB_STATE/imports" | grep -q item_type.page &&
-    grep -q '/site/docs trovato-rs item.one.yml' "$STUB_STATE/imports"; then
-    pass "the languages go to the network, the config and docs to the site, without the network's types"
+if [ ! -e "$STUB_STATE/policy/trovato_blog" ] && [ "$(cat "$STUB_STATE/policy/trovato_comments")" = site_choice ] &&
+    [ -f "$STUB_STATE/on/trovato-rs/trovato_comments" ]; then
+    pass "a plugin the network runs keeps its policy"
 else
-    fail "the languages go to the network, the config and docs to the site"; sed 's/^/     /' "$STUB_STATE/imports"
+    fail "a plugin the network runs keeps its policy"
+fi
+if [ "$(cat "$STUB_STATE/site/trovato-rs/primary")" = trovato.rs ]; then
+    pass "trovato.rs is the site's primary domain"
+else
+    fail "trovato.rs is the site's primary domain"
+fi
+if [ "$(cat "$STUB_STATE/role/trovato-rs/anonymous")" = "access site-wide contact form" ] &&
+    [ "$(cat "$STUB_STATE/role/trovato-rs/authenticated")" = "access site-wide contact form" ] &&
+    [ ! -e "$STUB_STATE/role/trovato-rs/anonymous user" ]; then
+    pass "the site's visitors may use the contact form"
+else
+    fail "the site's visitors may use the contact form"
+fi
+staged="$STUB_STATE/imported/site"
+if grep -q 'network network language.en.yml language.it.yml' "$STUB_STATE/imports" &&
+    grep -q '/site trovato-rs ' "$STUB_STATE/imports" && ! grep -qE '/site trovato-rs .*(item_type.(page|blog)|gather_query.blog_listing)' "$STUB_STATE/imports" &&
+    [ "$(tail -n 1 "$STUB_STATE/imports" | sed 's/^.*\/site\/docs/docs/')" = "docs trovato-rs item.one.yml redirect.one.yml url_alias.b.yml " ] &&
+    [ -e "$staged/item_type.docs.yml" ] && [ -e "$staged/item_type.front_page.yml" ] && [ -e "$staged/variable.llms_txt.yml" ]; then
+    pass "the languages go to the network, then the config and the docs to the site, without the network's types"
+else
+    fail "the languages go to the network, then the config and the docs to the site"; sed 's/^/     /' "$STUB_STATE/imports"
+fi
+if grep -qx 'query_id: site.blog_listing' "$staged/gather_query.site.blog_listing.yml" && grep -qx 'label: Blog' "$staged/gather_query.site.blog_listing.yml" &&
+    grep -qx 'value: Trovato' "$staged/variable.site_name.yml" && grep -qx 'alias: /blog' "$staged"/url_alias.0193b000-0004-7003-*.yml; then
+    pass "the blog listing is loaded under the site's name, with its address, and the site has its own name"
+else
+    fail "the blog listing is loaded under the site's name"
+fi
+printf 'id: x\nfields:\n  body:\n    format: full_html\n    value: |\n      <p>One</p>\n\n      <p>Two</p>\n  proof:\n    format: full_html\n    value: |\n      <section>\n        <a>\n      </section>\n' >"$WORK/front"
+printf '{\n  "fields": {\n    "body": {"format": "full_html", "value": "<p>Uno</p>"},\n    "proof": {"format": "full_html", "value": "<a href=\\"/it\\">Due</a>"}\n  }\n}\n' >"$WORK/front.it"
+if diff "$WORK/front" "$staged/item.$FRONT.yml" >>"$WORK/log" && diff "$WORK/front.it" "$staged/item_translation.$FRONT.it.yml" >>"$WORK/log"; then
+    pass "the front page's fields get a text format, in both languages"
+else
+    fail "the front page's fields get a text format, in both languages"
+fi
+if ! grep -q field_photo "$staged/item.$JEREMY.yml" && grep -qx 'changed: 1785542400' "$staged/url_alias.a.yml" &&
+    [ "$(grep -c '^changed:' "$staged/docs/url_alias.b.yml")" = 1 ]; then
+    pass "the photo the network's page type cannot hold is left out, and every alias says when it changed"
+else
+    fail "the photo is left out, and every alias says when it changed"
+fi
+if ! grep -q '/retired ' "$STUB_STATE/imports" && [ -z "$(git -C "$SITE" status --porcelain)" ]; then
+    pass "nothing is retired on a new site, and the checkout is untouched"
+else
+    fail "nothing is retired on a new site, and the checkout is untouched"
 fi
 
 state >"$WORK/before"
@@ -129,22 +200,40 @@ else
 fi
 
 fresh
-touch "$STUB_STATE/fail_policy"
-if ! setup && [ "$(cat "$STUB_STATE/plugin/trovato_site")" = disabled ]; then
-    pass "a policy that cannot be stored leaves trovato_site disabled, not required"
+rm "$STUB_STATE"/role/trovato-rs/*; touch "$STUB_STATE/role/trovato-rs/anonymous user" "$STUB_STATE/role/trovato-rs/authenticated user" "$STUB_STATE/old_roles"
+if setup && [ "$(cat "$STUB_STATE/role/trovato-rs/anonymous user")" = "access site-wide contact form" ] && [ ! -e "$STUB_STATE/role/trovato-rs/anonymous" ]; then
+    pass "kernel 0.107.0's names of the two visitor roles are used where it runs"
 else
-    fail "a policy that cannot be stored leaves trovato_site disabled, not required"
-fi
-rm "$STUB_STATE/fail_policy"
-if setup && [ "$(cat "$STUB_STATE/plugin/trovato_site")" = enabled ] && [ -f "$STUB_STATE/on/trovato-rs/trovato_site" ]; then
-    pass "the next run enables the disabled trovato_site once it is operator assigned"
-else
-    fail "the next run enables the disabled trovato_site once it is operator assigned"
+    fail "kernel 0.107.0's names of the two visitor roles are used where it runs"
 fi
 
 fresh
-echo enabled >"$STUB_STATE/plugin/trovato_site"; : >"$STUB_STATE/on_disk"; echo trovato_site >"$STUB_STATE/not_on_disk"
-if ! setup && grep -q 'trovato_site is not on this install' "$WORK/log" && [ ! -e "$STUB_STATE/policy/trovato_site" ]; then
+mkdir "$STUB_STATE/held"; touch "$STUB_STATE/held/gather_query.trovato_site.news_listing.yml"
+if setup && [ "$(ls "$STUB_STATE/imported/retired")" = gather_query.trovato_site.news_listing.yml ] &&
+    ! grep -q '^ *feed:' "$STUB_STATE/imported/retired/gather_query.trovato_site.news_listing.yml" &&
+    [ "$(grep -n '/retired trovato-rs' "$STUB_STATE/imports" | cut -d: -f1)" -lt "$(grep -n '/site trovato-rs' "$STUB_STATE/imports" | cut -d: -f1)" ]; then
+    pass "a gather left by the site's old plugin gives up its feed before the config that needs it"
+else
+    fail "a gather left by the site's old plugin gives up its feed before the config that needs it"
+fi
+
+fresh
+touch "$STUB_STATE/fail_policy"
+if ! setup && [ "$(cat "$STUB_STATE/plugin/trovato_search")" = disabled ]; then
+    pass "a policy that cannot be stored leaves the plugin disabled, not required"
+else
+    fail "a policy that cannot be stored leaves the plugin disabled, not required"
+fi
+rm "$STUB_STATE/fail_policy"
+if setup && [ "$(cat "$STUB_STATE/plugin/trovato_search")" = enabled ] && [ -f "$STUB_STATE/on/trovato-rs/trovato_search" ]; then
+    pass "the next run enables the disabled plugin once it is operator assigned"
+else
+    fail "the next run enables the disabled plugin once it is operator assigned"
+fi
+
+fresh
+echo enabled >"$STUB_STATE/plugin/trovato_search"; echo trovato_search >"$STUB_STATE/not_on_disk"
+if ! setup && grep -q 'trovato_search is not on this install' "$WORK/log" && [ ! -e "$STUB_STATE/policy/trovato_search" ]; then
     pass "a plugin whose module is not on disk is not assigned"
 else
     fail "a plugin whose module is not on disk is not assigned"

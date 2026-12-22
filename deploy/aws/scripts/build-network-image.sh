@@ -5,23 +5,27 @@
 #
 #   deploy/aws/scripts/build-network-image.sh <site> <kernel image@sha256:digest>
 #
-# The kernel image ships only this repository's plugins. A hosted network's
-# site plugins (trovato_site for trovato.rs) are built by
-# deploy/hosted/build-catalogue.sh, and the install appends them to
-# PLUGINS_DIR: the Studio reference install mounts them from the host
-# (deploy/hosted/studio/README.md). A pod has no such directory, so here they
-# are a layer of the image: /app/plugins-extra, with
+# The kernel image ships only this repository's plugins, and that is all a
+# stock site needs (trovato.rs is one: its content and types are config). While
+# the catalogue lists no plugin, the network's image is the kernel image itself,
+# copied to the site's repository, digest and all.
+#
+# A hosted network whose site has a plugin of its own lists it in the
+# catalogue. deploy/hosted/build-catalogue.sh builds those plugins, and the
+# install appends them to PLUGINS_DIR: the Studio reference install mounts them
+# from the host (deploy/hosted/studio/README.md). A pod has no such directory,
+# so here they are a layer of the image: /app/plugins-extra, with
 # PLUGINS_DIR=/app/plugins:/app/plugins-extra. The layer only copies files,
 # so one build serves both architectures (the modules are WebAssembly).
 #
 # The tag names both inputs, the kernel digest and the catalogue file's
 # hash, so a rebuild of the same pair finds the image already there and
 # prints its digest without building. It prints the image by digest, for
-# add-site.sh and deploy.sh. Needs tofu, aws, jq, docker (with buildx), git,
-# cargo and the toolchains each catalogue entry asks for.
+# add-site.sh and deploy.sh. Needs tofu, aws, jq and docker (with buildx); git,
+# cargo and the toolchains each catalogue entry asks for, when there is one.
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
-need tofu aws jq docker git cargo shasum
+need tofu aws jq docker shasum
 
 site="${1:-}"
 kernel="${2:-}"
@@ -67,6 +71,17 @@ printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$registry" \
     "$(printf 'AWS:%s' "$token" | base64 | tr -d '\n')" >"$DOCKER_CONFIG/config.json"
 unset token
 
+# No entry: nothing to layer. Copy the kernel image, every architecture of it.
+if ! grep -qE '^[[:space:]]*\[\[plugin\]\]' "$CATALOGUE"; then
+    echo "== $repo:$tag: the kernel image, unchanged (the catalogue lists no plugin)" >&2
+    docker buildx imagetools create --tag "$repo:$tag" "$kernel" >&2
+    digest="$(existing)"
+    [[ "$digest" == sha256:* ]] || die "the copy to $repo:$tag left no image"
+    echo "$repo@$digest"
+    exit 0
+fi
+
+need git cargo
 context="$(mktemp -d "${TMPDIR:-/tmp}/network-image.XXXXXX")"
 trap 'rm -rf "$PRIVATE_DIR" "$context"' EXIT
 

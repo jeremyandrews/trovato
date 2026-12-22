@@ -1,39 +1,46 @@
 #!/usr/bin/env bash
-# Move trovato.rs onto a hosted network as the site `trovato-rs`, in the
-# standalone site's order: the site, its plugins, the network's languages,
-# then the site's config and its documentation into the site. A rerun changes
-# no site, domain or plugin state. It creates no secret: the owner is a new
-# account of the site, with no password, and a site another user owns is refused.
+# Move trovato.rs onto a hosted network as the site `trovato-rs`, in the order
+# its own docs/DEPLOY.md uses: the site, its plugins, its config, then its
+# documentation. The site is stock Trovato: every plugin it runs is in the
+# kernel image, and everything else is config. A rerun changes nothing. It
+# creates no secret: the owner is a new account of the site, with no password,
+# and a site another user owns is refused.
 #
 #   deploy/hosted/sites/trovato-rs/setup.sh <trovato-site checkout> <owner>
 #
-# The checkout must be trovato-site at the SHA deploy/hosted/catalogue.toml pins
-# (CATALOGUE names another file), with its config unchanged; build-catalogue.sh
-# put that commit's plugin on the install's PLUGINS_DIR. TROVATO_EXEC
-# is the command prefix that runs a program where the install's `trovato` runs
-# (default `env`: here); TROVATO_BIN the binary there. hosted.env.example has both.
-# Restart the server afterwards so it loads a newly installed plugin.
+# The checkout must be trovato-site at PINNED_REV below, with its config
+# unchanged. TROVATO_EXEC is the command prefix that runs a program where the
+# install's `trovato` runs (default `env`: here); TROVATO_BIN the binary
+# there. hosted.env.example has both. Restart the server afterwards, so it
+# loads a newly enabled plugin and reads the imported gathers and menus.
 set -euo pipefail
+
+# The trovato-site commit this script and STATUS.md were checked against. To
+# move it: check the new commit's config, plugin list (its scripts/run.sh) and
+# docs/DEPLOY.md against what is done here, run this on a local network, and
+# update STATUS.md. TROVATO_SITE_REV overrides it (test-setup.sh).
+PINNED_REV="${TROVATO_SITE_REV:-ecca4c93c60613f0241b55c2cdd9ff8369df5a50}"
 
 SITE="${1:?usage: setup.sh <trovato-site checkout> <owner>}"
 OWNER="${2:?usage: setup.sh <trovato-site checkout> <owner>}"
 read -r -a EXEC <<<"${TROVATO_EXEC:-env}"
 BIN="${TROVATO_BIN:-trovato}"
-CATALOGUE="${CATALOGUE:-$(cd "$(dirname "$0")/../.." && pwd)/catalogue.toml}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
 SITE_MACHINE=trovato-rs
 # The in tree plugins the standalone site enables (its scripts/run.sh).
 PLUGINS="trovato_blog trovato_seo trovato_search trovato_contact trovato_scheduled_publishing
 trovato_redirects trovato_comments trovato_spam trovato_media trovato_image_styles"
-# Files that change a definition the network owns (moderation and a photo field
-# on `page` and `blog`, a feed on `blog_listing`). A site import refuses the
-# whole directory over them, so they stay out and the site inherits the
-# network's; STATUS.md lists what that loses.
-NETWORK_HELD="item_type.blog.yml item_type.page.yml gather_query.blog_listing.yml"
+# Files that change an item type the network owns (moderation on both, a photo
+# field on `page`). A site import refuses the whole directory over them, so
+# they stay out and the site inherits the network's types; STATUS.md says what
+# that loses. gather_query.blog_listing.yml is of that kind too, and is loaded
+# under a name of the site's own instead (below).
+NETWORK_HELD=(item_type.blog.yml item_type.page.yml)
 INCOMPLETE=""
 
 run() {
     echo "+ trovato $*" >&2
-    "${EXEC[@]}" "$BIN" "$@"
+    "${EXEC[@]}" "$BIN" "$@" </dev/null
 }
 
 # accept <pattern> <command...>: run it; a failure whose output matches the
@@ -65,10 +72,8 @@ plugin_status() {
     esac
 }
 
-pinned=$(awk '/^[ \t]*\[\[plugin\]\]/ { mine = 0 } /^[ \t]*name[ \t]*=[ \t]*"trovato_site"/ { mine = 1 }
-    mine && /^[ \t]*rev[ \t]*=/ { gsub(/.*=[ \t]*"|".*/, ""); print }' "$CATALOGUE")
-[ "$(git -C "$SITE" rev-parse HEAD 2>/dev/null)" = "$pinned" ] && [ -z "$(git -C "$SITE" status --porcelain -- config)" ] || {
-    echo "setup.sh: $SITE must be a trovato-site checkout at $pinned (catalogue.toml) with config/ unchanged" >&2
+[ "$(git -C "$SITE" rev-parse HEAD 2>/dev/null)" = "$PINNED_REV" ] && [ -z "$(git -C "$SITE" status --porcelain -- config)" ] || {
+    echo "setup.sh: $SITE must be a trovato-site checkout at $PINNED_REV with config/ unchanged" >&2
     exit 1
 }
 
@@ -81,52 +86,149 @@ run site member list "$SITE_MACHINE" | awk -F'\t' -v o="$OWNER" '$1 == o && $3 =
 for domain in trovato.rs www.trovato.rs; do
     accept "$domain is already a domain of $SITE_MACHINE$" site domain add "$SITE_MACHINE" "$domain"
 done
+# The address the site's own links name: its canonical links, sitemap, feeds and
+# mail. trovato-rs.<BASE_DOMAIN> keeps answering.
+run site domain primary "$SITE_MACHINE" trovato.rs
 
-echo "== trovato_site: operator assigned, on $SITE_MACHINE only"
-status=$(plugin_status trovato_site)
-if [ "$status" = missing ]; then
-    echo "trovato_site is not on this install's PLUGINS_DIR or does not load (trovato plugin list says why): not assigned" >&2
-    INCOMPLETE="$INCOMPLETE trovato_site"
-else
-    # Until the policy is stored, a plugin enabled for the install counts as
-    # `required` on every site: should this step stop, it is disabled again.
-    trap 'run plugin disable trovato_site' EXIT
-    trap 'exit 130' INT TERM
-    if [ "$status" = "not installed" ]; then
-        run plugin install trovato_site
-    fi
-    run plugin policy trovato_site operator_assigned
-    trap - EXIT INT TERM
-    if [ "$status" = disabled ]; then
-        run plugin enable trovato_site
-    fi
-    # The network host is the site `default`; another site that was assigned
-    # it before cannot be listed from the CLI yet (STATUS.md).
-    run site plugin disable default trovato_site
-    run site plugin enable "$SITE_MACHINE" trovato_site
-fi
-
-echo "== the site's in tree plugins"
+echo "== the site's plugins"
+# A plugin the install does not run yet (trovato_search, trovato_contact and
+# trovato_spam are off on a new install) is made `operator_assigned` as it is
+# enabled, so it runs on this site and on no other, the network's own included.
+# One the install already runs keeps the policy the operator gave it.
 for plugin in $PLUGINS; do
     status=$(plugin_status "$plugin")
-    if [ "$status" != enabled ]; then
-        echo "$plugin is $status on this install: the operator enables it for the network (trovato plugin enable $plugin)" >&2
+    if [ "$status" = missing ]; then
+        echo "$plugin is not on this install's PLUGINS_DIR or does not load (trovato plugin list says why)" >&2
         INCOMPLETE="$INCOMPLETE $plugin"
         continue
+    fi
+    if [ "$status" != enabled ]; then
+        # Until the policy is stored, a plugin enabled for the install counts
+        # as `required` on every site: should this step stop, it is disabled
+        # again.
+        trap 'run plugin disable "$plugin"' EXIT
+        trap 'exit 130' INT TERM
+        if [ "$status" = "not installed" ]; then
+            run plugin install "$plugin"
+        fi
+        run plugin policy "$plugin" operator_assigned
+        trap - EXIT INT TERM
+        if [ "$status" = disabled ]; then
+            run plugin enable "$plugin"
+        fi
     fi
     accept "$plugin is required: it runs on every site" site plugin enable "$SITE_MACHINE" "$plugin"
 done
 
+echo "== the contact form is open to visitors"
+# trovato_contact's migration grants this to the network's two built in roles.
+# A site's own copies of them are made when the site is created, so a plugin
+# enabled after that leaves the site's visitors refused at /contact. Kernel
+# 0.107.0 names the two roles "anonymous user" and "authenticated user", and
+# has no `site role list`; later kernels name them "anonymous" and
+# "authenticated". The wrong name would add a role nobody holds.
+roles=("anonymous user" "authenticated user")
+if run site role list "$SITE_MACHINE" anonymous >/dev/null 2>&1; then
+    roles=(anonymous authenticated)
+fi
+for role in "${roles[@]}"; do
+    run site role add "$SITE_MACHINE" "$role" --permission "access site-wide contact form"
+done
+
 echo "== config: the network's languages, then the site's config and docs"
-# Config import reads a directory where trovato runs, and does not recurse. The
-# languages are the network's: the site import skips them with a warning.
+# Config import reads a directory where trovato runs, and does not recurse: the
+# set is put together here, in WORK, and sent there, to STAGE.
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
 STAGE=$("${EXEC[@]}" mktemp -d)
-trap '"${EXEC[@]}" rm -rf "$STAGE"' EXIT
-tar -C "$SITE/config" -cf - . |
-    "${EXEC[@]}" sh -c "mkdir $STAGE/site $STAGE/network && tar -C $STAGE/site -xf - && cp $STAGE/site/language.*.yml $STAGE/network/ && cd $STAGE/site && rm $NETWORK_HELD"
+[ -n "$STAGE" ] || { echo "setup.sh: could not make a directory beside trovato" >&2; exit 1; }
+trap 'rm -rf "$WORK"; "${EXEC[@]}" rm -rf "$STAGE"' EXIT
+mkdir "$WORK/network" "$WORK/retired"
+cp -R "$SITE/config" "$WORK/site"
+# The languages are the network's: the site import skips them with a warning.
+cp "$WORK"/site/language.*.yml "$WORK/network/"
+# config/ beside this script holds what the standalone site gets from its
+# installer and from a plugin migration rather than from its own config.
+cp "$HERE"/config/*.yml "$WORK/site/"
+(cd "$WORK/site" && rm "${NETWORK_HELD[@]}")
+
+# rewrite <file> <pattern the result must have> <command...>: replace a staged
+# file by the command's output, and stop if the site's file no longer has the
+# shape the command expects.
+rewrite() {
+    local file="$WORK/site/$1" pattern=$2
+    shift 2
+    "$@" "$file" >"$WORK/rewritten"
+    grep -qE "$pattern" "$WORK/rewritten" || { echo "setup.sh: $file is not as expected: $pattern" >&2; exit 1; }
+    mv "$WORK/rewritten" "$file"
+}
+# The blog listing, with the site's text and feed, under the site's own name.
+rewrite gather_query.blog_listing.yml '^query_id: site\.blog_listing$' sed 's/^query_id: blog_listing$/query_id: site.blog_listing/'
+mv "$WORK/site/gather_query.blog_listing.yml" "$WORK/site/gather_query.site.blog_listing.yml"
+# The front page's two fields are bare strings of HTML, which the site's own
+# template prints as they are and a stock template prints escaped, as text.
+# Give them the text format the site's documentation has, in both languages.
+FRONT=0193b000-0000-7000-8000-000000000001
+# shellcheck disable=SC2016 # $0 is awk's
+rewrite "item.$FRONT.yml" '^    format: full_html$' awk '
+    /^  (body|proof): \|$/ { sub(/ \|$/, ""); print; print "    format: full_html"; print "    value: |"; inside = 1; next }
+    inside && /^ ? ?[^ ]/ { inside = 0 }
+    inside && NF { print "  " $0; next }
+    { print }'
+rewrite "item_translation.$FRONT.it.yml" '"proof": \{"format": "full_html"' \
+    sed -E 's/^    "(body|proof)": (".*")(,?)$/    "\1": {"format": "full_html", "value": \2}\3/'
+# The network's `page` has no photo field, and a value its type does not have
+# is printed as the bare id: the page goes without (STATUS.md).
+rewrite item.0193b000-0003-7000-8000-000000000009.yml '^  body:' sed '/^  field_photo: /d'
+
+# An alias with no `changed` is stamped with the time of the
+# import, so every run would write it again. Give it the date the site's config
+# has throughout.
+for file in "$WORK"/site/url_alias.*.yml "$WORK"/site/docs/url_alias.*.yml; do
+    grep -q "^changed:" "$file" || printf "\nchanged: 1785542400\n" >>"$file"
+done
+
+# A site loaded before trovato-site dropped its plugin holds three gathers
+# under the plugin's name. One still claims the news feed's path, which
+# refuses the whole import. No command deletes a gather, so each one the site
+# has is replaced by an empty one with no feed and no address; the site's
+# owner may delete them at /admin/gather.
+run config export "$STAGE/held" --site "$SITE_MACHINE" >/dev/null
+for query in news_listing blog_archive docs_index; do
+    file="gather_query.trovato_site.$query.yml"
+    "${EXEC[@]}" test -e "$STAGE/held/$file" || continue
+    cat >"$WORK/retired/$file" <<EOF
+query_id: trovato_site.$query
+label: Retired
+description: Replaced by site.$query. Safe to delete.
+definition:
+  base_table: item
+  item_type: front_page
+  fields: []
+  filters:
+  - {field: status, operator: equals, value: 0, exposed: false, exposed_label: null}
+  sorts: []
+  relationships: []
+  includes: {}
+  stage_aware: true
+display:
+  format: list
+  items_per_page: 1
+  pager: {enabled: false, style: full, show_count: false}
+  empty_text: null
+  header: null
+  footer: null
+  canonical_url: null
+plugin: core
+EOF
+done
+
+tar -C "$WORK" -cf - network retired site | "${EXEC[@]}" tar -C "$STAGE" -xf -
 run config import "$STAGE/network"
-# An import that stops on one file keeps what it wrote before it; the docs
-# still load.
+if [ -n "$(ls "$WORK/retired")" ]; then
+    run config import "$STAGE/retired" --site "$SITE_MACHINE"
+fi
+# An import that stops on one file is reported at the end; the docs still load.
 run config import "$STAGE/site" --site "$SITE_MACHINE" || INCOMPLETE="$INCOMPLETE config"
 run config import "$STAGE/site/docs" --site "$SITE_MACHINE" || INCOMPLETE="$INCOMPLETE config/docs"
 

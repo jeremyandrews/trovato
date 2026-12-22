@@ -3,8 +3,8 @@
 # Test load-network.sh against a fake kubectl: `exec` runs the command here,
 # in a directory holding a stand in for the server's ./trovato, and the
 # trovato-rs setup is a recording stand in (its own test is
-# deploy/hosted/sites/trovato-rs/test-setup.sh). No cluster. Run by
-# scripts/ci-infra-check.sh.
+# deploy/hosted/sites/trovato-rs/test-setup.sh), except in the last check,
+# which runs the real one. No cluster. Run by scripts/ci-infra-check.sh.
 #
 #   deploy/aws/scripts/test-load-network.sh
 set -euo pipefail
@@ -51,7 +51,7 @@ cat >"$WORK/setup.sh" <<'SH'
 #!/usr/bin/env bash
 echo "setup EXEC=[$TROVATO_EXEC] BIN=[$TROVATO_BIN] ARGS=[$*]" >>"$STATE/imports"
 if [[ -n "${FAKE_SETUP_EARLY:-}" ]]; then echo "setup.sh: wrong checkout" >&2; exit 1; fi
-if [[ -n "${FAKE_SETUP_INCOMPLETE:-}" ]]; then echo "setup.sh: done, except for: trovato_site" >&2; exit 1; fi
+if [[ -n "${FAKE_SETUP_INCOMPLETE:-}" ]]; then echo "setup.sh: done, except for: trovato_search" >&2; exit 1; fi
 SH
 chmod +x "$WORK"/bin/kubectl "$WORK"/server/trovato "$WORK"/setup.sh
 export PATH="$WORK/bin:$PATH" SETUP_SCRIPT="$WORK/setup.sh"
@@ -59,7 +59,7 @@ export PATH="$WORK/bin:$PATH" SETUP_SCRIPT="$WORK/setup.sh"
 run() { bash "$HERE/load-network.sh" "$@" >"$WORK/log" 2>&1; }
 
 # 1. The network's config alone.
-if run network && grep -q 'item\.0193a5a0.*variable.site_front_page.yml' "$STATE/imports" && [[ "$(wc -l <"$STATE/imports")" == 1 ]]; then
+if run network && grep -q 'item\.0193a5a0.*variable.site_front_page.yml' "$STATE/imports" && [[ "$(wc -l <"$STATE/imports" | tr -d ' ')" == 1 ]]; then
     ok "the network's config is imported, and nothing else without --trovato-rs"
 else bad "the network's config import"; fi
 
@@ -92,7 +92,7 @@ ls "$WORK"/tmp.* >/dev/null 2>&1 && bad "a staging directory was left behind" ||
 # and fails; an early stop is not described as completion.
 if FAKE_SETUP_INCOMPLETE=1 run network --trovato-rs "$WORK/checkout" alice; then
     bad "an incomplete setup must not look complete"
-elif grep -q 'trovato_site' "$WORK/log" && grep -q 'finished all it could' "$WORK/log"; then
+elif grep -q 'trovato_search' "$WORK/log" && grep -q 'finished all it could' "$WORK/log"; then
     ok "a plugin the image lacks is listed, not built"
 else bad "an incomplete setup is reported"; fi
 if FAKE_SETUP_EARLY=1 run network --trovato-rs "$WORK/checkout" alice; then
@@ -110,6 +110,47 @@ ls -d "$WORK"/trovato.* >/dev/null 2>&1 && bad "a private directory was left beh
 # 6. A site with no servers, a bad site name, a bad usage.
 if FAKE_NO_DEPLOYMENT=1 run network; then bad "a site with no servers"; else grep -q 'no servers yet' "$WORK/log" && ok "a site with no servers is refused" || bad "no servers message"; fi
 if run network --trovato-rs "$WORK/checkout"; then bad "missing owner argument"; else ok "a missing owner argument is refused"; fi
+
+# 7. The stock site, end to end: the real setup.sh, through the same exec
+# prefix, imports the site's config and then its docs into the site, and names
+# no plugin that is not in the kernel image.
+cat >"$WORK/server/trovato" <<'SH'
+#!/usr/bin/env bash
+echo "trovato $*" >>"$STATE/calls"
+case "$1 $2" in
+"config import") echo "$(basename "$3") ${5:-network}: $(cd "$3" && ls | tr '\n' ' ')" >>"$STATE/imports" ;;
+"config export") mkdir -p "$3" ;;
+"plugin list")
+    for p in blog seo search contact scheduled_publishing redirects comments spam media image_styles; do
+        echo "trovato_$p 0.107.0 enabled yes 0"
+    done ;;
+"site member") printf 'alice\talice@example.invalid\towner\n' ;;
+site\ *) ;;
+*) echo "stub trovato: unexpected $*" >&2; exit 1 ;;
+esac
+SH
+stock="$WORK/stock"
+mkdir -p "$stock/config/docs"
+for f in language.en item_type.blog item_type.page item_type.docs item_type.news item_type.front_page gather_query.site.front_listing \
+    variable.llms_txt variable.site_front_page docs/redirect.a docs/url_alias.a url_alias.a; do
+    echo "id: $f" >"$stock/config/$f.yml"
+done
+echo "query_id: blog_listing" >"$stock/config/gather_query.blog_listing.yml"
+printf 'fields:\n  body: |\n    <p>a</p>\n  proof: |\n    <p>b</p>\n' >"$stock/config/item.0193b000-0000-7000-8000-000000000001.yml"
+printf '    "body": "a",\n    "proof": "b"\n' >"$stock/config/item_translation.0193b000-0000-7000-8000-000000000001.it.yml"
+printf 'fields:\n  body:\n' >"$stock/config/item.0193b000-0003-7000-8000-000000000009.yml"
+git -C "$stock" init -q
+git -C "$stock" add .
+git -C "$stock" -c user.name=t -c user.email=t@example.invalid commit -qm site
+: >"$STATE/imports"
+if env -u SETUP_SCRIPT TROVATO_SITE_REV="$(git -C "$stock" rev-parse HEAD)" bash "$HERE/load-network.sh" network --trovato-rs "$stock" alice >"$WORK/log" 2>&1 &&
+    [[ "$(sed -n 1p "$STATE/imports")" == *"item.0193a5a0"* ]] &&
+    [[ "$(sed -n 2p "$STATE/imports")" == "network network: language.en.yml " ]] &&
+    [[ "$(sed -n 3p "$STATE/imports")" == "site trovato-rs: "*gather_query.site.front_listing.yml*"item_type.docs.yml item_type.front_page.yml item_type.news.yml"*variable.llms_txt.yml* ]] &&
+    [[ "$(sed -n 4p "$STATE/imports")" == "docs trovato-rs: redirect.a.yml url_alias.a.yml " ]] &&
+    ! grep -q 'plugin install' "$STATE/calls"; then
+    ok "the stock site loads through the pod: the network, its languages, the site's config, then its docs"
+else bad "the stock site through the real setup.sh"; cat "$STATE/imports"; fi
 
 echo
 if [[ "$FAILS" -ne 0 ]]; then echo "$FAILS check(s) failed"; exit 1; fi

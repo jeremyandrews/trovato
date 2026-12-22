@@ -93,6 +93,9 @@ bash "$AWS/scripts/test-render-site.sh"
 step "load-network.sh against a fake kubectl"
 bash "$AWS/scripts/test-load-network.sh"
 
+step "build-network-image.sh against a fake docker and aws"
+bash "$AWS/scripts/test-build-network-image.sh"
+
 step "create-site.sql against PostgreSQL 16, as a master that is not a superuser"
 bash "$AWS/scripts/test-create-site.sh" | grep -v NOTICE
 
