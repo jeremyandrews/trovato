@@ -7,11 +7,14 @@
 //! calling the drain arm directly, as `embed_async_test` drives its drain.
 //! Rows are seeded with one set based `INSERT ... SELECT generate_series(...)`.
 //!
-//! Every test holds [`SERIAL`] from its first export request to its end: the
-//! drain claims every export job in the database, and a test must drain only
-//! its own. What a test seeds of its own (its type, users, items and gather)
-//! it seeds before taking the lock, so a test seeding 25,000 rows does not make
-//! the others wait for it.
+//! Every test takes its turn ([`serial`]) from its first export request to the
+//! end of its body, in this process and against another one: the drain claims
+//! every export job in the database, and a test must drain only its own. What
+//! a test seeds of its own (its type, users, items and gather) it seeds before
+//! taking its turn, so a test seeding 25,000 rows does not make the others
+//! wait for it, and it seeds rows in bulk without `item`'s row triggers
+//! ([`seed_rows`]), which cost about a millisecond a row and were most of the
+//! 25,000 row tests' time.
 
 mod common;
 
@@ -161,7 +164,7 @@ async fn make_type(app: &TestApp, name: &str) {
 }
 
 /// `count` published items of `item_type` on `tenant` (the default site when
-/// `None`), in one statement.
+/// `None`), seeded by [`seed_rows`].
 async fn seed_items(
     app: &TestApp,
     item_type: &str,
@@ -169,9 +172,45 @@ async fn seed_items(
     author: Uuid,
     tenant: Option<Uuid>,
 ) {
+    seed_rows(app, item_type, count, author, tenant, 1, "Row").await;
+}
+
+/// `count` items of `item_type` with `status`, titled `"{title} {n}"`, in one
+/// statement, removed when the test ends.
+///
+/// The rows are written in a transaction of their own as a replica session
+/// (`SET LOCAL`, so no other connection is touched), which skips `item`'s
+/// row triggers. Those triggers cost about a millisecond a row: 25,000 rows
+/// took 28 s alone and 60 s with the file's other tests running, which was
+/// most of what the two 25,000 row tests spent, and the export never reads
+/// what they write (`search_vector`, `filter_values`, the search queue). The
+/// one column a trigger sets that the export does read, `kind`, is written
+/// here as `item_set_kind` would write it, and every reference is to a row
+/// that exists, as the skipped key checks would require.
+///
+/// They are removed the same way, by a cleanup registered here: nothing
+/// refers to a seeded row (the export writes only `gather_export_job`), so
+/// the skipped cascades have nothing to delete, and the deletes do not queue
+/// 25,000 search removals either.
+async fn seed_rows(
+    app: &TestApp,
+    item_type: &str,
+    count: i64,
+    author: Uuid,
+    tenant: Option<Uuid>,
+    status: i16,
+    title: &str,
+) {
+    let mut tx = app.db.begin().await.expect("begin the seed");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("a replica session for the seed");
     sqlx::query(
-        "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, language, tenant_id) \
-         SELECT gen_random_uuid(), $1, 'Row ' || n, $2, 1, 1700000000 + n, 1700000000 + n, \
+        "INSERT INTO item (id, type, kind, title, author_id, status, created, changed, fields, language, tenant_id) \
+         SELECT gen_random_uuid(), $1, \
+                (SELECT item_kind_code(kind) FROM item_type WHERE type = $1), \
+                $6 || ' ' || n, $2, $5, 1700000000 + n, 1700000000 + n, \
                 '{}'::jsonb, 'en', COALESCE($4, '0193a5a0-0001-7000-8000-000000000001'::uuid) \
          FROM generate_series(1, $3::bigint) n",
     )
@@ -179,9 +218,30 @@ async fn seed_items(
     .bind(author)
     .bind(count)
     .bind(tenant)
-    .execute(&app.db)
+    .bind(status)
+    .bind(title)
+    .execute(&mut *tx)
     .await
     .expect("seed items");
+    tx.commit().await.expect("commit the seed");
+
+    let db = app.db.clone();
+    let item_type = item_type.to_string();
+    let title = format!("{title} %");
+    defer_cleanup(move || async move {
+        let Ok(mut tx) = db.begin().await else { return };
+        let _ = sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await;
+        let _ =
+            sqlx::query("DELETE FROM item WHERE type = $1 AND author_id = $2 AND title LIKE $3")
+                .bind(&item_type)
+                .bind(author)
+                .bind(&title)
+                .execute(&mut *tx)
+                .await;
+        let _ = tx.commit().await;
+    });
 }
 
 fn gather_over(query_id: &str, definition: QueryDefinition) -> GatherQuery {
@@ -432,7 +492,7 @@ fn twenty_five_thousand_rows_run_in_jobs_of_a_thousand() {
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let (status, started) = request_export(app, None, &cookies, &ip, &query_id).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{started}");
         let export_id = started["export_id"].as_str().unwrap().to_string();
@@ -498,7 +558,7 @@ fn no_statement_of_the_executor_has_an_offset() {
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let export_id = request_direct(app, user, &query_id).await;
 
         let profile = Arc::new(RequestProfile::new(None, true));
@@ -593,7 +653,7 @@ fn the_requester_downloads_once_and_nobody_else_at_all() {
         remove_account_on_exit(app, common::user_id_of(app, &admin_name).await);
         let admin_ip = test_ip_for(&admin_name);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let export_id = request_direct(app, user, &query_id).await;
         // A second active export is refused. Another test process's drain
         // may claim this export's job, so hold the job row locked while
@@ -648,6 +708,12 @@ fn the_requester_downloads_once_and_nobody_else_at_all() {
 fn rows_are_checked_for_item_and_field_access_as_the_requester() {
     run_test(async {
         let app = field_app();
+        // `person` is the one type the reference plugin governs, so it is
+        // shared: hold it against another process of this binary, whose copy
+        // of this test would otherwise remove the type (when it made it) in
+        // the middle of this one's items. Taken before the restoration is
+        // registered, so it is released after it.
+        common::hold_across_processes(&app.db, "item_type:person").await;
         app.restore_content_type_on_exit("person").await;
         sqlx::query(
             "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
@@ -750,7 +816,7 @@ fn rows_are_checked_for_item_and_field_access_as_the_requester() {
             .map(|r| r["id"].as_str().unwrap().to_string())
             .collect();
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let (status, started) = request_export(app, None, &cookies, &ip, &query_id).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{started}");
         let export_id = started["export_id"].as_str().unwrap().to_string();
@@ -823,7 +889,7 @@ fn an_export_never_crosses_sites() {
         let cookies_a = login_on(app, &host_a, &admin_name).await;
         let cookies_b = login_on(app, &host_b, &admin_name).await;
         let ip = test_ip_for(&admin_name);
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let (status, started) =
             request_export(app, Some(&host_a), &cookies_a, &ip, &query_id).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{started}");
@@ -857,7 +923,7 @@ fn a_job_delivered_twice_writes_its_rows_once() {
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let export_id = request_direct(app, user, &query_id).await;
         // The same payload, delivered again.
         sqlx::query(
@@ -894,7 +960,7 @@ fn an_expired_export_is_swept() {
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let (status, started) = request_export(app, None, &cookies, &ip, &query_id).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{started}");
         let export_id = started["export_id"].as_str().unwrap().to_string();
@@ -1028,12 +1094,42 @@ fn install_query_listener() {
     });
 }
 
-/// Hold the file's lock, from a test's first export request to its end. Only
-/// the export is serial: the tests are charged their wait for this lock (four
-/// run at once), so seeding a test's own rows under it made every other test
-/// wait out the seed.
-async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().await
+/// Take the file's turn, from a test's first export request to the end of its
+/// body: the drain claims every export job in the database, and a test must
+/// drain only its own. It covers the export, the download and the assertions
+/// on them, never the seeding: the tests are charged their wait for this lock
+/// (four run at once), and seeding a test's own rows under it made every other
+/// test wait out the seed. Measured with four at once, the longest wait is
+/// under 5 s (the 25,000 row export, about 7 s, is the longest hold); what made
+/// the 25,000 row tests slow was their seed, not the lock ([`seed_rows`]).
+///
+/// [`SERIAL`] makes the turn exclusive inside this process, and an advisory
+/// lock, released as the body's cleanups begin (before any of the test's
+/// own, which were registered earlier), makes it exclusive against another process of this binary on
+/// the same database (the flake gate's two copies): without it, the other
+/// process's drain could claim and finish this test's export in the moment
+/// between its creation and the test's next step.
+///
+/// The turn also outlasts the drains its export requests started: the export
+/// route spawns one that nobody joins, and seeing the export ready does not
+/// mean that drain has made its last claim. Released while it still ran, it
+/// could claim the next turn's job. Its task holds a clone of the app's cron
+/// service, so the turn's last cleanup before the release waits until the
+/// clones are back to their count when the turn began (no drain of this file
+/// running then, since every earlier turn waited out its own).
+async fn serial(app: &TestApp) -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = SERIAL.lock().await;
+    common::hold_across_processes(&app.db, "gather_batch_test export turn").await;
+    let cron = Arc::clone(app.state.cron());
+    let idle = Arc::strong_count(&cron);
+    defer_cleanup(move || async move {
+        // Only to catch a hung drain: a drain stops once the queue is empty.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        while Arc::strong_count(&cron) > idle && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+    guard
 }
 
 /// A requester who may see nothing of a large table does not make one job scan
@@ -1047,21 +1143,12 @@ fn a_requester_who_sees_nothing_gets_short_parts_and_a_moving_cursor() {
         make_type(app, &item_type).await;
         let (user, _cookies, _ip) = requester(app, "gbxnone").await;
         // Unpublished, by nobody the requester is.
-        sqlx::query(
-            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, language) \
-             SELECT gen_random_uuid(), $1, 'Hidden ' || n, $2, 0, 1700000000 + n, 1700000000 + n, \
-                    '{}'::jsonb, 'en' FROM generate_series(1, 25000) n",
-        )
-        .bind(&item_type)
-        .bind(Uuid::nil())
-        .execute(&app.db)
-        .await
-        .unwrap();
+        seed_rows(app, &item_type, 25_000, Uuid::nil(), None, 0, "Hidden").await;
         let query_id = format!("gbx_none_{}", suffix());
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let export_id = request_direct(app, user, &query_id).await;
         run_to_ready(app, &export_id).await;
         let (rows, skipped, parts): (i64, i64, Value) = sqlx::query_as(
@@ -1098,7 +1185,7 @@ fn a_deleted_requester_leaves_nothing_to_download_and_the_parts_are_swept() {
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let export_id = request_direct(app, user, &query_id).await;
         run_to_ready(app, &export_id).await;
         let parts = parts_of(app, &export_id).await;
@@ -1144,7 +1231,7 @@ fn a_cancelled_export_stays_cancelled_when_its_tracker_is_deleted() {
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let export_id = request_direct(app, user, &query_id).await;
         let batch_id: Uuid =
             sqlx::query_scalar("SELECT batch_id FROM gather_export_job WHERE id = $1::uuid")
@@ -1194,7 +1281,7 @@ fn a_definition_that_would_lose_part_of_itself_is_refused() {
         let query_id = format!("gbx_shadow_{}", suffix());
         register(app, gather_over(&query_id, shadowing)).await;
         clean_exports_of(app, &query_id);
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let (status, _) = request_export(app, None, &cookies, &ip, &query_id).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     });
@@ -1211,7 +1298,18 @@ fn the_accounts_a_test_makes_are_removed_when_it_ends() {
         let item_type = format!("gbx_acct_{}", suffix());
         make_type(app, &item_type).await;
         let (user, _cookies, _ip) = requester(app, "gbxacct").await;
-        seed_items(app, &item_type, 5, user, None).await;
+        // Written directly, not by `seed_items`, whose own cleanup would
+        // remove them first: here only the account's cleanup removes them.
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, language) \
+             SELECT gen_random_uuid(), $1, 'Row ' || n, $2, 1, 1700000000 + n, 1700000000 + n, \
+                    '{}'::jsonb, 'en' FROM generate_series(1, 5) n",
+        )
+        .bind(&item_type)
+        .bind(user)
+        .execute(&app.db)
+        .await
+        .expect("the account's items");
         *record.lock().unwrap() = Some((user, item_type));
     });
     let (user, item_type) = made.lock().unwrap().take().expect("the first part ran");
