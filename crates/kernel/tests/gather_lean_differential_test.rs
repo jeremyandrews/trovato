@@ -129,6 +129,7 @@ fn row_facts(id: u64, visible: bool, admin: bool) -> AccessFacts {
             item_type: "page".to_string(),
             author_id: Uuid::nil(),
             published: visible,
+            kind: 0,
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),
@@ -205,8 +206,8 @@ fn paging_case() -> impl Strategy<Value = PagingCase> {
         .prop_flat_map(
             |(n, key_range, rate, admin, seed, page, size, (factor, max_scan, rounds))| {
                 // A distinct id for each row, handed over in a random order.
-                let ids = prop::collection::hash_set(1u64..=400, n..=n)
-                    .prop_map(|set| set.into_iter().collect::<Vec<_>>())
+                // A subsequence, not a set of draws, so no draw is rejected.
+                let ids = prop::sample::subsequence((1u64..=400).collect::<Vec<_>>(), n)
                     .prop_shuffle();
                 let flags = prop::collection::vec(0u32..100, n..=n);
                 let keys = prop::collection::vec(0..=key_range, n..=n);
@@ -644,9 +645,10 @@ fn a_rebuilt_item_has_the_full_items_access_facts() {
         prop::option::of(prop::collection::btree_map("[a-z]{1,3}", any::<u8>(), 0..=3)),
         ".{0,12}",
         any::<i64>(),
+        any::<i16>(),
     );
     TestRunner::new(config())
-        .run(&item, |(id, ty, author, status, stage, access, title, stamp)| {
+        .run(&item, |(id, ty, author, status, stage, access, title, stamp, kind)| {
             let access: Value = access.map_or(Value::Null, |m| {
                 m.into_iter().map(|(k, v)| (k, json!(v))).collect()
             });
@@ -667,6 +669,7 @@ fn a_rebuilt_item_has_the_full_items_access_facts() {
                 item_group_id: Uuid::from_u128(id ^ 2),
                 retention_days: Some(7),
                 comment_mode: None,
+                kind,
             };
             // The row `row_to_json` makes from the access columns.
             let row = json!({
@@ -675,6 +678,7 @@ fn a_rebuilt_item_has_the_full_items_access_facts() {
                 "status": full.status,
                 "author_id": full.author_id,
                 "stage_id": full.stage_id,
+                "_access_kind": full.kind,
                 "_access_fields": access,
             });
             let rebuilt = rebuilt_item(&row).expect("the columns rebuild an item");
@@ -684,6 +688,8 @@ fn a_rebuilt_item_has_the_full_items_access_facts() {
             prop_assert_eq!(rebuilt.status, full.status);
             prop_assert_eq!(rebuilt.is_published(), full.is_published());
             prop_assert_eq!(rebuilt.stage_id, full.stage_id);
+            prop_assert_eq!(rebuilt.kind, full.kind);
+            prop_assert_eq!(ItemFacts::of(&rebuilt), ItemFacts::of(&full));
             let want = if access.is_object() {
                 access
             } else {

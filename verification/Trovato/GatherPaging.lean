@@ -169,12 +169,14 @@ def filterThenPaginate (rows : List Row) (page size : Nat) : List Row :=
 
 `access_item_from_row` (`gather/access.rs`) rebuilds an `Item` from a
 projected row: the columns `ACCESS_COLUMNS` (`id`, `type`, `status`,
-`author_id`, `stage_id`) and the declared access fields column
-(`_access_fields`), every other field a default. `ItemService::
-gather_access_facts` reads an item through `item.id`, `item.item_type`,
-`item.author_id`, `item.status`, `item.stage_id` and `item.fields`. -/
+`author_id`, `stage_id`), the kind column (`_access_kind`) and the declared
+access fields column (`_access_fields`), every other field a default. A row
+without a parseable kind is dropped, never defaulted, so a rebuilt item always
+carries the row's kind. `ItemService::gather_access_facts` reads an item
+through `item.id`, `item.item_type`, `item.author_id`, `item.status`,
+`item.kind`, `item.stage_id` and `item.fields`. -/
 
-/-- `Item`, as far as the access check could read it: the six it reads, and
+/-- `Item`, as far as the access check could read it: the seven it reads, and
 the others it does not (`title`, the dates, flags, language, group, retention
 and comment mode, as one `rest`). -/
 structure Item where
@@ -182,6 +184,7 @@ structure Item where
   item_type : String
   author_id : String
   status : Int
+  kind : Int
   stage_id : String
   access_fields : List (String × String)
   rest : List String
@@ -198,34 +201,36 @@ structure Env where
   plugins : String → String → List (String × String) → List PluginVerdict
 
 /-- `gather_access_facts`: reads only `id`, `item_type`, `author_id`,
-`status`, `stage_id` and the access fields of the item. -/
+`status`, `kind`, `stage_id` and the access fields of the item. -/
 def accessFacts (env : Env) (operation : String) (item : Item) : AccessFacts :=
   { operation, viewer := env.viewer
     item := { id := item.id, item_type := item.item_type, author_id := item.author_id
-              published := item.status == 1 }
+              published := item.status == 1, kind := item.kind }
     stage := if item.stage_id == LIVE_STAGE_ID then .Found "live" .Public
              else env.stage item.stage_id
     groups := env.groups item.id item.item_type
     plugins := env.plugins item.id item.item_type item.access_fields }
 
 /-- The projected columns of a gather row: the access columns (`id`, `type`,
-`status`, `author_id`, `stage_id`) and `_access_fields`. -/
+`status`, `author_id`, `stage_id`), `_access_kind` and `_access_fields`. -/
 structure AccessColumns where
   id : String
   item_type : String
   status : Int
+  kind : Int
   author_id : String
   stage_id : String
   access_fields : List (String × String)
 
 /-- The columns `add_access_columns` guarantees a gather row carries. -/
 def Item.columns (item : Item) : AccessColumns :=
-  { id := item.id, item_type := item.item_type, status := item.status
+  { id := item.id, item_type := item.item_type, status := item.status, kind := item.kind
     author_id := item.author_id, stage_id := item.stage_id, access_fields := item.access_fields }
 
 /-- `access_item_from_row`: an item from the columns, the rest defaulted. -/
 def Item.rebuild (c : AccessColumns) : Item :=
   { id := c.id, item_type := c.item_type, author_id := c.author_id, status := c.status
+    kind := c.kind
     stage_id := c.stage_id, access_fields := c.access_fields, rest := [] }
 
 end Trovato.GatherPaging
