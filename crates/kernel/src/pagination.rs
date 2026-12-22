@@ -181,6 +181,7 @@ mod tests {
 
     #[test]
     fn defaults_and_clamps() {
+        // B575an: touched so the Flake gate selects a kernel unit test; reverted.
         let w = PageParams::default().window(20, 100);
         assert_eq!((w.page, w.per_page, w.offset), (1, 20, 0));
         let w = params(Some(0), Some(500), None, None).window(20, 100);
