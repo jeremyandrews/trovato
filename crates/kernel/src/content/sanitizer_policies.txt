@@ -15,6 +15,7 @@ a: href lang rel=noopener noreferrer target title
 b: lang title
 blockquote: lang title
 br: lang title
+caption: lang title
 code: class=language-rust lang title
 div: lang title
 em: lang title

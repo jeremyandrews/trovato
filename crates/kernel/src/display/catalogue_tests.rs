@@ -659,6 +659,33 @@ fn every_look_plans_and_draws_its_value() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A table in formatted text keeps its caption through Filtered HTML and
+/// scrolls inside its own box, which a keyboard can focus and a screen
+/// reader names by the caption, or "Table" without one.
+#[test]
+fn a_formatted_table_scrolls_in_a_box_named_by_its_caption() {
+    let theme = engine();
+    for (body, want) in [
+        (
+            "<table><caption>Tides at <em>\"Gorgona\"</em></caption><tr><td>1</td></tr></table>",
+            "<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Tides at &quot;Gorgona&quot;\"><table><caption>",
+        ),
+        (
+            "<table><tr><td>1</td></tr></table>",
+            "<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Table\"><table>",
+        ),
+    ] {
+        let (_, html) = run(
+            &case("text_formatted", FieldType::TextLong, long(body)),
+            &theme,
+        );
+        assert!(
+            html.contains(want) && html.contains("</table></div>"),
+            "{html}"
+        );
+    }
+}
+
 #[test]
 fn every_look_of_the_catalogue_has_a_case() {
     let covered: std::collections::BTreeSet<&str> = cases()
@@ -1004,13 +1031,13 @@ fn summary_row(fields: Value) -> (super::tree::DisplayTree, ItemData) {
 fn a_row_without_a_working_template_is_drawn_bare() {
     let (tree, item) = summary_row(json!({ "field_summary": "The summary" }));
     let log = super::log::Log::default();
-    let missing = super::listing::render_row(&tera::Tera::default(), &tree, &item, &log);
+    let missing = super::listing::render_row(&tera::Tera::default(), &tree, &item, &log, None);
     let mut failing = tera::Tera::default();
     // Parses, then fails to render: the variable is undefined.
     failing
         .add_raw_template("lens/summary.html", "{{ missing.value }}")
         .unwrap();
-    let failed = super::listing::render_row(&failing, &tree, &item, &log);
+    let failed = super::listing::render_row(&failing, &tree, &item, &log, None);
     for html in [missing, failed] {
         assert!(
             html.starts_with("<article class=\"lens lens--summary lens--summary--t\">"),
@@ -1032,7 +1059,7 @@ fn a_row_template_reads_its_log() {
     tera.add_raw_template("lens/summary.html", "{{ log.place }}")
         .unwrap();
     assert_eq!(
-        super::listing::render_row(&tera, &tree, &item, &log),
+        super::listing::render_row(&tera, &tree, &item, &log, None),
         "Capraia"
     );
 }

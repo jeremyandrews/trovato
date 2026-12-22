@@ -48,12 +48,14 @@ pub struct Row {
     /// the caller resolved them already (a gather row's `files`); the rest
     /// are loaded in one batch.
     pub files: HashMap<Uuid, Value>,
+    /// Its stored comment count, when the list loaded it.
+    pub comments: Option<i64>,
 }
 
 impl Row {
     /// A row from a gather's result row: `id`, `type` (else `item_type`),
     /// `title`, `fields` (already cut by the gather's field access pass),
-    /// `url`, `created`, `changed`, `author` and `files`, as the gather
+    /// `url`, `created`, `changed`, `author`, `files` and `comment_count`, as the gather
     /// service resolved them. A row whose gather projected fields one by one
     /// has its `field_*` keys as its fields.
     pub fn from_gather(row: &Value, item_type: Option<&str>) -> Option<Self> {
@@ -118,6 +120,7 @@ impl Row {
                 excerpt: None,
             },
             files,
+            comments: row.get("comment_count").and_then(Value::as_i64),
         })
     }
 }
@@ -163,6 +166,9 @@ pub struct Options<'a> {
     /// Whether the first row's first image is the page's first, drawn
     /// eager and fetched first (the first spread of a page).
     pub eager_first_image: bool,
+    /// Each row's template also gets its [`super::brief::Brief`] (a `dense`
+    /// list).
+    pub brief: bool,
 }
 
 /// The first rows of a listing drawn their own way ([`Options::lead`]).
@@ -193,6 +199,7 @@ impl<'a> Options<'a> {
             lead: None,
             image_sizes: None,
             eager_first_image: false,
+            brief: false,
         }
     }
 }
@@ -532,6 +539,7 @@ pub async fn render(
             Some(lead) if index < lead_rows => lead,
             _ => resolved,
         };
+        let comments = row.comments;
         let mut meta = row.meta;
         if meta.type_label.is_none() {
             meta.type_label = type_label.clone();
@@ -580,12 +588,14 @@ pub async fn render(
         } else {
             super::log::Log::default()
         };
+        let brief =
+            (options.templates && options.brief).then(|| super::brief::Brief::of(&item, comments));
         for tag in &tree.cache_tags {
             crate::edge_cache::tags::record_tag(tag);
         }
         listing.behaviours.extend(tree.behaviours.iter().copied());
         let html = if options.templates {
-            render_row(tera, &tree, &item, &log)
+            render_row(tera, &tree, &item, &log, brief.as_ref())
         } else {
             String::new()
         };
@@ -629,6 +639,7 @@ pub(super) fn render_row(
     tree: &DisplayTree,
     item: &ItemData,
     log: &super::log::Log,
+    brief: Option<&super::brief::Brief>,
 ) -> String {
     let suggestions = lens_template_suggestions(&tree.lens.lens, &item.item_type, item.id);
     let Some(template) = suggestions
@@ -650,6 +661,9 @@ pub(super) fn render_row(
         }),
     );
     context.insert("log", log);
+    if let Some(brief) = brief {
+        context.insert("brief", brief);
+    }
     match tera.render(template, &context) {
         Ok(html) => html,
         Err(e) => {

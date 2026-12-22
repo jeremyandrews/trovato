@@ -136,8 +136,9 @@ closed_enum!(
     /// A front page drawn by the kernel for one theme's design
     /// (`signature` in `theme.toml`). `lead`: the lead story and the two
     /// after it above the list, which leaves them out, and with the sidebar
-    /// on, each author's latest story in it.
-    Signature { Lead => "lead" }
+    /// on, each author's latest story in it. `most_discussed`: the week's
+    /// most discussed posts first in the sidebar, when it is on.
+    Signature { Lead => "lead", MostDiscussed => "most_discussed" }
 );
 
 closed_enum!(

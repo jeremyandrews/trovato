@@ -754,6 +754,21 @@ fn plain_text(value: &Value) -> String {
     }
 }
 
+/// A stored formatted text's source and format: `{ "value", "format" }`,
+/// `plain_text` when it names none, or a bare string, which is plain text.
+pub(super) fn stored_text(value: &Value) -> Option<(&str, &str)> {
+    match value.get("value").and_then(Value::as_str) {
+        Some(text) => Some((
+            text,
+            value
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("plain_text"),
+        )),
+        None => value.as_str().map(|text| (text, "plain_text")),
+    }
+}
+
 /// The values `look` draws, from the stored `value` and the loaded data.
 fn prepare(
     input: &DisplayInput<'_>,
@@ -767,21 +782,11 @@ fn prepare(
     let support = input.support;
     match look {
         "text_formatted" => {
-            let (text, format) = match value.get("value").and_then(Value::as_str) {
-                Some(text) => (
-                    text,
-                    value
-                        .get("format")
-                        .and_then(Value::as_str)
-                        .unwrap_or("plain_text"),
-                ),
-                None => match value.as_str() {
-                    Some(text) => (text, "plain_text"),
-                    None => return Prepared::Empty,
-                },
+            let Some((text, format)) = stored_text(value) else {
+                return Prepared::Empty;
             };
             Prepared::Formatted {
-                html: FilterPipeline::for_format(format).process(text),
+                html: super::format::scroll_tables(FilterPipeline::for_format(format).process(text)),
             }
         }
         "text_plain" => {
