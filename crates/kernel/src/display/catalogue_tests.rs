@@ -188,23 +188,6 @@ fn cases() -> Vec<Case> {
         case("text_plain", text(), json!("Fish & <chips>")).html(&["Fish &amp; &lt;chips&gt;"]),
         case("text_formatted", FieldType::TextLong, long(body))
             .html(&["<strong>dawn</strong>", "Second paragraph."]),
-        // A table scrolls inside its own box, which a keyboard can focus
-        // and a screen reader names by the caption.
-        case(
-            "text_formatted",
-            FieldType::TextLong,
-            long("<table><caption>Tides at <em>\"Gorgona\"</em></caption><tr><td>1</td></tr></table>"),
-        )
-        .html(&[
-            "<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Tides at &quot;Gorgona&quot;\"><table><caption>",
-            "</table></div>",
-        ]),
-        case(
-            "text_formatted",
-            FieldType::TextLong,
-            long("<table><tr><td>1</td></tr></table>"),
-        )
-        .html(&["<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Table\"><table>"]),
         case("text_trimmed", text(), json!("one two three four five"))
             .settings(json!({ "length": 2, "unit": "words", "ellipsis": "…" }))
             .plan(&["one two…"])
@@ -605,6 +588,33 @@ fn every_look_plans_and_draws_its_value() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A table in formatted text keeps its caption through Filtered HTML and
+/// scrolls inside its own box, which a keyboard can focus and a screen
+/// reader names by the caption, or "Table" without one.
+#[test]
+fn a_formatted_table_scrolls_in_a_box_named_by_its_caption() {
+    let theme = engine();
+    for (body, want) in [
+        (
+            "<table><caption>Tides at <em>\"Gorgona\"</em></caption><tr><td>1</td></tr></table>",
+            "<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Tides at &quot;Gorgona&quot;\"><table><caption>",
+        ),
+        (
+            "<table><tr><td>1</td></tr></table>",
+            "<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Table\"><table>",
+        ),
+    ] {
+        let (_, html) = run(
+            &case("text_formatted", FieldType::TextLong, long(body)),
+            &theme,
+        );
+        assert!(
+            html.contains(want) && html.contains("</table></div>"),
+            "{html}"
+        );
+    }
 }
 
 #[test]
