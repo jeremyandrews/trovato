@@ -1120,6 +1120,43 @@ pub fn render_not_found() -> Response {
     )
 }
 
+/// The path parameters of an HTML page route, parsed as [`axum::extract::Path`]
+/// parses them, with a segment that does not parse answered as a page that
+/// does not exist.
+///
+/// For page routes a visitor follows links to, such as
+/// `/comment/reply/{item_id}`: an old link whose id is not a UUID (an imported
+/// site's `/comment/reply/<nid>` for a node that is gone) gets the
+/// [`render_not_found`] page, the one an unknown UUID gets, where `Path`
+/// would answer `400`. API routes keep `Path` and its `400`: a caller of an
+/// API sent a malformed request, and is told so.
+///
+/// Only a segment that fails to parse is not found; any other rejection of
+/// `Path` (a route declared without the parameter) is answered as `Path`
+/// answers it.
+#[derive(Debug, Clone, Copy)]
+pub struct PageId<T>(pub T);
+
+impl<T, S> axum::extract::FromRequestParts<S> for PageId<T>
+where
+    T: serde::de::DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        use axum::extract::rejection::PathRejection;
+        match axum::extract::Path::<T>::from_request_parts(parts, state).await {
+            Ok(axum::extract::Path(value)) => Ok(Self(value)),
+            Err(PathRejection::FailedToDeserializePathParams(_)) => Err(render_not_found()),
+            Err(other) => Err(other.into_response()),
+        }
+    }
+}
+
 /// Build local task tab data from the menu registry, merged with hardcoded tabs.
 ///
 /// Looks up plugin-registered local tasks for the given `parent_path` and
