@@ -766,6 +766,10 @@ pub async fn write(
         // The row, the hash of its sheet and the site theme's revision, in
         // one transaction: no server ever reads one without the others.
         let mut tx = pool.begin().await.map_err(anyhow::Error::from)?;
+        if note.is_some() {
+            // Rows written without a revision go into history before this save.
+            super::site_theme::record(&mut tx, tenant, None).await?;
+        }
         crate::models::SiteConfig::set_in(&mut *tx, key, stored.clone(), tenant).await?;
         if let Some((theme, sha256)) = &sheet {
             store_saved_sheet(&mut *tx, tenant, theme, sha256).await?;

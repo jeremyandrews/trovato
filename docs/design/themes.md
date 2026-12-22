@@ -4447,19 +4447,30 @@ exported by `tenant_id`, and deleting a site deletes them.
 - **A revision** holds one file, `theme.toml`: `base` (the theme the site
   chose; left out when it follows the network default), `[defaults]` (the
   stored `values` for that theme) and one `[kept.<machine name>]` table per
-  other theme it has settings for. What TOML cannot hold (a null, a whole
-  number past `i64`) is left out: no setting takes it, so it reads as the
-  theme's default, and a save is never refused for it. A look whose
+  other theme it has settings for. A setting holding what TOML cannot (a
+  null, a whole number past `i64`) at any depth is left out whole: no reader
+  accepts it, so it reads as the theme's default, and a save is never
+  refused for it. Dropping only the part TOML cannot hold could make a
+  setting valid that was not, and change what the site renders. A look whose
   `theme.toml` would not read back as the same look is refused, so no
   rebuild records it again and again.
 - **Every save** of `theme_default` or `theme_settings.*` through
   `choice::write` (the customise screen, the gallery, `trovato theme set`)
   and the network appearance save (`registry::save_active`) records a
   revision in the transaction that writes the row, numbered one past the
-  newest one under a lock per site, and moves the pointer. The first save of a
-  site with nothing stored creates its site theme.
-- **The theme map** takes each site's look from its live revision: one query
-  at each rebuild, never at a request. Pages, the sheet hash and
+  newest one under a lock per site, and moves the pointer. Before it writes,
+  the save records any rows written without a revision since the live one,
+  so a save on the previous release that no rebuild has read yet keeps its
+  own revision. The first save of a site with nothing stored creates its
+  site theme.
+- **Retention** is applied by the save that records a revision, in its
+  transaction: the site keeps its newest 200 revisions and at most 16 MB of
+  `files`, whichever is fewer, the oldest deleted first and the live one
+  (the newest) never.
+- **The theme map** takes each site's look from its live revision: a
+  rebuild reads the theme rows and then every live revision, two queries,
+  never at a request (plus, for each site whose rows differ, the
+  transaction that records them). Pages, the sheet hash and
   `/_theme/{sha256}.css` are compiled and served exactly as part (c) does, so
   a revision's sheet is cached under its own hash and a return to an earlier
   look is served from the same cache entry. The active theme is still the
@@ -4478,12 +4489,12 @@ exported by `tenant_id`, and deleting a site deletes them.
   `legacy_rev`.
 
 Not built yet, and left to the rest of (o1): `author_id` (it needs its entry
-in the account erasure registry, and no save path knows its author yet),
-`base_version` (a theme has no version today), retention, media references,
-the live revision number in the theme map (it carries the look itself),
-the pointer move that swaps one map entry instead of rebuilding the map, and
-its measurement at 10,000 sites. The history screen, restore and the compare
-and swap on the pointer come with (o2).
+in the account erasure registry, and the save paths do not pass the
+signed in user down yet), `base_version` (a theme has no version today),
+media references, the live revision number in the theme map (it carries the
+look itself), the pointer move that swaps one map entry instead of
+rebuilding the map, and its measurement at 10,000 sites. The history
+screen, restore and the compare and swap on the pointer come with (o2).
 
 Cost, still to measure at 10,000 sites with the pointer move: each rebuild
 reads and parses every live `theme.toml`, and the first start after the
@@ -4491,8 +4502,9 @@ upgrade records each site with settings in a transaction of its own while
 the map waits for it.
 
 Tests: `crates/kernel/tests/site_theme_test.rs` (first save, second save,
-immutability, the migration with unchanged compiled sheets, an older
-server's save, another site's revision by id, regions) and the unit tests in
-`site_theme.rs` (the `theme.toml` round trip, what TOML cannot hold). The contact sheet
+immutability, the migration with unchanged compiled sheets under every
+kept theme, an older server's save, another site's revision by id, regions,
+retention) and the unit tests in `site_theme.rs` (the `theme.toml` round
+trip, what TOML cannot hold). The contact sheet
 `docs/images/bg90b/unchanged.png` shows a demo site's front page, light and
 dark at 1440 and 390, before and after the migration.

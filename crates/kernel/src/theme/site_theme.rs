@@ -35,6 +35,13 @@ pub const CREATED_FROM_EXISTING: &str = "Created from existing settings";
 /// The note of a revision recording rows written without one.
 pub const IMPORTED: &str = "Imported from settings saved elsewhere";
 
+/// The most revisions a site keeps; a save deletes the oldest past it.
+pub const KEEP_REVISIONS: i64 = 200;
+
+/// The most bytes of `files` a site keeps; a save deletes the oldest
+/// revisions past it, never the live one.
+pub const KEEP_BYTES: i64 = 16 * 1024 * 1024;
+
 /// One saved state of a site's theme, never changed once written.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Revision {
@@ -83,9 +90,9 @@ pub async fn revision(
 }
 
 /// What the theme map reads of a site's look: the theme it chose and the
-/// `values` it stored for each theme, without what TOML cannot hold (a null,
-/// a whole number past `i64`): no setting takes either, so each reads as
-/// the theme's default, and a save is never refused for one.
+/// `values` it stored for each theme, without a setting holding what TOML
+/// cannot (a null, a whole number past `i64`) anywhere: no reader accepts
+/// one, so it reads as the theme's default, and a save is never refused for it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Look {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,17 +107,16 @@ fn is_look_key(key: &str) -> bool {
     key == DEFAULT_THEME_KEY || key.starts_with(SETTINGS_PREFIX)
 }
 
-fn storable(value: &Value) -> Option<Value> {
+/// Whether TOML holds `value` exactly. A setting that it does not hold, even
+/// in part, is one no reader accepts, so the whole setting is left out:
+/// dropping only the part could make it valid.
+fn holdable(value: &Value) -> bool {
     match value {
-        Value::Null => None,
-        Value::Number(n) if n.is_u64() && n.as_i64().is_none() => None,
-        Value::Object(map) => Some(Value::Object(
-            map.iter()
-                .filter_map(|(k, v)| Some((k.clone(), storable(v)?)))
-                .collect(),
-        )),
-        Value::Array(list) => Some(Value::Array(list.iter().filter_map(storable).collect())),
-        other => Some(other.clone()),
+        Value::Null => false,
+        Value::Number(n) => !n.is_u64() || n.as_i64().is_some(),
+        Value::Object(map) => map.values().all(holdable),
+        Value::Array(list) => list.iter().all(holdable),
+        _ => true,
     }
 }
 
@@ -124,9 +130,13 @@ impl Look {
             if row.key == DEFAULT_THEME_KEY {
                 base.insert(row.tenant_id, row.value.as_str().map(str::to_string));
             } else if let Some(theme) = row.key.strip_prefix(SETTINGS_PREFIX) {
-                let values = row.value.get("values").and_then(storable);
                 let entry = settings.entry(row.tenant_id).or_default();
-                if let Some(Value::Object(values)) = values {
+                if let Some(values) = row.value.get("values").and_then(Value::as_object) {
+                    let values = values
+                        .iter()
+                        .filter(|(_, v)| holdable(v))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
                     entry.insert(theme.to_string(), values);
                 }
             }
@@ -277,6 +287,21 @@ pub(crate) async fn record(
     .bind(next)
     .execute(&mut *conn)
     .await?;
+    // Retention: the newest revisions within both limits, the live one (the
+    // newest) always among them.
+    sqlx::query(
+        "DELETE FROM site_theme_revision WHERE tenant_id = $1 AND revision < $2 AND revision IN ( \
+         SELECT revision FROM (SELECT revision, row_number() OVER newest AS n, \
+             sum(octet_length(files::text)) OVER newest AS bytes FROM site_theme_revision \
+             WHERE tenant_id = $1 WINDOW newest AS (ORDER BY revision DESC)) r \
+         WHERE n > $3 OR bytes > $4)",
+    )
+    .bind(tenant)
+    .bind(next)
+    .bind(KEEP_REVISIONS)
+    .bind(KEEP_BYTES)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -390,9 +415,10 @@ mod tests {
         }
     }
 
-    /// A null or a number TOML cannot hold reads as the theme's default and a
-    /// value with no `values` object as all of them, so none is part of the
-    /// look, and the look can always be saved.
+    /// A setting holding a null or a number TOML cannot hold, at any depth,
+    /// reads as the theme's default and a value with no `values` object as
+    /// all of them, so none is part of the look, and the look can always be
+    /// saved.
     #[test]
     fn what_toml_cannot_hold_is_not_part_of_the_look() {
         let tenant = Uuid::now_v7();
@@ -402,7 +428,9 @@ mod tests {
                 tenant,
                 "theme_settings.bolina",
                 json!({ "v": 1, "values": {
-                    "palette": null, "density": "airy", "lines": u64::MAX } }),
+                    "palette": null, "density": "airy", "lines": u64::MAX,
+                    "custom_palette": { "page": "#fff8e7", "text": "#2b2118",
+                        "accent": "#b5451b", "extra": null } } }),
             ),
             row(tenant, "theme_settings.foglio", json!("not settings")),
         ];

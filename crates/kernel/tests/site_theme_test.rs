@@ -12,7 +12,7 @@ mod common;
 use common::{TestApp, defer_cleanup, run_test};
 use serde_json::{Value, json};
 use trovato_kernel::theme::choice::{self, Writer};
-use trovato_kernel::theme::{registry, site_theme};
+use trovato_kernel::theme::{compile, registry, site_theme};
 use uuid::Uuid;
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
@@ -196,9 +196,22 @@ fn an_earlier_revision_cannot_be_changed() {
     });
 }
 
+/// The same look, compiled to the same bytes.
+fn assert_renders_as(now: &choice::SiteTheme, was: &choice::SiteTheme) {
+    assert_eq!(now.theme, was.theme);
+    assert_eq!(now.settings, was.settings);
+    assert_eq!(now.body_class, was.body_class);
+    assert_eq!(now.sheet.sha256, was.sheet.sha256);
+    assert_eq!(
+        compile::compile(&now.settings, now.palette.as_deref(), now.code),
+        compile::compile(&was.settings, was.palette.as_deref(), was.code),
+    );
+}
+
 /// The first read after the upgrade gives every blog with stored settings a
 /// site theme of one revision built from them, and each renders exactly
-/// what it rendered before; a blog with none gets nothing.
+/// what it rendered before, under its chosen theme and, after a switch,
+/// under every other it kept settings for; a blog with none gets nothing.
 #[test]
 fn existing_settings_become_one_revision_per_blog_and_compile_to_the_same_bytes() {
     run_test(async {
@@ -236,8 +249,14 @@ fn existing_settings_become_one_revision_per_blog_and_compile_to_the_same_bytes(
             ],
         )
         .await;
-        let rows = choice::read_rows(&app.db).await.unwrap();
+        let mut rows = choice::read_rows(&app.db).await.unwrap();
         let before = choice::build_map(&engine.themes(), &rows);
+        for row in &mut rows {
+            if row.tenant_id == sheet && row.key == "theme_default" {
+                row.value = json!("bolina");
+            }
+        }
+        let before_on_bolina = choice::build_map(&engine.themes(), &rows);
 
         registry::load_active(&app.db, engine).await;
         registry::load_active(&app.db, engine).await;
@@ -247,30 +266,20 @@ fn existing_settings_become_one_revision_per_blog_and_compile_to_the_same_bytes(
                 revisions(app, blog).await,
                 vec![(1, site_theme::CREATED_FROM_EXISTING.to_string())]
             );
-            let (was, now) = (before.site(blog), engine.site_theme(blog));
-            assert_eq!(now.theme, was.theme);
-            assert_eq!(now.settings, was.settings);
-            assert_eq!(now.body_class, was.body_class);
-            assert_eq!(now.sheet.sha256, was.sheet.sha256);
-            assert_eq!(
-                trovato_kernel::theme::compile::compile(
-                    &now.settings,
-                    now.palette.as_deref(),
-                    now.code
-                ),
-                trovato_kernel::theme::compile::compile(
-                    &was.settings,
-                    was.palette.as_deref(),
-                    was.code
-                ),
-            );
+            assert_renders_as(&engine.site_theme(blog), before.site(blog));
         }
         assert!(revisions(app, nothing).await.is_empty());
+
+        save(app, sheet, "theme_default", json!("bolina")).await;
+        assert_renders_as(&engine.site_theme(sheet), before_on_bolina.site(sheet));
+        save(app, sheet, "theme_default", json!("foglio")).await;
+        assert_renders_as(&engine.site_theme(sheet), before.site(sheet));
     });
 }
 
 /// A save by a server still on the previous release writes only the old row;
-/// the next read records it as a revision, so it is neither lost nor hidden.
+/// it becomes a revision of its own, even when a save on this release follows
+/// before any read, so it is neither lost nor hidden.
 #[test]
 fn an_older_servers_save_becomes_a_new_revision() {
     run_test(async {
@@ -288,12 +297,37 @@ fn an_older_servers_save_becomes_a_new_revision() {
             )],
         )
         .await;
-        registry::load_active(&app.db, app.state.theme()).await;
+        save(
+            app,
+            blog,
+            "theme_settings.bolina",
+            json!({ "palette": "tramonto" }),
+        )
+        .await;
 
+        let notes: Vec<_> = revisions(app, blog)
+            .await
+            .into_iter()
+            .map(|r| r.1)
+            .collect();
         assert_eq!(
-            revisions(app, blog).await.last(),
-            Some(&(2, site_theme::IMPORTED.to_string()))
+            notes,
+            [
+                "Chose bolina",
+                site_theme::IMPORTED,
+                "Saved the settings for bolina"
+            ]
         );
+        assert_eq!(live(app, blog).await.revision, 3);
+        let older = sqlx::query_scalar::<_, String>(
+            "SELECT files->>'theme.toml' FROM site_theme_revision \
+             WHERE tenant_id = $1 AND revision = 2",
+        )
+        .bind(blog)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert!(older.contains("maestrale"), "{older}");
         assert_eq!(
             app.state
                 .theme()
@@ -301,7 +335,7 @@ fn an_older_servers_save_becomes_a_new_revision() {
                 .settings
                 .palette
                 .as_deref(),
-            Some("maestrale")
+            Some("tramonto")
         );
     });
 }
@@ -331,9 +365,9 @@ fn another_blogs_revision_is_not_found_by_its_id() {
     });
 }
 
-/// The blog renders with its base theme's regions whether or not its look
-/// is stored as a site theme, so the tile form offers the same regions and
-/// every placement stays where it was.
+/// The blog has the regions it had before its look was stored as a site
+/// theme: `front_regions` is the list the page, the tile form and the tiles
+/// page all draw from, and a save writes no tile, so every placement stays.
 #[test]
 fn the_site_theme_keeps_its_base_themes_regions() {
     run_test(async {
@@ -354,6 +388,51 @@ fn the_site_theme_keeps_its_base_themes_regions() {
         .await;
 
         assert_eq!(engine.site_theme(blog).theme, before.site(blog).theme);
-        assert_eq!(engine.front_regions(blog), engine.regions_of("bolina"));
+        assert_eq!(
+            engine.front_regions(blog),
+            engine.regions_of(&before.site(blog).theme)
+        );
+    });
+}
+
+/// A save keeps the newest revisions within both limits, the count and the
+/// bytes of `files`, deleting the oldest first and never the live one.
+#[test]
+fn a_save_keeps_the_newest_revisions_within_both_limits() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let mb = 1024 * 1024;
+        // Earlier revisions as (how many, bytes of each).
+        for (earlier, size) in [(site_theme::KEEP_REVISIONS, 10), (3, 6 * mb)] {
+            let blog = site(app).await;
+            sqlx::query(
+                "INSERT INTO site_theme_revision (id, tenant_id, revision, note, files, sha256) \
+                 SELECT gen_random_uuid(), $1, n, 'earlier', \
+                        jsonb_build_object('theme.toml', repeat('x', $3)), repeat('0', 64) \
+                 FROM generate_series(1, $2::bigint) n",
+            )
+            .bind(blog)
+            .bind(earlier)
+            .bind(size)
+            .execute(&app.db)
+            .await
+            .unwrap();
+
+            save(app, blog, "theme_default", json!("bolina")).await;
+
+            let (count, bytes, oldest): (i64, i64, i64) = sqlx::query_as(
+                "SELECT COUNT(*), SUM(octet_length(files::text))::bigint, MIN(revision) \
+                 FROM site_theme_revision WHERE tenant_id = $1",
+            )
+            .bind(blog)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            assert!(count <= site_theme::KEEP_REVISIONS, "{count} revisions");
+            assert!(bytes <= site_theme::KEEP_BYTES, "{bytes} bytes");
+            assert_eq!(oldest, earlier + 2 - count, "the oldest went first");
+            assert_eq!(live(app, blog).await.revision, earlier + 1);
+        }
     });
 }
