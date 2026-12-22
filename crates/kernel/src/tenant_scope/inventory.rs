@@ -905,6 +905,13 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
+        name: "site_static_file",
+        kind: TableKind::Both,
+        export: ExportKey::OwnTenantIdAndPrefix,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "site_text_format",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
@@ -1264,6 +1271,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "search_page_terms",
     "search_query_daily",
     "site_config",
+    "site_static_file",
     "stage_config",
     "stage_deletion",
     "stage_item_revision",
@@ -1664,9 +1672,9 @@ mod tests {
         // an operator table beside `item_type`; `item_aggregate` and
         // `item_tag_index` (BG11 part 7) are site tables; the inbound tables
         // (B484a) are two both and one operator; `gather_export_job` (BG11
-        // part 15) is a both table.
+        // part 15) is a both table, and so is `site_static_file` (BG85h).
         assert_eq!(count(TableKind::Site), 87);
-        assert_eq!(count(TableKind::Both), 20);
+        assert_eq!(count(TableKind::Both), 21);
         assert_eq!(count(TableKind::Operator), 18);
         assert_eq!(count(TableKind::Fixture), 10);
     }

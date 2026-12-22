@@ -141,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 125 tables: 87 site, 20 both, 18 operator (site_theme_revision and site_theme_live, themes part (o1); item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
+**Counts.** 126 tables: 87 site, 21 both, 18 operator (site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 54 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -246,6 +246,7 @@ so 29 are open.
 | `search_query_daily` | site | `tenant_id` | `tenant_id` | - | part 6 |
 | `security_audit_log` | operator | none | - | - | operator log; kept on the source |
 | `site_config` | both | `tenant_id`; falls back to network | `tenant_id` | V19 | network rows hold infrastructure |
+| `site_static_file` | both | `tenant_id`; `uri` prefix | `tenant_id` + prefix | - | a site's own files under `/static/` (BG85h); a deleted row queues its object for removal |
 | `stage_config` | site | stage tag | via stage | V12 | no `tenant_id` |
 | `stage_deletion` | site | `stage_id` | via stage | V12 | no `tenant_id` |
 | `stage_item_revision` | site | item, stage | via item | V12 | no `tenant_id` |
@@ -293,9 +294,10 @@ row an operator can change once parts S4 to S11 land.
 | Image style derivatives | `services/image_style.rs` `derivative_uri` | site (rebuilt) | `local://styles/<style>/<path>`: the style directory comes before the site prefix | V21 |
 | Unmanaged files | `routes/file.rs` `serve_uploaded_file`, `config.rs` `serve_unmanaged_files` | operator | a stored path with no `file_managed` row is served on every host when `SERVE_UNMANAGED_FILES` is on | V22 |
 | Base themes | `THEMES_DIR`, `theme/registry.rs` | operator | installed theme code, chosen per site (`theme/choice.rs` `ThemeMap`) | - |
+| A site's own static files | `site_static_file`, `file/site_static.rs` | site | `local://{site id, simple}/site-static/{uuid}`, imported by the operator, served under `/static/` on the site's hosts after `STATIC_DIR` (BG85h) | - |
 | A site's own look | none | site | only settings (`theme_settings.*`, compiled to `/_theme/{sha}.css`); no site owned templates or assets | V24 |
 | Stock templates | `TEMPLATES_DIR`, plugin `templates/`, `theme/engine.rs` `ThemeEngine` | operator | one Tera set for the install | V24 |
-| Static files | `STATIC_DIR`, `routes/static_files.rs` `serve_static` | operator | one tree for the install; plugin files filtered by `active_here` | V24 |
+| Static files | `STATIC_DIR`, `routes/static_files.rs` `serve_static` | operator | one tree for the install; plugin files filtered by `active_here`; a site's own images and documents are the row above | V24 |
 | Members' data exports | `services/data_export.rs` (`local://data-export/{random}/part-N.zip`) | site (not exported) | outside the site's prefix; a move expires the site's export jobs and their archives first (S28) | - |
 | Plugin code | `PLUGINS_DIR` | operator | the catalogue | - |
 | Static search index | `PAGEFIND_OUTPUT_DIR` | site (rebuilt) | one bundle; off in `host` mode | V16 |
@@ -540,6 +542,8 @@ within each group by what breaks a move.
   (`theme/engine.rs`, `theme/registry.rs`, `routes/static_files.rs`); the
   planned child themes (BG30d, BG31c, BG32c, BG33c, BG34c, BG35c, TV3c) would
   have to be installed on any install a site moves to. Parts S18 and S19.
+  The images and documents a site's content links to under `/static/` are the
+  site's own since BG85h.
 
 **Plugins, logs and links**
 
@@ -3394,3 +3398,39 @@ editor should write) is kept.
 | `From` name and `Reply-To` (`services/mail_worker.rs` `sender`) | per site (BG52a) |
 | WebAuthn relying party (`state.rs` `build_webauthn`) | network wide: passkeys, out of scope |
 | Form action origin kept by `full_html` | network wide, see above |
+
+## What BG85h built: a site's own static files
+
+trovato.rs's content links to `/static/art/*.svg`, screenshots and raw markdown,
+which its standalone install serves from `STATIC_DIR`. On a network that tree is
+every site's, so those addresses answered 404.
+
+**What changed.** `site_static_file` maps (site, path) to an object in the file
+store, `local://{site}/site-static/{uuid}`, with its SHA-256 and size.
+`trovato site static import` makes the rows match a directory. `serve_static`
+looks in `STATIC_DIR` first and asks the table only on a miss, for the tenant of
+the request's scope, so a request the install answers runs no statement and a
+site can never replace a kernel script or stylesheet. Each stored version has a
+URI of its own, so a tag never names another version's bytes. The caching headers
+come from the row, so a 304 reads no object.
+
+**Erasing and moving.** The rows cascade from `tenant`, and a trigger queues a
+removed row's object in `pending_file_erasure` in the same transaction, so
+deleting a site needs no step of its own for them; cron removes the objects. The
+table is in the Inventory with the export key `file_managed` has (`tenant_id`
+and the URI's prefix), which is what the export of the parts to come reads. An
+import reserves its new objects in the same queue, a day ahead, and releases them
+as it stores the rows, so one that stops half way leaves nothing behind.
+
+**Safety.** Accepted types hold nothing a page runs. An SVG is sent with
+`default-src 'none'` and `sandbox`, always enforced. The `/files/` routes refuse
+the objects' keys, since they have no `file_managed` row and would otherwise
+answer on every host as unmanaged files (V22), and no plugin may reach the table.
+
+**Where this differs from the text above.** "A site's own look" puts a child
+theme's assets under `{site}/theme/static/` and checks files "like any upload".
+These files belong to content, not to a look, so they have a directory and a
+table of their own; and the upload list refuses SVG and markdown on purpose, so
+they have a list of their own, open to the operator's command only. S18 and S19
+are unchanged.
+

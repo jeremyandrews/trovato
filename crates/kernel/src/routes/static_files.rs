@@ -6,7 +6,7 @@ use axum::{
     Router,
     body::Body,
     extract::{Path, State},
-    http::{HeaderMap, Response, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Response, StatusCode, header},
     routing::get,
 };
 use sha2::{Digest, Sha256};
@@ -129,6 +129,10 @@ fn http_date(time: std::time::SystemTime) -> Option<String> {
 /// every single request — which meant serving a file was the busiest environment
 /// reader in the process, and that a test could only steer it by mutating a
 /// process-global.
+///
+/// A path no directory has is looked up in the request's site's own files
+/// ([`crate::file::site_static`]), so the install's file wins a path both have
+/// and a request it answers asks the database nothing.
 async fn serve_static(
     State(state): State<AppState>,
     Path(path): Path<String>,
@@ -184,7 +188,11 @@ async fn serve_static(
             None => None,
         }
     } else {
-        resolve_static_file(&runtime.static_dirs, path).await
+        let found = resolve_static_file(&runtime.static_dirs, path).await;
+        if found.is_none() {
+            return serve_site_file(&state, path, &request_headers).await;
+        }
+        found
     };
     let Some((file_path, content, modified)) = found else {
         return not_found();
@@ -199,45 +207,152 @@ async fn serve_static(
         return not_found();
     }
 
-    // Determine content type
-    let content_type = mime_from_path(&file_path);
-
-    // The tag names the file's bytes. A body that may go out gzipped is not
-    // those bytes, so its tag is weak, and the 200 and the 304 agree on it.
-    let may_encode = is_compressible(content_type)
-        && content.len() >= usize::from(MIN_COMPRESS_SIZE)
-        && request_headers
-            .get_all(header::ACCEPT_ENCODING)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .any(|v| v.to_ascii_lowercase().contains("gzip"));
-    let etag = if may_encode {
-        format!("W/{}", etag_of(&content))
+    let validators = Validators::new(
+        mime_from_path(&file_path),
+        etag_of(&content),
+        content.len(),
+        modified.and_then(http_date),
+        &request_headers,
+    );
+    if validators.not_modified {
+        validators.respond(cache_control, None)
     } else {
-        etag_of(&content)
-    };
-    let last_modified = modified.and_then(http_date);
+        validators.respond(cache_control, Some(Body::from(content)))
+    }
+}
 
-    let mut builder = Response::builder()
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, cache_control)
-        .header(header::ETAG, &etag);
-    if let Some(date) = last_modified {
-        builder = builder.header(header::LAST_MODIFIED, date);
+/// Serve `path` from the request's site's own static files: the site's on its
+/// own addresses, the network's on the network's.
+async fn serve_site_file(
+    state: &AppState,
+    path: &str,
+    request_headers: &HeaderMap,
+) -> Response<Body> {
+    use crate::file::{is_not_found, site_static};
+
+    let tenant = crate::tenant_scope::write_tenant();
+    // Asked twice only when an import replaced the file between the lookup and
+    // the read: the first object is gone and the row names another.
+    for _ in 0..2 {
+        let file = match site_static::find(state.db(), tenant, path).await {
+            Ok(Some(file)) => file,
+            Ok(None) => return not_found(),
+            Err(error) => {
+                warn!(%path, error = %format!("{error:#}"), "failed to look up a site's static file");
+                return unavailable();
+            }
+        };
+        let Some(content_type) = site_static::content_type(&file.path) else {
+            return not_found();
+        };
+        let validators = Validators::new(
+            content_type,
+            // The tag `etag_of` gives the same bytes.
+            format!("\"{}\"", file.sha256.get(..32).unwrap_or(&file.sha256)),
+            usize::try_from(file.size).unwrap_or(usize::MAX),
+            http_date(file.changed.into()),
+            request_headers,
+        );
+        let body = if validators.not_modified {
+            None
+        } else {
+            // Streamed: no size limit applies to an imported file.
+            match state.files().storage().read_stream(&file.uri, None).await {
+                Ok(content) => Some(content),
+                Err(error) if is_not_found(&error) => continue,
+                Err(error) => {
+                    warn!(%path, error = %format!("{error:#}"), "failed to read a site's static file");
+                    return unavailable();
+                }
+            }
+        };
+        let length = body.as_ref().map(|content| content.total);
+        let mut response = validators.respond(
+            "public, max-age=86400",
+            body.map(|content| Body::from_stream(content.stream)),
+        );
+        // A stream does not know its length, and compression decides by it.
+        if let Some(length) = length {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+        }
+        response.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        if content_type == site_static::SVG {
+            response
+                .extensions_mut()
+                .insert(crate::middleware::security_headers::StoredDocument);
+        }
+        return response;
     }
-    // The body depends on `Accept-Encoding` for the types gzip applies to,
-    // the 304 included, so a shared cache keeps the variants apart.
-    if is_compressible(content_type) {
-        builder = builder.header(header::VARY, "Accept-Encoding");
+    warn!(%path, site = %tenant, "a site's static file is recorded but not stored");
+    not_found()
+}
+
+/// The caching headers of one static file, and whether the request already
+/// holds it.
+struct Validators {
+    content_type: &'static str,
+    etag: String,
+    last_modified: Option<String>,
+    not_modified: bool,
+}
+
+impl Validators {
+    /// `strong` names the file's bytes. A body that may go out gzipped is not
+    /// those bytes, so its tag is weak, and the 200 and the 304 agree on it.
+    fn new(
+        content_type: &'static str,
+        strong: String,
+        size: usize,
+        last_modified: Option<String>,
+        request_headers: &HeaderMap,
+    ) -> Self {
+        let may_encode = is_compressible(content_type)
+            && size >= usize::from(MIN_COMPRESS_SIZE)
+            && request_headers
+                .get_all(header::ACCEPT_ENCODING)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(|v| v.to_ascii_lowercase().contains("gzip"));
+        let etag = if may_encode {
+            format!("W/{strong}")
+        } else {
+            strong
+        };
+        Self {
+            content_type,
+            not_modified: none_match(request_headers, &etag),
+            etag,
+            last_modified,
+        }
     }
-    let (status, body) = if none_match(&request_headers, &etag) {
-        (StatusCode::NOT_MODIFIED, Body::empty())
-    } else {
-        (StatusCode::OK, Body::from(content))
-    };
-    // Infallible: Response::builder() with hard-coded valid status and headers cannot fail
-    #[allow(clippy::unwrap_used)]
-    builder.status(status).body(body).unwrap()
+
+    /// The 200 with `body`, or the 304 with none.
+    fn respond(self, cache_control: &str, body: Option<Body>) -> Response<Body> {
+        let mut builder = Response::builder()
+            .header(header::CONTENT_TYPE, self.content_type)
+            .header(header::CACHE_CONTROL, cache_control)
+            .header(header::ETAG, self.etag);
+        if let Some(date) = self.last_modified {
+            builder = builder.header(header::LAST_MODIFIED, date);
+        }
+        // The body depends on `Accept-Encoding` for the types gzip applies to,
+        // the 304 included, so a shared cache keeps the variants apart.
+        if is_compressible(self.content_type) {
+            builder = builder.header(header::VARY, "Accept-Encoding");
+        }
+        let (status, body) = match body {
+            Some(body) => (StatusCode::OK, body),
+            None => (StatusCode::NOT_MODIFIED, Body::empty()),
+        };
+        // Infallible: Response::builder() with hard-coded valid status and headers cannot fail
+        #[allow(clippy::unwrap_used)]
+        builder.status(status).body(body).unwrap()
+    }
 }
 
 /// The part of a `/static/` path inside the Pagefind index, if it is one.
@@ -339,6 +454,17 @@ async fn read_with_mtime(
     let mut content = Vec::new();
     file.read_to_end(&mut content).await?;
     Ok((content, modified))
+}
+
+/// The database or the file store did not answer: not a 404, which would say
+/// the file is not there.
+fn unavailable() -> Response<Body> {
+    let mut response = Response::new(Body::from("Not available"));
+    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 fn not_found() -> Response<Body> {
