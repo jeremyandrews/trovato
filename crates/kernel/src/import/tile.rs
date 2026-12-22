@@ -2,7 +2,7 @@
 //!
 //! Checked as the tile form checks one: a machine name of the form's shape
 //! and free on the live stage, a type the kernel renders, a custom HTML body
-//! in a text format the site has (as for an administrator), and a visibility
+//! in a text format the site has (with `--as`, one that user may use), and a visibility
 //! whose `audience` is one the form offers. Tiles are on the live stage,
 //! where the form makes them.
 
@@ -82,9 +82,7 @@ pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outc
             .get("format")
             .and_then(Value::as_str)
             .unwrap_or("filtered_html");
-        if !run.formats.iter().any(|f| f == format) {
-            anyhow::bail!("text format '{format}' is not one the site has");
-        }
+        super::require_format(run, format)?;
     }
     let visibility = r
         .visibility

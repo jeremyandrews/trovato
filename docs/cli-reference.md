@@ -827,11 +827,16 @@ on a local directory (`UPLOADS_DIR`) and on an S3 compatible bucket
 are in [`docs/design/import.md`](design/import.md); a worked example is in
 [`docs/migrating-a-site.md`](migrating-a-site.md).
 
-- **One transaction.** Every record is checked as the forms check it (as an
-  administrator: every text format is allowed) and written in turn; the file
-  commits only after its last line passed. A record that fails is printed as
-  `line <n>: <what is wrong> (nothing was imported)`, the command exits
-  nonzero, and nothing from the file is kept.
+- **One transaction.** Every record is checked as the forms check it and
+  written in turn; the file commits only after its last line passed. A
+  record that fails is printed as `line <n>: <what is wrong> (nothing was
+  imported)`, the command exits nonzero, and nothing from the file is kept.
+- **Text formats.** With no `--as`, an item's long text, a comment and a tile
+  may be in any text format the site has, `full_html` included, and one the
+  site does not have is refused; with `--as <user>`, only the formats that
+  user may use (`use <format>`), as in the browser. An import with `--as` runs
+  in the command's own process, because a server's import job does not carry
+  it.
 - **Upsert by id.** A record identical to what is stored writes nothing, so
   running the same file again reports 0 changes. A changed `item` gains one
   revision, dated the record's `changed`. A stored revision is never
