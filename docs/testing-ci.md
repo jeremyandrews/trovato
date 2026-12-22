@@ -221,14 +221,23 @@ requests from a branch of this repository, while the repository variable
 `TROVATO_SELF_HOSTED` is `on`; or for one dispatch with the
 `build_tests_runner` input set to `ks-amd64`, a one off test
 (`gh workflow run ci.yml --ref <branch> -f build_tests_runner=ks-amd64 -f runs=0`).
-Everything else goes to `ubuntu-latest`. The expression only routes: a pull
-request can rewrite it. The control is the runner's job started hook,
+Everything else goes to `ubuntu-latest`, pushes to `main` by anyone else
+included, the advisory pin bump bot (`trovato-pin-bump[bot]`) among them:
+the hook below refuses any actor but `jeremyandrews`, so such a push sent to
+`ks-amd64` would fail Build tests and every shard waiting for its artifact,
+as the bot's merges did until S25j gave the `push` clause the actor test
+the other clauses had. The expression only routes: a pull request can
+rewrite it. The control is the runner's job started hook,
 which fails any job before its first step unless the repository, the
 event (push, pull request, dispatch), the actor, the triggering actor and
 the sender are right, a pull request is from a branch of this repository
 and a push is to `main`. `scripts/ci-check-self-hosted-triggers.sh`, run
 by `scripts/ci-scripts-test.sh`, fails CI if any workflow both runs on
-`pull_request_target` and names `ks-amd64`.
+`pull_request_target` and names `ks-amd64`. `ci-check-self-hosted-actor` (in
+`crates/ci-tools`, run by the same script) fails it if any `runs-on` names
+`ks-amd64` outside an expression, or by an expression that can come out as
+`ks-amd64` without `github.actor == 'jeremyandrews'`; it cannot see a
+runner taken from a context value alone, such as `${{ inputs.runner }}`.
 
 **How the job differs there.** The first step runs the image's
 `/opt/pozza/claim-slot.sh`, which claims one of three persistent slots on
@@ -742,7 +751,13 @@ ended without it) is not an error: the wait prints a notice, the gate prints
 `note: the prebuilt manifest has no ...  so the gate builds ...` and builds
 those binaries itself with `cargo test --no-run`, as it built every one of
 them before (10 to 21 minutes a run, runs 50740777214 and 50700361186), so a
-re-run after the artifacts expired still works. The proof that it catches
+re-run after the artifacts expired still works. Such a build starts from Build
+tests' `Swatinem/rust-cache` entry when `main` has one (only a Build tests run
+on a hosted runner saves it), which the gate restores and never saves.
+rust-cache hashes every `CARGO` and `RUST` variable into its key, so
+flake-gate.yml must set exactly those Build tests has, `RUST_TOOLCHAIN`
+included; `ci-check-cache-env` (`crates/ci-tools`) fails when they differ.
+The proof that it catches
 each cause is
 [b575n-gate-proof.md](design/ci-flakes-2026-12/b575n-gate-proof.md).
 
