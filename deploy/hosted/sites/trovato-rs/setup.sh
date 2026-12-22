@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Move trovato.rs onto a hosted network as the site `trovato-rs`, in the order
-# its own docs/DEPLOY.md uses: the site, its plugins, its config, then its
-# documentation. The site is stock Trovato: every plugin it runs is in the
+# its own docs/DEPLOY.md uses: the site, its plugins, its config, its
+# documentation, then its static files. The site is stock Trovato: every plugin it runs is in the
 # kernel image, and everything else is config. A rerun changes nothing. It
 # creates no secret: the owner is a new account of the site, with no password,
 # and a site another user owns is refused.
 #
 #   deploy/hosted/sites/trovato-rs/setup.sh <trovato-site checkout> <owner>
 #
-# The checkout must be trovato-site at PINNED_REV below, with its config
-# unchanged. TROVATO_EXEC is the command prefix that runs a program where the
+# The checkout must be trovato-site at PINNED_REV below, with its config and
+# static files unchanged. TROVATO_EXEC is the command prefix that runs a program where the
 # install's `trovato` runs (default `env`: here); TROVATO_BIN the binary
 # there. hosted.env.example has both. Restart the server afterwards, so it
 # loads a newly enabled plugin and reads the imported gathers and menus.
@@ -72,8 +72,8 @@ plugin_status() {
     esac
 }
 
-[ "$(git -C "$SITE" rev-parse HEAD 2>/dev/null)" = "$PINNED_REV" ] && [ -z "$(git -C "$SITE" status --porcelain -- config)" ] || {
-    echo "setup.sh: $SITE must be a trovato-site checkout at $PINNED_REV with config/ unchanged" >&2
+[ "$(git -C "$SITE" rev-parse HEAD 2>/dev/null)" = "$PINNED_REV" ] && [ -z "$(git -C "$SITE" status --porcelain -- config static)" ] || {
+    echo "setup.sh: $SITE must be a trovato-site checkout at $PINNED_REV with config/ and static/ unchanged" >&2
     exit 1
 }
 
@@ -135,7 +135,7 @@ for role in "${roles[@]}"; do
     run site role add "$SITE_MACHINE" "$role" --permission "access site-wide contact form"
 done
 
-echo "== config: the network's languages, then the site's config and docs"
+echo "== config: the languages the network lacks, then the site's config and docs"
 # Config import reads a directory where trovato runs, and does not recurse: the
 # set is put together here, in WORK, and sent there, to STAGE.
 WORK=$(mktemp -d)
@@ -145,8 +145,20 @@ STAGE=$("${EXEC[@]}" mktemp -d)
 trap 'rm -rf "$WORK"; "${EXEC[@]}" rm -rf "$STAGE"' EXIT
 mkdir "$WORK/network" "$WORK/retired"
 cp -R "$SITE/config" "$WORK/site"
-# The languages are the network's: the site import skips them with a warning.
-cp "$WORK"/site/language.*.yml "$WORK/network/"
+# The languages are the network's, shared by every site on it: the site import
+# skips them with a warning. One the network has stays exactly as it is, its
+# place in the order included; one it lacks is added after them all.
+run config export "$STAGE/languages" >/dev/null
+held=$("${EXEC[@]}" ls "$STAGE/languages" </dev/null)
+last=$("${EXEC[@]}" sh -c 'cat "$1"/language.*.yml' sh "$STAGE/languages" </dev/null |
+    awk '/^weight: / && (!seen || $2 > last) { last = $2 + 0; seen = 1 } END { if (seen) print last }')
+[ -n "$last" ] || { echo "setup.sh: could not read the network's languages" >&2; exit 1; }
+for file in "$WORK"/site/language.*.yml; do
+    ! grep -qxF "${file##*/}" <<<"$held" || continue
+    last=$((last + 1))
+    sed -E "s/^weight: .*/weight: $last/; s/^is_default: .*/is_default: false/" "$file" >"$WORK/network/${file##*/}"
+    grep -qx "weight: $last" "$WORK/network/${file##*/}" || { echo "setup.sh: ${file##*/} has no weight" >&2; exit 1; }
+done
 # config/ beside this script holds what the standalone site gets from its
 # installer and from a plugin migration rather than from its own config.
 cp "$HERE"/config/*.yml "$WORK/site/"
@@ -224,14 +236,37 @@ plugin: core
 EOF
 done
 
-tar -C "$WORK" -cf - network retired site | "${EXEC[@]}" tar -C "$STAGE" -xf -
-run config import "$STAGE/network"
+# The site's static files, those a site can have: its stylesheets, scripts and
+# fonts are its own theme's, and art/inline/ is markup its templates include.
+mkdir "$WORK/static"
+while IFS= read -r -d '' file; do
+    case "$file" in
+        static/css/* | static/js/* | static/fonts/* | static/art/inline/*) continue ;;
+        *.svg | *.png | *.jpg | *.jpeg | *.gif | *.webp | *.avif | *.ico | *.pdf | *.md | *.txt) ;;
+        *) continue ;;
+    esac
+    mkdir -p "$WORK/$(dirname "$file")"
+    cp "$SITE/$file" "$WORK/$file"
+done < <(git -C "$SITE" ls-files -z -- static)
+
+tar -C "$WORK" -cf - network retired site static | "${EXEC[@]}" tar -C "$STAGE" -xf -
+if [ -n "$(ls "$WORK/network")" ]; then
+    run config import "$STAGE/network"
+fi
 if [ -n "$(ls "$WORK/retired")" ]; then
     run config import "$STAGE/retired" --site "$SITE_MACHINE"
 fi
 # An import that stops on one file is reported at the end; the docs still load.
 run config import "$STAGE/site" --site "$SITE_MACHINE" || INCOMPLETE="$INCOMPLETE config"
 run config import "$STAGE/site/docs" --site "$SITE_MACHINE" || INCOMPLETE="$INCOMPLETE config/docs"
+
+echo "== the site's static files"
+if run site static --help >/dev/null 2>&1; then
+    run site static import "$SITE_MACHINE" "$STAGE/static" || INCOMPLETE="$INCOMPLETE static files"
+else
+    echo "this kernel has no \`trovato site static\`: files under /static/ stay out" >&2
+    INCOMPLETE="$INCOMPLETE static files"
+fi
 
 if [ -n "$INCOMPLETE" ]; then
     echo "setup.sh: done, except for:$INCOMPLETE" >&2

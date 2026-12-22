@@ -19,8 +19,6 @@ new row is a regression. Rank is how much a visitor notices.
 
 | # | Page or feature | Standalone site | Hosted site `trovato-rs` | What it waits for |
 |---|---|---|---|---|
-| 1 | Images and files under `/static/` that content links to | `/static/art/*.svg`, `/static/screenshots/*.webp`, `/static/docs/images/...` 200 | 404. **The front page shows broken images**: seven claim icons, one banner and the gallery's screenshots; `/get-started` and other pages with a `/static/` image do too | Kernel gap: `STATIC_DIR` is install wide, so the site's `static/` would be served on every site. `GET /static/art/icon-performance.svg` on `trovato.rs`: 404. A trovato.rs theme that ships them, or content that moves them to the site's own files, also closes it |
-| 2 | Raw markdown of the docs | `/learn/raw/install` 301 to `/static/docs/raw/install.md`, 200 | The same 301; the target answers 404 | Row 1 |
 | 3 | Look | trovato.rs theme: logo, hero, footer, the carousel's script | The stock theme. The front page, docs and news items print "front_page / August 1, 2026 / by anonymous" under the title, and the gallery is a plain list | A trovato.rs theme. `TEMPLATES_DIR` is install wide, so the site's templates stay out |
 | 4 | Docs pages' navigation | Previous and next links, section, "Edit on GitHub" | The page and its highlighted code render; after them the navigation fields print as labelled values ("Previous title: Read me first", "Raw markdown: ...") | Row 3: the site's `item--docs.html` places those fields |
 | 5 | Search `/search?q=gather` | 38 results | 9 results: the docs match by title only | Kernel gap: the `item_search_vector` function reads a type's fields from `item_type` and never from `site_item_type`, so the text of a site's own types (`docs`, `news`, `front_page`) is not indexed |
@@ -37,6 +35,9 @@ new row is a regression. Rank is how much a visitor notices.
 
 | Was | Now |
 |---|---|
+| Row 1: images and files under `/static/` that content links to answered 404, the front page's among them | Fixed (BG85h): `setup.sh` imports the site's images and documents with `trovato site static import`, and they answer on the site's own addresses only. A kernel without that command loads the rest and names the static files as left out |
+| Row 2: `/learn/raw/<slug>` redirected to `/static/docs/raw/<slug>.md`, which answered 404 | Fixed (BG85h): the markdown is among those files |
+| Loading the site put the network's languages in the site's order | Fixed (BG85h): `setup.sh` adds only a language the network lacks, after the ones it has |
 | `trovato_site` plugin does not load, is kept off the main site, and its sites cannot be listed | No longer applies: the site has no plugin |
 | Front page is the kernel's "Welcome" page | Fixed: the `front_page` type and the item load, and `site_front_page` is the site's own. `setup.sh` gives the page's two fields, bare HTML strings that a stock template prints escaped, the text format the docs have |
 | 37 docs pages 404, `/learn` empty | Fixed: the `docs` type is config |

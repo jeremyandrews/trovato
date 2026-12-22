@@ -49,6 +49,15 @@ static S3: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
 static SINGLE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
 
 fn build(mode: TenantResolution, storage: StorageConfig, uploads: std::path::PathBuf) -> TestApp {
+    // Counts each request's statements, as `performance_test` does.
+    static COUNTS: std::sync::Once = std::sync::Once::new();
+    COUNTS.call_once(|| {
+        use tracing_subscriber::layer::SubscriberExt;
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::registry()
+                .with(trovato_kernel::telemetry::query_listener::query_listener()),
+        );
+    });
     let handle = common::shared_runtime_handle();
     std::thread::spawn(move || {
         handle.block_on(TestApp::with_config(|config| {
