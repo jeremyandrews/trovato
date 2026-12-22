@@ -251,6 +251,33 @@ fn the_lead_photo_is_field_image_above_the_title_and_never_twice() {
 }
 
 #[test]
+fn a_story_in_a_list_ends_with_a_link_to_its_comments() {
+    let body = pietra_field("field_body", "text_formatted", "<p>Words.</p>");
+    let html = pietra_story_with(
+        PIETRA_STORY_TEMPLATES[0],
+        "stack",
+        vec![body.clone()],
+        serde_json::json!({ "item": { "type": "demo_post", "title": "We bought a ruin", "url": "/item/1", "comment_count": 3 } }),
+    );
+    let link = html
+        .find("<p class=\"story__comments\"><a href=\"/item/1#comments\">Comments (3)</a></p>")
+        .unwrap_or_else(|| panic!("{html}"));
+    assert!(
+        link > html.find("Words.").unwrap(),
+        "after the words: {html}"
+    );
+    for none in [serde_json::json!(0), serde_json::Value::Null] {
+        let html = pietra_story_with(
+            PIETRA_STORY_TEMPLATES[0],
+            "stack",
+            vec![body.clone()],
+            serde_json::json!({ "item": { "type": "demo_post", "title": "We bought a ruin", "url": "/item/1", "comment_count": none } }),
+        );
+        assert!(!html.contains("story__comments"), "{html}");
+    }
+}
+
+#[test]
 fn a_story_page_shows_its_read_count() {
     let html = pietra_story_with(
         "lens/full.html",

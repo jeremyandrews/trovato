@@ -496,17 +496,15 @@ async fn render_promoted_listing(
         .list_promoted(limit * 3, 0)
         .await
         .unwrap_or_default();
-    // Only a theme that shows comment counts (`most_discussed`: its aside
-    // and its dense rows) keeps them.
+    // Each candidate's stored count of published comments, loaded with it:
+    // a row template reads it as `item.comment_count` (Pietra's "Comments
+    // (n)" link), and a `most_discussed` theme's aside and dense rows show
+    // it. A comment purges its item's tag, so a cached page follows it.
     let signature = state.theme().current_signature();
-    let comments: HashMap<Uuid, i64> = if signature == Some(Signature::MostDiscussed) {
-        candidates
-            .iter()
-            .map(|p| (p.item.id, i64::from(p.comment_count)))
-            .collect()
-    } else {
-        HashMap::new()
-    };
+    let comments: HashMap<Uuid, i64> = candidates
+        .iter()
+        .map(|p| (p.item.id, i64::from(p.comment_count)))
+        .collect();
     let candidates = candidates.into_iter().map(|p| p.item).collect();
     let mut promoted = state
         .items()

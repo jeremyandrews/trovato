@@ -571,7 +571,7 @@ pub async fn render(
         }
         listing.behaviours.extend(tree.behaviours.iter().copied());
         let html = if options.templates {
-            render_row(tera, &tree, &item, &log, brief.as_ref())
+            render_row(tera, &tree, &item, comments, &log, brief.as_ref())
         } else {
             String::new()
         };
@@ -614,6 +614,7 @@ pub(super) fn render_row(
     tera: &tera::Tera,
     tree: &DisplayTree,
     item: &ItemData,
+    comments: Option<i64>,
     log: &super::log::Log,
     brief: Option<&super::brief::Brief>,
 ) -> String {
@@ -635,6 +636,9 @@ pub(super) fn render_row(
             "title": item.title,
             "url": tree.lens.url,
             "created": item.meta.created,
+            // The stored count of published comments, when the list loaded
+            // it: already on the row, so a link to the thread costs nothing.
+            "comment_count": comments,
         }),
     );
     context.insert("author", &item.meta.author);

@@ -3,10 +3,14 @@
   A whole story in a `full` list: its lead photo (`field_image`) above the
   title, the byline under the title, then the rest of the story. A story
   without `field_image` has no photo slot; images in its body stay where
-  the author put them.
+  the author put them. A story with published comments ends with a link
+  to its thread.
 #}
 {%- include "lens/_photo.html" %}
 <h2 class="lens__title"><a href="{{ item.url }}">{{ item.title }}</a></h2>
 {{ pietra::byline(author=author | default(value=false), created=item.created | default(value=false)) }}
 <div class="story__body">{% include "lens/_body.html" %}</div>
+{%- if item.comment_count %}
+<p class="story__comments"><a href="{{ item.url }}#comments">{{ t(s="Comments ({count})", count=item.comment_count) }}</a></p>
+{%- endif %}
 </article>

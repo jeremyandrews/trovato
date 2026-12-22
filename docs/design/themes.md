@@ -4004,11 +4004,13 @@ Pietra styles the twelve standard regions and leaves menus as they are. A
 list row's template had no author or date, so the `full` list drew no
 byline at all; the kernel keeps no picture of an account (the demo's
 `users.data.avatar` is a file id no page reads); and the front page's rows
-carry no comment count.
+carried no comment count until Cronaca (BG27ga) made `item.comment_count`
+count published comments and loaded it with the list.
 
 - **Bylines for every theme's rows.** `listing::render_row` gives a row
   template `author` (the name and, for a viewer who may see profiles, the
-  page) and `item.created`, both already on the row: the front page loads
+  page), `item.created` and `item.comment_count` (published comments, when
+  the list loaded the count), all already on the row: the front page loads
   its authors in one lookup for the whole list, so no statement is added.
   A theme that does not read them draws exactly what it drew.
 - **A comment avatar hook.** The kernel's `elements/comments.html`
@@ -4049,9 +4051,10 @@ carry no comment count.
   is drawn by the kernel's `lens/_regions.html`, its photo in its own
   region. A story without `field_image` has no photo slot, and an image in
   its body stays where the author put it, so no image shows twice. The post
-  page keeps the kernel's read count and log cell hook. A list story has no
-  "Comments (n)" link: the row knows neither the count nor whether its type
-  shows comments, and either would be a statement more per front page.
+  page keeps the kernel's read count and log cell hook. A list story with
+  published comments ends with "Comments (n)", the thread heading's own
+  words, linking to `#comments` on its page; a story with none has no link,
+  since the row does not know whether its type takes comments.
   `elements/comment-avatar.html` puts the avatar beside each comment,
   `elements/comment-in-reply-to.html` says whom a reply at depths 1 to 3
   answers, and `comment-page.html` is the kernel's comment pages with the reply page's
@@ -4127,15 +4130,15 @@ carry no comment count.
   date in every story template; a story without `field_image` has no lead
   photo and no image twice; each comment carries its writer's initials; the
   reply page holds its form in the section "Reply to <name>" names; a reply
-  at depths 1 to 3 says whom it answers; a story page shows its read
-  count; no class names the content type), which builds Pietra's templates once a process and keeps its
+  at depths 1 to 3 says whom it answers; a list story with comments links
+  to them and one without does not; a story page shows its read count; no
+  class names the content type), which builds Pietra's templates once a process and keeps its
   helpers' names its own so the flake gate selects only the theme tests,
-  and `display/catalogue_tests.rs` (a row template reads `author` and
-  `item.created`).
+  and `display/catalogue_tests.rs` (a row template reads `author`,
+  `item.created` and `item.comment_count`).
 - **Not built here:** the header image (part (j)); a picture for an
   account (the demo's `users.data.avatar` is a file id, and drawing it
-  would need its file looked up on every page that shows the writer); the
-  "Comments (n)" link on a list story; a name on the inline reply form,
+  would need its file looked up on every page that shows the writer); a name on the inline reply form,
   which the kernel's `comment-reply.js` labels with the comment's id for
   every theme; Pietra's styling of the six standard menus, which BG100
   adds to every theme when it lands.

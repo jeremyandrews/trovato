@@ -1031,13 +1031,14 @@ fn summary_row(fields: Value) -> (super::tree::DisplayTree, ItemData) {
 fn a_row_without_a_working_template_is_drawn_bare() {
     let (tree, item) = summary_row(json!({ "field_summary": "The summary" }));
     let log = super::log::Log::default();
-    let missing = super::listing::render_row(&tera::Tera::default(), &tree, &item, &log, None);
+    let missing =
+        super::listing::render_row(&tera::Tera::default(), &tree, &item, None, &log, None);
     let mut failing = tera::Tera::default();
     // Parses, then fails to render: the variable is undefined.
     failing
         .add_raw_template("lens/summary.html", "{{ missing.value }}")
         .unwrap();
-    let failed = super::listing::render_row(&failing, &tree, &item, &log, None);
+    let failed = super::listing::render_row(&failing, &tree, &item, None, &log, None);
     for html in [missing, failed] {
         assert!(
             html.starts_with("<article class=\"lens lens--summary lens--summary--t\">"),
@@ -1059,13 +1060,14 @@ fn a_row_template_reads_its_log() {
     tera.add_raw_template("lens/summary.html", "{{ log.place }}")
         .unwrap();
     assert_eq!(
-        super::listing::render_row(&tera, &tree, &item, &log, None),
+        super::listing::render_row(&tera, &tree, &item, None, &log, None),
         "Capraia"
     );
 }
 
-/// A row template reads who wrote the row's item as `author` and when as
-/// `item.created`, for a byline the lens itself does not draw.
+/// A row template reads who wrote the row's item as `author`, when as
+/// `item.created` and its published comments as `item.comment_count`, for
+/// a byline and a link to the thread the lens itself does not draw.
 #[test]
 fn a_row_template_reads_its_author_and_date() {
     let (tree, mut item) = summary_row(json!({}));
@@ -1075,11 +1077,21 @@ fn a_row_template_reads_its_author_and_date() {
         url: None,
     });
     let mut tera = tera::Tera::default();
-    tera.add_raw_template("lens/summary.html", "{{ author.name }} {{ item.created }}")
-        .unwrap();
+    tera.add_raw_template(
+        "lens/summary.html",
+        "{{ author.name }} {{ item.created }} {{ item.comment_count }}",
+    )
+    .unwrap();
     assert_eq!(
-        super::listing::render_row(&tera, &tree, &item, &super::log::Log::default()),
-        "Marta Bellandi 1676147400"
+        super::listing::render_row(
+            &tera,
+            &tree,
+            &item,
+            Some(3),
+            &super::log::Log::default(),
+            None
+        ),
+        "Marta Bellandi 1676147400 3"
     );
 }
 

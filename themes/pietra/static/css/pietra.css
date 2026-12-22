@@ -292,6 +292,12 @@ a {
     margin-block: 0 1em;
 }
 
+/* The link to a story's thread, after its words. */
+.story__comments {
+    margin-block: 0;
+    font-size: 0.9375rem;
+}
+
 /* The lead photo: whole, never cropped, in a box drawn before the file
    arrives (the kernel stores no image size), at most 70vh tall. */
 .story__photo {
@@ -318,11 +324,24 @@ a {
 }
 
 /* A story's words at the site's measure (`line_length`), the lead photo at
-   the column's width above them. */
+   the column's width above them. The measure is in `ch`, so it is resolved
+   once on the story, in the body face, and every part (the larger title,
+   the smaller comments link) shares that width and its edges. */
+@property --pietra-measure {
+    syntax: "<length>";
+    inherits: true;
+    initial-value: 640px;
+}
+
+.story,
+.item {
+    --pietra-measure: var(--measure);
+}
+
 .story > :not(.story__photo),
 .item > :not(.story__photo) {
     box-sizing: border-box;
-    max-inline-size: var(--measure);
+    max-inline-size: var(--pietra-measure);
     margin-inline: auto;
 }
 
