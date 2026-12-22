@@ -139,6 +139,7 @@ fn the_kernel_registers_every_operation() {
         "category_list",
         "category_list_tags",
         "content_type_list",
+        "field_access_set",
         "gather_run",
         "item_bulk",
         "item_clone",

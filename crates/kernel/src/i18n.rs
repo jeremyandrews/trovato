@@ -1625,6 +1625,16 @@ pub fn html(source: &str, args: &[(&str, &str)]) -> String {
     tera::escape_html(&text(source, args))
 }
 
+/// [`html`] of a message counting `count`: `plural` unless the render's
+/// language reads `count` as one.
+pub fn html_count(singular: &str, plural: &str, count: i64) -> String {
+    let lang = current_language().unwrap_or_else(|| "en".to_string());
+    let locale = LOCALE.read().clone();
+    UiMessage::new(singular)
+        .plural(plural, count)
+        .html(locale.as_deref(), &lang)
+}
+
 /// Markup built from the site's data (a field's filtered value), wrapped as
 /// data in marker mode when it is plain text, as a template's print would be.
 pub fn data_markup(markup: String) -> String {

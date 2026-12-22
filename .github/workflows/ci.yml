@@ -20,6 +20,7 @@ on:
       - '!**/*.md'
       - 'KNOWN-ISSUES.md'
       - 'docs/admin/inventory.md'
+      - 'docs/design/tools-coverage.md'
       - 'AGENTS.md'
       - '.agents/skills/contributing-to-the-kernel/SKILL.md'
       - '.agents/skills/writing-trovato-plugins/SKILL.md'
@@ -31,6 +32,7 @@ on:
       - '!**/*.md'
       - 'KNOWN-ISSUES.md'
       - 'docs/admin/inventory.md'
+      - 'docs/design/tools-coverage.md'
       - 'AGENTS.md'
       - '.agents/skills/contributing-to-the-kernel/SKILL.md'
       - '.agents/skills/writing-trovato-plugins/SKILL.md'
@@ -93,6 +95,7 @@ jobs:
           {
             echo "CI_CHECK_IMAGE_REGISTRIES=$CI_CHECK_IMAGE_REGISTRIES"
             echo "CI_CHECK_NO_NEW_PYTHON=$CI_CHECK_NO_NEW_PYTHON"
+            echo "CI_CHECK_PENDING_LIST=$CI_CHECK_PENDING_LIST"
           } >> "$GITHUB_ENV"
       # No workflow or CI script pulls an image from Docker Hub when a mirror
       # of it exists: an anonymous Docker Hub pull fails the job whenever
@@ -106,6 +109,17 @@ jobs:
       # check's allowlist, each with its reason.
       - name: No new Python files
         run: '"$CI_CHECK_NO_NEW_PYTHON"'
+      # The tools coverage pending list (crates/kernel/tests/tools_coverage_pending.txt)
+      # only loses lines: a line the base does not have fails here, so a new admin
+      # write goes on tools::invoke rather than on the list (B624a). The checkout is
+      # one commit deep, so the base (the pull request's base, the push's previous
+      # commit, or main for a dispatch) is fetched first, alone.
+      - name: The tools coverage pending list never gains a line
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'main' }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE"
+          "$CI_CHECK_PENDING_LIST" FETCH_HEAD
       - name: Check formatting
         run: cargo fmt --all -- --check
 

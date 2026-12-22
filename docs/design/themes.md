@@ -3644,6 +3644,155 @@ after the pairs.
   sheet; stock's footer now reads its palette (below). The fill is not a palette
   colour.
 
+## Part (g), first half: what this run built
+
+**Facts rechecked on `origin/main` at `f315ca23` (2026-12-21).** As the
+sections above describe them, with these differences. `[BG101]` is on
+`main` (Cronaca inherits the twelve standard regions); `[BG100]` is not, so
+Cronaca styles the menus the page has today and none of the six standard
+menus. The `Theme accessibility` matrix is discovered from `themes/`
+(BG106g), so the `cronaca` shard needed no workflow edit, only
+`demo_site = "kernel"`. The kernel news demo had one post a week and no
+categories, so no week held more than one discussed post. The front page's
+list carried no comment counts, and a `dense` row (the `compact` lens) drew
+its linked title only. `filtered_html` dropped `<caption>`.
+
+- **Cronaca,** `themes/cronaca/`: `theme.toml`, `static/css/cronaca.css`
+  and one template, `templates/lens/compact.html`, because a `dense` row
+  needs markup the kernel's one line row does not have: the title as the
+  kernel draws it, then a line of summary and the meta line (author, date,
+  "n comments", each left out when the post has none, separated
+  by a dot a screen reader reads as a comma). Public Sans for headings and
+  body, JetBrains Mono for code (`font_code`); density `compact` (line
+  height 1.55). The newest row's title is larger (the lead), rows sit
+  between hairlines under a heavy rule, and the summary is one line from
+  40rem, two on a phone. Labels (the aside's, a sidebar tile's title) are
+  small capitals of the body face after a short accent bar. Tables take the
+  column's whole width while text keeps its measure (a field's own children
+  are held to it, a table's scroll box is not), inside their scroll box
+  (below) with at most 70vh of height. Only the header row is sticky: a
+  `thead`, or a first body row of header cells only, painted
+  `--surface-header`, so a row's own `th` scrolls with it and nothing
+  overlaps.
+- **Options:** `post_list` `dense` (default), `titles`, `cards` (no image:
+  Cronaca does not list `featured_images`); `header_style` `bar` (default:
+  the masthead on `--surface-header` with a 1px `--border` rule under it and
+  a 0.25rem accent rule over it) or `plain` (the page colour); `sidebar`
+  `right` (default), `left`, `none`. From 60rem the `sidebar` region sits at
+  the inline end (`right`) or start (`left`) of the index and
+  `sidebar_second`, when it has tiles, on the other side, whether or not
+  the `sidebar` has any (the start with `right` or `none`, the end with
+  `left`); with `none` the index runs the full width and the sidebar's
+  tiles follow it. Below 60rem both follow the content at its full width. Grid areas exist only for a region that has
+  tiles, so an empty one leaves no column.
+- **Most discussed this week** (`signature = "most_discussed"`,
+  `settings::Signature::MostDiscussed`). The gather system cannot count a
+  week's comments without a query of its own, so the aside uses the stored
+  `item.comment_count` and the post date: the front page's
+  `list_promoted` now selects `comment_count` in the same statement
+  (`Item::list_promoted_counted`), and the aside is the rows the page draws
+  (the front page's item count, 10 by default) written in the last seven days with at least one comment, most
+  first, newest first among equals, at most five, each linked with its
+  count, in an `ol` under an `h2`, first in the `sidebar` region before its
+  tiles. With `sidebar` `none` there is none. The rows are this site's only
+  (`list_promoted` is tenant scoped) and the viewer's only (the list's access
+  filter ran first). A post the list does not draw is never counted: on a
+  site writing more posts a week than the front page shows, or with sticky
+  posts holding some of its places, the aside can miss one. Ranking the
+  whole week instead needs either a query of its own or an access check of
+  rows the page does not draw, which decision 1 does not allow, so it is
+  left for a later part.
+- **The stored count is published comments.** `item.comment_count` had
+  counted every comment row whatever its status, so a post with pending or
+  spam comments outranked a discussed one. A migration
+  (`comment_count_counts_published`) makes the trigger count status 1 only,
+  following a status change, a move between items and a delete, and
+  recounts every item once. The column and its readers are unchanged, so
+  the previous release keeps working on the new schema.
+- **Comment counts and the brief.** A list row (`listing::Row`) carries
+  `comments`, from `list_promoted` or a gather row's `comment_count`. Under
+  a theme with the `most_discussed` signature a `dense` list draws each row
+  with a `brief` (`display::brief`): the summary
+  field's text, else the body's, read in every shape a stored text takes
+  (`{value, format}`, `{value}` or a bare string, the same reader the look
+  uses), as plain text cut at 200 characters, the author's name and the
+  count; the date is the row's `log`. It has no category: a category's
+  label costs a `category_tag` read the front page's statement counts do
+  not have, so the category on the meta line waits for a cached label.
+  The count map is built only under that signature. Any other theme's
+  `dense` list (Rivista's) builds no brief, as before.
+- **Tables in text, every theme.** `display::format::scroll_tables` puts
+  each outermost table of formatted text in
+  `<div class="table-scroll" tabindex="0" role="region" aria-label="…">`,
+  named by its own caption (a nested table's caption never names its
+  parent), or "Table" without one; `base.css` scrolls it on its own
+  (`overflow-x: auto`). It reads the HTML once from start to end, however
+  deep the tables nest, and returns text with no table as it came. `filtered_html` keeps `<caption>` (code and
+  a migration for an unedited stored row).
+- **Font budget:** `font_budget_kb = 195`. The defaults load 163 KB (Public
+  Sans roman 34 and italic 36, JetBrains Mono roman 93); Atkinson
+  Hyperlegible Next, which every theme offers, as heading and body beside
+  the code face loads 195 KB. Atkinson beside Public Sans makes three web
+  families with the code face, which a write refuses ("Site fonts"), so the
+  option sweep now pairs a face the family cap refuses beside the system
+  stack, as it already did for one the budget refuses.
+- **Palettes.** Terminale, Carta and Fosforo carry the design's key values;
+  the other tokens are derived by the rules above, `--surface-header` 0.06
+  lightness off the page in its own hue (darker in light, lighter in dark),
+  and the state colours start from the values Foglio and Rivista shipped.
+  Moved because a part (d) rule refused them:
+
+  | Palette, mode | Token | Derived | Shipped | Why |
+  |---|---|---|---|---|
+  | Carta light | `text-muted`, `text-faint` | 0.50 | 0.482 | under 4.5:1 on the secondary button fill |
+  | Carta light | `ok`, `warn`, `error` | 0.35, 0.50, 0.527 | 0.329, 0.496, 0.511 (Foglio Seppia's) | `error` under 4.5:1 on its message fill; `ok` under 0.08 from `error` in protanopia |
+  | Carta dark | `text-muted`, `text-faint` | 0.66 | 0.665 | under 4.5:1 on the secondary button fill |
+  | Carta dark | `ok`, `warn`, `error` | 0.754, 0.651, 0.665 | 0.764, 0.661, 0.675 | `warn` under 4.5:1 on its message fill |
+  | Fosforo light | `text-muted`, `text-faint` | 0.50 | 0.495 | under 4.5:1 on the secondary button fill |
+
+- **The demo:** the kernel site (Kernel Weekly) gained eight categories, a
+  "Topics" index tile in its sidebar, five posts in its newest week with one
+  to six comments (one holds a captioned benchmark table), and
+  `recent = true`: its posts move by whole days so the newest is from the
+  day before the demo is written, keeping their spacing and times of day,
+  since "this week" is the current one.
+- **The job:** a `cronaca` shard on the kernel site. The structural sweep
+  now runs the focus check beside axe for every structural value, both
+  modes, at 390 and 1440, for every theme. `most-discussed.spec.mjs`, for a
+  theme with the `most_discussed` signature: the aside sits at the inline
+  end beside the list at 1440, at the inline start with the sidebar left,
+  after the list at 390 and 900, and is gone with the sidebar off. The
+  structural sweep's 390 and 1440 passes also check reflow.
+  `table-scroll.spec.mjs`, for every theme: the benchmark table's box is
+  focusable, a region named by the caption, reflows, and scrolls with the
+  arrow keys when it overflows; on Cronaca the table is wider than the
+  text's measure and only its header row stays put when the box scrolls.
+- **What the structural focus check found elsewhere.** With `post_list`
+  `cards`, a card's image link drew its focus ring outside the image, where
+  the card (`overflow: hidden` in `base.css`) clipped all of it but one
+  edge; `base.css` now draws that ring inside the image, in every theme.
+  Bolina's latest entry photo link was an inline box around a block image,
+  so its ring went round empty line boxes and showed nothing; it is a block
+  now. Neither changes a page at rest.
+- **Tests:** `tests/most_discussed_test.rs` (this site's five most
+  discussed posts of the week, most first, on either side; none older than
+  a week, none without comments, none of another site's; none with the
+  sidebar off, and a post with only pending comments never listed); the
+  stored count through publishing, spam, an edit and deletes in the same
+  file; Cronaca's palettes, signature, faces, budget and code face
+  in `registry.rs`'s `the_shipped_themes_load_whole`, two table cases in the
+  look catalogue, `display::format` (outermost tables only, each named by
+  its own caption, siblings, an unclosed table, a multibyte caption, 500
+  levels of nesting), `display::brief` (every stored text shape), and the
+  recent demo shift in `generate::demo`.
+- **Screenshots:** `docs/images/bg27ga/cronaca.png` (front page and a post
+  in each palette, light and dark, at 1440 and 390; each sidebar value, each
+  header style and the other two lists at 1440),
+  `docs/images/bg27ga/cronaca-regions.png` (a labelled tile in every
+  standard region, light and dark, at 1440 and 390) and
+  `docs/images/bg27ga/foglio-vs-cronaca.png` (Foglio and Cronaca front pages side by
+  side, light and dark).
+
 ## Part (i), first half: what this run built
 
 **Facts rechecked on `origin/main` at `46c4a96c` (2026-12-19).** As the

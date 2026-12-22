@@ -908,6 +908,27 @@ post_list = "cards"
         );
         assert!(font_kb(d.font_heading, d.font_body, None) <= rivista.schema.font_budget_kb);
 
+        let cronaca = themes
+            .iter()
+            .find(|t| t.machine_name == "cronaca")
+            .expect("themes/cronaca");
+        let schema = &cronaca.schema;
+        let palettes: Vec<&str> = schema.palettes.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(palettes, ["terminale", "carta", "fosforo"]);
+        assert_eq!(
+            schema.signature.map(Signature::as_str),
+            Some("most_discussed")
+        );
+        assert_eq!(schema.font_code, Some(FontId::JetbrainsMono));
+        let d = &schema.defaults;
+        assert_eq!(
+            (d.font_heading, d.font_body),
+            (FontId::PublicSans, FontId::PublicSans)
+        );
+        assert!(font_kb(d.font_heading, d.font_body, schema.font_code) <= schema.font_budget_kb);
+        let css = crate::theme::compile::compile(d, None, schema.font_code);
+        assert!(css.contains(&format!("--font-code: {};", FontId::JetbrainsMono.stack())));
+
         for theme in &themes[1..] {
             let schema = &theme.schema;
             for &font in &schema.options.fonts {

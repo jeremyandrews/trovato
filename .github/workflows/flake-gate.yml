@@ -28,10 +28,60 @@ name: Flake gate
 # failing unit have exited: no further unit or run starts. Thirteen tests
 # that each passed once on their author's machine and flaked on `main`
 # (B575a to B575m) are why it exists.
+#
+# THE TIME BUDGET (B575am). On a pull request the gate is never the job CI
+# waits on last: its test time fits a budget, the planned load of the
+# slowest Test shard of the CI run it waits for (scripts/ci-test-shard.sh's
+# partition of .config/ci-test-weights.txt over that run's shard count,
+# what that shard is expected to take) less the gate's own setup since the
+# run's tests were ready, so it ends no later than the slowest shard. Before
+# it runs, it estimates the selection's time from the same weights. Within
+# the budget it runs as it always did; over it, in this order and never past
+# it: every test the pull request adds or changes (20 runs if they all fit,
+# else as many as fit, at least one), then a seeded sample of the tests
+# selected only through a changed helper or fixture at 20 runs, then the
+# rest of those at 5 while the budget lasts. What is left does not run on
+# the pull request; the daily run below runs what of it the full selection
+# holds when its slice comes round. Each run starts with the targets that
+# hold a changed test. The gate prints the seed,
+# the estimate, the budget and how it was derived, and each group. With a
+# budget it waits for the prebuilt binaries the tests the pull request
+# adds or changes need, and the unit tests' (their job ends before Build
+# tests), not Cluster's or the Pagefind harness's (they would spend the
+# budget waiting); a target selected only through a helper whose binary is
+# missing is left to the daily run, which the gate notes. The budget's
+# clock starts when Build tests' artifact was made. It is a
+# selection budget, not a timeout: `timeout-minutes` still only catches a
+# hang. Before it, a pull request that touched a shared helper ran for hours
+# (2 h 13 min on PR 715).
+#
+# THE DAILY RUN (B575am). At 00:37 UTC, the quietest hour of CI runs, a
+# slice of the full selection runs on `main` (`select=daily`, `flake-gate
+# --daily`), from the binaries of the push CI run of `main`'s head, or
+# built here first when that run has none left to give. The full
+# selection at 20 runs is about 25 hours (run 50774764288: 65 to 75 minutes
+# a run), more than a hosted job's six, so it is cut into seven slices of at
+# most four hours of estimated test time (DAILY_DAYS and DAILY_BUDGET in
+# crates/ci-tools; more slices only if one would pass four hours, with a
+# warning), in a fixed order, and each day runs the next: the day number
+# (days since 1970-01-01, UTC) picks it and seeds the shuffles, and the log
+# prints the date, the seed, every slice's estimate and today's tests, so
+# any day repeats (`select=daily`, `day=YYYY-MM-DD`). While the suite stays
+# as it is, every test of the full selection runs 20 times once a week; the
+# cuts are made again each day, so one the suite's changes move can miss or
+# repeat a test once (docs/testing-ci.md). When it fails, the Flake issues
+# job opens an issue labelled `flake` for each failing test (its target,
+# lane, seed, the command that reproduces it and a link to the run), or
+# comments on the open `flake` issue already about that test of that target
+# (`flake-gate-issues`, crates/ci-tools). It never pushes or changes code,
+# and a run that passes opens and closes nothing.
 
 on:
   pull_request:
     branches: [main]
+  # The daily run on `main`, a slice of the full selection (THE DAILY RUN above).
+  schedule:
+    - cron: "37 0 * * *"
   # By hand, on any branch: the gate against `main` for that branch's head,
   # from the binaries of a ci.yml run dispatched on the same commit. With
   # `select=all` (BG106d) it runs the full selection instead, what a change
@@ -42,10 +92,27 @@ on:
   workflow_dispatch:
     inputs:
       select:
-        description: "changed: the tests the branch adds or changes; all: what a change to the whole shared test fixture selects"
+        description: "changed: the tests the branch adds or changes; all: what a change to the whole shared test fixture selects; daily: the daily run's slice"
         type: choice
-        options: [changed, all]
+        options: [changed, all, daily]
         default: changed
+      # select=daily: the slice of this date instead of today's.
+      day:
+        description: "select=daily: the date whose slice runs, YYYY-MM-DD (empty: today, UTC)"
+        type: string
+        default: ""
+      # A dispatched run has no time budget unless this sets one: `auto`
+      # derives it as a pull request's gate does, a number is the seconds.
+      budget:
+        description: "empty: no time budget; auto: as a pull request; or seconds"
+        type: string
+        default: ""
+      # Open or comment on `flake` issues when the gate fails, as the daily
+      # run does (to try that path on a branch).
+      issues:
+        description: "open or comment on flake issues if the gate fails, as the daily run does"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -55,7 +122,9 @@ permissions:
   packages: read
 
 concurrency:
-  group: flake-gate-${{ github.event.pull_request.number || github.ref }}
+  # The daily run has a group of its own: a run dispatched on `main` does
+  # not cancel it.
+  group: flake-gate-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'schedule' && '-daily' || '' }}
   cancel-in-progress: true
 
 env:
@@ -71,9 +140,11 @@ jobs:
     # Catches a hang only. The wait for the CI run's Build tests has its own
     # 50 minutes (the Test job's 40, and 10 for the run to appear); the gate
     # takes about a minute for a pull request with a few new tests (B575n: 62
-    # s for five). A change that reaches every test (the fixture's `run_test`
-    # plumbing) runs a sample of 40 tests 20 times and every other test 5
-    # times, which is hours; the limit is the longest a hosted job may run.
+    # s for five), and on a pull request no longer than the slowest Test
+    # shard (THE TIME BUDGET). The daily run plans at most four hours of
+    # tests. A dispatched full run (`select=all`: a sample of 40 tests 20
+    # times and every other test 5 times) takes longer than this limit, the
+    # longest a hosted job may run, and is for a look at its first runs.
     timeout-minutes: 360
     services:
       postgres:
@@ -140,20 +211,26 @@ jobs:
 
       # From here on, `!cancelled()`: a lint finding does not hide what the
       # gate finds, and the job fails if either does.
-      # SELECT is `changed` on a pull request whatever was dispatched before.
+      # SELECT is `changed` on a pull request whatever was dispatched before,
+      # and `daily` on the daily run.
       - name: Select the tests this change adds or changes
         id: select
         if: ${{ !cancelled() }}
         env:
           BASE: ${{ github.base_ref && format('origin/{0}', github.base_ref) || 'origin/main' }}
-          SELECT: ${{ github.event_name == 'workflow_dispatch' && inputs.select || 'changed' }}
+          SELECT: ${{ github.event_name == 'schedule' && 'daily' || (github.event_name == 'workflow_dispatch' && inputs.select || 'changed') }}
+          TIME_BUDGET: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.budget != '') }}
         run: |
           echo "base=$BASE" >> "$GITHUB_OUTPUT"
           echo "select=$SELECT" >> "$GITHUB_OUTPUT"
-          if [ "$SELECT" = all ]; then
+          if [ "$SELECT" = all ] || [ "$SELECT" = daily ]; then
             ./scripts/flake-gate.sh --select-only --all
           else
-            ./scripts/flake-gate.sh --select-only --base "$BASE"
+            # A pull request's gate has a time budget, and waits only for the
+            # prebuilt binaries the tests it adds or changes need.
+            budget=()
+            if [ "$TIME_BUDGET" = true ]; then budget=(--time-budget); fi
+            ./scripts/flake-gate.sh --select-only --base "$BASE" "${budget[@]}"
           fi
 
       # Everything below only when the selection is not empty.
@@ -188,26 +265,73 @@ jobs:
 
       # The CI run of this commit (the pull request's head), and its Build
       # tests' artifact: the Test job's wait, by the same script.
+      #
+      # The daily run (and a dispatched `select=daily`) goes on without them
+      # when they cannot be had: `main`'s head unchanged for more than the
+      # artifact's day, or a Markdown-only head with no CI run. It then
+      # builds them here as Build tests does (the next step but one), so a
+      # quiet day on `main` still runs its slice.
       - name: Wait for Build tests of the CI run
         id: wait
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
+        continue-on-error: ${{ steps.select.outputs.select == 'daily' }}
         timeout-minutes: 50
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          # On `main`, its push run of the head, else one dispatched on it
-          # (a Markdown-only commit gets no push run).
-          EVENT: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'push,workflow_dispatch' || github.event_name }}
+          # On `main` (dispatched, or the daily run), its push run of the
+          # head, else one dispatched on it (a Markdown-only commit gets no
+          # push run).
+          EVENT: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && 'push,workflow_dispatch' || github.event_name }}
         run: ./scripts/ci-wait-prebuilt.sh --sha "$SHA" "$EVENT"
+      # What the time budget is derived from (THE TIME BUDGET): when the
+      # run's tests were ready, which is when its Test shards start too (the
+      # creation time of Build tests' artifact, so a gate that started late
+      # is not given the shards' whole time again; now, if it cannot be
+      # read), from which the gate subtracts what has passed by its first
+      # run; and the run's Test shard count, from its job names (`Test
+      # (shard N/M)`). A count of 0 (the jobs could not be listed) makes the
+      # gate use its fallback budget and say so.
+      - name: The time budget's inputs
+        if: ${{ !cancelled() && steps.wait.outcome == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.budget != '')) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ steps.wait.outputs.run_id }}
+        run: |
+          ready=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts?name=prebuilt-tests" --jq '[.artifacts[].created_at] | max // empty' 2>/dev/null || true)
+          since=$(date +%s)
+          if [ -n "$ready" ]; then
+            since=$(date -d "$ready" +%s 2>/dev/null || date +%s)
+          fi
+          echo "FLAKE_GATE_SETUP_SINCE=$since" >> "$GITHUB_ENV"
+          echo "the CI run's tests were ready at ${ready:-an unknown time (now is used)}"
+          shards=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs" --paginate --jq '.jobs[].name' 2>/dev/null | grep -c '^Test (shard ' || true)
+          echo "FLAKE_GATE_SHARDS=$shards" >> "$GITHUB_ENV"
+          echo "the CI run's tests are ready; it has $shards Test shard(s)"
+      # The daily run with no CI run's tests to take: Build tests' own two
+      # steps, the plugins and every integration target with its manifest,
+      # about 15 minutes; the unit tests, cluster_test and the Pagefind
+      # harness the gate builds itself (`note: ... so the gate builds`).
+      - name: Build the tests here, the CI run's being gone
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' && steps.wait.outcome == 'failure' && steps.select.outputs.select == 'daily' }}
+        env:
+          PREBUILD: target/ci-prebuilt/manifest.txt
+        run: |
+          echo "::notice::no CI run of this commit has its tests to hand over, so the daily run builds them"
+          ./scripts/ci-build-plugins.sh
+          BUNDLE_PARTS=$(nproc)
+          export BUNDLE_PARTS
+          mkdir -p target/ci-prebuilt target/tmp
+          ./scripts/ci-test-shard.sh
       - uses: actions/download-artifact@v4
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' && steps.wait.outcome == 'success' }}
         with:
           name: prebuilt-tests
           path: ${{ runner.temp }}
           run-id: ${{ steps.wait.outputs.run_id }}
           github-token: ${{ github.token }}
       - name: Unpack the tests
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' && steps.wait.outcome == 'success' }}
         run: |
           set -o pipefail
           zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
@@ -228,7 +352,7 @@ jobs:
       # for a runner (a backed-up queue held the Cluster job 28 minutes) and
       # turn a slow run into a rebuild. The job's 360 minutes catch a hang.
       - name: Fetch the other prebuilt tests the selection needs
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' && steps.select.outputs.prebuilt != '' }}
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' && steps.wait.outcome == 'success' && steps.select.outputs.prebuilt != '' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -253,15 +377,23 @@ jobs:
 
       - name: Run the flake gate
         id: gate
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
+        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' && (steps.wait.outcome == 'success' || steps.select.outputs.select == 'daily') }}
         env:
           BASE: ${{ steps.select.outputs.base }}
           SELECT: ${{ steps.select.outputs.select }}
+          # A pull request always has a time budget; a dispatched run only
+          # when its `budget` input sets one; the daily run never.
+          TIME_BUDGET: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.budget != '') }}
+          BUDGET_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.budget || '' }}
+          FLAKE_GATE_DAY: ${{ github.event_name == 'workflow_dispatch' && inputs.day || '' }}
         run: |
           start=$(date +%s)
           set -o pipefail
           how=(--base "$BASE")
           if [ "$SELECT" = all ]; then how=(--all); fi
+          if [ "$SELECT" = daily ]; then how=(--daily); fi
+          if [ "$TIME_BUDGET" = true ]; then how+=(--time-budget); fi
+          if [ -n "$BUDGET_INPUT" ] && [ "$BUDGET_INPUT" != auto ]; then export FLAKE_GATE_BUDGET="$BUDGET_INPUT"; fi
           ./scripts/flake-gate.sh "${how[@]}" --prebuilt target/ci-prebuilt/manifest.txt 2>&1 | tee "$RUNNER_TEMP/gate.log"
           echo "the flake gate's own run: $(( $(date +%s) - start )) s"
       # failure() first: a bare outcome check implies success(), which is
@@ -280,3 +412,51 @@ jobs:
           path: target/flake-gate-logs/
           if-no-files-found: ignore
           retention-days: 7
+      # The gate's own output, for the Flake issues job (the daily run, or a
+      # dispatch with `issues`).
+      - name: Keep the gate's output for the issues
+        if: ${{ failure() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.issues)) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: flake-gate-output
+          path: ${{ runner.temp }}/gate.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # THE DAILY RUN's issues: only when it failed (or a dispatch with
+  # `issues` did), and the one job of the workflow that may write issues.
+  flake-issues:
+    name: Flake issues
+    needs: flake-gate
+    if: ${{ always() && needs.flake-gate.result == 'failure' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.issues)) }}
+    runs-on: ubuntu-latest
+    # Catches a hang only: a build of crates/ci-tools and a few gh calls.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: The pinned toolchain
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+      # None when the gate stopped before its tests: that run gets an issue
+      # of its own, which says so.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: flake-gate-output
+          path: ${{ runner.temp }}/gate
+      - name: Open or comment on the flake issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ github.sha }}
+        run: |
+          . ./scripts/ci-tools-bin.sh
+          ci_tools_build
+          "$FLAKE_GATE_ISSUES" --log "$RUNNER_TEMP/gate/gate.log" --run-url "$RUN_URL" --sha "$SHA"
