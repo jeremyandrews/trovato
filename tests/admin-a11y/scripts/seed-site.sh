@@ -30,5 +30,9 @@ done
 # (specs/spreads.spec.mjs).
 TROVATO="$TROVATO" "$(dirname "$0")/seed-stories.sh"
 
+# The holiday house the page wide lightbox, open in maps and sticky bar
+# checks draw (specs/b547.spec.mjs).
+TROVATO="$TROVATO" "$(dirname "$0")/seed-b547.sh"
+
 # The stages the stage review and publish screens show (B430).
 TROVATO="$TROVATO" "$(dirname "$0")/seed-stages.sh"

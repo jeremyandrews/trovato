@@ -240,8 +240,8 @@ or `footer`, and `highlighted` is the status messages.
 
 ### The standard set
 
-Every built in theme supports all twelve. The names that exist today keep
-them, so no placement moves.
+Every built in theme supports all thirteen (twelve, and `sticky_bar` since
+B547). The names that exist today keep them, so no placement moves.
 
 | Machine name | Label | Landmark | Where |
 |---|---|---|---|
@@ -257,6 +257,7 @@ them, so no placement moves.
 | `footer_top` | Footer top | contentinfo (the page's `footer`) | above the footer's main row |
 | `footer` | Footer | contentinfo | the footer's main row |
 | `footer_bottom` | Footer bottom | contentinfo | small print, legal |
+| `sticky_bar` | Sticky bar | none | inside the sticky bar, between Menu and Back to top, when the theme setting `sticky_bar` is on (B547) |
 
 There is one `header` element (the banner) and one `footer` (contentinfo) in
 `base.html`; the footer rows are plain boxes inside that one footer, never
@@ -269,7 +270,7 @@ A region with no visible tile emits no markup at all.
 `theme.toml` takes `[[regions]]` tables, each with `name`, `label` and an
 optional `landmark` (`region` by default; `complementary`, `navigation`,
 `banner`, `contentinfo` or `none`). A theme inherits its base's regions
-(the stock theme's twelve, for a theme whose base is stock) and adds its own;
+(the stock theme's thirteen, for a theme whose base is stock) and adds its own;
 a region named like an inherited one replaces its label and landmark in
 place. A name must be lowercase letters, digits and underscores.
 
@@ -4225,6 +4226,57 @@ this: one palette (Fienile), Fraunces headings by default, and its own
 wordmark partial; everything else is Locanda's. Set the venue's details with
 `trovato config import --site <site>` (the `venue` key) and choose the theme
 with `trovato theme set`.
+
+## The sticky bar (B547)
+
+The stock theme's header scrolls away with the page, so on a long page a
+visitor loses the menu, and sites hand built a bar per page. The stock theme
+now has one, off by default.
+
+**What a visitor sees.** Once the header has scrolled out of view, a slim bar
+fixed at the top of the window: Menu at its start, Back to top at its end,
+and between them whatever the page or a plugin placed in the `sticky_bar`
+region (a section menu, the page's title). It is 44 px tall below the narrow
+breakpoint (768 px) and 48 px above it. It is fixed, so it moves nothing on
+the page when it shows (no layout shift), and it hides again when the header
+is back in view. Menu opens the main menu in a panel under the bar (a
+disclosure: `aria-expanded`, Escape closes it and returns focus to Menu, a
+click outside closes it). Back to top scrolls to the top, smoothly unless the
+visitor asked for reduced motion, and moves focus to the page's first
+heading. The bar never covers the focused element (WCAG 2.4.11): while it
+shows, the page's scroll padding is its height, and focus landing under it,
+or a focused element the bar reaches when it grows, is scrolled clear. Without script the bar stays hidden and the header
+and its menu are where they always were.
+
+**What a site builder sets.** The customise screen's Layout box, "Sticky bar"
+(`/admin/appearance/customise`), which stores the theme setting `sticky_bar`
+(`theme::settings::ThemeSettings`, a boolean stored on and off alike,
+so an owner's off holds over a theme that defaults it on). A theme may default it on in its `[defaults]`. Tiles are placed in
+the `sticky_bar` region like any other region; the kernel draws no region
+by a fixed name in Rust, the stock `page.html` does.
+
+**The Menu button** opens the site's `main` menu, the one the header's
+navigation draws (`menus_by_name.main`, else the plugin menu tree). When
+menus become configuration (BG100, not yet on `main`) it should open the
+`menu` tile the owner placed in `navigation` instead; the bar names no menu
+of its own.
+
+**How a site theme adopts it.**
+
+- A theme whose base is stock and that keeps the stock `page.html` has it
+  already: the setting, the region and the styles (`static/css/base.css`,
+  through the colour tokens, so a palette's light and dark both apply).
+- A theme with its own `page.html` copies the block between
+  `{# ═══ Sticky bar ═══` and its `{% endif %}` from `templates/page.html`
+  into its header block: the condition (`"theme-sticky-bar" in
+  theme_body_classes()`), the `div[data-sticky-bar]` with the two buttons,
+  the region include for `sticky_bar` and the `nav#sticky-bar-menu` panel,
+  and the `<script type="module" src="/static/js/sticky-bar.js">` line.
+  `sticky-bar.js` needs only the markup's data attribute and class names, and
+  watches the page's `body > header` (or `.header`).
+- A theme restyles the bar through `.sticky-bar`, `.sticky-bar__button`,
+  `.sticky-bar__region` and `.sticky-bar__panel`, keeping it at most 44 px
+  below the narrow breakpoint.
 
 ## Part (m), second third: what this run built
 

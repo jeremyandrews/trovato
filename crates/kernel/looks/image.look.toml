@@ -47,3 +47,25 @@ name = "caption_field"
 label = "Caption field"
 type = "field"
 types = ["text", "text_long"]
+
+[[settings]]
+name = "sequence"
+label = "Lightbox sequence"
+help = "With a lightbox link: this image alone, or every lightbox image on the page set to the page, in page order."
+type = "select"
+default = "self"
+options = [
+  { value = "self", label = "This image" },
+  { value = "page", label = "The whole page" },
+]
+
+[[settings]]
+name = "group_label"
+label = "Lightbox group label"
+help = "With a lightbox link, above the caption: nothing, or the heading of the group the image sits under (a lens group, a gather group, a spread's name)."
+type = "select"
+default = "none"
+options = [
+  { value = "none", label = "None" },
+  { value = "group", label = "The group heading" },
+]

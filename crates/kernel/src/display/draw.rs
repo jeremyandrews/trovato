@@ -197,9 +197,16 @@ fn group_html(group: &GroupNode) -> String {
     };
     let label = crate::i18n::data_html(&group.label);
     let name = escape(&group.name);
+    // The group label a lightbox image inside it shows above its caption
+    // (`static/js/behaviours/lightbox.js`), from the plan, not the page.
+    let lightbox_group = if group.label.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" data-lightbox-group=\"{}\"", escape(&group.label))
+    };
     match group.kind {
         GroupKind::Details => format!(
-            "<details class=\"lens-group lens-group--{kind} lens-group-{name}\"{}><summary class=\"lens-group__label\">{label}</summary>{fields}</details>",
+            "<details class=\"lens-group lens-group--{kind} lens-group-{name}\"{lightbox_group}{}><summary class=\"lens-group__label\">{label}</summary>{fields}</details>",
             if group.open { " open" } else { "" }
         ),
         _ => {
@@ -212,7 +219,7 @@ fn group_html(group: &GroupNode) -> String {
                 _ => "",
             };
             format!(
-                "<section class=\"lens-group lens-group--{kind} lens-group-{name}\"{behaviour}><h{level} class=\"lens-group__label\">{label}</h{level}>{fields}</section>"
+                "<section class=\"lens-group lens-group--{kind} lens-group-{name}\"{lightbox_group}{behaviour}><h{level} class=\"lens-group__label\">{label}</h{level}>{fields}</section>"
             )
         }
     }
