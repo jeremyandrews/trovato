@@ -173,6 +173,13 @@ fn every_standard_region_renders_with_its_landmark() {
         }
         let page = get(app, "", "/").await;
         for (name, m) in &markers {
+            // `sticky_bar` is drawn only inside the sticky bar, which the
+            // theme setting `sticky_bar` turns on; it is off here
+            // (`theme_gallery_test` and the B547 browser checks draw it).
+            if *name == "sticky_bar" {
+                assert!(!page.contains(m.as_str()), "the sticky bar is off");
+                continue;
+            }
             assert!(page.contains(m), "a tile in {name} shows");
             assert!(
                 page.contains(&format!("region--{name}")),
@@ -240,13 +247,13 @@ fn a_child_themes_added_regions_are_offered_and_render() {
             .unwrap();
         let names: Vec<&str> = plus.regions.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(
-            &names[..12],
+            &names[..13],
             standard()
                 .iter()
                 .map(|r| r.name.as_str())
                 .collect::<Vec<_>>()
         );
-        assert_eq!(&names[12..], ["promo", "sidebar_third"]);
+        assert_eq!(&names[13..], ["promo", "sidebar_third"]);
 
         use_theme(app, "promoplus").await;
         let (promo, third) = (marker("promo"), marker("sidebarthird"));

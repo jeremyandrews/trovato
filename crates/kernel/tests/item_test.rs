@@ -183,6 +183,7 @@ fn form_builder_edit_form_includes_values() {
         item_group_id: Uuid::now_v7(),
         retention_days: None,
         comment_mode: None,
+        kind: 0,
     };
 
     let form = html(builder.build_edit_form(&item, "/item/123/edit"));
@@ -223,6 +224,7 @@ fn item_status_checks() {
         item_group_id: Uuid::now_v7(),
         retention_days: None,
         comment_mode: None,
+        kind: 0,
     };
 
     assert!(item.is_published());
@@ -699,6 +701,7 @@ fn form_builder_edit_form_populates_all_types() {
         item_group_id: Uuid::now_v7(),
         retention_days: None,
         comment_mode: None,
+        kind: 0,
     };
 
     let form = html(builder.build_edit_form(&item, "/item/123/edit"));
@@ -743,6 +746,7 @@ fn form_builder_escapes_html_in_values() {
         item_group_id: Uuid::now_v7(),
         retention_days: None,
         comment_mode: None,
+        kind: 0,
     };
 
     let form = html(builder.build_edit_form(&item, "/item/123/edit"));
@@ -824,6 +828,7 @@ fn item_status_unpublished() {
         item_group_id: Uuid::now_v7(),
         retention_days: None,
         comment_mode: None,
+        kind: 0,
     };
 
     assert!(!item.is_published());
@@ -987,6 +992,7 @@ fn populated_blog_item(status: i16) -> Item {
         item_group_id: Uuid::now_v7(),
         retention_days: None,
         comment_mode: None,
+        kind: 0,
     }
 }
 

@@ -7,7 +7,7 @@
 //! markup a behaviour enhances carries `data-behaviour="<name>"` and works
 //! without the script: a lightbox link opens the file, a carousel is a
 //! scrolling list, tabs and accordions are headed sections, a trimmed text's
-//! full version is one link away.
+//! full version is one link away, a place's maps menu is a `details`.
 
 use serde::{Deserialize, Serialize};
 
@@ -28,17 +28,21 @@ pub enum Behaviour {
     LoadMore,
     /// A trimmed text's full version is shown in place.
     ShowMore,
+    /// A place's "open in maps" disclosure gains arrow keys and closes on
+    /// Escape and on a click outside it.
+    OpenInMaps,
 }
 
 impl Behaviour {
     /// Every behaviour, in a fixed order.
-    pub const ALL: [Behaviour; 6] = [
+    pub const ALL: [Behaviour; 7] = [
         Behaviour::Lightbox,
         Behaviour::Tabs,
         Behaviour::Accordion,
         Behaviour::Carousel,
         Behaviour::LoadMore,
         Behaviour::ShowMore,
+        Behaviour::OpenInMaps,
     ];
 
     /// The behaviour's name, as `data-behaviour` and a look file spell it.
@@ -50,6 +54,7 @@ impl Behaviour {
             Behaviour::Carousel => "carousel",
             Behaviour::LoadMore => "load_more",
             Behaviour::ShowMore => "show_more",
+            Behaviour::OpenInMaps => "open_in_maps",
         }
     }
 

@@ -54,7 +54,7 @@ fn an_or_group_is_anded_with_the_rest() {
     }));
     assert_eq!(
         sql,
-        "SELECT \"item\".* FROM \"item\" WHERE \"item\".\"type\" = 'blog' \
+        "SELECT \"item\".*, \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE \"item\".\"type\" = 'blog' \
          AND ((COALESCE(item.fields->'city'->>'value', item.fields->>'city')) = 'Barga' \
          OR (COALESCE(item.fields->'city'->>'value', item.fields->>'city')) = 'Lucca') \
          AND \"item\".\"status\" = 1 \
@@ -80,7 +80,7 @@ fn groups_nest() {
     }));
     assert_eq!(
         sql,
-        "SELECT \"item\".* FROM \"item\" WHERE \
+        "SELECT \"item\".*, \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE \
          ((COALESCE(item.fields->'city'->>'value', item.fields->>'city')) = 'Barga' \
          OR ((COALESCE(item.fields->'city'->>'value', item.fields->>'city')) = 'Lucca' \
          AND (COALESCE(item.fields->'lang'->>'value', item.fields->>'lang')) = 'it')) \
