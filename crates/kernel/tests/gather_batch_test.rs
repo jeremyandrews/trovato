@@ -7,11 +7,13 @@
 //! calling the drain arm directly, as `embed_async_test` drives its drain.
 //! Rows are seeded with one set based `INSERT ... SELECT generate_series(...)`.
 //!
-//! Every test holds [`SERIAL`] from its first export request to its end: the
-//! drain claims every export job in the database, and a test must drain only
-//! its own. What a test seeds of its own (its type, users, items and gather)
-//! it seeds before taking the lock, so a test seeding 25,000 rows does not make
-//! the others wait for it.
+//! Every test holds [`SERIAL`] from its first export request to the end of its
+//! body: the drain claims every export job in the database, and a test must
+//! drain only its own. What a test seeds of its own (its type, users, items and
+//! gather) it seeds before taking the lock, so a test seeding 25,000 rows does
+//! not make the others wait for it, and it seeds rows in bulk without `item`'s
+//! row triggers ([`seed_rows`]), which cost about a millisecond a row and were
+//! most of the 25,000 row tests' time.
 
 mod common;
 
@@ -161,7 +163,7 @@ async fn make_type(app: &TestApp, name: &str) {
 }
 
 /// `count` published items of `item_type` on `tenant` (the default site when
-/// `None`), in one statement.
+/// `None`), seeded by [`seed_rows`].
 async fn seed_items(
     app: &TestApp,
     item_type: &str,
@@ -169,9 +171,45 @@ async fn seed_items(
     author: Uuid,
     tenant: Option<Uuid>,
 ) {
+    seed_rows(app, item_type, count, author, tenant, 1, "Row").await;
+}
+
+/// `count` items of `item_type` with `status`, titled `"{title} {n}"`, in one
+/// statement, removed when the test ends.
+///
+/// The rows are written in a transaction of their own as a replica session
+/// (`SET LOCAL`, so no other connection is touched), which skips `item`'s
+/// row triggers. Those triggers cost about a millisecond a row: 25,000 rows
+/// took 28 s alone and 60 s with the file's other tests running, which was
+/// most of what the two 25,000 row tests spent, and the export never reads
+/// what they write (`search_vector`, `filter_values`, the search queue). The
+/// one column a trigger sets that the export does read, `kind`, is written
+/// here as `item_set_kind` would write it, and every reference is to a row
+/// that exists, as the skipped key checks would require.
+///
+/// They are removed the same way, by a cleanup registered here: nothing
+/// refers to a seeded row (the export writes only `gather_export_job`), so
+/// the skipped cascades have nothing to delete, and the deletes do not queue
+/// 25,000 search removals either.
+async fn seed_rows(
+    app: &TestApp,
+    item_type: &str,
+    count: i64,
+    author: Uuid,
+    tenant: Option<Uuid>,
+    status: i16,
+    title: &str,
+) {
+    let mut tx = app.db.begin().await.expect("begin the seed");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("a replica session for the seed");
     sqlx::query(
-        "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, language, tenant_id) \
-         SELECT gen_random_uuid(), $1, 'Row ' || n, $2, 1, 1700000000 + n, 1700000000 + n, \
+        "INSERT INTO item (id, type, kind, title, author_id, status, created, changed, fields, language, tenant_id) \
+         SELECT gen_random_uuid(), $1, \
+                (SELECT item_kind_code(kind) FROM item_type WHERE type = $1), \
+                $6 || ' ' || n, $2, $5, 1700000000 + n, 1700000000 + n, \
                 '{}'::jsonb, 'en', COALESCE($4, '0193a5a0-0001-7000-8000-000000000001'::uuid) \
          FROM generate_series(1, $3::bigint) n",
     )
@@ -179,9 +217,30 @@ async fn seed_items(
     .bind(author)
     .bind(count)
     .bind(tenant)
-    .execute(&app.db)
+    .bind(status)
+    .bind(title)
+    .execute(&mut *tx)
     .await
     .expect("seed items");
+    tx.commit().await.expect("commit the seed");
+
+    let db = app.db.clone();
+    let item_type = item_type.to_string();
+    let title = format!("{title} %");
+    defer_cleanup(move || async move {
+        let Ok(mut tx) = db.begin().await else { return };
+        let _ = sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await;
+        let _ =
+            sqlx::query("DELETE FROM item WHERE type = $1 AND author_id = $2 AND title LIKE $3")
+                .bind(&item_type)
+                .bind(author)
+                .bind(&title)
+                .execute(&mut *tx)
+                .await;
+        let _ = tx.commit().await;
+    });
 }
 
 fn gather_over(query_id: &str, definition: QueryDefinition) -> GatherQuery {
@@ -1028,10 +1087,15 @@ fn install_query_listener() {
     });
 }
 
-/// Hold the file's lock, from a test's first export request to its end. Only
-/// the export is serial: the tests are charged their wait for this lock (four
-/// run at once), so seeding a test's own rows under it made every other test
-/// wait out the seed.
+/// Hold the file's lock, from a test's first export request to the end of its
+/// body: the drain claims every export job in the database, and a test must
+/// drain only its own. It covers the export, the download and the assertions
+/// on them, never the seeding: the tests are charged their wait for this lock
+/// (four run at once), and seeding a test's own rows under it made every other
+/// test wait out the seed. Measured with four at once, the longest wait is
+/// under 5 s (the 25,000 row export, about 7 s, is the longest hold), and
+/// what made the 25,000 row tests slow was their seed, not the lock
+/// ([`seed_rows`]).
 async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
     SERIAL.lock().await
 }
@@ -1047,16 +1111,7 @@ fn a_requester_who_sees_nothing_gets_short_parts_and_a_moving_cursor() {
         make_type(app, &item_type).await;
         let (user, _cookies, _ip) = requester(app, "gbxnone").await;
         // Unpublished, by nobody the requester is.
-        sqlx::query(
-            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, language) \
-             SELECT gen_random_uuid(), $1, 'Hidden ' || n, $2, 0, 1700000000 + n, 1700000000 + n, \
-                    '{}'::jsonb, 'en' FROM generate_series(1, 25000) n",
-        )
-        .bind(&item_type)
-        .bind(Uuid::nil())
-        .execute(&app.db)
-        .await
-        .unwrap();
+        seed_rows(app, &item_type, 25_000, Uuid::nil(), None, 0, "Hidden").await;
         let query_id = format!("gbx_none_{}", suffix());
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
