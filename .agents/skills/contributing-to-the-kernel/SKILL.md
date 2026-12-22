@@ -16,6 +16,15 @@ is a plugin (`CONTRIBUTING.md`, "Kernel minimality", and
 `docs/kernel-minimality-audit.md`). Open an issue before anything beyond a bug
 fix (`CONTRIBUTING.md`).
 
+## Admin writes go through the invoker
+
+A new `post`, `put`, `patch` or `delete` handler outside `/api/` makes its
+change through a tool, called with `routes::web_tool::run`, even in a domain
+not yet on the invoker: write the tool first (`docs/design/tools-coverage.md`,
+"Adding an admin write"; the example is `admin_field_access::save`). The
+pending list in `crates/kernel/tests/tools_coverage_pending.txt` never gains
+a line.
+
 ## Tests
 
 - Decide what the test asserts before choosing where it goes, and pick the

@@ -8,6 +8,7 @@
 
 pub mod audit;
 mod builtin;
+pub mod content_type_ops;
 mod definition;
 mod error;
 mod invoke;

@@ -49,6 +49,9 @@ run_check "Format check" cargo fmt --all -- --check
 ci_tools_build || true
 run_check "No Docker Hub images" "${CI_CHECK_IMAGE_REGISTRIES:-false}"
 run_check "No new Python files" "${CI_CHECK_NO_NEW_PYTHON:-false}"
+# The tools coverage pending list only loses lines (matches CI: the Format job;
+# B624a), against the merge base of HEAD and origin/main.
+run_check "Tools coverage pending list never gains a line" "${CI_CHECK_PENDING_LIST:-false}"
 # --workspace so the plugin crates are linted too; they are workspace members
 # that were not in default-members, so a plain `cargo clippy` skipped them.
 run_check "Clippy" cargo clippy --workspace --all-features --all-targets -- -D warnings
