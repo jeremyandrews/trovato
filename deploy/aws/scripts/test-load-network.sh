@@ -59,7 +59,7 @@ export PATH="$WORK/bin:$PATH" SETUP_SCRIPT="$WORK/setup.sh"
 run() { bash "$HERE/load-network.sh" "$@" >"$WORK/log" 2>&1; }
 
 # 1. The network's config alone.
-if run network && grep -q 'item\.0193a5a0.*variable.site_front_page.yml' "$STATE/imports" && [[ "$(wc -l <"$STATE/imports")" == 1 ]]; then
+if run network && grep -q 'item\.0193a5a0.*variable.site_front_page.yml' "$STATE/imports" && [[ "$(wc -l <"$STATE/imports")" -eq 1 ]]; then
     ok "the network's config is imported, and nothing else without --trovato-rs"
 else bad "the network's config import"; fi
 

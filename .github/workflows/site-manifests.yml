@@ -1,0 +1,49 @@
+name: Site manifests
+
+# The CI of a change to a site's committed manifests (deploy/aws/sites/), such
+# as the image digest a deploy or a rollback writes. No Rust code and no image
+# is built from that directory, so ci.yml excludes it, and this workflow runs
+# every check that reads it, none of which compiles anything:
+#
+#   * the infrastructure checks, the same reusable workflow ci.yml calls;
+#   * the provenance comment check, which reads every tracked file.
+#
+# What the other whole-tree guards would find there, a Rust test's among them,
+# scripts/ci-infra-check.sh refuses (its "committed site manifests" step).
+#
+# The two filters must meet: scripts/ci-scripts-test.sh runs
+# ci-check-site-manifests (crates/ci-tools), which fails if ci.yml excludes
+# anything but this directory or if this workflow stops covering it. A change
+# that touches other files too runs this beside ci.yml: about three minutes
+# twice, accepted so that neither workflow depends on the other's filter.
+# docs/testing-ci.md, "Site manifest changes".
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/aws/sites/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'deploy/aws/sites/**'
+
+permissions:
+  contents: read
+
+jobs:
+  infrastructure:
+    name: Infrastructure
+    uses: ./.github/workflows/infrastructure.yml
+
+  provenance:
+    name: Provenance comments
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # The check compares against the release tags.
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Provenance comments name a shipped or the next release
+        run: ./scripts/provenance-check.sh

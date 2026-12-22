@@ -12,6 +12,11 @@ on:
       # protection with required checks is ever enabled, revisit it: a skipped
       # required check stays pending forever and blocks the merge.
       - '**/*.md'
+      # The sites' committed manifests say which image runs where; none of them
+      # is in an image. Publishing for one would build the same image again
+      # and, as branch runs cancel, could cancel the publish of the commit
+      # before it. site-manifests.yml checks them.
+      - 'deploy/aws/sites/**'
   workflow_dispatch:
 
 # One publish per ref. A second run for the same ref would race the first over

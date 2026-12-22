@@ -3,6 +3,8 @@
 # The infrastructure checks (BG16; CI: the Infrastructure job), runnable on a
 # laptop with tofu, kubeconform, shellcheck and Docker:
 #
+#   0. the committed site manifests (deploy/aws/sites/): nothing but
+#      manifests, no placeholder left, and kubeconform;
 #   1. tofu fmt -check over deploy/aws;
 #   2. tofu validate in every environment and in bootstrap (no backend, no
 #      credentials: nothing is planned or applied);
@@ -31,6 +33,40 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 step() { echo; echo "== $*"; }
+
+# The files a deploy applies, read as they are committed: rendering a fixture
+# says nothing about them. A change to them alone runs no Rust CI
+# (docs/testing-ci.md, "Site manifest changes"), so what the guards that walk
+# the whole tree there would refuse is refused here too: only manifests, no
+# script or Python file (ci-check-bash32.sh, ci-check-no-new-python), and no
+# "blog" for a hosted site (site_word_guard_test, which allows more uses of
+# the word than this does). Files git ignores (sites/scratch/) are left out.
+# First, because it takes seconds and is what a manifest change can break.
+step "the committed site manifests: only manifests, nothing unfilled, kubeconform"
+committed=()
+while IFS= read -r -d '' f; do
+    [ -e "$ROOT/$f" ] || continue
+    case "$f" in
+        (*.yaml) committed+=("$ROOT/$f") ;;
+        (*.yaml.template) ;;
+        (*) echo "$f: only .yaml and .yaml.template files belong in deploy/aws/sites/"; exit 1 ;;
+    esac
+    first=""
+    IFS= read -r first <"$ROOT/$f" || true
+    case "$first" in ('#!'*) echo "$f: a manifest, not a script"; exit 1 ;; esac
+    if { echo "$f"; cat "$ROOT/$f"; } | sed -E 's/trovato[._]blog//g' | grep -i blog; then
+        echo "$f: a hosted site is a site, not a blog"; exit 1
+    fi
+done < <(git -C "$ROOT" ls-files -z --cached --others --exclude-standard -- deploy/aws/sites)
+[ "${#committed[@]}" -gt 0 ] || { echo "no committed manifest found under deploy/aws/sites/"; exit 1; }
+if grep -nE '\$\{[A-Za-z_][A-Za-z0-9_]*\}' "${committed[@]}"; then
+    echo "a placeholder was left unfilled in a committed manifest"; exit 1
+fi
+# The custom resources have no schema in kubeconform's default location: they
+# are skipped by kind, by name, so a core kind with a mistyped apiVersion
+# still fails instead of being skipped.
+SKIP_KINDS=ExternalSecret,SecretStore,NodePool,NodeClass,IngressClassParams
+"$KUBECONFORM" -strict -summary -skip "$SKIP_KINDS" "${committed[@]}"
 
 step "tofu fmt -check"
 "$TOFU" -chdir="$AWS" fmt -check -recursive -diff
@@ -81,10 +117,7 @@ done
 if grep -n '\${[A-Z_]*}' "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml; then
     echo "a placeholder was left unfilled"; exit 1
 fi
-# The custom resources have no schema in kubeconform's default location: they
-# are skipped by kind, by name, so a core kind with a mistyped apiVersion
-# still fails instead of being skipped.
-"$KUBECONFORM" -strict -summary -skip ExternalSecret,SecretStore,NodePool,NodeClass,IngressClassParams \
+"$KUBECONFORM" -strict -summary -skip "$SKIP_KINDS" \
     "$site"/*.yaml "$WORK"/sites/network/*.yaml "$WORK"/dba-*.yaml "$AWS"/kubernetes/platform/nodepool.yaml "$AWS"/kubernetes/platform/ingressclass.yaml "$AWS"/kubernetes/platform/nodeclass.yaml
 
 step "render-site.sh: a plain site byte for byte, a hosted site, wildcard and multi zone hosts"
