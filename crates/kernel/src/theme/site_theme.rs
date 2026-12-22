@@ -11,10 +11,10 @@
 //! Until the next release contracts them, the `theme_default` and
 //! `theme_settings.*` rows of `site_config` are kept in step: a save writes
 //! them and its revision in one transaction. A server on the previous release,
-//! or a configuration import, writes only the rows, so each map rebuild
-//! records as a new revision any site whose rows differ from its live one
-//! (`live_rows`); the first such revision of a site that never saved is the
-//! migration of what it had.
+//! or a configuration import, writes only the rows, so each map rebuild, and
+//! each save before it writes, records as a new revision any site whose rows
+//! differ from its live one (`live_rows`, `record`); the first such revision
+//! of a site that never saved is the migration of what it had.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
