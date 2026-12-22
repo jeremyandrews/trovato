@@ -12,6 +12,12 @@
 //! backed by a plugin variable would put a security rule behind a plugin that
 //! is off by default.
 //!
+//! The save is the tool `field_access_set` (`tools::content_type_ops`, B624a),
+//! called through [`web_tool::run`](super::web_tool::run): this file parses the
+//! form, shows the rules' problems at their boxes ([`access_problems`], the
+//! same check the tool makes) and renders the outcome. It is the worked
+//! example of "Adding an admin write" in `docs/design/tools-coverage.md`.
+//!
 //! The table's boxes are drawn by the template and join the pipeline form
 //! through their `form` attribute, as the permission grid's do. Without
 //! JavaScript every box submits and the server decides: a ticked "Anyone"
@@ -19,8 +25,6 @@
 //!
 //! Rules by role inside a group (the item block of `tap_field_access`) are not
 //! on this screen; a follow up adds a second table for group roles.
-
-use std::collections::{BTreeMap, HashSet};
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -36,36 +40,20 @@ use super::flash;
 use super::helpers::{
     render_admin_template, render_not_found, render_server_error, require_permission,
 };
-use crate::content::field_limits::{self, FieldLimits};
 use crate::content::submission::PostedForm;
 use crate::form::Form as PipelineForm;
 use crate::state::AppState;
+use crate::tools::content_type_ops::{
+    AccessProblem, AccessRule, AccessRules, FIELD_ACCESS_SET, FieldAccessRule, FieldAccessSetInput,
+    OPERATIONS, Operation, RoleGrants, access_problems, roles_with_grants, stored_rules,
+};
 
 const FORM_ID: &str = "field_access_form";
-const OPERATIONS: [&str; 2] = ["view", "edit"];
 
 /// The routes of the tab.
 pub fn router() -> Router<AppState> {
     Router::new().route("/admin/structure/types/{type}/access", get(show).post(save))
 }
-
-/// One role as a column.
-struct RoleColumn {
-    id: Uuid,
-    name: String,
-    /// The permissions it holds now.
-    held: HashSet<String>,
-}
-
-/// What one row says: the operation is open, or limited to these roles.
-#[derive(Clone)]
-struct Choice {
-    anyone: bool,
-    roles: HashSet<Uuid>,
-}
-
-/// The choices of a whole type, by (field, operation).
-type Choices = BTreeMap<(String, &'static str), Choice>;
 
 fn anyone_name(field: &str, op: &str) -> String {
     format!("any__{field}__{op}")
@@ -81,41 +69,14 @@ fn box_id(name: &str) -> String {
     name.replace("__", "-")
 }
 
-/// The choices as stored: limits on the fields, grants on the roles.
-fn stored_choices(
-    type_name: &str,
-    fields: &[trovato_sdk::types::FieldDefinition],
-    roles: &[RoleColumn],
-) -> Choices {
-    let mut out = Choices::new();
-    for field in fields {
-        let limits = FieldLimits::from_settings(&field.settings);
-        for op in OPERATIONS {
-            let permission = field_limits::permission(op, type_name, &field.field_name);
-            out.insert(
-                (field.field_name.clone(), op),
-                Choice {
-                    anyone: !limits.limits(op),
-                    roles: roles
-                        .iter()
-                        .filter(|r| r.held.contains(&permission))
-                        .map(|r| r.id)
-                        .collect(),
-                },
-            );
-        }
-    }
-    out
-}
-
 /// The choices as posted. A ticked "Anyone" wins over the roles.
 fn posted_choices(
     posted: &PostedForm,
     fields: &[trovato_sdk::types::FieldDefinition],
-    roles: &[RoleColumn],
-    stored: &Choices,
-) -> Choices {
-    let mut out = Choices::new();
+    roles: &[RoleGrants],
+    stored: &AccessRules,
+) -> AccessRules {
+    let mut out = AccessRules::new();
     for field in fields {
         for op in OPERATIONS {
             let key = (field.field_name.clone(), op);
@@ -137,7 +98,7 @@ fn posted_choices(
             };
             out.insert(
                 key,
-                Choice {
+                AccessRule {
                     anyone,
                     roles: ticked,
                 },
@@ -147,54 +108,95 @@ fn posted_choices(
     out
 }
 
-/// A role ticked to change a limited field that it may not see is refused:
-/// the problem per box, tied to it.
+/// Each problem of the rules as the error at its box.
 fn problems(
     fields: &[trovato_sdk::types::FieldDefinition],
-    roles: &[RoleColumn],
-    choices: &Choices,
+    roles: &[RoleGrants],
+    found: &[AccessProblem],
 ) -> Vec<FieldError> {
-    let mut errors = Vec::new();
-    for field in fields {
-        let (Some(view), Some(edit)) = (
-            choices.get(&(field.field_name.clone(), "view")),
-            choices.get(&(field.field_name.clone(), "edit")),
-        ) else {
-            continue;
-        };
-        // Open change on a field only some roles see would let a role change
-        // what it cannot see.
-        if edit.anyone && !view.anyone {
-            errors.push(FieldError::on(
-                &box_id(&anyone_name(&field.field_name, "edit")),
+    let label = |name: &str| {
+        fields
+            .iter()
+            .find(|f| f.field_name == name)
+            .map_or_else(|| name.to_string(), |f| f.label.clone())
+    };
+    found
+        .iter()
+        .map(|problem| match problem {
+            // Open change on a field only some roles see would let a role
+            // change what it cannot see.
+            AccessProblem::OpenChangeOfLimitedField { field } => FieldError::on(
+                &box_id(&anyone_name(field, "edit")),
                 crate::i18n::UiMessage::new(
                     "Anyone who can see the item may change {field}, but only some roles can \
                      see it. Limit who may change it, or let anyone see it.",
                 )
-                .arg("field", field.label.clone())
+                .arg("field", label(field))
                 .error(),
-            ));
-            continue;
-        }
-        if view.anyone || edit.anyone {
-            continue;
-        }
-        for role in roles {
-            if edit.roles.contains(&role.id) && !view.roles.contains(&role.id) {
-                errors.push(FieldError::on(
-                    &box_id(&role_name(role.id, &field.field_name, "edit")),
+            ),
+            AccessProblem::ChangeWithoutSee { field, role } => {
+                let role_label = roles
+                    .iter()
+                    .find(|r| r.id == *role)
+                    .map_or_else(|| role.to_string(), |r| r.name.clone());
+                FieldError::on(
+                    &box_id(&role_name(*role, field, "edit")),
                     crate::i18n::UiMessage::new(
                         "{role} may change {field} but not see it. Tick see for {role} too, or \
                          untick change.",
                     )
-                    .arg("role", role.name.clone())
-                    .arg("field", field.label.clone())
+                    .arg("role", role_label)
+                    .arg("field", label(field))
                     .error(),
-                ));
+                )
             }
-        }
+            // A delegated editor may give only the access they hold themselves.
+            AccessProblem::NotHeld { field, operation } => FieldError::on(
+                &box_id(&anyone_name(field, operation)),
+                crate::i18n::UiMessage::new(
+                    "You cannot choose who may {verb} {field}, because you do not have that \
+                     access yourself.",
+                )
+                .arg(
+                    "verb",
+                    if *operation == "view" {
+                        "see"
+                    } else {
+                        "change"
+                    }
+                    .to_string(),
+                )
+                .arg("field", label(field))
+                .error(),
+            ),
+        })
+        .collect()
+}
+
+/// The tool's input for the rules the form posted: every row of the table.
+fn tool_input(type_name: &str, choices: &AccessRules) -> FieldAccessSetInput {
+    FieldAccessSetInput {
+        content_type: type_name.to_string(),
+        rules: choices
+            .iter()
+            .map(|((field, op), choice)| FieldAccessRule {
+                field: field.clone(),
+                operation: if *op == "view" {
+                    Operation::View
+                } else {
+                    Operation::Edit
+                },
+                anyone: choice.anyone,
+                roles: if choice.anyone {
+                    Vec::new()
+                } else {
+                    let mut roles: Vec<Uuid> = choice.roles.iter().copied().collect();
+                    roles.sort();
+                    roles
+                },
+            })
+            .collect(),
     }
-    errors
 }
 
 #[derive(Serialize)]
@@ -223,29 +225,11 @@ struct Summary {
     who: String,
 }
 
-async fn roles_with_grants(state: &AppState) -> anyhow::Result<Vec<RoleColumn>> {
-    let mut out = Vec::new();
-    for role in state.roles().list().await? {
-        let held = state
-            .roles()
-            .get_permissions(role.id)
-            .await?
-            .into_iter()
-            .collect();
-        out.push(RoleColumn {
-            id: role.id,
-            name: role.name,
-            held,
-        });
-    }
-    Ok(out)
-}
-
 /// What the page shows: the choices in the boxes, the roles as columns, the
 /// problems and the status.
 struct View<'a> {
-    choices: &'a Choices,
-    roles: &'a [RoleColumn],
+    choices: &'a AccessRules,
+    roles: &'a [RoleGrants],
     errors: &'a [FieldError],
     status: StatusCode,
 }
@@ -368,7 +352,7 @@ async fn show(
             return render_server_error("The roles could not be loaded.");
         }
     };
-    let choices = stored_choices(&type_name, &content_type.fields, &roles);
+    let choices = stored_rules(&type_name, &content_type.fields, &roles);
     render(
         &state,
         &session,
@@ -413,135 +397,66 @@ async fn save(
         }
     };
     let fields = &content_type.fields;
-    let before = stored_choices(&type_name, fields, &roles);
+    let before = stored_rules(&type_name, fields, &roles);
     let choices = posted_choices(&posted, fields, &roles, &before);
+    // The tool makes the same check; asking it here first puts each problem
+    // at its box rather than in one message.
     let editor = super::helpers::user_context_for(&state, &user).await;
-    let mut errors = problems(fields, &roles, &choices);
-    // A delegated editor may give only the access they hold themselves, so a
-    // row they cannot grant is refused, not saved with the roles ignored.
-    if !state.permissions().is_administrator(&user).await {
-        for field in fields {
-            for op in OPERATIONS {
-                let key = (field.field_name.clone(), op);
-                let (Some(choice), Some(stored)) = (choices.get(&key), before.get(&key)) else {
-                    continue;
-                };
-                let permission = field_limits::permission(op, &type_name, &field.field_name);
-                if choice.anyone
-                    || editor.can(&permission)
-                    || (!stored.anyone && stored.roles == choice.roles)
-                {
-                    continue;
-                }
-                errors.push(FieldError::on(
-                    &box_id(&anyone_name(&field.field_name, op)),
-                    crate::i18n::UiMessage::new(
-                        "You cannot choose who may {verb} {field}, because you do not have that \
-                         access yourself.",
-                    )
-                    .arg(
-                        "verb",
-                        if op == "view" { "see" } else { "change" }.to_string(),
-                    )
-                    .arg("field", field.label.clone())
-                    .error(),
-                ));
-            }
-        }
-    }
-    if !errors.is_empty() {
-        return render(
-            &state,
-            &session,
-            &user,
-            &type_name,
-            View {
-                choices: &choices,
-                roles: &roles,
-                errors: &errors,
-                status: StatusCode::UNPROCESSABLE_ENTITY,
-            },
-        )
-        .await;
-    }
-
-    // The grants of every limited row come first: a field is limited only once
-    // the roles that may pass the limit hold their grants, and a failure
-    // leaves the limits as they were. An open row's grants are left alone.
-    let mut grants_failed = false;
-    for ((field, op), choice) in &choices {
-        if choice.anyone {
-            continue;
-        }
-        let permission = field_limits::permission(op, &type_name, field);
-        for role in &roles {
-            let want = choice.roles.contains(&role.id);
-            let held = role.held.contains(&permission);
-            let result = if want && !held {
-                state.roles().add_permission(role.id, &permission).await
-            } else if !want && held {
-                state.roles().remove_permission(role.id, &permission).await
-            } else {
-                Ok(())
-            };
-            if let Err(e) = result {
-                tracing::error!(error = %e, role_id = %role.id, "failed to change a field grant");
-                grants_failed = true;
-            }
-        }
-    }
-    if grants_failed {
-        return render_server_error(
-            "Some of the roles could not be changed. Nothing was limited. Open the page again to see what was saved.",
-        );
-    }
-
-    // The limits, one write for the type.
-    let limits: Vec<(String, FieldLimits)> = fields
-        .iter()
-        .map(|f| {
-            let limited = |op| {
-                choices
-                    .get(&(f.field_name.clone(), op))
-                    .is_some_and(|c| !c.anyone)
-            };
-            (
-                f.field_name.clone(),
-                FieldLimits {
-                    view: limited("view"),
-                    edit: limited("edit"),
+    let found = access_problems(&type_name, fields, &roles, &choices, &before, &editor);
+    let errors = problems(fields, &roles, &found);
+    let refuse = |errors: Vec<FieldError>| {
+        let (state, session, user, type_name, choices, roles) =
+            (&state, &session, &user, &type_name, &choices, &roles);
+        async move {
+            render(
+                state,
+                session,
+                user,
+                type_name,
+                View {
+                    choices,
+                    roles,
+                    errors: &errors,
+                    status: StatusCode::UNPROCESSABLE_ENTITY,
                 },
             )
-        })
-        .collect();
-    if let Err(e) = state
-        .content_types()
-        .set_field_limits(&type_name, &limits)
-        .await
-    {
-        tracing::error!(error = %e, content_type = %type_name, "failed to save field limits");
-        return render_server_error("The field access could not be saved.");
+            .await
+        }
+    };
+    if !errors.is_empty() {
+        return refuse(errors).await;
     }
 
-    // A decision cached under the old limits goes now, on every server.
-    state.items().flush_field_access_cache();
-    crate::cache::generation::bump(crate::cache::generation::CacheKind::FieldAccess);
-
-    // The search vector leaves out a field limited to see. A type with any such
-    // field is rebuilt on every save, so a rebuild that failed once is repaired
-    // by saving again.
-    let touches_view = limits.iter().any(|(_, l)| l.view)
-        || fields
-            .iter()
-            .any(|f| FieldLimits::from_settings(&f.settings).view);
-    if touches_view && let Err(e) = state.search().reindex_bundle(&type_name).await {
-        tracing::error!(error = %e, content_type = %type_name, "failed to reindex after field limits");
+    let input = match serde_json::to_value(tool_input(&type_name, &choices)) {
+        Ok(input) => input,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to build the field access input");
+            return render_server_error("The field access could not be saved.");
+        }
+    };
+    let output = match super::web_tool::run(&state, user.id, FIELD_ACCESS_SET, input).await {
+        Ok(output) => output,
+        // A rule broken between the check above and the save (a role
+        // deleted, a grant changed): the page again, with the tool's words.
+        Err(crate::tools::ToolError::InvalidInput { message, .. }) => {
+            return refuse(vec![FieldError::form(message)]).await;
+        }
+        Err(error @ crate::tools::ToolError::Internal) => {
+            return super::web_tool::failure(
+                &error,
+                "The field access could not be saved. Open the page again to see what was saved.",
+            );
+        }
+        Err(error) => {
+            return super::web_tool::refusal(&error, "You cannot change the field access.");
+        }
+    };
+    if output.get("reindexed") == Some(&serde_json::Value::Bool(false)) {
         return render_server_error(
             "The limits were saved, but the search index could not be rebuilt. Save again to retry.",
         );
     }
     admin_form::submitted(&state, &user, &form_state, &posted).await;
-    tracing::info!(log_type = "config", user_id = %user.id, content_type = %type_name, "field access changed");
     flash::set(
         &session,
         flash::Level::Status,

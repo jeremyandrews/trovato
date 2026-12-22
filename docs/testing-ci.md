@@ -316,6 +316,17 @@ before the rule, each with its reason), and when an entry names a file that
 is no longer tracked, so the list only shrinks. Write a new check or tool as
 a binary in `crates/ci-tools` instead.
 
+### The tools coverage pending list only loses lines
+
+`ci-check-pending-list`, in the same crate and run in the same job, fails
+when `crates/kernel/tests/tools_coverage_pending.txt` holds a line the base
+commit's list does not have (B624a). The Format job's checkout is one commit
+deep, so the step fetches the base alone (the pull request's base, the push's
+previous commit, or `main` for a dispatch) and compares against it; locally,
+`./scripts/pre-commit-check.sh` compares against the merge base of `HEAD`
+and `origin/main`. `tools_coverage_test` holds the rest of the rule: see
+`docs/design/tools-coverage.md`.
+
 ### How the guards run
 
 The binaries in `crates/ci-tools` are built once per job and then called
