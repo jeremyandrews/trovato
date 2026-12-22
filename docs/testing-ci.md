@@ -221,14 +221,22 @@ requests from a branch of this repository, while the repository variable
 `TROVATO_SELF_HOSTED` is `on`; or for one dispatch with the
 `build_tests_runner` input set to `ks-amd64`, a one off test
 (`gh workflow run ci.yml --ref <branch> -f build_tests_runner=ks-amd64 -f runs=0`).
-Everything else goes to `ubuntu-latest`. The expression only routes: a pull
-request can rewrite it. The control is the runner's job started hook,
+Everything else goes to `ubuntu-latest`, pushes to `main` by anyone else
+included, the advisory pin bump bot (`trovato-pin-bump[bot]`) among them:
+the hook below refuses any actor but `jeremyandrews`, so such a push sent to
+`ks-amd64` would fail Build tests and every shard waiting for its artifact,
+as the bot's merges did until S25j gave the `push` clause the actor test
+the other clauses had. The expression only routes: a pull request can
+rewrite it. The control is the runner's job started hook,
 which fails any job before its first step unless the repository, the
 event (push, pull request, dispatch), the actor, the triggering actor and
 the sender are right, a pull request is from a branch of this repository
 and a push is to `main`. `scripts/ci-check-self-hosted-triggers.sh`, run
 by `scripts/ci-scripts-test.sh`, fails CI if any workflow both runs on
-`pull_request_target` and names `ks-amd64`.
+`pull_request_target` and names `ks-amd64`. `ci-check-self-hosted-actor` (in
+`crates/ci-tools`, run by the same script) fails it if any `runs-on` names
+`ks-amd64` outside an expression, or routes there by a clause that does not
+require `github.actor == 'jeremyandrews'`.
 
 **How the job differs there.** The first step runs the image's
 `/opt/pozza/claim-slot.sh`, which claims one of three persistent slots on
