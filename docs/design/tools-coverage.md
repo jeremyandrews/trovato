@@ -1,6 +1,7 @@
 # Tool coverage of the admin
 
-Status: B419h. The reference for tools is [tools.md](tools.md).
+Status: B419h; the pending list and the recipe, B624a. The reference for
+tools is [tools.md](tools.md).
 
 Every state changing handler outside `/api/` (every non GET route in
 `crates/kernel/src/routes/` and `main.rs`, and one row for the plugin page
@@ -16,8 +17,8 @@ UPDATE_TOOLS_COVERAGE=1 cargo test -p trovato-kernel --test tools_coverage_test
 
 An HTML form handler parses the form, calls `tools::invoke` with channel
 `form` (the audit word for the HTML forms) in `execute` mode as the signed in
-person, and renders the result or the typed error. It holds no access check
-and no write of its own. A page that only renders may call services directly.
+person, and renders the result or the typed error. It holds no write of its
+own. A page that only renders may call services directly.
 
 The guard fails on a state changing handler that
 
@@ -25,14 +26,168 @@ The guard fails on a state changing handler that
   file, unless it is on `ROUTES_ALLOWED` in
   `crates/kernel/src/tools/surface_allowlist.rs`, one line of reason each (sign
   in, sign out, password reset, WebAuthn ceremonies, the installer, OAuth
-  endpoints, session plumbing, machine triggers); or
-- is on `pending`: a handler that is neither. `pending` is the count checked in
-  as `PENDING_MAX` in the test, which prints it per domain. It may only shrink:
-  a new handler that is not on the invoker fails, and a domain that moves lowers
-  the number.
+  endpoints, session plumbing, machine triggers), and is not one of the
+  handlers from before the rule, each a line of
+  `crates/kernel/tests/tools_coverage_pending.txt`.
+
+The pending list only loses lines:
+
+- a handler that is pending and not on the list fails the guard, and its
+  message points here, to [Adding an admin write](#adding-an-admin-write);
+- a line whose handler is on the invoker now, allowlisted, renamed or gone fails
+  the guard until it is deleted (`UPDATE_TOOLS_COVERAGE=1` deletes it; it never
+  adds one);
+- `ci-check-pending-list` (`crates/ci-tools`, run in CI's Format job and in
+  `./scripts/pre-commit-check.sh`) fails a change whose list holds a line the
+  base commit's list does not have.
+
+A line is `METHOD path file::handler`, one handler per line, sorted by path and
+then method, with no count anywhere, so two changes that each delete a
+different line merge without a conflict unless the two lines are adjacent.
 
 A covered handler also names no direct item write (`items().update(` and the
 like): the write is the tool's.
+
+Growing the pending list is never in scope for a feature change, whatever
+the domain order below says about when the rest of a domain moves. A reviewer
+finding that a change adds a pending handler, or works around the guard, is
+always accepted: the change puts its handler on the invoker instead.
+
+## Adding an admin write
+
+Do this before writing the handler. A new state changing admin handler goes on
+the invoker even when the rest of its domain has not moved yet: one tool for
+just that action, registered beside the domain's future tools, called from the
+handler. Nothing else in the domain has to move.
+
+The worked example is the Field access save, `POST
+/admin/structure/types/{type}/access`: the tool `field_access_set` in
+`crates/kernel/src/tools/content_type_ops.rs`, the handler
+`admin_field_access::save` in `crates/kernel/src/routes/admin_field_access.rs`,
+and the test `the_tool_and_the_screen_store_the_same_rules` in
+`crates/kernel/tests/field_access_screen_test.rs`.
+
+1. **The domain's tools file.** Tools live in `crates/kernel/src/tools/`, one
+   file per domain of the [domain order](#domain-order): `item_ops.rs` for
+   items, `content_type_ops.rs` for content types and fields. When the domain
+   has no file yet, make one with a `//!` doc naming its domain, a
+   `register(registry)` function, a `mod` line in `tools/mod.rs` and one call
+   in `builtin::register_all`.
+2. **The tool.** An input type (`Deserialize + JsonSchema`, a `///` on every
+   field: they are the schema an agent reads), an output type
+   (`Serialize + JsonSchema`), and `Tool::new` with a name, a title, one
+   description sentence, the `Effect`, the permission the screen takes, and the
+   handler: the checks and the write, through the services, as `ctx.user`.
+   Every write carries `with_describe`, what it would do in one sentence. A
+   minimal tool is about forty lines:
+
+   ```rust
+   #[derive(Debug, Deserialize, JsonSchema)]
+   struct ThingSaveInput {
+       /// The thing's machine name.
+       name: String,
+   }
+
+   #[derive(Debug, Serialize, JsonSchema)]
+   struct ThingSaveOutput {
+       /// The thing saved.
+       name: String,
+   }
+
+   fn thing_save() -> Tool {
+       Tool::new(
+           "thing_save",
+           "Save a thing",
+           "Save a thing's settings.",
+           Effect::Write,
+           "administer site",
+           |ctx: ToolContext, input: ThingSaveInput| async move {
+               // The rules and the write, through the services, as ctx.user.
+               Ok(ThingSaveOutput { name: input.name })
+           },
+       )
+       .with_describe(|_ctx: ToolContext, input: ThingSaveInput| async move {
+           Ok(Description {
+               summary: format!("Save the thing {}.", input.name),
+               details: serde_json::json!({ "name": input.name }),
+           })
+       })
+   }
+   ```
+
+3. **The handler.** It keeps the page's permission check and the form pipeline
+   check (CSRF), turns the posted form into the tool's input, and calls
+   `super::web_tool::run(&state, user.id, "thing_save", input)`. `Ok` is the
+   redirect and the flash message; `ToolError::InvalidInput` is the form again
+   with the message; anything else is `web_tool::refusal` (or
+   `web_tool::failure` for an internal error). When the screen shows each
+   problem at its own box, put the check in one function the tool calls and the
+   handler calls first, as `content_type_ops::access_problems` is, so the two
+   cannot disagree.
+4. **The registry and the docs.** Add the name to
+   `the_kernel_registers_every_operation` in
+   `crates/kernel/tests/tools_registry_test.rs` and a row to "The registered
+   tools" in [tools.md](tools.md).
+5. **One parity test.** The screen and the tool, given the same change, store
+   the same result.
+6. **The table.** `UPDATE_TOOLS_COVERAGE=1 cargo test -p trovato-kernel --test
+   tools_coverage_test` rewrites the table below with the handler's tool.
+
+## Why pending grew
+
+Until B624a the pending set was a number, `PENDING_MAX` in the test, and twelve
+handlers were added to it after the guard landed: `admin_site_plugins::turn_on`
+and `turn_off`, `plugin_admin::plugin_settings_submit`, six `admin_webhook`
+writes, `admin_customise::customise_submit` and `use_theme`, and
+`admin_field_access::save`. The causes, each with its evidence and its fix:
+
+1. **The guard enforced a count that any change could raise.** The failure
+   said "pending grew to N (the checked in count is M)", naming the one line to
+   edit, and every raise was that line and a comment: `41f3d0ca` (#602, the
+   guard's own branch, lowered to 137 after merging `main` and then raised back
+   to 139 for the two plugin handlers `main` had gained), `e534df0f` (#471,
+   140), `dfd29b72` (#662, 146), `b0d1caef` (#679, 148), `0943bc88` (#570,
+   149). The unmerged `d07c6245` (B478h) raised it again, to 154. Fixed: the
+   count is gone; the set is a list that only loses lines, its failure message
+   names no number, and `ci-check-pending-list` refuses an added line.
+2. **The words said "only goes down" and the test allowed up.** The constant's
+   doc and this file said the number only shrinks and that "a new handler that
+   is not on the invoker fails"; neither was true once the number moved. Fixed:
+   the guard is the list, and what this file says is what the guard checks.
+3. **No path existed for one new write in a domain that had not moved.** The
+   only admin handlers on the invoker were the items domain's (the other
+   tools, such as `search_query`, `content_type_list`, the category and stage
+   tools, were not written for one admin form's write), this file presented
+   the move as "one prompt each" per domain, and nothing said how small a
+   single tool is. The run that made #662 (B93b) answered its reviewer that
+   "moving them onto the tool invoker is a separate domain job" (its run
+   report; the pull request carries no review comments). Fixed: [Adding an admin write](#adding-an-admin-write),
+   with `field_access_set` converted as the example.
+4. **Precedent did the deciding.** Each raise left a comment beside the
+   constant, and the comment log became the template: "beside the redirect
+   admin forms they are modelled on" (`dfd29b72`, and again in `d07c6245`),
+   "beside the other `admin_content_type` screen writes that are pending"
+   (`0943bc88`), and one run's report defends its raise as made "as an
+   earlier pending increase did". A new screen is modelled on its neighbours,
+   and its neighbours were pending. Fixed: the log is deleted, and the recipe
+   gives a neighbour that is on the invoker.
+5. **An agent met the rule only after writing the handler.** `AGENTS.md`,
+   `CONTRIBUTING.md` and the kernel skill did not mention `tools::invoke`; the
+   first word of the rule was the failing test, when the cheapest fix was the
+   number. Fixed: the rule and the recipe are in `AGENTS.md` ("Adding a route
+   or an admin screen"), in the guard's doc comment and in its failure message.
+6. **A review finding against a raise could be declined.** The B93b review
+   flagged the 140 to 146 raise as weakening the guard and the run rejected the
+   finding because "earlier handlers raised PENDING_MAX the same way with a
+   comment" (#662's run report). Fixed: the paragraph above "Adding an admin
+   write" says growing pending is never in scope and such a finding is always
+   accepted.
+7. **The number made concurrent changes conflict, and resolving them made
+   raising routine.** Every raise edited the same line, so two open changes
+   that each added a handler conflicted there, and the resolution was to
+   re-add the numbers (#602's "Lower PENDING_MAX to 137 ... after merging
+   main" and the raise that followed). Fixed: one line per handler, no total,
+   so deletions merge unless adjacent and there is no number to resolve.
 
 ## Domain order
 
@@ -71,7 +226,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | items | POST | `/item/{id}/revert/{rev_id}` | `item::revert_revision` | `item_revert` |
 | items | POST | `/item/{id}/revisions/{rev_id}/delete` | `item::delete_revision` | `item_revision_delete` |
 | content types and fields | POST | `/admin/structure/types/add` | `admin_content_type::add_content_type_submit` | pending |
-| content types and fields | POST | `/admin/structure/types/{type}/access` | `admin_field_access::save` | pending |
+| content types and fields | POST | `/admin/structure/types/{type}/access` | `admin_field_access::save` | `field_access_set` |
 | content types and fields | POST | `/admin/structure/types/{type}/edit` | `admin_content_type::edit_content_type_submit` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/fields/add` | `admin_content_type::add_field` | pending |
 | content types and fields | POST | `/admin/structure/types/{type}/fields/{field}/delete` | `admin_content_type::delete_field_submit` | pending |
