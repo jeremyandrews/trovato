@@ -7,13 +7,14 @@
 //! calling the drain arm directly, as `embed_async_test` drives its drain.
 //! Rows are seeded with one set based `INSERT ... SELECT generate_series(...)`.
 //!
-//! Every test holds [`SERIAL`] from its first export request to the end of its
-//! body: the drain claims every export job in the database, and a test must
-//! drain only its own. What a test seeds of its own (its type, users, items and
-//! gather) it seeds before taking the lock, so a test seeding 25,000 rows does
-//! not make the others wait for it, and it seeds rows in bulk without `item`'s
-//! row triggers ([`seed_rows`]), which cost about a millisecond a row and were
-//! most of the 25,000 row tests' time.
+//! Every test takes its turn ([`serial`]) from its first export request to the
+//! end of its body, in this process and against another one: the drain claims
+//! every export job in the database, and a test must drain only its own. What
+//! a test seeds of its own (its type, users, items and gather) it seeds before
+//! taking its turn, so a test seeding 25,000 rows does not make the others
+//! wait for it, and it seeds rows in bulk without `item`'s row triggers
+//! ([`seed_rows`]), which cost about a millisecond a row and were most of the
+//! 25,000 row tests' time.
 
 mod common;
 
@@ -491,7 +492,7 @@ fn twenty_five_thousand_rows_run_in_jobs_of_a_thousand() {
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let (status, started) = request_export(app, None, &cookies, &ip, &query_id).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{started}");
         let export_id = started["export_id"].as_str().unwrap().to_string();
@@ -557,7 +558,7 @@ fn no_statement_of_the_executor_has_an_offset() {
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let export_id = request_direct(app, user, &query_id).await;
 
         let profile = Arc::new(RequestProfile::new(None, true));
@@ -652,7 +653,7 @@ fn the_requester_downloads_once_and_nobody_else_at_all() {
         remove_account_on_exit(app, common::user_id_of(app, &admin_name).await);
         let admin_ip = test_ip_for(&admin_name);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let export_id = request_direct(app, user, &query_id).await;
         // A second active export is refused. Another test process's drain
         // may claim this export's job, so hold the job row locked while
@@ -809,7 +810,7 @@ fn rows_are_checked_for_item_and_field_access_as_the_requester() {
             .map(|r| r["id"].as_str().unwrap().to_string())
             .collect();
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let (status, started) = request_export(app, None, &cookies, &ip, &query_id).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{started}");
         let export_id = started["export_id"].as_str().unwrap().to_string();
@@ -882,7 +883,7 @@ fn an_export_never_crosses_sites() {
         let cookies_a = login_on(app, &host_a, &admin_name).await;
         let cookies_b = login_on(app, &host_b, &admin_name).await;
         let ip = test_ip_for(&admin_name);
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let (status, started) =
             request_export(app, Some(&host_a), &cookies_a, &ip, &query_id).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{started}");
@@ -916,7 +917,7 @@ fn a_job_delivered_twice_writes_its_rows_once() {
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let export_id = request_direct(app, user, &query_id).await;
         // The same payload, delivered again.
         sqlx::query(
@@ -953,7 +954,7 @@ fn an_expired_export_is_swept() {
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let (status, started) = request_export(app, None, &cookies, &ip, &query_id).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{started}");
         let export_id = started["export_id"].as_str().unwrap().to_string();
@@ -1087,17 +1088,25 @@ fn install_query_listener() {
     });
 }
 
-/// Hold the file's lock, from a test's first export request to the end of its
+/// Take the file's turn, from a test's first export request to the end of its
 /// body: the drain claims every export job in the database, and a test must
 /// drain only its own. It covers the export, the download and the assertions
 /// on them, never the seeding: the tests are charged their wait for this lock
 /// (four run at once), and seeding a test's own rows under it made every other
 /// test wait out the seed. Measured with four at once, the longest wait is
-/// under 5 s (the 25,000 row export, about 7 s, is the longest hold), and
-/// what made the 25,000 row tests slow was their seed, not the lock
-/// ([`seed_rows`]).
-async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().await
+/// under 5 s (the 25,000 row export, about 7 s, is the longest hold); what made
+/// the 25,000 row tests slow was their seed, not the lock ([`seed_rows`]).
+///
+/// [`SERIAL`] makes the turn exclusive inside this process, and an advisory
+/// lock, released as the body ends (its cleanup is the last registered, so the
+/// first to run), makes it exclusive against another process of this binary on
+/// the same database (the flake gate's two copies): without it, the other
+/// process's drain could claim and finish this test's export in the moment
+/// between its creation and the test's next step.
+async fn serial(app: &TestApp) -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = SERIAL.lock().await;
+    common::hold_across_processes(&app.db, "gather_batch_test export turn").await;
+    guard
 }
 
 /// A requester who may see nothing of a large table does not make one job scan
@@ -1116,7 +1125,7 @@ fn a_requester_who_sees_nothing_gets_short_parts_and_a_moving_cursor() {
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let export_id = request_direct(app, user, &query_id).await;
         run_to_ready(app, &export_id).await;
         let (rows, skipped, parts): (i64, i64, Value) = sqlx::query_as(
@@ -1153,7 +1162,7 @@ fn a_deleted_requester_leaves_nothing_to_download_and_the_parts_are_swept() {
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let export_id = request_direct(app, user, &query_id).await;
         run_to_ready(app, &export_id).await;
         let parts = parts_of(app, &export_id).await;
@@ -1199,7 +1208,7 @@ fn a_cancelled_export_stays_cancelled_when_its_tracker_is_deleted() {
         register(app, gather_over(&query_id, type_definition(&item_type))).await;
         clean_exports_of(app, &query_id);
 
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let export_id = request_direct(app, user, &query_id).await;
         let batch_id: Uuid =
             sqlx::query_scalar("SELECT batch_id FROM gather_export_job WHERE id = $1::uuid")
@@ -1249,7 +1258,7 @@ fn a_definition_that_would_lose_part_of_itself_is_refused() {
         let query_id = format!("gbx_shadow_{}", suffix());
         register(app, gather_over(&query_id, shadowing)).await;
         clean_exports_of(app, &query_id);
-        let _serial = serial().await;
+        let _serial = serial(app).await;
         let (status, _) = request_export(app, None, &cookies, &ip, &query_id).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     });
