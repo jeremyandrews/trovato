@@ -337,8 +337,10 @@ enum ThemeAction {
     /// checked as a save from the appearance screen is, as a network
     /// administrator. Live without a restart.
     Set {
-        /// A host name the site answers at.
-        host: String,
+        /// A host name the site answers at, or several, separated by commas,
+        /// each site set in turn.
+        #[arg(value_delimiter = ',', required = true)]
+        host: Vec<String>,
         /// The theme's machine name.
         machine_name: String,
         /// A JSON file of settings for that theme (`docs/design/themes.md`,
@@ -401,6 +403,11 @@ enum SiteAction {
     Item {
         #[command(subcommand)]
         action: SiteItemAction,
+    },
+    /// A site's own static files, served under `/static/` on its addresses.
+    Static {
+        #[command(subcommand)]
+        action: SiteStaticAction,
     },
     /// A site's domains.
     Domain {
@@ -487,6 +494,28 @@ enum SitePluginAction {
         machine_name: String,
         /// The plugin's machine name.
         plugin: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SiteStaticAction {
+    /// Make a site's static files match a directory: new and changed files are
+    /// stored, unchanged ones left alone, and files the directory does not
+    /// hold removed. Every file is checked before any is stored. Accepted:
+    /// svg, png, jpg, jpeg, gif, webp, avif, ico, pdf, md and txt.
+    Import {
+        /// The site's machine name (`default` for the network, or for the one
+        /// site of an install that is not a network).
+        machine_name: String,
+        /// The directory: `<directory>/art/icon.svg` is served as
+        /// `/static/art/icon.svg`.
+        directory: std::path::PathBuf,
+    },
+    /// List a site's static files, one a line by path: path, size in bytes and
+    /// SHA-256, tab separated.
+    List {
+        /// The site's machine name.
+        machine_name: String,
     },
 }
 
@@ -1436,7 +1465,7 @@ async fn run_demo_command(demo: generate::demo::Demo, admin_password: &str) -> R
 /// `trovato theme`: site themes (`theme::choice::set_for_host`).
 async fn run_theme_command(action: ThemeAction) -> Result<()> {
     let ThemeAction::Set {
-        host,
+        host: hosts,
         machine_name,
         settings,
     } = action;
@@ -1454,12 +1483,38 @@ async fn run_theme_command(action: ThemeAction) -> Result<()> {
     let state = AppState::for_inspection(&config)
         .await
         .context("failed to initialize application state")?;
-    theme::choice::set_for_host(state.db(), state.theme(), &host, &machine_name, settings).await?;
-    println!("The site at {host} now uses {machine_name}.");
+    let mut outcome = Ok(());
+    let mut placed = false;
+    for host in &hosts {
+        let set = theme::choice::set_for_host(
+            state.db(),
+            state.theme(),
+            host,
+            &machine_name,
+            settings.clone(),
+        );
+        let site = match set.await {
+            Ok(tenant) => state.theme().site_theme(tenant),
+            Err(e) => {
+                outcome = Err(e).with_context(|| format!("{host} was not set"));
+                break;
+            }
+        };
+        println!("The site at {host} now uses {machine_name}.");
+        println!(
+            "  stylesheet /_theme/{}.css, body class \"{}\"",
+            site.sheet.sha256, site.body_class
+        );
+        placed = true;
+    }
+    if !placed {
+        return outcome;
+    }
+    // Sites set before a refused one are told to the servers all the same.
     // `write` bumped the generation already; this clear also waits the four
     // reads every server makes, so the command returns once they serve it.
     println!("{}", bump_from_cli(&config, &[CacheKind::Themes]).await);
-    Ok(())
+    outcome
 }
 
 /// `trovato migrate`: the migration step of an upgrade, run before new
@@ -2996,6 +3051,9 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
         }
         | SiteAction::Role {
             action: SiteRoleAction::List { .. },
+        }
+        | SiteAction::Static {
+            action: SiteStaticAction::List { .. },
         } => check_schema_for_cli(&config).await?,
         _ => prepare_schema_for_cli(&pool, &config).await?,
     }
@@ -3200,6 +3258,42 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 && let Some(last) = items.last()
             {
                 eprintln!("More may follow: --after {}", last.id);
+            }
+        }
+        SiteAction::Static {
+            action:
+                SiteStaticAction::Import {
+                    machine_name,
+                    directory,
+                },
+        } => {
+            use trovato_kernel::file::{build_storage, site_static};
+            let site = tenant_scope::of_site(&pool, &machine_name).await?;
+            let storage =
+                build_storage(&config.file_storage, &config.uploads_dir, &config.files_url)?;
+            let report =
+                site_static::import(&pool, storage.as_ref(), site.tenant, &directory).await?;
+            for path in &report.paths {
+                if config
+                    .runtime
+                    .static_dirs
+                    .iter()
+                    .any(|dir| dir.join(path).is_file())
+                {
+                    println!("the install already serves {path}: its file is the one visitors get");
+                }
+            }
+            println!(
+                "Static files of {machine_name}: {} stored, {} unchanged, {} removed.",
+                report.stored, report.unchanged, report.removed
+            );
+        }
+        SiteAction::Static {
+            action: SiteStaticAction::List { machine_name },
+        } => {
+            let site = tenant_scope::of_site(&pool, &machine_name).await?;
+            for file in trovato_kernel::file::site_static::list(&pool, site.tenant).await? {
+                println!("{}\t{}\t{}", file.path, file.size, file.sha256);
             }
         }
         SiteAction::Domain {
