@@ -506,7 +506,7 @@ own. The kernel ignores the key, as it ignores every top level key it does
 not read; `generate::demo`'s unit test refuses a theme under `themes/` that
 names no site the generator writes, directly or through its base, and
 `tests/theme-a11y/scripts/manifest.test.mjs` checks that the job's own reader
-(`specs/manifest.mjs`) resolves one for each. The job runs one shard for
+(`specs/manifest.mjs`) resolves one for each. The job runs its parts for
 every directory under `themes/` with a `theme.toml`, so a new theme needs no
 edit to a shared test or workflow file (BG106g). The farm stay's own checks
 (`venue.spec.mjs`) read Locanda's markup, so they run for Locanda or a child
@@ -2468,7 +2468,7 @@ with the demo content, for every theme, every palette, light and dark:
 normally **and** with every font request delayed 3 seconds (route
 interception), on the front page and a post. The compiled per site sheet is
 at most 4 KB gzip (8 KB raw) and compiles in under 5 ms. The `Theme accessibility` job is
-sharded by theme (seven jobs), each under the existing 30 minute job limit,
+in jobs by theme and part ("The parts of a theme's checks", below), each under the existing 30 minute job limit,
 and fails a page that takes over 30 s of checks.
 
 **Demo content (part (f)):** a seed command (`trovato generate --demo
@@ -3259,6 +3259,35 @@ demo has no category page: no gather maps its categories to pages, and
   pager; a category page in the demo; text spacing, focus, forced colours,
   reduced motion and large print (BG27fc, below).
 
+### The parts of a theme's checks
+
+A theme's checks run in two parts, each a CI job with its own database,
+Redis and server, because the specs switch the sites' settings: two workers
+on one server would overwrite each other's. `theme-a11y-themes` lists the
+themes and holds the number of parts (`PARTS` in `ci.yml`), so a new theme
+gets its parts with no edit. `theme-a11y-kernel` builds the kernel once, and
+a part refuses one built from another commit than its own checkout's.
+
+`tests/theme-a11y/scripts/parts.mjs` deals the tests out. It asks Playwright
+for the theme's list, keeps together the tests that share a `beforeAll` (a
+file's outermost `describe`), and gives each group, dearest first, to the
+part with the least so far, by the times in `scripts/costs.json`. Those times
+only balance the parts: a spec file missing from them still runs. A spec sets
+the settings it is checked with, since the part may have run any other before
+it.
+
+The last job, `Theme accessibility`, is the one result to look for. It fails
+unless every part passed and the parts' own reports hold every test of the
+theme's full list exactly once.
+
+What the time went on, measured on GitHub's runners on 2026-12-22 (Rivista,
+1,276 s of browser checks): 538 s changing the settings, 65 times, since each
+change started a kernel for every site and each start parsed every template
+once for each installed theme; and the focus check, which takes two pictures
+at every tab stop and waited two frames of the browser's 60 a second for
+each. One `trovato theme set` now sets every site, given only the theme and
+its bases, and the browser draws a frame when one is asked for.
+
 ### Running the job against your own theme
 
 The job is plain Playwright against a seeded server, so a self hoster runs
@@ -3274,6 +3303,7 @@ tests/theme-a11y/scripts/seed-site.sh
 target/debug/trovato serve &          # PORT 3000, or set THEME_A11Y_PORT
 cd tests/theme-a11y && npm ci && npx playwright install chromium
 npm test                              # THEME_SITE=family overrides demo_site
+                                      # (npm test is every part, one after another)
 node scripts/summary.mjs              # the axe and performance tables
 ```
 

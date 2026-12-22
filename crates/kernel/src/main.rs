@@ -330,8 +330,10 @@ enum ThemeAction {
     /// checked as a save from the appearance screen is, as a network
     /// administrator. Live without a restart.
     Set {
-        /// A host name the site answers at.
-        host: String,
+        /// A host name the site answers at, or several, separated by commas,
+        /// each site set in turn.
+        #[arg(value_delimiter = ',', required = true)]
+        host: Vec<String>,
         /// The theme's machine name.
         machine_name: String,
         /// A JSON file of settings for that theme (`docs/design/themes.md`,
@@ -1420,7 +1422,7 @@ async fn run_demo_command(demo: generate::demo::Demo, admin_password: &str) -> R
 /// `trovato theme`: site themes (`theme::choice::set_for_host`).
 async fn run_theme_command(action: ThemeAction) -> Result<()> {
     let ThemeAction::Set {
-        host,
+        host: hosts,
         machine_name,
         settings,
     } = action;
@@ -1438,12 +1440,38 @@ async fn run_theme_command(action: ThemeAction) -> Result<()> {
     let state = AppState::for_inspection(&config)
         .await
         .context("failed to initialize application state")?;
-    theme::choice::set_for_host(state.db(), state.theme(), &host, &machine_name, settings).await?;
-    println!("The site at {host} now uses {machine_name}.");
+    let mut outcome = Ok(());
+    let mut placed = false;
+    for host in &hosts {
+        let set = theme::choice::set_for_host(
+            state.db(),
+            state.theme(),
+            host,
+            &machine_name,
+            settings.clone(),
+        );
+        let site = match set.await {
+            Ok(tenant) => state.theme().site_theme(tenant),
+            Err(e) => {
+                outcome = Err(e).with_context(|| format!("{host} was not set"));
+                break;
+            }
+        };
+        println!("The site at {host} now uses {machine_name}.");
+        println!(
+            "  stylesheet /_theme/{}.css, body class \"{}\"",
+            site.sheet.sha256, site.body_class
+        );
+        placed = true;
+    }
+    if !placed {
+        return outcome;
+    }
+    // Sites set before a refused one are told to the servers all the same.
     // `write` bumped the generation already; this clear also waits the four
     // reads every server makes, so the command returns once they serve it.
     println!("{}", bump_from_cli(&config, &[CacheKind::Themes]).await);
-    Ok(())
+    outcome
 }
 
 /// `trovato migrate`: the migration step of an upgrade, run before new
