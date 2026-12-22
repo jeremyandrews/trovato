@@ -768,6 +768,7 @@ impl AppState {
             .collect();
         if writes && config.migrate_on_start {
             let mut lock = crate::migrate::MigrationLock::acquire(&db).await?;
+            lock.set_policy(crate::migrate::Policy::default()).await?;
             crate::migrate::run_plugins(&mut lock, &enabled_discovered).await?;
             lock.release().await?;
         }
