@@ -1141,8 +1141,16 @@ fn read_set(
 
 /// The sample image's `<picture>` through `set`, and its markup, for the
 /// set's preview. `None` without a sample.
-async fn set_preview(state: &AppState, user: &User, set: &ImageSet) -> Option<(String, String)> {
+async fn set_preview(
+    state: &AppState,
+    user: &User,
+    set: &ImageSet,
+    page_path: &str,
+) -> Option<(String, String)> {
     let (uri, mime, width, height) = sample(state, user).await?;
+    let viewer = super::helpers::user_context_for(state, user).await;
+    let text = super::admin_nav::AdminText::for_page(state, &viewer, page_path).await;
+    let alt = text.plain("A sample image", &[]);
     let path = uri.strip_prefix("local://").unwrap_or(&uri).to_string();
     let file = image_set::PictureFile {
         path: &path,
@@ -1151,7 +1159,7 @@ async fn set_preview(state: &AppState, user: &User, set: &ImageSet) -> Option<(S
         height: height.and_then(|h| u32::try_from(h).ok()),
     };
     let html = image_set::picture(set, &file, "(min-width: 768px) 50vw, 100vw").html(
-        "A sample image",
+        &alt,
         image_set::Priority::Lazy,
         None,
     );
@@ -1193,7 +1201,7 @@ async fn render_set_form(
     context.insert("form", &form_html);
     context.insert("path", &action);
     if let Some(set) = editing
-        && let Some((html, markup)) = set_preview(state, user, set).await
+        && let Some((html, markup)) = set_preview(state, user, set, &action).await
     {
         context.insert("preview_html", &html);
         context.insert("preview_markup", &markup);
