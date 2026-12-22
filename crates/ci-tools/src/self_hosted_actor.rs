@@ -7,17 +7,27 @@
 //! pin bump bot's merges to `main` there, and `main` went red on each one.
 //!
 //! So every `runs-on` that names the runner must name it only inside an
-//! expression, and every way that expression can come out as the runner must
-//! require `github.actor == 'jeremyandrews'`. The check reads each
-//! `${{ }}` expression of such a `runs-on`, works out the conditions under
-//! which its value is the runner's name (one conjunction of conditions for
-//! each way: a clause), and reports each clause that lacks the actor test.
+//! expression, and that expression must not be able to come out as the
+//! runner's name unless `github.actor == 'jeremyandrews'`. The check reads
+//! each `${{ }}` expression of such a `runs-on`, takes every actor test in
+//! it as false and every other condition as unknown, and when the value can
+//! still be the runner's name reports one set of conditions under which it
+//! is (a clause). A function whose value may be a string, such as
+//! `format('{0}', 'ks-amd64')`, counts as possibly the runner's name when
+//! its call names the runner.
 //!
 //! Strict on purpose: a `runs-on` naming the runner outside an expression
 //! (`runs-on: ks-amd64`, a label list) is a finding, since it routes every
 //! actor; so is an expression the reader cannot parse. A runner taken from a
-//! context value (`runs-on: ${{ inputs.runner }}`) names no runner and is
-//! not seen.
+//! context value alone (`runs-on: ${{ inputs.runner }}`) names no runner and
+//! is not seen.
+
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use crate::pystr::re;
 
 /// The self hosted runner's label.
 pub const RUNNER: &str = "ks-amd64";
@@ -25,8 +35,16 @@ pub const RUNNER: &str = "ks-amd64";
 /// The only actor the runner's job started hook accepts.
 pub const ACTOR: &str = "jeremyandrews";
 
-/// Past this many clauses an expression is reported as too complex to check.
-const MAX_CLAUSES: usize = 4096;
+/// The functions whose value is always a boolean, never a runner's name.
+const BOOLEAN_FUNCTIONS: [&str; 7] = [
+    "contains",
+    "startsWith",
+    "endsWith",
+    "success",
+    "always",
+    "cancelled",
+    "failure",
+];
 
 /// One condition of a clause: an operand or comparison as written, negated
 /// or not.
@@ -34,8 +52,6 @@ const MAX_CLAUSES: usize = 4096;
 struct Cond {
     text: String,
     negated: bool,
-    /// The condition is `github.actor == 'jeremyandrews'` (either way round).
-    actor: bool,
 }
 
 /// Conditions that all hold at once.
@@ -46,8 +62,13 @@ type Clause = Vec<Cond>;
 enum Expr {
     /// A literal: its value as a string, and whether it is truthy.
     Lit(Option<String>, bool),
-    /// A context path, function call or comparison, by its text.
+    /// A context path or comparison, by its text, and whether it is
+    /// `github.actor == 'jeremyandrews'` (either way round).
     Cond(String, bool),
+    /// A function call, by its text, and whether its value may be the
+    /// runner's name: it is not a boolean function and names the runner, as
+    /// `format('{0}', 'ks-amd64')` does.
+    Call(String, bool),
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
@@ -233,7 +254,10 @@ impl Parser {
                         return Err(format!("a call of {w} without its )"));
                     }
                     let text = render(&self.toks[start..self.at]);
-                    return Ok((text.clone(), Expr::Cond(text, false)));
+                    // GitHub matches function names ignoring case.
+                    let boolean = BOOLEAN_FUNCTIONS.iter().any(|f| f.eq_ignore_ascii_case(&w));
+                    let runner = !boolean && text.contains(RUNNER);
+                    return Ok((text.clone(), Expr::Call(text, runner)));
                 }
                 let lit = match w.as_str() {
                     "true" => Some(true),
@@ -278,88 +302,92 @@ fn parse(src: &str) -> Result<Expr, String> {
     }
 }
 
-/// Every clause that is in both `a` and `b`'s sense: each pair joined,
-/// those that contradict themselves dropped.
-fn product(a: &[Clause], b: &[Clause]) -> Result<Vec<Clause>, String> {
-    let mut out = Vec::new();
-    for x in a {
-        'pair: for y in b {
-            let mut c = x.clone();
-            for cond in y {
-                if c.iter()
-                    .any(|d| d.text == cond.text && d.negated != cond.negated)
-                {
-                    continue 'pair;
-                }
-                if !c.contains(cond) {
-                    c.push(cond.clone());
-                }
-            }
-            out.push(c);
-            if out.len() > MAX_CLAUSES {
-                return Err(format!("more than {MAX_CLAUSES} clauses"));
-            }
+/// What an expression can come out as when the actor is not Jeremy: for
+/// each outcome, one clause under which it can (a witness), or `None` when
+/// it cannot.
+///
+/// Every actor test is taken as false and every other condition as either
+/// value, each on its own: two conditions that cannot hold together still
+/// can here. That can only report a route that cannot occur, never miss
+/// one, and it keeps the work linear in the expression's size: there is
+/// one witness per outcome, not one clause per way.
+struct Outcomes {
+    truthy: Option<Clause>,
+    falsy: Option<Clause>,
+    runner: Option<Clause>,
+}
+
+/// Both witnesses at once, when there are both.
+fn join(a: &Option<Clause>, b: &Option<Clause>) -> Option<Clause> {
+    let (a, b) = (a.as_ref()?, b.as_ref()?);
+    let mut c = a.clone();
+    for d in b {
+        if !c.contains(d) {
+            c.push(d.clone());
         }
     }
-    Ok(out)
+    Some(c)
 }
 
-/// The clauses under which `e` is truthy (`want`) or falsy.
-fn holds(e: &Expr, want: bool) -> Result<Vec<Clause>, String> {
-    Ok(match e {
-        Expr::Lit(_, truthy) => {
-            if *truthy == want {
-                vec![Vec::new()]
-            } else {
-                Vec::new()
-            }
-        }
-        Expr::Cond(text, actor) => vec![vec![Cond {
-            text: text.clone(),
-            negated: !want,
-            actor: *actor,
-        }]],
-        Expr::Not(x) => holds(x, !want)?,
-        Expr::And(a, b) | Expr::Or(a, b) => {
-            // Truthy `&&` and falsy `||` need both sides; the others either.
-            let both = matches!(e, Expr::And(..)) == want;
-            let (x, y) = (holds(a, want)?, holds(b, want)?);
-            if both {
-                product(&x, &y)?
-            } else {
-                let mut out = x;
-                out.extend(y);
-                out
-            }
-        }
-    })
+fn cond(text: &str, negated: bool) -> Option<Clause> {
+    Some(vec![Cond {
+        text: text.to_string(),
+        negated,
+    }])
 }
 
-/// The clauses under which the value of `e` is the runner's name.
-fn routes(e: &Expr) -> Result<Vec<Clause>, String> {
-    Ok(match e {
-        Expr::Lit(Some(s), _) if s == RUNNER => vec![Vec::new()],
-        Expr::Lit(..) | Expr::Cond(..) | Expr::Not(_) => Vec::new(),
-        // `a && b` is `b` when `a` is truthy, else `a`.
+fn outcomes(e: &Expr) -> Outcomes {
+    match e {
+        Expr::Lit(s, truthy) => Outcomes {
+            truthy: truthy.then(Vec::new),
+            falsy: (!truthy).then(Vec::new),
+            runner: (s.as_deref() == Some(RUNNER)).then(Vec::new),
+        },
+        Expr::Cond(_, true) => Outcomes {
+            truthy: None,
+            falsy: Some(Vec::new()),
+            runner: None,
+        },
+        Expr::Cond(text, false) => Outcomes {
+            truthy: cond(text, false),
+            falsy: cond(text, true),
+            runner: None,
+        },
+        Expr::Call(text, runner) => Outcomes {
+            truthy: cond(text, false),
+            falsy: cond(text, true),
+            runner: runner
+                .then(|| cond(&format!("{text} == {}", quote(RUNNER)), false))
+                .flatten(),
+        },
+        Expr::Not(x) => {
+            let x = outcomes(x);
+            Outcomes {
+                truthy: x.falsy,
+                falsy: x.truthy,
+                runner: None,
+            }
+        }
+        // `a && b` is `b` when `a` is truthy, else `a`, which is then falsy
+        // and so not the runner's name.
         Expr::And(a, b) => {
-            let mut out = Vec::new();
-            let rb = routes(b)?;
-            if !rb.is_empty() {
-                out.extend(product(&holds(a, true)?, &rb)?);
+            let (a, b) = (outcomes(a), outcomes(b));
+            Outcomes {
+                truthy: join(&a.truthy, &b.truthy),
+                falsy: a.falsy.clone().or_else(|| join(&a.truthy, &b.falsy)),
+                runner: join(&a.truthy, &b.runner),
             }
-            out.extend(routes(a)?);
-            out
         }
         // `a || b` is `a` when `a` is truthy, else `b`.
         Expr::Or(a, b) => {
-            let mut out = routes(a)?;
-            let rb = routes(b)?;
-            if !rb.is_empty() {
-                out.extend(product(&holds(a, false)?, &rb)?);
+            let (a, b) = (outcomes(a), outcomes(b));
+            Outcomes {
+                truthy: a.truthy.clone().or_else(|| join(&a.falsy, &b.truthy)),
+                falsy: join(&a.falsy, &b.falsy),
+                runner: a.runner.clone().or_else(|| join(&a.falsy, &b.runner)),
             }
-            out
         }
-    })
+    }
 }
 
 fn clause_text(c: &Clause) -> String {
@@ -381,22 +409,48 @@ fn clause_text(c: &Clause) -> String {
 /// The problems of one expression's source (what is inside `${{ }}`), as
 /// messages without a location.
 fn expression_findings(src: &str) -> Vec<String> {
-    let routed = parse(src).and_then(|e| routes(&e));
-    match routed {
+    match parse(src) {
         Err(e) => vec![format!(
             "cannot read the runs-on expression naming {RUNNER} ({e}), so cannot tell who it routes there"
         )],
-        Ok(clauses) => clauses
-            .iter()
-            .filter(|c| !c.iter().any(|d| d.actor && !d.negated))
+        Ok(e) => outcomes(&e)
+            .runner
             .map(|c| {
                 format!(
                     "runs-on routes to {RUNNER} when {} without requiring github.actor == '{ACTOR}'; the runner's job started hook refuses every other actor, so such a job always fails",
-                    clause_text(c)
+                    clause_text(&c)
                 )
             })
+            .into_iter()
             .collect(),
     }
+}
+
+/// Every workflow file (`*.yml`, `*.yaml`) under `dir`, recursively.
+///
+/// A symbolic link to a directory is not followed, so the walk stays inside
+/// `dir` and ends even when a link points back up the tree.
+///
+/// # Errors
+///
+/// A directory that cannot be read.
+pub fn workflows(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for entry in std::fs::read_dir(&d)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                dirs.push(path);
+            } else if path.is_file() && path.extension().is_some_and(|e| e == "yml" || e == "yaml")
+            {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 /// The spaces a line starts with.
@@ -404,23 +458,78 @@ fn indent(line: &str) -> usize {
     line.len() - line.trim_start_matches(' ').len()
 }
 
+/// The `runs-on` key, plain or quoted, and its colon.
+const KEY: &str = r#"(?:runs-on|'runs-on'|"runs-on")[ \t]*:"#;
+
+/// A `runs-on` key at the start of a block mapping's line, after any `- `.
+static BLOCK_KEY: LazyLock<Regex> =
+    LazyLock::new(|| re(&format!(r"^[ \t]*(?:-[ \t]+)*{KEY}(?:[ \t]|$)")));
+
+/// A `runs-on` key in a flow mapping (`{b: {runs-on: x}}`).
+static FLOW_KEY: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"[{{,][ \t]*{KEY}")));
+
+/// A line whose value is a block scalar (`run: |`, `- >-`): the more
+/// indented lines after it are its text, such as a shell script, not keys.
+static BLOCK_SCALAR: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r#"^[ \t]*(?:-[ \t]+)*(?:(?:'[^']*'|"[^"]*"|[^ \t#'"][^:#]*?)[ \t]*:[ \t]+)?[|>][-+0-9]*[ \t]*(?:#.*)?$"#,
+    )
+});
+
+/// Whether byte `at` of `line` is outside every quoted string.
+fn unquoted(line: &str, at: usize) -> bool {
+    let mut quote = None;
+    for c in line[..at].chars() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            _ => {}
+        }
+    }
+    quote.is_none()
+}
+
+/// Where the value of a `runs-on` key on `line` starts, if `line` has one.
+fn runs_on_value(line: &str) -> Option<usize> {
+    if let Some(m) = BLOCK_KEY.find(line) {
+        return Some(m.end());
+    }
+    FLOW_KEY
+        .find_iter(line)
+        .find(|m| line[..m.start()].contains('{') && unquoted(line, m.start()))
+        .map(|m| m.end())
+}
+
 /// The problems of one workflow, as `<name>:<line>: <message>`.
+///
+/// It reads the workflow's lines rather than parsing its YAML: a `runs-on`
+/// key is one at the start of a line (after any `- `) or inside a flow
+/// mapping, written plain or quoted, and never one inside a comment, a
+/// quoted string or a block scalar's text.
 pub fn findings(name: &str, text: &str) -> Vec<String> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
+    // While inside a block scalar's text: the indent of the line it is on.
+    let mut scalar: Option<usize> = None;
     for (n, line) in lines.iter().enumerate() {
+        if let Some(i) = scalar {
+            if line.trim().is_empty() || indent(line) > i {
+                continue;
+            }
+            scalar = None;
+        }
         if line.trim_start().starts_with('#') {
             continue;
         }
-        let Some(at) = line.find("runs-on:") else {
+        if BLOCK_SCALAR.is_match(line) {
+            scalar = Some(indent(line));
+        }
+        let Some(at) = runs_on_value(line) else {
             continue;
         };
-        if at > 0 && !line[..at].ends_with([' ', '{', ',', '-']) {
-            continue;
-        }
         // The value: the rest of this line, then every more indented line
         // that follows it (a block scalar, or a plain scalar running on).
-        let mut value = line[at + "runs-on:".len()..].to_string();
+        let mut value = line[at..].to_string();
         for next in lines.iter().skip(n + 1) {
             if !next.trim().is_empty() && indent(next) <= indent(line) {
                 break;
@@ -517,11 +626,121 @@ mod tests {
     #[test]
     fn the_committed_workflows_pass() {
         let dir = crate::paths::repo_root().join(".github/workflows");
-        for entry in std::fs::read_dir(dir).expect("the workflows directory") {
-            let path = entry.expect("an entry").path();
+        let files = workflows(&dir).expect("the workflows directory");
+        assert!(!files.is_empty());
+        for path in files {
             let text = std::fs::read_to_string(&path).expect("a workflow");
             assert_eq!(findings("w", &text), Vec::<String>::new(), "{path:?}");
         }
+    }
+
+    #[test]
+    fn the_walk_finds_nested_workflows_and_skips_links_and_other_files() {
+        let d = tempfile::tempdir().expect("a temporary directory");
+        let sub = d.path().join("sub");
+        std::fs::create_dir(&sub).expect("sub");
+        for f in ["a.yml", "README.md", "sub/b.yaml"] {
+            std::fs::write(d.path().join(f), "on: push\n").expect(f);
+        }
+        // A link back up the tree: following it would never end.
+        std::os::unix::fs::symlink(d.path(), sub.join("up")).expect("a link");
+        let outside = tempfile::tempdir().expect("another directory");
+        std::fs::write(outside.path().join("c.yml"), "on: push\n").expect("c.yml");
+        std::os::unix::fs::symlink(outside.path(), d.path().join("out")).expect("a link");
+        assert_eq!(
+            workflows(d.path()).expect("the walk"),
+            vec![d.path().join("a.yml"), sub.join("b.yaml")]
+        );
+    }
+
+    #[test]
+    fn a_runner_returned_by_a_function_fails() {
+        for e in [
+            "format('{0}', 'ks-amd64')",
+            "github.event_name == 'push' && format('{0}', 'ks-amd64') || 'ubuntu-latest'",
+            "fromJSON('\"ks-amd64\"')",
+            "join(fromJSON('[\"ks-amd64\"]'))",
+        ] {
+            let f = expression_findings(e);
+            assert_eq!(f.len(), 1, "{e}: {f:?}");
+        }
+        for e in [
+            "github.actor == 'jeremyandrews' && format('{0}', 'ks-amd64') || 'ubuntu-latest'",
+            "contains(inputs.r, 'ks-amd64') && 'ubuntu-latest' || 'ubuntu-22.04'",
+            "StartsWith(inputs.r, 'ks-amd64') && 'ubuntu-latest' || 'ubuntu-22.04'",
+        ] {
+            assert_eq!(expression_findings(e), Vec::<String>::new(), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_runner_that_cannot_be_the_value_passes() {
+        // `a && b` is `a` only when `a` is falsy, and the runner's name is not.
+        for e in [
+            "'ks-amd64' && 'ubuntu-latest'",
+            "(github.event_name == 'push' || 'ks-amd64') && 'ubuntu-latest'",
+            "!'ks-amd64' || 'ubuntu-latest'",
+        ] {
+            assert_eq!(expression_findings(e), Vec::<String>::new(), "{e}");
+        }
+    }
+
+    #[test]
+    fn every_spelling_of_the_key_is_read() {
+        for line in [
+            "    'runs-on': ks-amd64",
+            "    \"runs-on\": ks-amd64",
+            "    runs-on : ks-amd64",
+            "    runs-on:\tks-amd64",
+        ] {
+            let f = findings("w", &format!("jobs:\n  b:\n{line}\n"));
+            assert_eq!(f.len(), 1, "{line}: {f:?}");
+        }
+        let f = findings("w", "jobs: {b: {'runs-on' : ks-amd64}}\n");
+        assert_eq!(f.len(), 1, "{f:?}");
+    }
+
+    #[test]
+    fn runs_on_in_a_script_or_a_string_passes() {
+        let text = "jobs:
+  b:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo runs-on: ks-amd64
+          echo '{x, runs-on: ks-amd64}'
+      - run: >-
+          runs-on: ks-amd64
+      - name: 'a {b, runs-on: ks-amd64}'
+        run: echo 'runs-on: ks-amd64'
+  c:
+    runs-on: ks-amd64
+";
+        let f = findings("w", text);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].starts_with("w:13: "), "{f:?}");
+    }
+
+    #[test]
+    fn a_long_expression_is_checked_whole() {
+        // One witness per outcome, not every combination of the conditions.
+        let side = |n: usize| {
+            (0..n)
+                .map(|i| format!("(x{i} == 'a' || y{i} == 'b')"))
+                .collect::<Vec<_>>()
+                .join(" && ")
+        };
+        let e = format!(
+            "{} && {} && 'ks-amd64' || 'ubuntu-latest'",
+            side(200),
+            side(200)
+        );
+        let f = expression_findings(&e);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(
+            f[0].starts_with("runs-on routes to ks-amd64 when x0"),
+            "{f:?}"
+        );
     }
 
     #[test]

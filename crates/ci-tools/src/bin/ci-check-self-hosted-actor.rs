@@ -3,26 +3,14 @@
 //!
 //! Without arguments it reads every `*.yml` and `*.yaml` under this
 //! checkout's `.github/workflows/`; a directory argument is read the same
-//! way, recursively. Exit 0 when clean, 1 on a finding, 2 when a path does
-//! not exist or holds no workflow. See `trovato_ci_tools::self_hosted_actor`.
+//! way, recursively, without following a symbolic link to a directory.
+//! Exit 0 when clean, 1 on a finding, 2 when a path does not exist or holds
+//! no workflow. See `trovato_ci_tools::self_hosted_actor`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use trovato_ci_tools::{error_line, paths, self_hosted_actor};
-
-/// Every workflow file under `dir`, recursively.
-fn workflows(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            workflows(&path, out)?;
-        } else if path.extension().is_some_and(|e| e == "yml" || e == "yaml") {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
 
 fn main() -> ExitCode {
     let mut args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -32,9 +20,12 @@ fn main() -> ExitCode {
     let mut files = Vec::new();
     for arg in &args {
         if arg.is_dir() {
-            if let Err(e) = workflows(arg, &mut files) {
-                eprintln!("ci-check-self-hosted-actor: {}: {e}", arg.display());
-                return ExitCode::from(2);
+            match self_hosted_actor::workflows(arg) {
+                Ok(found) => files.extend(found),
+                Err(e) => {
+                    eprintln!("ci-check-self-hosted-actor: {}: {e}", arg.display());
+                    return ExitCode::from(2);
+                }
             }
         } else if arg.is_file() {
             files.push(arg.clone());

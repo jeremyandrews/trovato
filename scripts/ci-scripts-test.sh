@@ -2391,8 +2391,8 @@ expect "site manifests: site-manifests.yml without the infrastructure checks fai
 # The runner's job started hook refuses any actor but jeremyandrews, so every
 # runs-on route to ks-amd64 must require that actor: Build tests' push clause
 # did not, and the pin bump bot's merges to main went there and failed. The
-# cases run on ci.yml as committed and as it stood before the fix; the
-# crate's unit tests have the expression's other shapes.
+# cases run on ci.yml as committed and on Build tests' expression as it stood
+# before the fix; the crate's unit tests have the expression's other shapes.
 
 sha_bin() { "$CI_CHECK_SELF_HOSTED_ACTOR" "$@"; }
 sha() { # sha <workflow text> [file name]: the check run on a directory holding it
@@ -2400,14 +2400,23 @@ sha() { # sha <workflow text> [file name]: the check run on a directory holding 
   sha_bin "$WORK/sha"
 }
 expect "self hosted actor: the repository's workflows pass" 0 sha_bin
-# ci.yml with Build tests' push clause put back as it was before S25j.
-awk '
-  /\(github.event_name == .push. && github.ref == .refs\/heads\/main.$/ { sub(/main.$/, "main\x27)"); print; getline; hit = 1; next }
-  { print }
-  END { exit !hit }' "$ROOT/.github/workflows/ci.yml" > "$WORK/sha-unfixed.yml" || fail "self hosted actor: no push clause in ci.yml to undo"
-expect "self hosted actor: ci.yml without the push clause's actor test fails" 1 sha_bin "$WORK/sha-unfixed.yml"
+# Build tests' runs-on as it stood before S25j: its push clause lacked the actor.
+expect "self hosted actor: Build tests' unfixed push clause fails" 1 sha "jobs:
+  build-tests:
+    runs-on: >-
+      \${{ (github.repository == 'jeremyandrews/trovato'
+           && (   (vars.TROVATO_SELF_HOSTED == 'on'
+                   && (   (github.event_name == 'push' && github.ref == 'refs/heads/main')
+                       || (github.event_name == 'workflow_dispatch' && github.actor == 'jeremyandrews')
+                       || (github.event_name == 'pull_request'
+                           && github.event.pull_request.head.repo.full_name == github.repository
+                           && github.actor == 'jeremyandrews')))
+               || (github.event_name == 'workflow_dispatch'
+                   && github.actor == 'jeremyandrews'
+                   && inputs.build_tests_runner == 'ks-amd64')))
+          && 'ks-amd64' || 'ubuntu-latest' }}"
 cp "$WORK/out" "$WORK/sha.out"
-expect "self hosted actor: and the failure names the push clause" 0 grep -qF "when github.repository == 'jeremyandrews/trovato' && vars.TROVATO_SELF_HOSTED == 'on' && github.event_name == 'push' && github.ref == 'refs/heads/main' without requiring github.actor == 'jeremyandrews'" "$WORK/sha.out"
+expect "self hosted actor: and the failure names the push clause" 0 grep -qF "w.yml:3: runs-on routes to ks-amd64 when github.repository == 'jeremyandrews/trovato' && vars.TROVATO_SELF_HOSTED == 'on' && github.event_name == 'push' && github.ref == 'refs/heads/main' without requiring github.actor == 'jeremyandrews'" "$WORK/sha.out"
 expect "self hosted actor: ci.yml as committed passes" 0 sha_bin "$ROOT/.github/workflows/ci.yml"
 expect "self hosted actor: a plain runs-on ks-amd64 fails" 1 sha 'on: push
 jobs:

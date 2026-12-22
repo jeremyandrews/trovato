@@ -235,8 +235,9 @@ and a push is to `main`. `scripts/ci-check-self-hosted-triggers.sh`, run
 by `scripts/ci-scripts-test.sh`, fails CI if any workflow both runs on
 `pull_request_target` and names `ks-amd64`. `ci-check-self-hosted-actor` (in
 `crates/ci-tools`, run by the same script) fails it if any `runs-on` names
-`ks-amd64` outside an expression, or routes there by a clause that does not
-require `github.actor == 'jeremyandrews'`.
+`ks-amd64` outside an expression, or by an expression that can come out as
+`ks-amd64` without `github.actor == 'jeremyandrews'`; it cannot see a
+runner taken from a context value alone, such as `${{ inputs.runner }}`.
 
 **How the job differs there.** The first step runs the image's
 `/opt/pozza/claim-slot.sh`, which claims one of three persistent slots on

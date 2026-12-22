@@ -343,7 +343,8 @@ jobs:
     # shard behind it (S25j). Every clause naming `ks-amd64` requires
     # `github.actor == 'jeremyandrews'`; crates/ci-tools's
     # ci-check-self-hosted-actor fails CI if one does not. Setting the variable
-    # to anything but `on` sends everything back to `ubuntu-latest`.
+    # to anything but `on` sends everything back to `ubuntu-latest` except
+    # a dispatch by Jeremy whose `build_tests_runner` asks for `ks-amd64`.
     # docs/testing-ci.md, "Build tests on the self hosted runner", says how
     # the job differs there.
     runs-on: >-
