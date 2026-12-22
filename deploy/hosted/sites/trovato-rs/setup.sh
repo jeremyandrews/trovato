@@ -150,6 +150,7 @@ cp -R "$SITE/config" "$WORK/site"
 # place in the order included; one it lacks is added after them all.
 run config export "$STAGE/languages" >/dev/null
 held=$("${EXEC[@]}" ls "$STAGE/languages" </dev/null)
+# shellcheck disable=SC2016 # the single quotes keep $1 for the server's shell
 last=$("${EXEC[@]}" sh -c 'cat "$1"/language.*.yml' sh "$STAGE/languages" </dev/null |
     awk '/^weight: / && (!seen || $2 > last) { last = $2 + 0; seen = 1 } END { if (seen) print last }')
 [ -n "$last" ] || { echo "setup.sh: could not read the network's languages" >&2; exit 1; }
