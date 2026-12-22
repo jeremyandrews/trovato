@@ -358,7 +358,11 @@ jobs:
       # its limit; a step limit would count the time that job spent queued
       # for a runner (a backed-up queue held the Cluster job 28 minutes) and
       # turn a slow run into a rebuild. The job's 360 minutes catch a hang.
+      #
+      # A cancelled CI run is different: the gate ends (the next step) rather
+      # than hold its runner.
       - name: Fetch the other prebuilt tests the selection needs
+        id: fetch
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' && steps.wait.outcome == 'success' && steps.select.outputs.prebuilt != '' }}
         continue-on-error: true
         env:
@@ -370,7 +374,11 @@ jobs:
           while read -r artifact job; do
             [ -n "$artifact" ] || continue
             found="$RUNNER_TEMP/$artifact.found"
-            GITHUB_OUTPUT=$found ./scripts/ci-wait-prebuilt.sh --artifact "$artifact" --job "$job" --or-build "$RUN" ""
+            GITHUB_OUTPUT=$found ./scripts/ci-wait-prebuilt.sh --artifact "$artifact" --job "$job" --or-build "$RUN" "" || {
+              rc=$?
+              if [ "$rc" = 3 ]; then echo "ci_cancelled=1" >> "$GITHUB_OUTPUT"; fi
+              exit "$rc"
+            }
             grep -qx found=1 "$found" || continue
             if ! gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n "$artifact" -D "$RUNNER_TEMP/$artifact"; then
               echo "::notice::the download of $artifact from run $RUN failed, so the flake gate builds those test binaries itself"
@@ -393,7 +401,13 @@ jobs:
           TIME_BUDGET: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.budget != '') }}
           BUDGET_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.budget || '' }}
           FLAKE_GATE_DAY: ${{ github.event_name == 'workflow_dispatch' && inputs.day || '' }}
+          # Not on the daily run, which builds what no CI run can give it.
+          CI_CANCELLED: ${{ steps.select.outputs.select != 'daily' && steps.fetch.outputs.ci_cancelled || '' }}
         run: |
+          if [ "$CI_CANCELLED" = 1 ]; then
+            echo "::error::the CI run this gate takes its tests from was cancelled, so the gate did not run"
+            exit 1
+          fi
           start=$(date +%s)
           set -o pipefail
           how=(--base "$BASE")

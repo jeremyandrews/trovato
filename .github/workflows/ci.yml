@@ -67,6 +67,15 @@ on:
   schedule:
     - cron: "17 3 * * *"
 
+# A new push to a pull request cancels that pull request's older run (B575ar).
+# Every other event's group is its own run: a group shared by ref would keep
+# one waiting run and drop the others, so commits on `main` would lose their
+# CI. No other workflow's group starts with `ci-run-`, and the workflows this
+# one calls have none (scripts/ci-scripts-test.sh checks all of it).
+concurrency:
+  group: ci-run-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
