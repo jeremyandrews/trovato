@@ -509,6 +509,36 @@ theorem no_skip_no_repeat (db : Db) (cfg : Config) (size K : Nat)
     (List.take_sublist _ _).trans (List.filter_sublist)
   exact (hsub.map _).nodup hnd
 
+/-- **No skip, no repeat, every K.** For every K, inside the scan cap or past
+it, the pages 1 to K laid end to end are a prefix of the rows the viewer may
+see, in order, with no row twice. -/
+theorem no_skip_no_repeat_prefix (db : Db) (cfg : Config) (size K : Nat)
+    (hR : 1 ≤ cfg.max_backfill_rounds) (hs : 0 < size) :
+    (List.range K).flatMap (fun i => (plan db cfg (i + 1) size).rows) <+:
+        (orderRows db.rows).filter Row.visible ∧
+      (((List.range K).flatMap (fun i => (plan db cfg (i + 1) size).rows)).map (·.id)).Nodup := by
+  have hall : ∀ n, (List.range n).flatMap (fun i => (plan db cfg (i + 1) size).rows) =
+      ((fetch db 0 ⟨0, cfg.max_scan⟩).filter Row.visible).take (n * size) := by
+    intro n
+    induction n with
+    | zero => simp
+    | succ n ih =>
+      rw [List.range_succ, List.flatMap_append, ih]
+      simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil]
+      rw [plan_rows db cfg (n + 1) size hR hs (by omega)]
+      simp only [Nat.add_sub_cancel, Nat.succ_mul]
+      rw [List.take_add]
+  rw [hall K, scan_eq]
+  have hpre : ((((orderRows db.rows).take cfg.max_scan).filter Row.visible).take (K * size)) <+:
+      (orderRows db.rows).filter Row.visible := by
+    refine (List.take_prefix _ _).trans ?_
+    rw [← visible_split (orderRows db.rows) cfg.max_scan]
+    exact List.prefix_append _ _
+  refine ⟨hpre, ?_⟩
+  have hnd : ((orderRows db.rows).map (·.id)).Nodup :=
+    ((orderRows_perm db).map _).nodup_iff.mpr db.ids_unique
+  exact ((hpre.sublist.trans List.filter_sublist).map _).nodup hnd
+
 
 /-- **Reconstruction soundness.** The item rebuilt from the guaranteed
 columns gives the same facts, and so the same decision, as the full item. -/

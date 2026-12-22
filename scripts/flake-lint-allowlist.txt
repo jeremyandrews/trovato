@@ -6,6 +6,7 @@
 # Skips whose input only one CI job provides, and that job always does.
 crates/kernel/tests/access_lean_differential_test.rs|skipped: TROVATO_SPEC_BIN is not set # the Lean workflow (.github/workflows/lean.yml) sets TROVATO_SPEC_BIN and runs it; the Lean spec binary is a build, not a service
 crates/kernel/tests/edge_cache_lean_differential_test.rs|skipped: TROVATO_SPEC_BIN is not set # the Lean workflow sets TROVATO_SPEC_BIN and runs it
+crates/kernel/tests/gather_lean_differential_test.rs|skipped: TROVATO_SPEC_BIN is not set # the Lean workflow sets TROVATO_SPEC_BIN and runs it
 crates/kernel/tests/zero_downtime_test.rs|TROVATO_PREVIOUS_BIN not set; skipping # the Rollback job sets TROVATO_PREVIOUS_BIN (the previous release's binary) and runs it
 crates/pagefind-harness/tests/tokenizer_parity.rs|SKIPPED: no pagefind CLI # the Pagefind Harness job installs the pinned CLI before it runs this workspace's tests
 crates/kernel/src/models/api_token.rs|DATABASE_URL unset; skipping # the Unit tests job has a database and sets DATABASE_URL, so the test runs in CI
