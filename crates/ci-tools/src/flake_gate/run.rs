@@ -11,9 +11,9 @@ use std::time::Instant;
 use regex::Regex;
 
 use super::lex::read_text;
-use super::pyrandom::PyRandom;
+use super::plan::{Planner, plan_daily, plan_runs};
 use super::select::{Pick, workspace_packages};
-use super::{Fail, NEIGHBOUR_MAX_WEIGHT, REDUCED_RUNS, RUNS, SAMPLE_CAP};
+use super::{Fail, NEIGHBOUR_MAX_WEIGHT, RUNS};
 use crate::pystr::{re, shlex_join, shlex_quote, splitlines};
 
 static PKG_IN_ID: LazyLock<Regex> = LazyLock::new(|| re(r"#([A-Za-z0-9_\-]+)@"));
@@ -334,37 +334,50 @@ pub struct Unit {
     pub selected: Vec<String>,
     /// The target's other tests, run beside them.
     pub neighbours: Vec<String>,
-    /// The selected tests that run every run (all, unless sampled).
-    pub sampled: BTreeSet<String>,
+    /// The selected tests the change adds or changes itself (named by a
+    /// changed line in the test), as against those selected only through a
+    /// changed helper or fixture: these come first in a budgeted plan.
+    pub direct: BTreeSet<String>,
+    /// The target's seconds in .config/ci-test-weights.txt (both CI passes),
+    /// `None` when it has none (a unit test binary, a new target).
+    pub weight: Option<f64>,
+    /// How many tests the binary lists for this target (not `#[ignore]`):
+    /// a process that runs `n` of them is charged `n / listed` of the weight.
+    pub listed: usize,
+    /// How many runs each selected test gets ([`super::plan::plan_runs`]);
+    /// a selected test it does not name does not run.
+    pub runs: BTreeMap<String, usize>,
 }
 
 impl Unit {
-    /// A unit of `selected` tests and their `neighbours`.
+    /// A unit of `selected` tests and their `neighbours`, none of them
+    /// direct, with no weight, and no runs planned yet.
     pub fn new(
         label: &str,
         binary: Binary,
         selected: Vec<String>,
         neighbours: Vec<String>,
     ) -> Self {
+        let listed = selected.len() + neighbours.len();
         Unit {
             label: label.into(),
             binary,
             selected,
             neighbours,
-            sampled: BTreeSet::new(),
+            direct: BTreeSet::new(),
+            weight: None,
+            listed,
+            runs: BTreeMap::new(),
         }
     }
 
     /// The test names run `run` runs: none when no selected test runs then.
     pub fn names_for(&self, run: usize) -> Vec<String> {
-        let sel: Vec<&String> = if run <= REDUCED_RUNS {
-            self.selected.iter().collect()
-        } else {
-            self.selected
-                .iter()
-                .filter(|n| self.sampled.contains(*n))
-                .collect()
-        };
+        let sel: Vec<&String> = self
+            .selected
+            .iter()
+            .filter(|n| self.runs.get(*n).copied().unwrap_or(0) >= run)
+            .collect();
         if sel.is_empty() {
             return Vec::new();
         }
@@ -542,6 +555,7 @@ pub fn plan_units(
         };
         let listed = list_tests(&b)?;
         let mut sel: BTreeSet<String> = BTreeSet::new();
+        let mut direct: BTreeSet<String> = BTreeSet::new();
         for p in picks
             .iter()
             .filter(|p| p.kind == "it" && &p.package == pkg && &p.target == t)
@@ -568,11 +582,15 @@ pub fn plan_units(
                         "{pkg} {t}::{n} is #[ignore]: CI does not run it, nor does the gate"
                     ));
                 } else {
+                    if p.is_direct() {
+                        direct.insert(n.clone());
+                    }
                     sel.insert(n);
                 }
             }
         }
         let weight = weights.get(&format!("{pkg}::{t}")).copied();
+        let runnable = listed.iter().filter(|(_, ign)| !ign).count();
         let mut rest: Vec<String> = listed
             .iter()
             .filter(|(n, ign)| !ign && !sel.contains(n))
@@ -591,12 +609,11 @@ pub fn plan_units(
             rest.clear();
         }
         if !sel.is_empty() {
-            units.push(Unit::new(
-                &format!("{pkg} {t}"),
-                b,
-                sel.into_iter().collect(),
-                rest,
-            ));
+            let mut u = Unit::new(&format!("{pkg} {t}"), b, sel.into_iter().collect(), rest);
+            u.direct = direct;
+            u.weight = weight;
+            u.listed = u.listed.max(runnable);
+            units.push(u);
         }
     }
 
@@ -617,6 +634,7 @@ pub fn plan_units(
             lists.push((b, listed));
         }
         let mut per_bin: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut direct: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut neighbours: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for p in picks
             .iter()
@@ -644,6 +662,9 @@ pub fn plan_units(
                                 "{pkg} unit {n} is #[ignore]: CI does not run it, nor does the gate"
                             ));
                             continue;
+                        }
+                        if p.is_direct() {
+                            direct.entry(b.exe.clone()).or_default().insert(n.clone());
                         }
                         per_bin.entry(b.exe.clone()).or_default().insert(n);
                     }
@@ -679,7 +700,7 @@ pub fn plan_units(
                 ));
             }
         }
-        for (b, _) in &lists {
+        for (b, listed) in &lists {
             if let Some(sel) = per_bin.get(&b.exe).filter(|s| !s.is_empty()) {
                 let near: Vec<String> = neighbours
                     .get(&b.exe)
@@ -689,12 +710,15 @@ pub fn plan_units(
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                units.push(Unit::new(
+                let mut u = Unit::new(
                     &format!("{pkg} unit tests ({name})"),
                     b.clone(),
                     sel.iter().cloned().collect(),
                     near,
-                ));
+                );
+                u.direct = direct.get(&b.exe).cloned().unwrap_or_default();
+                u.listed = u.listed.max(listed.iter().filter(|(_, ign)| !ign).count());
+                units.push(u);
             }
         }
     }
@@ -782,57 +806,49 @@ struct Failure {
     ran: usize,
 }
 
-/// Runs the units [`RUNS`] times in two lanes; 0 when every process passed.
-/// The first unit whose lanes fail ends the gate once both have exited: no
-/// further unit or run starts, and it returns 1 with the report. `rerun` is
-/// the command line that repeats the whole gate.
+/// Plans the runs ([`plan_runs`]: today's sample, or within a budget; or
+/// [`plan_daily`]: the daily run's slice), then
+/// runs each test as often as planned, at most [`RUNS`] times, in two lanes;
+/// 0 when every process passed. The first unit whose lanes fail ends the
+/// gate once both have exited: no further unit or run starts, and it returns
+/// 1 with the report. `rerun` is the command line that repeats the whole
+/// gate.
+#[allow(clippy::too_many_arguments)] // The gate's inputs, each from its own source.
 pub fn run_gate(
     units: &mut [Unit],
     seed: u64,
     threads: usize,
     rerun: &str,
     logs: &Logs,
+    planner: &Planner<'_>,
     out: &mut dyn Write,
 ) -> Result<i32, Fail> {
+    let summary = match planner {
+        Planner::Rules(costs, budget) => plan_runs(units, seed, costs, *budget, out)?.1,
+        Planner::Daily {
+            costs,
+            day,
+            days,
+            budget,
+        } => {
+            let p = plan_daily(units, *day, *days, *budget, costs, out)?;
+            format!(
+                "today's slice {} of {}, {} test(s) {RUNS} of {RUNS} runs",
+                p.slice + 1,
+                p.days,
+                p.tests.len()
+            )
+        }
+    };
     let total: usize = units.iter().map(|u| u.selected.len()).sum();
-    let every: Vec<(String, String)> = units
+    let last_run = units
         .iter()
-        .flat_map(|u| u.selected.iter().map(|n| (u.label.clone(), n.clone())))
-        .collect();
-    if total > SAMPLE_CAP {
-        let sample: BTreeSet<(String, String)> = PyRandom::new(seed)
-            .sample(&every, SAMPLE_CAP)
-            .into_iter()
-            .collect();
-        for u in units.iter_mut() {
-            u.sampled = sample
-                .iter()
-                .filter(|(l, _)| *l == u.label)
-                .map(|(_, n)| n.clone())
-                .collect();
-        }
-        writeln!(
-            out,
-            "{total} selected tests are more than {SAMPLE_CAP}: a sample of {SAMPLE_CAP} runs {RUNS} times, the rest {REDUCED_RUNS} times."
-        )?;
-        writeln!(out, "the sample:")?;
-        for (lab, n) in &sample {
-            writeln!(out, "  {lab}: {n}")?;
-        }
-        writeln!(out, "the rest ({REDUCED_RUNS} runs):")?;
-        let rest: BTreeSet<&(String, String)> =
-            every.iter().filter(|e| !sample.contains(*e)).collect();
-        for (lab, n) in rest {
-            writeln!(out, "  {lab}: {n}")?;
-        }
-    } else {
-        for u in units.iter_mut() {
-            u.sampled = u.selected.iter().cloned().collect();
-        }
-    }
+        .flat_map(|u| u.runs.values().copied())
+        .max()
+        .unwrap_or(0);
     writeln!(
         out,
-        "flake gate: {total} selected test(s) in {} binary unit(s), {RUNS} runs of two concurrent lanes, --test-threads={threads}, base seed {seed}",
+        "flake gate: {total} selected test(s) in {} binary unit(s), up to {last_run} runs of two concurrent lanes, --test-threads={threads}, base seed {seed}",
         units.len()
     )?;
     for u in units.iter() {
@@ -867,8 +883,15 @@ pub fn run_gate(
     } else {
         None
     };
+    // In each run the units with a test the change adds or changes go first,
+    // so a failure of a test selected only through a helper, which ends the
+    // gate, cannot keep those from running.
+    let order: Vec<usize> = (0..units.len())
+        .filter(|&i| !units[i].direct.is_empty())
+        .chain((0..units.len()).filter(|&i| units[i].direct.is_empty()))
+        .collect();
     let started = Instant::now();
-    for run in 1..=RUNS {
+    for run in 1..=last_run {
         let t0 = Instant::now();
         // One target at a time, its two copies at once: the copies are what
         // must meet, and a process per target for every target at once would
@@ -876,7 +899,8 @@ pub fn run_gate(
         let mut failures: Vec<Failure> = Vec::new();
         let mut nprocs = 0;
         let mut stopped_at: Option<usize> = None;
-        for (ui, u) in units.iter().enumerate() {
+        for &ui in &order {
+            let u = &units[ui];
             let names = u.names_for(run);
             if names.is_empty() {
                 continue;
@@ -977,7 +1001,7 @@ pub fn run_gate(
             writeln!(
                 out,
                 "flake gate: stopped at unit {} of {} ({}) in run {run}; no further unit or run starts",
-                ui + 1,
+                order.iter().position(|&i| i == ui).unwrap_or(ui) + 1,
                 units.len(),
                 units[ui].label
             )?;
@@ -1015,15 +1039,35 @@ pub fn run_gate(
                     shlex_join(&f.cmd)
                 )?;
                 writeln!(out, "  or the whole gate: FLAKE_GATE_SEED={seed} {rerun}")?;
-                writeln!(
-                    out,
-                    "---- output of run {run}, lane {}: {} ----",
-                    f.lane, u.label
-                )?;
+                // The one local use of the gate (docs/testing-ci.md): the
+                // failing test alone, as CI's gate would run it.
+                let local_target = match u.label.split_once(" unit tests (") {
+                    Some((pkg, _)) => pkg.to_string(),
+                    None => u.label.rsplit(' ').next().unwrap_or("").to_string(),
+                };
+                for t in f.failed.iter().filter(|x| u.selected.contains(*x)).take(3) {
+                    writeln!(
+                        out,
+                        "  or on your machine, that test alone: ./scripts/flake-gate.sh --test {} {}",
+                        shlex_quote(&local_target),
+                        shlex_quote(t)
+                    )?;
+                }
+                // The count lets a reader of this output (flake-gate-issues)
+                // skip the process's lines exactly, whatever they print.
                 let text = read_text(&f.log).unwrap_or_default();
                 let lines = splitlines(&text);
                 let from = lines.len().saturating_sub(300);
-                writeln!(out, "{}", lines[from..].join("\n"))?;
+                writeln!(
+                    out,
+                    "---- output of run {run}, lane {}: {} ({} lines) ----",
+                    f.lane,
+                    u.label,
+                    lines.len() - from
+                )?;
+                for l in &lines[from..] {
+                    writeln!(out, "{l}")?;
+                }
                 writeln!(out, "---- end ----")?;
             }
             writeln!(
@@ -1035,14 +1079,9 @@ pub fn run_gate(
             return Ok(1);
         }
     }
-    let rest = if total <= SAMPLE_CAP {
-        String::new()
-    } else {
-        format!(" (the rest {REDUCED_RUNS} of {REDUCED_RUNS})")
-    };
     writeln!(
         out,
-        "flake gate: every selected test passed {RUNS} of {RUNS} runs in both lanes{rest}, {:.0} s",
+        "flake gate: every planned run passed in both lanes ({summary}), {:.0} s",
         started.elapsed().as_secs_f64()
     )?;
     if own_dir {

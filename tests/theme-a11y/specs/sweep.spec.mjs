@@ -4,9 +4,10 @@
 // rest as the theme sets them, on the front page, the thread, a listing
 // (search) and login: axe at 1440, then reflow and text spacing at 320 by
 // 256. Then every structural value the theme offers on its own, in light
-// and dark at 390 and 1440: axe, then reflow and text spacing at 320 by 256.
+// and dark at 390 and 1440: axe, the focus check and reflow, then reflow
+// and text spacing at 320 by 256.
 import { expect } from '@playwright/test';
-import { axeViolations, keepsTextSpacing, reflows } from './checks.mjs';
+import { axeViolations, focusVisible, keepsTextSpacing, reflows } from './checks.mjs';
 import { defaultFaces, fonts, open, pages, palettes, structural, test, useSettings, viewed } from './demo.mjs';
 
 test.use({ bypassCSP: true });
@@ -31,11 +32,12 @@ for (const option of options) {
       try {
         await useSettings({ palette: palettes[0], ...option });
       } catch (error) {
-        // A face the font budget refuses beside the theme's other default
-        // face is a pair no owner can save: it is swept beside the system
-        // stack instead.
+        // A face the font budget or the family cap (with a web code face,
+        // two web families are the most) refuses beside the theme's other
+        // default face is a pair no owner can save: it is swept beside the
+        // system stack instead.
         const [face] = Object.keys(option);
-        if (!/font budget/.test(error.message) || !(face in defaultFaces)) throw error;
+        if (!/font budget|web font families/.test(error.message) || !(face in defaultFaces)) throw error;
         const other = face === 'font_heading' ? 'font_body' : 'font_heading';
         await useSettings({ palette: palettes[0], ...option, [other]: 'system-sans' });
       }
@@ -78,6 +80,8 @@ for (const [key, values] of Object.entries(structural)) {
               await page.setViewportSize({ width, height: 900 });
               await open(page, address, shows);
               expect(await axeViolations(page, view)).toEqual([]);
+              await focusVisible(page);
+              await reflows(page);
             });
           }
         }
