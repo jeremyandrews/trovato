@@ -74,6 +74,12 @@ env:
   # `channel` (see the bump-protocol comment there). dtolnay/rust-toolchain
   # requires an explicit toolchain and does NOT read rust-toolchain.toml, so CI
   # pins the version here; centralizing it in one env var keeps every job in sync.
+  # rust-cache hashes it into every key, so flake-gate.yml repeats it to restore
+  # Build tests' cache. A bump changes every workflow's copy, not only this one:
+  # ci-check-cache-env (crates/ci-tools, run by scripts/ci-scripts-test.sh)
+  # names each that is not that channel. That is written here because
+  # rust-cache hashes rust-toolchain.toml whole, comments included, so a note
+  # there would make every cache cold.
   RUST_TOOLCHAIN: "1.97.0"
   # Incremental artifacts are pure bloat in CI (no edit-rebuild loop) and add to
   # the target/ size that exhausts the runner disk during linking — see the Test
@@ -337,13 +343,21 @@ jobs:
     # for Jeremy's pushes to main, dispatches and same repository pull
     # requests while the repository variable TROVATO_SELF_HOSTED is `on`, or
     # for one dispatch that asks for it (`build_tests_runner`); `ubuntu-latest`
-    # in every other case. Setting the variable to anything but `on` sends
-    # everything back to `ubuntu-latest`. docs/testing-ci.md, "Build tests on
-    # the self hosted runner", says how the job differs there.
+    # in every other case, pushes to main by anyone else included (the advisory
+    # pin bump bot, trovato-pin-bump[bot], merges there daily): the hook refuses
+    # them, so routing them to `ks-amd64` would fail Build tests and every
+    # shard behind it (S25j). Every clause naming `ks-amd64` requires
+    # `github.actor == 'jeremyandrews'`; crates/ci-tools's
+    # ci-check-self-hosted-actor fails CI if one does not. Setting the variable
+    # to anything but `on` sends everything back to `ubuntu-latest` except
+    # a dispatch by Jeremy whose `build_tests_runner` asks for `ks-amd64`.
+    # docs/testing-ci.md, "Build tests on the self hosted runner", says how
+    # the job differs there.
     runs-on: >-
       ${{ (github.repository == 'jeremyandrews/trovato'
            && (   (vars.TROVATO_SELF_HOSTED == 'on'
-                   && (   (github.event_name == 'push' && github.ref == 'refs/heads/main')
+                   && (   (github.event_name == 'push' && github.ref == 'refs/heads/main'
+                           && github.actor == 'jeremyandrews')
                        || (github.event_name == 'workflow_dispatch' && github.actor == 'jeremyandrews')
                        || (github.event_name == 'pull_request'
                            && github.event.pull_request.head.repo.full_name == github.repository
@@ -503,19 +517,28 @@ jobs:
       # binary.
       #
       # BUNDLE_PARTS: the kernel's targets as one bundle for each of the
-      # runner's cores (`nproc`: 4 on GitHub's runners, 8 on the self hosted
-      # one) rather than one bundle. rustc checks a crate on one core, so one
-      # bundle of ~400 targets kept one core busy for minutes while the
-      # others idled (locally, 156 s of wall time for 206 s of CPU, and 9.7 GB
-      # at its peak). A shard does not care which part holds a target: the
-      # manifest says.
+      # runner's cores (`nproc`), four at most, rather than one bundle. rustc
+      # checks a crate on one core, so one bundle of ~400 targets kept one
+      # core busy for minutes while the others idled (locally, 156 s of wall
+      # time for 206 s of CPU, and 9.7 GB at its peak). A shard does not care
+      # which part holds a target: the manifest says.
+      #
+      # Four at most because of the artifact's size and the self hosted
+      # runner's upload speed: each bundle links its own copy of the kernel,
+      # so a bundle for each of that runner's 8 threads made the artifact
+      # 1.24 GB, not 0.73 GB, and it uploads at 3 to 5 MB/s. The build itself
+      # takes half a minute longer, the upload over two minutes less
+      # (docs/testing-ci.md, "Build tests on the self hosted runner"). GitHub's runners have 4 cores, so nothing
+      # changes there.
       - name: Build the integration tests
         working-directory: ${{ env.TROVATO_BUILD_TREE || '.' }}
         env:
           PREBUILD: target/ci-prebuilt/manifest.txt
         run: |
           BUNDLE_PARTS=$(nproc)
+          if [ "$BUNDLE_PARTS" -gt 4 ]; then BUNDLE_PARTS=4; fi
           export BUNDLE_PARTS
+          echo "BUNDLE_PARTS=$BUNDLE_PARTS"
           mkdir -p target/ci-prebuilt
           ./scripts/ci-test-shard.sh
 
