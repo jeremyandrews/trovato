@@ -3515,8 +3515,9 @@ async fn create_user_from_cli(
 }
 
 /// `trovato import`: content from another site, through `import::import`
-/// (`docs/design/import.md`). Runs as the operator, the bypass every command
-/// here runs with; the records are still checked as the forms check them.
+/// (`docs/design/import.md`). The records are checked as the forms check
+/// them, except that with no `--as` any text format the site has is accepted
+/// (`import::allowed_formats`); with `--as`, only those that user may use.
 ///
 /// When a server is serving the site, and `--in-process` is not given, the
 /// file goes to that server as an import job (`import::job`) and this process
@@ -3532,8 +3533,11 @@ async fn run_import_command(
 ) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let name = file.display().to_string();
-    // The flag is not carried to a server's import job, so it runs here.
-    let in_process = in_process || options.skip_upload_limits;
+    let in_process = import_runs_here(
+        in_process,
+        &options,
+        services::operator::is_acting_as_named(),
+    );
 
     // Read once, for both paths, only when it is stdin: a file is opened
     // again by whichever path runs.
@@ -3587,6 +3591,19 @@ async fn run_import_command(
     let report = tenant_scope::scope(scope, run).await?;
     print_import_report(&name, &report);
     refusals_are_a_failure(&report)
+}
+
+/// Whether `trovato import` runs in this process rather than as a server's
+/// import job: when `--in-process` asks for it, and whenever the run needs
+/// what a job does not carry. A job acts as `system` and keeps every upload
+/// limit, so `--skip-upload-limits` and an `--as` user (`acting_as_named`)
+/// both run here, where that user's own text format permissions are checked.
+fn import_runs_here(
+    in_process: bool,
+    options: &import::ImportOptions,
+    acting_as_named: bool,
+) -> bool {
+    in_process || options.skip_upload_limits || acting_as_named
 }
 
 /// The tenant `--site` names, `None` for the network's own site.
@@ -5095,5 +5112,28 @@ async fn print_alias_state(config: &Config, new_site_url: &str, pool: &sqlx::PgP
     match services::domain_rewrite::run(pool, &from, &to, false).await {
         Ok(report) => print!("{}", report.render()),
         Err(e) => println!("Stored link survey failed: {e:#}"),
+    }
+}
+
+#[cfg(test)]
+mod import_cli_tests {
+    use super::import_runs_here;
+    use trovato_kernel::import::ImportOptions;
+
+    /// A server's import job acts as `system`, so an import with `--as`
+    /// never goes to one: it runs here, checked against that user's formats.
+    #[test]
+    fn an_import_with_as_never_goes_to_a_server_job() {
+        let plain = ImportOptions::default();
+        assert!(!import_runs_here(false, &plain, false), "no flag, no --as");
+        assert!(import_runs_here(false, &plain, true), "--as");
+        assert!(import_runs_here(true, &plain, false), "--in-process");
+        let skip = ImportOptions {
+            skip_upload_limits: true,
+        };
+        assert!(
+            import_runs_here(false, &skip, false),
+            "--skip-upload-limits"
+        );
     }
 }

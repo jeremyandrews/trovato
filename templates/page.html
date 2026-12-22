@@ -99,6 +99,42 @@
     {% include "elements/region.html" %}
 </div>
 {% endif %}
+
+{# ═══ Sticky bar ═══
+   The theme setting `sticky_bar` (theme::settings::ThemeSettings, the
+   customise screen's Layout box): once the header has scrolled out of view,
+   static/js/sticky-bar.js shows this slim bar fixed at the top. Menu at its
+   start opens the main menu in a panel under it; the `sticky_bar` region
+   (a section menu, a page title) sits between; Back to top at its end
+   scrolls up and puts focus on the page's first heading. Without script it
+   stays hidden: the header and its menu are where they always were. #}
+{#- base.html has already asked the theme for its classes. -#}
+{% if body_classes is defined %}{% set sticky_classes = body_classes %}{% else %}{% set sticky_classes = theme_body_classes() %}{% endif %}
+{% if "theme-sticky-bar" in sticky_classes %}
+<div class="sticky-bar" id="sticky-bar" data-sticky-bar hidden>
+    <div class="sticky-bar__inner container">
+        <button type="button" class="sticky-bar__button sticky-bar__menu" aria-expanded="false" aria-controls="sticky-bar-menu">{{ t(s="Menu") }}</button>
+        {#- The panel follows its button in the document, so the first Tab
+            after opening it reaches its first link; it is drawn under the
+            bar (`position: absolute`). -#}
+        <nav class="sticky-bar__panel" id="sticky-bar-menu" aria-label="{{ t(s='Menu') }}" hidden>
+            <ul class="sticky-bar__menu-list container">
+            {% if main_menu_owned | default(value=false) or main_menu | default(value=[]) | length > 0 %}
+            {{ menu::items(links=main_tree, prefix="sticky-bar") }}
+            {% elif menus_tree is defined %}
+            {{ menu::items(links=menus_tree, prefix="sticky-bar") }}
+            {% endif %}
+            </ul>
+        </nav>
+        <div class="sticky-bar__region">
+            {% set region_name = "sticky_bar" %}{% set region_class = "" %}
+            {% include "elements/region.html" %}
+        </div>
+        <button type="button" class="sticky-bar__button sticky-bar__top">{{ t(s="Back to top") }}</button>
+    </div>
+</div>
+<script type="module" src="/static/js/sticky-bar.js?v={{ asset_version() }}"></script>
+{% endif %}
 {% endblock %}
 
 {% block content %}

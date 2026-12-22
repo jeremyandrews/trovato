@@ -5,7 +5,9 @@
     {% include "admin/form/customise-colours.html" %}
 </section>
 
-{% for group in ["Type", "Layout", "Header and images"] %}
+{% include "admin/form/customise-layout.html" %}
+
+{% for group in ["Type", "Header and images"] %}
 <section class="admin-card" aria-labelledby="group-{{ loop.index }}">
     <h3 id="group-{{ loop.index }}">{{ t(s=group) }}</h3>
     <p class="customise-hint">{{ t(s="Nothing to change here yet.") }}</p>

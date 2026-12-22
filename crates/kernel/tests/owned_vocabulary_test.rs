@@ -1147,13 +1147,29 @@ fn owned_vocabularies_are_hidden_from_public_category_reads() {
         }
 
         // The pager counts what the caller may see: the total an anonymous
-        // caller is told is the number of vocabularies they can list.
-        let (_, body) = get(app, "", "/api/v1/categories?per_page=1").await;
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        let anonymous_listed = listed_vocabularies(app, "").await;
-        assert_eq!(
-            json["total"].as_u64().unwrap() as usize,
-            anonymous_listed.len()
+        // caller is told is the number of vocabularies they can list. Other
+        // tests (in this process and the other flake gate lane) add and
+        // remove vocabularies between two requests, and two equal listings
+        // around the total do not prove no one added one and took it away
+        // again while it was read. So the total is read again until it
+        // matches a listing that held still around it. A total that counts
+        // what the caller cannot see never matches, so this still fails.
+        let mut seen = Vec::new();
+        for _ in 0..50 {
+            let before = listed_vocabularies(app, "").await;
+            let (_, body) = get(app, "", "/api/v1/categories?per_page=1").await;
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let after = listed_vocabularies(app, "").await;
+            let total = json["total"].as_u64().unwrap() as usize;
+            if before == after && total == after.len() {
+                seen.clear();
+                break;
+            }
+            seen.push((before.len(), total, after.len()));
+        }
+        assert!(
+            seen.len() < 50,
+            "the total never matched a listing that held still (before, total, after): {seen:?}"
         );
 
         sqlx::query("DELETE FROM category WHERE id = $1")

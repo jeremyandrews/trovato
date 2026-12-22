@@ -3757,10 +3757,14 @@ impl ItemService {
     /// (B401); this gathers its facts ([`Self::access_facts`]) and returns
     /// its answer. Its steps, in order:
     /// 1. Admin bypass (always allowed); the background principal is decided
-    ///    by the steps below, from its role's grants
+    ///    by the steps below, from its role's grants. Right after it, the
+    ///    Kind step: an item of any kind but content is decided by its kind's
+    ///    rule alone (for now, denied) and never reaches steps 2 to 6, which
+    ///    apply to content items only
     /// 2. Stage visibility — anonymous users are denied on internal stages
     /// 3. Group rules — an item a group type governs is decided by them alone
-    /// 4. Published fast-path — public-stage + published + "access content"
+    /// 4. Published fast-path — a content item, public-stage + published +
+    ///    "access content"
     /// 5. Plugin `tap_item_access` — Deny wins, then a grant that reaches the
     ///    item's status (a plain Grant only a published item, the explicit
     ///    unpublished grant any)
@@ -3981,6 +3985,13 @@ impl ItemService {
 
         // Step 1 (bypass) reads the viewer alone.
         if decide::step_bypass(&facts).is_some() {
+            return Ok(facts);
+        }
+
+        // The Kind step reads the item's kind alone: an item of any kind but
+        // content is decided there, and nothing below is read for it (no
+        // plugin is asked about it).
+        if decide::step_kind(&facts).is_some() {
             return Ok(facts);
         }
 
@@ -4230,11 +4241,17 @@ impl ItemService {
                     item_type: row.item_type,
                     author_id: row.author_id,
                     published: row.status == 1,
+                    kind: row.kind,
                 },
                 stage,
                 groups: GroupAccessFacts::none(),
                 plugins: Vec::new(),
             };
+            // No plugin is asked about an item of a kind but content: the
+            // Kind step has decided it (the region leaves such rows out).
+            if crate::access::decide::step_kind(&facts).is_some() {
+                continue;
+            }
             let without = decide_item_access(&facts).allowed;
             facts.plugins = match self
                 .plugin_verdicts(
@@ -5618,7 +5635,7 @@ impl ItemService {
             .unwrap_or_default();
         sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
-             promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
+             promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
              FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{tenant}{group} \
              ORDER BY title LIMIT $3",
             tenant = crate::tenant_scope::sql_filter("tenant_id")
@@ -6422,6 +6439,7 @@ mod tests {
             item_group_id: Uuid::nil(),
             retention_days: None,
             comment_mode: None,
+            kind: 0,
         }
     }
 
@@ -6637,6 +6655,7 @@ mod tests {
                     item_type: "page".into(),
                     author_id: Uuid::from_u128(2),
                     published: true,
+                    kind: 0,
                 },
                 stage: StageFacts::live(),
                 groups: GroupAccessFacts::none(),

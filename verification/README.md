@@ -13,10 +13,12 @@ Two kinds of model of Trovato live here:
 
 `decide_item_access` in `crates/kernel/src/access/decide.rs` decides whether a
 viewer may view, update or delete an item. It is a pure function of
-`AccessFacts`, a sequence of six steps where the first that decides is the
-answer: the administrator bypass, the stage, group rules, the
-published fast path, the plugins' `tap_item_access` answers, and the site role
-permissions.
+`AccessFacts`, a sequence of steps where the first that decides is the
+answer: the administrator bypass, the item's kind (BG11 part 6: an item of any
+kind but content is decided by its kind's rule alone, and denied until that
+rule lands), the stage, group rules, the published fast path, the plugins'
+`tap_item_access` answers, and the site role permissions. An item's kind is its
+code (`item.kind`), an `Int` in the model; content is 0.
 
 `Trovato/Access.lean` mirrors it. Every structure has the Rust type's name and
 fields, and every definition the Rust function's name, so the two can be read
@@ -37,7 +39,8 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    and counts, no role permission), the answer is deny. A plain plugin `Grant`
    reaches only a published item; `GrantUnpublished` reaches any (B411).
 2. **Internal stages** (`anonymous_never_on_internal_stage`). The anonymous
-   visitor is denied every operation on an item on an Internal stage.
+   visitor is denied every operation on an item on an Internal stage: by the
+   stage step on content, by the Kind step on any other kind.
 3. **Unpublished items** (`unpublished_view`). Viewing an unpublished item is
    never decided by the published fast path, and is allowed exactly when one
    of six steps decides it with its condition holding: the bypass (the
@@ -50,13 +53,14 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    `view own unpublished content`. Proven both ways.
    The converse is also stated from the facts alone
    (`unpublished_view_allowed_when`): when the facts open one of the six ways in
-   and no earlier step closes it, the view is allowed. Its corollary
+   and no earlier step closes it (the Kind step included: the item is content,
+   or the viewer the administrator), the view is allowed. Its corollary
    (`anonymous_never_sees_unpublished`): an anonymous visitor with no plugin
    `GrantUnpublished`, no group allow and none of those role permissions never sees an
    unpublished item.
 4. **A plugin's Deny** (`plugin_deny_wins`). A plugin's Deny beats every role
    grant. The only answers other than that Deny are the ones an earlier step
-   gives: the bypass, the stage step, group rules on a governed item (unreadable
+   gives: the bypass, the Kind step, the stage step, group rules on a governed item (unreadable
    group facts included), and the published fast path. On an item none of those
    decide, the answer is the plugin's Deny.
 5. **Private groups** (`private_groups`). One principle runs through group
@@ -108,6 +112,18 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    whatever their standing in each group (not a member, pending, invited or
    active). A private type has no floor, so `private_groups` and its
    corollaries hold unchanged.
+
+8. **The Kind step** (`non_content_denied`, BG11 part 6). Every item of a kind
+   but content is denied, at the Kind step, to every viewer but the
+   administrator: whatever they hold, no role grant for content (`view any
+   content`, `edit any content`, `{op} any {type}`), no plugin, no group and no
+   stage reaches it, and the background principal is no exception. So a form
+   submission is never visible to a viewer without a grant on its form, the
+   administrator aside (no kind has a grant yet). Its corollary
+   (`allowed_only_admin_or_content`): whatever is allowed is the
+   administrator's or a content item's; and on a content item the Kind step
+   decides nothing (`content_passes_the_kind_step`), so theorems 1 to 7 are
+   about content as they were.
 
 Determinism and totality need no theorem: the model is a total Lean function
 with nothing partial in it.

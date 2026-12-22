@@ -425,7 +425,8 @@ look implements them:
 | File | `file_link`, `file_table`, `media_player` | Link with size and type; a table of files; an `<audio>` or `<video>` player with controls, autoplay only when muted, captions from a sibling file when present. |
 | File (image), several values | `image_carousel`, `image_gallery` | The `carousel` and `gallery` spreads drawn over one field's values, with their settings and behaviours. |
 | File (media) | `media_figure` | An image as a `<figure>` whose `<figcaption>` holds a caption field (through its text format) and a credit field, with an alt text field for the `alt`; any other file as a link with its size. |
-| File (image) | `image`, `image_background`, `image_url` | Image set; link to the item, the file or a lightbox; `loading` lazy or eager; `fetchpriority`; caption from a chosen field; as a background (with the image's alt text as a visually hidden caption when not decorative); the URL only. |
+| File (image) | `image`, `image_background`, `image_url` | Image set; link to the item, the file or a lightbox; with a lightbox, the `sequence` (this image, or the page) and `group_label` (none, or the group heading the image sits under); `loading` lazy or eager; `fetchpriority`; caption from a chosen field; as a background (with the image's alt text as a visually hidden caption when not decorative); the URL only. |
+| A place: a plugin kind with `lat` and `lon` parts, or a Float latitude beside a Float longitude | `open_in_maps` | A disclosure button (the place name, or a number from the row) opening plain links to the place in Apple Maps and Google Maps (each can be switched off) and optionally OpenStreetMap, each with driving directions from an optional start (`origin_latitude`, `origin_longitude`, `origin_label`); `latitude_field`, `longitude_field` and `label_field` name the fields. B547. |
 | RecordReference | `reference_label`, `reference_lens`, `reference_id`, `reference_chips` | Linked or plain label; rendered through a chosen lens; the id; chips. |
 | CategoryReference | `category_label`, `category_link`, `category_chip`, `category_trail` | Label, linked label, chip, the hierarchy trail from the root. |
 | Compound, Blocks, PageBuilder | `compound`, `blocks`, `page_builder` | Today's renderers (in `render_item_fields` and `render_page_builder_field`, `crates/kernel/src/routes/helpers.rs:1697`), wrapped as looks with no settings in 1.0. |
@@ -433,7 +434,8 @@ look implements them:
 **Behaviours.** A look or a lens group that needs script (the image lightbox,
 `tabs` and `accordion` groups, `image_carousel`) names a kernel behaviour, one
 of a closed set of same origin ES modules the kernel ships: `lightbox`,
-`tabs`, `accordion`, `carousel`, `load_more`, `show_more`. Looks and lens
+`tabs`, `accordion`, `carousel`, `load_more`, `show_more` and (B547)
+`open_in_maps`. Looks and lens
 layouts ship no module of their own; a spread may ship one (section 4). Each
 behaviour is attached once per page, only where used.
 
@@ -725,7 +727,7 @@ needed.
 | `grid` | lens | Columns per breakpoint, gap, aspect ratio for media, equal heights, alignment. |
 | `table` | fields | Sortable columns (links to the exposed sort, with `aria-sort` on the sorted header), default sort, sticky header, caption (required, may be visually hidden), stack into cards below a breakpoint, column priority (low priority columns hide first). |
 | `carousel` | lens | Loop, arrows, dots, slides per view per breakpoint, slides per move, slide or fade, peek, autoplay (off by default) with interval, always stopped on hover and focus (below), a visible rotation control forced by autoplay, count ("3 of 12"). |
-| `gallery` | lens or image field | Thumbnail grid with a lightbox dialog: keyboard, swipe, captions, focus trap, counter, loop. |
+| `gallery` | lens or image field | Thumbnail grid with a lightbox dialog: keyboard, swipe, captions, focus trap, counter, loop. Sequence: this gallery, or every lightbox image on the page set to the page (B547); the group label above the caption. |
 | `accordion` | lens | Heading field, heading level, one or many open, first open. |
 | `tabs` | lens | Tab label field, automatic or manual activation, horizontal or vertical orientation, the breakpoint below which tabs become an accordion. |
 | `masonry` | lens | Columns per breakpoint, gap; CSS columns, reading order kept top to bottom. |
@@ -784,9 +786,11 @@ Authoring Practices pattern:
 - *Dialog* (the lightbox). A native `dialog` opened with `showModal()`:
   `aria-labelledby` the caption or "Image N of M", focus moves to the close
   button, Tab wraps inside, the page behind is inert, Escape closes, focus
-  returns to the opener.
+  returns to the opener. Each move is announced (group label, caption, position)
+  by one polite live region.
 - Keyboard complete; focus always visible; no focus trap outside a modal.
-- Honours `prefers-reduced-motion`: moves are instant, autoplay does not start.
+- Honours `prefers-reduced-motion`: moves are instant, autoplay does not start;
+  the lightbox's crossfade becomes a 120 ms fade with no drift (B547).
 - Works without JavaScript: the carousel is a scroll snap row in a focusable,
   labelled region (`tabindex="0"`, `role="region"`); tabs are headed
   sections; the accordion is headed sections that the behaviour turns into
@@ -1054,6 +1058,127 @@ differences:
   pager changes after the page is drawn (the carousel counts the slides it
   found); the image set a thumbnail should draw (B478h, the original file
   until then).
+
+### Where it is (B547)
+
+Three display follow ups the AgriturismoPuro demo found (a holiday house:
+one heading per room, the photos under each, a page of places to visit):
+`docs/BACKLOG.md`, BL-176 to BL-178.
+
+- **The page wide lightbox.** The `gallery` spread and the `image` look
+  (with `link` set to `lightbox`) gain `sequence`: `self`, the default, is
+  the behaviour before (a gallery steps through its own images, an image
+  look's link shows its one image), and `page` makes every lightbox image
+  on the page whose sequence is `page` one sequence, in document order,
+  looping both ways, counted across the page ("8 of 21"). It is read at
+  each opening, so rows a `load_more` appended join it; a carousel's clones
+  (`data-clone`) are left out, their real slides counted once. Keys,
+  buttons and the swipe are the module's as before; there is still one
+  `lightbox.js` and one `dialog` per page.
+- **Group label and caption.** `group_label` is `none` or `group`. With
+  `group`, the dialog shows above the caption the `data-lightbox-group` of
+  the nearest element around the link that carries one, each written by
+  the kernel from the plan, never read from headings on the page: a
+  gallery's group list (its innermost gather group heading, the `grid` and
+  `list` spreads' too), a lens group (`draw.rs`, the group's label), and
+  the gallery itself (its name for screen readers, else the gather's
+  title). The caption is the `caption_field` as before (an image look's is
+  carried as `data-caption`). With neither the dialog shows the image's alt
+  text. Both lines and the position are announced on each move by one
+  polite live region (`.lightbox__status`); the dialog is labelled by the
+  caption element, else "Image N of M".
+- **Motion.** A move is a crossfade of 240 ms, ease out, the incoming image
+  drifting 32 px in from the side it comes from and the outgoing one 32 px
+  out the other way, mirrored on a right to left page. With
+  `prefers-reduced-motion: reduce` it is a 120 ms opacity fade with no
+  drift (above the page wide reduced motion rule in `base.css`, which would
+  otherwise make it 10 ms). A new move removes the image still leaving and
+  fades out the one arriving from where it is, so presses never queue.
+- **Loading.** The image box is a fixed stage (72 percent of the window's
+  height, at most 900 px; 62 percent below 768 px) the image is fitted
+  into. The dialog first shows what the link already shows: the full file
+  when it is decoded, else the thumbnail when it has loaded, else the full
+  file. When the full file has decoded (`img.decode()` on a separate image)
+  it replaces the thumbnail in place, with no change in the box's size. The
+  next and previous full files are fetched and decoded ahead; the last
+  few decoded stay ready, and a load for an image no longer shown or next
+  to it is stopped. A move started while another runs begins from the frame
+  on screen, so the stage never shows its background between images. The
+  thumbnail is the image style's derivative when the image look names a
+  style and the site serves styles, and the full file otherwise (then the
+  swap changes nothing); the browser check serves a full file of its own
+  size to prove the swap. The carousel shares no code with the lightbox
+  and is unchanged.
+- **Open in maps.** The look `open_in_maps` (`looks/open_in_maps.look.toml`,
+  values in `display/maps.rs`, template `looks/open_in_maps.html`) reads a
+  point as the kernel stores one. The kernel has no core coordinate type:
+  a point is a plugin field kind's value with `lat` and `lon` parts (and a
+  `label` part), the shape the `geo.geocode` slot's callers write
+  (`plugins/trovato_field_kind_ref`, `plugins/test_geo_caller`). The look
+  also takes a Float field holding a latitude, with `longitude_field`
+  naming the Float field beside it (or `latitude_field` and
+  `longitude_field` both set, on any Float field; a named `latitude_field`
+  that is empty, hidden from the viewer or not a number means no place,
+  and the look draws nothing). The button shows the
+  place name (`label_field`, else the point's own `label`, else the item's
+  title) or, with `button` set to `number`, the value of `number_field` (a
+  pin number), the name then read by screen readers after it. Each link is
+  a setting: Apple Maps and Google Maps on, OpenStreetMap off. The Apple
+  and Google links carry the destination's coordinates and driving mode,
+  and the start when `origin_latitude` and `origin_longitude` are set:
+  `https://maps.apple.com/directions?source=<olat>,<olon>&destination=<lat>,<lon>&mode=driving`
+  (Apple's unified Maps URLs, `/directions` with `source`, `destination`
+  and `mode`, checked on 2026-12-20 against
+  <https://developer.apple.com/documentation/mapkit/unified-map-urls>) and
+  `https://www.google.com/maps/dir/?api=1&origin=<olat>,<olon>&destination=<lat>,<lon>&travelmode=driving`.
+  Without a start the Apple link has no `source`, and web Apple Maps asks
+  the visitor where to start; Google leaves `origin` out and starts from
+  the visitor's place. OpenStreetMap, when on, is a driving route from the
+  start (`/directions` with `engine=fossgis_osrm_car`), or without a start
+  the place marked on its map, with no route and no mode. The start is set
+  per look (in a lens configuration, so once per item type and lens), not
+  site wide. Coordinates are written
+  to at most six decimals. A value with no point in range draws nothing.
+- **The menu, with and without script.** The markup is a `details` with a
+  `summary` (the disclosure button) and a list of plain links, so without
+  script it opens and closes and its links navigate. The behaviour
+  `open_in_maps` (`static/js/behaviours/open-in-maps.js`, delegated from the
+  document) adds Down and Up from the button into the links, Down, Up, Home
+  and End between them, Escape closing the menu and returning focus to its
+  button, a click outside closing it, focus leaving by Tab closing it, and
+  one menu open at a time. Taps navigate everywhere: the outside handler
+  listens for `click`, never `pointerdown` or `touchstart`, ignores every
+  event whose target is inside a menu, and nothing calls `preventDefault`
+  or `stopPropagation` on a link's activation; menus close on `pagehide`.
+  The links are navigations, so no page loads anything from another
+  origin.
+- **Reusing the menu in a map spread plugin.** A map plugin's pin popup
+  draws the same markup: a `details` with `data-behaviour="open_in_maps"`
+  and the `look-maps` classes, holding a `summary class="look-maps__button"`
+  and a `ul class="look-maps__links"` of `a class="look-maps__link"` plain
+  anchors, the addresses built as above. The plugin names the kernel
+  behaviour `open_in_maps` (section 8: plugins use kernel behaviours), and
+  because the module is delegated from the document, a popup created after
+  the page loaded works with no further call. A popup library that
+  swallows clicks must let link activations through: Leaflet's popup does
+  swallow them unless its content is excluded from the map's click
+  handling with `L.DomEvent.disableClickPropagation(content)` (and
+  `L.DomEvent.disableScrollPropagation`), and the plugin must not call
+  `preventDefault` on a click inside the popup. Stopping propagation at the
+  popup is fine: the module never needs a click from inside a menu.
+- **Browser checks.** `tests/admin-a11y/specs/b547.spec.mjs` over the house
+  `scripts/seed-b547.sh` writes (21 photos of three rooms in two gallery
+  spreads, a `self` gallery, six places), in Chromium (`light`) and WebKit
+  (`webkit`, `npm run test:webkit`), at 390 and 1440 pixels: the sequence
+  across spreads and its loop, `self`, the timings and transforms of a
+  move with and without reduced motion, five rapid presses, the delayed
+  full file, the maps links with and without script and by keyboard, a tap
+  on a link standalone and inside a container that stops events as a map
+  popup does, and the sticky bar, with axe on each page.
+  `performance_test`
+  (`page_wide_lightbox_galleries_and_a_maps_list_cost_the_same_at_5_and_20_rows`)
+  holds three `page` galleries and a maps list to the same statements and
+  no plugin call at 5 and 20 rows.
 
 ---
 
@@ -1418,4 +1543,5 @@ screenshots in each core theme.
 | B478h | Image sets (`srcset`, `sizes` from `cell_width`, ratio and crop) and the image style bugs (AVIF and WebP URLs, content type, stale derivatives, admin screen). |
 | B478i | Plugin spreads, looks, lens presets and layouts, with the lint applied to plugin templates; the 5 and 20 row performance proof. |
 | B478j | The no code admin: spread, lens and look choice with a live preview. |
+| B547 | The page wide lightbox (`sequence`, `group_label`, the crossfade and the in place full file), the `open_in_maps` look and its behaviour, the stock theme's sticky bar (`docs/design/themes.md`). |
 | B400g | The Lean proof and its differential test. |

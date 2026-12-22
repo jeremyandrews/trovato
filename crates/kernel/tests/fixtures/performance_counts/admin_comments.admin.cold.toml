@@ -28,9 +28,9 @@ sql = "select count(*) from comment c left join users u on u.id = c.author_id wh
 count = 1
 sql = "select c.id, c.item_id, c.parent_id, c.author_id, c.subject, c.body, c.body_format, c.status, c.created, c.changed, c.tombstone, c.depth from comment c left join users u on u.id = c.author_id where ?=? order by c.created desc, c.id desc limit $? offset $?"
 
-["admin_comments.admin.cold".statements."select:item:749f977f"]
+["admin_comments.admin.cold".statements."select:item:dfae91ca"]
 count = 40
-sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = $?"
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind, tenant_id from item where id = $?"
 
 ["admin_comments.admin.cold".statements."select:role_permissions:2e8fbc1c"]
 count = 1

@@ -3406,6 +3406,7 @@ mod tests {
             item_group_id: Uuid::nil(),
             retention_days: None,
             comment_mode: None,
+            kind: 0,
         }
     }
 

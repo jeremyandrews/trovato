@@ -198,6 +198,8 @@ struct Wanted {
     accent: Option<String>,
     scheme: Scheme,
     own: Option<CustomPalette>,
+    /// The sticky bar (Menu and Back to top once the header has gone).
+    sticky_bar: bool,
 }
 
 impl Wanted {
@@ -207,6 +209,7 @@ impl Wanted {
             accent: saved.accent.clone(),
             scheme: saved.scheme,
             own: saved.custom_palette.clone(),
+            sticky_bar: saved.sticky_bar,
         }
     }
 
@@ -220,6 +223,9 @@ impl Wanted {
         }
         values["accent"] = json!(self.accent.clone().unwrap_or_default());
         values["custom_palette"] = self.own.as_ref().map_or(json!(""), |own| json!(own));
+        // Stored either way: a theme may default it on, and the owner's
+        // "off" must hold over that default.
+        values["sticky_bar"] = json!(self.sticky_bar);
         values
     }
 }
@@ -238,6 +244,12 @@ struct Fields {
     own_page: Option<String>,
     own_text: Option<String>,
     own_accent: Option<String>,
+    /// `on` when the sticky bar box is ticked; absent when it is not.
+    sticky_bar: Option<String>,
+    /// Set by the form that shows the box, so an unticked box (absent)
+    /// means off, and a request without it (the accent fragment) keeps
+    /// what is saved.
+    sticky_bar_shown: Option<String>,
 }
 
 impl Fields {
@@ -253,6 +265,8 @@ impl Fields {
             own_page: field("own_page"),
             own_text: field("own_text"),
             own_accent: field("own_accent"),
+            sticky_bar: field("sticky_bar"),
+            sticky_bar_shown: field("sticky_bar_shown"),
         }
     }
 
@@ -287,6 +301,10 @@ impl Fields {
             accent,
             scheme,
             own,
+            sticky_bar: match self.sticky_bar_shown {
+                Some(_) => self.sticky_bar.is_some(),
+                None => saved.sticky_bar,
+            },
         })
     }
 }
@@ -562,6 +580,7 @@ async fn render(
         }),
     );
     context.insert("colours", &colours(theme, wanted));
+    context.insert("layout", &json!({ "sticky_bar": wanted.sticky_bar }));
     context.insert("is_current", &is_current);
     match said {
         Said::Outcome(message) => context.insert("message", &message),

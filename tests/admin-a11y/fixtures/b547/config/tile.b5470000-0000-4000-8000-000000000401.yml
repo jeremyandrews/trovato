@@ -1,0 +1,18 @@
+id: b5470000-0000-4000-8000-000000000401
+machine_name: b547_living
+label: Rooms
+region: content_top
+tile_type: gather_query
+config:
+  query_id: b547_living
+  items: 30
+visibility:
+  paths:
+  - /gather/b547_house
+  - /gather/b547_self
+weight: 0
+status: 1
+plugin: core
+stage_id: 0193a5a0-0000-7000-8000-000000000001
+created: 1767225600
+changed: 1767225600
