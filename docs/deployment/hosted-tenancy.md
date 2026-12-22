@@ -400,9 +400,10 @@ trovato plugin policy trovato_contact operator_assigned  # each plugin the netwo
 trovato plugin enable trovato_contact
 trovato site plugin enable trovato-rs trovato_contact    # each plugin the site uses
 trovato site role add trovato-rs anonymous --permission "access site-wide contact form"
-trovato config import <stage>/network               # the site's languages
+trovato config import <stage>/network               # only the languages the network lacks
 trovato config import <stage>/site --site trovato-rs
 trovato config import <stage>/site/docs --site trovato-rs
+trovato site static import trovato-rs <stage>/static
 ```
 
 then one restart, so the server loads the newly enabled plugins and the
@@ -410,7 +411,7 @@ imported gathers and menus. A plugin the site needs that the network does not
 run is made `operator_assigned` before it is enabled, so it runs on that site
 alone; one the network runs keeps its policy. If storing the policy fails, the
 plugin is disabled again. The script refuses a checkout that is not at the SHA
-it pins (`PINNED_REV`), or whose config has changed, and a site of the same
+it pins (`PINNED_REV`), or whose config or static files have changed, and a site of the same
 name that the owner given does not own.
 
 Config files that rewrite a definition the network owns cannot be loaded, since
@@ -423,10 +424,20 @@ slogan, an alias), is in `config/` beside the script.
 still does differently from the standalone site, so each kernel release can be
 checked against it.
 
-**Templates and static files stay out.** `TEMPLATES_DIR` and `STATIC_DIR` are
-install wide: adding a site's directories would restyle, and serve files on,
-every site. A moved site renders in the stock look until it has a theme of its
-own, a child of a project base theme.
+The network's languages are shared by every site, so the script leaves each one
+the network has exactly as it is, its place in the order included, and adds one
+it lacks after them.
+
+**Templates stay out; static files are the site's own.** `TEMPLATES_DIR` and
+`STATIC_DIR` are install wide: adding a site's directories would restyle, and
+serve files on, every site. A moved site renders in the stock look until it has
+a theme of its own, a child of a project base theme. The images and documents
+its content links to under `/static/` are imported instead with
+[`trovato site static import`](../cli-reference.md#trovato-site-static): they are
+kept in the file store under the site's prefix and answer on the site's own
+addresses only, after the install's `STATIC_DIR`, whose file wins a path both
+have. Stylesheets, scripts and fonts are refused; they belong to a theme.
+Deleting a site removes its static files.
 
 ## Settings
 

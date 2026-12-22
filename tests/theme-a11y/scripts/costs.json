@@ -1,0 +1,25 @@
+{
+  "settings": 2692,
+  "tests": {
+    "axe.spec.mjs": 697,
+    "checks.spec.mjs": 84,
+    "colour-not-alone.spec.mjs": 216,
+    "focus.spec.mjs": 405,
+    "forced-colours.spec.mjs": 402,
+    "large-print.spec.mjs": 164,
+    "lead.spec.mjs": 192,
+    "log-rows.spec.mjs": 215,
+    "most-discussed.spec.mjs": 144,
+    "owner-screens.spec.mjs": 1092,
+    "performance.spec.mjs": 2570,
+    "reduced-motion.spec.mjs": 159,
+    "reflow.spec.mjs": 155,
+    "structure.spec.mjs": 205,
+    "sweep.spec.mjs structural sweep": 708,
+    "sweep.spec.mjs sweep": 387,
+    "table-scroll.spec.mjs": 267,
+    "text-spacing.spec.mjs": 170,
+    "venue.spec.mjs": 1209,
+    "other": 500
+  }
+}
