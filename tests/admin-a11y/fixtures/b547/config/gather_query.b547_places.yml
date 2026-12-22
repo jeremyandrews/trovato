@@ -1,0 +1,36 @@
+query_id: b547_places
+label: Places nearby
+description: Places near the house; each opens in a maps app with directions from the house (B547).
+definition:
+  base_table: item
+  fields: []
+  filters:
+  - exposed: false
+    exposed_label: null
+    field: status
+    operator: equals
+    value: 1
+  includes: {}
+  item_type: b547_place
+  relationships: []
+  sorts:
+  - direction: asc
+    field: created
+    nulls: null
+  stage_aware: true
+display:
+  canonical_url: null
+  empty_text: null
+  footer: null
+  format: list
+  header: null
+  items_per_page: 30
+  pager:
+    enabled: false
+    show_count: false
+    style: full
+  spread:
+    name: list
+  row:
+    lens: summary
+plugin: core

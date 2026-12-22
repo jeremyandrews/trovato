@@ -254,6 +254,11 @@ async fn every_standard_region_shows_on_the_front_page() {
     )
     .await;
     for (name, _, _) in STANDARD {
+        // `sticky_bar` is drawn only inside the sticky bar, which the theme
+        // setting `sticky_bar` turns on; it is off here.
+        if *name == "sticky_bar" {
+            continue;
+        }
         assert!(
             page.contains(&format!("region-marker-{name}")),
             "the {name} region on the front page"

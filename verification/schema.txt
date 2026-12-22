@@ -1,6 +1,6 @@
 struct AccessFacts: operation viewer item stage groups plugins
 struct ViewerFacts: id authenticated admin background permissions site_roles
-struct ItemFacts: id item_type author_id published
+struct ItemFacts: id item_type author_id published kind
 enum StageVisibilityFact: public accessible internal
 tagged StageFacts.missing:
 tagged StageFacts.found: machine_name visibility
@@ -13,5 +13,5 @@ struct GroupStanding: group_type standing
 tagged GroupAccessFacts.unreadable:
 tagged GroupAccessFacts.read: own_type own_standing listed_as_content groups
 enum PluginVerdict: grant grant_unpublished deny neutral
-enum AccessStep: bypass stage_missing internal_stage_anonymous group_unreadable group_allow group_deny published_fast_path plugin_deny plugin_grant role_any role_own role_own_unpublished no_grant
+enum AccessStep: bypass kind_deny stage_missing internal_stage_anonymous group_unreadable group_allow group_deny published_fast_path plugin_deny plugin_grant role_any role_own role_own_unpublished no_grant
 struct AccessDecision: allowed step

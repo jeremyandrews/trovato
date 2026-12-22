@@ -301,6 +301,9 @@ pub struct RegionRow {
     pub status: i16,
     /// Its stage.
     pub stage_id: Uuid,
+    /// Its kind's code (`item.kind`). The region holds content alone, so
+    /// the judge reads it to keep the Kind step's answer on every row.
+    pub kind: i16,
     /// The fields plugins declared they read for its type, with their
     /// stored values (B411); JSON null when none are declared for it.
     #[sqlx(default)]
@@ -428,7 +431,7 @@ impl SearchVisibility {
             // condition, whose names and ids the query builder escaped, and
             // compile-time constants: no raw input.
             AssertSqlSafe(format!(
-                "SELECT id, type, author_id, status, stage_id{fields} FROM item \
+                "SELECT id, type, author_id, status, stage_id, kind{fields} FROM item \
                  WHERE stage_id = ANY($1){tenant} AND ({region}){ungoverned} AND ({candidates}) \
                  LIMIT $2",
                 // The declared keys of the declared types alone, as search
@@ -539,7 +542,7 @@ impl SearchVisibility {
             // predicate, whose names and ids the query builder escaped: no
             // raw input.
             AssertSqlSafe(format!(
-                "SELECT id, type, author_id, status, stage_id{fields} FROM item \
+                "SELECT id, type, author_id, status, stage_id, kind{fields} FROM item \
                  WHERE search_vector @@ to_tsquery('english', $1) \
                  AND stage_id = ANY($2){tenant} AND ({region}){ungoverned} \
                  AND {restriction} LIMIT $3",
@@ -580,17 +583,18 @@ impl SearchVisibility {
     }
 
     /// The statement's `WHERE` without group rules: one of three fixed
-    /// strings, unchanged since B248.
+    /// strings. A viewer the bypass does not admit sees content alone (the
+    /// Kind step), through the literal `kind = 0`.
     fn site_predicate(&self) -> &'static str {
         if self.admin_bypass {
             "search_vector @@ to_tsquery('english', $1) \
              AND stage_id = ANY($2)"
         } else if self.own_unpublished_author.is_some() {
             "search_vector @@ to_tsquery('english', $1) \
-             AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
+             AND kind = 0 AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
         } else {
             "search_vector @@ to_tsquery('english', $1) \
-             AND status = 1 AND stage_id = ANY($2)"
+             AND kind = 0 AND status = 1 AND stage_id = ANY($2)"
         }
     }
 
@@ -1364,22 +1368,23 @@ impl std::fmt::Debug for SearchService {
 mod tests {
     use super::*;
 
-    /// Without group rules the three statements are exactly the B248 ones
-    /// (B298b): a site with no group types, or a viewer who bypasses them,
-    /// runs the SQL it ran before groups.
+    /// Without group rules the three statements are fixed strings (B298b):
+    /// a site with no group types, or a viewer who bypasses them, runs one
+    /// statement text per shape. A viewer the bypass does not admit is
+    /// shown content alone, as the Kind step decides.
     #[test]
-    fn without_group_rules_the_search_predicate_is_unchanged() {
+    fn without_group_rules_the_search_predicate_is_fixed_and_content_only() {
         let mut v = SearchVisibility::public(vec![Uuid::nil()]);
         assert_eq!(
             v.predicate(),
             "search_vector @@ to_tsquery('english', $1) \
-             AND status = 1 AND stage_id = ANY($2)"
+             AND kind = 0 AND status = 1 AND stage_id = ANY($2)"
         );
         v.own_unpublished_author = Some(Uuid::nil());
         assert_eq!(
             v.predicate(),
             "search_vector @@ to_tsquery('english', $1) \
-             AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
+             AND kind = 0 AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
         );
         v.admin_bypass = true;
         assert_eq!(

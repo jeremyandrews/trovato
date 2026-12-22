@@ -8,8 +8,8 @@
 #   ./scripts/pre-commit-check.sh          # all checks
 #   ./scripts/pre-commit-check.sh --quick  # fmt + clippy only (fastest, ~30s)
 #   ./scripts/pre-commit-check.sh --full   # all checks + release build + WASM plugins
-#                                          # + the flake gate (needs Postgres and Redis
-#                                          #   when the change selects integration tests)
+#                                          # + what CI's flake gate selects (printed;
+#                                          #   the gate itself runs in CI)
 
 set -euo pipefail
 
@@ -49,6 +49,9 @@ run_check "Format check" cargo fmt --all -- --check
 ci_tools_build || true
 run_check "No Docker Hub images" "${CI_CHECK_IMAGE_REGISTRIES:-false}"
 run_check "No new Python files" "${CI_CHECK_NO_NEW_PYTHON:-false}"
+# The tools coverage pending list only loses lines (matches CI: the Format job;
+# B624a), against the merge base of HEAD and origin/main.
+run_check "Tools coverage pending list never gains a line" "${CI_CHECK_PENDING_LIST:-false}"
 # --workspace so the plugin crates are linted too; they are workspace members
 # that were not in default-members, so a plain `cargo clippy` skipped them.
 run_check "Clippy" cargo clippy --workspace --all-features --all-targets -- -D warnings
@@ -146,10 +149,11 @@ if [[ "$MODE" == "full" ]]; then
         FAILED=1
     fi
     echo ""
-    # Every test this change adds or changes, 20 times, two processes at once,
-    # shuffled (mirrors CI: the Flake gate job; docs/testing-ci.md, "The flake
-    # gate"). After the plugin build: the tests load the plugins.
-    run_check "Flake gate" ./scripts/flake-gate.sh
+    # What CI's Flake gate will select for this change, printed, not run:
+    # the gate runs on the pull request, and outside CI it runs only a test
+    # named to reproduce a failure CI reported (docs/testing-ci.md, "The
+    # flake gate").
+    run_check "Flake gate selection" ./scripts/flake-gate.sh --select-only
 fi
 
 if [[ "$FAILED" -eq 0 ]]; then

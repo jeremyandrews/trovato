@@ -34,6 +34,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::cache::generation::CacheKind;
+use crate::services::operator::Operator;
 use crate::state::AppState;
 
 pub use export::{export_books, export_groups, export_users};
@@ -181,7 +182,8 @@ pub(crate) struct Run<'a> {
     pub(crate) tenant: Uuid,
     /// The site's default language, for a record that names none.
     pub(crate) default_language: String,
-    /// Every text format: the importer writes as an administrator would.
+    /// The text formats a record may name ([`allowed_formats`]): every one
+    /// the site has, or with `--as` those the person may use.
     pub(crate) formats: Vec<String>,
     /// Security events for the accounts this run creates or changes, written
     /// in the run's transaction just before it commits: the run's changes
@@ -255,7 +257,78 @@ pub async fn import_with(
     dry_run: bool,
     options: ImportOptions,
 ) -> Result<ImportReport> {
-    import_from(state, Input::Read(input.lines()), dry_run, options, None).await
+    let operator = crate::services::operator::resolve(state).await?;
+    import_as(state, input, dry_run, options, &operator).await
+}
+
+/// [`import_with`], acting as `operator` rather than whoever `--as` named:
+/// with [`Operator::System`] a long text, comment or tile may name any text
+/// format the site has; with [`Operator::Person`] only those the person may
+/// use (`allowed_formats`).
+///
+/// # Errors
+///
+/// As [`import`], and when the person's permissions cannot be loaded.
+pub async fn import_as(
+    state: &AppState,
+    input: impl BufRead,
+    dry_run: bool,
+    options: ImportOptions,
+    operator: &Operator,
+) -> Result<ImportReport> {
+    import_from(
+        state,
+        Input::Read(input.lines()),
+        dry_run,
+        options,
+        operator,
+        None,
+    )
+    .await
+}
+
+/// The text formats an import acting as `operator` may write, in the
+/// current tenant scope.
+///
+/// The commands that administer the install act with the database access
+/// whoever runs them has (`services::operator`), so an import with no `--as`
+/// accepts every format the site has ([`site_text_formats`]); a format the
+/// site does not have is still refused. With `--as` it is the person's own
+/// `use <format>` permissions, as a form checks them.
+///
+/// # Errors
+///
+/// Fails when the person's permissions cannot be loaded.
+pub(crate) async fn allowed_formats(state: &AppState, operator: &Operator) -> Result<Vec<String>> {
+    match operator {
+        Operator::System => Ok(site_text_formats()),
+        Operator::Person(_) => Ok(crate::content::submission::permitted_text_formats(
+            &operator.context(state).await?,
+        )),
+    }
+}
+
+/// Refuse a comment's or a tile's `format` unless the run may write it: a
+/// format the site does not have, or (with `--as`) one the person may not use.
+pub(crate) fn require_format(run: &Run<'_>, format: &str) -> Result<()> {
+    if run.formats.iter().any(|f| f == format) {
+        return Ok(());
+    }
+    if site_text_formats().iter().any(|f| f == format) {
+        anyhow::bail!("you may not use the {format} text format");
+    }
+    anyhow::bail!("text format '{format}' is not one the site has")
+}
+
+/// Every text format the site in scope has, `plain_text` first.
+pub(crate) fn site_text_formats() -> Vec<String> {
+    let mut formats = vec![crate::content::text_format::PLAIN_TEXT.to_string()];
+    for format in crate::content::text_format::all().iter() {
+        if !formats.contains(&format.format) {
+            formats.push(format.format.clone());
+        }
+    }
+    formats
 }
 
 /// The lines an import reads: a file or stdin read in this process, or a
@@ -286,13 +359,14 @@ pub(crate) async fn import_from<R: BufRead>(
     mut input: Input<R>,
     dry_run: bool,
     options: ImportOptions,
+    operator: &Operator,
     job: Option<&job::JobRun>,
 ) -> Result<ImportReport> {
     let default_language = crate::models::Language::get_default(state.db())
         .await?
         .map(|l| l.id)
         .unwrap_or_else(|| "en".to_string());
-    let operator = crate::services::operator::context(state).await?;
+    let formats = allowed_formats(state, operator).await?;
     let mut run = Run {
         state,
         tx: state
@@ -301,7 +375,7 @@ pub(crate) async fn import_from<R: BufRead>(
             .await
             .context("failed to start the import")?,
         default_language,
-        formats: crate::content::submission::permitted_text_formats(&operator),
+        formats,
         tenant: crate::tenant_scope::write_tenant(),
         security_events: Vec::new(),
         role_grants: Vec::new(),

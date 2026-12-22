@@ -1767,8 +1767,11 @@ pre .tok-comment { color: var(--code-comment); }
 }
 
 /* The lightbox dialog (static/js/behaviours/lightbox.js), for the gallery
-   spread and for an image look that links to a lightbox. */
+   spread and for an image look that links to a lightbox. The stage is a
+   fixed box the image is fitted into, so the thumbnail the dialog shows
+   first and the full file that replaces it are drawn at one size. */
 .lightbox {
+    width: min(96vw, 1200px);
     max-width: min(96vw, 1200px);
     max-height: 96vh;
     padding: var(--gap-md, 1rem);
@@ -1782,16 +1785,46 @@ pre .tok-comment { color: var(--code-comment); }
 
 .lightbox__figure { margin: 0; text-align: center; }
 
-.lightbox__image {
-    display: block;
-    max-width: 100%;
-    max-height: 75vh;
-    margin: 0 auto;
-    object-fit: contain;
-    touch-action: pan-y;
+.lightbox__stage {
+    position: relative;
+    height: min(72vh, 900px);
+    overflow: hidden;
+    touch-action: pan-y pinch-zoom;
 }
 
-.lightbox__caption { margin-block-start: 0.5rem; }
+@media (max-width: 767px) {
+    .lightbox { padding: var(--gap-sm, 0.5rem); }
+    .lightbox__stage { height: 62vh; }
+}
+
+/* A move: 240 ms, ease out; the drift is set by the module. */
+.lightbox__image {
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    object-fit: contain;
+    transition: opacity 240ms ease-out, transform 240ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .lightbox__image {
+        /* Above the page wide rule above: the site owner asked for a short fade. */
+        transition: opacity 120ms ease-out !important;
+        transform: none !important;
+    }
+}
+
+.lightbox__caption {
+    display: flex;
+    flex-direction: column;
+    gap: 0.125rem;
+    margin-block-start: 0.5rem;
+}
+
+.lightbox__group { font-weight: 600; }
 
 .lightbox__bar {
     display: flex;
@@ -1804,7 +1837,9 @@ pre .tok-comment { color: var(--code-comment); }
 .lightbox__nav { display: flex; align-items: center; gap: var(--gap-sm, 0.5rem); }
 
 .lightbox__nav[hidden],
-.lightbox__caption[hidden] { display: none; }
+.lightbox__caption[hidden],
+.lightbox__group[hidden],
+.lightbox__text[hidden] { display: none; }
 
 .lightbox__counter { font-variant-numeric: tabular-nums; }
 
@@ -1830,6 +1865,80 @@ pre .tok-comment { color: var(--code-comment); }
 }
 
 .lightbox__button:disabled { opacity: 0.45; cursor: default; }
+
+/* The `open_in_maps` look (static/js/behaviours/open-in-maps.js): a
+   disclosure button opening a short list of links under it. Works as a
+   plain `details` without script. */
+.look-maps {
+    display: inline-block;
+    max-inline-size: 100%;
+}
+
+.look-maps__button {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    min-height: 44px;
+    padding: 0 0.875rem;
+    border: 1px solid var(--gray-500, #6b7280);
+    border-radius: var(--radius-full, 999px);
+    background: var(--surface, #fff);
+    color: var(--gray-900, #111827);
+    cursor: pointer;
+    list-style: none;
+}
+
+.look-maps__button::-webkit-details-marker { display: none; }
+
+.look-maps__button::after {
+    content: "";
+    inline-size: 0.5rem;
+    block-size: 0.5rem;
+    border-inline-end: 2px solid currentColor;
+    border-block-end: 2px solid currentColor;
+    transform: translateY(-2px) rotate(45deg);
+}
+
+.look-maps[open] > .look-maps__button::after { transform: translateY(2px) rotate(225deg); }
+
+.look-maps__button:focus-visible,
+.look-maps__link:focus-visible {
+    outline: 3px solid var(--primary, #1d4ed8);
+    outline-offset: 2px;
+}
+
+/* In the flow, under its button: a card, a pin popup or a narrow screen
+   cannot clip it, and it never lies over the next place's button. */
+.look-maps__menu {
+    margin-block-start: 0.25rem;
+    min-inline-size: min(15rem, 100%);
+    padding: 0.375rem;
+    border: 1px solid var(--gray-300, #d1d5db);
+    border-radius: var(--radius-lg, 0.5rem);
+    background: var(--surface, #fff);
+    color: var(--gray-900, #111827);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 0.15);
+}
+
+.look-maps__from {
+    margin: 0.25rem 0.5rem 0.375rem;
+    font-size: 0.875rem;
+    color: var(--gray-700, #374151);
+}
+
+.look-maps__links { margin: 0; padding: 0; list-style: none; }
+
+.look-maps__link {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 0.75rem;
+    border-radius: var(--radius-md, 0.375rem);
+    color: inherit;
+    text-decoration: none;
+}
+
+.look-maps__link:hover { background: var(--gray-100, #f3f4f6); text-decoration: underline; }
 
 .lens-tabs {
     display: flex;
@@ -2029,4 +2138,138 @@ main.error-fallback {
 
 .region--breadcrumb {
     margin-top: 0.5rem;
+}
+
+/* The stock theme's sticky bar (templates/page.html, static/js/sticky-bar.js):
+   fixed at the top once the header has scrolled away, so it moves nothing
+   on the page. 44 px tall below the narrow breakpoint, 48 px above it. While it
+   shows, the module sets the page's scroll padding to its height, so a
+   focused element stays clear of it (WCAG 2.4.11). */
+.region--sticky_bar {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-sm, 0.5rem);
+    min-width: 0;
+}
+
+.sticky-bar {
+    position: fixed;
+    inset-block-start: 0;
+    inset-inline: 0;
+    z-index: 40;
+    background: var(--surface, #fff);
+    color: var(--gray-900, #111827);
+    /* A shadow, not a border, so the bar is exactly its inner height. */
+    box-shadow: 0 1px 0 var(--gray-300, #d1d5db), 0 2px 8px rgb(0 0 0 / 0.08);
+}
+
+.sticky-bar[hidden] { display: none; }
+
+.sticky-bar__inner {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-sm, 0.5rem);
+    block-size: 48px;
+}
+
+/* One line: tiles here are short (a title, a few section links). Wider
+   content is cut at the bar's edge, but the box is still a scroll
+   container, so a link that takes focus is scrolled into view by the
+   browser, and the padding leaves room for its focus outline. */
+.sticky-bar__region {
+    flex: 1;
+    min-width: 0;
+    align-self: stretch;
+    display: flex;
+    align-items: center;
+    padding: 0 6px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.sticky-bar__region .region { margin: 0; padding: 0; }
+
+/* A tile in the bar is part of the bar: no card of its own. */
+.sticky-bar__region .tile {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+}
+
+.sticky-bar__region .tile p { margin: 0; }
+
+/* Its heading is kept for screen readers; the bar has one line. */
+.sticky-bar__region .tile__title {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+
+.sticky-bar__button {
+    flex: none;
+    min-block-size: 36px;
+    padding: 0 0.75rem;
+    border: 1px solid var(--gray-500, #6b7280);
+    border-radius: var(--radius-full, 999px);
+    background: var(--surface, #fff);
+    color: var(--gray-900, #111827);
+    font: inherit;
+    font-size: 0.875rem;
+    cursor: pointer;
+}
+
+.sticky-bar__button:focus-visible,
+.sticky-bar__link:focus-visible {
+    outline: 3px solid var(--primary, #1d4ed8);
+    outline-offset: 2px;
+}
+
+.sticky-bar__panel {
+    position: absolute;
+    inset-block-start: 100%;
+    inset-inline: 0;
+    max-block-size: calc(100vh - 48px);
+    max-block-size: calc(100dvh - 48px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    background: var(--surface, #fff);
+    border-block-start: 1px solid var(--gray-300, #d1d5db);
+}
+
+.sticky-bar__panel[hidden] { display: none; }
+
+.sticky-bar__menu-list {
+    margin: 0 auto;
+    padding-block: 0.5rem;
+    list-style: none;
+}
+
+.sticky-bar__children { list-style: none; padding-inline-start: 1rem; }
+
+.sticky-bar__link {
+    display: flex;
+    align-items: center;
+    min-block-size: 44px;
+    color: inherit;
+}
+
+.sticky-bar__link--active { font-weight: 600; }
+
+@media (max-width: 767px) {
+    .sticky-bar__inner { block-size: 44px; }
+    .sticky-bar__button { min-block-size: 32px; padding: 0 0.625rem; }
+    .sticky-bar__panel {
+        max-block-size: calc(100vh - 44px);
+        max-block-size: calc(100dvh - 44px);
+    }
 }

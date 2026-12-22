@@ -776,6 +776,15 @@ impl GatherQueryBuilder {
             }
             self.add_access_columns(query);
         }
+        if self.is_item_table() {
+            // The kind the access pass reads, from the base row under its own
+            // name, whatever else the gather projects as `kind` (a joined
+            // item's kind, or a field of that name).
+            query.expr_as(
+                Expr::col((Alias::new(&self.definition.base_table), Alias::new("kind"))),
+                Alias::new(super::access::ACCESS_KIND_COLUMN),
+            );
+        }
         if self.projects_access_fields() {
             let table = &self.definition.base_table;
             let sql = crate::access::sql::declared_fields_sql(
@@ -2495,12 +2504,35 @@ mod tests {
             .build(1, 10);
         assert_eq!(
             sql,
-            "SELECT \"item\".* FROM \"item\" WHERE \
+            "SELECT \"item\".*, \"item\".\"kind\" AS \"_access_kind\" FROM \"item\" WHERE \
              (COALESCE(item.fields->'city'->>'value', item.fields->>'city')) = 'Barga' \
              AND \"item\".\"status\" = 1 AND \"item\".\"stage_id\" = \
              '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) AND \"item\".\"type\" = 'blog' \
              ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC LIMIT 10 OFFSET 0"
         );
+    }
+
+    /// The kind the access pass reads is the base row's, under its own
+    /// name, whatever the gather projects as `kind`: a joined item's kind
+    /// or a field called `kind` never stands in for it.
+    #[test]
+    fn the_access_kind_is_the_base_rows_whatever_else_is_called_kind() {
+        for fields in [
+            serde_json::json!([{"field_name": "title"}, {"field_name": "kind", "table_alias": "other"}]),
+            serde_json::json!([{"field_name": "title"}, {"field_name": "fields.kind"}]),
+            serde_json::json!([{"field_name": "title"}, {"field_name": "kind"}]),
+        ] {
+            let def: QueryDefinition = serde_json::from_value(serde_json::json!({
+                "base_table": "item",
+                "fields": fields,
+            }))
+            .expect("definition");
+            let sql = GatherQueryBuilder::new(def, LIVE_STAGE_ID).build(1, 10);
+            assert!(
+                sql.contains("\"item\".\"kind\" AS \"_access_kind\""),
+                "{sql}"
+            );
+        }
     }
 
     /// The sorts of an item gather end on its id (B399), so pages of tied

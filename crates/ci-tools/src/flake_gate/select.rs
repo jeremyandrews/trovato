@@ -36,6 +36,19 @@ static NOT_RUST_TEST: LazyLock<Regex> = LazyLock::new(|| re(r"(_test\.py|-test\.
 static TARGET_FILE: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"^tests/({IDENT})\.rs$")));
 static TARGET_MAIN: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"^tests/({IDENT})/main\.rs$")));
 
+/// The module a shared helper file is, when it is one of its own below the
+/// crate root (`crates/kernel-test-common/src/perf.rs` is `perf`): a test
+/// reaches its items only through that name. `None` for a crate root, a
+/// nested file and a package's `tests/common/`.
+fn helper_module(rel: &str) -> Option<String> {
+    let rest = SHARED_HELPER_DIRS
+        .iter()
+        .find_map(|d| rel.strip_prefix(d))?;
+    let stem = rest.strip_suffix(".rs")?;
+    (!stem.contains('/') && !matches!(stem, "lib" | "main" | "mod") && IDENT_RE.is_match(stem))
+        .then(|| stem.to_string())
+}
+
 fn is_container(it: &Item) -> bool {
     CONTAINERS.contains(&it.kind.as_str())
 }
@@ -377,6 +390,9 @@ pub fn unit_module_path(pkg: &Package, path: &str) -> String {
     parts.join("::")
 }
 
+/// The start of the reason of a test the change adds or changes itself.
+pub const TEST_CHANGED: &str = "test changed ";
+
 /// One selected unit: a test function, or a whole target or module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pick {
@@ -424,6 +440,14 @@ impl Pick {
             names,
             prefix: prefix.into(),
         }
+    }
+
+    /// Whether the change adds or changes this test itself (a reason of
+    /// [`TEST_CHANGED`]), not a test selected only because a helper or
+    /// fixture it uses changed, even when that selection names it: the time
+    /// budget runs these first and at least once.
+    pub fn is_direct(&self) -> bool {
+        self.test != "*" && self.reason.starts_with(TEST_CHANGED)
     }
 
     /// `(kind, package, target, test)`.
@@ -635,7 +659,17 @@ struct Selector<'a> {
 
 impl Selector<'_> {
     fn add(&mut self, p: Pick) {
-        self.picks.entry(p.ident()).or_insert(p);
+        // A test the change edits stays one, whichever reason came first.
+        match self.picks.entry(p.ident()) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(p);
+            }
+            std::collections::btree_map::Entry::Occupied(mut o) => {
+                if p.is_direct() && !o.get().is_direct() {
+                    o.insert(p);
+                }
+            }
+        }
     }
 
     /// A target file's code with its strings kept, read and lexed once.
@@ -837,7 +871,7 @@ fn select_changes(
                     &pkg.name,
                     &target,
                     &t.name,
-                    format!("test changed ({path}:{})", low(h)),
+                    format!("{TEST_CHANGED}({path}:{})", low(h)),
                     t.ignored,
                     path,
                     vec![],
@@ -875,7 +909,7 @@ fn select_changes(
                             &t.pkg.name,
                             &t.name,
                             &it.name,
-                            format!("test changed ({path}:{})", low(h)),
+                            format!("{TEST_CHANGED}({path}:{})", low(h)),
                             it.ignored,
                             path,
                             vec![],
@@ -923,7 +957,7 @@ fn select_changes(
                 &pkg.name,
                 &modpath,
                 &t.name,
-                format!("test changed ({path}:{})", low(h)),
+                format!("{TEST_CHANGED}({path}:{})", low(h)),
                 t.ignored,
                 path,
                 vec![],
@@ -1064,6 +1098,8 @@ fn select_changes(
     // that name the file, a directory it is in, or the plugin are selected;
     // a shared helper that names one counts as changed.
     let mut fixture_tokens: BTreeMap<String, String> = BTreeMap::new();
+    // Helper module file -> (module name, a fixture it names, the items naming one).
+    let mut module_seeds: BTreeMap<String, (String, String, BTreeSet<String>)> = BTreeMap::new();
     for f in files {
         if let Some(m) = TEST_PLUGIN.captures(&f) {
             let t = m.get(1).map_or("", |g| g.as_str()).to_string();
@@ -1147,10 +1183,21 @@ fn select_changes(
                 if token_found(line, token)
                     && let Some(it) = innermost(items, i + 1)
                 {
-                    shared_seeds
-                        .entry(h.clone())
-                        .or_default()
-                        .insert(it.name.clone());
+                    // A helper module of its own (`perf.rs`) is reached only
+                    // through its path (`common::perf::check`), so what names
+                    // the fixture there is followed inside that module, not
+                    // by name across every helper (where `check` is a word
+                    // half the fixture uses).
+                    let seeds = match helper_module(h) {
+                        Some(m) => {
+                            &mut module_seeds
+                                .entry(h.clone())
+                                .or_insert_with(|| (m, f.clone(), BTreeSet::new()))
+                                .2
+                        }
+                        None => shared_seeds.entry(h.clone()).or_default(),
+                    };
+                    seeds.insert(it.name.clone());
                     hits += 1;
                 }
             }
@@ -1160,6 +1207,65 @@ fn select_changes(
                 "fixture {f} ({token}) is named by no test file or shared helper; nothing selected for it"
             ));
         }
+    }
+
+    // A fixture a helper module names: the module's own items that reach
+    // what names it, then the targets (and other helpers) that use one of
+    // them through the module's path.
+    for (h, (m, f, seeds)) in &module_seeds {
+        let Some(own) = helper_universe.get(h) else {
+            continue;
+        };
+        let names = closure(seeds, [own]);
+        let pat = NameSet(names);
+        let path = re(&format!(r"(?:^|[^A-Za-z0-9_]){}\s*::", regex::escape(m)));
+        for (h2, (lines, items)) in &helper_universe {
+            if h2 == h {
+                continue;
+            }
+            for (i, line) in lines.iter().enumerate() {
+                if !(path.is_match(line) && pat.found(line)) {
+                    continue;
+                }
+                let entry = shared_seeds.entry(h2.clone()).or_default();
+                match innermost(items, i + 1) {
+                    Some(it) => {
+                        entry.insert(it.name.clone());
+                    }
+                    // A `use` outside every item: every item of the file.
+                    None => entry.extend(
+                        items
+                            .iter()
+                            .filter(|it| !is_container(it))
+                            .map(|it| it.name.clone()),
+                    ),
+                }
+            }
+        }
+        let mut hits = 0;
+        for t in &targets {
+            let code = s.tcode(&t.path)?;
+            if !path.is_match(&code) {
+                continue;
+            }
+            if let Some(n) = pat.first(&code) {
+                hits += 1;
+                s.add(Pick::new(
+                    "it",
+                    &t.pkg.name,
+                    &t.name,
+                    "*",
+                    format!("uses {m}::{n}, a shared helper that names fixture {f}"),
+                    false,
+                    &t.path,
+                    vec![],
+                    "",
+                ));
+            }
+        }
+        notes.push(format!(
+            "helper module {h} names fixture {f}: {hits} target(s) use it through {m}::"
+        ));
     }
 
     if !shared_seeds.is_empty() {

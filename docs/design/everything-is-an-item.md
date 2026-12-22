@@ -1052,8 +1052,9 @@ rule alone, and the later steps (stage, groups, the published fast path,
 `tap_item_access`, roles) never see it. The Lean model
 (`verification/Trovato/Access.lean`) gains the same step, with a proof that
 a submission is never visible to a viewer without a grant on its form, other
-than the site administrator and the background principal that Bypass admits, and
-the differential test covers it.
+than the site administrator, whom Bypass admits (the background principal
+bypasses nothing, so it needs a grant like anyone else), and the differential
+test covers it.
 
 | Kind | View | Create | Update, delete |
 |---|---|---|---|
@@ -1455,7 +1456,17 @@ every kind is an item.
    feed statements uses the rebuilt partial indexes.
    Depends on: nothing; may run beside 1 to 4.
 
-6. **The Kind access step (BG11g).**
+6. **The Kind access step (BG11g).** **Built (BG11p6):** `step_kind`
+   right after `step_bypass` in `access::decide_item_access` denies every kind
+   but content (`AccessStep::KindDeny`), keyed by the row's code
+   (`ItemFacts.kind`, read from `item.kind` by every statement that loads an
+   item, the gather access columns and the search plugin region); the site
+   rule, the plugin region and the group predicate carry the literal
+   `item.kind = 0`. The Lean model gains the field, the step and
+   `non_content_denied` ("every non-content item is denied to every viewer but
+   the administrator", which implies the submission property). Bypass admits the
+   administrator alone: the background principal bypasses nothing, so it is
+   denied a non-content item too until that kind's rule grants it.
    Scope: `decide_item_access` gains Kind after Bypass, with a deny rule for
    every non-content kind until its part supplies the rule (no such items
    exist before then); the Lean model and its theorems gain the step and the

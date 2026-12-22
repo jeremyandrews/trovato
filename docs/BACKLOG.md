@@ -30,6 +30,7 @@ argues each.
 | This tree's plans | the open items in `ROADMAP.md` and `KNOWN-ISSUES.md` | 0.102.0 |
 | AI assistant work | four candidates reported during the 0.102 assistant implementation and never written down | 0.102.0 |
 | tag1.com relaunch audit | `docs/RELAUNCH-PLAN.md` section 9 in tag1consulting/tag1-trovato, the 2026-11-14 audit, six kernel findings K1 to K6 | v0.104.0 (`6177ba6`) and `main` at `7931030` |
+| AgriturismoPuro demo | a holiday house demo site: room photo galleries, places to visit, a long page | v0.107.0 |
 
 Where two sources describe one defect the row keeps every identifier. A source
 identifier is how to find the original write-up; the `BL-` number is how the fixes
@@ -622,7 +623,23 @@ row.
 |---|---|---|---|---|---|
 | BL-175 (`trovato_ai.field_rules`) | A structured list of AI field rules, settable only by config import, like `robots_txt_custom` was. It does not fit `[config.settings]`: that declares one scalar value per key, and a rule list is neither scalar nor one value. A screen for it is its own piece of work (an editor for the rule list, not a declared setting), out of scope here. | `plugins/trovato_ai/src/lib.rs:22` (`load_field_rules`); `KNOWN-ISSUES.md` "What is configuration import only, in full" | open | post | additive |
 
+
+## From the AgriturismoPuro demo (B547)
+
+Building the AgriturismoPuro demo, a holiday house site with one heading per
+room and its photos under each, and a page of places to visit, turned up three
+display gaps. B547 found and closed all three.
+
+| ID | Finding | Where | Status | Class | Surface |
+|---|---|---|---|---|---|
+| BL-176 (page wide lightbox) | The lightbox stepped through one gallery's images only, so a page of rooms was one sequence per room, never "5 of 55" across the house; it showed no room heading with the caption; and it swapped images with no transition, setting the dialog's image straight to the full file, so a first visit flashed each photo small and then big. | `static/js/behaviours/lightbox.js`; `crates/kernel/spreads/gallery.spread.toml`; `crates/kernel/looks/image.look.toml` | fixed by B547: the `sequence` (`self` or `page`) and `group_label` settings, a 240 ms crossfade with a 32 px drift (120 ms fade with reduced motion), the thumbnail first at the full size then the decoded full file in place | closed | additive |
+| BL-177 (open in maps) | No look let a visitor open a place in a maps app. A site wrote its own links, and a destination only Apple link opens web Apple Maps with an empty From and no route. | `crates/kernel/looks/open_in_maps.look.toml`; `crates/kernel/src/display/maps.rs`; `static/js/behaviours/open-in-maps.js` | fixed by B547: the `open_in_maps` look over a plugin kind's `lat` and `lon` parts or a pair of Float fields, Apple and Google driving links with the builder's start, a disclosure that works without script and that a map plugin's pin popup can reuse | closed | additive |
+| BL-178 (sticky bar) | The stock theme's header scrolls away, so on a long page a visitor loses the menu, and sites hand built a bar per page. | `templates/page.html`; `static/js/sticky-bar.js`; `crates/kernel/src/theme/settings.rs` (`sticky_bar`); `crates/kernel/src/theme/regions.rs` (`sticky_bar` region) | fixed by B547: the theme setting `sticky_bar` (the customise screen's Layout box), a bar with Menu, the `sticky_bar` region and Back to top | closed | additive |
 ## Tally
+
+The three rows of the AgriturismoPuro demo (BL-176 to BL-178) were found and
+closed together by B547 and are not in the counts below, which stand as they did
+after B358.
 
 123 distinct findings after merging duplicates. By status: 81 open, 5 partly fixed
 (BL-03, BL-06, BL-07, BL-21, BL-25), 34 fixed, 2 that do not reproduce, and 1 decided

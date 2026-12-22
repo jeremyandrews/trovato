@@ -219,7 +219,12 @@ unpublish, revert, revision delete, clone and the bulk actions of the content
 list. `docs/design/tools-coverage.md` lists every state changing route outside
 `/api/` against its tool or `pending`; `tools_coverage_test` fails when a
 handler changes state without the invoker and is neither allowlisted with a
-reason nor pending, when the table is stale, or when `pending` grows.
+reason nor on the pending list (`tests/tools_coverage_pending.txt`, the
+handlers from before the rule, which only loses lines), when a listed handler
+is no longer pending, or when the table is stale. A new admin write in a domain
+that has not moved takes a tool of its own (B624a): `field_access_set`, the
+Field access save, is the first, and "Adding an admin write" in
+`tools-coverage.md` is the recipe.
 
 Planned: every kernel JSON route becomes a thin adapter over the invoker
 (B419d), MCP gains OAuth (B419g), and HTML forms call the invoker (B419h). MCP
@@ -242,6 +247,7 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `item_bulk` | destructive | `access content` (each action's own permissions, asked before it runs and again per item) |
 | `search_query` | read | `search content` (and `access content`) |
 | `content_type_list` | read | `access content` |
+| `field_access_set` | write | `administer site` (a non administrator may give only the access they hold; a role may not change a field it may not see) |
 | `category_list` | read | `access content` |
 | `category_list_tags` | read | `access content` |
 | `gather_run` | read | `access content` (and the query's own permission) |

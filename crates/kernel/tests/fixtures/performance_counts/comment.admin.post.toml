@@ -20,9 +20,9 @@ sql = "insert into comment (id, item_id, parent_id, author_id, subject, body, bo
 count = 1
 sql = "insert into mail_outbox (tenant_id, kind, priority, category, recipient, subject, text_body, html_body, attachments, unsubscribe_url, secret, dedupe_key, max_attempts) values ($?) on conflict (tenant_id, dedupe_key) where dedupe_key is not null do nothing returning id"
 
-["comment.admin.post".statements."select:item:749f977f"]
+["comment.admin.post".statements."select:item:dfae91ca"]
 count = 1
-sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = $?"
+sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind, tenant_id from item where id = $?"
 
 ["comment.admin.post".statements."select:item_type:eaa6ff1f"]
 count = 1

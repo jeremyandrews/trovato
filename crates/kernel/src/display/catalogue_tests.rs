@@ -553,11 +553,80 @@ fn run(case: &Case, theme: &ThemeEngine) -> (String, String) {
     (planned, html)
 }
 
+/// The cases of the page wide lightbox link and the open in maps look,
+/// apart from [`cases`] so a change to them is a change to these alone.
+fn lightbox_and_maps_cases() -> Vec<Case> {
+    vec![
+        // A lightbox link carries its sequence, group label mode and caption.
+        case("image", FieldType::File, json!(IMAGE))
+            .settings(json!({ "link": "lightbox", "sequence": "page", "group_label": "group", "caption_field": "c" }))
+            .sibling("c", text(), json!("Kitchen & garden"))
+            .html(&[
+                "data-sequence=\"page\"",
+                "data-group-label=\"group\"",
+                "data-caption=\"Kitchen &amp; garden\"",
+                "data-label-close=\"Close\"",
+            ]),
+        // A place: a plugin point's parts, or a Float pair; the Apple link
+        // always carries the destination, the start when set, and driving.
+        case(
+            "open_in_maps",
+            FieldType::Plugin { kind: "geo:point".into() },
+            json!({ "lat": 43.4187, "lon": 11.0021, "label": "Casa & Orto" }),
+        )
+        .settings(json!({ "origin_latitude": 43.3, "origin_longitude": 11.1, "origin_label": "The station", "openstreetmap": true }))
+        .html(&[
+            "data-behaviour=\"open_in_maps\"",
+            "<summary class=\"look-maps__button\"><span class=\"look-maps__label\">Casa &amp; Orto</span>",
+            "href=\"https://maps.apple.com/directions?source=43.3,11.1&amp;destination=43.4187,11.0021&amp;mode=driving\"",
+            "href=\"https://www.google.com/maps/dir/?api=1&amp;origin=43.3,11.1&amp;destination=43.4187,11.0021&amp;travelmode=driving\"",
+            "openstreetmap.org/directions",
+            "Directions from The station",
+            "Open in Apple Maps",
+        ]),
+        case("open_in_maps", FieldType::Float, json!(43.5))
+            .settings(json!({ "longitude_field": "lon", "openstreetmap": false }))
+            .sibling("lon", FieldType::Float, json!(11.25))
+            .html(&[
+                "href=\"https://maps.apple.com/directions?destination=43.5,11.25&amp;mode=driving\"",
+                "href=\"https://www.google.com/maps/dir/?api=1&amp;destination=43.5,11.25&amp;travelmode=driving\"",
+            ])
+            .absent(&["source=", "origin=", "openstreetmap"]),
+        // Without a longitude there is no place, so nothing is drawn.
+        case("open_in_maps", FieldType::Float, json!(43.5))
+            .plan(&["[]"])
+            .absent(&["<details"]),
+        // A named latitude field that holds no number is no place either:
+        // the field the look is on (a distance here) never stands in.
+        case("open_in_maps", FieldType::Float, json!(12))
+            .settings(json!({ "latitude_field": "lat", "longitude_field": "lon" }))
+            .sibling("lat", text(), json!("not a number"))
+            .sibling("lon", FieldType::Float, json!(11))
+            .plan(&["[]"])
+            .absent(&["<details", "destination="]),
+        case("open_in_maps", FieldType::Float, json!(12))
+            .settings(json!({ "latitude_field": "missing", "longitude_field": "lon" }))
+            .sibling("lon", FieldType::Float, json!(11))
+            .plan(&["[]"])
+            .absent(&["<details", "destination="]),
+        // Named and present, the latitude field is read, not this one.
+        case("open_in_maps", FieldType::Float, json!(12))
+            .settings(json!({ "latitude_field": "lat", "longitude_field": "lon" }))
+            .sibling("lat", FieldType::Float, json!(43.25))
+            .sibling("lon", FieldType::Float, json!(11))
+            .html(&["destination=43.25,11&amp;"]),
+    ]
+}
+
 #[test]
 fn every_look_plans_and_draws_its_value() {
     let theme = engine();
     let mut failures = Vec::new();
-    for case in cases().into_iter().chain(media_cases()) {
+    for case in cases()
+        .into_iter()
+        .chain(media_cases())
+        .chain(lightbox_and_maps_cases())
+    {
         let (planned, html) = run(&case, &theme);
         let name = format!("{} ({:?})", case.look, case.value);
         for want in case.plan {
@@ -595,6 +664,7 @@ fn every_look_of_the_catalogue_has_a_case() {
     let covered: std::collections::BTreeSet<&str> = cases()
         .iter()
         .chain(&media_cases())
+        .chain(&lightbox_and_maps_cases())
         .map(|c| c.look)
         .collect();
     let missing: Vec<&str> = super::looks::all()

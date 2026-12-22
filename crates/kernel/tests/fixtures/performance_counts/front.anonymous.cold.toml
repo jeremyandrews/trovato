@@ -20,13 +20,13 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
 
-["front.anonymous.cold".statements."select:select:0137e11e"]
+["front.anonymous.cold".statements."select:select:2fbe8432"]
 count = 1
-sql = 'select row_to_json(t) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
+sql = 'select row_to_json(t) from (select "item".*, "item"."kind" as "_access_kind" from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
-["front.anonymous.cold".statements."select:select:ec163112"]
+["front.anonymous.cold".statements."select:select:f19f430d"]
 count = 1
-sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
+sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status), ?, to_jsonb(t._access_kind)) from (select "item".*, "item"."kind" as "_access_kind" from "item" where "item"."status" = ? and "item"."status" = ? and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
 
 ["front.anonymous.cold".statements."select:site_config:5ae99b77"]
 count = 1
